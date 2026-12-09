@@ -1,6 +1,6 @@
 # bs itself, for `nix run github:baskingspot/bs` and the Cachix cache.
 #
-# ReleaseFast and stripped, as the release binaries are: a Debug bs is about
+# Fast and stripped, as the release binaries are: a debug bs is about
 # 10x slower, and nothing here is built to be debugged.
 #
 # The version comes from build.zig.zon, which is what `bs --version` prints
