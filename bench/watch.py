@@ -395,7 +395,7 @@ def med(rows, key):
 def main():
     global ZIG, BS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bs", required=True, help="the bs binary (built with -Doptimize=ReleaseFast)")
+    ap.add_argument("--bs", required=True, help="the bs binary (built with -Doptimize=fast)")
     ap.add_argument("--zig", default="zig", help="upstream zig, for setup and the baseline")
     ap.add_argument("--projects", default="vaxis,zls,monstar")
     ap.add_argument("--compilers", default="zig,bs")

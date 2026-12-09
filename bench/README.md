@@ -113,7 +113,7 @@ three samples, bs's cold-local without and with donors), runtime.py and
 realworld.py. About an hour on a 4 vCPU orb.
 
 ```sh
-zig build -Doptimize=ReleaseFast -p /tmp/bs-rf
+zig build -Doptimize=fast -p /tmp/bs-rf
 python3 bench/scoreboard.py --bs /tmp/bs-rf/bin/bs --note "Amp orb, 4 vCPU"
 ```
 
@@ -234,7 +234,7 @@ orbs). On such a machine, from this repository with upstream zig on PATH
 (`.agents/setup`):
 
 ```sh
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=fast
 python3 bench/watch.py --bs zig-out/bin/bs
 python3 bench/watch.py --bs zig-out/bin/bs --extra=-fincremental   # upstream's incremental compilation
 python3 bench/watch.py --bs zig-out/bin/bs --extra='--debounce 0'  # without the runner's 50 ms debounce
@@ -289,8 +289,8 @@ hit or an unpoisoned miss (`options.src_files`, lines 1502 and 1642 in
 # Upstream baseline: every mode and scenario (about 15 minutes on a 4 vCPU orb).
 python3 bench/bench.py --machine-note "Amp orb, 4 vCPU"
 
-# bs, built with -Doptimize=ReleaseFast (a Debug build of bs is ~10x slower).
-zig build -Doptimize=ReleaseFast
+# bs, built with -Doptimize=fast (a debug build of bs is ~10x slower).
+zig build -Doptimize=fast
 python3 bench/bench.py --compiler zig-out/bin/bs --machine-note "Amp orb, 4 vCPU"
 ```
 
@@ -312,7 +312,7 @@ cold-local, warm, edit-root, edit-lib).
 ### Profiling with valgrind
 
 ```sh
-zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3 -p /tmp/bsvg
+zig build -Doptimize=fast -Dcpu=x86_64_v3 -p /tmp/bsvg
 BS_CACHE=off valgrind --tool=callgrind --aspace-minaddr=0x100000000 \
     /tmp/bsvg/bin/bs test upstream/test/behavior/x86_64/binary.zig --test-no-exec
 ```
@@ -435,7 +435,7 @@ one of these programs under callgrind, build it with `-fno-valgrind`
 | fmt | `std.Io.Writer.print` into a buffer: formatting, interface calls |
 
 ```sh
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=fast
 python3 bench/runtime.py --compiler zig-out/bin/bs --machine-note "Amp orb, 4 vCPU"
 ```
 

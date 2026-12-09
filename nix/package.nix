@@ -38,7 +38,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global
-    zig build install --prefix $out -Doptimize=ReleaseFast -Dstrip \
+    zig build install --prefix $out -Doptimize=fast -Dstrip \
       --cache-dir $TMPDIR/zig-local
     runHook postInstall
   '';

@@ -14,7 +14,7 @@ session, and writes bench/results/<date>-scoreboard.md and .json:
 3. bench/runtime.py and bench/realworld.py: bs's code against upstream
    Debug and ReleaseSafe.
 
-    zig build -Doptimize=ReleaseFast
+    zig build -Doptimize=fast
     python3 bench/scoreboard.py --bs zig-out/bin/bs
 
 It takes about an hour on a 4 vCPU orb. `--parts` runs a
@@ -272,7 +272,7 @@ def render(data):
     lines += [
         (
             f"Machine: {m['cpu']}, {m['cpus']} logical CPUs, {m['mem_gib']} GiB, Linux {m['kernel']} "
-            f"({data['note']}). bs {data['commit']} built with `-Doptimize=ReleaseFast`; upstream zig 0.17.1 "
+            f"({data['note']}). bs {data['commit']} built with `-Doptimize=fast`; upstream zig 0.17.1 "
             "Debug (self-hosted x86_64 backend and linker) unless a column says ReleaseSafe (LLVM). "
             f"Made by `python3 bench/scoreboard.py --bs <bs>` in one session ({data['started']} to "
             f"{data['finished']} UTC)."

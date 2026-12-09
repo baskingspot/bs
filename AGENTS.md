@@ -171,7 +171,7 @@ the oldest.
 - `docs/slop/architecture.md` fixes the boundaries between stages (analysis units,
   InternPool stable hashes, typed IR, Atoms, cache model). Follow it, and
   update it in the same change when a boundary moves.
-- Time bs built with `-Doptimize=ReleaseFast`; a Debug build of bs is about
+- Time bs built with `-Doptimize=fast`; a debug build of bs is about
   10x slower and says nothing about bs's speed.
 - The ziglint rules have their own conformance measure: ziglint 0.8.1's
   test suite, ported in `test/lint/`. Keep it visible. A ziglint release

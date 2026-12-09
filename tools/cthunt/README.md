@@ -8,7 +8,7 @@ counterpart for the front half of the compiler: mchunt looks for
 miscompiles of runtime code, cthunt for Sema and comptime evaluator bugs.
 
 ```sh
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=fast
 python3 tools/cthunt/hunt.py                     # hunt with zig-out/bin/bs until ^C
 python3 tools/cthunt/hunt.py --count 500 --jobs 3 --seed 10000
 python3 tools/cthunt/hunt.py --one 1234          # one seed, with its outcomes

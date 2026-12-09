@@ -9,7 +9,7 @@ included, so a stale dependency or result that an earlier step left
 behind shows in a later one.
 
 ```sh
-zig build -Doptimize=ReleaseSafe
+zig build -Doptimize=safe
 python3 tools/edithunt/hunt.py libvaxis/test                  # hunt until ^C
 python3 tools/edithunt/hunt.py zig --sequences 3              # the zig compiler workload
 python3 tools/edithunt/hunt.py zls/test --target aarch64-linux

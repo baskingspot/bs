@@ -5,7 +5,7 @@ upstream zig 0.17.1, runs what they build, and compares the two. It finds
 the bugs real programs hit that `test/behavior` and std's tests miss.
 
 ```sh
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=fast
 python3 tools/corpus/run.py                      # every project and target
 python3 tools/corpus/run.py --projects zls,z2d --targets test
 python3 tools/corpus/run.py --bs-only --no-edit # quick check after a fix

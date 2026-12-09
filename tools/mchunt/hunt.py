@@ -256,8 +256,8 @@ def _build_bs(sha, debug, dest, binp):
         if os.path.lexists(link):
             os.remove(link)
         os.symlink(os.path.realpath(up), link)
-    log(f"building bs {sha[:10]} ({'Debug' if debug else 'ReleaseFast'})")
-    p = subprocess.run(["zig", "build", *([] if debug else ["-Doptimize=ReleaseFast"]), "--prefix", dest], cwd=tree,
+    log(f"building bs {sha[:10]} ({'debug' if debug else 'fast'})")
+    p = subprocess.run(["zig", "build", *([] if debug else ["-Doptimize=fast"]), "--prefix", dest], cwd=tree,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if p.returncode != 0 or not os.path.exists(binp):
         raise RuntimeError(f"building bs at {sha} failed:\n{p.stdout[-3000:]}")
@@ -381,7 +381,7 @@ def main():
         current = origin_main()
         tools = H.Tools(build_bs(current), args.zig)
     if not os.path.exists(tools.bs):
-        sys.exit(f"no bs at {tools.bs}: build it with `zig build -Doptimize=ReleaseFast` or pass --follow")
+        sys.exit(f"no bs at {tools.bs}: build it with `zig build -Doptimize=fast` or pass --follow")
     log(f"bs {tools.bs} ({bs_rev(tools.bs)[:10]}), zig {tools.zig}, {args.jobs} workers, {args.kind} programs"
         + (f", {' '.join(H.TARGET_FLAGS)}" if H.TARGET_FLAGS else ""))
 

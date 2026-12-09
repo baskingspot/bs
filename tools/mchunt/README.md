@@ -12,7 +12,7 @@ functions the program also runs, and pointers to locals and globals,
 aliased.
 
 ```sh
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=fast
 python3 tools/mchunt/hunt.py                         # hunt with zig-out/bin/bs until ^C
 python3 tools/mchunt/hunt.py --follow --hours 8      # bs from origin/main, rebuilt when it moves
 python3 tools/mchunt/hunt.py --one 1234              # one seed, with its outcomes

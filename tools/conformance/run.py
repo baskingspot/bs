@@ -1062,7 +1062,7 @@ def upstream_target(zig, cfg, args, workdir):
 
 def build_bs(workdir, zig):
     prefix = workdir / "bs"
-    argv = [zig, "build", "-Doptimize=ReleaseSafe", "-p", str(prefix)]
+    argv = [zig, "build", "-Doptimize=safe", "-p", str(prefix)]
     proc = subprocess.run(argv, cwd=REPO, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         sys.exit(f"error: building bs failed:\n{proc.stderr}")
@@ -2411,7 +2411,7 @@ def main():
     p.add_argument(
         "--target", action="append", choices=sorted(TARGETS), help="target to run (repeatable; default: all)"
     )
-    p.add_argument("--bs", type=Path, help="bs executable (default: build bs with -Doptimize=ReleaseSafe)")
+    p.add_argument("--bs", type=Path, help="bs executable (default: build bs with -Doptimize=safe)")
     p.add_argument(
         "--zig",
         default="zig",

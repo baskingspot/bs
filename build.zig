@@ -22,10 +22,10 @@ pub fn build(b: *std.Build) void {
     // `-Dsanitize-thread`: a ThreadSanitizer build of bs, for checking the
     // state CodeGen workers share with the Sema thread (see "Parallel
     // function bodies" in docs/slop/architecture.md). Build it with
-    // -Doptimize=ReleaseFast, where libc's malloc is the allocator, which
+    // -Doptimize=fast, where libc's malloc is the allocator, which
     // ThreadSanitizer intercepts; std's SafeAllocator hands memory between
     // threads in ways it cannot see, and every reuse then looks like a race.
-    const sanitize_thread = b.option(bool, "sanitize-thread", "Build bs with ThreadSanitizer (use with -Doptimize=ReleaseFast)") orelse false;
+    const sanitize_thread = b.option(bool, "sanitize-thread", "Build bs with ThreadSanitizer (use with -Doptimize=fast)") orelse false;
     // `-Dstrip`: no debug info in bs, as the release workflow ships it.
     const strip = b.option(bool, "strip", "Omit bs's debug info (the release build)");
     const exe_mod = b.createModule(.{

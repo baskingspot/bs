@@ -484,7 +484,7 @@ def save(seed, src_text, tools, up, res, cls, tid, bad, msg, size, only, from_fi
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
-    ap.add_argument("--bs", help="bs binary (default zig-out/bin/bs; build it with -Doptimize=ReleaseFast)")
+    ap.add_argument("--bs", help="bs binary (default zig-out/bin/bs; build it with -Doptimize=fast)")
     ap.add_argument("--zig", help="upstream zig 0.17.1 (default: zig on PATH)")
     ap.add_argument("--seed", type=int, help="first seed (default: random)")
     ap.add_argument("--count", type=int, help="stop after this many programs")

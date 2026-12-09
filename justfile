@@ -5,15 +5,15 @@
 default:
     @just --list
 
-[doc("Build bs into zig-out/bin/bs. Time it with -Doptimize=ReleaseFast")]
+[doc("Build bs into zig-out/bin/bs. Time it with -Doptimize=fast")]
 [group("build")]
 build *ARGS:
     zig build {{ ARGS }}
 
-[doc("A stripped ReleaseFast bs for TARGET (such as x86_64-linux-musl, aarch64-linux-musl, or aarch64-macos), cross-compiled and installed to DIR/bin. The release workflow ships it")]
+[doc("A stripped fast bs for TARGET (such as x86_64-linux-musl, aarch64-linux-musl, or aarch64-macos), cross-compiled and installed to DIR/bin. The release workflow ships it")]
 [group("build")]
 release-build TARGET DIR:
-    zig build install -Doptimize=ReleaseFast -Dstrip -Dtarget={{ TARGET }} --prefix {{ DIR }}
+    zig build install -Doptimize=fast -Dstrip -Dtarget={{ TARGET }} --prefix {{ DIR }}
 
 [doc("Unit tests, run tests, and the end-to-end checks in build.zig")]
 [group("test")]
