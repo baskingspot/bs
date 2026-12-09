@@ -62,7 +62,7 @@ pub fn build(b: *std.Build) void {
     const frontend_fast: std.Build.Module.Import = .{ .name = "frontend", .module = b.createModule(.{
         .root_source_file = b.path("frontend/frontend.zig"),
         .target = target,
-        .optimize = .ReleaseFast,
+        .optimize = .fast,
     }) };
     frontend_fast.module.addAnonymousImport("frontend_hash", .{ .root_source_file = frontend_hash_zig });
     // The autodocs viewer `-femit-docs` writes (src/Docs.zig).
@@ -95,7 +95,7 @@ pub fn build(b: *std.Build) void {
         const mod = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
-            .optimize = .ReleaseSafe,
+            .optimize = .safe,
         });
         for (exe_mod.import_table.keys(), exe_mod.import_table.values()) |name, m| mod.addImport(name, m);
         const t = b.addExecutable(.{ .name = "bs", .root_module = mod, .use_llvm = false });
@@ -277,20 +277,20 @@ pub fn build(b: *std.Build) void {
     const bench_link = b.addExecutable(.{ .name = "bench-link", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bench_link.zig"),
         .target = target,
-        .optimize = .ReleaseFast,
+        .optimize = .fast,
         .imports = &.{frontend_fast},
     }) });
     const bench_intern = b.addExecutable(.{ .name = "bench-intern", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bench_intern.zig"),
         .target = target,
-        .optimize = .ReleaseFast,
+        .optimize = .fast,
         .imports = &.{frontend_fast},
     }) });
     b.step("bench-intern", "Measure InternPool get() throughput on a Sema-like key mix").dependOn(&b.addRunArtifact(bench_intern).step);
     const bench_cache = b.addExecutable(.{ .name = "bench-cache", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bench_cache.zig"),
         .target = target,
-        .optimize = .ReleaseFast,
+        .optimize = .fast,
         .imports = &.{frontend_fast},
     }) });
     b.step("bench-cache", "Measure cache storage: manifest, pack, relink from the pack, global store").dependOn(&b.addRunArtifact(bench_cache).step);
@@ -303,7 +303,7 @@ pub fn build(b: *std.Build) void {
     const bench_bs_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
-        .optimize = .ReleaseFast,
+        .optimize = .fast,
     });
     bench_bs_mod.addOptions("build_options", options);
     bench_bs_mod.addImport(frontend_fast.name, frontend_fast.module);
