@@ -17,6 +17,8 @@
 //! nothing.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const print = std.debug.print;
 const Io = std.Io;
 const cache = @import("cache.zig");
 const diag = @import("diag.zig");
@@ -265,7 +267,7 @@ pub const Options = struct {
 
 /// The compiles of one build, running while it analyzes.
 pub const Batch = struct {
-    gpa: std.mem.Allocator,
+    gpa: Allocator,
     io: Io,
     jobs: []Job,
     /// The C++ runtime libraries an executable links (`Options.cxx_runtime`).
@@ -516,7 +518,7 @@ pub const Batch = struct {
 
     /// Archives a runtime library's objects into the global cache, unless
     /// one of them failed to compile (its error is reported already).
-    fn writeArchive(b: *Batch, arena: std.mem.Allocator, a: Archive) !void {
+    fn writeArchive(b: *Batch, arena: Allocator, a: Archive) !void {
         const io = b.io;
         defer Io.Dir.cwd().deleteTree(io, a.tmp_dir) catch {};
         const jobs = b.jobs[a.first..][0..a.len];
@@ -550,7 +552,7 @@ pub const Batch = struct {
 /// a record's output keeps its path across edits of the source. Then the
 /// runtime libraries (musl's crt1.o first), whose paths name their
 /// configuration.
-pub fn objectPaths(b: *const Batch, arena: std.mem.Allocator) ![]const []const u8 {
+pub fn objectPaths(b: *const Batch, arena: Allocator) ![]const []const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     for (b.jobs) |j| if (j.archive == null) try paths.append(arena, try arena.dupe(u8, j.out_path));
     for (b.archives) |a| try paths.append(arena, try arena.dupe(u8, a.path));
@@ -561,7 +563,7 @@ pub fn objectPaths(b: *const Batch, arena: std.mem.Allocator) ![]const []const u
 /// the archive at `archive_path` are on disk (path, inode, size, mtime),
 /// or null if one is missing. An archive written from these objects keeps
 /// its stamp until one of them changes.
-pub fn archiveStamp(b: *const Batch, arena: std.mem.Allocator, archive_path: []const u8) !?cache.Hash {
+pub fn archiveStamp(b: *const Batch, arena: Allocator, archive_path: []const u8) !?cache.Hash {
     var id: std.ArrayList(u8) = .empty;
     for (b.jobs) |j| if (j.archive == null) {
         const st = Io.Dir.cwd().statFile(b.io, j.out_path, .{}) catch return null;
@@ -574,7 +576,7 @@ pub fn archiveStamp(b: *const Batch, arena: std.mem.Allocator, archive_path: []c
 
 /// The files the sources read, zero-separated, as `wait` reports them,
 /// for a batch that compiled nothing.
-pub fn hitInputs(b: *const Batch, arena: std.mem.Allocator) ![]const u8 {
+pub fn hitInputs(b: *const Batch, arena: Allocator) ![]const u8 {
     if (b.summary_hit) return b.summary_inputs;
     var inputs: std.ArrayList(u8) = .empty;
     for (b.jobs) |j| if (j.inputs.len != 0) {
@@ -601,7 +603,7 @@ const Summary = struct {
     const Header = extern struct { magic: [8]u8 = magic, objects: u32, files: u32, paths_len: u32, _pad: u32 = 0 };
     const Entry = extern struct { inode: u64, size: u64, mtime: i64, path_len: u32, _pad: u32 = 0 };
 
-    fn path(arena: std.mem.Allocator, io: Io, cwd: []const u8, local: []const u8, lib: []const u8, zig_id: []const u8, common: Common, sources: []const CSource, o: Options) ![]const u8 {
+    fn path(arena: Allocator, io: Io, cwd: []const u8, local: []const u8, lib: []const u8, zig_id: []const u8, common: Common, sources: []const CSource, o: Options) ![]const u8 {
         _, const bs_key = try Incremental.compilationKey(arena, io, &.{}, lib, o.language, "c batch");
         var h: std.crypto.hash.Blake3 = .init(.{});
         h.update(std.mem.asBytes(&bs_key));
@@ -617,7 +619,7 @@ const Summary = struct {
 
     /// Appends file `p` with its stat, unless its mtime is too new to
     /// trust (ToolRecord's racy window).
-    fn add(arena: std.mem.Allocator, io: Io, start_ns: ?i96, entries: *std.ArrayList(Entry), paths: *std.ArrayList(u8), p: []const u8) !void {
+    fn add(arena: Allocator, io: Io, start_ns: ?i96, entries: *std.ArrayList(Entry), paths: *std.ArrayList(u8), p: []const u8) !void {
         const st = try Io.Dir.cwd().statFile(io, p, .{});
         if (start_ns) |ns| if (st.mtime.toNanoseconds() >= ns - 2 * std.time.ns_per_s) return error.RacyMtime;
         try entries.append(arena, .{ .inode = @intCast(st.inode), .size = st.size, .mtime = @intCast(st.mtime.toNanoseconds()), .path_len = @intCast(p.len) });
@@ -626,7 +628,7 @@ const Summary = struct {
 
     /// Takes the sources' objects from the summary if every file stats as
     /// it records.
-    fn check(b: *Batch, arena: std.mem.Allocator, sources: []const CSource) !bool {
+    fn check(b: *Batch, arena: Allocator, sources: []const CSource) !bool {
         const io = b.io;
         const cwd = Io.Dir.cwd();
         const st = cwd.statFile(io, b.summary_path, .{}) catch return false;
@@ -684,7 +686,7 @@ pub const Object = struct {
 /// for the others on up to the CPU count of tasks while the caller goes on.
 /// With `o.cxx_runtime`, also builds the C++ runtime libraries that are not
 /// in the global cache.
-pub fn start(gpa: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, sources: []const CSource, o: Options) !*Batch {
+pub fn start(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, sources: []const CSource, o: Options) !*Batch {
     const b = try gpa.create(Batch);
     errdefer gpa.destroy(b);
     b.* = .{ .gpa = gpa, .io = io, .jobs = &.{}, .zig = undefined, .paths = undefined, .verbose = o.verbose, .result_arena = .init(gpa) };
@@ -780,7 +782,7 @@ pub fn start(gpa: std.mem.Allocator, io: Io, environ: *const std.process.Environ
         b.summary_path = try Summary.path(ra, io, cwd_path, local, lib, zig_id, common, sources, o);
         b.summary_hit = try Summary.check(b, ra, sources);
         if (b.summary_hit and environ.get("BS_CACHE_TIMING") != null)
-            std.debug.print("cache: {d} C objects from the batch summary\n", .{sources.len});
+            print("cache: {d} C objects from the batch summary\n", .{sources.len});
     }
     if (!b.summary_hit) for (sources, b.jobs[0..sources.len]) |src, *j| {
         const arena = j.arena.allocator();
@@ -956,7 +958,7 @@ fn sortedContains(list: []const []const u8, name: []const u8) bool {
     }.order) != null;
 }
 
-fn commonArgs(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, target: *const std.Target, lib: []const u8, o: Options) !Common {
+fn commonArgs(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, target: *const std.Target, lib: []const u8, o: Options) !Common {
     var libc_includes: std.ArrayList([]const u8) = .empty;
     var libc_frameworks: std.ArrayList([]const u8) = .empty;
     if (o.link_libc) {
@@ -1061,7 +1063,7 @@ const Mode = struct {
 /// Appends `zig clang <path>` and upstream's arguments for it in
 /// upstream's order (`addCCArgs`, `addCommonCCArgs`) up to the CPU
 /// features, and returns where the depfile arguments go.
-fn appendArgs(arena: std.mem.Allocator, argv: *std.ArrayList([]const u8), common: Common, path: []const u8, m: Mode) !usize {
+fn appendArgs(arena: Allocator, argv: *std.ArrayList([]const u8), common: Common, path: []const u8, m: Mode) !usize {
     try argv.appendSlice(arena, &.{ "zig", "clang", path, "--no-default-config" });
     const assembly = m.lang == .asm_cpp or m.lang == .assembly;
     if (!assembly) try argv.append(arena, "-fno-caret-diagnostics");
@@ -1281,7 +1283,7 @@ const nonshared_stat_files = [_][]const u8{
 /// Appends libc_nonshared.a's compiles, with upstream's flags: its
 /// sub-compilation's (ReleaseFast, PIC, no sanitizer or stack protector,
 /// no libc), then glibc's own build flags.
-fn nonsharedJobs(arena: std.mem.Allocator, out: *std.ArrayList(RuntimeJob), common: Common, lib: []const u8, o: Options) !void {
+fn nonsharedJobs(arena: Allocator, out: *std.ArrayList(RuntimeJob), common: Common, lib: []const u8, o: Options) !void {
     const join = Io.Dir.path.join;
     const v = o.glibc_version.?;
     const old_stat = v.order(.{ .major = 2, .minor = 32, .patch = 0 }) != .gt;
@@ -1358,7 +1360,7 @@ const musl_libc: RuntimeLib = .{ .name = "c", .dir = "libc", .files = &.{}, .mus
 /// sub-compilation's (ReleaseFast, no sanitizer or stack protector,
 /// `-fno-builtin`, sections, the compilation's PIC, which is off, and
 /// unwind tables, no libc), then musl's own (`Musl.ccArgs`).
-fn muslJobs(arena: std.mem.Allocator, out: *std.ArrayList(RuntimeJob), rl: RuntimeLib, common: Common, lib: []const u8, o: Options) !void {
+fn muslJobs(arena: Allocator, out: *std.ArrayList(RuntimeJob), rl: RuntimeLib, common: Common, lib: []const u8, o: Options) !void {
     const files = if (rl.object) rl.files else try Musl.sources(arena, o.cpu.arch, o.recipe().musl_sources);
     for (files) |file| {
         const lang: Lang = if (std.mem.endsWith(u8, file, ".S")) .asm_cpp else if (std.mem.endsWith(u8, file, ".s")) .assembly else .c;
@@ -1391,7 +1393,7 @@ const RuntimeJob = struct { argv: []const []const u8, dep_at: usize };
 /// sub-compilation gives each source: its root module's (ReleaseFast, PIC,
 /// no sanitizer, sections, asynchronous unwind tables, glibc), then the
 /// library's own.
-fn runtimeJobs(arena: std.mem.Allocator, out: *std.ArrayList(RuntimeJob), rl: RuntimeLib, common: Common, lib: []const u8, o: Options) !void {
+fn runtimeJobs(arena: Allocator, out: *std.ArrayList(RuntimeJob), rl: RuntimeLib, common: Common, lib: []const u8, o: Options) !void {
     const join = Io.Dir.path.join;
     const cxx_include = try join(arena, &.{ lib, "libcxx", "include" });
     const cxxabi_include = try join(arena, &.{ lib, "libcxxabi", "include" });
@@ -1456,7 +1458,7 @@ pub const LibcDirs = struct {
 /// installation's (`nativeLibcIncludes`; on macOS the SDK's,
 /// `darwinSdk`), else, or when there is no system C compiler or SDK, the
 /// zig lib directory's headers.
-pub fn libcIncludeDirs(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, lib: []const u8, target: *const std.Target, native_abi: bool) !LibcDirs {
+pub fn libcIncludeDirs(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, lib: []const u8, target: *const std.Target, native_abi: bool) !LibcDirs {
     if (native_abi and target.os.tag == .macos) {
         if (try darwinSdk(arena, io, environ, global_cache)) |sdk| return .{
             .includes = try arena.dupe([]const u8, &.{try Io.Dir.path.join(arena, &.{ sdk, "usr", "include" })}),
@@ -1477,7 +1479,7 @@ pub fn libcIncludeDirs(arena: std.mem.Allocator, io: Io, environ: *const std.pro
 /// as `nativeLibcIncludes`'s answer, keyed by what selects the developer
 /// directory (`xcode-select -s`'s link, `DEVELOPER_DIR`) and the SDK
 /// (`SDKROOT`) and by `PATH`.
-pub fn darwinSdk(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8) !?[]const u8 {
+pub fn darwinSdk(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8) !?[]const u8 {
     var key: std.ArrayList(u8) = .empty;
     try key.appendSlice(arena, "bs darwin sdk 1\x00");
     for ([_][]const u8{ "/var/db/xcode_select_link", "/usr/share/xcode-select/xcode_dir_path" }) |link| {
@@ -1512,7 +1514,7 @@ pub fn darwinSdk(arena: std.mem.Allocator, io: Io, environ: *const std.process.E
 /// `Version`, 0.16's `MinimalDisplayName`): the system SDK's
 /// (`darwinSdk`) for the `native` target when one is installed, else the
 /// zig lib directory's (`libc/darwin`). Null when the file names none.
-pub fn darwinSdkVersion(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, lib: []const u8, native: bool, language: Language) !?std.SemanticVersion {
+pub fn darwinSdkVersion(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, lib: []const u8, native: bool, language: Language) !?std.SemanticVersion {
     const sdk = if (native) try darwinSdk(arena, io, environ, global_cache) else null;
     const path = if (sdk) |dir| try Io.Dir.path.join(arena, &.{ dir, "SDKSettings.json" }) else try Io.Dir.path.join(arena, &.{ lib, "libc", "darwin", "SDKSettings.json" });
     const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 24)) catch return null;
@@ -1526,13 +1528,13 @@ pub fn darwinSdkVersion(arena: std.mem.Allocator, io: Io, environ: *const std.pr
     return std.Target.Query.parseVersion(version.string) catch null;
 }
 
-fn libcRecordPath(arena: std.mem.Allocator, global_cache: []const u8, key: []const u8) ![]const u8 {
+fn libcRecordPath(arena: Allocator, global_cache: []const u8, key: []const u8) ![]const u8 {
     const hex = std.fmt.bytesToHex(@as([16]u8, @bitCast(cache.hash(2, key))), .lower);
     return Io.Dir.path.join(arena, &.{ global_cache, "bs", "libc", &hex });
 }
 
 /// The directories a libc record lists, NUL-separated.
-fn readLibcRecord(arena: std.mem.Allocator, io: Io, record: []const u8) !?[]const []const u8 {
+fn readLibcRecord(arena: Allocator, io: Io, record: []const u8) !?[]const []const u8 {
     const bytes = Io.Dir.cwd().readFileAlloc(io, record, arena, .limited(64 * 1024)) catch return null;
     var dirs: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeScalar(u8, bytes, 0);
@@ -1563,7 +1565,7 @@ fn writeLibcRecord(io: Io, record: []const u8, dirs: []const []const u8) void {
 /// where upstream falls back to its own headers. The answer is kept in
 /// `<global>/bs/libc/<key>`, keyed by the compiler's identity and the
 /// environment it searches with, so that a build does not run it again.
-fn nativeLibcIncludes(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8) !?[]const []const u8 {
+fn nativeLibcIncludes(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8) !?[]const []const u8 {
     const inf_loop_env_key = "ZIG_IS_DETECTING_LIBC_PATHS";
     const skip_cc_env_var = if (environ.get(inf_loop_env_key)) |phase|
         (if (std.mem.eql(u8, phase, "1")) true else return error.ZigIsTheCCompiler)
@@ -1630,8 +1632,8 @@ fn nativeLibcIncludes(arena: std.mem.Allocator, io: Io, environ: *const std.proc
     // and fails without them (`findNativeCrtDirPosix`,
     // `findNativeGccDirPosix`), though bs links its own.
     for ([_][]const u8{ "crt1.o", "crtbeginS.o" }) |basename| {
-        const print = try std.mem.concat(arena, []const u8, &.{ cc_argv, &.{try arena.print("-print-file-name={s}", .{basename})} });
-        const out = runCc(arena, io, print, &env) catch |err| switch (err) {
+        const print_file = try std.mem.concat(arena, []const u8, &.{ cc_argv, &.{try arena.print("-print-file-name={s}", .{basename})} });
+        const out = runCc(arena, io, print_file, &env) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             error.CCompilerFailed => return null,
         };
@@ -1650,7 +1652,7 @@ fn nativeLibcIncludes(arena: std.mem.Allocator, io: Io, environ: *const std.proc
 /// Runs the C compiler (or xcrun) for `nativeLibcIncludes` and
 /// `darwinSdk`: `CCompilerFailed` when it cannot start or does not exit
 /// with 0, where upstream falls back to its own headers.
-fn runCc(arena: std.mem.Allocator, io: Io, argv: []const []const u8, env: *const std.process.Environ.Map) !std.process.RunResult {
+fn runCc(arena: Allocator, io: Io, argv: []const []const u8, env: *const std.process.Environ.Map) !std.process.RunResult {
     const res = std.process.run(arena, io, .{
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
@@ -1667,7 +1669,7 @@ fn runCc(arena: std.mem.Allocator, io: Io, argv: []const []const u8, env: *const
 
 /// Execs upstream zig with `args`, `bs ar ...` as `zig ar ...`
 /// (main.zig's `forwarded_commands`).
-pub fn forward(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8) !void {
+pub fn forward(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, args: []const []const u8) !void {
     const zig = toolchain.findZig(arena, io, environ);
     const path = zig.found orelse main.fatal("'{s}' runs upstream zig 0.17.1; bs looked for it in BS_ZIG, as 'zig' on PATH, and in {s}", .{ args[0], zig.looked });
     if (try checkZig(arena, io, path, .newest, "compiling C sources")) |msg| main.fatal("{s}", .{msg});
@@ -1678,7 +1680,7 @@ pub fn forward(arena: std.mem.Allocator, io: Io, environ: *const std.process.Env
 
 /// Null when `zig` is the upstream release of `language`, else why not,
 /// as what `need` (`compiling C sources`) needs.
-pub fn checkZig(arena: std.mem.Allocator, io: Io, zig: []const u8, language: Language, need: []const u8) !?[]const u8 {
+pub fn checkZig(arena: Allocator, io: Io, zig: []const u8, language: Language, need: []const u8) !?[]const u8 {
     const want = language.versionString();
     const res = std.process.run(arena, io, .{ .argv = &.{ zig, "version" } }) catch |err| {
         const why = try arena.print("{s} needs upstream zig {s}; unable to run '{s}': {t}", .{ need, want, zig, err });
@@ -1693,7 +1695,7 @@ pub fn checkZig(arena: std.mem.Allocator, io: Io, zig: []const u8, language: Lan
 /// Clang's errors and their notes, as diagnostics: `path:line:col: error:
 /// message` lines (`-fno-caret-diagnostics`), or all of stderr when none
 /// parses.
-fn clangErrors(arena: std.mem.Allocator, paths: diag.Paths, source: []const u8, stderr: []const u8, out: *std.ArrayList(diag.Diagnostic)) !void {
+fn clangErrors(arena: Allocator, paths: diag.Paths, source: []const u8, stderr: []const u8, out: *std.ArrayList(diag.Diagnostic)) !void {
     const first = out.items.len;
     var notes: std.ArrayList(diag.Note) = .empty;
     var it = std.mem.splitScalar(u8, stderr, '\n');
@@ -1714,7 +1716,7 @@ fn clangErrors(arena: std.mem.Allocator, paths: diag.Paths, source: []const u8, 
     }
 }
 
-fn parseLine(arena: std.mem.Allocator, paths: diag.Paths, line: []const u8) ?struct { enum { err, note }, ?diag.Loc, []const u8 } {
+fn parseLine(arena: Allocator, paths: diag.Paths, line: []const u8) ?struct { enum { err, note }, ?diag.Loc, []const u8 } {
     inline for (.{ .{ ": error: ", .err }, .{ ": fatal error: ", .err }, .{ ": note: ", .note } }) |k| {
         if (std.mem.find(u8, line, k[0])) |at| {
             const msg = line[at + k[0].len ..];
@@ -1726,7 +1728,7 @@ fn parseLine(arena: std.mem.Allocator, paths: diag.Paths, line: []const u8) ?str
 }
 
 /// `path:line:col` as a location in the file, read again.
-fn locOf(arena: std.mem.Allocator, paths: diag.Paths, text: []const u8) ?diag.Loc {
+fn locOf(arena: Allocator, paths: diag.Paths, text: []const u8) ?diag.Loc {
     var it = std.mem.splitBackwardsScalar(u8, text, ':');
     const col = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
     const line = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;

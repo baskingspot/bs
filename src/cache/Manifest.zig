@@ -67,6 +67,8 @@
 //! checksummed; a torn record at the end is ignored and overwritten.
 
 const std = @import("std");
+const testing = std.testing;
+const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cache = @import("../cache.zig");
@@ -635,15 +637,15 @@ const InputDelta = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Node) == 80);
-    std.debug.assert(@sizeOf(Input) == 64);
-    std.debug.assert(@sizeOf(RecordHeader) == 64);
-    std.debug.assert(@sizeOf(NodeDelta) == 112);
-    std.debug.assert(@sizeOf(Symbol) == 24);
-    std.debug.assert(@sizeOf(InputDelta) == 80);
-    std.debug.assert(@sizeOf(LinkSymbol) == 32);
-    std.debug.assert(@sizeOf(TypeNameRef) == 48);
-    std.debug.assert(@sizeOf(AtomName) == 32);
+    assert(@sizeOf(Node) == 80);
+    assert(@sizeOf(Input) == 64);
+    assert(@sizeOf(RecordHeader) == 64);
+    assert(@sizeOf(NodeDelta) == 112);
+    assert(@sizeOf(Symbol) == 24);
+    assert(@sizeOf(InputDelta) == 80);
+    assert(@sizeOf(LinkSymbol) == 32);
+    assert(@sizeOf(TypeNameRef) == 48);
+    assert(@sizeOf(AtomName) == 32);
 }
 
 /// The log, applied. Slices point into `buf`.
@@ -1592,8 +1594,8 @@ pub const Delta = struct {
 
     /// Replaces a node's state after it was analyzed again. Its key stays.
     pub fn update(d: *Delta, index: u32, n: NodeInit) !void {
-        std.debug.assert(index < d.base.nodeCount());
-        std.debug.assert(d.base.node(index).key == n.key);
+        assert(index < d.base.nodeCount());
+        assert(d.base.node(index).key == n.key);
         try d.appendNode(index, n);
     }
 
@@ -1606,7 +1608,7 @@ pub const Delta = struct {
     }
 
     fn appendNode(d: *Delta, index: u32, n: NodeInit) !void {
-        std.debug.assert(n.symbols.len == n.atoms.len);
+        assert(n.symbols.len == n.atoms.len);
         const gpa = d.gpa;
         d.scratch_numbered.clearRetainingCapacity();
         d.scratch_files.clearRetainingCapacity();
@@ -1710,7 +1712,7 @@ pub const Delta = struct {
     /// Adds result items, numbered from `base.itemCount()` in order:
     /// `words`, where item `i` starts at `starts[i]`. Call once.
     pub fn addItems(d: *Delta, words: []const u32, starts: []const u32) !void {
-        std.debug.assert(d.item_starts.items.len == 0);
+        assert(d.item_starts.items.len == 0);
         const at: u32 = @intCast(d.item_words.items.len);
         try d.item_words.appendSlice(d.gpa, words);
         for (starts) |st| try d.item_starts.append(d.gpa, at + st);
@@ -2092,7 +2094,7 @@ pub const Builder = struct {
     /// and atom references are dropped by `write`.
     pub fn update(b: *Builder, index: u32, n: NodeInit) !void {
         const node_ptr = &b.nodes.items[index];
-        std.debug.assert(node_ptr.key == n.key);
+        assert(node_ptr.key == n.key);
         node_ptr.result_hash = n.result_hash;
         node_ptr.src_hash = n.src_hash;
         node_ptr.tag = n.tag;
@@ -2132,7 +2134,7 @@ pub const Builder = struct {
     /// Appends a node's atom references and numbers their symbols; returns
     /// the length of its target run.
     fn appendAtoms(b: *Builder, n: NodeInit) !u32 {
-        std.debug.assert(n.symbols.len == n.atoms.len);
+        assert(n.symbols.len == n.atoms.len);
         const gpa = b.gpa;
         try b.atom_refs.appendSlice(gpa, n.atoms);
         const first: u32 = @intCast(b.targets.items.len);
@@ -2591,9 +2593,9 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
     // creator, no recorded name, the template "S", no holes, no reads.
     const names_1 = [_]u32{ 1, 0x77, 0, 0, 0, 1, 0, 0, 0, 0, 1, 'S', 0, 0 };
     const names_4 = [_]u32{ 1, 0x77, 0, 0, 0, 2, 0, 0, 0, 0, 1, 'S', 0, 0 };
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "a" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "b" });

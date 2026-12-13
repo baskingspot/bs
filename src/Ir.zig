@@ -9,6 +9,7 @@
 //! target-independent and precise enough to interpret.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const InternPool = @import("InternPool.zig");
 
@@ -43,7 +44,7 @@ pub const RetLen = struct {
     arg: u32,
 };
 
-pub fn deinit(ir: *Ir, gpa: std.mem.Allocator) void {
+pub fn deinit(ir: *Ir, gpa: Allocator) void {
     ir.instructions.deinit(gpa);
     gpa.free(ir.extra);
     gpa.free(ir.ret_lens);

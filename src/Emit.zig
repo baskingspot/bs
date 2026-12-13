@@ -11,6 +11,10 @@
 //! (see "Parallel function bodies" in docs/slop/architecture.md).
 
 const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
+const print = std.debug.print;
+const assert = std.debug.assert;
 const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
 const InternPool = @import("InternPool.zig");
@@ -23,7 +27,7 @@ const Frontend = @import("Frontend.zig");
 const Diag = @import("diag.zig");
 const VersionScript = @import("link/VersionScript.zig");
 const Atom = @import("link/Atom.zig");
-const print = @import("Ir/print.zig");
+const IrPrint = @import("Ir/print.zig");
 const SymbolKey = Atom.SymbolKey;
 const Elf = @import("link/Elf.zig");
 const ElfObject = @import("link/ElfObject.zig");
@@ -335,11 +339,11 @@ ret_lens: std.AutoHashMapUnmanaged(Index, u32) = .empty,
 /// in a build that loads and analyzes units in turn.
 pub const Pool = struct {
     io: std.Io,
-    mutex: std.Io.Mutex = .init,
+    mutex: Io.Mutex = .init,
     /// Signaled when a job is added or the pool stops.
-    work: std.Io.Condition = .init,
+    work: Io.Condition = .init,
     /// Signaled when the last job handed over has finished.
-    idle: std.Io.Condition = .init,
+    idle: Io.Condition = .init,
     /// Jobs handed over since the last merge, in analysis order. Only the
     /// Sema thread adds or removes jobs; workers take and fill them under
     /// `mutex`.
@@ -361,7 +365,7 @@ pub const Pool = struct {
     err: ?Allocator.Error = null,
     workers: []Emit,
     threads: usize = 0,
-    group: std.Io.Group = .init,
+    group: Io.Group = .init,
     /// `BS_SCHED_FUZZ=<seed>`: random delays and yields where workers take
     /// jobs and the Sema thread hands them over, random batch lengths, and
     /// merges that sometimes wait for workers instead of generating the
@@ -548,7 +552,7 @@ pub const CodeGenStats = struct {
     code_bytes: u64 = 0,
     frame_bytes: u64 = 0,
 
-    pub fn print(s: CodeGenStats, label: []const u8) void {
+    pub fn report(s: CodeGenStats, label: []const u8) void {
         const per = struct {
             fn f(ns: u64, n: u64) f64 {
                 return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(@max(n, 1)));
@@ -559,7 +563,7 @@ pub const CodeGenStats = struct {
                 return @as(f64, @floatFromInt(ns)) / 1e6;
             }
         }.f;
-        std.debug.print("{s}: {d} functions, {d} IR instructions; rewrite {d:.1} ms ({d:.1} ns/IR, {d} folds), sroa {d:.1} ms ({d:.1} ns/IR, {d} splits), forward {d:.1} ms ({d:.1} ns/IR, {d} forwarded), prove {d:.1} ms ({d:.1} ns/IR, {d} of {d} checks proven), ssa build {d:.1} ms ({d:.1} ns/IR), regalloc {d:.1} ms ({d:.1} ns/IR), emit {d:.1} ms ({d:.1} ns/IR), total {d:.1} ns/IR; {d:.2} code bytes/IR, {d:.0} frame bytes/function\n", .{
+        print("{s}: {d} functions, {d} IR instructions; rewrite {d:.1} ms ({d:.1} ns/IR, {d} folds), sroa {d:.1} ms ({d:.1} ns/IR, {d} splits), forward {d:.1} ms ({d:.1} ns/IR, {d} forwarded), prove {d:.1} ms ({d:.1} ns/IR, {d} of {d} checks proven), ssa build {d:.1} ms ({d:.1} ns/IR), regalloc {d:.1} ms ({d:.1} ns/IR), emit {d:.1} ms ({d:.1} ns/IR), total {d:.1} ns/IR; {d:.2} code bytes/IR, {d:.0} frame bytes/function\n", .{
             label,
             s.functions,
             s.ir_insts,
@@ -1096,10 +1100,10 @@ fn submit(emit: *Emit, ir_in: Ir, exports: ExportsView) !void {
     const zcu = emit.zcu;
     var ir = ir_in;
     {
-        const t0 = std.Io.Timestamp.now(zcu.io, .awake);
+        const t0 = Io.Timestamp.now(zcu.io, .awake);
         _ = try unroll.run(emit.gpa, &zcu.ip, Zcu.tid, &ir);
         emit.codegen_stats.splits += try sroa.run(emit.gpa, &zcu.ip, Zcu.tid, &ir, &emit.sroa_scratch);
-        const t1 = std.Io.Timestamp.now(zcu.io, .awake);
+        const t1 = Io.Timestamp.now(zcu.io, .awake);
         emit.codegen_stats.sroa_ns += @intCast(t0.durationTo(t1).nanoseconds);
         const st = try rewrite.run(emit.gpa, &zcu.ip, Zcu.tid, &ir, &emit.rewrite_scratch, emit.sroa_scratch.seeds.items);
         emit.codegen_stats.rewrite_ns += @intCast(t1.durationTo(.now(zcu.io, .awake)).nanoseconds);
@@ -1122,7 +1126,7 @@ fn submit(emit: *Emit, ir_in: Ir, exports: ExportsView) !void {
         return emit.generateFunction(&owned);
     };
     if (pool.threads == 0 and !pool.late) {
-        const t0 = std.Io.Timestamp.now(zcu.io, .awake);
+        const t0 = Io.Timestamp.now(zcu.io, .awake);
         defer emit.codegen_ns += @intCast(t0.durationTo(.now(zcu.io, .awake)).nanoseconds);
         const out = try runJob(&pool.workers[0], ir, exports);
         try pool.batch.append(emit.gpa, .{ .ir = undefined, .exports = exports, .out = out, .done = true });
@@ -1202,7 +1206,7 @@ fn pullInputs(emit: *Emit, in: anytype) !void {
     emit.inputs_requested = in.objects.items.len;
     // As the link's own requests (`.link` refs), which the cache's link
     // node keeps, so an edit build can tell whether the inputs need more.
-    std.debug.assert(emit.owner == .link);
+    assert(emit.owner == .link);
     for (names.items) |name| if (!emit.libcFirst(name)) {
         _ = try emit.requestCompilerRtExport(name);
     };
@@ -1361,14 +1365,14 @@ fn generateFunction(emit: *Emit, ir: *const Ir) Allocator.Error!void {
     emit.owner = .{ .unit = .{ .func = ir.func } };
     defer emit.owner = .link;
     const io = emit.zcu.io;
-    const t0 = std.Io.Timestamp.now(io, .awake);
+    const t0 = Io.Timestamp.now(io, .awake);
     defer emit.codegen_ns += @intCast(t0.durationTo(.now(io, .awake)).nanoseconds);
     // The IR is this job's own.
     if (emit.forward_on) emit.codegen_stats.forwarded += try forward.run(emit.gpa, &emit.zcu.ip, @constCast(ir), &emit.forward_scratch);
     // Only where the backend keeps a struct that wraps a vector in a
     // vector register (aarch64's `inVec`; x86_64's `inFloat` does not yet).
     if (emit.zcu.ip.target != .x86_64_linux) try shared_vector.foldWrappedLoads(emit.gpa, &emit.zcu.ip, @constCast(ir), &emit.forward_scratch);
-    const t1 = std.Io.Timestamp.now(io, .awake);
+    const t1 = Io.Timestamp.now(io, .awake);
     emit.codegen_stats.forward_ns += @intCast(t0.durationTo(t1).nanoseconds);
     const st: prove.Stats = if (!emit.prove_on) .{} else try prove.run(emit.gpa, &emit.zcu.ip, @constCast(ir), &emit.prove_scratch, emit.fuzz);
     // A block whose value only a check read loses it when prove decides the check.
@@ -1394,7 +1398,7 @@ fn mergeJobs(emit: *Emit) Allocator.Error!void {
     const pool = emit.pool orelse return;
     if (pool.jobs.items.len + pool.batch.items.len == 0) return;
     const io = pool.io;
-    const t0 = std.Io.Timestamp.now(io, .awake);
+    const t0 = Io.Timestamp.now(io, .awake);
     defer emit.codegen_ns += @intCast(t0.durationTo(.now(io, .awake)).nanoseconds);
     // Jobs not handed over yet run here, while the workers finish theirs,
     // rather than wake a worker and wait: an edit build, which loads most
@@ -1607,7 +1611,7 @@ pub fn benchCodegen(emit: *Emit, runs: u32) !void {
         const s = e.codegen_stats;
         if (best == null or s.build_ns + s.alloc_ns + s.emit_ns < best.?.build_ns + best.?.alloc_ns + best.?.emit_ns) best = s;
     }
-    if (best) |s| s.print("bench-codegen (fastest run)");
+    if (best) |s| s.report("bench-codegen (fastest run)");
 }
 
 /// Lowers the remaining data and orders the atoms for `link`. Returns
@@ -1734,7 +1738,7 @@ fn nameAtoms(emit: *Emit) !void {
     // Declarations share their parents' names.
     var parents: std.AutoHashMapUnmanaged(Index, []const u8) = .empty;
     defer parents.deinit(emit.gpa);
-    var aw: std.Io.Writer.Allocating = .init(emit.gpa);
+    var aw: Io.Writer.Allocating = .init(emit.gpa);
     defer aw.deinit();
     for (emit.atoms.items, emit.atom_owners.items, emit.atom_names.items) |*atom, owner, *info| {
         const nav_index, const func_index: Index = switch (owner) {
@@ -1756,7 +1760,7 @@ fn nameAtoms(emit: *Emit) !void {
         const gop = try parents.getOrPut(emit.gpa, nav.parent);
         if (!gop.found_existing) {
             aw.clearRetainingCapacity();
-            print.writeTypeName(ip, nav.parent, &aw.writer, .render) catch return error.OutOfMemory;
+            IrPrint.writeTypeName(ip, nav.parent, &aw.writer, .render) catch return error.OutOfMemory;
             gop.value_ptr.* = try arena.dupe(u8, aw.written());
         }
         info.* = .{ .parent = nav.parent, .prefix_len = @intCast(gop.value_ptr.len) };
@@ -1779,7 +1783,7 @@ pub fn funcDebugName(emit: *Emit, func: Index) ![]const u8 {
 
 /// Links the atoms `finish` prepared into `sub_path`. Returns false, after
 /// printing the error, if the link failed.
-pub fn link(emit: *Emit, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !bool {
+pub fn link(emit: *Emit, io: std.Io, dir: Io.Dir, sub_path: []const u8) !bool {
     var diag: Elf.Diagnostic = .{};
     // Source paths are as the compiler opened them, relative to the cwd.
     const cwd = try std.process.currentPathAlloc(io, emit.gpa);
@@ -1865,7 +1869,7 @@ pub fn link(emit: *Emit, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !boo
             // import a name a changed library no longer defines.
             error.NotInGlibc => {
                 for (imports) |imp| if (!emit.libraryDefines(imp.name)) {
-                    std.debug.print("error: undefined symbol: {s} (no shared library or glibc defines it)\n", .{imp.name});
+                    print("error: undefined symbol: {s} (no shared library or glibc defines it)\n", .{imp.name});
                     break;
                 };
                 return false;
@@ -1884,7 +1888,7 @@ pub fn link(emit: *Emit, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !boo
         dynamic.exports = exports;
         if (emit.version_script) |vs| {
             const names = try vs.names(arena_state.allocator());
-            if (names.len != 0) dynamic.versions = .{ .base = emit.soname orelse std.Io.Dir.path.basename(sub_path), .names = names };
+            if (names.len != 0) dynamic.versions = .{ .base = emit.soname orelse Io.Dir.path.basename(sub_path), .names = names };
         }
         dynamic.soname = emit.soname;
         dynamic.runpath = emit.runpath;
@@ -2007,7 +2011,7 @@ fn applyVersionScript(emit: *Emit, arena: Allocator, vs: *const VersionScript, s
         emit.link_diagnostic = .{
             .code = .@"version-script",
             .loc = versionScriptLoc(vs.path, vs.source, pat.offset),
-            .msg = try emit.allocator().print("version script assignment of '{s}' to symbol '{s}' failed: '{s}' defines no such symbol{s}", .{ if (node.len == 0) "global" else node, pat.text, std.Io.Dir.path.basename(sub_path), more }),
+            .msg = try emit.allocator().print("version script assignment of '{s}' to symbol '{s}' failed: '{s}' defines no such symbol{s}", .{ if (node.len == 0) "global" else node, pat.text, Io.Dir.path.basename(sub_path), more }),
             .hint = "export it, remove it from the script, or allow it with --undefined-version (`linker_allow_undefined_version = true`)",
         };
         return null;
@@ -2065,7 +2069,7 @@ fn linkFailed(emit: *Emit, err: anyerror, diag: Elf.Diagnostic) !void {
         emit.link_diagnostic = try branchRangeDiagnostic(emit.allocator(), diag.atom, emit.symbolName(diag.target.?, diag.addend));
         return;
     }
-    std.debug.print("error: link failed: {t} (atom '{s}' target {x})\n", .{ err, diag.atom, if (diag.target) |t| @backingInt(t) else 0 });
+    print("error: link failed: {t} (atom '{s}' target {x})\n", .{ err, diag.atom, if (diag.target) |t| @backingInt(t) else 0 });
 }
 
 /// An aarch64 branch whose target is out of its ±128 MiB reach, which
@@ -2784,7 +2788,7 @@ pub fn inlineUnit(emit: *Emit, gpa: Allocator, units: *std.ArrayList(Frontend.Mo
 /// upstream's.
 pub fn unitPath(emit: *Emit, module: Frontend.Module.Index) Allocator.Error![]const u8 {
     const m = emit.zcu.fe.module(module);
-    return std.Io.Dir.path.join(emit.allocator(), &.{ m.root_dir, m.root_file });
+    return Io.Dir.path.join(emit.allocator(), &.{ m.root_dir, m.root_file });
 }
 
 /// `Atom.Debug.inline_units` of the modules `inlineUnit` collected.
@@ -2875,7 +2879,7 @@ pub fn contentAtom(emit: *Emit, alignment: u64, bytes: []const u8, targets: []co
 }
 
 pub fn unitName(emit: *Emit, unit: Zcu.AnalUnit) ![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(emit.allocator());
+    var aw: Io.Writer.Allocating = .init(emit.allocator());
     emit.zcu.unitKey(unit, &aw.writer) catch return error.OutOfMemory;
     return aw.written();
 }
@@ -3060,13 +3064,13 @@ fn lowerNav(emit: *Emit, nav_index: InternPool.NavIndex) !void {
 }
 
 test "an aarch64 branch out of range is an error that names both symbols" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const d = try branchRangeDiagnostic(arena_state.allocator(), "call_far", "far_away");
-    var buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var buf: Io.Writer.Allocating = .init(testing.allocator);
     defer buf.deinit();
     try Diag.render(&buf.writer, &.{d}, .json);
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         \\{"code":"branch-range","msg":"'call_far' calls 'far_away', which is out of range: .text exceeds aarch64's ±128 MiB branch range, and bs adds no range-extension thunks","hint":"upstream zig links it: its linker adds the thunks"}
         \\{"summary":{"errors":1}}
         \\
@@ -3074,8 +3078,8 @@ test "an aarch64 branch out of range is an error that names both symbols" {
 }
 
 test "a relink in the manifest's order reproduces the fresh link, with mixed alignments and duplicates" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3133,7 +3137,7 @@ test "a relink in the manifest's order reproduces the fresh link, with mixed ali
     defer gpa.free(fresh);
     // The input order matters to the layout, which is why both builds
     // link one order.
-    try std.testing.expect(!std.mem.eql(u8, ungrouped, fresh));
+    try testing.expect(!std.mem.eql(u8, ungrouped, fresh));
 
     // Grouped and deduplicated: no key twice, each owner's atoms adjacent.
     var keys: std.AutoHashMapUnmanaged(SymbolKey, void) = .empty;
@@ -3141,15 +3145,15 @@ test "a relink in the manifest's order reproduces the fresh link, with mixed ali
     var closed: std.AutoHashMapUnmanaged(Zcu.AnalUnit, void) = .empty;
     defer closed.deinit(gpa);
     for (atoms.items, owners.items, 0..) |a, o, i| {
-        try std.testing.expect(!(try keys.getOrPut(gpa, a.key)).found_existing);
+        try testing.expect(!(try keys.getOrPut(gpa, a.key)).found_existing);
         if (i > 0 and std.meta.eql(owners.items[i - 1], o)) continue;
         if (i > 0) if (owners.items[i - 1] == .unit) try closed.put(gpa, owners.items[i - 1].unit, {});
-        if (o == .unit) try std.testing.expect(!closed.contains(o.unit));
+        if (o == .unit) try testing.expect(!closed.contains(o.unit));
     }
 
     // Record as `Incremental.record` does, one node per owner, and relink
     // from the pack with the manifest's numbered symbols.
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var pack: cache.Pack = try .create(io, tmp.dir);
     defer pack.close(gpa, io);
@@ -3188,5 +3192,5 @@ test "a relink in the manifest's order reproduces the fresh link, with mixed ali
         .symbols = .{ .atoms = in.numbered, .targets = in.targets, .targets_tail = in.targets_tail, .entry = m.entry_symbol, .len = m.symbolLen() },
     });
     defer gpa.free(relinked);
-    try std.testing.expectEqualSlices(u8, fresh, relinked);
+    try testing.expectEqualSlices(u8, fresh, relinked);
 }

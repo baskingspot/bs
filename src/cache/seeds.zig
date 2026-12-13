@@ -27,6 +27,7 @@
 //! - without the old ZIR, every node of the input is a seed.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
 const Zir = frontend.Zir;
@@ -370,8 +371,8 @@ pub fn mapOldZirToNew(
             try new_zir.findTrackableFields(gpa, &new_contents, match_item.new_inst);
 
             // This isn't a `.declaration`, so we shouldn't see a function declaration.
-            std.debug.assert(old_contents.func_decl == null);
-            std.debug.assert(new_contents.func_decl == null);
+            assert(old_contents.func_decl == null);
+            assert(new_contents.func_decl == null);
 
             // We don't have any smart way of matching up these instructions, so we correlate them based on source order
             // in their respective arrays.

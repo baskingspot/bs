@@ -29,6 +29,8 @@
 //! 64-bit extended values that are truncated back.
 
 const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
 const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -52,7 +54,7 @@ const view = @import("../view.zig");
 const switch_br = @import("../switch_br.zig");
 const vector = @import("vector.zig");
 const atomic128 = @import("atomic128.zig");
-const print = @import("../../Ir/print.zig");
+const IrPrint = @import("../../Ir/print.zig");
 const int128 = @import("int128.zig");
 const Reg = Encoder.Reg;
 const Mem = Encoder.Mem;
@@ -340,11 +342,11 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
     const ip = &emit.zcu.ip;
     const func = ip.keyPayload(.func, ir.func);
     const gpa = emit.gpa;
-    const t0 = std.Io.Timestamp.now(emit.zcu.io, .awake);
+    const t0 = Io.Timestamp.now(emit.zcu.io, .awake);
     try emit.ssa.build(gpa, ir);
     const cover = emit.fuzz and instrumented(emit, ir);
     try emit.ssa.place(gpa, ir, ip, cover);
-    const t1 = std.Io.Timestamp.now(emit.zcu.io, .awake);
+    const t1 = Io.Timestamp.now(emit.zcu.io, .awake);
     var t2 = t1;
     defer {
         const s = &emit.codegen_stats;
@@ -417,7 +419,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
     // Also with inline assembly: its jumps and label addresses go
     // through the Encoder's labels, and it has no other relative operand.
     cg.e.shorten = true;
-    t2 = std.Io.Timestamp.now(emit.zcu.io, .awake);
+    t2 = Io.Timestamp.now(emit.zcu.io, .awake);
 
     // The prologue belongs to the declaration's line.
     try cg.e.line(0, 0);
@@ -919,7 +921,7 @@ pub fn argsInRegs(ip: *const InternPool, fn_ty: Index) bool {
 }
 
 test argsInRegs {
-    var ip: InternPool = try .init(std.testing.allocator, std.testing.io, 1);
+    var ip: InternPool = try .init(testing.allocator, testing.io, 1);
     defer ip.deinit();
     const big = try ip.get(.main, .{ .array_type = .{ .len = 3, .child = .u64_type } });
     const pair = try ip.get(.main, .{ .array_type = .{ .len = 2, .child = .u64_type } });
@@ -929,24 +931,24 @@ test argsInRegs {
         }
     };
     const ints: [7]Index = @splat(.u64_type);
-    try std.testing.expect(try T.fits(&ip, ints[0..6], .void_type, .auto));
-    try std.testing.expect(!try T.fits(&ip, ints[0..7], .void_type, .auto));
+    try testing.expect(try T.fits(&ip, ints[0..6], .void_type, .auto));
+    try testing.expect(!try T.fits(&ip, ints[0..7], .void_type, .auto));
     // A result in memory takes rdi.
-    try std.testing.expect(try T.fits(&ip, ints[0..5], big, .auto));
-    try std.testing.expect(!try T.fits(&ip, ints[0..6], big, .auto));
+    try testing.expect(try T.fits(&ip, ints[0..5], big, .auto));
+    try testing.expect(!try T.fits(&ip, ints[0..6], big, .auto));
     // Arguments without bits take no register; a pair needs two.
-    try std.testing.expect(try T.fits(&ip, &([_]Index{.void_type} ++ ints[0..6].*), .void_type, .auto));
-    try std.testing.expect(try T.fits(&ip, &([_]Index{pair} ++ ints[0..4].*), .void_type, .auto));
-    try std.testing.expect(!try T.fits(&ip, &(ints[0..5].* ++ [_]Index{pair}), .void_type, .auto));
+    try testing.expect(try T.fits(&ip, &([_]Index{.void_type} ++ ints[0..6].*), .void_type, .auto));
+    try testing.expect(try T.fits(&ip, &([_]Index{pair} ++ ints[0..4].*), .void_type, .auto));
+    try testing.expect(!try T.fits(&ip, &(ints[0..5].* ++ [_]Index{pair}), .void_type, .auto));
     // Floats take the 8 SSE registers, beside the 6 general ones; an
     // argument over 16 bytes is passed by reference, its pointer in a
     // general register or on the stack.
     const floats: [9]Index = @splat(.f64_type);
-    try std.testing.expect(try T.fits(&ip, &(floats[0..8].* ++ ints[0..6].*), .void_type, .auto));
-    try std.testing.expect(!try T.fits(&ip, floats[0..9], .void_type, .auto));
-    try std.testing.expect(try T.fits(&ip, &(ints[0..5].* ++ [_]Index{big}), .void_type, .auto));
-    try std.testing.expect(!try T.fits(&ip, &(ints[0..6].* ++ [_]Index{big}), .void_type, .auto));
-    try std.testing.expect(!try T.fits(&ip, &.{}, .void_type, .c));
+    try testing.expect(try T.fits(&ip, &(floats[0..8].* ++ ints[0..6].*), .void_type, .auto));
+    try testing.expect(!try T.fits(&ip, floats[0..9], .void_type, .auto));
+    try testing.expect(try T.fits(&ip, &(ints[0..5].* ++ [_]Index{big}), .void_type, .auto));
+    try testing.expect(!try T.fits(&ip, &(ints[0..6].* ++ [_]Index{big}), .void_type, .auto));
+    try testing.expect(!try T.fits(&ip, &.{}, .void_type, .c));
 }
 
 /// Where a by-reference argument's pointer comes from: a register
@@ -8905,8 +8907,8 @@ pub fn lowerValue(emit: *Emit, val: Index, out: []u8, relocs: *Atom.RelocList, b
 const FmtType = struct {
     ip: *const InternPool,
     ty: Index,
-    pub fn format(f: FmtType, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try print.printType(f.ip, f.ty, w);
+    pub fn format(f: FmtType, w: *Io.Writer) Io.Writer.Error!void {
+        try IrPrint.printType(f.ip, f.ty, w);
     }
 };
 

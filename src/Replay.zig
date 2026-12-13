@@ -12,6 +12,7 @@
 //! a whole new manifest from it as a full build does.
 
 const std = @import("std");
+const print = std.debug.print;
 const frontend = @import("frontend");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -21,7 +22,7 @@ const inline_ir = @import("codegen/inline.zig");
 const Manifest = cache.Manifest;
 const Pack = cache.Pack;
 const results = cache.results;
-const print = @import("Ir/print.zig");
+const IrPrint = @import("Ir/print.zig");
 const seeds = cache.seeds;
 const Hash = cache.Hash;
 const Frontend = @import("Frontend.zig");
@@ -543,10 +544,10 @@ pub fn destroy(r: *Replay) void {
 
 pub fn printStats(r: *const Replay) void {
     const s = r.stats;
-    std.debug.print("cache: replayed {d} units ({d} functions) from the last build; analyzed {d} again ({d} changed, {d} not decodable) and {d} new; {d} inputs changed, {d} seeds reach {d} of {d} nodes; setup {d:.2} ms\n", .{
+    print("cache: replayed {d} units ({d} functions) from the last build; analyzed {d} again ({d} changed, {d} not decodable) and {d} new; {d} inputs changed, {d} seeds reach {d} of {d} nodes; setup {d:.2} ms\n", .{
         s.loaded, s.loaded_funcs, s.red, s.red_changed, s.misses, s.new, s.changed_inputs, s.seeds, s.outdated, r.m.nodeCount(), @as(f64, @floatFromInt(s.setup_ns)) / 1e6,
     });
-    if (r.lazy) std.debug.print("cache: the walk reached {d} nodes ({d} without walking them); {d} are gone\n", .{ r.visited.count(), s.assumed, r.dead.count() });
+    if (r.lazy) print("cache: the walk reached {d} nodes ({d} without walking them); {d} are gone\n", .{ r.visited.count(), s.assumed, r.dead.count() });
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,9 +1099,9 @@ fn noteMiss(r: *Replay, unit: Zcu.AnalUnit, what: []const u8) void {
     var w: Io.Writer = .fixed(&buf);
     r.zcu.unitKey(unit, &w) catch {}; // ziglint-ignore: Z026 -- only names a unit in a message
     const dm = r.decoder.miss;
-    std.debug.print("cache replay: could not load {t} {s}: {s}", .{ unit, w.buffered(), what });
-    if (dm.reason != .none) std.debug.print(" (item {d}, {t}: {t})", .{ dm.id, dm.tag, dm.reason });
-    std.debug.print("\n", .{});
+    print("cache replay: could not load {t} {s}: {s}", .{ unit, w.buffered(), what });
+    if (dm.reason != .none) print(" (item {d}, {t}: {t})", .{ dm.id, dm.tag, dm.reason });
+    print("\n", .{});
     r.decoder.miss = .{};
 }
 
@@ -1647,7 +1648,7 @@ pub fn contributeNames(r: *Replay, zcu: *Zcu) !void {
     const Names = results.Names;
     const types = &r.type_names;
     const t0 = Io.Clock.awake.now(r.io);
-    defer if (r.timing) std.debug.print("cache: contributed type names of {d} types in {d:.2} ms\n", .{ types.count(), @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(r.io)).toNanoseconds())) / 1e6 });
+    defer if (r.timing) print("cache: contributed type names of {d} types in {d:.2} ms\n", .{ types.count(), @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(r.io)).toNanoseconds())) / 1e6 });
     // The types that matter: those this build has, and those whose
     // winning offer is in a node the build did not keep (its least
     // creator may have left). Most of the manifest's are neither.
@@ -1724,7 +1725,7 @@ pub fn contributeNames(r: *Replay, zcu: *Zcu) !void {
             if (ip.nameOf(ty).creator != e.won_creator) break :why "another creator";
             if (!fresh.contains(ty)) continue;
             aw.clearRetainingCapacity();
-            print.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
+            IrPrint.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
             if (!std.mem.eql(u8, aw.written(), won)) break :why "another template";
             continue;
         } else if (e.best) |b| why: {
@@ -1735,7 +1736,7 @@ pub fn contributeNames(r: *Replay, zcu: *Zcu) !void {
             if (b.won.len == 0) break :why "its least creator left";
             continue;
         } else continue;
-        if (r.timing and r.renamed.count() < 5) std.debug.print("cache: a type's name may have changed: {s} ({s})\n", .{ e.won orelse "?", why });
+        if (r.timing and r.renamed.count() < 5) print("cache: a type's name may have changed: {s} ({s})\n", .{ e.won orelse "?", why });
         try r.renamed.put(gpa, h, {});
     }
     if (r.renamed.count() == 0) return;
@@ -1762,7 +1763,7 @@ fn checkNameReads(r: *Replay, zcu: *Zcu) !void {
                 }
                 continue;
             };
-            const name = try print.typeAlloc(ip, ty, r.gpa);
+            const name = try IrPrint.typeAlloc(ip, ty, r.gpa);
             defer r.gpa.free(name);
             if (!std.mem.eql(u8, name, rd.name)) return r.fullBuild("a name that a kept unit read changed");
         }
@@ -1787,7 +1788,7 @@ pub fn finalTypeName(r: *Replay, ty: InternPool.Hash) !?[]const u8 {
     const ip = &r.zcu.ip;
     if (try ip.indexOfHash(ty)) |index| {
         var aw: Io.Writer.Allocating = .init(r.zcu.arena.allocator());
-        print.writeTypeName(ip, index, &aw.writer, .render) catch return error.OutOfMemory;
+        IrPrint.writeTypeName(ip, index, &aw.writer, .render) catch return error.OutOfMemory;
         return aw.written();
     }
     return r.finalName(ty);
@@ -1808,7 +1809,7 @@ pub fn wonName(r: *Replay, o: results.Names.Offer) ![]const u8 {
     if (try ip.indexOfHash(o.ty)) |ty| {
         if (ip.nameOf(ty).creator != o.creator) return "";
         var aw: Io.Writer.Allocating = .init(r.zcu.arena.allocator());
-        print.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
+        IrPrint.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
         return aw.written();
     }
     if (!r.type_names.contains(o.ty)) try r.collectOffers(&.{o.ty});
@@ -1838,7 +1839,7 @@ pub fn finalName(r: *Replay, ty: InternPool.Hash) !?[]const u8 {
         w.writeAll(best.bytes[from..at]) catch return error.OutOfMemory;
         from = at;
         if (try ip.indexOfHash(hole_hash)) |hole_ty| {
-            print.writeTypeName(ip, hole_ty, w, .render) catch return error.OutOfMemory;
+            IrPrint.writeTypeName(ip, hole_ty, w, .render) catch return error.OutOfMemory;
         } else {
             const name = try r.finalName(hole_hash) orelse {
                 r.type_names.getPtr(ty).?.rendering = false;
@@ -1925,7 +1926,7 @@ pub fn keeps(r: *const Replay, i: u32) bool {
 /// A build in which a kept unit read a name that changed builds again in
 /// full (main).
 fn fullBuild(r: *const Replay, why: []const u8) error{NamesFullBuild} {
-    if (r.timing) std.debug.print("cache: building again in full: {s}\n", .{why});
+    if (r.timing) print("cache: building again in full: {s}\n", .{why});
     return error.NamesFullBuild;
 }
 

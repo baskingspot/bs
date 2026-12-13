@@ -9,7 +9,9 @@
 //! ```
 
 const std = @import("std");
-const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Writer = Io.Writer;
 const InternPool = @import("../InternPool.zig");
 const Ir = @import("../Ir.zig");
 const Type = @import("../Type.zig");
@@ -311,7 +313,7 @@ pub const TemplateBuilder = struct {
     aw: Writer.Allocating,
     holes: std.ArrayList(InternPool.Template.Hole) = .empty,
 
-    pub fn init(gpa: std.mem.Allocator) TemplateBuilder {
+    pub fn init(gpa: Allocator) TemplateBuilder {
         return .{ .aw = .init(gpa) };
     }
 
@@ -364,7 +366,7 @@ pub fn writeNavName(ip: *const InternPool, nav: InternPool.NavIndex, w: *Writer,
 }
 
 /// `writeNavName` into `gpa` memory.
-pub fn navNameAlloc(ip: *const InternPool, nav: InternPool.NavIndex, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+pub fn navNameAlloc(ip: *const InternPool, nav: InternPool.NavIndex, gpa: Allocator) error{OutOfMemory}![]u8 {
     var aw: Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
     writeNavName(ip, nav, &aw.writer, .render) catch return error.OutOfMemory;
@@ -372,7 +374,7 @@ pub fn navNameAlloc(ip: *const InternPool, nav: InternPool.NavIndex, gpa: std.me
 }
 
 /// `printType` into `gpa` memory.
-pub fn typeAlloc(ip: *const InternPool, ty: InternPool.Index, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+pub fn typeAlloc(ip: *const InternPool, ty: InternPool.Index, gpa: Allocator) error{OutOfMemory}![]u8 {
     var aw: Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
     printType(ip, ty, &aw.writer) catch return error.OutOfMemory;

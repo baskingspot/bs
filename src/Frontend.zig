@@ -17,6 +17,8 @@
 //! which thread lowered what.
 
 const std = @import("std");
+const testing = std.testing;
+const print = std.debug.print;
 const frontend = @import("frontend");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -2236,7 +2238,7 @@ pub fn printStats(fe: *const Frontend) void {
             return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
         }
     }.f;
-    std.debug.print("frontend: {d:.2} ms (open caches {d:.2}, load {d:.2}, of which finish {d:.2}), " ++
+    print("frontend: {d:.2} ms (open caches {d:.2}, load {d:.2}, of which finish {d:.2}), " ++
         "{d} files: {d} stat hits, {d} content hits, {d} lowered; {d} unused guesses; {d} threads\n", .{
         ms(s.open_ns + s.load_ns), ms(s.open_ns), ms(s.load_ns),  ms(s.finish_ns),
         s.files,                   s.stat_hits,   s.content_hits, s.lowered,
@@ -2245,9 +2247,9 @@ pub fn printStats(fe: *const Frontend) void {
 }
 
 test "loads a file and its imports" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "main.zig", .data = "const a = @import(\"a.zig\");\npub fn main() void { a.f(); }\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "pub fn f() void {}\n" });
@@ -2258,30 +2260,30 @@ test "loads a file and its imports" {
     defer fe.deinit();
     var errors: std.zig.ErrorBundle.Wip = try .init(gpa);
     defer errors.deinit();
-    try std.testing.expect(try fe.loadAll(&errors));
-    try std.testing.expectEqual(2, fe.files.items.len);
-    try std.testing.expectEqualStrings("a.zig", fe.file(@fromBackingInt(@intCast(1))).sub_path);
+    try testing.expect(try fe.loadAll(&errors));
+    try testing.expectEqual(2, fe.files.items.len);
+    try testing.expectEqualStrings("a.zig", fe.file(@fromBackingInt(@intCast(1))).sub_path);
 
     // On demand: b.zig and c.zig are new, a.zig is reused.
     try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "const a = @import(\"a.zig\");\nconst c = @import(\"c.zig\");\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "c.zig", .data = "pub const x = 1;\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "d.zig", .data = "fn f() void { var x: u32 = 1; }\n" });
     const b = (try fe.loadFile(.root, "b.zig")).?;
-    try std.testing.expectEqual(2, @backingInt(b));
-    try std.testing.expectEqual(4, fe.files.items.len);
-    try std.testing.expectEqualStrings("c.zig", fe.file(@fromBackingInt(@intCast(3))).sub_path);
-    try std.testing.expectEqual(b, (try fe.loadFile(.root, "b.zig")).?);
-    try std.testing.expectEqual(null, try fe.loadFile(.root, "missing.zig"));
-    try std.testing.expectEqual(4, fe.files.items.len);
-    try std.testing.expectError(error.AstGenFailed, fe.loadFile(.root, "d.zig"));
-    try std.testing.expectEqual(1, fe.late_errors.items.len);
-    try std.testing.expectEqual(1, fe.late_errors.items[0].errorMessageCount());
+    try testing.expectEqual(2, @backingInt(b));
+    try testing.expectEqual(4, fe.files.items.len);
+    try testing.expectEqualStrings("c.zig", fe.file(@fromBackingInt(@intCast(3))).sub_path);
+    try testing.expectEqual(b, (try fe.loadFile(.root, "b.zig")).?);
+    try testing.expectEqual(null, try fe.loadFile(.root, "missing.zig"));
+    try testing.expectEqual(4, fe.files.items.len);
+    try testing.expectError(error.AstGenFailed, fe.loadFile(.root, "d.zig"));
+    try testing.expectEqual(1, fe.late_errors.items.len);
+    try testing.expectEqual(1, fe.late_errors.items[0].errorMessageCount());
 }
 
 test "reuses cached ZIR, drops stale guessed imports, and reports errors in cached files" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const old: Io.File.SetTimestamp = .{ .new = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s) };
     try tmp.dir.writeFile(io, .{ .sub_path = "main.zig", .data = "const a = @import(\"a.zig\");\npub fn main() void { a.f(); }\n" });
@@ -2330,21 +2332,21 @@ test "reuses cached ZIR, drops stale guessed imports, and reports errors in cach
     var cold: Run = undefined;
     try cold.init(root, cache);
     defer cold.deinit();
-    try std.testing.expectEqual(3, cold.fe.stats.lowered);
+    try testing.expectEqual(3, cold.fe.stats.lowered);
 
     var warm: Run = undefined;
     try warm.init(root, cache);
     defer warm.deinit();
-    try std.testing.expectEqual(3, warm.fe.stats.stat_hits);
+    try testing.expectEqual(3, warm.fe.stats.stat_hits);
     for (0..cold.fe.files.items.len) |fi| {
         const c = cold.fe.file(@fromBackingInt(@intCast(fi)));
         // A stat hit maps its ZIR on first use.
-        try std.testing.expect(!warm.fe.files.items[fi].zir_ready.load(.monotonic));
+        try testing.expect(!warm.fe.files.items[fi].zir_ready.load(.monotonic));
         const w = warm.fe.file(@fromBackingInt(@intCast(fi)));
-        try std.testing.expectEqualStrings(c.sub_path, w.sub_path);
-        try std.testing.expectEqualSlices(u8, @ptrCast(c.zir.instructions.items(.tag)), @ptrCast(w.zir.instructions.items(.tag)));
-        try std.testing.expectEqualSlices(u32, c.zir.extra, w.zir.extra);
-        try std.testing.expectEqualSlices(u8, c.zir.string_bytes, w.zir.string_bytes);
+        try testing.expectEqualStrings(c.sub_path, w.sub_path);
+        try testing.expectEqualSlices(u8, @ptrCast(c.zir.instructions.items(.tag)), @ptrCast(w.zir.instructions.items(.tag)));
+        try testing.expectEqualSlices(u32, c.zir.extra, w.zir.extra);
+        try testing.expectEqualSlices(u8, c.zir.string_bytes, w.zir.string_bytes);
     }
 
     // ZIR that the cache's maintenance deleted after the frontend found its
@@ -2353,16 +2355,16 @@ test "reuses cached ZIR, drops stale guessed imports, and reports errors in cach
         var gone: Run = undefined;
         try gone.init(root, cache);
         defer gone.deinit();
-        try std.testing.expectEqual(3, gone.fe.stats.stat_hits);
+        try testing.expectEqual(3, gone.fe.stats.stat_hits);
         const g = &gone.fe.files.items[1];
         var name_buf: [128]u8 = undefined;
         const blob = try std.mem.print(&name_buf, "{s}/bs/zir/{s}", .{ cache, &std.fmt.bytesToHex(g.content_hash, .lower) });
         try Io.Dir.cwd().deleteFile(io, blob);
         const c = cold.fe.file(@fromBackingInt(1));
         const w = gone.fe.file(@fromBackingInt(1));
-        try std.testing.expect(w.mapping == null);
-        try std.testing.expectEqualSlices(u32, c.zir.extra, w.zir.extra);
-        try std.testing.expectEqualSlices(u8, c.zir.string_bytes, w.zir.string_bytes);
+        try testing.expect(w.mapping == null);
+        try testing.expectEqualSlices(u32, c.zir.extra, w.zir.extra);
+        try testing.expectEqualSlices(u8, c.zir.string_bytes, w.zir.string_bytes);
         _ = try Io.Dir.cwd().statFile(io, blob, .{});
     }
 
@@ -2375,26 +2377,26 @@ test "reuses cached ZIR, drops stale guessed imports, and reports errors in cach
     var edited: Run = undefined;
     try edited.init(root, cache);
     defer edited.deinit();
-    try std.testing.expectEqual(1, edited.fe.stats.stat_hits);
-    try std.testing.expectEqual(1, edited.fe.stats.lowered);
-    try std.testing.expectEqual(1, edited.fe.stats.guessed);
-    try std.testing.expectEqual(2, edited.fe.files.items.len);
+    try testing.expectEqual(1, edited.fe.stats.stat_hits);
+    try testing.expectEqual(1, edited.fe.stats.lowered);
+    try testing.expectEqual(1, edited.fe.stats.guessed);
+    try testing.expectEqual(2, edited.fe.files.items.len);
     const edit_errors = try edited.errorCount();
-    try std.testing.expect(edit_errors > 0);
+    try testing.expect(edit_errors > 0);
 
     var again: Run = undefined;
     try again.init(root, cache);
     defer again.deinit();
-    try std.testing.expectEqual(0, again.fe.stats.lowered);
-    try std.testing.expectEqual(0, again.fe.stats.guessed);
-    try std.testing.expectEqual(edit_errors, try again.errorCount());
+    try testing.expectEqual(0, again.fe.stats.lowered);
+    try testing.expectEqual(0, again.fe.stats.guessed);
+    try testing.expectEqual(edit_errors, try again.errorCount());
 }
 
 test "drops the ZIR of edited sources once no build maps it" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const t = std.testing;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const old: Io.File.SetTimestamp = .{ .new = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s) };
     const sources = [_][]const u8{ "pub const x = 1;\n", "pub const x = 2;\n", "pub const x = 3;\n" };

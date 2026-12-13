@@ -31,6 +31,8 @@
 //!   object have symbols but no lines.
 
 const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
 const macho = std.macho;
 const Allocator = std.mem.Allocator;
 const Atom = @import("Atom.zig");
@@ -54,7 +56,7 @@ pub const Options = struct {
 pub const Error = error{ OutOfMemory, UndefinedSymbol, UnsupportedRelocation, RelocationOverflow };
 
 /// Writes the object of `atoms` to `sub_path` in `dir`.
-pub fn link(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
+pub fn link(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
     const bytes = try emit(gpa, atoms, options);
     defer gpa.free(bytes);
     try dir.writeFile(io, .{ .sub_path = sub_path, .data = bytes });
@@ -527,8 +529,8 @@ const Writer = struct {
 };
 
 test "an object and a Darwin archive of it read back with MachOInput" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const MachOInput = @import("MachOInput.zig");
     const Archive = @import("Archive.zig");
     const entry: SymbolKey = .fromName("entry");
@@ -558,7 +560,7 @@ test "an object and a Darwin archive of it read back with MachOInput" {
     });
     defer gpa.free(obj);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     // A second member's hidden (private external) function, which the
     // index names too, as upstream's and ranlib's do.
@@ -588,15 +590,15 @@ test "an object and a Darwin archive of it read back with MachOInput" {
         }
     };
     // The index names the member's three definitions, not the import.
-    try std.testing.expectEqual(0, try in.pull(&.{"entry"}, Ctx{}));
-    try std.testing.expectEqualStrings("lib.a(an_object_with_a_long_name.o)", in.objects.items[0].path);
+    try testing.expectEqual(0, try in.pull(&.{"entry"}, Ctx{}));
+    try testing.expectEqualStrings("lib.a(an_object_with_a_long_name.o)", in.objects.items[0].path);
     _ = try in.pull(&.{"hidden"}, Ctx{});
-    try std.testing.expectEqual(2, in.objects.items.len);
-    try std.testing.expectEqualStrings("lib.a(hidden.o)", in.objects.items[1].path);
+    try testing.expectEqual(2, in.objects.items.len);
+    try testing.expectEqualStrings("lib.a(hidden.o)", in.objects.items[1].path);
     const c = try in.convert(Ctx{});
-    try std.testing.expectEqual(0, in.errors.items.len);
+    try testing.expectEqual(0, in.errors.items.len);
     const text = (try in.lookup("entry")).?;
-    try std.testing.expectEqual(0, text.offset);
+    try testing.expectEqual(0, text.offset);
     const data = (try in.lookup("ptr")).?;
     const thread_local = (try in.lookup("tl")).?;
     var seen: usize = 0;
@@ -605,12 +607,12 @@ test "an object and a Darwin archive of it read back with MachOInput" {
             seen += 1;
             // The value is written in place; helper is a local 24 bytes
             // into the same section.
-            try std.testing.expectEqual(0x52800000 | 7 << 5, std.mem.readInt(u32, a.bytes[4..8], .little));
+            try testing.expectEqual(0x52800000 | 7 << 5, std.mem.readInt(u32, a.bytes[4..8], .little));
             const Got = struct { offset: u32, kind: Atom.Reloc.Kind, target: SymbolKey, addend: i32 };
             var got: [5]Got = undefined;
-            try std.testing.expectEqual(5, a.relocs.len);
+            try testing.expectEqual(5, a.relocs.len);
             for (a.relocs, &got) |r, *g| g.* = .{ .offset = r.offset, .kind = r.info.kind, .target = a.targets[r.info.target], .addend = r.addend };
-            try std.testing.expectEqualSlices(Got, &.{
+            try testing.expectEqualSlices(Got, &.{
                 .{ .offset = 0, .kind = .aarch64_branch26, .target = text.key, .addend = 24 },
                 .{ .offset = 8, .kind = .aarch64_got_load_page21, .target = ext, .addend = 0 },
                 .{ .offset = 12, .kind = .aarch64_got_load_pageoff12, .target = ext, .addend = 0 },
@@ -619,11 +621,11 @@ test "an object and a Darwin archive of it read back with MachOInput" {
             }, &got);
         } else if (a.key == data.key) {
             seen += 1;
-            try std.testing.expectEqual(1, a.relocs.len);
-            try std.testing.expectEqual(.aarch64_abs64, a.relocs[0].info.kind);
-            try std.testing.expectEqual(text.key, a.targets[a.relocs[0].info.target]);
-            try std.testing.expectEqual(8, a.relocs[0].addend);
+            try testing.expectEqual(1, a.relocs.len);
+            try testing.expectEqual(.aarch64_abs64, a.relocs[0].info.kind);
+            try testing.expectEqual(text.key, a.targets[a.relocs[0].info.target]);
+            try testing.expectEqual(8, a.relocs[0].addend);
         }
     }
-    try std.testing.expectEqual(2, seen);
+    try testing.expectEqual(2, seen);
 }

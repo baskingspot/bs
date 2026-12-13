@@ -7,6 +7,7 @@
 //! is the synchronization point once function bodies run in parallel.
 
 const std = @import("std");
+const print = std.debug.print;
 const frontend = @import("frontend");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -24,7 +25,7 @@ const Replay = @import("Replay.zig");
 const Sema = @import("Sema.zig");
 const Type = @import("Type.zig");
 const diag = @import("diag.zig");
-const print = @import("Ir/print.zig");
+const IrPrint = @import("Ir/print.zig");
 const Incremental = @import("Incremental.zig");
 const cpu_mod = @import("cpu.zig");
 const Linter = @import("lint/Linter.zig");
@@ -948,7 +949,7 @@ fn argumentOrigin(zcu: *const Zcu, arena: Allocator, paths: diag.Paths, e: Error
             count += 1;
         } else if (ip.keyAs(.tuple_type, p)) |t| for (t.types, 0..) |ft, j| {
             if (ip.keyTag(ft) != .error_union_type and ip.keyTag(ft) != .opt_type) continue;
-            const quoted = try arena.print("'{s}'", .{try print.typeAlloc(ip, ft, arena)});
+            const quoted = try arena.print("'{s}'", .{try IrPrint.typeAlloc(ip, ft, arena)});
             if (std.mem.find(u8, e.msg, quoted) == null) continue;
             found = .{ .param = i, .field = j, .ty = ft };
             count += 1;
@@ -1059,7 +1060,7 @@ fn unitName(zcu: *const Zcu, arena: Allocator, unit: AnalUnit) ![]const u8 {
     return switch (unit) {
         .nav_val => |nav| ip.stringSlice(ip.getNav(nav).name),
         .func => |func| ip.stringSlice(ip.getNav(ip.keyPayload(.func, func).owner_nav).name),
-        .type_layout, .struct_defaults => |ty| if (ip.containerType(ty) == null) "type" else try print.typeAlloc(ip, ty, arena),
+        .type_layout, .struct_defaults => |ty| if (ip.containerType(ty) == null) "type" else try IrPrint.typeAlloc(ip, ty, arena),
         .comptime_decl => "comptime",
     };
 }
@@ -1206,7 +1207,7 @@ pub fn createContainerType(
         if (d.kind != .unnamed_test and zcu.test_filters.len > 0) {
             var aw: Io.Writer.Allocating = .init(zcu.gpa);
             defer aw.deinit();
-            print.writeNavName(ip, nav, &aw.writer, .read) catch return error.OutOfMemory;
+            IrPrint.writeNavName(ip, nav, &aw.writer, .read) catch return error.OutOfMemory;
             const decl_fqn = aw.written();
             for (zcu.test_filters) |filter| {
                 if (std.mem.find(u8, decl_fqn, filter) != null) break;
@@ -1332,7 +1333,7 @@ pub fn offerName(zcu: *Zcu, ty: InternPool.Index, name: NameCandidate) !void {
 fn nameAlloc(ip: *const InternPool, ty: InternPool.Index, gpa: Allocator) ![]u8 {
     var aw: Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
-    print.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
+    IrPrint.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
     return aw.toOwnedSlice();
 }
 
@@ -1359,7 +1360,7 @@ pub fn finalizeNames(zcu: *Zcu, pin_arena: Allocator) !?*const NamePins {
     for (0..ip.locals.len) |local| for (ip.localNames(local)) |name| {
         if (name.ty == .none) continue;
         aw.clearRetainingCapacity();
-        print.writeTypeName(ip, name.ty, &aw.writer, .render) catch return error.OutOfMemory;
+        IrPrint.writeTypeName(ip, name.ty, &aw.writer, .render) catch return error.OutOfMemory;
         try pins.put(pin_arena, ip.stableHash(name.ty), try pin_arena.dupe(u8, aw.written()));
     };
     return pins;
@@ -1494,15 +1495,15 @@ pub fn printUnitTiming(zcu: *Zcu) void {
         k[0] += 1;
         k[1] += v;
     }
-    std.debug.print("unit timing: {d} units, {d:.1} ms", .{ t.ns.count(), @as(f64, @floatFromInt(total)) / 1e6 });
+    print("unit timing: {d} units, {d:.1} ms", .{ t.ns.count(), @as(f64, @floatFromInt(total)) / 1e6 });
     var it = by_kind.iterator();
-    while (it.next()) |k| std.debug.print("; {s} {d}: {d:.1} ms", .{ @tagName(k.key), k.value[0], @as(f64, @floatFromInt(k.value[1])) / 1e6 });
-    std.debug.print("\n", .{});
+    while (it.next()) |k| print("; {s} {d}: {d:.1} ms", .{ @tagName(k.key), k.value[0], @as(f64, @floatFromInt(k.value[1])) / 1e6 });
+    print("\n", .{});
     for (t.ns.keys()[0..@min(t.top, t.ns.count())], t.ns.values()[0..@min(t.top, t.ns.count())]) |unit, ns| {
         var buf: [256]u8 = undefined;
         var w: Io.Writer = .fixed(&buf);
         zcu.unitKey(unit, &w) catch {}; // ziglint-ignore: Z026 -- only names a unit in a message
-        std.debug.print("{d:>9.2} ms  {s} {s}\n", .{ @as(f64, @floatFromInt(ns)) / 1e6, @tagName(unit), w.buffered() });
+        print("{d:>9.2} ms  {s} {s}\n", .{ @as(f64, @floatFromInt(ns)) / 1e6, @tagName(unit), w.buffered() });
     }
 }
 

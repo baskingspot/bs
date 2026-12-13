@@ -9,6 +9,8 @@
 //! Copyright (c) Zig contributors. MIT licensed (see LICENSE-ZIG).
 
 const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const Version = std.SemanticVersion;
 const Glibc = @This();
@@ -51,7 +53,7 @@ pub fn interp(arch: Arch) []const u8 {
 }
 
 fn soname(arch: Arch, lib: u8) []const u8 {
-    if (lib == lib_ld) return std.Io.Dir.path.basename(interp(arch));
+    if (lib == lib_ld) return Io.Dir.path.basename(interp(arch));
     return libs[lib].soname;
 }
 
@@ -386,12 +388,12 @@ const Reader = struct {
 };
 
 test load {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const build_options = @import("build_options");
-    const path = try std.Io.Dir.path.join(gpa, &.{ build_options.zig_lib_dir, abilists_path });
+    const path = try Io.Dir.path.join(gpa, &.{ build_options.zig_lib_dir, abilists_path });
     defer gpa.free(path);
-    const contents = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    const contents = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
     defer gpa.free(contents);
 
     // As upstream's stubs bind them (readelf -V of `zig build-exe -lc
@@ -405,8 +407,8 @@ test load {
     const expect = struct {
         fn f(g: *const Glibc, a: Allocator, name: []const u8, lib: []const u8, version: []const u8) !void {
             const s = g.get(name) orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqualStrings(lib, soname(g.arch, s.lib));
-            try std.testing.expectEqualStrings(version, try g.versionName(a, s.version));
+            try testing.expectEqualStrings(lib, soname(g.arch, s.lib));
+            try testing.expectEqualStrings(version, try g.versionName(a, s.version));
         }
     }.f;
     // memcpy has 2.2.5 and 2.14; the default is the newest.
@@ -420,17 +422,17 @@ test load {
     try expect(&g236, fba.allocator(), "__tls_get_addr", "ld-linux-x86-64.so.2", "GLIBC_2.3");
     try expect(&g236, fba.allocator(), "sin", "libm.so.6", "GLIBC_2.2.5");
     const environ = g236.get("environ").?;
-    try std.testing.expect(environ.object and environ.size == 8);
-    try std.testing.expectEqual(null, g236.get("not_a_glibc_symbol"));
+    try testing.expect(environ.object and environ.size == 8);
+    try testing.expectEqual(null, g236.get("not_a_glibc_symbol"));
     // Added in 2.32.
-    try std.testing.expect(g231.get("pthread_attr_setsigmask_np") == null);
-    try std.testing.expect(g236.get("pthread_attr_setsigmask_np") != null);
+    try testing.expect(g231.get("pthread_attr_setsigmask_np") == null);
+    try testing.expect(g236.get("pthread_attr_setsigmask_np") != null);
     // Newer than abilists' newest: that one, as upstream.
     var g99 = try load(gpa, contents, .{ .major = 2, .minor = 99, .patch = 0 }, .x86_64);
     defer g99.deinit();
-    try std.testing.expect(g99.newest().order(.{ .major = 2, .minor = 99, .patch = 0 }) == .lt);
+    try testing.expect(g99.newest().order(.{ .major = 2, .minor = 99, .patch = 0 }) == .lt);
     try expect(&g99, fba.allocator(), "__libc_start_main", "libc.so.6", "GLIBC_2.34");
-    try std.testing.expectError(error.UnsupportedVersion, load(gpa, contents, .{ .major = 2, .minor = 0, .patch = 5 }, .x86_64));
+    try testing.expectError(error.UnsupportedVersion, load(gpa, contents, .{ .major = 2, .minor = 0, .patch = 5 }, .x86_64));
     // aarch64's start at 2.17 (readelf -V of `zig build-exe -lc -target
     // aarch64-linux-gnu`), and its loader is ld-linux-aarch64.so.1.
     var a231 = try load(gpa, contents, .{ .major = 2, .minor = 31, .patch = 0 }, .aarch64);
@@ -450,20 +452,20 @@ test load {
     const lib_b: ElfShared = .{ .path = "libb.so", .soname = "libb.so", .undefs = &.{.{ .name = "cos", .weak = false }} };
     var imports = [_]ElfObject.Import{.{ .key = .fromName("a"), .name = "a" }};
     const opts = try g236.dynamicOptions(arena, &imports, &.{}, &.{}, &.{ lib_a, lib_b }, true, false);
-    try std.testing.expectEqual(3, opts.needed.len);
-    for (opts.needed, [_][]const u8{ "liba.so", "libc.so.6", "ld-linux-x86-64.so.2" }) |got, want| try std.testing.expectEqualStrings(want, got);
+    try testing.expectEqual(3, opts.needed.len);
+    for (opts.needed, [_][]const u8{ "liba.so", "libc.so.6", "ld-linux-x86-64.so.2" }) |got, want| try testing.expectEqualStrings(want, got);
     // Upstream's own linker, for a program with Zig code, needs libm,
     // libc and ld-linux-x86-64.so.2 always, before the given libraries,
     // and the imports name those places.
     var imports2 = [_]ElfObject.Import{ .{ .key = .fromName("a"), .name = "a" }, .{ .key = .fromName("puts"), .name = "puts" }, .{ .key = .fromName("stderr"), .name = "stderr" } };
     const own = try g236.dynamicOptions(arena, &imports2, &.{}, &.{}, &.{ lib_a, lib_b }, false, false);
-    try std.testing.expectEqual(4, own.needed.len);
-    for (own.needed, [_][]const u8{ "libm.so.6", "libc.so.6", "ld-linux-x86-64.so.2", "liba.so" }) |got, want| try std.testing.expectEqualStrings(want, got);
-    try std.testing.expectEqual(3, own.imports[0].library);
-    try std.testing.expectEqual(1, own.imports[1].library);
+    try testing.expectEqual(4, own.needed.len);
+    for (own.needed, [_][]const u8{ "libm.so.6", "libc.so.6", "ld-linux-x86-64.so.2", "liba.so" }) |got, want| try testing.expectEqualStrings(want, got);
+    try testing.expectEqual(3, own.imports[0].library);
+    try testing.expectEqual(1, own.imports[1].library);
     // An import is a function (STT_FUNC) or data (STT_OBJECT) where its
     // library's symbol is: glibc's puts and stderr are; liba.so's `a` is
     // neither.
-    try std.testing.expect(!own.imports[0].func and own.imports[1].func and !own.imports[2].func);
-    try std.testing.expect(!own.imports[0].object and !own.imports[1].object and own.imports[2].object);
+    try testing.expect(!own.imports[0].func and own.imports[1].func and !own.imports[2].func);
+    try testing.expect(!own.imports[0].object and !own.imports[1].object and own.imports[2].object);
 }

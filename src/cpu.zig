@@ -7,6 +7,8 @@
 //! upstream supports more").
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const builtin = @import("builtin");
 const Cpu = std.Target.Cpu;
 const x86 = std.Target.x86;
@@ -39,7 +41,7 @@ pub const Resolved = struct {
 /// only the instructions `isa` lists, which every such CPU has.
 /// `native` is the host's CPU, clamped (`clamp`). Features no CPU model
 /// has are refused.
-pub fn resolve(arena: std.mem.Allocator, io: std.Io, text: []const u8) Resolved {
+pub fn resolve(arena: Allocator, io: std.Io, text: []const u8) Resolved {
     const query = std.Target.Query.parse(.{ .arch_os_abi = "x86_64-linux", .cpu_features = text }) catch |err|
         return .{ .cpu = baseline, .refused = arena.print("invalid CPU '{s}' ('-mcpu'): {t}", .{ text, err }) catch "out of memory" };
     const target = std.zig.system.resolveTargetQuery(io, query) catch |err|
@@ -83,7 +85,7 @@ pub fn clamp(host: Cpu) Cpu {
 
 /// The CPU as cache keys name it: empty for the target's default CPU
 /// (`default`), else its model and features.
-pub fn cacheName(arena: std.mem.Allocator, cpu: Cpu, default: Cpu) ![]const u8 {
+pub fn cacheName(arena: Allocator, cpu: Cpu, default: Cpu) ![]const u8 {
     if (cpu.model == default.model and cpu.features.eql(default.features)) return "";
     var s: std.ArrayList(u8) = .empty;
     try s.print(arena, "@{s}", .{cpu.model.name});
@@ -143,7 +145,7 @@ pub fn nativeAarch64(io: std.Io) ?Cpu {
 /// clamped, or the target's default on a host of another architecture
 /// (whose CPU upstream would put in an aarch64 builtin); a model or
 /// features as upstream resolves them, SVE and SME included.
-pub fn resolveAarch64(arena: std.mem.Allocator, io: std.Io, text: []const u8, macos: bool) Resolved {
+pub fn resolveAarch64(arena: Allocator, io: std.Io, text: []const u8, macos: bool) Resolved {
     const default = targetDefault(.aarch64, macos);
     if (std.mem.eql(u8, text, "native")) return .{ .cpu = nativeAarch64(io) orelse default };
     const query = std.Target.Query.parse(.{ .arch_os_abi = if (macos) "aarch64-macos" else "aarch64-linux", .cpu_features = text }) catch |err|
@@ -154,28 +156,28 @@ pub fn resolveAarch64(arena: std.mem.Allocator, io: std.Io, text: []const u8, ma
 }
 
 test resolve {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = std.testing.io;
-    try std.testing.expect(resolve(arena, io, "baseline").cpu.model == baseline.model);
+    const io = testing.io;
+    try testing.expect(resolve(arena, io, "baseline").cpu.model == baseline.model);
     // Models and features up to x86-64-v2, with their tuning features.
     for ([_][]const u8{ "x86_64_v2", "nehalem", "penryn", "baseline+sse4_1", "x86_64+popcnt-sse3", "westmere", "x86_64_v2+aes+pclmul", "x86_64_v2+lzcnt+movbe+prfchw+rdrnd+rdseed+clflushopt+rdpid" }) |ok| {
-        try std.testing.expectEqual(null, resolve(arena, io, ok).refused);
+        try testing.expectEqual(null, resolve(arena, io, ok).refused);
     }
-    try std.testing.expect(resolve(arena, io, "nehalem").cpu.has(.x86, .sse4_2));
+    try testing.expect(resolve(arena, io, "nehalem").cpu.has(.x86, .sse4_2));
     // Models and features past v2 are upstream's CPU: a kernel object
     // built for x86_64_v3 sees AVX2 in `builtin.cpu`.
     for ([_][]const u8{ "x86_64_v3", "x86_64_v4", "haswell", "sapphirerapids", "znver5", "x86_64_v2+avx", "x86_64_v2+sha" }) |ok| {
-        try std.testing.expectEqual(null, resolve(arena, io, ok).refused);
+        try testing.expectEqual(null, resolve(arena, io, ok).refused);
     }
     const v3 = resolve(arena, io, "x86_64_v3").cpu;
-    try std.testing.expect(v3.model == &x86.cpu.x86_64_v3 and v3.has(.x86, .avx2) and v3.has(.x86, .fma) and !v3.has(.x86, .avx512f));
-    try std.testing.expect(resolve(arena, io, "znver4").cpu.has(.x86, .avx512bw));
+    try testing.expect(v3.model == &x86.cpu.x86_64_v3 and v3.has(.x86, .avx2) and v3.has(.x86, .fma) and !v3.has(.x86, .avx512f));
+    try testing.expect(resolve(arena, io, "znver4").cpu.has(.x86, .avx512bw));
     // Features that change code generation, which no CPU model has.
-    try std.testing.expectEqualStrings("bs does not generate code with x86_64 CPU features that change code generation rather than add instructions; '-mcpu x86_64_v3+soft_float' enables soft_float; build this step with upstream zig", resolve(arena, io, "x86_64_v3+soft_float").refused.?);
-    try std.testing.expect(std.mem.find(u8, resolve(arena, io, "x86_64+seses").refused.?, "lvi_cfi, seses") != null);
-    try std.testing.expect(resolve(arena, io, "nosuchcpu").refused != null);
+    try testing.expectEqualStrings("bs does not generate code with x86_64 CPU features that change code generation rather than add instructions; '-mcpu x86_64_v3+soft_float' enables soft_float; build this step with upstream zig", resolve(arena, io, "x86_64_v3+soft_float").refused.?);
+    try testing.expect(std.mem.find(u8, resolve(arena, io, "x86_64+seses").refused.?, "lvi_cfi, seses") != null);
+    try testing.expect(resolve(arena, io, "nosuchcpu").refused != null);
 }
 
 test clamp {
@@ -183,41 +185,41 @@ test clamp {
     var host = x86.cpu.haswell.toCpu(.x86_64);
     host.features.addFeature(@backingInt(x86.Feature.aes));
     const haswell = clamp(host);
-    try std.testing.expect(haswell.model == &x86.cpu.x86_64_v2);
-    try std.testing.expect(haswell.has(.x86, .sse4_2) and !haswell.has(.x86, .avx) and haswell.has(.x86, .aes) and haswell.has(.x86, .pclmul));
+    try testing.expect(haswell.model == &x86.cpu.x86_64_v2);
+    try testing.expect(haswell.has(.x86, .sse4_2) and !haswell.has(.x86, .avx) and haswell.has(.x86, .aes) and haswell.has(.x86, .pclmul));
     const core2 = clamp(x86.cpu.core2.toCpu(.x86_64));
-    try std.testing.expect(core2.model == baseline.model and core2.has(.x86, .ssse3) and !core2.has(.x86, .sse4_1));
+    try testing.expect(core2.model == baseline.model and core2.has(.x86, .ssse3) and !core2.has(.x86, .sse4_1));
 }
 
 test resolveAarch64 {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = std.testing.io;
+    const io = testing.io;
     // The targets' defaults, models without SVE, and features.
     // `-mcpu baseline`, which `zig build` passes, is the default exactly
     // (so its cache name is the target's alone).
     for ([_]bool{ true, false }) |macos| {
         const def = targetDefault(.aarch64, macos);
         const r = resolveAarch64(arena, io, "baseline", macos);
-        try std.testing.expect(r.cpu.model == def.model and r.cpu.features.eql(def.features));
-        try std.testing.expectEqualStrings("", try cacheName(arena, r.cpu, def));
+        try testing.expect(r.cpu.model == def.model and r.cpu.features.eql(def.features));
+        try testing.expectEqualStrings("", try cacheName(arena, r.cpu, def));
     }
-    try std.testing.expect(targetDefault(.aarch64, true).model == &aarch64.cpu.apple_m1);
+    try testing.expect(targetDefault(.aarch64, true).model == &aarch64.cpu.apple_m1);
     const n1 = resolveAarch64(arena, io, "neoverse_n1", false);
-    try std.testing.expectEqual(null, n1.refused);
-    try std.testing.expect(n1.cpu.has(.aarch64, .lse) and n1.cpu.has(.aarch64, .aes) and n1.cpu.has(.aarch64, .sha2));
-    try std.testing.expect(resolveAarch64(arena, io, "generic+lse+crc", false).cpu.has(.aarch64, .crc));
+    try testing.expectEqual(null, n1.refused);
+    try testing.expect(n1.cpu.has(.aarch64, .lse) and n1.cpu.has(.aarch64, .aes) and n1.cpu.has(.aarch64, .sha2));
+    try testing.expect(resolveAarch64(arena, io, "generic+lse+crc", false).cpu.has(.aarch64, .crc));
     // SVE, through a model or a feature that needs it, as upstream.
-    try std.testing.expect(resolveAarch64(arena, io, "neoverse_v1", false).cpu.has(.aarch64, .sve));
-    try std.testing.expect(resolveAarch64(arena, io, "generic+sve2", false).cpu.has(.aarch64, .sve));
+    try testing.expect(resolveAarch64(arena, io, "neoverse_v1", false).cpu.has(.aarch64, .sve));
+    try testing.expect(resolveAarch64(arena, io, "generic+sve2", false).cpu.has(.aarch64, .sve));
 }
 
 test clampAarch64 {
     // A Neoverse V1 host (SVE) keeps its model, AES, SHA-256 and LSE.
     const v1 = clampAarch64(aarch64.cpu.neoverse_v1.toCpu(.aarch64));
-    try std.testing.expect(v1.model == &aarch64.cpu.neoverse_v1);
-    try std.testing.expect(!v1.has(.aarch64, .sve) and v1.has(.aarch64, .aes) and v1.has(.aarch64, .sha2) and v1.has(.aarch64, .lse));
+    try testing.expect(v1.model == &aarch64.cpu.neoverse_v1);
+    try testing.expect(!v1.has(.aarch64, .sve) and v1.has(.aarch64, .aes) and v1.has(.aarch64, .sha2) and v1.has(.aarch64, .lse));
     const m4 = clampAarch64(aarch64.cpu.apple_m4.toCpu(.aarch64));
-    try std.testing.expect(!m4.has(.aarch64, .sme) and m4.has(.aarch64, .fullfp16));
+    try testing.expect(!m4.has(.aarch64, .sme) and m4.has(.aarch64, .fullfp16));
 }

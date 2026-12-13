@@ -17,6 +17,7 @@
 //! `static_len` is also an InternPool index.
 
 const std = @import("std");
+const testing = std.testing;
 const frontend = @import("frontend");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -2513,48 +2514,48 @@ comptime {
 }
 
 test "static items match their indices and deduplicate" {
-    var ip: InternPool = try .init(std.testing.allocator, std.testing.io, 1);
+    var ip: InternPool = try .init(testing.allocator, testing.io, 1);
     defer ip.deinit();
-    try std.testing.expectEqual(Index.u8_type, try ip.get(.main, .{ .int_type = .{ .signedness = .unsigned, .bits = 8 } }));
-    try std.testing.expectEqual(Index.slice_const_u8_type, try ip.get(.main, .{ .ptr_type = .{
+    try testing.expectEqual(Index.u8_type, try ip.get(.main, .{ .int_type = .{ .signedness = .unsigned, .bits = 8 } }));
+    try testing.expectEqual(Index.slice_const_u8_type, try ip.get(.main, .{ .ptr_type = .{
         .child = .u8_type,
         .flags = .{ .size = .slice, .is_const = true },
     } }));
-    try std.testing.expectEqual(Index.one_usize, try ip.getInt(.main, .usize_type, @as(u64, 1)));
-    try std.testing.expectEqual(Index.negative_one, try ip.getInt(.main, .comptime_int_type, @as(i64, -1)));
+    try testing.expectEqual(Index.one_usize, try ip.getInt(.main, .usize_type, @as(u64, 1)));
+    try testing.expectEqual(Index.negative_one, try ip.getInt(.main, .comptime_int_type, @as(i64, -1)));
     const arr = try ip.get(.main, .{ .array_type = .{ .len = 3, .child = .u8_type } });
-    try std.testing.expectEqual(arr, try ip.get(.main, .{ .array_type = .{ .len = 3, .child = .u8_type } }));
-    try std.testing.expect(arr != try ip.get(.main, .{ .array_type = .{ .len = 4, .child = .u8_type } }));
-    try std.testing.expectEqual(Index.type_type, ip.typeOf(arr));
+    try testing.expectEqual(arr, try ip.get(.main, .{ .array_type = .{ .len = 3, .child = .u8_type } }));
+    try testing.expect(arr != try ip.get(.main, .{ .array_type = .{ .len = 4, .child = .u8_type } }));
+    try testing.expectEqual(Index.type_type, ip.typeOf(arr));
 }
 
 test "floats are interned by their exact bits" {
-    var ip: InternPool = try .init(std.testing.allocator, std.testing.io, 1);
+    var ip: InternPool = try .init(testing.allocator, testing.io, 1);
     defer ip.deinit();
     const pz = try ip.getFloat(.main, .f64_type, @as(f64, 0.0));
     const nz = try ip.getFloat(.main, .f64_type, @as(f64, -0.0));
-    try std.testing.expect(pz != nz);
-    try std.testing.expect(ip.stableHash(pz) != ip.stableHash(nz));
-    try std.testing.expectEqual(pz, try ip.getFloat(.main, .f64_type, @as(f32, 0.0)));
+    try testing.expect(pz != nz);
+    try testing.expect(ip.stableHash(pz) != ip.stableHash(nz));
+    try testing.expectEqual(pz, try ip.getFloat(.main, .f64_type, @as(f32, 0.0)));
     const nan = try ip.getFloat(.main, .f32_type, std.math.nan(f32));
-    try std.testing.expectEqual(nan, try ip.getFloat(.main, .f32_type, std.math.nan(f64)));
+    try testing.expectEqual(nan, try ip.getFloat(.main, .f32_type, std.math.nan(f64)));
     // The same number in another type is another value.
-    try std.testing.expect(pz != try ip.getFloat(.main, .comptime_float_type, @as(f64, 0.0)));
+    try testing.expect(pz != try ip.getFloat(.main, .comptime_float_type, @as(f64, 0.0)));
     inline for (.{ .{ Index.f16_type, f16 }, .{ Index.f80_type, f80 }, .{ Index.f128_type, f128 } }) |p| {
         const v = try ip.getFloat(.main, p[0], @as(p[1], -1.5));
-        try std.testing.expectEqual(@as(f128, -1.5), ip.keyPayload(.float, v).toF128());
-        try std.testing.expectEqual(p[0], ip.typeOf(v));
+        try testing.expectEqual(@as(f128, -1.5), ip.keyPayload(.float, v).toF128());
+        try testing.expectEqual(p[0], ip.typeOf(v));
     }
     const third: f80 = 1.0 / 3.0;
     const v80 = try ip.getFloat(.main, .f80_type, third);
-    try std.testing.expectEqual(@as(u80, @bitCast(third)), @as(u80, @truncate(ip.keyPayload(.float, v80).bits())));
+    try testing.expectEqual(@as(u80, @bitCast(third)), @as(u80, @truncate(ip.keyPayload(.float, v80).bits())));
 }
 
 test "stable hashes do not depend on interning order or thread" {
-    const gpa = std.testing.allocator;
-    var a: InternPool = try .init(gpa, std.testing.io, 1);
+    const gpa = testing.allocator;
+    var a: InternPool = try .init(gpa, testing.io, 1);
     defer a.deinit();
-    var b: InternPool = try .init(gpa, std.testing.io, 4);
+    var b: InternPool = try .init(gpa, testing.io, 4);
     defer b.deinit();
     // Intern unrelated items first in one pool so indices differ.
     _ = try b.get(.main, .{ .array_type = .{ .len = 99, .child = .i64_type } });
@@ -2564,9 +2565,9 @@ test "stable hashes do not depend on interning order or thread" {
     const xa = try a.get(.main, .{ .array_type = .{ .len = 2, .child = pa } });
     const pb = try b.get(@fromBackingInt(3), .{ .ptr_type = .{ .child = .u32_type, .flags = .{ .size = .many } } });
     const xb = try b.get(@fromBackingInt(1), .{ .array_type = .{ .len = 2, .child = pb } });
-    try std.testing.expect(@backingInt(xa) != @backingInt(xb));
-    try std.testing.expectEqual(a.stableHash(xa), b.stableHash(xb));
+    try testing.expect(@backingInt(xa) != @backingInt(xb));
+    try testing.expectEqual(a.stableHash(xa), b.stableHash(xb));
     // Readers on any thread see the item interned by another.
-    try std.testing.expectEqual(pb, b.keyPayload(.array_type, xb).child);
-    try std.testing.expectEqual(xb, try b.get(.main, .{ .array_type = .{ .len = 2, .child = pb } }));
+    try testing.expectEqual(pb, b.keyPayload(.array_type, xb).child);
+    try testing.expectEqual(xb, try b.get(.main, .{ .array_type = .{ .len = 2, .child = pb } }));
 }

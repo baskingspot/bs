@@ -12,6 +12,7 @@
 //! build with nothing changed reuses it without relinking.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const main = @import("main.zig");
 const cache = @import("cache.zig");
@@ -127,7 +128,7 @@ pub const handoff_env = "BS_HANDOFF_DIR";
 
 /// Makes the directory of `handoff_env` for one `bs build`, under the
 /// global cache, and puts it in `env` for the runner's compile steps.
-pub fn startHandoffs(arena: std.mem.Allocator, io: Io, env: *std.process.Environ.Map, global: []const u8) ![]const u8 {
+pub fn startHandoffs(arena: Allocator, io: Io, env: *std.process.Environ.Map, global: []const u8) ![]const u8 {
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
     const dir = try Io.Dir.path.join(arena, &.{ global, "tmp", try arena.print("handoff-{x}", .{&nonce}) });
@@ -139,7 +140,7 @@ pub fn startHandoffs(arena: std.mem.Allocator, io: Io, env: *std.process.Environ
 /// After the runner: names the steps that upstream zig compiled (`-fllvm`
 /// or a release mode), each with that flag, so that a user sees which of
 /// the build's binaries bs did not make, and removes the directory.
-pub fn reportHandoffs(arena: std.mem.Allocator, io: Io, dir_path: []const u8, lang: language.Language) void {
+pub fn reportHandoffs(arena: Allocator, io: Io, dir_path: []const u8, lang: language.Language) void {
     defer Io.Dir.cwd().deleteTree(io, dir_path) catch {}; // ziglint-ignore: Z026 -- a leftover temporary directory is harmless
     var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
     defer dir.close(io);
@@ -173,7 +174,7 @@ pub const compiler_file = "bs/compiler";
 /// The runner's local cache for `user_args`, as `Maker.zig` finds it:
 /// ZIG_LOCAL_CACHE_DIR or `--cache-dir`, else `.zig-cache` in the build
 /// root (`buildRoot`). Null if there is none, which the runner reports.
-fn localCacheDir(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, user_args: []const []const u8) !?[]const u8 {
+fn localCacheDir(arena: Allocator, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, user_args: []const []const u8) !?[]const u8 {
     var override: ?[]const u8 = std.zig.EnvVar.ZIG_LOCAL_CACHE_DIR.get(env);
     var i: usize = 0;
     while (i < user_args.len) : (i += 1) {
@@ -198,7 +199,7 @@ fn localCacheDir(arena: std.mem.Allocator, io: Io, env: *const std.process.Envir
 /// The build root for `user_args`, as `Maker.zig` finds it: the directory
 /// of `--build-file`, else the nearest one up from `cwd` that has
 /// `build.zig`. Null if there is none.
-fn buildRoot(arena: std.mem.Allocator, io: Io, cwd: []const u8, user_args: []const []const u8) !?[]const u8 {
+fn buildRoot(arena: Allocator, io: Io, cwd: []const u8, user_args: []const []const u8) !?[]const u8 {
     var build_file: ?[]const u8 = null;
     var i: usize = 0;
     while (i < user_args.len) : (i += 1) {

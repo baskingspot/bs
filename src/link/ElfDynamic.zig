@@ -17,6 +17,7 @@
 //! that jumps through it, so the output needs no lazy-binding machinery.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 const Atom = @import("Atom.zig");
@@ -499,7 +500,7 @@ pub fn writeDynamic(out: []u8, t: *const Tables, o: Options, a: Addresses) void 
     fixed[n..][0..3].* = .{ .{ elf.DT_FLAGS, elf.DF_BIND_NOW }, .{ elf.DT_FLAGS_1, elf.DF_1_NOW }, .{ elf.DT_NULL, 0 } };
     n += 3;
     for (fixed[0..n]) |e| put(out, &at, e[0], e[1]);
-    std.debug.assert(at == dynamicCount(t, o, n_arrays) * @sizeOf(elf.Elf64_Dyn));
+    assert(at == dynamicCount(t, o, n_arrays) * @sizeOf(elf.Elf64_Dyn));
 }
 
 /// The GNU hash of `name` (DJB).

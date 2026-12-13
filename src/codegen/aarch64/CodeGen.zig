@@ -44,6 +44,7 @@
 //! it.
 
 const std = @import("std");
+const Io = std.Io;
 const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -73,7 +74,7 @@ const shared_vector = @import("../vector.zig");
 const Ssa = @import("../Ssa.zig");
 const view = @import("../view.zig");
 const switch_br = @import("../switch_br.zig");
-const print = @import("../../Ir/print.zig");
+const IrPrint = @import("../../Ir/print.zig");
 const Reg = Encoder.Reg;
 const VReg = Encoder.VReg;
 const Size = Encoder.Size;
@@ -7646,8 +7647,8 @@ fn wideBitOp(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Err
 const FmtType = struct {
     ip: *const InternPool,
     ty: Index,
-    pub fn format(f: FmtType, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try print.printType(f.ip, f.ty, w);
+    pub fn format(f: FmtType, w: *Io.Writer) Io.Writer.Error!void {
+        try IrPrint.printType(f.ip, f.ty, w);
     }
 };
 

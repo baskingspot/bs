@@ -26,12 +26,14 @@
 //! unit again (`Encoder.fallbacks` counts them by kind).
 
 const std = @import("std");
+const Io = std.Io;
+const assert = std.debug.assert;
 const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
 const Zir = frontend.Zir;
 const InternPool = @import("../InternPool.zig");
 const Zcu = @import("../Zcu.zig");
-const print = @import("../Ir/print.zig");
+const IrPrint = @import("../Ir/print.zig");
 const Index = InternPool.Index;
 const Hash = InternPool.Hash;
 pub const Items = @import("Manifest.zig").Items;
@@ -123,9 +125,9 @@ pub const Encoder = struct {
 
     /// The final name of container type or named tuple `ty`.
     fn pushName(e: *Encoder, ty: Index) !void {
-        var aw: std.Io.Writer.Allocating = .init(e.gpa);
+        var aw: Io.Writer.Allocating = .init(e.gpa);
         defer aw.deinit();
-        print.writeTypeName(&e.zcu.ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
+        IrPrint.writeTypeName(&e.zcu.ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
         try e.pushBytes(aw.written());
     }
 
@@ -1108,7 +1110,7 @@ pub const Names = struct {
     /// once names are final.
     pub fn encode(gpa: Allocator, ip: *const InternPool, out: *std.ArrayList(u32), offers: []const Zcu.NameOffer, templates: []const InternPool.Template, reads: []const Index) !void {
         if (offers.len == 0 and reads.len == 0) return;
-        var aw: std.Io.Writer.Allocating = .init(gpa);
+        var aw: Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         try out.append(gpa, @intCast(offers.len));
         for (offers, templates) |o, t| {
@@ -1127,7 +1129,7 @@ pub const Names = struct {
         try out.append(gpa, @intCast(reads.len));
         for (reads) |ty| {
             try appendHash(gpa, out, ip.stableHash(ty));
-            const name = try print.typeAlloc(ip, ty, gpa);
+            const name = try IrPrint.typeAlloc(ip, ty, gpa);
             defer gpa.free(name);
             try appendBytes(gpa, out, name);
         }
@@ -1153,8 +1155,8 @@ pub const Names = struct {
         try out.appendSlice(gpa, words[r.c.at - 1 ..]);
     }
 
-    fn renderName(ip: *const InternPool, ty: Index, aw: *std.Io.Writer.Allocating) !void {
-        print.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
+    fn renderName(ip: *const InternPool, ty: Index, aw: *Io.Writer.Allocating) !void {
+        IrPrint.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
     }
 
     fn appendHash(gpa: Allocator, out: *std.ArrayList(u32), h: Hash) !void {
@@ -1197,7 +1199,7 @@ pub const Names = struct {
 
         /// After the offers.
         pub fn nextRead(r: *Reader) ?Read {
-            std.debug.assert(r.offers_left == 0);
+            assert(r.offers_left == 0);
             if (r.reads_left == 0) return null;
             r.reads_left -= 1;
             const ty = r.hash();

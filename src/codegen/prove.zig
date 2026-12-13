@@ -28,6 +28,8 @@
 //! InternPool only.
 
 const std = @import("std");
+const testing = std.testing;
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
@@ -1712,7 +1714,7 @@ const Walker = struct {
         w.stats = stats;
         s.facts.shrinkRetainingCapacity(depth);
         // Blocks push and pop their exits in balance.
-        std.debug.assert(s.exits.items.len == s.saved_exits.items.len);
+        assert(s.exits.items.len == s.saved_exits.items.len);
         @memcpy(s.exits.items, s.saved_exits.items);
         // The variables hold again what they held before the loop (the
         // exits' snapshots the walk took stay unused in `snaps`).
@@ -2740,8 +2742,8 @@ test "implies" {
     const x: Term = .{ .tag = .inst, .a = 1 };
     const y: Term = .{ .tag = .inst, .a = 2 };
     const lt: Fact = .{ .op = .lt, .signed = false, .bits = 64, .a = x, .b = y };
-    try std.testing.expect(implies(lt, .{ .op = .le, .signed = false, .bits = 64, .a = x, .b = y }));
-    try std.testing.expect(implies(lt, .{ .op = .ne, .signed = false, .bits = 64, .a = y, .b = x }));
-    try std.testing.expect(!implies(lt, .{ .op = .lt, .signed = false, .bits = 64, .a = y, .b = x }));
-    try std.testing.expect(implies(negate(lt), .{ .op = .le, .signed = false, .bits = 64, .a = y, .b = x }));
+    try testing.expect(implies(lt, .{ .op = .le, .signed = false, .bits = 64, .a = x, .b = y }));
+    try testing.expect(implies(lt, .{ .op = .ne, .signed = false, .bits = 64, .a = y, .b = x }));
+    try testing.expect(!implies(lt, .{ .op = .lt, .signed = false, .bits = 64, .a = y, .b = x }));
+    try testing.expect(implies(negate(lt), .{ .op = .le, .signed = false, .bits = 64, .a = y, .b = x }));
 }

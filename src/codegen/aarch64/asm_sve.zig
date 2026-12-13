@@ -9,6 +9,7 @@
 //! `sve` feature or `.arch ...+sve` earlier in the block, as upstream.
 
 const std = @import("std");
+const testing = std.testing;
 
 pub const Error = error{ AsmInvalid, AsmUnsupported };
 
@@ -263,13 +264,13 @@ test encode {
         .{ .m = "ptrue", .ops = "p0.b", .word = 0x2518e3e0 },
         .{ .m = "ptrue", .ops = "p1.s, vl4", .word = 0x2598e081 },
     };
-    for (cases) |c| try std.testing.expectEqual(@as(?u32, c.word), try encode(c.m, c.ops, true, &msg));
-    try std.testing.expectEqual(@as(?u32, null), try encode("ldr", "x0, [x1]", true, &msg));
+    for (cases) |c| try testing.expectEqual(@as(?u32, c.word), try encode(c.m, c.ops, true, &msg));
+    try testing.expectEqual(@as(?u32, null), try encode("ldr", "x0, [x1]", true, &msg));
     // Without SVE, elements narrower than memory's, a load without `/z`,
     // p8 governing, and an offset past [-8, 7] are errors, as for llvm-mc.
-    try std.testing.expectError(error.AsmInvalid, encode("cntb", "x0", false, &msg));
-    try std.testing.expectError(error.AsmInvalid, encode("ld1h", "z0.b, p0/z, [x1]", true, &msg));
-    try std.testing.expectError(error.AsmInvalid, encode("ld1b", "z0.b, p0, [x1]", true, &msg));
-    try std.testing.expectError(error.AsmInvalid, encode("st1b", "z0.b, p8, [x1]", true, &msg));
-    try std.testing.expectError(error.AsmInvalid, encode("st1b", "z0.b, p0, [x1, #8, mul vl]", true, &msg));
+    try testing.expectError(error.AsmInvalid, encode("cntb", "x0", false, &msg));
+    try testing.expectError(error.AsmInvalid, encode("ld1h", "z0.b, p0/z, [x1]", true, &msg));
+    try testing.expectError(error.AsmInvalid, encode("ld1b", "z0.b, p0, [x1]", true, &msg));
+    try testing.expectError(error.AsmInvalid, encode("st1b", "z0.b, p8, [x1]", true, &msg));
+    try testing.expectError(error.AsmInvalid, encode("st1b", "z0.b, p0, [x1, #8, mul vl]", true, &msg));
 }

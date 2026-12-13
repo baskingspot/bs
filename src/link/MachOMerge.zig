@@ -37,6 +37,7 @@
 //!   dropped. MH_SUBSECTIONS_VIA_SYMBOLS only if every input has it.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const macho = std.macho;
 const Allocator = std.mem.Allocator;
 const MachOInput = @import("MachOInput.zig");
@@ -459,7 +460,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, diag: *[]c
         .locreloff = 0,
         .nlocrel = 0,
     });
-    std.debug.assert(at == data_start);
+    assert(at == data_start);
     for (sects.items) |os| {
         if (MachOInput.isZeroFill(os.hdr)) continue;
         for (os.pieces.items) |p| @memcpy(buf[os.hdr.offset + p.offset ..][0..@intCast(objects[p.object].sects[p.sect].size)], objects[p.object].sectionBytes(p.sect));

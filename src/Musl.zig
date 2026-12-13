@@ -7,6 +7,8 @@
 //! Copyright (c) Zig contributors. MIT licensed (see LICENSE-ZIG).
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 /// The sources of libc.a for `arch` among a language's `src_files`
 /// (`CSource.Recipe.musl_sources`), relative to the lib directory's
@@ -14,17 +16,17 @@ const std = @import("std");
 /// replaces `musl/src/<dir>/<name>.*`, and other architectures'
 /// directories are left out. (x86_64 and aarch64 take no time32 compat
 /// sources.)
-pub fn sources(arena: std.mem.Allocator, arch: std.Target.Cpu.Arch, src_files: []const []const u8) ![]const []const u8 {
+pub fn sources(arena: Allocator, arch: std.Target.Cpu.Arch, src_files: []const []const u8) ![]const []const u8 {
     const arch_name = archName(arch);
     var table: std.StringHashMapUnmanaged(void) = .empty;
     for (src_files) |f| try table.put(arena, f, {});
     var out: std.ArrayList([]const u8) = .empty;
     for (src_files) |f| {
-        const dir = std.Io.Dir.path.dirname(f).?;
-        const base = std.Io.Dir.path.basename(f);
-        const stem = base[0 .. base.len - std.Io.Dir.path.extension(base).len];
-        if (isArchName(std.Io.Dir.path.basename(dir))) {
-            if (!std.mem.eql(u8, std.Io.Dir.path.basename(dir), arch_name)) continue;
+        const dir = Io.Dir.path.dirname(f).?;
+        const base = Io.Dir.path.basename(f);
+        const stem = base[0 .. base.len - Io.Dir.path.extension(base).len];
+        if (isArchName(Io.Dir.path.basename(dir))) {
+            if (!std.mem.eql(u8, Io.Dir.path.basename(dir), arch_name)) continue;
         } else {
             const overridden = for ([_][]const u8{ ".s", ".S", ".c" }) |ext| {
                 if (table.contains(try arena.print("{s}/{s}/{s}{s}", .{ dir, arch_name, stem, ext }))) break true;
@@ -39,8 +41,8 @@ pub fn sources(arena: std.mem.Allocator, arch: std.Target.Cpu.Arch, src_files: [
 /// musl's flags after the compilation's (`addCcArgs`), for a source of
 /// libc.a or crt1.o: `-O3` for the string and internal C sources
 /// (`wantsO3`), `-Os` for the others.
-pub fn ccArgs(arena: std.mem.Allocator, lib: []const u8, arch: std.Target.Cpu.Arch, o3: bool) ![]const []const u8 {
-    const join = std.Io.Dir.path.join;
+pub fn ccArgs(arena: Allocator, lib: []const u8, arch: std.Target.Cpu.Arch, o3: bool) ![]const []const u8 {
+    const join = Io.Dir.path.join;
     const arch_name = archName(arch);
     return arena.dupe([]const u8, &.{
         "-std=c99",

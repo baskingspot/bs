@@ -42,6 +42,8 @@
 //! `count` sorted keys, `count` `Loc`s, and a 257-entry fan-out table.
 
 const std = @import("std");
+const testing = std.testing;
+const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cache = @import("../cache.zig");
@@ -132,9 +134,9 @@ const Loc = extern struct { offset16: u32, len: u32 };
 const fanout_len = 257;
 
 comptime {
-    std.debug.assert(@sizeOf(Header) == 64);
-    std.debug.assert(@sizeOf(Dep) == 32);
-    std.debug.assert(@sizeOf(PackHeader) == 64);
+    assert(@sizeOf(Header) == 64);
+    assert(@sizeOf(Dep) == 32);
+    assert(@sizeOf(PackHeader) == 64);
 }
 
 pub const max_packs = 16;
@@ -577,7 +579,7 @@ pub const IndexEntry = struct {
     loc: Loc,
 
     pub fn init(key: Key, offset: u64, len: usize) IndexEntry {
-        std.debug.assert(offset % 16 == 0);
+        assert(offset % 16 == 0);
         return .{ .key = key, .loc = .{ .offset16 = @intCast(offset / 16), .len = @intCast(len) } };
     }
 };
@@ -1040,10 +1042,10 @@ fn countPacks(io: Io, dir: Io.Dir) !usize {
 }
 
 test "entries round-trip through packs, are checked, copied forward, merged, and trimmed" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const t = std.testing;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const atoms = [_]Atom{
@@ -1148,10 +1150,10 @@ test "entries round-trip through packs, are checked, copied forward, merged, and
 }
 
 test "merges leave large packs alone, and the size limit evicts the least recently used" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const t = std.testing;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const big_payload = try gpa.alloc(u8, 64 << 10);
     defer gpa.free(big_payload);
@@ -1252,10 +1254,10 @@ test "merges leave large packs alone, and the size limit evicts the least recent
 }
 
 test "the store's limit holds for ZIR written by builds that commit nothing" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const t = std.testing;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var store_dir = try tmp.dir.createDirPathOpen(io, "bs/store", .{ .open_options = .{ .iterate = true } });
     defer store_dir.close(io);
@@ -1283,10 +1285,10 @@ test "the store's limit holds for ZIR written by builds that commit nothing" {
 }
 
 test "a pack written in place reads back like a committed batch" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const t = std.testing;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const keep = try tmp.dir.createDirPathOpen(io, "c", .{});
     defer keep.close(io);

@@ -13,6 +13,7 @@
 //! it and keeps its capacity, so building allocates only while it grows.
 
 const std = @import("std");
+const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const Ir = @import("../Ir.zig");
@@ -3047,7 +3048,7 @@ const Builder = struct {
 
 test "blocks follow the structured IR's layout" {
     // fn f(c: bool) void { block { loop { cond_br(c, { br block }, { repeat }) } } ret }
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var insts: std.MultiArrayList(Inst) = .empty;
     defer insts.deinit(gpa);
     // Instructions: 0 arg, 1 block, 2 loop, 3 cond_br, 4 br, 5 repeat, 6 ret.
@@ -3073,26 +3074,26 @@ test "blocks follow the structured IR's layout" {
     // entry [arg, block, loop] -fallthrough-> header [] -branch-> then
     // [] -jump-> exit, else [] -jump-> header; exit [] ret.
     const L = f.layout.items;
-    try std.testing.expectEqual(5, L.len);
+    try testing.expectEqual(5, L.len);
     const term = struct {
         fn of(fp: *const Ssa, blk: Block.Index) Term {
             return fp.blocks.items[@backingInt(blk)].term;
         }
     }.of;
-    try std.testing.expectEqualSlices(Inst.Index, &.{ @fromBackingInt(0), @fromBackingInt(1), @fromBackingInt(2) }, f.blockInsts(L[0]));
-    try std.testing.expectEqual(Term.Tag.fallthrough, term(&f, L[0]).tag);
-    try std.testing.expectEqual(@backingInt(L[1]), term(&f, L[0]).succ[0]);
-    try std.testing.expectEqual(Term.Tag.branch, term(&f, L[1]).tag);
-    try std.testing.expectEqual([2]u32{ @backingInt(L[2]), @backingInt(L[3]) }, term(&f, L[1]).succ);
+    try testing.expectEqualSlices(Inst.Index, &.{ @fromBackingInt(0), @fromBackingInt(1), @fromBackingInt(2) }, f.blockInsts(L[0]));
+    try testing.expectEqual(Term.Tag.fallthrough, term(&f, L[0]).tag);
+    try testing.expectEqual(@backingInt(L[1]), term(&f, L[0]).succ[0]);
+    try testing.expectEqual(Term.Tag.branch, term(&f, L[1]).tag);
+    try testing.expectEqual([2]u32{ @backingInt(L[2]), @backingInt(L[3]) }, term(&f, L[1]).succ);
     // then: br to the block's exit; else: repeat to the loop header.
-    try std.testing.expectEqual(@backingInt(L[4]), term(&f, L[2]).succ[0]);
-    try std.testing.expectEqual(@backingInt(L[1]), term(&f, L[3]).succ[0]);
-    try std.testing.expectEqual(Term.Tag.ret, term(&f, L[4]).tag);
+    try testing.expectEqual(@backingInt(L[4]), term(&f, L[2]).succ[0]);
+    try testing.expectEqual(@backingInt(L[1]), term(&f, L[3]).succ[0]);
+    try testing.expectEqual(Term.Tag.ret, term(&f, L[4]).tag);
 }
 
 test "an empty body falls through" {
     // Sema leaves `block(void, {})` for a comptime block in a runtime body.
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var insts: std.MultiArrayList(Inst) = .empty;
     defer insts.deinit(gpa);
     const extra = [_]u32{
@@ -3107,12 +3108,12 @@ test "an empty body falls through" {
     try f.build(gpa, &ir);
 
     const L = f.layout.items;
-    try std.testing.expectEqual(2, L.len);
+    try testing.expectEqual(2, L.len);
     const entry = f.blocks.items[@backingInt(L[0])];
-    try std.testing.expectEqualSlices(Inst.Index, &.{@fromBackingInt(0)}, f.blockInsts(L[0]));
-    try std.testing.expectEqual(Term.Tag.fallthrough, entry.term.tag);
-    try std.testing.expectEqual(@backingInt(L[1]), entry.term.succ[0]);
-    try std.testing.expectEqual(Term.Tag.ret, f.blocks.items[@backingInt(L[1])].term.tag);
+    try testing.expectEqualSlices(Inst.Index, &.{@fromBackingInt(0)}, f.blockInsts(L[0]));
+    try testing.expectEqual(Term.Tag.fallthrough, entry.term.tag);
+    try testing.expectEqual(@backingInt(L[1]), entry.term.succ[0]);
+    try testing.expectEqual(Term.Tag.ret, f.blocks.items[@backingInt(L[1])].term.tag);
 }
 
 test "liveness extends over loops and ignores clobbers on paths that end" {
@@ -3120,7 +3121,7 @@ test "liveness extends over loops and ignores clobbers on paths that end" {
     //     block { loop { cond_br(c, { not(x); br block }, { breakpoint; trap }) } }
     //     ret
     // }
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var insts: std.MultiArrayList(Inst) = .empty;
     defer insts.deinit(gpa);
     const extra = [_]u32{
@@ -3166,9 +3167,9 @@ test "liveness extends over loops and ignores clobbers on paths that end" {
     const x = 1;
     // x is defined before the loop and read in it: live through the loop's
     // last terminator, not just to its read.
-    try std.testing.expectEqual(f.loops.items[0].end, f.live.items(.end)[x]);
-    try std.testing.expect(f.live.items(.end)[x] > f.live.items(.def)[5]);
-    try std.testing.expect(!f.live.items(.crosses)[x]);
+    try testing.expectEqual(f.loops.items[0].end, f.live.items(.end)[x]);
+    try testing.expect(f.live.items(.end)[x] > f.live.items(.def)[5]);
+    try testing.expect(!f.live.items(.crosses)[x]);
     try f.liveness(gpa, &ir, Ctx{ .not_clobbers = true });
-    try std.testing.expect(f.live.items(.crosses)[x]);
+    try testing.expect(f.live.items(.crosses)[x]);
 }

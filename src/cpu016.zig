@@ -10,6 +10,8 @@
 //! aarch64 one loses SVE and SME (`cpu.clampAarch64`).
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const builtin = @import("builtin");
 const tables = @import("cpu_tables_0_16.zig");
 const cpu_mod = @import("cpu.zig");
@@ -25,7 +27,7 @@ pub const Names = struct {
 /// `mcpu` and whether the target is native, as `main.resolveCpu` resolves
 /// it in 0.17 to `cpu17`. Exits with an error for a CPU 0.16 does not
 /// know.
-pub fn resolve(arena: std.mem.Allocator, arch: std.Target.Cpu.Arch, macos: bool, mcpu: ?[]const u8, native: bool, cpu17: std.Target.Cpu) !Names {
+pub fn resolve(arena: Allocator, arch: std.Target.Cpu.Arch, macos: bool, mcpu: ?[]const u8, native: bool, cpu17: std.Target.Cpu) !Names {
     const t = if (arch == .x86_64) tables.x86 else tables.aarch64;
     const set = try arena.alloc(bool, t.features.len);
     @memset(set, false);
@@ -138,20 +140,20 @@ fn macosModel() ?[]const u8 {
 }
 
 test resolve {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // As upstream 0.16.0's `--show-builtin`: aarch64-macos's default is
     // Apple's M1 with fuse_aes, which 0.17 drops, in 65 features.
     const m1 = try resolve(arena, .aarch64, true, null, false, cpu_mod.targetDefault(.aarch64, true));
-    try std.testing.expectEqualStrings("apple_m1", m1.model);
-    try std.testing.expectEqual(65, m1.features.len);
+    try testing.expectEqualStrings("apple_m1", m1.model);
+    try testing.expectEqual(65, m1.features.len);
     for (m1.features) |f| {
         if (std.mem.eql(u8, f, "fuse_aes")) break;
     } else return error.TestUnexpectedResult;
     // `-mcpu x86_64_v3`, with its dependencies.
     const v3 = try resolve(arena, .x86_64, false, "x86_64_v3", false, cpu_mod.baseline);
-    try std.testing.expectEqualStrings("x86_64_v3", v3.model);
+    try testing.expectEqualStrings("x86_64_v3", v3.model);
     const joined = try std.mem.join(arena, " ", v3.features);
-    try std.testing.expectEqualStrings("64bit allow_light_256_bit avx avx2 bmi bmi2 cmov crc32 cx16 cx8 f16c false_deps_lzcnt_tzcnt false_deps_popcnt fast_15bytenop fast_scalar_fsqrt fast_shld_rotate fast_variable_crosslane_shuffle fast_variable_perlane_shuffle fma fxsr idivq_to_divl lzcnt macrofusion mmx movbe nopl popcnt sahf slow_3ops_lea sse sse2 sse3 sse4_1 sse4_2 ssse3 vzeroupper x87 xsave", joined);
+    try testing.expectEqualStrings("64bit allow_light_256_bit avx avx2 bmi bmi2 cmov crc32 cx16 cx8 f16c false_deps_lzcnt_tzcnt false_deps_popcnt fast_15bytenop fast_scalar_fsqrt fast_shld_rotate fast_variable_crosslane_shuffle fast_variable_perlane_shuffle fma fxsr idivq_to_divl lzcnt macrofusion mmx movbe nopl popcnt sahf slow_3ops_lea sse sse2 sse3 sse4_1 sse4_2 ssse3 vzeroupper x87 xsave", joined);
 }

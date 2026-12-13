@@ -9,6 +9,7 @@
 //! compared unsigned.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 /// Keys `lo` through `hi` go to `label`.
 pub const Case = struct { lo: u64, hi: u64, label: u32 };
@@ -76,7 +77,7 @@ const Run = struct { start: u32, end: u32, table: bool };
 ///   `else_label` between cases; with `check`, a key outside `lo`...`hi`
 ///   jumps to `out` instead;
 /// - `jump(label)`, `newLabel()`, `bind(label)`.
-pub fn lower(gpa: std.mem.Allocator, ctx: anytype, cases: []const Case, lo: u64, hi: u64, else_label: u32) !bool {
+pub fn lower(gpa: Allocator, ctx: anytype, cases: []const Case, lo: u64, hi: u64, else_label: u32) !bool {
     if (cases.len == 0) return true;
     var runs: std.ArrayList(Run) = .empty;
     defer runs.deinit(gpa);

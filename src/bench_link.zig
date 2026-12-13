@@ -34,6 +34,9 @@
 //! the previous output in place and into a new file, on 1 and all threads.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const print = std.debug.print;
 const Atom = @import("link/Atom.zig");
 const Elf = @import("link/Elf.zig");
 const MachO = @import("link/MachO.zig");
@@ -60,12 +63,12 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const format: Format = if (args.len > 1) std.meta.stringToEnum(Format, args[1]) orelse {
-        std.debug.print("usage: bench-link [elf|macho]\n", .{});
+        print("usage: bench-link [elf|macho]\n", .{});
         std.process.exit(1);
     } else .elf;
-    const lock = std.Io.Dir.cwd().createFile(io, lock_path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+    const lock = Io.Dir.cwd().createFile(io, lock_path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
         error.WouldBlock => {
-            std.debug.print("another bench-link is running\n", .{});
+            print("another bench-link is running\n", .{});
             std.process.exit(1);
         },
         else => |e| return e,
@@ -76,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn bench(comptime format: Format, gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io) !void {
+fn bench(comptime format: Format, gpa: Allocator, arena: Allocator, io: std.Io) !void {
     const L = switch (format) {
         .elf => Elf,
         .macho => MachO,
@@ -114,7 +117,7 @@ fn bench(comptime format: Format, gpa: std.mem.Allocator, arena: std.mem.Allocat
             .macho => {
                 single.imports = &imports;
                 // As `link` names it, so the file and `emit` match.
-                single.identifier = std.Io.Dir.path.basename(out_path);
+                single.identifier = Io.Dir.path.basename(out_path);
             },
         }
         var parallel = single;
@@ -150,13 +153,13 @@ fn bench(comptime format: Format, gpa: std.mem.Allocator, arena: std.mem.Allocat
 
         var with_write: u64 = std.math.maxInt(u64);
         for (0..runs) |_| {
-            const t = std.Io.Timestamp.now(io, .awake);
-            try L.link(gpa, io, std.Io.Dir.cwd(), out_path, atoms, parallel);
+            const t = Io.Timestamp.now(io, .awake);
+            try L.link(gpa, io, Io.Dir.cwd(), out_path, atoms, parallel);
             with_write = @min(with_write, elapsed(io, t));
         }
         try checkFile(gpa, io, out_n);
 
-        std.debug.print(
+        print(
             \\{t} {t} targets: {d} atoms ({d} after dedup), {d} relocations to {d} per-atom targets, atom bytes {d:.1} MiB, line programs {d:.1} MiB, output {d:.1} MiB ({d:.1} MiB stripped)
             \\  memcpy floor, 1 thread:    {d:.2} ms
             \\  memcpy floor, {d} threads:   {d:.2} ms
@@ -185,14 +188,14 @@ fn bench(comptime format: Format, gpa: std.mem.Allocator, arena: std.mem.Allocat
             .macho => try benchNumberedMachO(gpa, arena, io, atoms, single_strip, cpus),
         }
     }
-    std.debug.print("(best of {d} runs each)\n", .{runs});
+    print("(best of {d} runs each)\n", .{runs});
 }
 
 /// The floor for `threads` threads: copy every atom's bytes once into a
 /// fresh buffer, faulted in the way `emit` faults in its output, each thread
 /// a contiguous run of atoms.
-fn floor(gpa: std.mem.Allocator, io: std.Io, atoms: []const Atom, threads: usize) !u64 {
-    const t = std.Io.Timestamp.now(io, .awake);
+fn floor(gpa: Allocator, io: std.Io, atoms: []const Atom, threads: usize) !u64 {
+    const t = Io.Timestamp.now(io, .awake);
     var starts: [64]usize = undefined;
     const n = @min(threads, starts.len - 1);
     var at: usize = 0;
@@ -213,7 +216,7 @@ fn floor(gpa: std.mem.Allocator, io: std.Io, atoms: []const Atom, threads: usize
             }
         }
     };
-    var group: std.Io.Group = .init;
+    var group: Io.Group = .init;
     for (1..n) |i| group.async(io, Worker.work, .{ out[starts[i]..starts[i + 1]], atoms[i * atoms.len / n .. (i + 1) * atoms.len / n] });
     Worker.work(out[0..starts[1]], atoms[0 .. atoms.len / n]);
     try group.await(io);
@@ -225,7 +228,7 @@ fn floor(gpa: std.mem.Allocator, io: std.Io, atoms: []const Atom, threads: usize
 
 /// Times the numbered-symbol link of the atoms the key-based link keeps,
 /// scattered as generated and packed in link order.
-fn benchNumbered(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, all: []const Atom, all_debug: []const Atom.Debug, options: Elf.Options, expected: []const u8, expected_stripped: []const u8, cpus: usize) !void {
+fn benchNumbered(gpa: Allocator, arena: Allocator, io: std.Io, all: []const Atom, all_debug: []const Atom.Debug, options: Elf.Options, expected: []const u8, expected_stripped: []const u8, cpus: usize) !void {
     // Number the kept atoms in link order, as a first build's manifest would.
     var numbers: std.AutoHashMapUnmanaged(Atom.SymbolKey, u32) = .empty;
     var kept: std.ArrayList(Atom) = .empty;
@@ -299,7 +302,7 @@ fn benchNumbered(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, a
         for (0..runs) |_| {
             for (&best, [_]Elf.Options{ single, parallel, single_strip, parallel_strip }) |*b, o| b.* = @min(b.*, try timeEmit(Elf, gpa, io, atoms, o));
         }
-        std.debug.print(
+        print(
             \\  numbered, {s}: emit {d:.2} ms on 1 thread, {d:.2} ms on {d}; stripped {d:.2} ms, {d:.2} ms
             \\
         , .{ name, ms(best[0]), ms(best[1]), cpus, ms(best[2]), ms(best[3]) });
@@ -311,8 +314,8 @@ fn benchNumbered(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, a
 /// file: over the previous output, which it overwrites in place, and into
 /// a new file (the old one deleted beforehand, untimed). Checks that each
 /// writes `expected`.
-fn linkToFile(gpa: std.mem.Allocator, io: std.Io, atoms: []const Atom, single: Elf.Options, parallel: Elf.Options, expected: []const u8, cpus: usize) !void {
-    const cwd = std.Io.Dir.cwd();
+fn linkToFile(gpa: Allocator, io: std.Io, atoms: []const Atom, single: Elf.Options, parallel: Elf.Options, expected: []const u8, cpus: usize) !void {
+    const cwd = Io.Dir.cwd();
     for ([_][]const u8{ "in place", "new file" }) |case| {
         const fresh = case[0] == 'n';
         var best: [3][2]u64 = @splat(@splat(std.math.maxInt(u64)));
@@ -322,14 +325,14 @@ fn linkToFile(gpa: std.mem.Allocator, io: std.Io, atoms: []const Atom, single: E
                     var o = options;
                     o.file_writes = writes;
                     if (fresh) cwd.deleteFile(io, out_path) catch {}; // ziglint-ignore: Z026 -- cleanup is best effort
-                    const t = std.Io.Timestamp.now(io, .awake);
+                    const t = Io.Timestamp.now(io, .awake);
                     try Elf.link(gpa, io, cwd, out_path, atoms, o);
                     t_best.* = @min(t_best.*, elapsed(io, t));
                 }
                 try checkFile(gpa, io, expected);
             }
         }
-        std.debug.print(
+        print(
             \\    link to a file, {s}: auto {d:.2} ms on 1 thread, {d:.2} ms on {d}; map {d:.2}, {d:.2}; pwrite {d:.2}, {d:.2}
             \\
         , .{ case, ms(best[0][0]), ms(best[0][1]), cpus, ms(best[1][0]), ms(best[1][1]), ms(best[2][0]), ms(best[2][1]) });
@@ -338,7 +341,7 @@ fn linkToFile(gpa: std.mem.Allocator, io: std.Io, atoms: []const Atom, single: E
 
 /// `benchNumbered` for Mach-O, which numbers its imports too and has no
 /// debug info. Compares against the key-based link of the kept atoms.
-fn benchNumberedMachO(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, all: []const Atom, options: MachO.Options, cpus: usize) !void {
+fn benchNumberedMachO(gpa: Allocator, arena: Allocator, io: std.Io, all: []const Atom, options: MachO.Options, cpus: usize) !void {
     var numbers: std.AutoHashMapUnmanaged(Atom.SymbolKey, u32) = .empty;
     var kept: std.ArrayList(Atom) = .empty;
     for (all) |a| {
@@ -385,7 +388,7 @@ fn benchNumberedMachO(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.
         for (0..runs) |_| best = @min(best, try timeEmit(MachO, gpa, io, kept.items, o));
         break :blk best;
     };
-    std.debug.print("  keys, deduplicated atoms: emit {d:.2} ms on {d}\n", .{ ms(keyed_parallel), cpus });
+    print("  keys, deduplicated atoms: emit {d:.2} ms on {d}\n", .{ ms(keyed_parallel), cpus });
     for ([_]struct { []const u8, []const Atom }{ .{ "scattered", kept.items }, .{ "packed", packed_atoms } }) |v| {
         const name, const atoms = v;
         var parallel = single;
@@ -399,7 +402,7 @@ fn benchNumberedMachO(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.
         for (0..runs) |_| {
             for (&best, [_]MachO.Options{ single, parallel }) |*b, o| b.* = @min(b.*, try timeEmit(MachO, gpa, io, atoms, o));
         }
-        std.debug.print("  numbered, {s}: emit {d:.2} ms on 1 thread, {d:.2} ms on {d}\n", .{ name, ms(best[0]), ms(best[1]), cpus });
+        print("  numbered, {s}: emit {d:.2} ms on 1 thread, {d:.2} ms on {d}\n", .{ name, ms(best[0]), ms(best[1]), cpus });
     }
 }
 
@@ -413,16 +416,16 @@ fn put(comptime T: type, pack: []align(16) u8, at: *usize, items: []const T) []c
 }
 
 /// Panics, saying where, unless `out_path` holds `expected`.
-fn checkFile(gpa: std.mem.Allocator, io: std.Io, expected: []const u8) !void {
-    const file = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
+fn checkFile(gpa: Allocator, io: std.Io, expected: []const u8) !void {
+    const file = try Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
     defer gpa.free(file);
     const first = std.mem.findDiff(u8, file, expected) orelse return;
     std.debug.panic("link wrote different bytes than emit returned: {d} bytes, expected {d}, first difference at 0x{x}", .{ file.len, expected.len, first });
 }
 
 /// Times `emit`, and for Mach-O with debug info, building the dSYM too.
-fn timeEmit(comptime L: type, gpa: std.mem.Allocator, io: std.Io, atoms: []const Atom, options: L.Options) !u64 {
-    const t = std.Io.Timestamp.now(io, .awake);
+fn timeEmit(comptime L: type, gpa: Allocator, io: std.Io, atoms: []const Atom, options: L.Options) !u64 {
+    const t = Io.Timestamp.now(io, .awake);
     if (L == MachO and options.debug.len > 0) {
         const out = try MachO.emitWithDsym(gpa, io, atoms, options);
         const ns = elapsed(io, t);
@@ -440,7 +443,7 @@ fn rate(n: usize, ns: u64) f64 {
     return @as(f64, @floatFromInt(n)) / (@as(f64, @floatFromInt(ns)) / 1e9);
 }
 
-fn generate(arena: std.mem.Allocator, rand: std.Random, keys: []const Atom.SymbolKey, names: []const []const u8, mode: Mode, format: Format, imports: []const MachO.Import) !struct { []Atom, []Atom.Debug } {
+fn generate(arena: Allocator, rand: std.Random, keys: []const Atom.SymbolKey, names: []const []const u8, mode: Mode, format: Format, imports: []const MachO.Import) !struct { []Atom, []Atom.Debug } {
     var atoms: std.ArrayList(Atom) = .empty;
     // Each function's debug info, by its index in `atoms` before shuffling.
     var debug: std.ArrayList(Atom.Debug) = .empty;
@@ -552,8 +555,8 @@ fn generate(arena: std.mem.Allocator, rand: std.Random, keys: []const Atom.Symbo
     return .{ shuffled, debug.items };
 }
 
-fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
-    return @intCast(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds);
+fn elapsed(io: std.Io, start: Io.Timestamp) u64 {
+    return @intCast(start.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds);
 }
 
 fn ms(ns: u64) f64 {

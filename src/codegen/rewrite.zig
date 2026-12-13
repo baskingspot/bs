@@ -13,6 +13,7 @@
 //! the caller's constants. Runs on the Sema thread, which may intern.
 
 const std = @import("std");
+const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
@@ -739,29 +740,29 @@ test eval {
         }
     }.f;
     // Wrapping at the type's width.
-    try std.testing.expectEqual(4, eval(.add_wrap, k(250, u8_), k(10, u8_), u8_));
-    try std.testing.expectEqual(0x80, eval(.sub_wrap, k(0x7f, i8_), k(0xff, i8_), i8_)); // 127 - -1
+    try testing.expectEqual(4, eval(.add_wrap, k(250, u8_), k(10, u8_), u8_));
+    try testing.expectEqual(0x80, eval(.sub_wrap, k(0x7f, i8_), k(0xff, i8_), i8_)); // 127 - -1
     // Arithmetic shift for signed, logical for unsigned; oversized shifts
     // stay.
-    try std.testing.expectEqual(0xfc, eval(.shr, k(0xf0, i8_), k(2, i8_), i8_));
-    try std.testing.expectEqual(0x3c, eval(.shr, k(0xf0, u8_), k(2, u8_), u8_));
-    try std.testing.expectEqual(null, eval(.shl, k(1, u8_), k(8, u8_), u8_));
+    try testing.expectEqual(0xfc, eval(.shr, k(0xf0, i8_), k(2, i8_), i8_));
+    try testing.expectEqual(0x3c, eval(.shr, k(0xf0, u8_), k(2, u8_), u8_));
+    try testing.expectEqual(null, eval(.shl, k(1, u8_), k(8, u8_), u8_));
     // Signed division rounds as each tag says; -128 / -1 and / 0 stay.
-    try std.testing.expectEqual(0xfe, eval(.div_trunc, k(0xf9, i8_), k(3, i8_), i8_)); // -7 / 3 = -2
-    try std.testing.expectEqual(0xfd, eval(.div_floor, k(0xf9, i8_), k(3, i8_), i8_)); // -3
-    try std.testing.expectEqual(3, eval(.div_ceil, k(7, i8_), k(3, i8_), i8_));
-    try std.testing.expectEqual(0xfe, eval(.div_ceil, k(0xf9, i8_), k(3, i8_), i8_)); // ceil(-7/3) = -2
-    try std.testing.expectEqual(0xff, eval(.rem, k(0xf9, i8_), k(3, i8_), i8_)); // -1
-    try std.testing.expectEqual(2, eval(.mod, k(0xf9, i8_), k(3, i8_), i8_));
-    try std.testing.expectEqual(null, eval(.div_trunc, k(0x80, i8_), k(0xff, i8_), i8_));
-    try std.testing.expectEqual(null, eval(.rem, k(5, u8_), k(0, u8_), u8_));
+    try testing.expectEqual(0xfe, eval(.div_trunc, k(0xf9, i8_), k(3, i8_), i8_)); // -7 / 3 = -2
+    try testing.expectEqual(0xfd, eval(.div_floor, k(0xf9, i8_), k(3, i8_), i8_)); // -3
+    try testing.expectEqual(3, eval(.div_ceil, k(7, i8_), k(3, i8_), i8_));
+    try testing.expectEqual(0xfe, eval(.div_ceil, k(0xf9, i8_), k(3, i8_), i8_)); // ceil(-7/3) = -2
+    try testing.expectEqual(0xff, eval(.rem, k(0xf9, i8_), k(3, i8_), i8_)); // -1
+    try testing.expectEqual(2, eval(.mod, k(0xf9, i8_), k(3, i8_), i8_));
+    try testing.expectEqual(null, eval(.div_trunc, k(0x80, i8_), k(0xff, i8_), i8_));
+    try testing.expectEqual(null, eval(.rem, k(5, u8_), k(0, u8_), u8_));
     // Compares read the operands' signedness.
-    try std.testing.expectEqual(1, eval(.cmp_lt, k(0xff, i8_), k(0, i8_), u1_));
-    try std.testing.expectEqual(0, eval(.cmp_lt, k(0xff, u8_), k(0, u8_), u1_));
+    try testing.expectEqual(1, eval(.cmp_lt, k(0xff, i8_), k(0, i8_), u1_));
+    try testing.expectEqual(0, eval(.cmp_lt, k(0xff, u8_), k(0, u8_), u1_));
     // Casts: `intcast` keeps the value or does not fold, `trunc` keeps the
     // low bits.
-    try std.testing.expectEqual(0xffff, eval(.intcast, k(0xff, i8_), null, .{ .signedness = .signed, .bits = 16 }));
-    try std.testing.expectEqual(null, eval(.intcast, k(0xff, i8_), null, .{ .signedness = .unsigned, .bits = 16 }));
-    try std.testing.expectEqual(0x34, eval(.trunc, k(0x1234, .{ .signedness = .unsigned, .bits = 16 }), null, u8_));
-    try std.testing.expectEqual(0x0f, eval(.not, k(0xf0, u8_), null, u8_));
+    try testing.expectEqual(0xffff, eval(.intcast, k(0xff, i8_), null, .{ .signedness = .signed, .bits = 16 }));
+    try testing.expectEqual(null, eval(.intcast, k(0xff, i8_), null, .{ .signedness = .unsigned, .bits = 16 }));
+    try testing.expectEqual(0x34, eval(.trunc, k(0x1234, .{ .signedness = .unsigned, .bits = 16 }), null, u8_));
+    try testing.expectEqual(0x0f, eval(.not, k(0xf0, u8_), null, u8_));
 }

@@ -11,6 +11,8 @@
 //! "Comptime memory" section.
 
 const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
 const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -27,7 +29,7 @@ const Ir = @import("Ir.zig");
 const Ref = Ir.Inst.Ref;
 const Type = @import("Type.zig");
 const Zcu = @import("Zcu.zig");
-const print = @import("Ir/print.zig");
+const IrPrint = @import("Ir/print.zig");
 const vector = @import("codegen/vector.zig");
 const diag = @import("diag.zig");
 const Incremental = @import("Incremental.zig");
@@ -1366,7 +1368,7 @@ pub fn populateTestFunctions(zcu: *Zcu) CompileError!void {
     for (elems, zcu.test_functions.items) |*e, test_nav| {
         const t = ip.getNav(test_nav);
         if (t.status != .resolved) return;
-        const name = try print.navNameAlloc(ip, test_nav, sema.arena);
+        const name = try IrPrint.navNameAlloc(ip, test_nav, sema.arena);
         const name_ptr = try sema.stringLiteral(name);
         const many = try sema.intern(.{ .ptr = .{ .ty = .manyptr_const_u8_type, .base = ip.keyPayload(.ptr, name_ptr).base } });
         const name_val = try sema.intern(.{ .slice = .{ .ty = .slice_const_u8_type, .ptr = many, .len = try sema.intValue(.usize_type, name.len) } });
@@ -2362,9 +2364,9 @@ const FmtType = struct {
     ty: Index,
     /// Whether `fail` notes where the type is declared.
     decl_note: bool = true,
-    /// Analysis reads the names it renders (`print.Names.read`).
-    pub fn format(f: FmtType, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try print.printTypeIn(f.ip, f.ty, w, .read);
+    /// Analysis reads the names it renders (`IrPrint.Names.read`).
+    pub fn format(f: FmtType, w: *Io.Writer) Io.Writer.Error!void {
+        try IrPrint.printTypeIn(f.ip, f.ty, w, .read);
     }
 };
 
@@ -2376,8 +2378,8 @@ const FmtValue = struct {
     ip: *const InternPool,
     val: Index,
     language: frontend.Language,
-    pub fn format(f: FmtValue, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try print.printValueIn(f.ip, f.val, w, 3, .read, f.language);
+    pub fn format(f: FmtValue, w: *Io.Writer) Io.Writer.Error!void {
+        try IrPrint.printValueIn(f.ip, f.val, w, 3, .read, f.language);
     }
 };
 
@@ -2720,7 +2722,7 @@ fn failDepLoop(sema: *Sema, block: *Block, src: Src) CompileError {
     const arena = zcu.arena.allocator();
     const msgs = try arena.alloc([]const u8, frames.len);
     for (frames, msgs) |f, *m| {
-        var aw: std.Io.Writer.Allocating = .init(arena);
+        var aw: Io.Writer.Allocating = .init(arena);
         sema.writeDepEdge(&aw.writer, f, frames.len == 1) catch return error.OutOfMemory;
         m.* = aw.written();
     }
@@ -2751,7 +2753,7 @@ fn failDepLoop(sema: *Sema, block: *Block, src: Src) CompileError {
 }
 
 /// Upstream's wording of request `f` in a dependency loop.
-fn writeDepEdge(sema: *Sema, w: *std.Io.Writer, f: DepFrame, alone: bool) std.Io.Writer.Error!void {
+fn writeDepEdge(sema: *Sema, w: *Io.Writer, f: DepFrame, alone: bool) Io.Writer.Error!void {
     try sema.writeDepUnit(w, f.owner);
     if (alone) return switch (f.wants) {
         .type_layout => w.print(" depends on itself {s}", .{f.reason.msg()}),
@@ -2761,12 +2763,12 @@ fn writeDepEdge(sema: *Sema, w: *std.Io.Writer, f: DepFrame, alone: bool) std.Io
     switch (f.wants) {
         .nav_val => |n| {
             try w.writeAll(" uses value of declaration '");
-            try print.writeNavName(sema.ip, n, w, .read);
+            try IrPrint.writeNavName(sema.ip, n, w, .read);
             try w.writeAll("' here");
         },
         .nav_ty => |n| {
             try w.writeAll(" uses type of declaration '");
-            try print.writeNavName(sema.ip, n, w, .read);
+            try IrPrint.writeNavName(sema.ip, n, w, .read);
             try w.writeAll("' here");
         },
         .type_layout => |t| try w.print(" depends on type '{f}' {s}", .{ FmtType{ .ip = sema.ip, .ty = t, .decl_note = false }, f.reason.msg() }),
@@ -2775,11 +2777,11 @@ fn writeDepEdge(sema: *Sema, w: *std.Io.Writer, f: DepFrame, alone: bool) std.Io
     }
 }
 
-fn writeDepUnit(sema: *Sema, w: *std.Io.Writer, u: DepUnit) std.Io.Writer.Error!void {
+fn writeDepUnit(sema: *Sema, w: *Io.Writer, u: DepUnit) Io.Writer.Error!void {
     switch (u) {
         .nav_val, .nav_ty => |n| {
             try w.writeAll(if (u == .nav_val) "value of declaration '" else "type of declaration '");
-            try print.writeNavName(sema.ip, n, w, .read);
+            try IrPrint.writeNavName(sema.ip, n, w, .read);
             try w.writeAll("'");
         },
         .type_layout => |t| try w.print("type '{f}'", .{FmtType{ .ip = sema.ip, .ty = t, .decl_note = false }}),
@@ -6375,10 +6377,10 @@ fn zirEmbedFile(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
     }
     const module = fe.module(file.module);
     const root: []const u8 = module.abs_root_dir orelse
-        std.Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
+        Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
         return sema.fail(block, src, "unable to resolve module directory '{s}': {t}", .{ module.root_dir, err });
-    const dir = std.Io.Dir.path.dirname(file.sub_path) orelse "";
-    const full = try std.Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, name });
+    const dir = Io.Dir.path.dirname(file.sub_path) orelse "";
+    const full = try Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, name });
     if (full.len <= root.len + 1 or !std.mem.startsWith(u8, full, root) or full[root.len] != '/')
         return sema.fail(block, sema.callArgSrc(src, false, 0), "embed of file outside package path: '{s}'", .{name});
     const sub_path = full[root.len + 1 ..];
@@ -7533,7 +7535,7 @@ fn isExternVar(ip: *const InternPool, nav: *const InternPool.Nav) bool {
 /// declaration.
 fn siteKey(sema: *Sema, block: *Block, kind: []const u8, node: Ast.Node.Offset) !InternPool.String {
     const ip = sema.ip;
-    var site: std.Io.Writer.Allocating = .init(sema.arena);
+    var site: Io.Writer.Allocating = .init(sema.arena);
     const owner_nav: InternPool.NavIndex = if (block.inlining) |inl|
         ip.keyPayload(.func, inl.func).owner_nav
     else switch (sema.owner) {
@@ -8065,8 +8067,8 @@ fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
         else
             sema.zcu.moduleRootFile(m).?
     else if (std.mem.endsWith(u8, path, ".zig")) blk: {
-        const dir = std.Io.Dir.path.dirname(this_file.sub_path) orelse "";
-        const sub = try std.Io.Dir.path.resolveAllocPosix(sema.arena, &.{ dir, path });
+        const dir = Io.Dir.path.dirname(this_file.sub_path) orelse "";
+        const sub = try Io.Dir.path.resolveAllocPosix(sema.arena, &.{ dir, path });
         if (std.mem.eql(u8, sub, "..") or std.mem.startsWith(u8, sub, "../")) return sema.fail(block, src, "import of file outside module path", .{});
         const key = try sema.arena.print("{d}:{s}", .{ @backingInt(this_file.module), sub });
         const file_index = fe.file_map.get(key) orelse return sema.fail(block, src, "unable to find '{s}'", .{path});
@@ -8102,10 +8104,10 @@ fn importZon(sema: *Sema, block: *Block, src: Src, path: []const u8, dep: ?Front
     const sub_path = if (dep) |m| sema.zcu.fe.module(m).root_file else blk: {
         const module = sema.zcu.fe.module(file.module);
         const root: []const u8 = module.abs_root_dir orelse
-            std.Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
+            Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
             return sema.fail(block, src, "unable to resolve module directory '{s}': {t}", .{ module.root_dir, err });
-        const dir = std.Io.Dir.path.dirname(file.sub_path) orelse "";
-        const full = try std.Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, path });
+        const dir = Io.Dir.path.dirname(file.sub_path) orelse "";
+        const full = try Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, path });
         if (full.len <= root.len + 1 or !std.mem.startsWith(u8, full, root) or full[root.len] != '/')
             return sema.fail(block, src, "import of file outside module path: '{s}'", .{path});
         break :blk full[root.len + 1 ..];
@@ -8123,7 +8125,7 @@ fn importZon(sema: *Sema, block: *Block, src: Src, path: []const u8, dep: ?Front
     // them as the file's own.
     if (tree.errors.len != 0) {
         const e = tree.errors[0];
-        var msg: std.Io.Writer.Allocating = .init(sema.arena);
+        var msg: Io.Writer.Allocating = .init(sema.arena);
         tree.renderError(e, &msg.writer) catch return error.OutOfMemory;
         const start = tree.tokenStart(e.token) + if (e.token_is_prev) @as(u32, @intCast(tree.tokenSlice(e.token).len)) else 0;
         try sema.zcu.addEmbedError(@intCast(index), .{ .start = start, .main = start, .end = start }, .syntax, "{s}", .{msg.written()});
@@ -8276,7 +8278,7 @@ const Zon = struct {
                     t.* = sema.ip.typeOf(v.*);
                 }
                 const ast_node = @backingInt(node.getAstNode(z.zoir));
-                const stem = std.Io.Dir.path.basenamePosix(sema.zcu.embed_files.values()[z.embed].sub_path);
+                const stem = Io.Dir.path.basenamePosix(sema.zcu.embed_files.values()[z.embed].sub_path);
                 const ty = try sema.internNamed(.{ .tuple_type = .{
                     .types = types,
                     .values = values,
@@ -8641,21 +8643,21 @@ const TypeName = struct {
 /// it: the declaration, the call, or what `anonTypeParent` names it after.
 fn typeName(sema: *Sema, block: *Block, strategy: Zir.Inst.NameStrategy, inst: Zir.Inst.Index, kind: Zcu.ContainerKind, captures: []const Index) Allocator.Error!TypeName {
     const ip = sema.ip;
-    var b: print.TemplateBuilder = .init(sema.arena);
+    var b: IrPrint.TemplateBuilder = .init(sema.arena);
     const w = &b.aw.writer;
     switch (strategy) {
         .parent => if (sema.owner_nav != .none and block.inlining == null) {
-            var aw: std.Io.Writer.Allocating = .init(sema.arena);
+            var aw: Io.Writer.Allocating = .init(sema.arena);
             sema.writeTypePath(&aw.writer, sema.owner_nav) catch return error.OutOfMemory;
             Zcu.writeCaptures(ip, &aw.writer, captures) catch return error.OutOfMemory;
-            print.writeNavName(ip, sema.owner_nav, w, b.names()) catch return error.OutOfMemory;
+            IrPrint.writeNavName(ip, sema.owner_nav, w, b.names()) catch return error.OutOfMemory;
             return .{ .name = .{ .creator = ip.getNav(sema.owner_nav).hash, .template = b.finish() }, .key = aw.written() };
         },
         .func => if (block.inlining) |inlining| {
             const nav = ip.keyPayload(.func, inlining.func).owner_nav;
             var h: InternPool.Hasher = .init("type name of a call");
             h.int(InternPool.Hash, ip.getNav(nav).hash);
-            print.writeNavName(ip, nav, w, b.names()) catch return error.OutOfMemory;
+            IrPrint.writeNavName(ip, nav, w, b.names()) catch return error.OutOfMemory;
             w.writeAll("(") catch return error.OutOfMemory;
             var first = true;
             for (inlining.args) |arg| {
@@ -8663,7 +8665,7 @@ fn typeName(sema: *Sema, block: *Block, strategy: Zir.Inst.NameStrategy, inst: Z
                 if (!first) w.writeAll(",") catch return error.OutOfMemory;
                 first = false;
                 h.int(InternPool.Hash, ip.stableHash(arg));
-                (if (ip.isType(arg)) print.printTypeIn(ip, arg, w, b.names()) else print.printValueIn(ip, arg, w, 1, b.names(), .newest)) catch return error.OutOfMemory;
+                (if (ip.isType(arg)) IrPrint.printTypeIn(ip, arg, w, b.names()) else IrPrint.printValueIn(ip, arg, w, 1, b.names(), .newest)) catch return error.OutOfMemory;
             }
             w.writeAll(")") catch return error.OutOfMemory;
             return .{ .name = .{ .creator = h.final(), .template = b.finish() }, .key = try sema.anonTypeKey(block, inst, captures) };
@@ -8695,7 +8697,7 @@ fn typeName(sema: *Sema, block: *Block, strategy: Zir.Inst.NameStrategy, inst: Z
 /// the container whose fields are being resolved, else
 /// `<namespace>.comptime`. Returns the stable hash of what it names it
 /// after, the candidate's creator.
-fn anonTypeParent(sema: *Sema, block: *const Block, b: *print.TemplateBuilder) Allocator.Error!InternPool.Hash {
+fn anonTypeParent(sema: *Sema, block: *const Block, b: *IrPrint.TemplateBuilder) Allocator.Error!InternPool.Hash {
     const ip = sema.ip;
     const w = &b.aw.writer;
     const nav: InternPool.NavIndex = if (block.inlining) |inlining|
@@ -8707,7 +8709,7 @@ fn anonTypeParent(sema: *Sema, block: *const Block, b: *print.TemplateBuilder) A
     else
         sema.owner_nav;
     if (nav != .none) {
-        print.writeNavName(ip, nav, w, b.names()) catch return error.OutOfMemory;
+        IrPrint.writeNavName(ip, nav, w, b.names()) catch return error.OutOfMemory;
         if (block.inlining == null and block.signature == .none and sema.func != .none and ip.keyPayload(.func, sema.func).generic_owner != .none) {
             w.print("__func_{x:0>8}", .{@as(u32, @truncate(ip.stableHash(sema.func)))}) catch return error.OutOfMemory;
             return ip.stableHash(sema.func);
@@ -8752,7 +8754,7 @@ const AnonTypeNumber = struct {
     ordinal: ?u32,
     offset: i64,
 
-    pub fn format(n: AnonTypeNumber, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn format(n: AnonTypeNumber, w: *Io.Writer) Io.Writer.Error!void {
         if (n.ordinal) |o| try w.print("{d}_", .{o});
         try w.print("{d}", .{n.offset});
     }
@@ -8771,7 +8773,7 @@ const AnonTypeNumber = struct {
 /// before. It must still tell distinct types apart, since their
 /// declarations' keys extend it.
 fn anonTypeKey(sema: *Sema, block: *Block, inst: Zir.Inst.Index, captures: []const Index) Allocator.Error![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(sema.arena);
+    var aw: Io.Writer.Allocating = .init(sema.arena);
     const w = &aw.writer;
     const nav, const base = sema.anonTypeBase(block);
     sema.writeTypePath(w, nav) catch return error.OutOfMemory;
@@ -8787,7 +8789,7 @@ fn anonTypeKey(sema: *Sema, block: *Block, inst: Zir.Inst.Index, captures: []con
 /// block, or of the container whose field types and defaults it resolves.
 /// Distinct instances of a generic type share one path, as they share the
 /// types they make that capture nothing of them.
-fn writeTypePath(sema: *Sema, w: *std.Io.Writer, nav: InternPool.NavIndex) std.Io.Writer.Error!void {
+fn writeTypePath(sema: *Sema, w: *Io.Writer, nav: InternPool.NavIndex) Io.Writer.Error!void {
     const ip = sema.ip;
     const zcu = sema.zcu;
     const ns_index = if (nav != .none) ip.getNav(nav).namespace else switch (sema.owner) {
@@ -8859,7 +8861,7 @@ fn resolveMemberBody(sema: *Sema, block: *Block, body: []const Zir.Inst.Index, b
 /// its arguments.
 fn inliningKey(sema: *Sema, inlining: *const Block.Inlining) Allocator.Error![]const u8 {
     const ip = sema.ip;
-    var aw: std.Io.Writer.Allocating = .init(sema.arena);
+    var aw: Io.Writer.Allocating = .init(sema.arena);
     const w = &aw.writer;
     w.print("{s}(", .{ip.stringSlice(ip.getNav(ip.keyPayload(.func, inlining.func).owner_nav).key)}) catch return error.OutOfMemory;
     for (inlining.args, 0..) |arg, i| {
@@ -9201,7 +9203,7 @@ fn internCallconv(sema: *Sema, block: *Block, src: Src, cc: Callconv) CompileErr
             if (cc.tag != .async) {
                 const archs = std.Target.Cpu.Arch.fromCallingConvention(cc.tag);
                 if (std.mem.findScalar(std.Target.Cpu.Arch, archs, target.arch()) == null) {
-                    var list: std.Io.Writer.Allocating = .init(sema.arena);
+                    var list: Io.Writer.Allocating = .init(sema.arena);
                     for (archs, 0..) |arch, i| list.writer.print("{s}'{t}'", .{ if (i == 0) "" else ", ", arch }) catch return error.OutOfMemory;
                     return sema.fail(block, src, "calling convention '{s}' only available on architectures {s}", .{ @tagName(cc.tag), list.written() });
                 }
@@ -19202,7 +19204,7 @@ fn anonStructInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index, src_node: As
     }
 
     const site = try sema.siteKey(block, "lit", src_node);
-    var b: print.TemplateBuilder = .init(sema.arena);
+    var b: IrPrint.TemplateBuilder = .init(sema.arena);
     const creator = try sema.anonTypeParent(block, &b);
     b.aw.writer.print("__struct_{f}", .{sema.anonTypeNumber(block, inst)}) catch return error.OutOfMemory;
 
@@ -19684,7 +19686,7 @@ fn zirCompileLog(sema: *Sema, block: *Block, ext: Zir.Inst.Extended.InstData) Co
     const extra = sema.code.extraData(Zir.Inst.NodeMultiOp, ext.operand);
     const args = sema.code.refSlice(extra.end, ext.small);
     const zcu = sema.zcu;
-    var aw: std.Io.Writer.Allocating = .init(zcu.arena.allocator());
+    var aw: Io.Writer.Allocating = .init(zcu.arena.allocator());
     const w = &aw.writer;
     for (args, 0..) |a, i| {
         const arg = sema.resolveInst(a);
@@ -21294,12 +21296,12 @@ fn lintCall(sema: *Sema, block: *Block, src: Src, nav: InternPool.NavIndex, call
     // then the fields.
     if (zcu.file(ip.containerType(ty).?.file).module != .std) return;
     const root = ip.getNav(navs[0]).val;
-    var path: std.Io.Writer.Allocating = .init(sema.arena);
+    var path: Io.Writer.Allocating = .init(sema.arena);
     path.writer.writeAll("std") catch return error.OutOfMemory;
     if (root != try zcu.fileRootType(zcu.moduleRootFile(.std) orelse return)) {
         if (zcu.file(ip.containerType(root).?.file).module != .std) return;
         path.writer.writeByte('.') catch return error.OutOfMemory;
-        print.writeTypeName(ip, root, &path.writer, .read) catch return error.OutOfMemory;
+        IrPrint.writeTypeName(ip, root, &path.writer, .read) catch return error.OutOfMemory;
     }
     var ends: [16]usize = undefined;
     ends[0] = path.written().len;
@@ -24674,9 +24676,9 @@ const test_panic =
 ;
 
 fn testAnalyze(source: []const u8) ![]u8 {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const full = try std.mem.concat(gpa, u8, &.{ source, test_panic });
     defer gpa.free(full);
@@ -24687,17 +24689,17 @@ fn testAnalyze(source: []const u8) ![]u8 {
     defer fe.deinit();
     var fe_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
     defer fe_errors.deinit();
-    try std.testing.expect(try fe.loadAll(&fe_errors));
+    try testing.expect(try fe.loadAll(&fe_errors));
 
     var zcu: Zcu = try .init(gpa, io, &fe);
     defer zcu.deinit();
-    var out: std.Io.Writer.Allocating = .init(gpa);
+    var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const Sink = struct {
-        w: *std.Io.Writer,
+        w: *Io.Writer,
         const Self = @This();
         pub fn function(s: *Self, z: *Zcu, ir: *const Ir) !void {
-            try print.dump(ir, &z.ip, s.w);
+            try IrPrint.dump(ir, &z.ip, s.w);
         }
     };
     var sink: Sink = .{ .w = &out.writer };
@@ -24711,8 +24713,8 @@ fn testAnalyze(source: []const u8) ![]u8 {
 
 fn expectAnalysis(source: []const u8, expected: []const u8) !void {
     const actual = try testAnalyze(source);
-    defer std.testing.allocator.free(actual);
-    try std.testing.expectEqualStrings(expected, actual);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings(expected, actual);
 }
 
 test "dump: runtime add gets an overflow check, comptime operands fold" {
@@ -24980,9 +24982,9 @@ test "errors: comptime-known values out of range" {
 
 /// Stable hashes of the elements of `const T = [_]type{ ... }` in `source`.
 fn testTypeHashes(source: []const u8, out: []InternPool.Hash) !void {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "t.zig", .data = source });
     const root = try gpa.print(".zig-cache/tmp/{s}/t.zig", .{tmp.sub_path});
@@ -24991,7 +24993,7 @@ fn testTypeHashes(source: []const u8, out: []InternPool.Hash) !void {
     defer fe.deinit();
     var fe_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
     defer fe_errors.deinit();
-    try std.testing.expect(try fe.loadAll(&fe_errors));
+    try testing.expect(try fe.loadAll(&fe_errors));
     var zcu: Zcu = try .init(gpa, io, &fe);
     defer zcu.deinit();
     const NoSink = struct {
@@ -25000,7 +25002,7 @@ fn testTypeHashes(source: []const u8, out: []InternPool.Hash) !void {
     };
     var sink: NoSink = .{};
     try zcu.analyzeAll(&sink);
-    try std.testing.expectEqual(0, zcu.errors.items.len);
+    try testing.expectEqual(0, zcu.errors.items.len);
     const ip = &zcu.ip;
     const nav = (try zcu.findDecl(0, try ip.getString(Zcu.tid, "T"))).?;
     const elems = ip.keyPayload(.aggregate, ip.getNav(nav).val).storage.elems;
@@ -25014,7 +25016,7 @@ test "anonymous types are keyed by unit and ordinal, not ZIR index" {
         \\comptime { _ = T; }
     , &a);
     // Identical text in one declaration still gives two distinct types.
-    try std.testing.expect(a[0] != a[1]);
+    try testing.expect(a[0] != a[1]);
     var b: [2]InternPool.Hash = undefined;
     try testTypeHashes(
         \\const Unrelated = struct { y: u32, fn f() void {} };
@@ -25022,5 +25024,5 @@ test "anonymous types are keyed by unit and ordinal, not ZIR index" {
         \\comptime { _ = T; }
     , &b);
     // Code above shifts every ZIR index; the keys stay put.
-    try std.testing.expectEqualSlices(InternPool.Hash, &a, &b);
+    try testing.expectEqualSlices(InternPool.Hash, &a, &b);
 }

@@ -7,6 +7,7 @@
 //! "Finding upstream zig" in docs/slop/architecture.md).
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 const Io = std.Io;
 const build_options = @import("build_options");
@@ -17,7 +18,7 @@ const Language = @import("language.zig").Language;
 pub const Found = struct { found: ?[]const u8, looked: []const u8 };
 
 /// Upstream zig 0.17.1 (`findZigFor`).
-pub fn findZig(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map) Found {
+pub fn findZig(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) Found {
     return findZigFor(arena, io, environ, .zig_0_17);
 }
 
@@ -33,7 +34,7 @@ pub fn envVar(language: Language) []const u8 {
 /// on PATH, else where `.agents/setup` installs it. For 0.16:
 /// `BS_ZIG_0_16`, else where `.agents/setup` installs it, else `zig` on
 /// PATH, which is usually the newest release's.
-pub fn findZigFor(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, language: Language) Found {
+pub fn findZigFor(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, language: Language) Found {
     if (environ.get(envVar(language))) |p| return .{ .found = p, .looked = p };
     return switch (language) {
         .zig_0_17 => onPath(arena, io, environ) orelse installed(arena, io, environ, language),
@@ -44,7 +45,7 @@ pub fn findZigFor(arena: std.mem.Allocator, io: Io, environ: *const std.process.
     };
 }
 
-fn onPath(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map) ?Found {
+fn onPath(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) ?Found {
     const path = environ.get("PATH") orelse return null;
     var it = std.mem.tokenizeScalar(u8, path, ':');
     while (it.next()) |dir| {
@@ -54,7 +55,7 @@ fn onPath(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.
     return null;
 }
 
-fn installed(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, language: Language) Found {
+fn installed(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, language: Language) Found {
     const version = language.versionString();
     const home = environ.get("HOME") orelse return .{ .found = null, .looked = "~/.cache/bs" };
     const host = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag);
@@ -77,7 +78,7 @@ const Check = union(enum) { lib_dir: []const u8, bad: []const u8 };
 /// `<global cache>/bs/zig/<hash>`, keyed by the binary's real path, inode,
 /// size, mtime and ctime, and the version for any but the newest, so that
 /// a build reads one small file instead of running zig (2–5 ms).
-fn check(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, zig: []const u8, version: []const u8) !Check {
+fn check(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, zig: []const u8, version: []const u8) !Check {
     const cwd = Io.Dir.cwd();
     const memo: ?[]const u8 = memo: {
         const real = cwd.realPathFileAlloc(io, zig, arena) catch break :memo null;
@@ -129,7 +130,7 @@ pub const LibDir = struct { path: []const u8, trusted: bool };
 /// default. One given explicitly is trusted if it is the default too, as
 /// under `bs build`, which passes the default to every step. Exits with an
 /// error when the default is needed and there is none.
-pub fn libDir(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, override: ?[]const u8, language: Language) !LibDir {
+pub fn libDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, override: ?[]const u8, language: Language) !LibDir {
     const explicit = override orelse environ.get("ZIG_LIB_DIR") orelse return switch (try defaultLibDir(arena, io, environ, global_cache, language)) {
         .path => |p| .{ .path = p, .trusted = true },
         .missing => |msg| main.fatal("{s}", .{msg}),
@@ -147,7 +148,7 @@ pub fn libDir(arena: std.mem.Allocator, io: Io, environ: *const std.process.Envi
 /// The lib directory of `language`'s upstream zig (`findZigFor`), else, in
 /// a development build of the newest, the one bs was built with, if it is
 /// still there. Otherwise why there is none, for the user.
-fn defaultLibDir(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, language: Language) !union(enum) { path: []const u8, missing: []const u8 } {
+fn defaultLibDir(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, global_cache: []const u8, language: Language) !union(enum) { path: []const u8, missing: []const u8 } {
     const version = language.versionString();
     const zig = findZigFor(arena, io, environ, language);
     const bad: ?[]const u8 = if (zig.found) |p| switch (try check(arena, io, environ, global_cache, p, version)) {

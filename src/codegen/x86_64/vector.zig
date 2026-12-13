@@ -16,6 +16,7 @@
 //! is read before r11 is written.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../../Ir.zig");
@@ -229,7 +230,7 @@ pub fn deferOperands(cg: *CodeGen, inst: Inst.Index, before: []const Inst.Index)
 fn viewedByNext(cg: *CodeGen, inst: Inst.Index, before: []const Inst.Index) bool {
     const all = cg.ssa.values.items(.inst);
     var j = (@intFromPtr(before.ptr) - @intFromPtr(all.ptr)) / @sizeOf(Inst.Index) + before.len;
-    std.debug.assert(all[j] == inst);
+    assert(all[j] == inst);
     const tags = cg.ir.instructions.items(.tag);
     const next = while (j + 1 < all.len) {
         j += 1;
@@ -491,7 +492,7 @@ fn chunk(cg: *CodeGen, ref: Ref, k: u32) Error!Chunk {
     const i = ref.toIndex().?;
     switch (cg.homes[@backingInt(i)]) {
         .xmm => |x| {
-            std.debug.assert(k == 0);
+            assert(k == 0);
             return .{ .reg = x };
         },
         // rbp is 16-byte aligned; a stack argument may be only 8.

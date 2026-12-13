@@ -19,6 +19,7 @@
 //! build whose files all stat as recorded runs nothing.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const main = @import("main.zig");
 const cache = @import("cache.zig");
@@ -431,7 +432,7 @@ pub fn cImport(init: std.process.Init, job: *const main.Job, c_src: []const u8, 
 }
 
 /// Upstream's `-mcpu`: the model and every feature, each `+` or `-`.
-fn mcpuArg(arena: std.mem.Allocator, target: *const std.Target) ![]const u8 {
+fn mcpuArg(arena: Allocator, target: *const std.Target) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     try buf.print(arena, "-mcpu={s}", .{target.cpu.model.name});
     for (target.cpu.arch.allFeaturesList(), 0..) |feature, i| {
@@ -442,7 +443,7 @@ fn mcpuArg(arena: std.mem.Allocator, target: *const std.Target) ![]const u8 {
 }
 
 /// 0.16's `-mcpu`, as `mcpuArg`, from 0.16's tables.
-fn mcpu016Arg(arena: std.mem.Allocator, arch: std.Target.Cpu.Arch, names: cpu016.Names) ![]const u8 {
+fn mcpu016Arg(arena: Allocator, arch: std.Target.Cpu.Arch, names: cpu016.Names) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     try buf.print(arena, "-mcpu={s}", .{names.model});
     var on = names.features;
