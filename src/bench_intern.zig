@@ -167,6 +167,6 @@ fn makeKeys(rec: *Recorder, rand: std.Random) !void {
     }
 }
 
-fn elapsed(io: std.Io, start: Io.Timestamp) u64 {
+fn elapsed(io: Io, start: Io.Timestamp) u64 {
     return @intCast(start.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds);
 }

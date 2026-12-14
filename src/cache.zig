@@ -575,7 +575,7 @@ test {
 test "maintainCompilations keeps tools in use and recent programs, and ranks tools after newer compilations" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const t = std.testing;
+    const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const now = Io.Clock.real.now(io);
