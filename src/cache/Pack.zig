@@ -302,14 +302,14 @@ pub const LinkAtoms = struct {
         return d;
     }
 
-    pub inline fn prefetch(in: LinkAtoms, i: usize, comptime keys: bool) void { // ziglint-ignore: Z037 -- pub inline, called from Incremental.zig; Z037 reads `pub inline` as private
+    pub inline fn prefetch(in: LinkAtoms, i: usize, comptime keys: bool) void {
         _ = keys;
         const p = in.rec(i);
         @prefetch(p, .{});
         @prefetch(p + 64, .{});
     }
 
-    pub inline fn prefetchDebug(in: LinkAtoms, j: usize) void { // ziglint-ignore: Z037 -- pub inline, called from Incremental.zig; Z037 reads `pub inline` as private
+    pub inline fn prefetchDebug(in: LinkAtoms, j: usize) void {
         @prefetch(in.rec(in.debug_atoms[j]), .{});
     }
 };

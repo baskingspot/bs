@@ -2680,7 +2680,7 @@ const hint_rax: u8 = 0xfd;
 
 /// `r`'s index in `alloc_regs`, or `Ssa.no_reg`.
 fn allocIndex(r: Reg) u8 {
-    const i = std.mem.findScalar(Reg, &alloc_regs, r) orelse return Ssa.no_reg; // ziglint-ignore: Z010 -- a u8 constant of Ssa, which `.no_reg` cannot name
+    const i = std.mem.findScalar(Reg, &alloc_regs, r) orelse return Ssa.no_reg;
     return @intCast(i);
 }
 
@@ -5070,12 +5070,12 @@ fn tiedOperand(cg: *CodeGen, inst: Inst.Index) u32 {
     }
     var t: T = .{};
     Ssa.forEachOperand(ir, inst, &t);
-    const first = t.first orelse return Ssa.no_tie; // ziglint-ignore: Z010 -- a u32 constant of Ssa, which `.no_tie` cannot name
-    const i = first.toIndex() orelse return Ssa.no_tie; // ziglint-ignore: Z010 -- a u32 constant of Ssa, which `.no_tie` cannot name
+    const first = t.first orelse return Ssa.no_tie;
+    const i = first.toIndex() orelse return Ssa.no_tie;
     // A by-reference argument's register holds its address (`Home.ind`),
     // whose memory the lowering may still read after writing the result.
     if (ir.instructions.items(.tag)[@backingInt(i)] == .arg and cg.fn_ty.cc == .auto and
-        cg.autoClass(ir.instructions.items(.data)[@backingInt(i)].arg.ty) == .memory) return Ssa.no_tie; // ziglint-ignore: Z010 -- a u32 constant of Ssa, which `.no_tie` cannot name
+        cg.autoClass(ir.instructions.items(.data)[@backingInt(i)].arg.ty) == .memory) return Ssa.no_tie;
     return @backingInt(i);
 }
 

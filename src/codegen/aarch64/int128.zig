@@ -67,7 +67,7 @@ pub fn tiedOperand(cg: *CodeGen, inst: Inst.Index) u32 {
         .not, .intcast, .trunc, .bitcast => data.ty_op.operand,
         else => return Ssa.no_tie,
     };
-    const i = ref.toIndex() orelse return Ssa.no_tie; // ziglint-ignore: Z010 -- a u32 constant of Ssa, which `.no_tie` cannot name
+    const i = ref.toIndex() orelse return Ssa.no_tie;
     return if (lowers(cg, inst) == .pair and is128(cg.ip, cg.typeOf(ref))) @backingInt(i) else Ssa.no_tie;
 }
 

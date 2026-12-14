@@ -1621,7 +1621,7 @@ inline fn itemOf(ip: *const InternPool, index: Index) ItemRef {
 }
 
 /// The `Key` tag of `index`, from its item tag alone.
-pub inline fn keyTag(ip: *const InternPool, index: Index) KeyTag { // ziglint-ignore: Z037 -- pub inline, called throughout src; Z037 reads `pub inline` as private
+pub inline fn keyTag(ip: *const InternPool, index: Index) KeyTag {
     return keyTagOf(ip.itemOf(index).tag);
 }
 
