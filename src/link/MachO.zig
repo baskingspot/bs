@@ -61,6 +61,9 @@
 //! address for the calling thread in x0.
 
 const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
+const assert = std.debug.assert;
 const builtin = @import("builtin");
 const macho = std.macho;
 const Allocator = std.mem.Allocator;
@@ -85,9 +88,10 @@ const writeStruct = Elf.writeStruct;
 
 comptime {
     // Structs are copied into the output as host bytes.
-    std.debug.assert(builtin.cpu.arch.endian() == .little);
+    assert(builtin.cpu.arch.endian() == .little);
 }
 
+// ast-grep-ignore: public-struct-field-default -- options bag: the link's knobs
 pub const Options = struct {
     /// Called as `main(argc, argv, envp, apple)` by dyld (LC_MAIN); returning
     /// from it exits with its result. Not used for a dylib.
@@ -154,6 +158,7 @@ pub const Options = struct {
 };
 
 /// `Elf.Symbols` with the imports numbered too.
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the linker
 pub const Symbols = struct {
     /// One per atom.
     atoms: []const Elf.NumberedAtom,
@@ -177,6 +182,7 @@ pub const Symbols = struct {
 /// What makes the output a dynamic library: no __PAGEZERO, no entry
 /// point or dyld path, an LC_ID_DYLIB, and its exports in the exports
 /// trie and as external symbols, as ld64 writes one.
+// ast-grep-ignore: public-struct-field-default -- record: version 1.0 unless told
 pub const Dylib = struct {
     /// LC_ID_DYLIB's name: what a program linked against the library
     /// records to load it by (`@rpath/libfoo.dylib`).
@@ -189,6 +195,7 @@ pub const Dylib = struct {
     exports: []const Export,
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: what its declaration says
 pub const Export = struct {
     key: SymbolKey,
     name: []const u8,
@@ -196,6 +203,7 @@ pub const Export = struct {
     weak: bool = false,
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: the first library unless named
 pub const Import = struct {
     key: SymbolKey,
     /// The symbol's name without Darwin's leading underscore, which the
@@ -207,6 +215,7 @@ pub const Import = struct {
 };
 
 /// A library an LC_LOAD_DYLIB loads, as its LC_ID_DYLIB names it.
+// ast-grep-ignore: public-struct-field-default -- record: version 1.0 unless told
 pub const Lib = struct {
     install_name: []const u8,
     current_version: u32 = 0x10000,
@@ -235,15 +244,15 @@ pub const Error = Elf.Error;
 /// mapping must be invalidated with msync(MS_INVALIDATE) before exec, or
 /// the kernel kills every run of the file (golang/go#42684), which costs
 /// another 4 ms.
-pub fn link(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
+pub fn link(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
     return linkInput(gpa, io, dir, sub_path, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options);
 }
 
 /// `link` with the atoms and their debug info read from `input`, which has
 /// `Elf.AtomSlice`'s declarations; `options.debug` is not used.
-pub fn linkInput(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, input: anytype, options: Options) !void {
+pub fn linkInput(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, input: anytype, options: Options) !void {
     var o = options;
-    if (o.identifier == null) o.identifier = std.Io.Dir.path.basename(sub_path);
+    if (o.identifier == null) o.identifier = Io.Dir.path.basename(sub_path);
     var out: Elf.MemoryOutput = .{ .gpa = gpa };
     defer gpa.free(out.buf);
     if (input.debugLen() == 0) {
@@ -255,7 +264,7 @@ pub fn linkInput(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const 
         defer dsym_parent.close(io);
         // A debugger may have the old file mapped, so it is replaced, not
         // overwritten.
-        const dsym_name = std.Io.Dir.path.basename(sub_path);
+        const dsym_name = Io.Dir.path.basename(sub_path);
         dsym_parent.deleteFile(io, dsym_name) catch |err| switch (err) {
             error.FileNotFound => {},
             else => |e| return e,
@@ -279,12 +288,12 @@ pub fn linkInput(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const 
 
 /// Links `atoms` into the bytes of an executable, owned by the caller,
 /// the same as `link` writes; the dSYM is not built.
-pub fn emit(gpa: Allocator, io: std.Io, atoms: []const Atom, options: Options) Error![]u8 {
+pub fn emit(gpa: Allocator, io: Io, atoms: []const Atom, options: Options) Error![]u8 {
     return emitInput(gpa, io, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options);
 }
 
 /// `emit` with the atoms read from `input` (see `linkInput`).
-pub fn emitInput(gpa: Allocator, io: std.Io, input: anytype, options: Options) Error![]u8 {
+pub fn emitInput(gpa: Allocator, io: Io, input: anytype, options: Options) Error![]u8 {
     var out: Elf.MemoryOutput = .{ .gpa = gpa };
     errdefer gpa.free(out.buf);
     try build(gpa, io, input, options, &out, {}, "");
@@ -294,7 +303,7 @@ pub fn emitInput(gpa: Allocator, io: std.Io, input: anytype, options: Options) E
 /// The dSYM's DWARF file, written with pwrite from a buffer per thread, one
 /// contiguous range at a time, as `Elf.link` writes, rather than through a
 /// mapping, which would fault in and zero every page of the new file.
-const DsymFile = struct { file: std.Io.File };
+const DsymFile = struct { file: Io.File };
 
 /// An executable and its dSYM's DWARF file, owned by the caller.
 pub const Emitted = struct { exe: []u8, dsym: []u8 };
@@ -302,7 +311,7 @@ pub const Emitted = struct { exe: []u8, dsym: []u8 };
 /// `emit`, and the DWARF file that `link` writes into the dSYM bundle
 /// (empty without debug info). The N_OSO of `Options.stabs` names no
 /// path.
-pub fn emitWithDsym(gpa: Allocator, io: std.Io, atoms: []const Atom, options: Options) Error!Emitted {
+pub fn emitWithDsym(gpa: Allocator, io: Io, atoms: []const Atom, options: Options) Error!Emitted {
     const input: Elf.AtomSlice = .{ .atoms = atoms, .debug_entries = options.debug };
     var out: Elf.MemoryOutput = .{ .gpa = gpa };
     errdefer gpa.free(out.buf);
@@ -462,7 +471,7 @@ const mh_execute_header = "__mh_execute_header";
 /// links fixups into per-page chains, and a parallel pass that hashes
 /// pages for the code signature.
 /// `oso` is the dSYM's path, for `Options.stabs`.
-fn build(gpa: Allocator, io: std.Io, input: anytype, options: Options, out: anytype, dsym_out: anytype, oso: []const u8) !void {
+fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype, dsym_out: anytype, oso: []const u8) !void {
     const Link = LinkOf(@TypeOf(input));
     var unused_diag: Diagnostic = .{};
     const diag = options.diag orelse &unused_diag;
@@ -959,7 +968,7 @@ fn build(gpa: Allocator, io: std.Io, input: anytype, options: Options, out: anyt
     // The dSYM's DWARF file: header, load commands (see `writeDsymHeader`),
     // then the __DWARF segment's sections from a 4 KiB boundary.
     const has_dsym = @TypeOf(dsym_out) != void;
-    var dwarf: Dwarf = .{};
+    var dwarf: Dwarf = .{ .units = .empty, .info_size = 0, .ranges_size = 0, .line_size = 0, .aranges_size = 0, .n_frames = 0, .frame_bytes = 0, .arena = .{} };
     defer dwarf.deinit(gpa);
     var dsym_layout: DsymLayout = undefined;
     if (has_dsym) {
@@ -1249,7 +1258,7 @@ fn build(gpa: Allocator, io: std.Io, input: anytype, options: Options, out: anyt
     }
     w.put(macho.linkedit_data_command{ .cmd = .FUNCTION_STARTS, .dataoff = @intCast(func_starts_off), .datasize = @intCast(func_starts_size) });
     w.put(macho.linkedit_data_command{ .cmd = .CODE_SIGNATURE, .dataoff = @intCast(sig_off), .datasize = @intCast(sig_size) });
-    std.debug.assert(w.at == cmds_end);
+    assert(w.at == cmds_end);
 
     try sign(io, n_threads, buf, @intCast(sig_off), uuid_at, identifier, seg_file_end[0], dylib == null);
 
@@ -1393,7 +1402,7 @@ fn writeDsymHeader(dsym: []u8, dl: DsymLayout, uuid: [16]u8, exe_segs: []const u
     var w: CmdWriter = .{ .buf = dsym, .at = @sizeOf(macho.mach_header_64) };
     w.put(macho.uuid_command{ .uuid = uuid });
     // The executable's segments, without file contents.
-    std.debug.assert(exe_segs.len == dl.exe_segs_size);
+    assert(exe_segs.len == dl.exe_segs_size);
     @memcpy(dsym[w.at..][0..exe_segs.len], exe_segs);
     var at = w.at;
     w.at += exe_segs.len;
@@ -1442,7 +1451,7 @@ fn writeDsymHeader(dsym: []u8, dl: DsymLayout, uuid: [16]u8, exe_segs: []const u
         });
     }
     w.put(macho.symtab_command{ .symoff = @intCast(dl.symoff), .nsyms = dl.nsyms, .stroff = @intCast(dl.stroff), .strsize = dl.strsize });
-    std.debug.assert(w.at == @sizeOf(macho.mach_header_64) + dl.sizeofcmds);
+    assert(w.at == @sizeOf(macho.mach_header_64) + dl.sizeofcmds);
     @memset(dsym[w.at..dl.dwarf_off], 0);
 }
 
@@ -2288,7 +2297,7 @@ fn LinkOf(comptime Input: type) type {
                 if (write) run_end = start + @as(u32, @intCast(input.atom(atom).bytes.len));
             }
             if (gaps) l.gapEntries(gap_lo, gap_hi, page, &n, &first, &encoding, &run_end, &lsda, write);
-            if (write) std.debug.assert(lsda == if (chunk + 1 < l.unwind_pages.len) l.unwind_pages[chunk + 1].lsda else l.n_lsdas);
+            if (write) assert(lsda == if (chunk + 1 < l.unwind_pages.len) l.unwind_pages[chunk + 1].lsda else l.n_lsdas);
             if (n > 0 and encoding != 0) {
                 if (write) putUnwindEntry(page, n, run_end, 0);
                 n += 1;
@@ -2305,7 +2314,7 @@ fn LinkOf(comptime Input: type) type {
                         Elf.pwriteAll(fd, a, l.dsym_aranges_off + u.aranges_off) catch l.fail(l.chunks.len + chunk, begin, error.WriteFailed, .{});
                     }
                 }
-                std.debug.assert(n == l.unwind_pages[chunk].count);
+                assert(n == l.unwind_pages[chunk].count);
                 for (0..unwindPageCount(n)) |k| writeStruct(page[k * 0x1000 ..], macho.unwind_info_regular_second_level_page_header{
                     .entryPageOffset = unwind_page_header_size,
                     .entryCount = @intCast(@min(unwind_page_entries, n - k * unwind_page_entries)),
@@ -2656,7 +2665,7 @@ fn buildExportsTrie(gpa: Allocator, entries: []const TrieEntry) Allocator.Error!
     @memset(out, 0);
     var at: u32 = 0;
     for (nodes.items) |n| {
-        std.debug.assert(at == n.offset);
+        assert(at == n.offset);
         if (n.terminal) |t| {
             at += writeUleb(out[at..], ulebLen(t.flags) + ulebLen(t.offset));
             at += writeUleb(out[at..], t.flags);
@@ -2674,7 +2683,7 @@ fn buildExportsTrie(gpa: Allocator, entries: []const TrieEntry) Allocator.Error!
             at += writeUleb(out[at..], nodes.items[e.node].offset);
         }
     }
-    std.debug.assert(at == len);
+    assert(at == len);
     return out;
 }
 
@@ -2702,7 +2711,7 @@ inline fn writeUleb(out: []u8, value: u64) u32 {
 
 const exports_trie = "\x00\x01" ++ mh_execute_header ++ "\x00\x17" ++ "\x02\x00\x00\x00" ++ "\x00\x00\x00\x00\x00";
 comptime {
-    std.debug.assert(2 + mh_execute_header.len + 2 == 0x17 and exports_trie.len % 8 == 0);
+    assert(2 + mh_execute_header.len + 2 == 0x17 and exports_trie.len % 8 == 0);
 }
 
 /// The chained fixups blob (`LC_DYLD_CHAINED_FIXUPS`): a
@@ -2834,7 +2843,7 @@ fn checkEntry(l: anytype, index: usize, key: SymbolKey, diag: *Diagnostic) Error
     return error.InvalidRelocation;
 }
 
-fn sign(io: std.Io, n_threads: usize, buf: []u8, sig_off: u32, uuid_at: usize, identifier: []const u8, text_end: u64, main_binary: bool) !void {
+fn sign(io: Io, n_threads: usize, buf: []u8, sig_off: u32, uuid_at: usize, identifier: []const u8, text_end: u64, main_binary: bool) !void {
     const n_slots = std.math.divCeil(u32, sig_off, sig_page_size) catch unreachable;
     const cd_off = sig_off + @sizeOf(macho.SuperBlob) + @sizeOf(macho.BlobIndex);
     const ident_off = @sizeOf(macho.CodeDirectory);
@@ -2909,8 +2918,8 @@ fn sign(io: std.Io, n_threads: usize, buf: []u8, sig_off: u32, uuid_at: usize, i
 }
 
 test "links and runs a program that writes from __TEXT,__const and exits with 42" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
 
     const msg_text = "Hello from bs!\n";
     const msg: SymbolKey = .fromContents(.rodata, .@"1", msg_text, &.{}, &.{});
@@ -2968,21 +2977,15 @@ test "links and runs a program that writes from __TEXT,__const and exits with 42
     try s.brk(1);
     try s.finish();
 
-    const msg_atom: Atom = .{ .key = msg, .name = "__anon_msg", .section = .rodata, .bytes = msg_text };
+    const msg_atom: Atom = .{ .key = msg, .name = "__anon_msg", .section = .rodata, .bytes = msg_text, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none };
     const atoms = [_]Atom{
-        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = s.code.items, .targets = s.refs.targets.keys(), .relocs = s.refs.relocs.items },
+        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = s.code.items, .targets = s.refs.targets.keys(), .relocs = s.refs.relocs.items, .zero_fill = 0, .unwind = .none },
         msg_atom,
-        .{ .key = write_msg, .name = "write_msg", .section = .text, .alignment = .@"4", .bytes = w.code.items, .targets = w.refs.targets.keys(), .relocs = w.refs.relocs.items },
-        .{ .key = status, .name = "status", .section = .bss, .alignment = .@"4", .zero_fill = 4 },
-        .{ .key = msg_ptr, .name = "msg_ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{msg}, .relocs = &.{
-            .init(0, .aarch64_abs64, 0, 0),
-        } },
-        .{ .key = write_ptr, .name = "write_ptr", .section = .rodata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{write}, .relocs = &.{
-            .init(0, .aarch64_abs64, 0, 0),
-        } },
-        .{ .key = code_const, .name = "code_const", .section = .rodata, .alignment = .@"4", .bytes = &@as([8]u8, @splat(0)), .targets = &.{exit_code}, .relocs = &.{
-            .init(4, .value32, 0, 0),
-        } },
+        .{ .key = write_msg, .name = "write_msg", .section = .text, .alignment = .@"4", .bytes = w.code.items, .targets = w.refs.targets.keys(), .relocs = w.refs.relocs.items, .zero_fill = 0, .unwind = .none },
+        .{ .key = status, .name = "status", .section = .bss, .alignment = .@"4", .zero_fill = 4, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = msg_ptr, .name = "msg_ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{msg}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = write_ptr, .name = "write_ptr", .section = .rodata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{write}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = code_const, .name = "code_const", .section = .rodata, .alignment = .@"4", .bytes = &@as([8]u8, @splat(0)), .targets = &.{exit_code}, .relocs = &.{.init(4, .value32, 0, 0)}, .zero_fill = 0, .unwind = .none },
         // A second function's copy of the same constant.
         msg_atom,
     };
@@ -2995,14 +2998,14 @@ test "links and runs a program that writes from __TEXT,__const and exits with 42
 
     const bytes = try emit(gpa, io, &atoms, options);
     defer gpa.free(bytes);
-    try std.testing.expectEqual(1, std.mem.count(u8, bytes, msg_text));
+    try testing.expectEqual(1, std.mem.count(u8, bytes, msg_text));
     const four = try emit(gpa, io, &atoms, o: {
         var o = options;
         o.threads = 4;
         break :o o;
     });
     defer gpa.free(four);
-    try std.testing.expectEqualSlices(u8, bytes, four);
+    try testing.expectEqualSlices(u8, bytes, four);
     // The main thread gets upstream's 16 MiB stack, not the kernel's 8.
     const stacksize = s: {
         const header = std.mem.bytesToValue(macho.mach_header_64, bytes[0..@sizeOf(macho.mach_header_64)]);
@@ -3014,10 +3017,10 @@ test "links and runs a program that writes from __TEXT,__const and exits with 42
         }
         return error.TestUnexpectedResult;
     };
-    try std.testing.expectEqual(16 * 1024 * 1024, stacksize);
+    try testing.expectEqual(16 * 1024 * 1024, stacksize);
 
     if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try link(gpa, io, tmp.dir, "hello", &atoms, options);
     const path = try gpa.print(".zig-cache/tmp/{s}/hello", .{tmp.sub_path});
@@ -3025,40 +3028,50 @@ test "links and runs a program that writes from __TEXT,__const and exits with 42
     // `link` names the signature after the file, as `emit` was told to.
     const file = try tmp.dir.readFileAlloc(io, "hello", gpa, .unlimited);
     defer gpa.free(file);
-    try std.testing.expectEqualSlices(u8, bytes, file);
+    try testing.expectEqualSlices(u8, bytes, file);
     const result = try std.process.run(gpa, io, .{ .argv = &.{path} });
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
-    try std.testing.expectEqualStrings(msg_text, result.stdout);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 42 }, result.term);
+    try testing.expectEqualStrings(msg_text, result.stdout);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, result.term);
 
     const verify = try std.process.run(gpa, io, .{ .argv = &.{ "codesign", "--verify", "--strict", path } });
     defer gpa.free(verify.stdout);
     defer gpa.free(verify.stderr);
-    try std.testing.expectEqualStrings("", verify.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, verify.term);
+    try testing.expectEqualStrings("", verify.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, verify.term);
 
     // The same key with different contents is a conflict, not a duplicate;
     // absolute addresses in code have no fixup to carry them.
     var diag: Diagnostic = .{};
-    const conflicting = [_]Atom{ atoms[0], .{ .key = main, .name = "other", .section = .text, .bytes = "\xc0\x03\x5f\xd6" } };
-    try std.testing.expectError(error.DuplicateSymbol, emit(gpa, io, &conflicting, .{ .entry = main, .diag = &diag }));
-    try std.testing.expectEqualStrings("other", diag.atom);
-    const abs_in_text = [_]Atom{.{ .key = main, .name = "main", .section = .text, .bytes = &@as([8]u8, @splat(0)), .targets = &.{main}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)} }};
-    try std.testing.expectError(error.InvalidRelocation, emit(gpa, io, &abs_in_text, .{ .entry = main }));
+    const conflicting = [_]Atom{ atoms[0], .{
+        .key = main,
+        .name = "other",
+        .section = .text,
+        .bytes = "\xc0\x03\x5f\xd6",
+        .alignment = .@"1",
+        .zero_fill = 0,
+        .targets = &.{},
+        .relocs = &.{},
+        .unwind = .none,
+    } };
+    try testing.expectError(error.DuplicateSymbol, emit(gpa, io, &conflicting, .{ .entry = main, .diag = &diag }));
+    try testing.expectEqualStrings("other", diag.atom);
+    const abs_in_text = [_]Atom{.{ .key = main, .name = "main", .section = .text, .bytes = &@as([8]u8, @splat(0)), .targets = &.{main}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .alignment = .@"1", .zero_fill = 0, .unwind = .none }};
+    try testing.expectError(error.InvalidRelocation, emit(gpa, io, &abs_in_text, .{ .entry = main }));
     // A movz takes only a link-time value, and only one that fits 16 bits.
-    try std.testing.expectError(error.RelocationOverflow, emit(gpa, io, &atoms, o: {
+    try testing.expectError(error.RelocationOverflow, emit(gpa, io, &atoms, o: {
         var o = options;
         o.values = &.{.{ .key = exit_code, .value = 0x10000 }};
         break :o o;
     }));
-    const movz_of_addr = [_]Atom{.{ .key = main, .name = "main", .section = .text, .bytes = "\x00\x00\x80\x52", .targets = &.{main}, .relocs = &.{.init(0, .aarch64_movw_value16, 0, 0)} }};
-    try std.testing.expectError(error.InvalidRelocation, emit(gpa, io, &movz_of_addr, .{ .entry = main }));
+    const movz_of_addr = [_]Atom{.{ .key = main, .name = "main", .section = .text, .bytes = "\x00\x00\x80\x52", .targets = &.{main}, .relocs = &.{.init(0, .aarch64_movw_value16, 0, 0)}, .alignment = .@"1", .zero_fill = 0, .unwind = .none }};
+    try testing.expectError(error.InvalidRelocation, emit(gpa, io, &movz_of_addr, .{ .entry = main }));
 }
 
 test "an alias links as a reference to its target, with numbered symbols too" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const main: SymbolKey = .fromName("main");
     const msg: SymbolKey = .fromName("msg");
     const write: SymbolKey = .fromName("import.write");
@@ -3075,9 +3088,9 @@ test "an alias links as a reference to its target, with numbered symbols too" {
     };
     var atoms: [2][3]Atom = undefined;
     for (&atoms, [_][]const SymbolKey{ &.{ msg_alias, write_alias, v_alias }, &.{ msg, write, v } }, &relocs) |*set, targets, *set_relocs| set.* = .{
-        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = "\xc0\x03\x5f\xd6" },
-        .{ .key = msg, .name = "msg", .section = .rodata, .bytes = "hi from dyld\x00" },
-        .{ .key = .fromName("table"), .name = "table", .section = .data, .alignment = .@"8", .bytes = &zeros, .targets = targets, .relocs = set_relocs },
+        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = "\xc0\x03\x5f\xd6", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = msg, .name = "msg", .section = .rodata, .bytes = "hi from dyld\x00", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("table"), .name = "table", .section = .data, .alignment = .@"8", .bytes = &zeros, .targets = targets, .relocs = set_relocs, .zero_fill = 0, .unwind = .none },
     };
     const imports = [_]Import{.{ .key = write, .name = "write" }};
     const values = [_]Value{.{ .key = v, .value = 5 }};
@@ -3090,7 +3103,7 @@ test "an alias links as a reference to its target, with numbered symbols too" {
     defer gpa.free(want);
     const linked = try emit(gpa, io, &atoms[0], .{ .entry = main, .imports = &imports, .values = &values, .aliases = &aliases });
     defer gpa.free(linked);
-    try std.testing.expectEqualSlices(u8, want, linked);
+    try testing.expectEqualSlices(u8, want, linked);
 
     // Numbers: the atoms, the import, the value, then the aliases.
     const numbering = [_]SymbolKey{ main, msg, .fromName("table"), write, v, msg_alias, write_alias, v_alias };
@@ -3111,21 +3124,21 @@ test "an alias links as a reference to its target, with numbered symbols too" {
         .len = numbering.len,
     } });
     defer gpa.free(numbered);
-    try std.testing.expectEqualSlices(u8, want, numbered);
+    try testing.expectEqualSlices(u8, want, numbered);
 
     var moved = aliases;
     moved[1].addend = 8;
-    try std.testing.expectError(error.InvalidRelocation, emit(gpa, io, &atoms[0], .{ .entry = main, .imports = &imports, .values = &values, .aliases = &moved }));
+    try testing.expectError(error.InvalidRelocation, emit(gpa, io, &atoms[0], .{ .entry = main, .imports = &imports, .values = &values, .aliases = &moved }));
 }
 
 test "an entry that is an alias starts at its target plus the addend, with numbered symbols too" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     // A C `main` 4 bytes into its section's atom (`Emit.finish`'s
     // `bs.entry`), after another function's `ret`.
     const text_key: SymbolKey = .fromName("m.o:__text");
     const entry: SymbolKey = .fromName("bs.entry");
-    const atoms = [_]Atom{.{ .key = text_key, .name = "__text", .section = .text, .alignment = .@"4", .bytes = "\xc0\x03\x5f\xd6\x1f\x20\x03\xd5" }};
+    const atoms = [_]Atom{.{ .key = text_key, .name = "__text", .section = .text, .alignment = .@"4", .bytes = "\xc0\x03\x5f\xd6\x1f\x20\x03\xd5", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none }};
     const aliases = [_]Elf.Alias{.{ .key = entry, .target = text_key, .addend = 4 }};
     const at_atom = try emit(gpa, io, &atoms, .{ .entry = text_key });
     defer gpa.free(at_atom);
@@ -3139,8 +3152,8 @@ test "an entry that is an alias starts at its target plus the addend, with numbe
         .len = 2,
     } });
     defer gpa.free(numbered);
-    try std.testing.expectEqual(entryOffset(at_atom) + 4, entryOffset(keyed));
-    try std.testing.expectEqualSlices(u8, keyed, numbered);
+    try testing.expectEqual(entryOffset(at_atom) + 4, entryOffset(keyed));
+    try testing.expectEqualSlices(u8, keyed, numbered);
 }
 
 /// LC_MAIN's `entryoff` in executable `bytes`.
@@ -3157,8 +3170,8 @@ fn entryOffset(bytes: []const u8) u64 {
 
 test "gives each thread its own thread-locals from __thread_data and __thread_bss" {
     if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
 
     const main: SymbolKey = .fromName("main");
     const run: SymbolKey = .fromName("run");
@@ -3240,19 +3253,19 @@ test "gives each thread its own thread-locals from __thread_data and __thread_bs
     try m.finish();
 
     const atoms = [_]Atom{
-        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = m.code.items, .targets = m.refs.targets.keys(), .relocs = m.refs.relocs.items },
-        .{ .key = zero, .name = "zero", .section = .tbss, .alignment = .@"4", .zero_fill = 4 },
-        .{ .key = counter, .name = "counter", .section = .tdata, .alignment = .@"8", .bytes = &.{ 5, 0, 0, 0, 0, 0, 0, 0 } },
-        .{ .key = run, .name = "run", .section = .text, .alignment = .@"4", .bytes = r.code.items, .targets = r.refs.targets.keys(), .relocs = r.refs.relocs.items },
-        .{ .key = big, .name = "big", .section = .tbss, .alignment = .@"16", .zero_fill = 100 },
-        .{ .key = ptr, .name = "ptr", .section = .tdata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{target}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)} },
-        .{ .key = target, .name = "target", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)) },
+        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = m.code.items, .targets = m.refs.targets.keys(), .relocs = m.refs.relocs.items, .zero_fill = 0, .unwind = .none },
+        .{ .key = zero, .name = "zero", .section = .tbss, .alignment = .@"4", .zero_fill = 4, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = counter, .name = "counter", .section = .tdata, .alignment = .@"8", .bytes = &.{ 5, 0, 0, 0, 0, 0, 0, 0 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = run, .name = "run", .section = .text, .alignment = .@"4", .bytes = r.code.items, .targets = r.refs.targets.keys(), .relocs = r.refs.relocs.items, .zero_fill = 0, .unwind = .none },
+        .{ .key = big, .name = "big", .section = .tbss, .alignment = .@"16", .zero_fill = 100, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = ptr, .name = "ptr", .section = .tdata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{target}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = target, .name = "target", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const options: Options = .{
         .entry = main,
         .imports = &.{ .{ .key = pthread_create, .name = "pthread_create" }, .{ .key = pthread_join, .name = "pthread_join" }, .{ .key = exit, .name = "exit" } },
     };
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try link(gpa, io, tmp.dir, "tlv", &atoms, options);
     const path = try gpa.print(".zig-cache/tmp/{s}/tlv", .{tmp.sub_path});
@@ -3260,19 +3273,19 @@ test "gives each thread its own thread-locals from __thread_data and __thread_bs
     const result = try std.process.run(gpa, io, .{ .argv = &.{path} });
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 42 }, result.term);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, result.term);
 
     // A tlvp relocation takes only a thread-local.
     var diag: Diagnostic = .{};
     var bad = atoms;
     bad[0].targets = &.{target};
     bad[0].relocs = &.{.init(0, .aarch64_tlvp_page21, 0, 0)};
-    try std.testing.expectError(error.InvalidRelocation, emit(gpa, io, &bad, .{ .entry = main, .imports = options.imports, .diag = &diag }));
+    try testing.expectError(error.InvalidRelocation, emit(gpa, io, &bad, .{ .entry = main, .imports = options.imports, .diag = &diag }));
 }
 
 test "chained fixups list no zero-fill page of __DATA" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     // A rebase in __data, then 64 KiB of __bss: four zero-fill pages that
     // the starts must not list, or page-in linking maps them from the file.
     const main: SymbolKey = .fromName("main");
@@ -3280,9 +3293,9 @@ test "chained fixups list no zero-fill page of __DATA" {
     const zeros: SymbolKey = .fromName("zeros");
     const ret = [_]u8{ 0xc0, 0x03, 0x5f, 0xd6 };
     const atoms = [_]Atom{
-        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &ret },
-        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{zeros}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)} },
-        .{ .key = zeros, .name = "zeros", .section = .bss, .alignment = .@"8", .zero_fill = 64 << 10 },
+        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &ret, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{zeros}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = zeros, .name = "zeros", .section = .bss, .alignment = .@"8", .zero_fill = 64 << 10, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const out = try emit(gpa, io, &atoms, .{ .entry = main });
     defer gpa.free(out);
@@ -3297,7 +3310,7 @@ test "chained fixups list no zero-fill page of __DATA" {
         .DYLD_CHAINED_FIXUPS => fixups = lc.cast(macho.linkedit_data_command).?,
         else => {},
     };
-    try std.testing.expect(data_seg.?.vmsize >= data_seg.?.filesize + (64 << 10));
+    try testing.expect(data_seg.?.vmsize >= data_seg.?.filesize + (64 << 10));
     // __DATA's dyld_chained_starts_in_segment, by its segment offset.
     const blob = out[fixups.?.dataoff..][0..fixups.?.datasize];
     const image = blob[std.mem.readInt(u32, blob[4..8], .little)..];
@@ -3305,12 +3318,12 @@ test "chained fixups list no zero-fill page of __DATA" {
         const info = std.mem.readInt(u32, image[4 + 4 * s ..][0..4], .little);
         if (info != 0 and std.mem.readInt(u64, image[info + 8 ..][0..8], .little) == data_seg.?.fileoff) break image[info..];
     } else return error.TestUnexpectedResult;
-    try std.testing.expectEqual(try std.math.divCeil(u64, data_seg.?.filesize, page_size), @as(u64, std.mem.readInt(u16, starts[20..22], .little)));
+    try testing.expectEqual(try std.math.divCeil(u64, data_seg.?.filesize, page_size), @as(u64, std.mem.readInt(u16, starts[20..22], .little)));
 }
 
 test "a pointer to an absolute value is written as is, with no fixup" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     // A rebase, a pointer to the absolute 0x1234 (`.quad sym` for
     // `.set sym, 0x1234`), and a rebase: ld64 slides neither the value
     // nor anything else for it, so the page's chain links the two rebases.
@@ -3319,29 +3332,27 @@ test "a pointer to an absolute value is written as is, with no fixup" {
     const abs: SymbolKey = .fromName("abs");
     const ret = [_]u8{ 0xc0, 0x03, 0x5f, 0xd6 };
     const atoms = [_]Atom{
-        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &ret },
-        .{ .key = .fromName("table"), .name = "table", .section = .data, .alignment = .@"8", .bytes = &@as([24]u8, @splat(0)), .targets = &.{ zeros, abs }, .relocs = &.{
-            .init(0, .aarch64_abs64, 0, 0), .init(8, .aarch64_abs64, 1, 0), .init(16, .aarch64_abs64, 0, 8),
-        } },
-        .{ .key = zeros, .name = "zeros", .section = .bss, .alignment = .@"8", .zero_fill = 16 },
+        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &ret, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("table"), .name = "table", .section = .data, .alignment = .@"8", .bytes = &@as([24]u8, @splat(0)), .targets = &.{ zeros, abs }, .relocs = &.{ .init(0, .aarch64_abs64, 0, 0), .init(8, .aarch64_abs64, 1, 0), .init(16, .aarch64_abs64, 0, 8) }, .zero_fill = 0, .unwind = .none },
+        .{ .key = zeros, .name = "zeros", .section = .bss, .alignment = .@"8", .zero_fill = 16, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const out = try emit(gpa, io, &atoms, .{ .entry = main, .values = &.{.{ .key = abs, .value = 0x1234 }} });
     defer gpa.free(out);
     const table = out[testMachOSymbol(out, "table").? - base_address ..][0..24];
-    try std.testing.expectEqual(0x1234, std.mem.readInt(u64, table[8..16], .little));
+    try testing.expectEqual(0x1234, std.mem.readInt(u64, table[8..16], .little));
     // DYLD_CHAINED_PTR_64_OFFSET rebases: the first's `next` (bits 51..62,
     // in 4-byte strides) skips the value to the third, which ends the
     // chain.
     const first = std.mem.readInt(u64, table[0..8], .little);
     const third = std.mem.readInt(u64, table[16..24], .little);
-    try std.testing.expectEqual(16 / 4, (first >> 51) & 0xfff);
-    try std.testing.expectEqual(0, (third >> 51) & 0xfff);
-    try std.testing.expectEqual(first & 0xf_ffff_ffff, (third & 0xf_ffff_ffff) - 8);
+    try testing.expectEqual(16 / 4, (first >> 51) & 0xfff);
+    try testing.expectEqual(0, (third >> 51) & 0xfff);
+    try testing.expectEqual(first & 0xf_ffff_ffff, (third & 0xf_ffff_ffff) - 8);
 }
 
 test "links many chunks of atoms and pages of fixups the same way on any number of threads" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3365,7 +3376,7 @@ test "links many chunks of atoms and pages of fixups the same way on any number 
     var constants: [50]Atom = undefined;
     for (&constants, 0..) |*c, j| {
         const bytes = try arena.dupe(u8, std.mem.asBytes(&@as(u32, @intCast(j + 1))));
-        c.* = .{ .key = .fromContents(.rodata, .@"4", bytes, &.{}, &.{}), .name = "", .section = .rodata, .alignment = .@"4", .bytes = bytes };
+        c.* = .{ .key = .fromContents(.rodata, .@"4", bytes, &.{}, &.{}), .name = "", .section = .rodata, .alignment = .@"4", .bytes = bytes, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none };
     }
     const key = struct {
         fn f(prefix: []const u8, i: usize) SymbolKey {
@@ -3392,25 +3403,25 @@ test "links many chunks of atoms and pages of fixups the same way on any number 
             if (tdata) {
                 expected +%= @intCast(i % 50 + 1);
                 const bytes = try arena.dupe(u8, std.mem.asBytes(&@as(u32, @intCast(i % 50 + 1))));
-                try atoms.append(arena, .{ .key = tl, .name = "td", .section = .tdata, .alignment = alignment, .bytes = bytes });
+                try atoms.append(arena, .{ .key = tl, .name = "td", .section = .tdata, .alignment = alignment, .bytes = bytes, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
             } else {
-                try atoms.append(arena, .{ .key = tl, .name = "tb", .section = .tbss, .alignment = alignment, .zero_fill = 4 + i % 5 });
+                try atoms.append(arena, .{ .key = tl, .name = "tb", .section = .tbss, .alignment = alignment, .zero_fill = 4 + i % 5, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none });
             }
         }
         try e.b(.{ .sym = if (i + 1 < n) key("f", i + 1) else finish });
         try e.finish();
         expected +%= @intCast(i % 50 + 1);
         const alignments = [_]std.mem.Alignment{ .@"4", .@"16", .@"64" };
-        try atoms.append(arena, .{ .key = key("f", i), .name = try arena.print("f{d}", .{i}), .section = .text, .alignment = alignments[i % 3], .bytes = e.code.items, .targets = e.refs.targets.keys(), .relocs = e.refs.relocs.items });
+        try atoms.append(arena, .{ .key = key("f", i), .name = try arena.print("f{d}", .{i}), .section = .text, .alignment = alignments[i % 3], .bytes = e.code.items, .targets = e.refs.targets.keys(), .relocs = e.refs.relocs.items, .zero_fill = 0, .unwind = .none });
         try atoms.append(arena, constants[i % 50]);
-        if (i % 7 == 0) try atoms.append(arena, .{ .key = key("pad", i), .name = "pad", .section = .bss, .alignment = .@"8", .zero_fill = i % 13 });
+        if (i % 7 == 0) try atoms.append(arena, .{ .key = key("pad", i), .name = "pad", .section = .bss, .alignment = .@"8", .zero_fill = i % 13, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     }
     for (0..n_nodes) |k| {
         const last = k + 1 == n_nodes;
         const targets = try arena.dupe(SymbolKey, if (last) &.{constants[k % 50].key} else &.{ constants[k % 50].key, key("node", k + 1) });
         const relocs: []const Atom.Reloc = if (last) &.{.init(8, .aarch64_abs64, 0, 0)} else &.{ .init(0, .aarch64_abs64, 1, 0), .init(8, .aarch64_abs64, 0, 0) };
         expected +%= @intCast(k % 50 + 1);
-        try atoms.append(arena, .{ .key = key("node", k), .name = "node", .section = if (k % 2 == 0) .data else .rodata, .alignment = .@"8", .bytes = &@as([16]u8, @splat(0)), .targets = targets, .relocs = relocs });
+        try atoms.append(arena, .{ .key = key("node", k), .name = "node", .section = if (k % 2 == 0) .data else .rodata, .alignment = .@"8", .bytes = &@as([16]u8, @splat(0)), .targets = targets, .relocs = relocs, .zero_fill = 0, .unwind = .none });
     }
 
     var f: Encoder = .init(arena);
@@ -3429,20 +3440,20 @@ test "links many chunks of atoms and pages of fixups the same way on any number 
     try f.uxt(.byte, .x0, .x19);
     try f.bl(.{ .sym = exit });
     try f.finish();
-    try atoms.append(arena, .{ .key = finish, .name = "finish", .section = .text, .alignment = .@"4", .bytes = f.code.items, .targets = f.refs.targets.keys(), .relocs = f.refs.relocs.items });
-    try atoms.append(arena, .{ .key = msg, .name = "msg", .section = .rodata, .bytes = msg_text });
+    try atoms.append(arena, .{ .key = finish, .name = "finish", .section = .text, .alignment = .@"4", .bytes = f.code.items, .targets = f.refs.targets.keys(), .relocs = f.refs.relocs.items, .zero_fill = 0, .unwind = .none });
+    try atoms.append(arena, .{ .key = msg, .name = "msg", .section = .rodata, .bytes = msg_text, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     var s: Encoder = .init(arena);
     try s.movz(.x, .x19, 0, 0);
     try s.b(.{ .sym = key("f", 0) });
     try s.finish();
-    try atoms.append(arena, .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = s.code.items, .targets = s.refs.targets.keys(), .relocs = s.refs.relocs.items });
+    try atoms.append(arena, .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = s.code.items, .targets = s.refs.targets.keys(), .relocs = s.refs.relocs.items, .zero_fill = 0, .unwind = .none });
 
     const imports: []const Import = &.{ .{ .key = write, .name = "write" }, .{ .key = exit, .name = "exit" } };
     const one = try emit(gpa, io, atoms.items, .{ .entry = main, .imports = imports, .threads = 1, .identifier = "chunks" });
     defer gpa.free(one);
     const four = try emit(gpa, io, atoms.items, .{ .entry = main, .imports = imports, .threads = 4, .identifier = "chunks" });
     defer gpa.free(four);
-    try std.testing.expectEqualSlices(u8, one, four);
+    try testing.expectEqualSlices(u8, one, four);
 
     // The function starts list every function, the symbols in __text, in
     // address order, across chunks.
@@ -3456,8 +3467,8 @@ test "links many chunks of atoms and pages of fixups the same way on any number 
         }
         std.mem.sortUnstable(u64, from_symtab.items, {}, std.sort.asc(u64));
         const fs = testMachOCommand(macho.linkedit_data_command, one, .FUNCTION_STARTS).?;
-        try std.testing.expect(fs.datasize % 8 == 0 and fs.dataoff < st.symoff);
-        var r: std.Io.Reader = .fixed(one[fs.dataoff..][0..fs.datasize]);
+        try testing.expect(fs.datasize % 8 == 0 and fs.dataoff < st.symoff);
+        var r: Io.Reader = .fixed(one[fs.dataoff..][0..fs.datasize]);
         var from_starts: std.ArrayList(u64) = .empty;
         var addr: u64 = 0;
         while (true) {
@@ -3466,11 +3477,11 @@ test "links many chunks of atoms and pages of fixups the same way on any number 
             addr += delta;
             try from_starts.append(arena, addr);
         }
-        try std.testing.expectEqual(n + 2, from_starts.items.len);
-        try std.testing.expectEqualSlices(u64, from_symtab.items, from_starts.items);
+        try testing.expectEqual(n + 2, from_starts.items.len);
+        try testing.expectEqualSlices(u64, from_symtab.items, from_starts.items);
         // Room after the load commands.
         const hdr = std.mem.bytesToValue(macho.mach_header_64, one[0..@sizeOf(macho.mach_header_64)]);
-        try std.testing.expect(testMachOSection(one, "__text").?.offset >= @sizeOf(macho.mach_header_64) + hdr.sizeofcmds + 32);
+        try testing.expect(testMachOSection(one, "__text").?.offset >= @sizeOf(macho.mach_header_64) + hdr.sizeofcmds + 32);
     }
 
     // Numbered symbols, as the cache's manifest supplies them: the atoms
@@ -3502,7 +3513,7 @@ test "links many chunks of atoms and pages of fixups the same way on any number 
     for ([_]usize{ 1, 4 }) |threads| {
         const numbered = try emit(gpa, io, kept.items, .{ .entry = main, .imports = imports, .threads = threads, .identifier = "chunks", .symbols = symbols });
         defer gpa.free(numbered);
-        try std.testing.expectEqualSlices(u8, keyed, numbered);
+        try testing.expectEqualSlices(u8, keyed, numbered);
     }
     // So does an input returning records by value, which the linker checks
     // before reading, with the runs split between `targets` and
@@ -3517,12 +3528,12 @@ test "links many chunks of atoms and pages of fixups the same way on any number 
     for ([_]?Symbols{ null, split }) |input_symbols| {
         const from_input = try emitInput(gpa, io, input, .{ .entry = main, .imports = imports, .threads = 4, .identifier = "chunks", .symbols = input_symbols });
         defer gpa.free(from_input);
-        try std.testing.expectEqualSlices(u8, keyed, from_input);
+        try testing.expectEqualSlices(u8, keyed, from_input);
         var bad = input;
         bad.bad = &.{ kept.items.len - 1, 2500 };
         var input_diag: Diagnostic = .{};
-        try std.testing.expectError(error.InvalidInput, emitInput(gpa, io, bad, .{ .entry = main, .imports = imports, .threads = 4, .symbols = input_symbols, .diag = &input_diag }));
-        try std.testing.expectEqual(2500, input_diag.index.?);
+        try testing.expectError(error.InvalidInput, emitInput(gpa, io, bad, .{ .entry = main, .imports = imports, .threads = 4, .symbols = input_symbols, .diag = &input_diag }));
+        try testing.expectEqual(2500, input_diag.index.?);
     }
     // A run may not straddle the two.
     const two = for (kept.items, 0..) |a, i| {
@@ -3530,39 +3541,39 @@ test "links many chunks of atoms and pages of fixups the same way on any number 
     } else unreachable;
     split.targets = targets.items[0 .. numbered_atoms[two].targets + 1];
     split.targets_tail = targets.items[numbered_atoms[two].targets + 1 ..];
-    try std.testing.expectError(error.InvalidSymbols, emitInput(gpa, io, input, .{ .entry = main, .imports = imports, .symbols = split }));
+    try testing.expectError(error.InvalidSymbols, emitInput(gpa, io, input, .{ .entry = main, .imports = imports, .symbols = split }));
     // An import's number left undefined, and an entry that is not code.
     var diag: Diagnostic = .{};
     symbols.imports = &.{ import_numbers[0], symbols.len };
-    try std.testing.expectError(error.InvalidSymbols, emit(gpa, io, kept.items, .{ .entry = main, .imports = imports, .symbols = symbols }));
+    try testing.expectError(error.InvalidSymbols, emit(gpa, io, kept.items, .{ .entry = main, .imports = imports, .symbols = symbols }));
     symbols.imports = &.{ import_numbers[0], import_numbers[0] };
-    try std.testing.expectError(error.UndefinedSymbol, emit(gpa, io, kept.items, .{ .entry = main, .imports = imports, .symbols = symbols, .diag = &diag }));
-    try std.testing.expectEqual(exit, diag.target.?);
+    try testing.expectError(error.UndefinedSymbol, emit(gpa, io, kept.items, .{ .entry = main, .imports = imports, .symbols = symbols, .diag = &diag }));
+    try testing.expectEqual(exit, diag.target.?);
     symbols.imports = import_numbers;
     symbols.entry = numbers.get(msg).?;
-    try std.testing.expectError(error.InvalidRelocation, emit(gpa, io, kept.items, .{ .entry = main, .imports = imports, .symbols = symbols, .diag = &diag }));
-    try std.testing.expectEqualStrings("msg", diag.atom);
+    try testing.expectError(error.InvalidRelocation, emit(gpa, io, kept.items, .{ .entry = main, .imports = imports, .symbols = symbols, .diag = &diag }));
+    try testing.expectEqualStrings("msg", diag.atom);
 
     // Running the output needs a Mac.
     if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try link(gpa, io, tmp.dir, "chunks", atoms.items, .{ .entry = main, .imports = imports, .threads = 3 });
     const path = try gpa.print(".zig-cache/tmp/{s}/chunks", .{tmp.sub_path});
     defer gpa.free(path);
     const file = try tmp.dir.readFileAlloc(io, "chunks", gpa, .unlimited);
     defer gpa.free(file);
-    try std.testing.expectEqualSlices(u8, one, file);
+    try testing.expectEqualSlices(u8, one, file);
     const result = try std.process.run(gpa, io, .{ .argv = &.{path} });
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
-    try std.testing.expectEqualStrings(msg_text, result.stdout);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = @truncate(expected) }, result.term);
+    try testing.expectEqualStrings(msg_text, result.stdout);
+    try testing.expectEqual(std.process.Child.Term{ .exited = @truncate(expected) }, result.term);
 }
 
 test "writes a dSYM that std.debug symbolizes and __unwind_info for each function and input record" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3603,7 +3614,7 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
     try m.ldp(.dword, .fp, .lr, .{ .base = .sp, .offset = .{ .post = 16 } });
     try m.ret();
     try m.finish();
-    try atoms.append(arena, .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = m.code.items, .targets = m.refs.targets.keys(), .relocs = m.refs.relocs.items });
+    try atoms.append(arena, .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = m.code.items, .targets = m.refs.targets.keys(), .relocs = m.refs.relocs.items, .zero_fill = 0, .unwind = .none });
     const naked = struct {
         fn f(i: usize) bool {
             return i % 10 == 9;
@@ -3628,7 +3639,7 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
         }
         try e.finish();
         const name = try arena.print("f{d}", .{i});
-        const atom: Atom = .{ .key = fkey("f", i), .name = name, .section = .text, .alignment = if (i % 3 == 0) .@"16" else .@"4", .bytes = e.code.items, .targets = e.refs.targets.keys(), .relocs = e.refs.relocs.items, .unwind = if (naked(i)) .none else .frame_pointer };
+        const atom: Atom = .{ .key = fkey("f", i), .name = name, .section = .text, .alignment = if (i % 3 == 0) .@"16" else .@"4", .bytes = e.code.items, .targets = e.refs.targets.keys(), .relocs = e.refs.relocs.items, .unwind = if (naked(i)) .none else .frame_pointer, .zero_fill = 0 };
         const entry: Atom.Debug = .{ .file = files[i / 1000 % files.len], .name = name, .base_line = @intCast(i), .lines = lines.bytes.items, .unit = units[i / 300 % units.len] };
         try debug.append(arena, d: {
             var d = entry;
@@ -3643,7 +3654,7 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
             try atoms.append(arena, atom);
         }
         if (i % 7 == 0) {
-            try atoms.append(arena, .{ .key = fkey("helper", i), .name = "helper", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6, 0xc0, 0x03, 0x5f, 0xd6 } });
+            try atoms.append(arena, .{ .key = fkey("helper", i), .name = "helper", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6, 0xc0, 0x03, 0x5f, 0xd6 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
             if (i % 14 == 0) {
                 try unwind.append(arena, .{ .atom = fkey("helper", i), .offset = 0, .length = 8, .encoding = unwind_mode_dwarf, .fde = .{ .atom = eh, .offset = n_fdes * 16 } });
                 n_fdes += 1;
@@ -3653,10 +3664,10 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
         }
     }
     const eh_lead = 24;
-    try atoms.append(arena, .{ .key = .fromName("eh_frame0"), .name = ".__eh_frame", .section = .objc, .alignment = .@"4", .bytes = &@as([eh_lead]u8, @splat(0)) });
-    try atoms.append(arena, .{ .key = eh, .name = ".__eh_frame", .section = .objc, .alignment = .@"4", .bytes = try arena.alloc(u8, n_fdes * 16) });
-    try atoms.append(arena, .{ .key = pers, .name = "pers_slot", .section = .rodata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{main}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)} });
-    try atoms.append(arena, .{ .key = except, .name = "except", .section = .rodata, .alignment = .@"4", .bytes = try arena.alloc(u8, n) });
+    try atoms.append(arena, .{ .key = .fromName("eh_frame0"), .name = ".__eh_frame", .section = .objc, .alignment = .@"4", .bytes = &@as([eh_lead]u8, @splat(0)), .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
+    try atoms.append(arena, .{ .key = eh, .name = ".__eh_frame", .section = .objc, .alignment = .@"4", .bytes = try arena.alloc(u8, n_fdes * 16), .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
+    try atoms.append(arena, .{ .key = pers, .name = "pers_slot", .section = .rodata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{main}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none });
+    try atoms.append(arena, .{ .key = except, .name = "except", .section = .rodata, .alignment = .@"4", .bytes = try arena.alloc(u8, n), .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
 
     const options: Options = .{ .entry = main, .identifier = "prog", .debug = debug.items, .comp_dir = "/w", .unwind = unwind.items };
     const one = try emitWithDsym(gpa, io, atoms.items, o: {
@@ -3673,30 +3684,30 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
     });
     defer gpa.free(four.exe);
     defer gpa.free(four.dsym);
-    try std.testing.expectEqualSlices(u8, one.exe, four.exe);
-    try std.testing.expectEqualSlices(u8, one.dsym, four.dsym);
+    try testing.expectEqualSlices(u8, one.exe, four.exe);
+    try testing.expectEqualSlices(u8, one.dsym, four.dsym);
     const plain = try emit(gpa, io, atoms.items, options);
     defer gpa.free(plain);
-    try std.testing.expectEqualSlices(u8, one.exe, plain);
+    try testing.expectEqualSlices(u8, one.exe, plain);
     const stripped = try emit(gpa, io, atoms.items, o: {
         var o = options;
         o.debug = &.{};
         break :o o;
     });
     defer gpa.free(stripped);
-    try std.testing.expect(testMachOSection(stripped, "__unwind_info") == null);
+    try testing.expect(testMachOSection(stripped, "__unwind_info") == null);
 
     // `link` writes the same files, the DWARF one where std.debug and lldb
     // look for it.
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try link(gpa, io, tmp.dir, "prog", atoms.items, options);
     const written = try tmp.dir.readFileAlloc(io, "prog", gpa, .unlimited);
     defer gpa.free(written);
-    try std.testing.expectEqualSlices(u8, one.exe, written);
+    try testing.expectEqualSlices(u8, one.exe, written);
     const written_dsym = try tmp.dir.readFileAlloc(io, "prog.dSYM/Contents/Resources/DWARF/prog", gpa, .unlimited);
     defer gpa.free(written_dsym);
-    try std.testing.expectEqualSlices(u8, one.dsym, written_dsym);
+    try testing.expectEqualSlices(u8, one.dsym, written_dsym);
 
     // With `stabs`, as Zig 0.16's std.debug reads them: N_SOs with the
     // directory and unit, an N_OSO naming the dSYM by absolute path, then
@@ -3714,14 +3725,14 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
         for ([_][]const u8{ "__debug_info", "__debug_line", "__debug_rnglists" }) |name| {
             const a = testMachOSection(one.dsym, name).?;
             const b = testMachOSection(dsym, name).?;
-            try std.testing.expectEqualSlices(u8, one.dsym[a.offset..][0..a.size], dsym[b.offset..][0..b.size]);
+            try testing.expectEqualSlices(u8, one.dsym[a.offset..][0..a.size], dsym[b.offset..][0..b.size]);
         }
         var in_dsym: std.StringHashMapUnmanaged(u64) = .empty;
         const dst = testMachOCommand(macho.symtab_command, dsym, .SYMTAB).?;
         for (std.mem.bytesAsSlice(macho.nlist_64, dsym[dst.symoff..][0 .. dst.nsyms * @sizeOf(macho.nlist_64)])) |sym| {
-            try std.testing.expect(sym.n_type.bits.type == .sect);
+            try testing.expect(sym.n_type.bits.type == .sect);
             const gop = try in_dsym.getOrPut(arena, std.mem.sliceTo(dsym[dst.stroff + sym.n_strx ..], 0));
-            try std.testing.expect(!gop.found_existing);
+            try testing.expect(!gop.found_existing);
             gop.value_ptr.* = sym.n_value;
         }
         const st = testMachOCommand(macho.symtab_command, exe, .SYMTAB).?;
@@ -3729,29 +3740,29 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
         const so = for (syms, 0..) |sym, i| {
             if (sym.n_type.bits.is_stab != 0) break i;
         } else return error.TestUnexpectedResult;
-        try std.testing.expectEqualSlices(u8, &.{ macho.N_SO, macho.N_SO, macho.N_OSO }, &.{ @bitCast(syms[so].n_type), @bitCast(syms[so + 1].n_type), @bitCast(syms[so + 2].n_type) });
-        try std.testing.expectEqualStrings("/w", std.mem.sliceTo(exe[st.stroff + syms[so].n_strx ..], 0));
-        try std.testing.expectEqualStrings("prog", std.mem.sliceTo(exe[st.stroff + syms[so + 1].n_strx ..], 0));
+        try testing.expectEqualSlices(u8, &.{ macho.N_SO, macho.N_SO, macho.N_OSO }, &.{ @bitCast(syms[so].n_type), @bitCast(syms[so + 1].n_type), @bitCast(syms[so + 2].n_type) });
+        try testing.expectEqualStrings("/w", std.mem.sliceTo(exe[st.stroff + syms[so].n_strx ..], 0));
+        try testing.expectEqualStrings("prog", std.mem.sliceTo(exe[st.stroff + syms[so + 1].n_strx ..], 0));
         const first = so + 2;
         const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
-        try std.testing.expectEqualStrings(try arena.print("{s}/prog16.dSYM/Contents/Resources/DWARF/prog16", .{tmp_path}), std.mem.sliceTo(exe[st.stroff + syms[first].n_strx ..], 0));
+        try testing.expectEqualStrings(try arena.print("{s}/prog16.dSYM/Contents/Resources/DWARF/prog16", .{tmp_path}), std.mem.sliceTo(exe[st.stroff + syms[first].n_strx ..], 0));
         var funcs: std.StringHashMapUnmanaged(u64) = .empty;
         var at = first + 1;
         while (@as(u8, @bitCast(syms[at].n_type)) == macho.N_BNSYM) : (at += 4) {
             const fun = syms[at + 1];
-            try std.testing.expectEqualSlices(u8, &.{ macho.N_FUN, macho.N_FUN, macho.N_ENSYM }, &.{ @bitCast(fun.n_type), @bitCast(syms[at + 2].n_type), @bitCast(syms[at + 3].n_type) });
-            try std.testing.expectEqual(syms[at].n_value, fun.n_value);
+            try testing.expectEqualSlices(u8, &.{ macho.N_FUN, macho.N_FUN, macho.N_ENSYM }, &.{ @bitCast(fun.n_type), @bitCast(syms[at + 2].n_type), @bitCast(syms[at + 3].n_type) });
+            try testing.expectEqual(syms[at].n_value, fun.n_value);
             const name = std.mem.sliceTo(exe[st.stroff + fun.n_strx ..], 0);
-            try std.testing.expectEqual(fun.n_value, in_dsym.get(name).?);
-            try std.testing.expect(syms[at + 2].n_value > 0);
+            try testing.expectEqual(fun.n_value, in_dsym.get(name).?);
+            try testing.expect(syms[at + 2].n_value > 0);
             try funcs.put(arena, name, fun.n_value);
         }
-        try std.testing.expectEqual(macho.N_SO, @as(u8, @bitCast(syms[at].n_type)));
-        try std.testing.expectEqual(funcs.count(), in_dsym.count());
+        try testing.expectEqual(macho.N_SO, @as(u8, @bitCast(syms[at].n_type)));
+        try testing.expectEqual(funcs.count(), in_dsym.count());
         // main, the f's (one of the duplicate's), and "helper".
-        try std.testing.expectEqual(1 + n + 1, funcs.count());
-        try std.testing.expectEqual(testMachOSymbol(one.exe, "helper").?, funcs.get("_helper").?);
-        try std.testing.expectEqual(testMachOSymbol(one.exe, "f17").?, funcs.get("_f17").?);
+        try testing.expectEqual(1 + n + 1, funcs.count());
+        try testing.expectEqual(testMachOSymbol(one.exe, "helper").?, funcs.get("_helper").?);
+        try testing.expectEqual(testMachOSymbol(one.exe, "f17").?, funcs.get("_f17").?);
     }
 
     const path = try arena.print(".zig-cache/tmp/{s}/prog", .{tmp.sub_path});
@@ -3759,7 +3770,7 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
         const result = try std.process.run(gpa, io, .{ .argv = &.{path} });
         defer gpa.free(result.stdout);
         defer gpa.free(result.stderr);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = @truncate(n) }, result.term);
+        try testing.expectEqual(std.process.Child.Term{ .exited = @truncate(n) }, result.term);
     }
 
     // std.debug finds the dSYM by the executable's UUID and resolves
@@ -3773,16 +3784,16 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
         const addr = testMachOSymbol(one.exe, name).?;
         const body = addr + if (naked(index)) 0 else @as(u64, 8);
         const dwarf, const vaddr = try mf.getDwarfForAddress(di_gpa, io, body);
-        try std.testing.expectEqual(body, vaddr);
+        try testing.expectEqual(body, vaddr);
         var symbols: std.ArrayList(std.debug.Symbol) = .empty;
         try dwarf.getSymbols(arena, arena, .little, vaddr, false, &symbols);
         const loc = symbols.items[0].source_location.?;
-        try std.testing.expectEqualStrings(name, symbols.items[0].name.?);
-        try std.testing.expectEqualStrings(std.Io.Dir.path.basenamePosix(units[index / 300 % units.len]), symbols.items[0].compile_unit_name.?);
-        try std.testing.expectEqual(index + 2, loc.line);
-        try std.testing.expectEqual(5, loc.column);
+        try testing.expectEqualStrings(name, symbols.items[0].name.?);
+        try testing.expectEqualStrings(Io.Dir.path.basenamePosix(units[index / 300 % units.len]), symbols.items[0].compile_unit_name.?);
+        try testing.expectEqual(index + 2, loc.line);
+        try testing.expectEqual(5, loc.column);
         const file = files[index / 1000 % files.len];
-        try std.testing.expectEqualStrings(if (file[0] == '/') file else try arena.print("/w/{s}", .{file}), loc.file_name);
+        try testing.expectEqualStrings(if (file[0] == '/') file else try arena.print("/w/{s}", .{file}), loc.file_name);
     }
 
     // lldb finds a dSYM's units only through .debug_aranges: a set per
@@ -3802,14 +3813,14 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
             const tuples = std.mem.bytesAsSlice(u64, set[16 .. set.len - 16]);
             var i: usize = 0;
             const found = while (i < tuples.len) : (i += 2) {
-                try std.testing.expect(tuples[i] >= text_sect.addr and tuples[i] + tuples[i + 1] <= text_sect.addr + text_sect.size);
+                try testing.expect(tuples[i] >= text_sect.addr and tuples[i] + tuples[i + 1] <= text_sect.addr + text_sect.size);
                 if (addr >= tuples[i] and addr < tuples[i] + tuples[i + 1]) break true;
             } else false;
             // The unit's name, after its header, abbrev code, producer, and
             // language.
             if (found) break std.mem.sliceTo(one.dsym[info.offset + std.mem.readInt(u32, set[6..10], .little) + 12 + 1 + 4 + 2 ..], 0);
         } else return error.TestExpectedEqual;
-        try std.testing.expectEqualStrings(std.Io.Dir.path.basenamePosix(units[index / 300 % units.len]), unit_name);
+        try testing.expectEqualStrings(Io.Dir.path.basenamePosix(units[index / 300 % units.len]), unit_name);
     }
 
     // Each function's code has its frame's encoding, and code without
@@ -3821,33 +3832,33 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
         // One personality: its pointer slot.
         const sect = testMachOSection(one.exe, "__unwind_info").?;
         const header = std.mem.bytesToValue(macho.unwind_info_section_header, one.exe[sect.offset..][0..@sizeOf(macho.unwind_info_section_header)]);
-        try std.testing.expectEqual(1, header.personalityArrayCount);
+        try testing.expectEqual(1, header.personalityArrayCount);
         const slot = std.mem.readInt(u32, one.exe[sect.offset + header.personalityArraySectionOffset ..][0..4], .little);
-        try std.testing.expectEqual(testMachOSymbol(one.exe, "pers_slot").?, base_address + @as(u64, slot));
+        try testing.expectEqual(testMachOSymbol(one.exe, "pers_slot").?, base_address + @as(u64, slot));
     }
-    try std.testing.expectEqual(0, testUnwindEncoding(one.exe, main_addr + 4).?);
+    try testing.expectEqual(0, testUnwindEncoding(one.exe, main_addr + 4).?);
     for (0..n) |index| {
         const name = try arena.print("f{d}", .{index});
         const addr = testMachOSymbol(one.exe, name).?;
         const expected: u32 = if (naked(index)) 0 else frame;
-        try std.testing.expectEqual(expected, testUnwindEncoding(one.exe, addr).?);
-        try std.testing.expectEqual(expected, testUnwindEncoding(one.exe, addr + if (naked(index)) 4 else @as(u64, 8)).?);
+        try testing.expectEqual(expected, testUnwindEncoding(one.exe, addr).?);
+        try testing.expectEqual(expected, testUnwindEncoding(one.exe, addr + if (naked(index)) 4 else @as(u64, 8)).?);
         if (index % 7 == 0) {
             // The helper after it, which starts at the next 4-byte boundary.
             const helper = addr + atoms.items[debug.items[index + @intFromBool(index > dup)].atom].bytes.len;
             if (index % 14 == 0) {
                 const fde: u32 = @intCast(eh_lead + index / 14 * 16);
-                try std.testing.expectEqual(unwind_mode_dwarf | fde, testUnwindEncoding(one.exe, helper).?);
-                try std.testing.expectEqual(unwind_mode_dwarf | fde, testUnwindEncoding(one.exe, helper + 4).?);
+                try testing.expectEqual(unwind_mode_dwarf | fde, testUnwindEncoding(one.exe, helper).?);
+                try testing.expectEqual(unwind_mode_dwarf | fde, testUnwindEncoding(one.exe, helper + 4).?);
             } else {
-                try std.testing.expectEqual(0, testUnwindEncoding(one.exe, helper).?);
+                try testing.expectEqual(0, testUnwindEncoding(one.exe, helper).?);
                 // Personality 1, and an LSDA.
-                try std.testing.expectEqual(if (index % 21 == 0) frameless | 0x5000_0000 else 0, testUnwindEncoding(one.exe, helper + 4).?);
-                try std.testing.expectEqual(if (index % 21 == 0) except_addr + index else null, testLsda(one.exe, helper + 4));
+                try testing.expectEqual(if (index % 21 == 0) frameless | 0x5000_0000 else 0, testUnwindEncoding(one.exe, helper + 4).?);
+                try testing.expectEqual(if (index % 21 == 0) except_addr + index else null, testLsda(one.exe, helper + 4));
             }
         }
     }
-    try std.testing.expectEqual(null, testUnwindEncoding(one.exe, text_sect.addr + text_sect.size));
+    try testing.expectEqual(null, testUnwindEncoding(one.exe, text_sect.addr + text_sect.size));
     // Every second-level page fits 4 KiB, as objdump and lldb read them,
     // so chunks of more entries than that take several, each indexed.
     const info_sect = testMachOSection(one.exe, "__unwind_info").?;
@@ -3857,12 +3868,12 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
     var n_pages: usize = 0;
     for (indices) |ix| if (ix.secondLevelPagesSectionOffset != 0) {
         const page = std.mem.bytesToValue(macho.unwind_info_regular_second_level_page_header, uinfo[ix.secondLevelPagesSectionOffset..][0..@sizeOf(macho.unwind_info_regular_second_level_page_header)]);
-        try std.testing.expect(page.entryCount > 0 and page.entryPageOffset + page.entryCount * unwind_entry_size <= 0x1000);
+        try testing.expect(page.entryCount > 0 and page.entryPageOffset + page.entryCount * unwind_entry_size <= 0x1000);
         const entries = std.mem.bytesAsSlice(macho.unwind_info_regular_second_level_entry, uinfo[ix.secondLevelPagesSectionOffset + page.entryPageOffset ..][0 .. page.entryCount * unwind_entry_size]);
-        for (entries[0 .. entries.len - 1], entries[1..]) |a, b| try std.testing.expect(a.functionOffset < b.functionOffset);
+        for (entries[0 .. entries.len - 1], entries[1..]) |a, b| try testing.expect(a.functionOffset < b.functionOffset);
         n_pages += 1;
     };
-    try std.testing.expect(n_pages > 4);
+    try testing.expect(n_pages > 4);
 }
 
 fn testMachOCommand(comptime T: type, bytes: []const u8, cmd: macho.LC) ?T {
@@ -3934,8 +3945,8 @@ fn testUnwindEncoding(bytes: []const u8, addr: u64) ?u32 {
     const start = indices[left].secondLevelPagesSectionOffset;
     if (start == 0) return null;
     const page = std.mem.bytesToValue(macho.unwind_info_regular_second_level_page_header, info[start..][0..@sizeOf(macho.unwind_info_regular_second_level_page_header)]);
-    std.debug.assert(page.kind == .REGULAR);
-    std.debug.assert(page.entryCount > 0);
+    assert(page.kind == .REGULAR);
+    assert(page.entryCount > 0);
     const entries = std.mem.bytesAsSlice(macho.unwind_info_regular_second_level_entry, info[start + page.entryPageOffset ..][0 .. page.entryCount * @sizeOf(macho.unwind_info_regular_second_level_entry)]);
     left = 0;
     len = entries.len;
@@ -4013,7 +4024,7 @@ fn trieLookup(t: []const u8, symbol: []const u8) ?[2]u64 {
 }
 
 test "exports trie lookups follow dyld's walk" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     // Names that are prefixes of others and share prefixes, and offsets
     // that need multi-byte ULEB128s, so node offsets grow while sizing.
     var entries: [300]TrieEntry = undefined;
@@ -4029,39 +4040,39 @@ test "exports trie lookups follow dyld's walk" {
     }.lt);
     const trie = try buildExportsTrie(gpa, &entries);
     defer gpa.free(trie);
-    try std.testing.expectEqual(0, trie.len % 8);
+    try testing.expectEqual(0, trie.len % 8);
     for (entries) |e| {
         var buf: [9]u8 = undefined;
         const found = trieLookup(trie, std.mem.print(&buf, "_{s}", .{e.name}) catch unreachable) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual([2]u64{ e.flags, e.offset }, found);
+        try testing.expectEqual([2]u64{ e.flags, e.offset }, found);
     }
     // Prefixes of names and names past them are not exported.
-    for ([_][]const u8{ "_f", "_f1", "_f13", "_f20999", "f0", "_g0" }) |missing| try std.testing.expectEqual(null, trieLookup(trie, missing));
+    for ([_][]const u8{ "_f", "_f1", "_f13", "_f20999", "f0", "_g0" }) |missing| try testing.expectEqual(null, trieLookup(trie, missing));
     const empty = try buildExportsTrie(gpa, &.{});
     defer gpa.free(empty);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, empty);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, empty);
 }
 
 test "a dylib has its install name, exports and fixups, and no __PAGEZERO or entry" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const f: SymbolKey = .fromName("f");
     const g: SymbolKey = .fromName("g");
     const ptr: SymbolKey = .fromName("ptr");
     const write: SymbolKey = .fromName("import.write");
     // g: bl write; f: ret. ptr: .quad f, a rebase in __DATA.
     const atoms = [_]Atom{
-        .{ .key = g, .name = "g", .section = .text, .alignment = .@"4", .bytes = &.{ 0, 0, 0, 0x94 }, .targets = &.{write}, .relocs = &.{.init(0, .aarch64_branch26, 0, 0)} },
-        .{ .key = f, .name = "f", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 } },
-        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{f}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)} },
+        .{ .key = g, .name = "g", .section = .text, .alignment = .@"4", .bytes = &.{ 0, 0, 0, 0x94 }, .targets = &.{write}, .relocs = &.{.init(0, .aarch64_branch26, 0, 0)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = f, .name = "f", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{f}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
     };
     const dylib: Dylib = .{ .install_name = "@rpath/libt.dylib", .current_version = 0x10203, .exports = &.{ .{ .key = ptr, .name = "ptr" }, .{ .key = f, .name = "f", .weak = true } } };
     const out = try emit(gpa, io, &atoms, .{ .entry = undefined, .dylib = &dylib, .imports = &.{.{ .key = write, .name = "write" }}, .threads = 1 });
     defer gpa.free(out);
 
     const mh = std.mem.bytesToValue(macho.mach_header_64, out[0..@sizeOf(macho.mach_header_64)]);
-    try std.testing.expectEqual(macho.MH_DYLIB, mh.filetype);
-    try std.testing.expectEqual(0, mh.flags & macho.MH_PIE);
+    try testing.expectEqual(macho.MH_DYLIB, mh.filetype);
+    try testing.expectEqual(0, mh.flags & macho.MH_PIE);
     var at: usize = @sizeOf(macho.mach_header_64);
     var segs: std.ArrayList([]const u8) = .empty;
     defer segs.deinit(gpa);
@@ -4074,7 +4085,7 @@ test "a dylib has its install name, exports and fixups, and no __PAGEZERO or ent
             .SEGMENT_64 => try segs.append(gpa, std.mem.sliceTo(out[at + 8 ..][0..16], 0)),
             .ID_DYLIB => {
                 const d = std.mem.bytesToValue(macho.dylib_command, out[at..][0..@sizeOf(macho.dylib_command)]);
-                try std.testing.expectEqual(0x10203, d.dylib.current_version);
+                try testing.expectEqual(0x10203, d.dylib.current_version);
                 id = std.mem.sliceTo(out[at + d.dylib.name ..][0 .. lc.cmdsize - d.dylib.name], 0);
             },
             .DYLD_EXPORTS_TRIE, .DYLD_CHAINED_FIXUPS => {
@@ -4086,33 +4097,33 @@ test "a dylib has its install name, exports and fixups, and no __PAGEZERO or ent
         }
         at += lc.cmdsize;
     }
-    try std.testing.expectEqualStrings("@rpath/libt.dylib", id.?);
+    try testing.expectEqualStrings("@rpath/libt.dylib", id.?);
     const names = [_][]const u8{ "__TEXT", "__DATA_CONST", "__DATA", "__LINKEDIT" };
-    try std.testing.expectEqual(names.len, segs.items.len);
-    for (names, segs.items) |want, got_name| try std.testing.expectEqualStrings(want, got_name);
+    try testing.expectEqual(names.len, segs.items.len);
+    for (names, segs.items) |want, got_name| try testing.expectEqualStrings(want, got_name);
     // Chain starts for the GOT's bind and ptr's rebase are those of
     // segments 1 and 2, counted without __PAGEZERO.
     const image = fixups[std.mem.readInt(u32, fixups[4..8], .little)..];
-    try std.testing.expectEqual(4, std.mem.readInt(u32, image[0..4], .little));
+    try testing.expectEqual(4, std.mem.readInt(u32, image[0..4], .little));
     for ([_]bool{ false, true, true, false }, 0..) |has, i|
-        try std.testing.expectEqual(has, std.mem.readInt(u32, image[4 + 4 * i ..][0..4], .little) != 0);
+        try testing.expectEqual(has, std.mem.readInt(u32, image[4 + 4 * i ..][0..4], .little) != 0);
     // The trie: f (weak) and ptr at their offsets from the header, which
     // are their file offsets.
-    try std.testing.expectEqual(0, trie.len % 8);
+    try testing.expectEqual(0, trie.len % 8);
     const f_off = std.mem.find(u8, out, &.{ 0xc0, 0x03, 0x5f, 0xd6 }) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual([2]u64{ macho.EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION, f_off }, trieLookup(trie, "_f").?);
-    try std.testing.expectEqual(0, trieLookup(trie, "_ptr").?[0]);
-    try std.testing.expectEqual(null, trieLookup(trie, "_g"));
+    try testing.expectEqual([2]u64{ macho.EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION, f_off }, trieLookup(trie, "_f").?);
+    try testing.expectEqual(0, trieLookup(trie, "_ptr").?[0]);
+    try testing.expectEqual(null, trieLookup(trie, "_g"));
 
     // What an executable linking against it reads back.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const read = try MachODylib.parse(arena_state.allocator(), "libt.dylib", out);
-    try std.testing.expectEqualStrings("@rpath/libt.dylib", read.install_name);
-    try std.testing.expectEqual(0x10203, read.current_version);
-    try std.testing.expectEqual(2, read.exports.count());
-    try std.testing.expect(read.exports.get("f").?.weak);
-    try std.testing.expect(!read.exports.get("ptr").?.weak);
+    try testing.expectEqualStrings("@rpath/libt.dylib", read.install_name);
+    try testing.expectEqual(0x10203, read.current_version);
+    try testing.expectEqual(2, read.exports.count());
+    try testing.expect(read.exports.get("f").?.weak);
+    try testing.expect(!read.exports.get("ptr").?.weak);
 }
 
 /// A version as LC_BUILD_VERSION packs it: xxxx.yy.zz.
@@ -4121,8 +4132,8 @@ pub fn packVersion(v: std.SemanticVersion) u32 {
 }
 
 test "Objective-C atoms keep the sections libobjc finds by name, with rebased pointers" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const main: SymbolKey = .fromName("main");
     const cls: SymbolKey = .fromName("cls");
     const sel_a: SymbolKey = .fromName("sel_a");
@@ -4131,14 +4142,14 @@ test "Objective-C atoms keep the sections libobjc finds by name, with rebased po
     // Two objects' selector references, which must stay one contiguous
     // array, a class list entry, and the merged image info.
     const atoms = [_]Atom{
-        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 } },
-        .{ .key = cls, .name = "cls", .section = .data, .alignment = .@"8", .bytes = &@as([40]u8, @splat(0)) },
-        .{ .key = sel_a, .name = "sel_a", .section = .rodata, .bytes = "alloc\x00" },
-        .{ .key = sel_b, .name = "sel_b", .section = .rodata, .bytes = "init\x00" },
-        .{ .key = .fromName("refs1"), .name = ".__objc_selrefs", .section = .objc, .alignment = .@"8", .bytes = &zero8, .targets = &.{sel_a}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)} },
-        .{ .key = .fromName("list"), .name = ".__objc_classlist", .section = .objc, .alignment = .@"8", .bytes = &zero8, .targets = &.{cls}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)} },
-        .{ .key = .fromName("refs2"), .name = ".__objc_selrefs", .section = .objc, .alignment = .@"8", .bytes = &zero8, .targets = &.{sel_b}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)} },
-        .{ .key = .fromName("info"), .name = ".__objc_imageinfo", .section = .objc, .alignment = .@"4", .bytes = &.{ 0, 0, 0, 0, 0x40, 0, 0, 0 } },
+        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = cls, .name = "cls", .section = .data, .alignment = .@"8", .bytes = &@as([40]u8, @splat(0)), .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = sel_a, .name = "sel_a", .section = .rodata, .bytes = "alloc\x00", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = sel_b, .name = "sel_b", .section = .rodata, .bytes = "init\x00", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("refs1"), .name = ".__objc_selrefs", .section = .objc, .alignment = .@"8", .bytes = &zero8, .targets = &.{sel_a}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = .fromName("list"), .name = ".__objc_classlist", .section = .objc, .alignment = .@"8", .bytes = &zero8, .targets = &.{cls}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = .fromName("refs2"), .name = ".__objc_selrefs", .section = .objc, .alignment = .@"8", .bytes = &zero8, .targets = &.{sel_b}, .relocs = &.{.init(0, .aarch64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = .fromName("info"), .name = ".__objc_imageinfo", .section = .objc, .alignment = .@"4", .bytes = &.{ 0, 0, 0, 0, 0x40, 0, 0, 0 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const out = try emit(gpa, io, &atoms, .{ .entry = main });
     defer gpa.free(out);
@@ -4151,18 +4162,18 @@ test "Objective-C atoms keep the sections libobjc finds by name, with rebased po
         for (lc.getSections()) |*s| try found.put(gpa, std.mem.sliceTo(&s.sectname, 0), .{ .seg = std.mem.sliceTo(lc.data[8..24], 0), .sect = s.* });
     };
     const selrefs = found.get("__objc_selrefs").?;
-    try std.testing.expectEqualStrings("__DATA", selrefs.seg);
-    try std.testing.expectEqual(16, selrefs.sect.size);
-    try std.testing.expectEqualStrings("__DATA_CONST", found.get("__objc_classlist").?.seg);
+    try testing.expectEqualStrings("__DATA", selrefs.seg);
+    try testing.expectEqual(16, selrefs.sect.size);
+    try testing.expectEqualStrings("__DATA_CONST", found.get("__objc_classlist").?.seg);
     const info = found.get("__objc_imageinfo").?;
-    try std.testing.expectEqualStrings("__DATA_CONST", info.seg);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0x40, 0, 0, 0 }, out[info.sect.offset..][0..8]);
+    try testing.expectEqualStrings("__DATA_CONST", info.seg);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0x40, 0, 0, 0 }, out[info.sect.offset..][0..8]);
     // Each reference is a chained rebase (DYLD_CHAINED_PTR_64_OFFSET:
     // the target's offset from the header in the low 36 bits) to its
     // selector's string.
     for ([_][]const u8{ "alloc\x00", "init\x00" }, 0..) |name, k| {
         const ptr = std.mem.readInt(u64, out[selrefs.sect.offset + 8 * k ..][0..8], .little);
-        try std.testing.expectEqual(0, ptr >> 63);
-        try std.testing.expectEqualStrings(name, out[@intCast(ptr & 0xf_ffff_ffff)..][0..name.len]);
+        try testing.expectEqual(0, ptr >> 63);
+        try testing.expectEqualStrings(name, out[@intCast(ptr & 0xf_ffff_ffff)..][0..name.len]);
     }
 }

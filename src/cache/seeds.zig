@@ -27,6 +27,7 @@
 //! - without the old ZIR, every node of the input is a seed.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
 const Zir = frontend.Zir;
@@ -44,6 +45,7 @@ pub const Changed = struct {
     file: ?Frontend.File.Index,
 };
 
+// ast-grep-ignore: public-struct-field-default -- counters: the seed pass adds to zero
 pub const Stats = struct {
     /// Changed inputs whose old ZIR the cache no longer had.
     without_old_zir: u32 = 0,
@@ -55,6 +57,7 @@ pub const InstMap = std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index);
 /// of its recorded ZIR to the new ZIR's (`mapOldZirToNew`), or null if
 /// there is none (no old ZIR, or the file is no longer loaded). An edit
 /// build resolves the instructions that cached results name with it.
+// ast-grep-ignore: public-struct-field-default -- accumulator: maps filled by the seed pass
 pub const InstMaps = struct {
     maps: std.AutoHashMapUnmanaged(u32, ?InstMap) = .empty,
 
@@ -370,8 +373,8 @@ pub fn mapOldZirToNew(
             try new_zir.findTrackableFields(gpa, &new_contents, match_item.new_inst);
 
             // This isn't a `.declaration`, so we shouldn't see a function declaration.
-            std.debug.assert(old_contents.func_decl == null);
-            std.debug.assert(new_contents.func_decl == null);
+            assert(old_contents.func_decl == null);
+            assert(new_contents.func_decl == null);
 
             // We don't have any smart way of matching up these instructions, so we correlate them based on source order
             // in their respective arrays.

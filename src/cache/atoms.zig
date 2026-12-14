@@ -26,11 +26,15 @@
 //! Records are host-endian; both of bs's targets are little-endian hosts.
 
 const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
+const print = std.debug.print;
+const assert = std.debug.assert;
 const builtin = @import("builtin");
 const Atom = @import("../link/Atom.zig");
 
 comptime {
-    std.debug.assert(builtin.cpu.arch.endian() == .little);
+    assert(builtin.cpu.arch.endian() == .little);
 }
 
 pub const alignment = 16;
@@ -77,10 +81,10 @@ const DebugHeader = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Header) == 64);
-    std.debug.assert(@sizeOf(DebugHeader) == 52);
-    std.debug.assert(@alignOf(Atom.Debug.Inline) == 4);
-    std.debug.assert(@alignOf(Atom.Debug.Foreign) == 4);
+    assert(@sizeOf(Header) == 64);
+    assert(@sizeOf(DebugHeader) == 52);
+    assert(@alignOf(Atom.Debug.Inline) == 4);
+    assert(@alignOf(Atom.Debug.Foreign) == 4);
 }
 
 /// Where a record's aligned debug runs start, given `off`, the offset in
@@ -104,7 +108,7 @@ const DebugRuns = struct {
 };
 
 fn debugHeader(d: *const Atom.Debug) DebugHeader {
-    std.debug.assert(d.inline_callees.len == d.inlines.len);
+    assert(d.inline_callees.len == d.inlines.len);
     return .{
         .base_line = d.base_line,
         .file_len = @intCast(d.file.len),
@@ -130,6 +134,7 @@ fn debugBytesLen(dh: DebugHeader) usize {
 
 /// Walks a link's debug slice, sorted by `Debug.atom`, alongside its atoms
 /// in index order.
+// ast-grep-ignore: public-struct-field-default -- cursor: starts at the first index
 pub const DebugCursor = struct {
     debug: []const Atom.Debug,
     next_index: usize = 0,
@@ -158,7 +163,7 @@ pub fn encodedLen(atom: *const Atom, debug: ?*const Atom.Debug) usize {
 /// `encodedLen(atom, debug)` bytes. Not its name: a decoded atom's is
 /// empty.
 pub fn encode(atom: *const Atom, debug: ?*const Atom.Debug, out: []u8) void {
-    std.debug.assert(out.len == encodedLen(atom, debug));
+    assert(out.len == encodedLen(atom, debug));
     const header: Header = .{
         .key = atom.key,
         .len = @intCast(out.len),
@@ -176,7 +181,7 @@ pub fn encode(atom: *const Atom, debug: ?*const Atom.Debug, out: []u8) void {
         .unwind_epilogue = atom.unwind.epilogue,
         .unwind_probes = atom.unwind.probes,
     };
-    var w: std.Io.Writer = .fixed(out);
+    var w: Io.Writer = .fixed(out);
     w.writeAll(std.mem.asBytes(&header)) catch unreachable;
     w.writeAll(@ptrCast(atom.targets)) catch unreachable;
     w.writeAll(@ptrCast(atom.relocs)) catch unreachable;
@@ -358,7 +363,7 @@ pub fn decode(bytes: []align(alignment) const u8, arch: Atom.Unwind.Arch) Decode
 
 /// Compares atoms, ignoring the name, which records do not keep.
 pub fn expectEqualAtoms(expected: Atom, actual: Atom) !void {
-    const t = std.testing;
+    const t = testing;
     try t.expectEqual(expected.key, actual.key);
     try t.expectEqual(expected.section, actual.section);
     try t.expectEqual(expected.alignment, actual.alignment);
@@ -371,7 +376,7 @@ pub fn expectEqualAtoms(expected: Atom, actual: Atom) !void {
 
 /// Compares debug info, ignoring `atom`.
 pub fn expectEqualDebug(expected: ?*const Atom.Debug, actual: ?*const Atom.Debug) !void {
-    const t = std.testing;
+    const t = testing;
     try t.expectEqual(expected == null, actual == null);
     if (expected) |e| {
         const a = actual.?;
@@ -393,7 +398,7 @@ pub fn expectEqualDebug(expected: ?*const Atom.Debug, actual: ?*const Atom.Debug
 }
 
 test "atoms round-trip through records" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     const callee: Atom.SymbolKey = .fromName("callee");
     const atoms = [_]Atom{
         .{
@@ -405,10 +410,11 @@ test "atoms round-trip through records" {
             .targets = &.{callee},
             .relocs = &.{.init(1, .x86_64_pc32, 0, -4)},
             .unwind = .{ .kind = .frame_pointer, .epilogue = 1, .saved = 0x13 },
+            .zero_fill = 0,
         },
         // More than 4 GiB of zero fill: the high half must survive.
-        .{ .key = .fromName("big"), .name = "test:big", .section = .bss, .alignment = .@"8", .zero_fill = (5 << 32) + 3 },
-        .{ .key = .fromName("g"), .name = "", .section = .text, .bytes = &.{0xc3} },
+        .{ .key = .fromName("big"), .name = "test:big", .section = .bss, .alignment = .@"8", .zero_fill = (5 << 32) + 3, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("g"), .name = "", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     // Atoms 0 and 2 have debug info; the cursor must skip atom 1.
     const debug = [_]Atom.Debug{
@@ -448,29 +454,29 @@ test "atoms round-trip through records" {
     for (atoms, 0..) |expected, i| {
         const actual = try decode(@alignCast(copy[off..]), .x86_64);
         try expectEqualAtoms(expected, actual.atom);
-        try std.testing.expectEqualStrings("", actual.atom.name);
+        try testing.expectEqualStrings("", actual.atom.name);
         try expectEqualDebug(cursor.of(i), if (actual.debug) |*d| d else null);
         off += actual.len;
     }
-    try std.testing.expectEqual(copy.len, off);
+    try testing.expectEqual(copy.len, off);
     // A truncated record is an error, not an out-of-bounds read.
-    try std.testing.expectError(error.CorruptAtom, decode(copy[0 .. encodedLen(&atoms[0], &debug[0]) - 16], .x86_64));
+    try testing.expectError(error.CorruptAtom, decode(copy[0 .. encodedLen(&atoms[0], &debug[0]) - 16], .x86_64));
     // So is a bad section, alignment, unwind kind, probes not after the
     // epilogue's `ret`, saved registers the architecture does not have or
     // with no frame pointer, or debug
     // lengths that overrun the record (atom 0's debug header is at 64 +
     // 16 + 12).
     const len0 = encodedLen(&atoms[0], &debug[0]);
-    try std.testing.expectEqual(len0, check(copy, .x86_64));
+    try testing.expectEqual(len0, check(copy, .x86_64));
     for ([_]struct { usize, u8 }{ .{ 44, 0xff }, .{ 45, 64 }, .{ 47, 3 }, .{ 47, 0 }, .{ 48, 0x33 }, .{ 49, 0x01 }, .{ 52, 2 }, .{ 92 + 12, 0xff } }) |m| {
         const saved = copy[m[0]];
         copy[m[0]] = m[1];
-        try std.testing.expectEqual(null, check(copy, .x86_64));
+        try testing.expectEqual(null, check(copy, .x86_64));
         copy[m[0]] = saved;
     }
     // d8/d9 is aarch64's.
     copy[49] = 0x01;
-    try std.testing.expectEqual(len0, check(copy, .aarch64));
+    try testing.expectEqual(len0, check(copy, .aarch64));
 }
 
 test "check rejects inconsistent debug runs" {
@@ -488,7 +494,7 @@ test "check rejects inconsistent debug runs" {
         .inline_callees = &.{ .fromName("g"), .fromName("h") },
         .patches = &.{ 0, 4 },
     };
-    try std.testing.expect(debugValid(4, &good));
+    try testing.expect(debugValid(4, &good));
     var d = good;
     const t = struct {
         fn inl(base: Atom.Debug, i: usize, comptime field: []const u8, v: u32) [2]Atom.Debug.Inline {
@@ -506,19 +512,19 @@ test "check rejects inconsistent debug runs" {
     };
     for (&cases) |*c| {
         d.inlines = &c[1];
-        std.testing.expect(!debugValid(4, &d)) catch |err| {
-            std.debug.print("accepted a bad {s}\n", .{c[0]});
+        testing.expect(!debugValid(4, &d)) catch |err| {
+            print("accepted a bad {s}\n", .{c[0]});
             return err;
         };
     }
     d = good;
     for ([_][]const u32{ &.{ 4, 0 }, &.{ 0, 1 }, &.{ 0, 10 }, &.{ 0, 6 } }) |patches| {
         d.patches = patches;
-        try std.testing.expect(!debugValid(4, &d));
+        try testing.expect(!debugValid(4, &d));
     }
     d = good;
     for ([_][]const u8{ "u.zig", "\x00", "u.zig\x00\x00" }) |files| {
         d.files = files;
-        try std.testing.expect(!debugValid(4, &d));
+        try testing.expect(!debugValid(4, &d));
     }
 }

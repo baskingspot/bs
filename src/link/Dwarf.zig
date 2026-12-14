@@ -31,6 +31,8 @@
 //! (`Atom.Debug.lines`).
 
 const std = @import("std");
+const Io = std.Io;
+const assert = std.debug.assert;
 const DW = std.dwarf;
 const Allocator = std.mem.Allocator;
 const Atom = @import("Atom.zig");
@@ -38,22 +40,23 @@ const ref = @import("Elf.zig").ref;
 const Dwarf = @This();
 
 /// The output's units, in first-use order, with what `place` built.
-units: std.array_hash_map.String(Unit) = .empty,
+units: std.array_hash_map.String(Unit),
 /// Sizes of .debug_info, .debug_rnglists, .debug_line, and .debug_aranges.
-info_size: u64 = 0,
-ranges_size: u64 = 0,
-line_size: u64 = 0,
-aranges_size: u64 = 0,
+info_size: u64,
+ranges_size: u64,
+line_size: u64,
+aranges_size: u64,
 /// FDEs, one per entry with a frame, and their bytes.
-n_frames: u32 = 0,
-frame_bytes: u64 = 0,
+n_frames: u32,
+frame_bytes: u64,
 rnglists_header: [rnglists_header_len]u8 = undefined,
 /// Owns the units, their files, and their headers.
-arena: std.heap.ArenaAllocator.State = .{},
+arena: std.heap.ArenaAllocator.State,
 
 /// Where a unit goes, as offsets and lengths within the sections: its
 /// header, its entries, and the 0 ending them; its range list; its line
 /// program; and its aranges set.
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the writer
 pub const Unit = struct {
     /// DW_AT_name and DW_AT_comp_dir.
     name: []const u8 = "",
@@ -140,7 +143,7 @@ pub fn place(gpa: Allocator, chunks: []Chunk, comp_dir: []const u8, text_addr: u
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
-    var d: Dwarf = .{};
+    var d: Dwarf = .{ .units = .empty, .info_size = 0, .ranges_size = 0, .line_size = 0, .aranges_size = 0, .n_frames = 0, .frame_bytes = 0, .arena = .{} };
     const units = &d.units;
 
     // The units, their sizes, and each chunk's files' indices in its
@@ -187,13 +190,13 @@ pub fn place(gpa: Allocator, chunks: []Chunk, comp_dir: []const u8, text_addr: u
         // reserves the all-ones index for `skip`.
         if (u.files.count() >= (1 << file_bits) - 1) return error.OutOfMemory;
         if (unit.len > 0) {
-            u.name = std.Io.Dir.path.basenamePosix(unit);
-            u.dir = try std.Io.Dir.path.resolveAllocPosix(arena, &.{ comp_dir, std.Io.Dir.path.dirnamePosix(unit) orelse "." });
+            u.name = Io.Dir.path.basenamePosix(unit);
+            u.dir = try Io.Dir.path.resolveAllocPosix(arena, &.{ comp_dir, Io.Dir.path.dirnamePosix(unit) orelse "." });
         } else {
             u.name = u.files.keys()[0];
             u.dir = comp_dir;
         }
-        var line: std.Io.Writer.Allocating = .init(arena);
+        var line: Io.Writer.Allocating = .init(arena);
         buildLineHeader(arena, &line.writer, u.files.keys(), u.dir, comp_dir) catch return error.OutOfMemory;
         u.line_head = line.written();
         u.head = try arena.alloc(u8, cuHeadLen(u.name, u.dir));
@@ -240,7 +243,7 @@ pub fn place(gpa: Allocator, chunks: []Chunk, comp_dir: []const u8, text_addr: u
     }
 
     for (units.values()) |*u| {
-        var w: std.Io.Writer = .fixed(u.head);
+        var w: Io.Writer = .fixed(u.head);
         w.writeInt(u32, @intCast(u.info_len - 4), .little) catch unreachable;
         w.writeInt(u16, 5, .little) catch unreachable;
         w.writeAll(&.{ DW.UT.compile, 8 }) catch unreachable;
@@ -255,7 +258,7 @@ pub fn place(gpa: Allocator, chunks: []Chunk, comp_dir: []const u8, text_addr: u
         w.writeInt(u32, @intCast(u.line_off), .little) catch unreachable;
         w.writeInt(u64, text_addr, .little) catch unreachable;
         w.writeInt(u32, @intCast(u.ranges_off), .little) catch unreachable;
-        std.debug.assert(w.end == u.head.len);
+        assert(w.end == u.head.len);
         std.mem.writeInt(u32, u.line_head[0..4], @intCast(u.line_len - 4), .little);
         const a = &u.aranges_head;
         @memset(a, 0);
@@ -275,7 +278,7 @@ pub fn place(gpa: Allocator, chunks: []Chunk, comp_dir: []const u8, text_addr: u
 /// A line program's header for `files`. Directory 0 is the unit's
 /// directory; the others are the files' directories, resolved against
 /// `comp_dir`, since std.debug does not resolve them.
-fn buildLineHeader(arena: Allocator, line: *std.Io.Writer, files: []const []const u8, unit_dir: []const u8, comp_dir: []const u8) !void {
+fn buildLineHeader(arena: Allocator, line: *Io.Writer, files: []const []const u8, unit_dir: []const u8, comp_dir: []const u8) !void {
     try line.writeInt(u32, 0, .little); // unit_length, set by `place`
     try line.writeInt(u16, 5, .little);
     try line.writeAll(&.{ 8, 0 }); // address_size, segment_selector_size
@@ -289,10 +292,10 @@ fn buildLineHeader(arena: Allocator, line: *std.Io.Writer, files: []const []cons
     // Files share few directories: resolve each spelling once.
     var by_dirname: std.StringHashMapUnmanaged(usize) = .empty;
     for (files, file_dirs) |f, *dir| {
-        const dirname = std.Io.Dir.path.dirnamePosix(f) orelse ".";
+        const dirname = Io.Dir.path.dirnamePosix(f) orelse ".";
         const gop = try by_dirname.getOrPut(arena, dirname);
         if (!gop.found_existing) {
-            const resolved = try std.Io.Dir.path.resolveAllocPosix(arena, &.{ comp_dir, dirname });
+            const resolved = try Io.Dir.path.resolveAllocPosix(arena, &.{ comp_dir, dirname });
             gop.value_ptr.* = (try dirs.getOrPut(arena, resolved)).index;
         }
         dir.* = gop.value_ptr.*;
@@ -306,7 +309,7 @@ fn buildLineHeader(arena: Allocator, line: *std.Io.Writer, files: []const []cons
     try line.writeAll(&.{ 2, DW.LNCT.path, DW.FORM.string, DW.LNCT.directory_index, DW.FORM.udata });
     try line.writeUleb128(files.len);
     for (files, file_dirs) |f, dir| {
-        try line.writeAll(std.Io.Dir.path.basenamePosix(f));
+        try line.writeAll(Io.Dir.path.basenamePosix(f));
         try line.writeByte(0);
         try line.writeUleb128(dir);
     }
@@ -714,6 +717,7 @@ pub const FileKey = struct {
 };
 
 /// A chunk's part of a unit.
+// ast-grep-ignore: public-struct-field-default -- counters: offsets filled when written
 pub const UnitPart = struct {
     // Filled in by `layOutChunk`.
     info_len: u64 = 0,
@@ -951,6 +955,7 @@ const ByAddr = struct {
 /// if `aranges` is not empty, each run of entries' tuple to its unit's
 /// part of it. A part is where the chunk's part of a unit goes, in
 /// the chunk's unit order; the writer advances them.
+// ast-grep-ignore: public-struct-field-default -- accumulator: starts at no run
 pub const ChunkWriter = struct {
     c: *const Chunk,
     info: [][]u8,
@@ -1351,17 +1356,17 @@ fn fdeTemplate(comptime program: []const u8) [fde_size]u8 {
 }
 
 comptime {
-    std.debug.assert(cie.len % 8 == 0 and fdeSize(.x86_64, .frame_pointer, 0) == fde_size and outermost_program.len <= fde_size);
-    std.debug.assert(cie_aarch64.len == cie.len and fdeSize(.aarch64, .frame_pointer, 0) == fde_size);
+    assert(cie.len % 8 == 0 and fdeSize(.x86_64, .frame_pointer, 0) == fde_size and outermost_program.len <= fde_size);
+    assert(cie_aarch64.len == cie.len and fdeSize(.aarch64, .frame_pointer, 0) == fde_size);
     // An epilogue within 64 KiB of the prologue keeps the common size.
-    std.debug.assert(fdeSize(.x86_64, .{ .kind = .frame_pointer, .epilogue = 1 }, 1 << 16) == fde_size);
-    std.debug.assert(fdeSize(.x86_64, .{ .kind = .frame_pointer, .epilogue = 1, .saved = 0x1f }, std.math.maxInt(u32)) == max_short_fde_size);
-    std.debug.assert(fdeSize(.x86_64, .{ .kind = .frame_pointer, .epilogue = std.math.maxInt(u16), .probes = 1, .saved = 0x1f }, std.math.maxInt(u32)) <= max_fde_size);
+    assert(fdeSize(.x86_64, .{ .kind = .frame_pointer, .epilogue = 1 }, 1 << 16) == fde_size);
+    assert(fdeSize(.x86_64, .{ .kind = .frame_pointer, .epilogue = 1, .saved = 0x1f }, std.math.maxInt(u32)) == max_short_fde_size);
+    assert(fdeSize(.x86_64, .{ .kind = .frame_pointer, .epilogue = std.math.maxInt(u16), .probes = 1, .saved = 0x1f }, std.math.maxInt(u32)) <= max_fde_size);
     // All five aarch64 pairs of x registers fit the short size; with the
     // four of d registers, the largest.
-    std.debug.assert(fdeSize(.aarch64, .{ .kind = .frame_pointer, .saved = 0x1f }, std.math.maxInt(u32)) == max_short_fde_size);
-    std.debug.assert(fdeSize(.aarch64, .{ .kind = .frame_pointer, .saved = 0xf1f }, std.math.maxInt(u32)) == max_fde_size);
-    std.debug.assert(fdeSize(.aarch64, .{ .kind = .frame_pointer, .epilogue = 12, .saved = 0xf1f }, std.math.maxInt(u32)) == max_fde_size_aarch64);
+    assert(fdeSize(.aarch64, .{ .kind = .frame_pointer, .saved = 0x1f }, std.math.maxInt(u32)) == max_short_fde_size);
+    assert(fdeSize(.aarch64, .{ .kind = .frame_pointer, .saved = 0xf1f }, std.math.maxInt(u32)) == max_fde_size);
+    assert(fdeSize(.aarch64, .{ .kind = .frame_pointer, .epilogue = 12, .saved = 0xf1f }, std.math.maxInt(u32)) == max_fde_size_aarch64);
 }
 
 /// Writes the FDE at offset `fde_off` of .eh_frame, `fdeSize(u, size)`

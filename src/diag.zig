@@ -4,8 +4,12 @@
 //! docs/slop/architecture.md for the output form and its rules.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const testing = std.testing;
+const print = std.debug.print;
 const frontend = @import("frontend");
-const Writer = std.Io.Writer;
+const Writer = Io.Writer;
 
 /// A kind of error, stable once released: never renamed or reused. Text
 /// output shows it as `error[<name>]`; `unclassified` is not shown.
@@ -122,6 +126,7 @@ pub const Loc = struct {
     in_lib: bool,
 };
 
+// ast-grep-ignore: public-struct-field-default -- diagnostic: the site fills what it has
 pub const Note = struct {
     loc: ?Loc,
     msg: []const u8,
@@ -139,6 +144,7 @@ pub const Note = struct {
 /// or a generic function's instantiation (its parameter and return types).
 pub const CallKind = enum { @"inline", @"comptime", generic };
 
+// ast-grep-ignore: public-struct-field-default -- diagnostic: the site fills what it has
 pub const Diagnostic = struct {
     code: Code = .unclassified,
     /// The ziglint rule (`Z026`) of a `style` or `deprecated` finding,
@@ -208,15 +214,15 @@ pub const Paths = struct {
     lib_dir: []const u8,
     cwd: []const u8,
     /// Reads a failing file again for facts about its error (candidates).
-    io: std.Io,
+    io: Io,
 
-    pub fn init(arena: std.mem.Allocator, io: std.Io, zig_lib_dir: []const u8) !Paths {
+    pub fn init(arena: Allocator, io: Io, zig_lib_dir: []const u8) !Paths {
         const cwd = try std.process.currentPathAlloc(io, arena);
-        return .{ .lib_dir = try std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, zig_lib_dir }), .cwd = cwd, .io = io };
+        return .{ .lib_dir = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, zig_lib_dir }), .cwd = cwd, .io = io };
     }
 
-    pub fn display(p: Paths, arena: std.mem.Allocator, raw: []const u8) !struct { []const u8, bool } {
-        const abs = try std.Io.Dir.path.resolveAlloc(arena, &.{ p.cwd, raw });
+    pub fn display(p: Paths, arena: Allocator, raw: []const u8) !struct { []const u8, bool } {
+        const abs = try Io.Dir.path.resolveAlloc(arena, &.{ p.cwd, raw });
         if (under(abs, p.lib_dir)) |rel| return .{ rel, true };
         if (under(abs, p.cwd)) |rel| return .{ rel, false };
         return .{ abs, false };
@@ -228,7 +234,7 @@ pub const Paths = struct {
     }
 
     /// The location of byte span `start..end` (main at `main`) in `source`.
-    pub fn loc(p: Paths, arena: std.mem.Allocator, raw_path: []const u8, source: []const u8, start: u32, main: u32, end: u32, force_lib: bool) !Loc {
+    pub fn loc(p: Paths, arena: Allocator, raw_path: []const u8, source: []const u8, start: u32, main: u32, end: u32, force_lib: bool) !Loc {
         const path, const in_lib = try p.display(arena, raw_path);
         const lc = std.zig.findLineColumn(source, main);
         return .{
@@ -245,7 +251,7 @@ pub const Paths = struct {
 
     /// `raw`, made against `source` of `raw_path`, with its edits located.
     /// Null in the Zig lib directory: std is not the user's to edit.
-    pub fn fix(p: Paths, arena: std.mem.Allocator, raw_path: []const u8, source: []const u8, raw: RawFix) !?Fix {
+    pub fn fix(p: Paths, arena: Allocator, raw_path: []const u8, source: []const u8, raw: RawFix) !?Fix {
         const path, const in_lib = try p.display(arena, raw_path);
         if (in_lib) return null;
         const edits = try arena.alloc(Edit, raw.edits.len);
@@ -276,7 +282,7 @@ pub const max_candidates = 5;
 /// distance of at most 2, and at most a third of the name's length so
 /// that short names do not match everything (rustc's rule). With
 /// `all_if_few`, a list of at most 8 names is returned whole, in order.
-pub fn closeNames(arena: std.mem.Allocator, name: []const u8, names: []const []const u8, all_if_few: bool, out: *std.ArrayList([]const u8)) !void {
+pub fn closeNames(arena: Allocator, name: []const u8, names: []const []const u8, all_if_few: bool, out: *std.ArrayList([]const u8)) !void {
     if (all_if_few and names.len <= 8) {
         for (names) |n| if (!std.mem.eql(u8, n, name)) try out.append(arena, n);
         return;
@@ -329,35 +335,35 @@ fn editDistance(a: []const u8, b: []const u8, limit: usize) ?usize {
 }
 
 test closeNames {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var out: std.ArrayList([]const u8) = .empty;
     // Case, then a swap, and short names do not match far ones.
     try closeNames(arena, "io", &.{ "os", "Io", "fs", "c", "mem" }, false, &out);
-    try std.testing.expectEqualSlices(u8, "Io", out.items[0]);
-    try std.testing.expectEqual(1, out.items.len);
+    try testing.expectEqualSlices(u8, "Io", out.items[0]);
+    try testing.expectEqual(1, out.items.len);
     out.clearRetainingCapacity();
     try closeNames(arena, "tow", &.{ "one", "two", "three" }, false, &out);
-    try std.testing.expectEqual(1, out.items.len);
-    try std.testing.expectEqualSlices(u8, "two", out.items[0]);
+    try testing.expectEqual(1, out.items.len);
+    try testing.expectEqualSlices(u8, "two", out.items[0]);
     out.clearRetainingCapacity();
     // Length 5 allows one edit: "prepend" is three away, "appendSlice" more.
     try closeNames(arena, "apend", &.{ "prepend", "pend", "appendSlice", "append" }, false, &out);
-    try std.testing.expectEqual(2, out.items.len);
-    try std.testing.expectEqualSlices(u8, "append", out.items[0]);
-    try std.testing.expectEqualSlices(u8, "pend", out.items[1]);
+    try testing.expectEqual(2, out.items.len);
+    try testing.expectEqualSlices(u8, "append", out.items[0]);
+    try testing.expectEqualSlices(u8, "pend", out.items[1]);
     out.clearRetainingCapacity();
     // A few fields are listed whole, in order, without the asked name.
     try closeNames(arena, "z", &.{ "x", "y" }, true, &out);
-    try std.testing.expectEqual(2, out.items.len);
-    try std.testing.expectEqualSlices(u8, "x", out.items[0]);
+    try testing.expectEqual(2, out.items.len);
+    try testing.expectEqualSlices(u8, "x", out.items[0]);
 }
 
 /// Appends the messages of an ErrorBundle (AstGen and parse errors) as
 /// diagnostics, classifying each message's code. Some errors read their
 /// file again for candidates and fixes.
-pub fn fromBundle(arena: std.mem.Allocator, paths: Paths, bundle: std.zig.ErrorBundle, out: *std.ArrayList(Diagnostic)) !void {
+pub fn fromBundle(arena: Allocator, paths: Paths, bundle: std.zig.ErrorBundle, out: *std.ArrayList(Diagnostic)) !void {
     // The file read again most recently: a file's errors come together.
     var reread: ?struct { path: []const u8, tree: Ast } = null;
     for (bundle.getMessages()) |idx| {
@@ -385,7 +391,7 @@ pub fn fromBundle(arena: std.mem.Allocator, paths: Paths, bundle: std.zig.ErrorB
             const path = bundle.nullTerminatedString(sl.src_path);
             if (reread == null or !std.mem.eql(u8, reread.?.path, path)) {
                 reread = null;
-                const source = std.Io.Dir.cwd().readFileAllocOptions(paths.io, path, arena, .unlimited, .of(u8), 0) catch |err| switch (err) {
+                const source = Io.Dir.cwd().readFileAllocOptions(paths.io, path, arena, .unlimited, .of(u8), 0) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     // The file vanished since: no facts.
                     else => break :facts,
@@ -601,7 +607,7 @@ const migration_fixes = [_]struct { []const u8, []const u8, []const u8, []const 
 /// `migration_fixes`: the first entry whose text after the name matches.
 /// A replacement starting with `^` replaces the whole path, `std.os.exit`
 /// for `os` and `exit`, written as `std.<container>.<name>` in the source.
-pub fn migrationFix(arena: std.mem.Allocator, container: []const u8, name: []const u8, source: []const u8, start: u32) !?RawFix {
+pub fn migrationFix(arena: Allocator, container: []const u8, name: []const u8, source: []const u8, start: u32) !?RawFix {
     const base = container[0 .. std.mem.findScalar(u8, container, '(') orelse container.len];
     for (migration_fixes) |f| {
         if (!std.mem.eql(u8, f[0], base) or !std.mem.eql(u8, f[1], name)) continue;
@@ -629,7 +635,7 @@ pub fn migrationFix(arena: std.mem.Allocator, container: []const u8, name: []con
 /// The fix for a failed lookup of `name`, a field or tag of @typeInfo's
 /// result spelled as before 0.14 (`.Struct`, `.ComptimeInt`), at byte
 /// `start` of `source`: its 0.14 spelling, when `names` (the fields) has it.
-pub fn typeInfoFix(arena: std.mem.Allocator, name: []const u8, names: []const []const u8, start: u32) !?RawFix {
+pub fn typeInfoFix(arena: Allocator, name: []const u8, names: []const []const u8, start: u32) !?RawFix {
     if (name.len == 0 or !std.ascii.isUpper(name[0])) return null;
     var snake: std.ArrayList(u8) = .empty;
     for (name, 0..) |c, i| {
@@ -678,16 +684,16 @@ pub fn builtinHint(name: []const u8) ?[]const u8 {
 }
 
 test migrationHint {
-    try std.testing.expect(migrationHint("std", "io", null) != null);
+    try testing.expect(migrationHint("std", "io", null) != null);
     // Generic arguments are ignored, and `*` covers a container.
-    try std.testing.expect(std.mem.startsWith(u8, migrationHint("array_list.Aligned(u8,null)", "init", null).?, "std.ArrayList is unmanaged"));
-    try std.testing.expect(std.mem.startsWith(u8, migrationHint("os", "fd_t", null).?, "std.os keeps"));
-    try std.testing.expectEqual(null, migrationHint("mem", "eql", null));
-    try std.testing.expectEqual(null, migrationHint("array_list.Alignedd", "init", null));
+    try testing.expect(std.mem.startsWith(u8, migrationHint("array_list.Aligned(u8,null)", "init", null).?, "std.ArrayList is unmanaged"));
+    try testing.expect(std.mem.startsWith(u8, migrationHint("os", "fd_t", null).?, "std.os keeps"));
+    try testing.expectEqual(null, migrationHint("mem", "eql", null));
+    try testing.expectEqual(null, migrationHint("array_list.Alignedd", "init", null));
     // The name accessed next picks a hint for the path.
-    try std.testing.expect(std.mem.startsWith(u8, migrationHint("std", "io", "AnyWriter").?, "std.io.AnyWriter"));
-    try std.testing.expect(std.mem.startsWith(u8, migrationHint("std", "io", "getStdOut").?, "std.io is now"));
-    try std.testing.expect(migrationHint("@typeInfo(lang.Type).@\"union\".tag_type.?", "Int", null) != null);
+    try testing.expect(std.mem.startsWith(u8, migrationHint("std", "io", "AnyWriter").?, "std.io.AnyWriter"));
+    try testing.expect(std.mem.startsWith(u8, migrationHint("std", "io", "getStdOut").?, "std.io is now"));
+    try testing.expect(migrationHint("@typeInfo(lang.Type).@\"union\".tag_type.?", "Int", null) != null);
 }
 
 /// Primitive names an identifier can mean without a declaration.
@@ -705,7 +711,7 @@ const primitive_names = [_][]const u8{
 /// function around `offset`, and its local constants, variables and
 /// captures declared before `offset` (block scopes are not tracked: a
 /// candidate is a hint), and the primitive names.
-fn scopeNames(arena: std.mem.Allocator, tree: *const Ast, offset: u32, out: *std.ArrayList([]const u8)) !void {
+fn scopeNames(arena: Allocator, tree: *const Ast, offset: u32, out: *std.ArrayList([]const u8)) !void {
     try out.appendSlice(arena, &primitive_names);
     const tags = tree.nodes.items(.tag);
     var buf: [2]Ast.Node.Index = undefined;
@@ -752,7 +758,7 @@ fn scopeNames(arena: std.mem.Allocator, tree: *const Ast, offset: u32, out: *std
     }
 }
 
-fn bundleLoc(arena: std.mem.Allocator, paths: Paths, bundle: std.zig.ErrorBundle, sli: std.zig.ErrorBundle.SourceLocationIndex) !?Loc {
+fn bundleLoc(arena: Allocator, paths: Paths, bundle: std.zig.ErrorBundle, sli: std.zig.ErrorBundle.SourceLocationIndex) !?Loc {
     if (sli == .none) return null;
     const sl = bundle.getSourceLocation(sli);
     const path, const in_lib = try paths.display(arena, bundle.nullTerminatedString(sl.src_path));
@@ -1072,7 +1078,7 @@ const Ast = frontend.Ast;
 
 /// The fix for AstGen error `code` with message `msg` at byte `main` of
 /// `tree`'s source, if bs knows one.
-fn astGenFix(arena: std.mem.Allocator, tree: *const Ast, code: Code, msg: []const u8, main: u32, candidates: []const []const u8) !?RawFix {
+fn astGenFix(arena: Allocator, tree: *const Ast, code: Code, msg: []const u8, main: u32, candidates: []const []const u8) !?RawFix {
     const tok = tokenAt(tree, main) orelse return null;
     switch (code) {
         .unused => {
@@ -1152,14 +1158,14 @@ fn astGenFix(arena: std.mem.Allocator, tree: *const Ast, code: Code, msg: []cons
     }
 }
 
-fn rawFix(arena: std.mem.Allocator, applicability: Applicability, edits: []const RawEdit) !RawFix {
+fn rawFix(arena: Allocator, applicability: Applicability, edits: []const RawEdit) !RawFix {
     return .{ .applicability = applicability, .edits = try arena.dupe(RawEdit, edits) };
 }
 
 /// Renames the name at `start..end` to the closest candidate, when it is
 /// one edit or a change of case away (a typo, not another name) and no
 /// other candidate is (`ordder` → `order`, not `orderZ`).
-pub fn renameFix(arena: std.mem.Allocator, source: []const u8, start: u32, end: u32, candidates: []const []const u8) !?RawFix {
+pub fn renameFix(arena: Allocator, source: []const u8, start: u32, end: u32, candidates: []const []const u8) !?RawFix {
     if (candidates.len == 0 or end > source.len) return null;
     const name = source[start..end];
     const oneEdit = struct {
@@ -1175,7 +1181,7 @@ pub fn renameFix(arena: std.mem.Allocator, source: []const u8, start: u32, end: 
 
 /// Wraps the expression at `start..end` as `<before><expression><after>`
 /// (a cast). Null when the span is not exactly one expression's.
-pub fn wrapFix(arena: std.mem.Allocator, tree: *const Ast, start: u32, end: u32, before: []const u8, after: []const u8) !?RawFix {
+pub fn wrapFix(arena: Allocator, tree: *const Ast, start: u32, end: u32, before: []const u8, after: []const u8) !?RawFix {
     if (!isExpression(tree, start, end)) return null;
     const fix = try rawFix(arena, .maybe, &.{.{ .start = start, .end = end, .text = try std.mem.concat(arena, u8, &.{ before, tree.source[start..end], after }) }});
     return fix;
@@ -1185,7 +1191,7 @@ pub fn wrapFix(arena: std.mem.Allocator, tree: *const Ast, start: u32, end: u32,
 /// union, and `_ = ` before that if its payload is not `void` and the
 /// expression is a statement. Null outside an expression or in a `defer`,
 /// where `try` is not allowed.
-pub fn tryFix(arena: std.mem.Allocator, tree: *const Ast, start: u32, end: u32, payload_void: bool) !?RawFix {
+pub fn tryFix(arena: Allocator, tree: *const Ast, start: u32, end: u32, payload_void: bool) !?RawFix {
     if (!isExpression(tree, start, end)) return null;
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
@@ -1210,7 +1216,7 @@ pub fn tryFix(arena: std.mem.Allocator, tree: *const Ast, start: u32, end: u32, 
 /// an optional, `catch` for an `orelse` of an error union. Null when `at`
 /// is not that keyword, or for a `catch` with an error capture, whose body
 /// needs the error.
-pub fn keywordFix(arena: std.mem.Allocator, tree: *const Ast, at: u32, from: frontend.Token.Tag, to: []const u8) !?RawFix {
+pub fn keywordFix(arena: Allocator, tree: *const Ast, at: u32, from: frontend.Token.Tag, to: []const u8) !?RawFix {
     const tok = tokenAt(tree, at) orelse return null;
     if (tree.tokenTag(tok) != from or (tok + 1 < tree.tokens.len and tree.tokenTag(tok + 1) == .pipe)) return null;
     const fix = try rawFix(arena, .maybe, &.{.{ .start = at, .end = tokenEnd(tree, tok), .text = to }});
@@ -1430,7 +1436,7 @@ fn localNamed(tree: *const Ast, use: Ast.TokenIndex) ?Local {
 }
 
 /// Turns the `const` of `local` into `var`.
-pub fn varFix(arena: std.mem.Allocator, tree: *const Ast, local: Local) !?RawFix {
+pub fn varFix(arena: Allocator, tree: *const Ast, local: Local) !?RawFix {
     if (tree.tokenTag(local.mut_tok) != .keyword_const or !local.var_ok) return null;
     const fix = try rawFix(arena, .maybe, &.{replaceToken(tree, local.mut_tok, "var")});
     return fix;
@@ -1440,7 +1446,7 @@ pub fn varFix(arena: std.mem.Allocator, tree: *const Ast, local: Local) !?RawFix
 /// `try ` before it, in parentheses when a suffix operator follows it, or
 /// `.?` after it. Null unless `node` is a primary or suffix expression
 /// (which `try` and `.?` take whole), or in a `defer`.
-pub fn unwrapFix(arena: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index, how: enum { @"try", optional }) !?RawFix {
+pub fn unwrapFix(arena: Allocator, tree: *const Ast, node: Ast.Node.Index, how: enum { @"try", optional }) !?RawFix {
     switch (tree.nodeTag(node)) {
         .identifier, .field_access, .array_access, .unwrap_optional, .deref, .grouped_expression, .call, .call_comma, .call_one, .call_one_comma, .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
         else => return null,
@@ -1487,7 +1493,7 @@ pub const OriginNote = struct {
 /// error raised elsewhere, in std, about this argument). A constant local
 /// is noted at its declaration, which the fix makes `var`. `at_use` notes
 /// show their source lines, which the error's (in std) does not.
-pub fn originNote(arena: std.mem.Allocator, tree: *const Ast, origin: Origin, kind: OriginKind, can_try: bool, at_use: bool) !?OriginNote {
+pub fn originNote(arena: Allocator, tree: *const Ast, origin: Origin, kind: OriginKind, can_try: bool, at_use: bool) !?OriginNote {
     switch (kind) {
         .@"const" => {
             const local = origin.local orelse return null;
@@ -1605,7 +1611,7 @@ pub fn shiftOf(tree: *const Ast, start: u32, end: u32) ?struct { lhs: []const u8
 /// Adds prongs `prongs` (`.b => @panic("TODO"),`) to the switch whose
 /// `switch` keyword starts at byte `offset`: each on its own line before
 /// the closing brace, or on the brace's line when the switch is on one.
-pub fn prongsFix(arena: std.mem.Allocator, tree: *const Ast, offset: u32, prongs: []const []const u8) !?RawFix {
+pub fn prongsFix(arena: Allocator, tree: *const Ast, offset: u32, prongs: []const []const u8) !?RawFix {
     const tok = tokenAt(tree, offset) orelse return null;
     if (tree.tokenTag(tok) != .keyword_switch) return null;
     for (0..tree.nodes.len) |i| {
@@ -1680,7 +1686,7 @@ const result_type_casts = std.StaticStringMap(void).initComptime(.{
 
 /// The hint for AstGen error `code` with message `msg` at byte `main` of
 /// `tree`'s source: how the code was written before 0.11.
-fn astGenHint(arena: std.mem.Allocator, tree: *const Ast, code: Code, msg: []const u8, main: u32) !?[]const u8 {
+fn astGenHint(arena: Allocator, tree: *const Ast, code: Code, msg: []const u8, main: u32) !?[]const u8 {
     const tok = tokenAt(tree, main) orelse return null;
     switch (code) {
         .@"arg-count" => {
@@ -1697,7 +1703,7 @@ fn astGenHint(arena: std.mem.Allocator, tree: *const Ast, code: Code, msg: []con
 
 /// Rewrites a call at `tok` of a builtin with `n_args` arguments as
 /// `template`, where `{0}` and `{1}` stand for the arguments.
-fn builtinFix(arena: std.mem.Allocator, tree: *const Ast, tok: Ast.TokenIndex, n_args: u8, template: []const u8) !?RawFix {
+fn builtinFix(arena: Allocator, tree: *const Ast, tok: Ast.TokenIndex, n_args: u8, template: []const u8) !?RawFix {
     if (tree.tokenTag(tok + 1) != .l_paren) return null;
     // The arguments' byte ranges, split at top-level commas.
     var args: [2][2]u32 = undefined;
@@ -1749,7 +1755,7 @@ fn builtinFix(arena: std.mem.Allocator, tree: *const Ast, tok: Ast.TokenIndex, n
 /// of capture" (a switch prong's only capture, `catch |err|`), else `_`
 /// (an `if`'s `else |err|` must stay to keep the operand an error union).
 /// An unused `for` counter goes with its `0..` input.
-fn captureFix(arena: std.mem.Allocator, tree: *const Ast, tok: Ast.TokenIndex, tag: bool) !?RawFix {
+fn captureFix(arena: Allocator, tree: *const Ast, tok: Ast.TokenIndex, tag: bool) !?RawFix {
     // The capture list `|...|` around `tok`.
     var open = tok;
     while (open > 0) : (open -= 1) switch (tree.tokenTag(open - 1)) {
@@ -1879,7 +1885,7 @@ fn statementEnd(tree: *const Ast, tok: Ast.TokenIndex) ?Ast.TokenIndex {
 
 /// Inserts statement `stmt` after token `tok`: on the next line with
 /// `indent` when `tok` ends its line, else on the same line.
-fn statementAfter(arena: std.mem.Allocator, tree: *const Ast, tok: Ast.TokenIndex, indent: []const u8, stmt: []const u8) !RawEdit {
+fn statementAfter(arena: Allocator, tree: *const Ast, tok: Ast.TokenIndex, indent: []const u8, stmt: []const u8) !RawEdit {
     const source = tree.source;
     const end = tokenEnd(tree, tok);
     const line_end = lineEnd(source, end);
@@ -2643,17 +2649,17 @@ const astgen_codes = [_]struct { []const u8, Code }{
 };
 
 test matchFormat {
-    try std.testing.expect(matchFormat("unused {s}", "unused local constant"));
-    try std.testing.expect(!matchFormat("unused {s}", "unused"));
-    try std.testing.expect(matchFormat("expected {d} argument{s}, found {d}", "expected 2 arguments, found 1"));
-    try std.testing.expect(matchFormat("{s} '{s}' shadows {s} from outer scope", "capture 'x' shadows local constant from outer scope"));
-    try std.testing.expect(!matchFormat("unused block label", "unused block label x"));
-    try std.testing.expectEqual(Code.@"unused-label", classifyAstGen("unused while loop label"));
-    try std.testing.expectEqual(Code.syntax, classifyAstGen("expected ';' after statement"));
+    try testing.expect(matchFormat("unused {s}", "unused local constant"));
+    try testing.expect(!matchFormat("unused {s}", "unused"));
+    try testing.expect(matchFormat("expected {d} argument{s}, found {d}", "expected 2 arguments, found 1"));
+    try testing.expect(matchFormat("{s} '{s}' shadows {s} from outer scope", "capture 'x' shadows local constant from outer scope"));
+    try testing.expect(!matchFormat("unused block label", "unused block label x"));
+    try testing.expectEqual(Code.@"unused-label", classifyAstGen("unused while loop label"));
+    try testing.expectEqual(Code.syntax, classifyAstGen("expected ';' after statement"));
 }
 
 test "every AstGen error format has a code" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     // bs's AstGen, which lowers both languages.
     const src = frontend.astgen_source;
     // The first string literal of every `fail*(` and `appendError*(` call
@@ -2679,17 +2685,17 @@ test "every AstGen error format has a code" {
             // Parse errors pass through as `{f}` or `{s}`: `syntax`.
             if (std.mem.eql(u8, fmt, "{f}") or std.mem.eql(u8, fmt, "{s}")) continue;
             if (classifyAstGen(fmt) == .syntax) {
-                std.debug.print("AstGen format without a code: \"{s}\"\n", .{fmt});
+                print("AstGen format without a code: \"{s}\"\n", .{fmt});
                 missing += 1;
             }
         }
     }
-    try std.testing.expectEqual(0, missing);
-    try std.testing.expect(checked > 150);
+    try testing.expectEqual(0, missing);
+    try testing.expect(checked > 150);
 }
 
 test "every Sema, linker and backend error format has a code" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     // The first string literal of every `.fail(` and `.addError(` call is
     // an error's format string (`failCode` and `addErrorCode` name theirs).
     var checked: usize = 0;
@@ -2724,11 +2730,11 @@ test "every Sema, linker and backend error format has a code" {
             defer gpa.free(fmt);
             checked += 1;
             if (formatCode(fmt) == .unclassified) {
-                std.debug.print("{s}: error format without a code: \"{s}\"\n", .{ name, fmt });
+                print("{s}: error format without a code: \"{s}\"\n", .{ name, fmt });
                 missing += 1;
             }
         }
     }
-    try std.testing.expectEqual(0, missing);
-    try std.testing.expect(checked > 400);
+    try testing.expectEqual(0, missing);
+    try testing.expect(checked > 400);
 }

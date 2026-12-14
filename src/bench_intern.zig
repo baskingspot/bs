@@ -6,6 +6,9 @@
 //! on the same keys.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const print = std.debug.print;
 const InternPool = @import("InternPool.zig");
 const Index = InternPool.Index;
 const Key = InternPool.Key;
@@ -40,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
         defer ip.deinit();
 
         // Misses: every key is new.
-        var t = std.Io.Timestamp.now(io, .awake);
+        var t = Io.Timestamp.now(io, .awake);
         for (keys) |k| _ = try ip.get(.main, k);
         best_miss = @min(best_miss, elapsed(io, t));
 
@@ -48,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
         const order = try arena.alloc(u32, keys.len);
         for (order, 0..) |*o, i| o.* = @intCast(i);
         rand.shuffle(u32, order);
-        t = std.Io.Timestamp.now(io, .awake);
+        t = Io.Timestamp.now(io, .awake);
         var sink: u32 = 0;
         for (0..hit_rounds) |_| {
             for (order) |i| sink +%= @backingInt(try ip.get(.main, keys[i]));
@@ -56,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
         best_hit = @min(best_hit, elapsed(io, t));
         std.mem.doNotOptimizeAway(sink);
 
-        t = std.Io.Timestamp.now(io, .awake);
+        t = Io.Timestamp.now(io, .awake);
         var acc: InternPool.Hash = 0;
         for (0..hit_rounds) |_| {
             for (order) |i| acc +%= ip.hashKey(keys[i]);
@@ -66,20 +69,20 @@ pub fn main(init: std.process.Init) !void {
 
         // The same in creation order, where the data a key references is
         // mostly in cache, as for Sema's lookups of recently used items.
-        t = std.Io.Timestamp.now(io, .awake);
+        t = Io.Timestamp.now(io, .awake);
         for (0..hit_rounds) |_| {
             for (keys) |k| acc +%= ip.hashKey(k);
         }
         best_hash_seq = @min(best_hash_seq, elapsed(io, t));
         std.mem.doNotOptimizeAway(acc);
-        t = std.Io.Timestamp.now(io, .awake);
+        t = Io.Timestamp.now(io, .awake);
         for (0..hit_rounds) |_| {
             for (keys) |k| sink +%= @backingInt(try ip.get(.main, k));
         }
         best_hit_seq = @min(best_hit_seq, elapsed(io, t));
         std.mem.doNotOptimizeAway(sink);
     }
-    std.debug.print(
+    print(
         \\{d} keys, best of 5 runs:
         \\  get, miss: {d:.1} ns/op
         \\  get, hit (shuffled):  {d:.1} ns/op
@@ -99,7 +102,7 @@ pub fn main(init: std.process.Init) !void {
 
 const Recorder = struct {
     ip: *InternPool,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     log: std.ArrayList(Key) = .empty,
 
     fn get(r: *Recorder, key: Key) !Index {
@@ -164,6 +167,6 @@ fn makeKeys(rec: *Recorder, rand: std.Random) !void {
     }
 }
 
-fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
-    return @intCast(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds);
+fn elapsed(io: Io, start: Io.Timestamp) u64 {
+    return @intCast(start.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds);
 }

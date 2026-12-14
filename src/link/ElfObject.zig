@@ -41,6 +41,9 @@
 //! .data.rel.ro, so the object links into PIEs and shared objects.
 
 const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
+const assert = std.debug.assert;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 const Atom = @import("Atom.zig");
@@ -57,6 +60,7 @@ pub const Export = ElfDynamic.Export;
 /// name it by `key`, which no atom may have.
 pub const Import = ElfDynamic.Import;
 
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the reader
 pub const Symbols = struct {
     exports: []const Export = &.{},
     imports: []const Import = &.{},
@@ -64,7 +68,7 @@ pub const Symbols = struct {
 
 /// Writes the object of `atoms` to `sub_path` in `dir`, overwriting the
 /// old one in place when that is safe, as `Elf.link` does.
-pub fn link(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Elf.Options, symbols: Symbols) !void {
+pub fn link(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Elf.Options, symbols: Symbols) !void {
     return linkInput(gpa, io, dir, sub_path, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options, symbols);
 }
 
@@ -72,7 +76,7 @@ pub fn link(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a
 /// `Elf.linkInput` reads them, such as the cache's mapped packs. With
 /// `options.symbols` (numbered, as the cache's manifest numbers them), its
 /// `values` must give each import's number the value 0.
-pub fn linkInput(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, input: anytype, options: Elf.Options, symbols: Symbols) !void {
+pub fn linkInput(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, input: anytype, options: Elf.Options, symbols: Symbols) !void {
     const obj = try build(gpa, io, input, options, symbols);
     defer obj.deinit(gpa);
     var out: Elf.ReusedOutput = .{ .dir = dir, .sub_path = sub_path, .writes = .pwrite, .executable = false };
@@ -86,12 +90,12 @@ pub fn linkInput(gpa: Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const 
 /// The bytes of the object of `atoms`, owned by the caller. `options` are
 /// `Elf.emit`'s, without `entry` or `symbols`; an undefined export fails
 /// with `error.UndefinedSymbol`.
-pub fn emit(gpa: Allocator, io: std.Io, atoms: []const Atom, options: Elf.Options, symbols: Symbols) Elf.Error![]u8 {
+pub fn emit(gpa: Allocator, io: Io, atoms: []const Atom, options: Elf.Options, symbols: Symbols) Elf.Error![]u8 {
     return emitInput(gpa, io, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options, symbols);
 }
 
 /// `emit` with the atoms read from `input` (see `linkInput`).
-pub fn emitInput(gpa: Allocator, io: std.Io, input: anytype, options: Elf.Options, symbols: Symbols) Elf.Error![]u8 {
+pub fn emitInput(gpa: Allocator, io: Io, input: anytype, options: Elf.Options, symbols: Symbols) Elf.Error![]u8 {
     const obj = try build(gpa, io, input, options, symbols);
     defer obj.deinit(gpa);
     // A new buffer, not the image resized: `Elf.emitInput` advised the
@@ -115,7 +119,7 @@ const Object = struct {
     }
 };
 
-fn build(gpa: Allocator, io: std.Io, input: anytype, options: Elf.Options, symbols: Symbols) Elf.Error!Object {
+fn build(gpa: Allocator, io: Io, input: anytype, options: Elf.Options, symbols: Symbols) Elf.Error!Object {
     var unused_diag: Elf.Diagnostic = .{};
     const diag = options.diag orelse &unused_diag;
 
@@ -153,7 +157,7 @@ fn build(gpa: Allocator, io: std.Io, input: anytype, options: Elf.Options, symbo
         atom_of[next] = @intCast(i);
         next += 1;
     }
-    std.debug.assert(next == n_syms);
+    assert(next == n_syms);
 
     // Symbol indices: sections, locals, exports, imports.
     const index = try arena.alloc(u32, n_syms);
@@ -577,8 +581,8 @@ const DebugCtx = struct {
 };
 
 test "an object's symbols and relocations" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const gpa = testing.allocator;
+    const io = testing.io;
     const start: SymbolKey = .fromName("_start");
     const helper: SymbolKey = .fromName("helper");
     const code: SymbolKey = .fromName("error.Code");
@@ -588,9 +592,9 @@ test "an object's symbols and relocations" {
     const atoms = [_]Atom{
         .{ .key = start, .name = "_start", .section = .text, .bytes = &.{ 0xe8, 0, 0, 0, 0, 0xb8, 0, 0, 0, 0 }, .targets = &.{ helper, code }, .relocs = &.{
             .init(1, .x86_64_pc32, 0, -4), .init(6, .value32, 1, 0),
-        } },
-        .{ .key = helper, .name = "helper", .section = .text, .bytes = &.{0xc3} },
-        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{ext}, .relocs = &.{.init(0, .x86_64_abs64, 0, 8)} },
+        }, .alignment = .@"1", .zero_fill = 0, .unwind = .none },
+        .{ .key = helper, .name = "helper", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{ext}, .relocs = &.{.init(0, .x86_64_abs64, 0, 8)}, .zero_fill = 0, .unwind = .none },
     };
     const bytes = try emit(gpa, io, &atoms, .{ .entry = null, .values = &.{.{ .key = code, .value = 7 }} }, .{
         .exports = &.{ .{ .key = start, .name = "_start" }, .{ .key = helper, .name = "helper_alias" } },
@@ -599,8 +603,8 @@ test "an object's symbols and relocations" {
     defer gpa.free(bytes);
 
     const ehdr = std.mem.bytesToValue(elf.Elf64.Ehdr, bytes[0..@sizeOf(elf.Elf64.Ehdr)]);
-    try std.testing.expectEqual(elf.ET.REL, ehdr.type);
-    try std.testing.expectEqual(0, ehdr.phnum);
+    try testing.expectEqual(elf.ET.REL, ehdr.type);
+    try testing.expectEqual(0, ehdr.phnum);
     const shdrs = std.mem.bytesAsSlice(elf.Elf64.Shdr, bytes[ehdr.shoff..][0 .. @as(usize, ehdr.shnum) * @sizeOf(elf.Elf64.Shdr)]);
     const shstr = bytes[shdrs[ehdr.shstrndx].offset..];
     const Section = struct { h: elf.Elf64.Shdr, index: usize };
@@ -622,11 +626,11 @@ test "an object's symbols and relocations" {
     for (syms[1..], 1..) |s, i| {
         if (s.info.type == .SECTION) continue;
         try names.print(gpa, "{s}:{t}:{d}:{d} ", .{ std.mem.sliceTo(strtab[s.name..], 0), s.info.bind, s.shndx, s.value });
-        try std.testing.expectEqual(i >= symtab.info, s.info.bind != .LOCAL);
+        try testing.expectEqual(i >= symtab.info, s.info.bind != .LOCAL);
     }
     const expected = try gpa.print("helper:LOCAL:{0d}:10 ptr:LOCAL:{1d}:0 _start:GLOBAL:{0d}:0 helper_alias:GLOBAL:{0d}:10 ext:WEAK:0:0 ", .{ text, section(shdrs, shstr, ".data").?.index });
     defer gpa.free(expected);
-    try std.testing.expectEqualStrings(expected, names.items);
+    try testing.expectEqualStrings(expected, names.items);
 
     // The call against helper's local symbol; the error code stays
     // resolved, with no relocation; the pointer against the import.
@@ -640,10 +644,10 @@ test "an object's symbols and relocations" {
     }.f;
     var buf: [4]Rela = undefined;
     const rela_text = section(shdrs, shstr, ".rela.text").?.h;
-    try std.testing.expectEqual(text, rela_text.info);
-    try std.testing.expectEqualDeep(&[_]Rela{.{ .offset = 1, .ty = @backingInt(elf.R_X86_64.PC32), .name = "helper", .addend = -4 }}, relas(bytes, rela_text, syms, strtab, &buf));
-    try std.testing.expectEqual(7, std.mem.readInt(u32, bytes[section(shdrs, shstr, ".text").?.h.offset + 6 ..][0..4], .little));
-    try std.testing.expectEqualDeep(&[_]Rela{.{ .offset = 0, .ty = @backingInt(elf.R_X86_64.@"64"), .name = "ext", .addend = 8 }}, relas(bytes, section(shdrs, shstr, ".rela.data").?.h, syms, strtab, &buf));
+    try testing.expectEqual(text, rela_text.info);
+    try testing.expectEqualDeep(&[_]Rela{.{ .offset = 1, .ty = @backingInt(elf.R_X86_64.PC32), .name = "helper", .addend = -4 }}, relas(bytes, rela_text, syms, strtab, &buf));
+    try testing.expectEqual(7, std.mem.readInt(u32, bytes[section(shdrs, shstr, ".text").?.h.offset + 6 ..][0..4], .little));
+    try testing.expectEqualDeep(&[_]Rela{.{ .offset = 0, .ty = @backingInt(elf.R_X86_64.@"64"), .name = "ext", .addend = 8 }}, relas(bytes, section(shdrs, shstr, ".rela.data").?.h, syms, strtab, &buf));
 }
 
 test "an object larger than a huge page" {
@@ -651,7 +655,7 @@ test "an object larger than a huge page" {
     // splits its mapping in three once it holds an aligned 2 MiB range.
     // The object's relocation records make it larger than the image, and
     // growing the image in place fails across those mappings.
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     const big = try gpa.alloc(u8, 6 << 20);
     defer gpa.free(big);
     @memset(big, 0x5a);
@@ -665,28 +669,28 @@ test "an object larger than a huge page" {
     const key: SymbolKey = .fromName("big");
     const ext: SymbolKey = .fromName("import.ext");
     const atoms = [_]Atom{
-        .{ .key = key, .name = "big", .section = .rodata, .alignment = .@"16", .bytes = big },
-        .{ .key = .fromName("slots"), .name = "slots", .section = .data, .alignment = .@"8", .bytes = slots, .targets = &.{ext}, .relocs = relocs },
+        .{ .key = key, .name = "big", .section = .rodata, .alignment = .@"16", .bytes = big, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("slots"), .name = "slots", .section = .data, .alignment = .@"8", .bytes = slots, .targets = &.{ext}, .relocs = relocs, .zero_fill = 0, .unwind = .none },
     };
-    const bytes = try emit(gpa, std.testing.io, &atoms, .{ .entry = null }, .{
+    const bytes = try emit(gpa, testing.io, &atoms, .{ .entry = null }, .{
         .exports = &.{.{ .key = key, .name = "big" }},
         .imports = &.{.{ .key = ext, .name = "ext" }},
     });
     defer gpa.free(bytes);
-    try std.testing.expect(std.mem.find(u8, bytes, big) != null);
+    try testing.expect(std.mem.find(u8, bytes, big) != null);
 }
 
 test "an object with no atoms" {
     // A root with nothing exported, as most compile-error cases are.
-    const gpa = std.testing.allocator;
-    const bytes = try emit(gpa, std.testing.io, &.{}, .{ .entry = null }, .{});
+    const gpa = testing.allocator;
+    const bytes = try emit(gpa, testing.io, &.{}, .{ .entry = null }, .{});
     defer gpa.free(bytes);
     const ehdr = std.mem.bytesToValue(elf.Elf64.Ehdr, bytes[0..@sizeOf(elf.Elf64.Ehdr)]);
-    try std.testing.expectEqual(elf.ET.REL, ehdr.type);
+    try testing.expectEqual(elf.ET.REL, ehdr.type);
     const shdrs = std.mem.bytesAsSlice(elf.Elf64.Shdr, bytes[ehdr.shoff..][0 .. @as(usize, ehdr.shnum) * @sizeOf(elf.Elf64.Shdr)]);
     for (shdrs) |h| {
-        try std.testing.expect(h.type != .RELA);
+        try testing.expect(h.type != .RELA);
         // Only section symbols, after the null one.
-        if (h.type == .SYMTAB) try std.testing.expectEqual(h.size / @sizeOf(elf.Elf64.Sym), h.info);
+        if (h.type == .SYMTAB) try testing.expectEqual(h.size / @sizeOf(elf.Elf64.Sym), h.info);
     }
 }

@@ -12,6 +12,7 @@
 //! a whole new manifest from it as a full build does.
 
 const std = @import("std");
+const print = std.debug.print;
 const frontend = @import("frontend");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -21,7 +22,7 @@ const inline_ir = @import("codegen/inline.zig");
 const Manifest = cache.Manifest;
 const Pack = cache.Pack;
 const results = cache.results;
-const print = @import("Ir/print.zig");
+const IrPrint = @import("Ir/print.zig");
 const seeds = cache.seeds;
 const Hash = cache.Hash;
 const Frontend = @import("Frontend.zig");
@@ -49,115 +50,115 @@ arch: Atom.Unwind.Arch,
 outdated: std.bit_set.Dynamic,
 state: []State,
 /// Inputs whose contents changed, with their instruction maps.
-maps: seeds.InstMaps = .{},
+maps: seeds.InstMaps,
 /// The same inputs, a bit each (`inChangedInput`).
-changed_input: std.bit_set.Dynamic = .{},
+changed_input: std.bit_set.Dynamic,
 /// The nodes in those inputs, in order (`Manifest.nodesOfInputs`).
-changed_nodes: std.ArrayList(u32) = .empty,
+changed_nodes: std.ArrayList(u32),
 /// A donor's inputs that are this build's files but whose modules'
 /// `--dep`s give other modules (`Incremental.inputKeyRebound`): their
 /// units are analyzed again, since an `@import` in one gives another
 /// module than the source alone tells.
-rebound: std.bit_set.Dynamic = .{},
+rebound: std.bit_set.Dynamic,
 /// Changed inputs `lateMap` tried to map.
-late_mapped: std.AutoHashMapUnmanaged(u32, void) = .empty,
+late_mapped: std.AutoHashMapUnmanaged(u32, void),
 /// Whether `lateMap` failed for one, whose old ZIR was gone (the global
 /// cache's maintenance can evict superseded ZIR at any time): its nodes'
 /// subjects cannot be made, which a lazy build cannot express, so it
 /// builds again eagerly (`Incremental.finishLazy`).
-late_unmapped: bool = false,
+late_unmapped: bool,
 /// Nodes in compiler_rt files not loaded yet that an edit reached, which
 /// `settle` walks once their file loads (`walkNode`).
-rt_waiting: std.ArrayList(u32) = .empty,
+rt_waiting: std.ArrayList(u32),
 /// (namespace node, requester node) of those that are files' namespaces.
-rt_effects: std.ArrayList([2]u32) = .empty,
+rt_effects: std.ArrayList([2]u32),
 /// The namespaces `walkNode` made again, which the lazy build records as a
 /// full build would (`Incremental.Graph.collect`): a green unit that
 /// evaluated the container is not loaded, so nothing else lists them.
-made_namespaces: std.ArrayList(u32) = .empty,
-changed: std.ArrayList(seeds.Changed) = .empty,
+made_namespaces: std.ArrayList(u32),
+changed: std.ArrayList(seeds.Changed),
 /// Each input's file in this build, once looked up: its index + 1, or 0
 /// if not looked up yet, or `no_file`.
 input_files: []u32,
 /// How many of the frontend's files the `no_file` entries of
 /// `input_files` looked among: compiler_rt's files load during analysis.
-input_files_seen: usize = 0,
+input_files_seen: usize,
 /// Each file's input, once looked up.
-file_inputs: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+file_inputs: std.AutoHashMapUnmanaged(u32, u32),
 /// Inputs by path.
-by_path: std.StringHashMapUnmanaged(u32) = .empty,
+by_path: std.StringHashMapUnmanaged(u32),
 /// Each node's dependee, once decoded (`dependee`): set where
 /// `has_dependee` is. From the page allocator and never cleared, so that
 /// only the pages of the nodes decoded are touched.
 dependees: []Zcu.Dependee,
 has_dependee: std.bit_set.Dynamic,
 /// Units' nodes, as their subjects were decoded.
-unit_nodes: std.AutoHashMapUnmanaged(Zcu.AnalUnit, u32) = .empty,
+unit_nodes: std.AutoHashMapUnmanaged(Zcu.AnalUnit, u32),
 decoder: results.Decoder(Resolver),
 keyer: Incremental.Keyer,
 /// Declarations in changed files (their namespace and index in its
 /// `decls`) by `Atom.SymbolKey.fromName(nav.key)`, to refresh inlined
 /// callees' lines: those of the first `navs_indexed` namespaces.
-navs_by_key: std.AutoHashMapUnmanaged(Atom.SymbolKey, struct { ns: u32, i: u32 }) = .empty,
-navs_indexed: usize = 0,
+navs_by_key: std.AutoHashMapUnmanaged(Atom.SymbolKey, struct { ns: u32, i: u32 }),
+navs_indexed: usize,
 /// `isChangedPath` by debug-info path, owning its keys.
-changed_paths: std.StringHashMapUnmanaged(bool) = .empty,
-deps: std.ArrayList(Zcu.Dependee) = .empty,
+changed_paths: std.StringHashMapUnmanaged(bool),
+deps: std.ArrayList(Zcu.Dependee),
 /// A lazy edit build (step 4b): green units are not loaded unless an
 /// analysis reads them, and their functions' atoms stay in the pack; the
 /// build records only what changed (`Incremental.recordLazy`). Otherwise
 /// every unit the build reaches is loaded or analyzed (step 4a).
-lazy: bool = false,
+lazy: bool,
 /// Why a donor's build that asked to be lazy replays eagerly instead
 /// (`donorEager`).
 eager_why: ?[]const u8 = null,
 /// The nodes `walk` reached: the units a full build would analyze, whose
 /// atoms the build links.
-visited: std.bit_set.Dynamic = .{},
-walk_stack: std.ArrayList(u32) = .empty,
+visited: std.bit_set.Dynamic,
+walk_stack: std.ArrayList(u32),
 /// Where the walk started (`startWalk`): the root files' namespaces and
 /// the link's node.
-roots: std.ArrayList(u32) = .empty,
+roots: std.ArrayList(u32),
 /// Nodes the last build reached that the walk takes as reached without
 /// walking them (`assumeReached`), and the reached nodes it walks; empty
 /// if it walks everything.
-assumed: std.bit_set.Dynamic = .{},
-cone: std.bit_set.Dynamic = .{},
+assumed: std.bit_set.Dynamic,
+cone: std.bit_set.Dynamic,
 /// The cone's nodes that assumed nodes name, which `startWalk` visits.
-entries: std.ArrayList(u32) = .empty,
+entries: std.ArrayList(u32),
 /// Nodes the walk reached and left to analysis (`walkNode`), which may
 /// not be visited again.
-unvisited: std.ArrayList(u32) = .empty,
+unvisited: std.ArrayList(u32),
 /// Green units whose results are in the Zcu.
-loaded: std.bit_set.Dynamic = .{},
+loaded: std.bit_set.Dynamic,
 /// Declarations whose data a live node refers to (`walk`), which a red
 /// one's must be lowered again for.
-data_refs: std.bit_set.Dynamic = .{},
+data_refs: std.bit_set.Dynamic,
 /// Nodes whose subject is gone: what they were about no longer exists.
-dead: std.bit_set.Dynamic = .{},
+dead: std.bit_set.Dynamic,
 /// Green functions whose line information may have moved: they or a
 /// function they inline are in a changed input (`Incremental.refreshDebug`).
-refresh: std.bit_set.Dynamic = .{},
+refresh: std.bit_set.Dynamic,
 /// Functions in changed files that a lazy build loaded, by node, with
 /// their declarations now: for those whose recorded declaration does not
 /// map (a container whose fields changed maps none of its declarations),
 /// `Incremental.rewriteKept` takes the line from here.
-decl_insts: std.AutoHashMapUnmanaged(u32, Zir.Inst.Index) = .empty,
-stats: Stats = .{},
+decl_insts: std.AutoHashMapUnmanaged(u32, Zir.Inst.Index),
+stats: Stats,
 /// `BS_CACHE_CHECK`: print each green unit that could not be loaded.
-check: bool = false,
+check: bool,
 /// `BS_CACHE_TIMING`: say why the build is built again in full.
-timing: bool = false,
+timing: bool,
 /// By stable hash, each type the manifest's units offered names
 /// (`contributeNames`): its recorded name, from the offer that won, and
 /// the least creator's offer among the units this build kept.
-type_names: std.array_hash_map.Auto(InternPool.Hash, NameEntry) = .empty,
+type_names: std.array_hash_map.Auto(InternPool.Hash, NameEntry),
 /// The log's nodes' offers, by type (`collectOffers`): the manifest's
 /// index has only the base's.
-log_offers: std.AutoHashMapUnmanaged(InternPool.Hash, std.ArrayList(u32)) = .empty,
+log_offers: std.AutoHashMapUnmanaged(InternPool.Hash, std.ArrayList(u32)),
 /// By stable hash, the types whose names, or the offers that give them,
 /// differ from when they were recorded (`contributeNames`).
-renamed: std.array_hash_map.Auto(InternPool.Hash, void) = .empty,
+renamed: std.array_hash_map.Auto(InternPool.Hash, void),
 /// File root types by stable hash, which no unit offers names
 /// (`finalName`), made on first use.
 root_types: ?std.AutoHashMapUnmanaged(InternPool.Hash, u32) = null,
@@ -167,12 +168,13 @@ root_types: ?std.AutoHashMapUnmanaged(InternPool.Hash, u32) = null,
 /// in another project's directory) is analyzed again.
 debug_paths: ?std.StringHashMapUnmanaged(void) = null,
 /// How many of the frontend's files `debug_paths` has.
-debug_paths_files: usize = 0,
+debug_paths_files: usize,
 
 const no_file = std.math.maxInt(u32);
 
 pub const State = enum(u8) { unknown, green, red };
 
+// ast-grep-ignore: public-struct-field-default -- record: no winner until an offer wins
 pub const NameEntry = struct {
     won: ?[]const u8 = null,
     /// The creator of the offer that won.
@@ -187,6 +189,7 @@ pub const NameEntry = struct {
     rendering: bool = false,
 };
 
+// ast-grep-ignore: public-struct-field-default -- counters: the replay adds to zero
 pub const Stats = struct {
     seeds: u32 = 0,
     outdated: u32 = 0,
@@ -235,6 +238,38 @@ pub fn create(gpa: Allocator, io: Io, m: *const Manifest, dir: Io.Dir, arch: Ato
         .data_refs = try .initEmpty(gpa, n),
         .dead = try .initEmpty(gpa, n),
         .refresh = try .initEmpty(gpa, n),
+        .maps = .{},
+        .changed_input = .{},
+        .changed_nodes = .empty,
+        .rebound = .{},
+        .late_mapped = .empty,
+        .late_unmapped = false,
+        .rt_waiting = .empty,
+        .rt_effects = .empty,
+        .made_namespaces = .empty,
+        .changed = .empty,
+        .input_files_seen = 0,
+        .file_inputs = .empty,
+        .by_path = .empty,
+        .unit_nodes = .empty,
+        .navs_by_key = .empty,
+        .navs_indexed = 0,
+        .changed_paths = .empty,
+        .deps = .empty,
+        .walk_stack = .empty,
+        .roots = .empty,
+        .assumed = .{},
+        .cone = .{},
+        .entries = .empty,
+        .unvisited = .empty,
+        .decl_insts = .empty,
+        .stats = .{},
+        .check = false,
+        .timing = false,
+        .type_names = .empty,
+        .log_offers = .empty,
+        .renamed = .empty,
+        .debug_paths_files = 0,
     };
     r.decoder.resolver = .{ .r = r };
     @memset(r.state, .unknown);
@@ -543,10 +578,10 @@ pub fn destroy(r: *Replay) void {
 
 pub fn printStats(r: *const Replay) void {
     const s = r.stats;
-    std.debug.print("cache: replayed {d} units ({d} functions) from the last build; analyzed {d} again ({d} changed, {d} not decodable) and {d} new; {d} inputs changed, {d} seeds reach {d} of {d} nodes; setup {d:.2} ms\n", .{
+    print("cache: replayed {d} units ({d} functions) from the last build; analyzed {d} again ({d} changed, {d} not decodable) and {d} new; {d} inputs changed, {d} seeds reach {d} of {d} nodes; setup {d:.2} ms\n", .{
         s.loaded, s.loaded_funcs, s.red, s.red_changed, s.misses, s.new, s.changed_inputs, s.seeds, s.outdated, r.m.nodeCount(), @as(f64, @floatFromInt(s.setup_ns)) / 1e6,
     });
-    if (r.lazy) std.debug.print("cache: the walk reached {d} nodes ({d} without walking them); {d} are gone\n", .{ r.visited.count(), s.assumed, r.dead.count() });
+    if (r.lazy) print("cache: the walk reached {d} nodes ({d} without walking them); {d} are gone\n", .{ r.visited.count(), s.assumed, r.dead.count() });
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,9 +1133,9 @@ fn noteMiss(r: *Replay, unit: Zcu.AnalUnit, what: []const u8) void {
     var w: Io.Writer = .fixed(&buf);
     r.zcu.unitKey(unit, &w) catch {}; // ziglint-ignore: Z026 -- only names a unit in a message
     const dm = r.decoder.miss;
-    std.debug.print("cache replay: could not load {t} {s}: {s}", .{ unit, w.buffered(), what });
-    if (dm.reason != .none) std.debug.print(" (item {d}, {t}: {t})", .{ dm.id, dm.tag, dm.reason });
-    std.debug.print("\n", .{});
+    print("cache replay: could not load {t} {s}: {s}", .{ unit, w.buffered(), what });
+    if (dm.reason != .none) print(" (item {d}, {t}: {t})", .{ dm.id, dm.tag, dm.reason });
+    print("\n", .{});
     r.decoder.miss = .{};
 }
 
@@ -1647,7 +1682,7 @@ pub fn contributeNames(r: *Replay, zcu: *Zcu) !void {
     const Names = results.Names;
     const types = &r.type_names;
     const t0 = Io.Clock.awake.now(r.io);
-    defer if (r.timing) std.debug.print("cache: contributed type names of {d} types in {d:.2} ms\n", .{ types.count(), @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(r.io)).toNanoseconds())) / 1e6 });
+    defer if (r.timing) print("cache: contributed type names of {d} types in {d:.2} ms\n", .{ types.count(), @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(r.io)).toNanoseconds())) / 1e6 });
     // The types that matter: those this build has, and those whose
     // winning offer is in a node the build did not keep (its least
     // creator may have left). Most of the manifest's are neither.
@@ -1724,7 +1759,7 @@ pub fn contributeNames(r: *Replay, zcu: *Zcu) !void {
             if (ip.nameOf(ty).creator != e.won_creator) break :why "another creator";
             if (!fresh.contains(ty)) continue;
             aw.clearRetainingCapacity();
-            print.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
+            IrPrint.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
             if (!std.mem.eql(u8, aw.written(), won)) break :why "another template";
             continue;
         } else if (e.best) |b| why: {
@@ -1735,7 +1770,7 @@ pub fn contributeNames(r: *Replay, zcu: *Zcu) !void {
             if (b.won.len == 0) break :why "its least creator left";
             continue;
         } else continue;
-        if (r.timing and r.renamed.count() < 5) std.debug.print("cache: a type's name may have changed: {s} ({s})\n", .{ e.won orelse "?", why });
+        if (r.timing and r.renamed.count() < 5) print("cache: a type's name may have changed: {s} ({s})\n", .{ e.won orelse "?", why });
         try r.renamed.put(gpa, h, {});
     }
     if (r.renamed.count() == 0) return;
@@ -1762,7 +1797,7 @@ fn checkNameReads(r: *Replay, zcu: *Zcu) !void {
                 }
                 continue;
             };
-            const name = try print.typeAlloc(ip, ty, r.gpa);
+            const name = try IrPrint.typeAlloc(ip, ty, r.gpa);
             defer r.gpa.free(name);
             if (!std.mem.eql(u8, name, rd.name)) return r.fullBuild("a name that a kept unit read changed");
         }
@@ -1787,7 +1822,7 @@ pub fn finalTypeName(r: *Replay, ty: InternPool.Hash) !?[]const u8 {
     const ip = &r.zcu.ip;
     if (try ip.indexOfHash(ty)) |index| {
         var aw: Io.Writer.Allocating = .init(r.zcu.arena.allocator());
-        print.writeTypeName(ip, index, &aw.writer, .render) catch return error.OutOfMemory;
+        IrPrint.writeTypeName(ip, index, &aw.writer, .render) catch return error.OutOfMemory;
         return aw.written();
     }
     return r.finalName(ty);
@@ -1808,7 +1843,7 @@ pub fn wonName(r: *Replay, o: results.Names.Offer) ![]const u8 {
     if (try ip.indexOfHash(o.ty)) |ty| {
         if (ip.nameOf(ty).creator != o.creator) return "";
         var aw: Io.Writer.Allocating = .init(r.zcu.arena.allocator());
-        print.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
+        IrPrint.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
         return aw.written();
     }
     if (!r.type_names.contains(o.ty)) try r.collectOffers(&.{o.ty});
@@ -1838,7 +1873,7 @@ pub fn finalName(r: *Replay, ty: InternPool.Hash) !?[]const u8 {
         w.writeAll(best.bytes[from..at]) catch return error.OutOfMemory;
         from = at;
         if (try ip.indexOfHash(hole_hash)) |hole_ty| {
-            print.writeTypeName(ip, hole_ty, w, .render) catch return error.OutOfMemory;
+            IrPrint.writeTypeName(ip, hole_ty, w, .render) catch return error.OutOfMemory;
         } else {
             const name = try r.finalName(hole_hash) orelse {
                 r.type_names.getPtr(ty).?.rendering = false;
@@ -1925,7 +1960,7 @@ pub fn keeps(r: *const Replay, i: u32) bool {
 /// A build in which a kept unit read a name that changed builds again in
 /// full (main).
 fn fullBuild(r: *const Replay, why: []const u8) error{NamesFullBuild} {
-    if (r.timing) std.debug.print("cache: building again in full: {s}\n", .{why});
+    if (r.timing) print("cache: building again in full: {s}\n", .{why});
     return error.NamesFullBuild;
 }
 

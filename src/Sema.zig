@@ -11,6 +11,8 @@
 //! "Comptime memory" section.
 
 const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
 const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -27,7 +29,7 @@ const Ir = @import("Ir.zig");
 const Ref = Ir.Inst.Ref;
 const Type = @import("Type.zig");
 const Zcu = @import("Zcu.zig");
-const print = @import("Ir/print.zig");
+const IrPrint = @import("Ir/print.zig");
 const vector = @import("codegen/vector.zig");
 const diag = @import("diag.zig");
 const Incremental = @import("Incremental.zig");
@@ -43,169 +45,169 @@ file: u32,
 code: *const Zir,
 owner: Zcu.AnalUnit,
 /// The declaration whose value is being analyzed, for `nav_val` units.
-owner_nav: InternPool.NavIndex = .none,
+owner_nav: InternPool.NavIndex,
 /// The runtime function whose body is being analyzed, or `.none`.
-func: Index = .none,
+func: Index,
 /// Whether `func` has the naked calling convention, which rules out
 /// stack use and runtime calls in its body and in its inline callees.
-func_is_naked: bool = false,
+func_is_naked: bool,
 /// Return type of the function whose body (runtime, or comptime-inlined)
 /// is being analyzed.
-fn_ret_ty: Index = .none,
+fn_ret_ty: Index,
 /// See `panicNamespace`; `.none` until resolved.
-panic_ns: Index = .none,
+panic_ns: Index,
 /// The error an `unreachable` reports, in a body that runs for it and
 /// only ends in `unreachable` (`errorUnwrapBody`).
-unwrap_err: Ref = .none,
+unwrap_err: Ref,
 /// `@disableInstrumentation()` ran in `func`'s body (`Ir.disable_instrumentation`).
-disable_instrumentation: bool = false,
+disable_instrumentation: bool,
 /// `@disableIntrinsics()` ran in `func`'s body (`Ir.disable_intrinsics`).
-disable_intrinsics: bool = false,
+disable_intrinsics: bool,
 /// The member body of a container that its layout or defaults are
 /// evaluating (`resolveMemberBody`): the anonymous types it makes are
 /// numbered from its start.
 member_base: ?MemberBase = null,
-ir_insts: std.MultiArrayList(Ir.Inst) = .empty,
-ir_extra: std.ArrayList(u32) = .empty,
-inst_map: InstMap = .{},
+ir_insts: std.MultiArrayList(Ir.Inst),
+ir_extra: std.ArrayList(u32),
+inst_map: InstMap,
 /// Emptied instruction lists of finished blocks, which `Block.child`
 /// reuses: analysis makes millions of short-lived child blocks.
-insts_pool: std.ArrayList(std.ArrayList(Ir.Inst.Index)) = .empty,
+insts_pool: std.ArrayList(std.ArrayList(Ir.Inst.Index)),
 /// Why this unit's next layout request asks (`resolveLayoutFor`).
-dep_reason: DepReason = .none,
+dep_reason: DepReason,
 /// Resolving the declared type of `owner`'s declaration: its `nav_ty` in
 /// a dependency loop.
-nav_ty_phase: bool = false,
+nav_ty_phase: bool,
 /// Emptied `SwitchSeen`s to reuse: a switch evaluated in a comptime loop
 /// would otherwise allocate its sets from the arena every time.
-switch_seen_pool: std.ArrayList(SwitchSeen) = .empty,
-deps: std.ArrayList(Zcu.Dependee) = .empty,
+switch_seen_pool: std.ArrayList(SwitchSeen),
+deps: std.ArrayList(Zcu.Dependee),
 /// Per entry of `deps`: whether only a lowering for the comptime
 /// evaluator read it (see `Zcu.conditional_deps`).
-deps_conditional: std.ArrayList(bool) = .empty,
+deps_conditional: std.ArrayList(bool),
 /// Whether `finish` recorded `deps`: otherwise the unit failed, and
 /// `destroy` records what it read (`Zcu.recordFailedDeps`).
-finished: bool = false,
+finished: bool,
 /// The entries of `deps` with their indices, once it is long enough to
 /// search this way.
-deps_set: DependeeMap = .empty,
+deps_set: DependeeMap,
 /// Recently declared dependencies, by a hash of the dependee: one more
 /// index into `deps` (0 for none). Analysis declares the same few over and
 /// over (each element of a large literal resolves the same layouts).
-dep_cache: [256]u32 = @splat(0),
+dep_cache: [256]u32,
 /// The same inside a memoizable comptime call: one more index into
 /// `memo_deps` (0 for none). An entry at or after `memo_start` is in the
 /// call's dependencies, and so in `deps`, at least as plain as it is there.
-memo_dep_cache: [256]u32 = @splat(0),
+memo_dep_cache: [256]u32,
 /// Recent results of `fieldPtrAt` through an aggregate that is not
 /// packed, by a hash of the pointer type, field type and index: a
 /// function reaches the same few fields over and over.
-field_ptr_cache: [64]FieldPtrEntry = @splat(.{}),
+field_ptr_cache: [64]FieldPtrEntry,
 /// When this unit's analysis started, for `Zcu.unit_timing`.
 timer: [2]u64,
 /// What a name in the current file's ZIR resolved to in a type: each row
 /// of a large literal looks up the same field names and enum literals.
 /// Only while `nameCacheable`.
-name_cache: std.AutoHashMapUnmanaged(NameKey, u32) = .empty,
+name_cache: std.AutoHashMapUnmanaged(NameKey, u32),
 /// The dependencies declared by the memoizable comptime calls in progress,
 /// innermost last, for their memo entries (see `Zcu.Memo`): the entries
 /// from `memo_start` on are the innermost call's. Empty outside calls.
-memo_deps: std.ArrayList(MemoCollected) = .empty,
+memo_deps: std.ArrayList(MemoCollected),
 /// The last entry of `memo_deps` for each dependee, evaluator body and
 /// container type with effects.
-memo_pos: DependeeMap = .empty,
-memo_body_pos: std.AutoHashMapUnmanaged(*const Zcu.Bytecode, u32) = .empty,
-memo_effect_pos: std.AutoHashMapUnmanaged(Index, u32) = .empty,
+memo_pos: DependeeMap,
+memo_body_pos: std.AutoHashMapUnmanaged(*const Zcu.Bytecode, u32),
+memo_effect_pos: std.AutoHashMapUnmanaged(Index, u32),
 /// Null outside memoizable comptime calls.
 memo_start: ?u32 = null,
 /// Counts the memoizable calls started: a dependency declared at the
 /// current epoch is in this unit's `deps` and in the innermost call's.
-memo_epoch: u32 = 0,
+memo_epoch: u32,
 comptime_break_inst: Zir.Inst.Index = undefined,
-comptime_allocs: std.AutoHashMapUnmanaged(u32, ComptimeAlloc) = .empty,
+comptime_allocs: std.AutoHashMapUnmanaged(u32, ComptimeAlloc),
 /// Parameters collected by `param` instructions for the next `func`
 /// instruction (a function prototype or function type). Arena-allocated.
-params: std.ArrayList(Block.Param) = .empty,
-inferred_allocs: std.AutoHashMapUnmanaged(Ir.Inst.Index, InferredAlloc) = .empty,
+params: std.ArrayList(Block.Param),
+inferred_allocs: std.AutoHashMapUnmanaged(Ir.Inst.Index, InferredAlloc),
 /// Runtime `const` locals initialized through a result pointer that may
 /// still be comptime-known (see `foldConstAlloc`), by `alloc` instruction.
-const_allocs: std.AutoHashMapUnmanaged(Ir.Inst.Index, ConstAlloc) = .empty,
+const_allocs: std.AutoHashMapUnmanaged(Ir.Inst.Index, ConstAlloc),
 /// Field indices of the bit pointers (`bitcast`s) into packed fields of
 /// `const_allocs`. Arena-allocated.
-packed_field_ptrs: std.AutoHashMapUnmanaged(Ir.Inst.Index, u32) = .empty,
+packed_field_ptrs: std.AutoHashMapUnmanaged(Ir.Inst.Index, u32),
 /// The last store into part of a packed host integer (`analyzeStore`).
 packed_chain: ?PackedChain = null,
 /// The last field pointer of a struct literal stored through a pointer,
 /// and the literal's pointer.
-init_field: struct { ptr: Ref = .none, base: Ref = .none } = .{},
+init_field: struct { ptr: Ref = .none, base: Ref = .none },
 /// Mutable pointers to comptime fields' values, which stores may only
 /// check. Arena-allocated.
-comptime_field_ptrs: std.AutoHashMapUnmanaged(Index, void) = .empty,
+comptime_field_ptrs: std.AutoHashMapUnmanaged(Index, void),
 /// The errors `func` returns so far, for its inferred error set; published
 /// to `Zcu.inferred_errors` when its analysis ends. Arena-allocated.
-ies_names: std.ArrayList(InternPool.String) = .empty,
+ies_names: std.ArrayList(InternPool.String),
 /// `runtimeDummy`'s instruction for each type, in the arena.
-runtime_dummies: std.AutoHashMapUnmanaged(Index, Ref) = .empty,
+runtime_dummies: std.AutoHashMapUnmanaged(Index, Ref),
 /// Whether `func`'s inferred error set took in `anyerror`.
-ies_anyerror: bool = false,
+ies_anyerror: bool,
 /// For each runtime bool vector being initialized through a result pointer,
 /// the `[N]bool` local its elements are stored to first: bit-packed
 /// elements have no addresses. Arena-allocated.
-bool_vector_inits: std.AutoHashMapUnmanaged(Ref, Ref) = .empty,
+bool_vector_inits: std.AutoHashMapUnmanaged(Ref, Ref),
 /// Whether a peer of the current `resolvePeerTypes` is comptime-known.
-peers_comptime_known: bool = false,
+peers_comptime_known: bool,
 /// The field types of the last tuple peers that failed to resolve with
 /// "struct field has conflicting types", for its "type here" notes.
 peer_field_tys: ?[2]Index = null,
-branch_quota: u32 = 1000,
-branch_count: u32 = 0,
+branch_quota: u32,
+branch_count: u32,
 /// The largest `@setEvalBranchQuota` of the comptime call in progress,
 /// which its memo entry raises the quota to on a hit, as upstream.
-quota_request: u32 = 0,
+quota_request: u32,
 /// The statement position of the last `dbg_stmt` added, relative to the
 /// declaration of the function or inline call being analyzed: where an
 /// inline call made now is called from.
-dbg_line: u32 = 0,
-dbg_column: u32 = 0,
+dbg_line: u32,
+dbg_column: u32,
 /// Nesting of runtime inline calls, to fail on unbounded inline recursion.
-inline_depth: u32 = 0,
+inline_depth: u32,
 /// Set while this Sema lowers a function body for the comptime evaluator
 /// (see "Comptime evaluator").
 bc: ?*BcLowering = null,
 /// Stores to comptime allocations older than `bc_first_alloc`, to undo
 /// when an evaluator run aborts (see `BcUndo`). Empty outside runs.
-bc_undo: std.ArrayList(BcUndo) = .empty,
+bc_undo: std.ArrayList(BcUndo),
 /// The first comptime allocation of the innermost evaluator run that the
 /// ZIR walker started; 0 (log nothing) outside runs.
-bc_first_alloc: u32 = 0,
+bc_first_alloc: u32,
 /// The evaluator bodies whose dependencies this unit has declared, each
 /// with the `memo_epoch` at which each of its `comptime_dep`s was last
 /// declared (see `bcExec`). Arena-allocated arrays.
-bc_declared: std.AutoHashMapUnmanaged(*const Zcu.Bytecode, []u32) = .empty,
+bc_declared: std.AutoHashMapUnmanaged(*const Zcu.Bytecode, []u32),
 /// The main body's `Ir.Block` payload in `ir_extra`, once lowering ends.
-bc_main_block: u32 = 0,
+bc_main_block: u32,
 /// While lowering, the block being analyzed, for `comptime_dep`.
 bc_block: ?*Block = null,
 /// Whether `func` uses an error return trace, as upstream's
 /// `has_error_trace`: an `.auto` function gets one from its caller; another
 /// needs one set up at entry once it calls an `.auto` function.
-has_error_trace: bool = false,
+has_error_trace: bool,
 /// Whether the code being analyzed saves and restores error return traces
 /// and reads them (`@errorReturnTrace`): as upstream, its module's option
 /// (`Frontend.Module.error_tracing`), so an inline call follows the
 /// callee's module (`CalleeScope`); and only where `pushes_traces`.
-error_tracing: bool = false,
+error_tracing: bool,
 /// Whether `func`'s returns push onto the error return trace: as upstream,
 /// in every module once any module traces (`any_error_tracing`), with std,
 /// except in compiler_rt and the fuzzer's family (built in ReleaseFast
 /// upstream, with no tracing) and naked functions (which have no frame).
-pushes_traces: bool = false,
+pushes_traces: bool,
 /// The error return trace's index on entry to the function or inline call
 /// being analyzed (`save_err_return_trace_index`), or `.none`.
-err_ret_index_on_entry: Ref = .none,
+err_ret_index_on_entry: Ref,
 /// Whether an argument of the call being analyzed is an error (or error
 /// union), whose trace the call pops (see `zirCall`).
-any_arg_is_error: bool = false,
+any_arg_is_error: bool,
 /// See `traceInfo`; looked up once per function.
 trace_info: ?TraceInfo = null,
 
@@ -342,6 +344,7 @@ const InferredAlloc = struct {
     alignment: u64 = 0,
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: instructions empty until added
 pub const Block = struct {
     parent: ?*Block,
     sema: *Sema,
@@ -402,6 +405,7 @@ pub const Block = struct {
         switch_continue: ?struct { loop_inst: Ir.Inst.Index, operand_ptr: Ref, operand_ty: Index } = null,
     };
 
+    // ast-grep-ignore: public-struct-field-default -- accumulator: results appended by branches
     pub const Merges = struct {
         block_inst: Ir.Inst.Index,
         results: std.ArrayList(Ref) = .empty,
@@ -418,6 +422,7 @@ pub const Block = struct {
     };
 
     /// A comptime call, or a runtime inline call, being evaluated.
+    // ast-grep-ignore: public-struct-field-default -- record: merge and value unknown until run
     pub const Inlining = struct {
         func: Index,
         ret_ty: Index,
@@ -1070,6 +1075,61 @@ fn create(zcu: *Zcu, arena: Allocator, file: u32, owner: Zcu.AnalUnit) Sema {
         .code = &zcu.file(file).zir,
         .owner = owner,
         .timer = if (zcu.unit_timing) |*t| t.start(zcu.io) else undefined,
+        .owner_nav = .none,
+        .func = .none,
+        .func_is_naked = false,
+        .fn_ret_ty = .none,
+        .panic_ns = .none,
+        .unwrap_err = .none,
+        .disable_instrumentation = false,
+        .disable_intrinsics = false,
+        .ir_insts = .empty,
+        .ir_extra = .empty,
+        .inst_map = .{},
+        .insts_pool = .empty,
+        .dep_reason = .none,
+        .nav_ty_phase = false,
+        .switch_seen_pool = .empty,
+        .deps = .empty,
+        .deps_conditional = .empty,
+        .finished = false,
+        .deps_set = .empty,
+        .dep_cache = @splat(0),
+        .memo_dep_cache = @splat(0),
+        .field_ptr_cache = @splat(.{}),
+        .name_cache = .empty,
+        .memo_deps = .empty,
+        .memo_pos = .empty,
+        .memo_body_pos = .empty,
+        .memo_effect_pos = .empty,
+        .memo_epoch = 0,
+        .comptime_allocs = .empty,
+        .params = .empty,
+        .inferred_allocs = .empty,
+        .const_allocs = .empty,
+        .packed_field_ptrs = .empty,
+        .init_field = .{},
+        .comptime_field_ptrs = .empty,
+        .ies_names = .empty,
+        .runtime_dummies = .empty,
+        .ies_anyerror = false,
+        .bool_vector_inits = .empty,
+        .peers_comptime_known = false,
+        .branch_quota = 1000,
+        .branch_count = 0,
+        .quota_request = 0,
+        .dbg_line = 0,
+        .dbg_column = 0,
+        .inline_depth = 0,
+        .bc_undo = .empty,
+        .bc_first_alloc = 0,
+        .bc_declared = .empty,
+        .bc_main_block = 0,
+        .has_error_trace = false,
+        .error_tracing = false,
+        .pushes_traces = false,
+        .err_ret_index_on_entry = .none,
+        .any_arg_is_error = false,
     };
 }
 
@@ -1366,7 +1426,7 @@ pub fn populateTestFunctions(zcu: *Zcu) CompileError!void {
     for (elems, zcu.test_functions.items) |*e, test_nav| {
         const t = ip.getNav(test_nav);
         if (t.status != .resolved) return;
-        const name = try print.navNameAlloc(ip, test_nav, sema.arena);
+        const name = try IrPrint.navNameAlloc(ip, test_nav, sema.arena);
         const name_ptr = try sema.stringLiteral(name);
         const many = try sema.intern(.{ .ptr = .{ .ty = .manyptr_const_u8_type, .base = ip.keyPayload(.ptr, name_ptr).base } });
         const name_val = try sema.intern(.{ .slice = .{ .ty = .slice_const_u8_type, .ptr = many, .len = try sema.intValue(.usize_type, name.len) } });
@@ -2138,6 +2198,7 @@ pub fn analyzeFuncBody(zcu: *Zcu, func_index: Index) CompileError!Ir {
         .rbrace_column = @as(u16, @truncate(src_locs.columns >> 16)),
         .disable_instrumentation = sema.disable_instrumentation,
         .disable_intrinsics = sema.disable_intrinsics,
+        .ret_lens = &.{},
     };
     _ = &ir;
     return ir;
@@ -2362,9 +2423,9 @@ const FmtType = struct {
     ty: Index,
     /// Whether `fail` notes where the type is declared.
     decl_note: bool = true,
-    /// Analysis reads the names it renders (`print.Names.read`).
-    pub fn format(f: FmtType, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try print.printTypeIn(f.ip, f.ty, w, .read);
+    /// Analysis reads the names it renders (`IrPrint.Names.read`).
+    pub fn format(f: FmtType, w: *Io.Writer) Io.Writer.Error!void {
+        try IrPrint.printTypeIn(f.ip, f.ty, w, .read);
     }
 };
 
@@ -2376,8 +2437,8 @@ const FmtValue = struct {
     ip: *const InternPool,
     val: Index,
     language: frontend.Language,
-    pub fn format(f: FmtValue, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try print.printValueIn(f.ip, f.val, w, 3, .read, f.language);
+    pub fn format(f: FmtValue, w: *Io.Writer) Io.Writer.Error!void {
+        try IrPrint.printValueIn(f.ip, f.val, w, 3, .read, f.language);
     }
 };
 
@@ -2720,7 +2781,7 @@ fn failDepLoop(sema: *Sema, block: *Block, src: Src) CompileError {
     const arena = zcu.arena.allocator();
     const msgs = try arena.alloc([]const u8, frames.len);
     for (frames, msgs) |f, *m| {
-        var aw: std.Io.Writer.Allocating = .init(arena);
+        var aw: Io.Writer.Allocating = .init(arena);
         sema.writeDepEdge(&aw.writer, f, frames.len == 1) catch return error.OutOfMemory;
         m.* = aw.written();
     }
@@ -2751,7 +2812,7 @@ fn failDepLoop(sema: *Sema, block: *Block, src: Src) CompileError {
 }
 
 /// Upstream's wording of request `f` in a dependency loop.
-fn writeDepEdge(sema: *Sema, w: *std.Io.Writer, f: DepFrame, alone: bool) std.Io.Writer.Error!void {
+fn writeDepEdge(sema: *Sema, w: *Io.Writer, f: DepFrame, alone: bool) Io.Writer.Error!void {
     try sema.writeDepUnit(w, f.owner);
     if (alone) return switch (f.wants) {
         .type_layout => w.print(" depends on itself {s}", .{f.reason.msg()}),
@@ -2761,12 +2822,12 @@ fn writeDepEdge(sema: *Sema, w: *std.Io.Writer, f: DepFrame, alone: bool) std.Io
     switch (f.wants) {
         .nav_val => |n| {
             try w.writeAll(" uses value of declaration '");
-            try print.writeNavName(sema.ip, n, w, .read);
+            try IrPrint.writeNavName(sema.ip, n, w, .read);
             try w.writeAll("' here");
         },
         .nav_ty => |n| {
             try w.writeAll(" uses type of declaration '");
-            try print.writeNavName(sema.ip, n, w, .read);
+            try IrPrint.writeNavName(sema.ip, n, w, .read);
             try w.writeAll("' here");
         },
         .type_layout => |t| try w.print(" depends on type '{f}' {s}", .{ FmtType{ .ip = sema.ip, .ty = t, .decl_note = false }, f.reason.msg() }),
@@ -2775,11 +2836,11 @@ fn writeDepEdge(sema: *Sema, w: *std.Io.Writer, f: DepFrame, alone: bool) std.Io
     }
 }
 
-fn writeDepUnit(sema: *Sema, w: *std.Io.Writer, u: DepUnit) std.Io.Writer.Error!void {
+fn writeDepUnit(sema: *Sema, w: *Io.Writer, u: DepUnit) Io.Writer.Error!void {
     switch (u) {
         .nav_val, .nav_ty => |n| {
             try w.writeAll(if (u == .nav_val) "value of declaration '" else "type of declaration '");
-            try print.writeNavName(sema.ip, n, w, .read);
+            try IrPrint.writeNavName(sema.ip, n, w, .read);
             try w.writeAll("'");
         },
         .type_layout => |t| try w.print("type '{f}'", .{FmtType{ .ip = sema.ip, .ty = t, .decl_note = false }}),
@@ -3719,7 +3780,7 @@ fn intern(sema: *Sema, key: InternPool.Key) !Index {
 
 fn typeOf(sema: *Sema, ref: Ref) Index {
     if (ref.toInterned()) |i| return sema.ip.typeOf(i);
-    const ir: Ir = .{ .instructions = sema.ir_insts.slice(), .extra = sema.ir_extra.items, .func = .none, .main_block = 0 };
+    const ir: Ir = .{ .instructions = sema.ir_insts.slice(), .extra = sema.ir_extra.items, .func = .none, .main_block = 0, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
     return ir.typeOfIndex(ref.toIndex().?, sema.ip);
 }
 
@@ -6375,10 +6436,10 @@ fn zirEmbedFile(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!R
     }
     const module = fe.module(file.module);
     const root: []const u8 = module.abs_root_dir orelse
-        std.Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
+        Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
         return sema.fail(block, src, "unable to resolve module directory '{s}': {t}", .{ module.root_dir, err });
-    const dir = std.Io.Dir.path.dirname(file.sub_path) orelse "";
-    const full = try std.Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, name });
+    const dir = Io.Dir.path.dirname(file.sub_path) orelse "";
+    const full = try Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, name });
     if (full.len <= root.len + 1 or !std.mem.startsWith(u8, full, root) or full[root.len] != '/')
         return sema.fail(block, sema.callArgSrc(src, false, 0), "embed of file outside package path: '{s}'", .{name});
     const sub_path = full[root.len + 1 ..];
@@ -7533,7 +7594,7 @@ fn isExternVar(ip: *const InternPool, nav: *const InternPool.Nav) bool {
 /// declaration.
 fn siteKey(sema: *Sema, block: *Block, kind: []const u8, node: Ast.Node.Offset) !InternPool.String {
     const ip = sema.ip;
-    var site: std.Io.Writer.Allocating = .init(sema.arena);
+    var site: Io.Writer.Allocating = .init(sema.arena);
     const owner_nav: InternPool.NavIndex = if (block.inlining) |inl|
         ip.keyPayload(.func, inl.func).owner_nav
     else switch (sema.owner) {
@@ -8065,8 +8126,8 @@ fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref 
         else
             sema.zcu.moduleRootFile(m).?
     else if (std.mem.endsWith(u8, path, ".zig")) blk: {
-        const dir = std.Io.Dir.path.dirname(this_file.sub_path) orelse "";
-        const sub = try std.Io.Dir.path.resolveAllocPosix(sema.arena, &.{ dir, path });
+        const dir = Io.Dir.path.dirname(this_file.sub_path) orelse "";
+        const sub = try Io.Dir.path.resolveAllocPosix(sema.arena, &.{ dir, path });
         if (std.mem.eql(u8, sub, "..") or std.mem.startsWith(u8, sub, "../")) return sema.fail(block, src, "import of file outside module path", .{});
         const key = try sema.arena.print("{d}:{s}", .{ @backingInt(this_file.module), sub });
         const file_index = fe.file_map.get(key) orelse return sema.fail(block, src, "unable to find '{s}'", .{path});
@@ -8102,10 +8163,10 @@ fn importZon(sema: *Sema, block: *Block, src: Src, path: []const u8, dep: ?Front
     const sub_path = if (dep) |m| sema.zcu.fe.module(m).root_file else blk: {
         const module = sema.zcu.fe.module(file.module);
         const root: []const u8 = module.abs_root_dir orelse
-            std.Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
+            Io.Dir.cwd().realPathFileAlloc(sema.zcu.fe.io, module.root_dir, sema.arena) catch |err|
             return sema.fail(block, src, "unable to resolve module directory '{s}': {t}", .{ module.root_dir, err });
-        const dir = std.Io.Dir.path.dirname(file.sub_path) orelse "";
-        const full = try std.Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, path });
+        const dir = Io.Dir.path.dirname(file.sub_path) orelse "";
+        const full = try Io.Dir.path.resolveAllocPosix(sema.arena, &.{ root, dir, path });
         if (full.len <= root.len + 1 or !std.mem.startsWith(u8, full, root) or full[root.len] != '/')
             return sema.fail(block, src, "import of file outside module path: '{s}'", .{path});
         break :blk full[root.len + 1 ..];
@@ -8123,7 +8184,7 @@ fn importZon(sema: *Sema, block: *Block, src: Src, path: []const u8, dep: ?Front
     // them as the file's own.
     if (tree.errors.len != 0) {
         const e = tree.errors[0];
-        var msg: std.Io.Writer.Allocating = .init(sema.arena);
+        var msg: Io.Writer.Allocating = .init(sema.arena);
         tree.renderError(e, &msg.writer) catch return error.OutOfMemory;
         const start = tree.tokenStart(e.token) + if (e.token_is_prev) @as(u32, @intCast(tree.tokenSlice(e.token).len)) else 0;
         try sema.zcu.addEmbedError(@intCast(index), .{ .start = start, .main = start, .end = start }, .syntax, "{s}", .{msg.written()});
@@ -8276,7 +8337,7 @@ const Zon = struct {
                     t.* = sema.ip.typeOf(v.*);
                 }
                 const ast_node = @backingInt(node.getAstNode(z.zoir));
-                const stem = std.Io.Dir.path.basenamePosix(sema.zcu.embed_files.values()[z.embed].sub_path);
+                const stem = Io.Dir.path.basenamePosix(sema.zcu.embed_files.values()[z.embed].sub_path);
                 const ty = try sema.internNamed(.{ .tuple_type = .{
                     .types = types,
                     .values = values,
@@ -8641,21 +8702,21 @@ const TypeName = struct {
 /// it: the declaration, the call, or what `anonTypeParent` names it after.
 fn typeName(sema: *Sema, block: *Block, strategy: Zir.Inst.NameStrategy, inst: Zir.Inst.Index, kind: Zcu.ContainerKind, captures: []const Index) Allocator.Error!TypeName {
     const ip = sema.ip;
-    var b: print.TemplateBuilder = .init(sema.arena);
+    var b: IrPrint.TemplateBuilder = .init(sema.arena);
     const w = &b.aw.writer;
     switch (strategy) {
         .parent => if (sema.owner_nav != .none and block.inlining == null) {
-            var aw: std.Io.Writer.Allocating = .init(sema.arena);
+            var aw: Io.Writer.Allocating = .init(sema.arena);
             sema.writeTypePath(&aw.writer, sema.owner_nav) catch return error.OutOfMemory;
             Zcu.writeCaptures(ip, &aw.writer, captures) catch return error.OutOfMemory;
-            print.writeNavName(ip, sema.owner_nav, w, b.names()) catch return error.OutOfMemory;
+            IrPrint.writeNavName(ip, sema.owner_nav, w, b.names()) catch return error.OutOfMemory;
             return .{ .name = .{ .creator = ip.getNav(sema.owner_nav).hash, .template = b.finish() }, .key = aw.written() };
         },
         .func => if (block.inlining) |inlining| {
             const nav = ip.keyPayload(.func, inlining.func).owner_nav;
             var h: InternPool.Hasher = .init("type name of a call");
             h.int(InternPool.Hash, ip.getNav(nav).hash);
-            print.writeNavName(ip, nav, w, b.names()) catch return error.OutOfMemory;
+            IrPrint.writeNavName(ip, nav, w, b.names()) catch return error.OutOfMemory;
             w.writeAll("(") catch return error.OutOfMemory;
             var first = true;
             for (inlining.args) |arg| {
@@ -8663,7 +8724,7 @@ fn typeName(sema: *Sema, block: *Block, strategy: Zir.Inst.NameStrategy, inst: Z
                 if (!first) w.writeAll(",") catch return error.OutOfMemory;
                 first = false;
                 h.int(InternPool.Hash, ip.stableHash(arg));
-                (if (ip.isType(arg)) print.printTypeIn(ip, arg, w, b.names()) else print.printValueIn(ip, arg, w, 1, b.names(), .newest)) catch return error.OutOfMemory;
+                (if (ip.isType(arg)) IrPrint.printTypeIn(ip, arg, w, b.names()) else IrPrint.printValueIn(ip, arg, w, 1, b.names(), .newest)) catch return error.OutOfMemory;
             }
             w.writeAll(")") catch return error.OutOfMemory;
             return .{ .name = .{ .creator = h.final(), .template = b.finish() }, .key = try sema.anonTypeKey(block, inst, captures) };
@@ -8695,7 +8756,7 @@ fn typeName(sema: *Sema, block: *Block, strategy: Zir.Inst.NameStrategy, inst: Z
 /// the container whose fields are being resolved, else
 /// `<namespace>.comptime`. Returns the stable hash of what it names it
 /// after, the candidate's creator.
-fn anonTypeParent(sema: *Sema, block: *const Block, b: *print.TemplateBuilder) Allocator.Error!InternPool.Hash {
+fn anonTypeParent(sema: *Sema, block: *const Block, b: *IrPrint.TemplateBuilder) Allocator.Error!InternPool.Hash {
     const ip = sema.ip;
     const w = &b.aw.writer;
     const nav: InternPool.NavIndex = if (block.inlining) |inlining|
@@ -8707,7 +8768,7 @@ fn anonTypeParent(sema: *Sema, block: *const Block, b: *print.TemplateBuilder) A
     else
         sema.owner_nav;
     if (nav != .none) {
-        print.writeNavName(ip, nav, w, b.names()) catch return error.OutOfMemory;
+        IrPrint.writeNavName(ip, nav, w, b.names()) catch return error.OutOfMemory;
         if (block.inlining == null and block.signature == .none and sema.func != .none and ip.keyPayload(.func, sema.func).generic_owner != .none) {
             w.print("__func_{x:0>8}", .{@as(u32, @truncate(ip.stableHash(sema.func)))}) catch return error.OutOfMemory;
             return ip.stableHash(sema.func);
@@ -8752,7 +8813,7 @@ const AnonTypeNumber = struct {
     ordinal: ?u32,
     offset: i64,
 
-    pub fn format(n: AnonTypeNumber, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn format(n: AnonTypeNumber, w: *Io.Writer) Io.Writer.Error!void {
         if (n.ordinal) |o| try w.print("{d}_", .{o});
         try w.print("{d}", .{n.offset});
     }
@@ -8771,7 +8832,7 @@ const AnonTypeNumber = struct {
 /// before. It must still tell distinct types apart, since their
 /// declarations' keys extend it.
 fn anonTypeKey(sema: *Sema, block: *Block, inst: Zir.Inst.Index, captures: []const Index) Allocator.Error![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(sema.arena);
+    var aw: Io.Writer.Allocating = .init(sema.arena);
     const w = &aw.writer;
     const nav, const base = sema.anonTypeBase(block);
     sema.writeTypePath(w, nav) catch return error.OutOfMemory;
@@ -8787,7 +8848,7 @@ fn anonTypeKey(sema: *Sema, block: *Block, inst: Zir.Inst.Index, captures: []con
 /// block, or of the container whose field types and defaults it resolves.
 /// Distinct instances of a generic type share one path, as they share the
 /// types they make that capture nothing of them.
-fn writeTypePath(sema: *Sema, w: *std.Io.Writer, nav: InternPool.NavIndex) std.Io.Writer.Error!void {
+fn writeTypePath(sema: *Sema, w: *Io.Writer, nav: InternPool.NavIndex) Io.Writer.Error!void {
     const ip = sema.ip;
     const zcu = sema.zcu;
     const ns_index = if (nav != .none) ip.getNav(nav).namespace else switch (sema.owner) {
@@ -8859,7 +8920,7 @@ fn resolveMemberBody(sema: *Sema, block: *Block, body: []const Zir.Inst.Index, b
 /// its arguments.
 fn inliningKey(sema: *Sema, inlining: *const Block.Inlining) Allocator.Error![]const u8 {
     const ip = sema.ip;
-    var aw: std.Io.Writer.Allocating = .init(sema.arena);
+    var aw: Io.Writer.Allocating = .init(sema.arena);
     const w = &aw.writer;
     w.print("{s}(", .{ip.stringSlice(ip.getNav(ip.keyPayload(.func, inlining.func).owner_nav).key)}) catch return error.OutOfMemory;
     for (inlining.args, 0..) |arg, i| {
@@ -9201,7 +9262,7 @@ fn internCallconv(sema: *Sema, block: *Block, src: Src, cc: Callconv) CompileErr
             if (cc.tag != .async) {
                 const archs = std.Target.Cpu.Arch.fromCallingConvention(cc.tag);
                 if (std.mem.findScalar(std.Target.Cpu.Arch, archs, target.arch()) == null) {
-                    var list: std.Io.Writer.Allocating = .init(sema.arena);
+                    var list: Io.Writer.Allocating = .init(sema.arena);
                     for (archs, 0..) |arch, i| list.writer.print("{s}'{t}'", .{ if (i == 0) "" else ", ", arch }) catch return error.OutOfMemory;
                     return sema.fail(block, src, "calling convention '{s}' only available on architectures {s}", .{ @tagName(cc.tag), list.written() });
                 }
@@ -19202,7 +19263,7 @@ fn anonStructInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index, src_node: As
     }
 
     const site = try sema.siteKey(block, "lit", src_node);
-    var b: print.TemplateBuilder = .init(sema.arena);
+    var b: IrPrint.TemplateBuilder = .init(sema.arena);
     const creator = try sema.anonTypeParent(block, &b);
     b.aw.writer.print("__struct_{f}", .{sema.anonTypeNumber(block, inst)}) catch return error.OutOfMemory;
 
@@ -19684,7 +19745,7 @@ fn zirCompileLog(sema: *Sema, block: *Block, ext: Zir.Inst.Extended.InstData) Co
     const extra = sema.code.extraData(Zir.Inst.NodeMultiOp, ext.operand);
     const args = sema.code.refSlice(extra.end, ext.small);
     const zcu = sema.zcu;
-    var aw: std.Io.Writer.Allocating = .init(zcu.arena.allocator());
+    var aw: Io.Writer.Allocating = .init(zcu.arena.allocator());
     const w = &aw.writer;
     for (args, 0..) |a, i| {
         const arg = sema.resolveInst(a);
@@ -21294,12 +21355,12 @@ fn lintCall(sema: *Sema, block: *Block, src: Src, nav: InternPool.NavIndex, call
     // then the fields.
     if (zcu.file(ip.containerType(ty).?.file).module != .std) return;
     const root = ip.getNav(navs[0]).val;
-    var path: std.Io.Writer.Allocating = .init(sema.arena);
+    var path: Io.Writer.Allocating = .init(sema.arena);
     path.writer.writeAll("std") catch return error.OutOfMemory;
     if (root != try zcu.fileRootType(zcu.moduleRootFile(.std) orelse return)) {
         if (zcu.file(ip.containerType(root).?.file).module != .std) return;
         path.writer.writeByte('.') catch return error.OutOfMemory;
-        print.writeTypeName(ip, root, &path.writer, .read) catch return error.OutOfMemory;
+        IrPrint.writeTypeName(ip, root, &path.writer, .read) catch return error.OutOfMemory;
     }
     var ends: [16]usize = undefined;
     ends[0] = path.written().len;
@@ -22705,6 +22766,11 @@ fn bcFinish(sema: *Sema, ok: bool, n_errors: usize, params: []const Zcu.Bytecode
         .extra = extra,
         .func = sema.func,
         .main_block = sema.bc_main_block,
+        .rbrace_line = 0,
+        .rbrace_column = 0,
+        .disable_instrumentation = false,
+        .disable_intrinsics = false,
+        .ret_lens = &.{},
     };
     errdefer ir.instructions.deinit(gpa);
     var in_frame = try bcInFrame(gpa, &ir);
@@ -24674,9 +24740,9 @@ const test_panic =
 ;
 
 fn testAnalyze(source: []const u8) ![]u8 {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const full = try std.mem.concat(gpa, u8, &.{ source, test_panic });
     defer gpa.free(full);
@@ -24687,17 +24753,17 @@ fn testAnalyze(source: []const u8) ![]u8 {
     defer fe.deinit();
     var fe_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
     defer fe_errors.deinit();
-    try std.testing.expect(try fe.loadAll(&fe_errors));
+    try testing.expect(try fe.loadAll(&fe_errors));
 
     var zcu: Zcu = try .init(gpa, io, &fe);
     defer zcu.deinit();
-    var out: std.Io.Writer.Allocating = .init(gpa);
+    var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const Sink = struct {
-        w: *std.Io.Writer,
+        w: *Io.Writer,
         const Self = @This();
         pub fn function(s: *Self, z: *Zcu, ir: *const Ir) !void {
-            try print.dump(ir, &z.ip, s.w);
+            try IrPrint.dump(ir, &z.ip, s.w);
         }
     };
     var sink: Sink = .{ .w = &out.writer };
@@ -24711,8 +24777,8 @@ fn testAnalyze(source: []const u8) ![]u8 {
 
 fn expectAnalysis(source: []const u8, expected: []const u8) !void {
     const actual = try testAnalyze(source);
-    defer std.testing.allocator.free(actual);
-    try std.testing.expectEqualStrings(expected, actual);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings(expected, actual);
 }
 
 test "dump: runtime add gets an overflow check, comptime operands fold" {
@@ -24980,9 +25046,9 @@ test "errors: comptime-known values out of range" {
 
 /// Stable hashes of the elements of `const T = [_]type{ ... }` in `source`.
 fn testTypeHashes(source: []const u8, out: []InternPool.Hash) !void {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "t.zig", .data = source });
     const root = try gpa.print(".zig-cache/tmp/{s}/t.zig", .{tmp.sub_path});
@@ -24991,7 +25057,7 @@ fn testTypeHashes(source: []const u8, out: []InternPool.Hash) !void {
     defer fe.deinit();
     var fe_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
     defer fe_errors.deinit();
-    try std.testing.expect(try fe.loadAll(&fe_errors));
+    try testing.expect(try fe.loadAll(&fe_errors));
     var zcu: Zcu = try .init(gpa, io, &fe);
     defer zcu.deinit();
     const NoSink = struct {
@@ -25000,7 +25066,7 @@ fn testTypeHashes(source: []const u8, out: []InternPool.Hash) !void {
     };
     var sink: NoSink = .{};
     try zcu.analyzeAll(&sink);
-    try std.testing.expectEqual(0, zcu.errors.items.len);
+    try testing.expectEqual(0, zcu.errors.items.len);
     const ip = &zcu.ip;
     const nav = (try zcu.findDecl(0, try ip.getString(Zcu.tid, "T"))).?;
     const elems = ip.keyPayload(.aggregate, ip.getNav(nav).val).storage.elems;
@@ -25014,7 +25080,7 @@ test "anonymous types are keyed by unit and ordinal, not ZIR index" {
         \\comptime { _ = T; }
     , &a);
     // Identical text in one declaration still gives two distinct types.
-    try std.testing.expect(a[0] != a[1]);
+    try testing.expect(a[0] != a[1]);
     var b: [2]InternPool.Hash = undefined;
     try testTypeHashes(
         \\const Unrelated = struct { y: u32, fn f() void {} };
@@ -25022,5 +25088,5 @@ test "anonymous types are keyed by unit and ordinal, not ZIR index" {
         \\comptime { _ = T; }
     , &b);
     // Code above shifts every ZIR index; the keys stay put.
-    try std.testing.expectEqualSlices(InternPool.Hash, &a, &b);
+    try testing.expectEqualSlices(InternPool.Hash, &a, &b);
 }

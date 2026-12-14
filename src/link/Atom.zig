@@ -7,6 +7,9 @@
 //! produced it (CodeGen's arena, the cache) keeps them alive until the link.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const assert = std.debug.assert;
 
 const Atom = @This();
 
@@ -21,21 +24,21 @@ key: SymbolKey,
 /// section, named for diagnostics), writes no symbol.
 name: []const u8,
 section: Section,
-alignment: std.mem.Alignment = .@"1",
+alignment: std.mem.Alignment,
 /// Machine code or initialized data. Must be empty for `.bss` and `.tbss`.
-bytes: []const u8 = &.{},
+bytes: []const u8,
 /// Size of a `.bss` or `.tbss` atom. Must be 0 for other sections.
-zero_fill: u64 = 0,
+zero_fill: u64,
 /// The distinct symbols (or link-time values) this atom references, each
 /// once. Relocations refer to them by index, which keeps relocation records
 /// small and lets the linker resolve each key once per atom.
-targets: []const SymbolKey = &.{},
+targets: []const SymbolKey,
 /// Sorted by offset. Must be empty for `.bss` and `.tbss`.
-relocs: []const Reloc = &.{},
+relocs: []const Reloc,
 /// How the function's frame unwinds, from which the linkers write call
 /// frame information. It describes the code, not its debug info, so it is
 /// the atom's. Data atoms and naked functions keep `.none`.
-unwind: Unwind = .none,
+unwind: Unwind,
 /// 128-bit stable identity of a symbol. Derived from the unit key for
 /// declarations (`fromName`) and from the contents for anonymous constants
 /// (`fromContents`), never from in-memory indices. Two atoms with the same key
@@ -357,18 +360,19 @@ pub const Reloc = extern struct {
 
 /// Builds an atom's `targets` and `relocs`, adding each target once. Used by
 /// the encoder and by data lowering.
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the encoders
 pub const RelocList = struct {
     /// `targets.keys()` is the atom's `targets`, in first-use order.
     targets: std.array_hash_map.Custom(SymbolKey, void, KeyContext, false) = .empty,
     relocs: std.ArrayList(Reloc) = .empty,
 
-    pub fn deinit(l: *RelocList, gpa: std.mem.Allocator) void {
+    pub fn deinit(l: *RelocList, gpa: Allocator) void {
         l.targets.deinit(gpa);
         l.relocs.deinit(gpa);
         l.* = undefined;
     }
 
-    pub fn append(l: *RelocList, gpa: std.mem.Allocator, offset: u32, kind: Reloc.Kind, target: SymbolKey, addend: i64) !void {
+    pub fn append(l: *RelocList, gpa: Allocator, offset: u32, kind: Reloc.Kind, target: SymbolKey, addend: i64) !void {
         const gop = try l.targets.getOrPut(gpa, target);
         try l.relocs.append(gpa, .init(offset, kind, @intCast(gop.index), @intCast(addend)));
     }
@@ -397,6 +401,7 @@ pub const RelocList = struct {
 /// entry and a line-number program. Linkers take these apart from the
 /// atoms, as a slice sorted by `atom`, so that a link without debug info
 /// never reads them and one with it streams through them.
+// ast-grep-ignore: public-struct-field-default -- record: filled by the encoders
 pub const Debug = struct {
     /// Index of the function's atom in the link's atoms. Set by whoever
     /// assembles the link's input (`Emit.addFunction`), not by CodeGen.
@@ -475,6 +480,7 @@ pub const Debug = struct {
         patches_len: u32,
     };
 
+    // ast-grep-ignore: public-struct-field-default -- record: the parent's unit unless named
     pub const Inline = extern struct {
         /// The callee's simple name, in `inline_names`.
         name_off: u32,
@@ -538,7 +544,7 @@ pub const Debug = struct {
     /// starts from address = the piece's start and line = 1 (its first
     /// patch is from base line 0), and sets the file before its first
     /// row.
-    pub fn splitForeign(d: *Debug, arena: std.mem.Allocator, code_len: u32) !void {
+    pub fn splitForeign(d: *Debug, arena: Allocator, code_len: u32) !void {
         var pieces: std.ArrayList(Foreign) = .empty;
         try forEachPiece(d.inlines, code_len, arena, &pieces);
         if (pieces.items.len == 0) return;
@@ -558,7 +564,7 @@ pub const Debug = struct {
                 file: u32 = std.math.maxInt(u32),
                 base: u32 = std.math.maxInt(u32),
 
-                fn row(w: *@This(), a: std.mem.Allocator, offset: u32, r: RowIter.Row) !void { // ziglint-ignore: Z020 -- a function-local struct cannot name itself
+                fn row(w: *@This(), a: Allocator, offset: u32, r: RowIter.Row) !void { // ziglint-ignore: Z020 -- a function-local struct cannot name itself
                     if (r.file != w.file) {
                         try w.lp.switchTo(a, r.file, r.base);
                     } else if (r.base != w.base) {
@@ -593,10 +599,10 @@ pub const Debug = struct {
     /// ends at the end of the enclosing call that names a unit, and starts
     /// after the code of the calls before it, so pieces never overlap even
     /// if the calls do.
-    fn forEachPiece(inlines: []const Inline, code_len: u32, arena: std.mem.Allocator, out: *std.ArrayList(Foreign)) !void {
+    fn forEachPiece(inlines: []const Inline, code_len: u32, arena: Allocator, out: *std.ArrayList(Foreign)) !void {
         const Out = struct {
             list: *std.ArrayList(Foreign),
-            arena: std.mem.Allocator,
+            arena: Allocator,
             pending: ?Foreign = null,
             pos: u32 = 0,
 
@@ -705,6 +711,7 @@ pub const Debug = struct {
 };
 
 /// A function's unwind information (see `Atom.unwind`).
+// ast-grep-ignore: public-struct-field-default -- record: no probes and no epilogue
 pub const Unwind = extern struct {
     kind: Kind,
     /// With `frame_pointer` and an epilogue: the length of the out-of-line
@@ -771,6 +778,7 @@ pub const Unwind = extern struct {
 };
 
 /// Builds `Debug.lines` from rows in increasing code offset.
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the encoder
 pub const LineProgram = struct {
     bytes: std.ArrayList(u8) = .empty,
     /// `Debug.patches`.
@@ -789,7 +797,7 @@ pub const LineProgram = struct {
     pub const line_range = 14;
     pub const opcode_base = 13;
 
-    pub fn deinit(lp: *LineProgram, gpa: std.mem.Allocator) void {
+    pub fn deinit(lp: *LineProgram, gpa: Allocator) void {
         lp.bytes.deinit(gpa);
         lp.patches.deinit(gpa);
         lp.* = undefined;
@@ -800,8 +808,8 @@ pub const LineProgram = struct {
     /// `inlines[k]`'s). Line arguments stay relative to whichever base is
     /// in effect, so the line register is that base's line + 1 + the row's
     /// line, and moving any declaration changes only a base line.
-    pub fn switchTo(lp: *LineProgram, gpa: std.mem.Allocator, file: u32, base: u32) !void {
-        std.debug.assert(file < 1 << 21);
+    pub fn switchTo(lp: *LineProgram, gpa: Allocator, file: u32, base: u32) !void {
+        assert(file < 1 << 21);
         try lp.bytes.ensureUnusedCapacity(gpa, 4 + 6);
         try lp.patches.ensureUnusedCapacity(gpa, 2);
         lp.patches.appendAssumeCapacity(@intCast(lp.bytes.items.len));
@@ -816,7 +824,7 @@ pub const LineProgram = struct {
 
     /// As `switchTo`, with the file of the rows before kept: only the
     /// base changes.
-    pub fn rebase(lp: *LineProgram, gpa: std.mem.Allocator, base: u32) !void {
+    pub fn rebase(lp: *LineProgram, gpa: Allocator, base: u32) !void {
         try lp.bytes.ensureUnusedCapacity(gpa, 6);
         try lp.patches.append(gpa, @intCast(lp.bytes.items.len));
         lp.bytes.appendAssumeCapacity(std.dwarf.LNS.advance_line);
@@ -835,12 +843,12 @@ pub const LineProgram = struct {
     /// Adds a row: the code at `offset` comes from zero-based `line`
     /// (relative to the declaration) and zero-based `column`. A row at the
     /// offset of the previous one replaces it.
-    pub fn addRow(lp: *LineProgram, gpa: std.mem.Allocator, offset: u32, line: u32, column: u32) !void {
+    pub fn addRow(lp: *LineProgram, gpa: Allocator, offset: u32, line: u32, column: u32) !void {
         if (lp.bytes.items.len > 0 and offset == lp.state.offset) {
             lp.bytes.items.len = lp.prev_len;
             lp.state = lp.prev;
         }
-        std.debug.assert(offset >= lp.state.offset);
+        assert(offset >= lp.state.offset);
         lp.prev = lp.state;
         lp.prev_len = lp.bytes.items.len;
         // Worst case: set_column, advance_line, advance_pc, special opcode.
@@ -893,7 +901,7 @@ pub const LineProgram = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Reloc) == 12);
+    assert(@sizeOf(Reloc) == 12);
 }
 
 pub fn size(a: *const Atom) u64 {
@@ -907,6 +915,6 @@ test "content keys distinguish relocation targets" {
     const relocs: []const Reloc = &.{.init(0, .x86_64_abs64, 0, 0)};
     const ka = SymbolKey.fromContents(.rodata, .@"8", &bytes, &.{a}, relocs);
     const kb = SymbolKey.fromContents(.rodata, .@"8", &bytes, &.{b}, relocs);
-    try std.testing.expect(ka != kb);
-    try std.testing.expectEqual(ka, SymbolKey.fromContents(.rodata, .@"8", &bytes, &.{a}, relocs));
+    try testing.expect(ka != kb);
+    try testing.expectEqual(ka, SymbolKey.fromContents(.rodata, .@"8", &bytes, &.{a}, relocs));
 }

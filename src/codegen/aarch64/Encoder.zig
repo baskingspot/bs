@@ -7,6 +7,7 @@
 //! and trip assertions.
 
 const std = @import("std");
+const testing = std.testing;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Atom = @import("../../link/Atom.zig");
@@ -15,32 +16,32 @@ const SymbolKey = Atom.SymbolKey;
 const Encoder = @This();
 
 gpa: Allocator,
-code: std.ArrayList(u8) = .empty,
+code: std.ArrayList(u8),
 /// The atom's `targets` (`refs.targets.keys()`) and `relocs` (`refs.relocs.items`).
-refs: Atom.RelocList = .{},
+refs: Atom.RelocList,
 /// Offset each label is bound to, or `unbound`.
-labels: std.ArrayList(u32) = .empty,
+labels: std.ArrayList(u32),
 /// Every reference to a label, in code order; `finish` patches them.
-fixups: std.ArrayList(Fixup) = .empty,
+fixups: std.ArrayList(Fixup),
 /// After `finish`: the offsets, before relaxation, of the conditional
 /// branches it relaxed, in increasing order (see `finalOffset`).
-relaxed: std.ArrayList(u32) = .empty,
+relaxed: std.ArrayList(u32),
 /// The alignment the code needs where it is placed: an instruction's, or
 /// the largest that `alignTo` padded to.
-alignment: std.mem.Alignment = .@"4",
+alignment: std.mem.Alignment,
 /// The atom's `Debug.lines`, written by `finish` from `line_events` at the
 /// rows' final offsets.
-lines: Atom.LineProgram = .{},
-line_events: std.ArrayList(LineEvent) = .empty,
+lines: Atom.LineProgram,
+line_events: std.ArrayList(LineEvent),
 /// The calls (`bl`, `blr`) emitted, which the code generator checks
 /// against the instructions it expects to call.
-calls: u32 = 0,
+calls: u32,
 /// The general-purpose registers the instructions encoded since it was
 /// last cleared write, by bit (`Reg`, x0-x30): their destinations and the
 /// ones they write implicitly. A call writes every caller-saved one.
 /// CodeGen checks it against the scratch registers each value may use.
 /// `raw` records nothing: its callers record what their word writes.
-written: u32 = 0,
+written: u32,
 
 const LineEvent = struct { offset: u32, kind: enum { row, switch_to }, a: u32, b: u32 };
 
@@ -213,6 +214,7 @@ pub const Cond = enum(u4) {
 };
 
 /// A memory operand of a load or store.
+// ast-grep-ignore: public-struct-field-default -- operand: optional parts absent
 pub const Mem = struct {
     /// An x register or sp.
     base: Reg,
@@ -242,6 +244,7 @@ pub const Mem = struct {
         got_page_off: SymbolKey,
     };
 
+    // ast-grep-ignore: public-struct-field-default -- operand: optional parts absent
     pub const Index = struct {
         /// An x register for `lsl` and `sxtx`, a w register for `uxtw` and
         /// `sxtw`.
@@ -259,6 +262,7 @@ pub const Mem = struct {
 };
 
 /// A symbol and addend, the target of an address relocation.
+// ast-grep-ignore: public-struct-field-default -- operand: no addend is the symbol
 pub const SymRef = struct { sym: SymbolKey, addend: i32 = 0 };
 
 pub const Shift = enum(u2) { lsl, lsr, asr, ror };
@@ -286,6 +290,7 @@ pub const AddOperand = union(enum) {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- operand: unshifted is the plain one
 pub const ShiftedReg = struct { reg: Reg, shift: Shift = .lsl, amount: u6 = 0 };
 
 /// Second source operand of the logical instructions.
@@ -350,7 +355,7 @@ pub fn writes(e: *Encoder, r: Reg) void {
 }
 
 pub fn init(gpa: Allocator) Encoder {
-    return .{ .gpa = gpa };
+    return .{ .gpa = gpa, .code = .empty, .refs = .{}, .labels = .empty, .fixups = .empty, .relaxed = .empty, .alignment = .@"4", .lines = .{}, .line_events = .empty, .calls = 0, .written = 0 };
 }
 
 pub fn deinit(e: *Encoder) void {
@@ -1680,7 +1685,7 @@ fn hex(comptime s: []const u8) [s.len / 2]u8 {
 }
 
 test "encodings with special cases match the system assembler" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     const foo: SymbolKey = .fromName("foo");
@@ -1707,9 +1712,9 @@ test "encodings with special cases match the system assembler" {
     const want = hex("e00740f9" ++ "e0c340f8" ++ "41c05fb8" ++ "83148038" ++ "bf782678" ++ "fd7bbfa9" ++ "fd030091" ++
         "ff4340d1" ++ "e063218b" ++ "1f80216b" ++ "209c0092" ++ "20008092" ++ "e0cf0032" ++ "20f07dd3" ++
         "e0279f1a" ++ "00000090" ++ "00000091" ++ "010040fd" ++ "00000094" ++ "0820201e" ++ "4000f99e");
-    try std.testing.expectEqualSlices(u8, &want, e.code.items);
-    try std.testing.expectEqualSlices(SymbolKey, &.{foo}, e.refs.targets.keys());
-    try std.testing.expectEqualDeep(&[_]Atom.Reloc{
+    try testing.expectEqualSlices(u8, &want, e.code.items);
+    try testing.expectEqualSlices(SymbolKey, &.{foo}, e.refs.targets.keys());
+    try testing.expectEqualDeep(&[_]Atom.Reloc{
         .init(0x3c, .aarch64_page21, 0, 8),
         .init(0x40, .aarch64_pageoff12, 0, 8),
         .init(0x44, .aarch64_pageoff12, 0, 0),
@@ -1718,7 +1723,7 @@ test "encodings with special cases match the system assembler" {
 }
 
 test "branches to labels bound before and after them" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     const top = try e.newLabel();
@@ -1731,12 +1736,12 @@ test "branches to labels bound before and after them" {
     e.bind(out); // 16
     try e.ret();
     try e.finish();
-    try std.testing.expectEqualSlices(u8, &hex("80000054" ++ "630000b5" ++ "450008b6" ++ "fdffff17" ++ "c0035fd6"), e.code.items);
-    try std.testing.expectEqual(0, e.refs.relocs.items.len);
+    try testing.expectEqualSlices(u8, &hex("80000054" ++ "630000b5" ++ "450008b6" ++ "fdffff17" ++ "c0035fd6"), e.code.items);
+    try testing.expectEqual(0, e.refs.relocs.items.len);
 }
 
 test "relaxes conditional branches that cannot reach their labels" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     const foo: SymbolKey = .fromName("foo");
@@ -1757,23 +1762,23 @@ test "relaxes conditional branches that cannot reach their labels" {
     try e.ret();
     try e.finish();
 
-    try std.testing.expectEqualSlices(u32, &.{ 0, 4, 40000 }, e.relaxed.items);
-    try std.testing.expectEqual(40020, e.code.items.len);
+    try testing.expectEqualSlices(u32, &.{ 0, 4, 40000 }, e.relaxed.items);
+    try testing.expectEqual(40020, e.code.items.len);
     // Relaxed branches stay put; code after one moves by 4, so an inline
     // range ending right after a relaxed branch covers its `b`, and the old
     // size maps to the new one.
     for ([_][2]u32{ .{ 0, 0 }, .{ 4, 8 }, .{ 8, 16 }, .{ 32764, 32772 }, .{ 40000, 40008 }, .{ 40004, 40016 }, .{ 40008, 40020 } }) |m|
-        try std.testing.expectEqual(m[1], e.finalOffset(m[0]));
+        try testing.expectEqual(m[1], e.finalOffset(m[0]));
     // tbnz x0, #0, +8; b mid; tbz w1, #3, +8; b far; bl foo; cbz x2, mid
-    try std.testing.expectEqualSlices(u8, &hex("40000037" ++ "00200014" ++ "41001836" ++ "0f270014" ++ "00000094" ++ "82ff03b4"), e.code.items[0..24]);
-    try std.testing.expectEqualSlices(u8, &hex("e3fffb10"), e.code.items[32772..][0..4]); // adr x3, top
+    try testing.expectEqualSlices(u8, &hex("40000037" ++ "00200014" ++ "41001836" ++ "0f270014" ++ "00000094" ++ "82ff03b4"), e.code.items[0..24]);
+    try testing.expectEqualSlices(u8, &hex("e3fffb10"), e.code.items[32772..][0..4]); // adr x3, top
     // far: tbz x4, #63, +8 (the inverted tbnz); b top; ret
-    try std.testing.expectEqualSlices(u8, &hex("4400f8b6" ++ "edd8ff17" ++ "c0035fd6"), e.code.items[40008..]);
-    try std.testing.expectEqualDeep(&[_]Atom.Reloc{.init(16, .aarch64_branch26, 0, 0)}, e.refs.relocs.items);
+    try testing.expectEqualSlices(u8, &hex("4400f8b6" ++ "edd8ff17" ++ "c0035fd6"), e.code.items[40008..]);
+    try testing.expectEqualDeep(&[_]Atom.Reloc{.init(16, .aarch64_branch26, 0, 0)}, e.refs.relocs.items);
 }
 
 test "atomics, bit ops, and other step-5 encodings match the system assembler" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     const chkstk: SymbolKey = .fromName("__chkstk_darwin");
@@ -1822,18 +1827,18 @@ test "atomics, bit ops, and other step-5 encodings match the system assembler" {
         "208c621f" ++ "0410381e" ++ "05f0671e" ++ "e1ffe008" ++ "067d6448" ++ "628021f8" ++ "7f706178" ++ "20fcdf08" ++
         "ffff9fc8" ++ "bf3b03d5" ++ "e10bc03d" ++ "0280803c" ++ "e827bfad" ++ "34120000" ++ "20001fba" ++ "6200045a" ++ "df3f03d5" ++ "9f3b03d5" ++ "63d03bd5" ++ "030038d5" ++ "430738d5" ++ "45d01bd5" ++ "89fd5f08" ++ "8bfd11c8" ++ "8aad7fc8" ++ "828d27c8" ++ "09d690d2" ++ "2900a0f2" ++
         "00000094" ++ "30000010" ++ "00000000");
-    try std.testing.expectEqualSlices(u8, &want, e.code.items);
-    try std.testing.expectEqualDeep(&[_]Atom.Reloc{.init(0x8c, .aarch64_branch26, 0, 0)}, e.refs.relocs.items);
+    try testing.expectEqualSlices(u8, &want, e.code.items);
+    try testing.expectEqualDeep(&[_]Atom.Reloc{.init(0x8c, .aarch64_branch26, 0, 0)}, e.refs.relocs.items);
 }
 
 test "bitmask immediates" {
-    try std.testing.expectEqual(null, bitmaskImm(.x, 0));
-    try std.testing.expectEqual(null, bitmaskImm(.x, std.math.maxInt(u64)));
-    try std.testing.expectEqual(null, bitmaskImm(.x, 0x1234));
-    try std.testing.expectEqual(null, bitmaskImm(.w, 0x1_0000_0000));
+    try testing.expectEqual(null, bitmaskImm(.x, 0));
+    try testing.expectEqual(null, bitmaskImm(.x, std.math.maxInt(u64)));
+    try testing.expectEqual(null, bitmaskImm(.x, 0x1234));
+    try testing.expectEqual(null, bitmaskImm(.w, 0x1_0000_0000));
     // and x0, x0, #0x1 / #0x8000000000000001 / #0xfffffffe00000000 / and w0, w0, #0x55555555
-    try std.testing.expectEqual(BitmaskImm{ .n = 1, .immr = 0, .imms = 0 }, bitmaskImm(.x, 1).?);
-    try std.testing.expectEqual(BitmaskImm{ .n = 1, .immr = 1, .imms = 1 }, bitmaskImm(.x, 0x8000000000000001).?);
-    try std.testing.expectEqual(BitmaskImm{ .n = 1, .immr = 31, .imms = 30 }, bitmaskImm(.x, 0xfffffffe00000000).?);
-    try std.testing.expectEqual(BitmaskImm{ .n = 0, .immr = 0, .imms = 0b111100 }, bitmaskImm(.w, 0x55555555).?);
+    try testing.expectEqual(BitmaskImm{ .n = 1, .immr = 0, .imms = 0 }, bitmaskImm(.x, 1).?);
+    try testing.expectEqual(BitmaskImm{ .n = 1, .immr = 1, .imms = 1 }, bitmaskImm(.x, 0x8000000000000001).?);
+    try testing.expectEqual(BitmaskImm{ .n = 1, .immr = 31, .imms = 30 }, bitmaskImm(.x, 0xfffffffe00000000).?);
+    try testing.expectEqual(BitmaskImm{ .n = 0, .immr = 0, .imms = 0b111100 }, bitmaskImm(.w, 0x55555555).?);
 }

@@ -1,4 +1,7 @@
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const print = std.debug.print;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Io = std.Io;
@@ -38,7 +41,7 @@ const Doc = @import("Doc.zig");
 const zig_fmt = @import("fmt.zig");
 const ast_check = @import("ast_check.zig");
 const Sema = @import("Sema.zig");
-const print = @import("Ir/print.zig");
+const IrPrint = @import("Ir/print.zig");
 
 pub const zig_version = "0.17.1";
 
@@ -93,6 +96,7 @@ pub const Command = enum {
 };
 
 /// Options shared by the compile commands. Spelled like `zig build-exe`.
+// ast-grep-ignore: public-struct-field-default -- options bag: the CLI sets its knobs
 pub const Options = struct {
     command: Command,
     root_src_path: []const u8,
@@ -404,7 +408,7 @@ const own_gpa = builtin.mode == .debug or (builtin.mode == .safe and !builtin.li
 /// blocks for reuse (`BlockCache`), under the ReleaseSafe SafeAllocator.
 /// More buys little: on ghostty's lib-vt, 128 MiB took 1 s off a 9.9 s
 /// cold build at 145 MB more peak memory, 16 MiB 0.6 s at 32 MB.
-var block_cache: BlockCache = .{ .child = std.heap.smp_allocator, .cap = 16 << 20 };
+var block_cache: BlockCache = .init(std.heap.smp_allocator, 16 << 20);
 const use_block_cache = builtin.mode != .debug and !builtin.link_libc;
 
 pub fn main(init_std: std.process.Init) !void {
@@ -554,7 +558,7 @@ pub fn main(init_std: std.process.Init) !void {
 /// which changes what Sema accepts (tail calls) and how
 /// memory builtins are lowered, follows as `=<backend>`, and modules with
 /// `-fno-builtin` as `=nobuiltin` (the root) and `=<name>:[no]builtin`.
-fn cacheTarget(arena: std.mem.Allocator, opts: *const Options, env: *const std.process.Environ.Map) ![]const u8 {
+fn cacheTarget(arena: Allocator, opts: *const Options, env: *const std.process.Environ.Map) ![]const u8 {
     const inl = inlining(env);
     const default_inl = inl.budget == inline_ir.budget and !inl.safe;
     const same_modes = for (opts.modules) |m| {
@@ -647,7 +651,7 @@ pub const Job = struct {
     environ_map: *std.process.Environ.Map,
     full_args: []const []const u8,
     io: Io,
-    gpa: std.mem.Allocator,
+    gpa: Allocator,
 
     pub fn init(init_: std.process.Init, args: []const []const u8, opts: Options) !Job {
         const arena = init_.arena.allocator();
@@ -781,7 +785,7 @@ pub const Job = struct {
         };
     }
 
-    fn bsLocal(job: *const Job, arena: std.mem.Allocator) []const u8 {
+    fn bsLocal(job: *const Job, arena: Allocator) []const u8 {
         return Io.Dir.path.join(arena, &.{ job.cache_dirs.local, "bs" }) catch fatal("out of memory", .{});
     }
 
@@ -898,7 +902,7 @@ pub fn compile(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, 
 /// lower bound, it does not choose the language (language.zig). For
 /// 0.16.x the note names the `.bs.zon` that builds the project as 0.16;
 /// for a release newer than the newest, that bs does not know it.
-fn noteMinimum(arena: std.mem.Allocator, io: Io, job: *const Job, diags: []const diag.Diagnostic, zon: []const u8) ![]const diag.Diagnostic {
+fn noteMinimum(arena: Allocator, io: Io, job: *const Job, diags: []const diag.Diagnostic, zon: []const u8) ![]const diag.Diagnostic {
     const field = try language.minimumField(arena, io, zon) orelse return diags;
     const paths: diag.Paths = try .init(arena, io, job.zig_lib_dir);
     const offset: u32 = @intCast(field.offset);
@@ -1036,7 +1040,7 @@ const InputsRecord = struct {
     /// Opens the compilation's directory under its lock, which is held until
     /// `close`, as `Incremental.open`. Null if it cannot: the build then
     /// builds, as without a record.
-    fn open(arena: std.mem.Allocator, job: *const Job) ?InputsRecord {
+    fn open(arena: Allocator, job: *const Job) ?InputsRecord {
         const io = job.io;
         const start = Io.Clock.real.now(io);
         _, const key = Incremental.compilationKey(arena, io, job.compile_args, job.zig_lib_dir, job.opts.language.language, job.cache_target) catch return null;
@@ -1052,7 +1056,7 @@ const InputsRecord = struct {
 
     /// The files the build links but does not compile, in record order;
     /// the version script is reported as an input, the others are not.
-    fn linkInputs(arena: std.mem.Allocator, job: *const Job) ![]const []const u8 {
+    fn linkInputs(arena: Allocator, job: *const Job) ![]const []const u8 {
         const script: []const []const u8 = if (job.opts.version_script) |p| &.{p} else &.{};
         return std.mem.concat(arena, []const u8, &.{ job.link_objects, job.link_shared, script });
     }
@@ -1060,7 +1064,7 @@ const InputsRecord = struct {
     /// Hashes `linkInputs` for `write`, before the build reads them: a
     /// file that changes after this has other contents than the record's
     /// at the next check, which builds then.
-    fn hashLinkInputs(r: *InputsRecord, arena: std.mem.Allocator, io: Io, job: *const Job) !void {
+    fn hashLinkInputs(r: *InputsRecord, arena: Allocator, io: Io, job: *const Job) !void {
         const paths = try linkInputs(arena, job);
         const hashes = try arena.alloc(Frontend.Hash, paths.len);
         for (paths, hashes) |path, *h| {
@@ -1089,7 +1093,7 @@ const InputsRecord = struct {
     /// and `out_path` its recorded stat. Then appends the reported inputs
     /// to `inputs`, and with `renew` (`bs run`'s program and `bs test`'s
     /// binary in the cache, trimmed by mtime) renews the output's mtime.
-    fn unchanged(r: *InputsRecord, arena: std.mem.Allocator, io: Io, out_path: []const u8, renew: bool, inputs: ?*std.ArrayList(u8)) !bool {
+    fn unchanged(r: *InputsRecord, arena: Allocator, io: Io, out_path: []const u8, renew: bool, inputs: ?*std.ArrayList(u8)) !bool {
         const cwd = Io.Dir.cwd();
         const bytes = r.dir.readFileAlloc(io, file_name, arena, .unlimited) catch return false;
         if (!std.mem.startsWith(u8, bytes, magic)) return false;
@@ -1141,7 +1145,7 @@ const InputsRecord = struct {
     /// sources `fe` loaded and the files `zcu` embedded, with the contents
     /// the build read; the files the C sources read (`c_inputs`, separated
     /// by zero bytes); and the link inputs. Best effort.
-    fn write(r: *const InputsRecord, arena: std.mem.Allocator, io: Io, job: *const Job, fe: *const Frontend, zcu: *const Zcu, c_inputs: []const u8, out_path: []const u8) !void {
+    fn write(r: *const InputsRecord, arena: Allocator, io: Io, job: *const Job, fe: *const Frontend, zcu: *const Zcu, c_inputs: []const u8, out_path: []const u8) !void {
         var buf: std.ArrayList(u8) = .empty;
         try buf.appendSlice(arena, magic);
         var path_buf: std.ArrayList(u8) = .empty;
@@ -1175,7 +1179,7 @@ const InputsRecord = struct {
 
     /// Appends the entry of `path` with `hash`, its contents when the build
     /// read it; false if it cannot be stat'ed.
-    fn add(r: *const InputsRecord, arena: std.mem.Allocator, io: Io, buf: *std.ArrayList(u8), path: []const u8, hash: Frontend.Hash, reported: bool) !bool {
+    fn add(r: *const InputsRecord, arena: Allocator, io: Io, buf: *std.ArrayList(u8), path: []const u8, hash: Frontend.Hash, reported: bool) !bool {
         const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
         const e: Entry = .{
             .inode = @intCast(stat.inode),
@@ -1194,7 +1198,7 @@ const InputsRecord = struct {
     /// trust, such as a header another step of `zig build` generated
     /// moments before, is recorded as racy and rehashed by the next check,
     /// as upstream's cache does, rather than costing the whole record.
-    fn addHashed(r: *const InputsRecord, arena: std.mem.Allocator, io: Io, buf: *std.ArrayList(u8), path: []const u8, reported: bool) !bool {
+    fn addHashed(r: *const InputsRecord, arena: Allocator, io: Io, buf: *std.ArrayList(u8), path: []const u8, reported: bool) !bool {
         const src = Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch return false;
         return r.add(arena, io, buf, path, Frontend.hashSource(src), reported);
     }
@@ -1297,7 +1301,7 @@ fn writeMerged(init: std.process.Init, bin_path: []const u8, zig_obj: ?[]const u
 
 /// Appends the files the C sources read, each once: sources share most of
 /// their headers.
-fn appendCInputs(arena: std.mem.Allocator, list: *std.ArrayList(u8), c_inputs: []const u8) !void {
+fn appendCInputs(arena: Allocator, list: *std.ArrayList(u8), c_inputs: []const u8) !void {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var it = std.mem.splitScalar(u8, c_inputs, 0);
     while (it.next()) |p| if (p.len != 0 and !(try seen.getOrPut(arena, p)).found_existing) try appendInput(arena, list, p);
@@ -1316,7 +1320,7 @@ fn cxxRuntime(opts: *const Options) bool {
 /// when something references it, and its compiler_rt (an archive after
 /// libc, of one member) only for names libc lacks. Waits for the C
 /// objects of a build with `-fsanitize-c=full` sources.
-fn plainC(arena: std.mem.Allocator, opts: *const Options, c_batch: ?*CSource.Batch) !bool {
+fn plainC(arena: Allocator, opts: *const Options, c_batch: ?*CSource.Batch) !bool {
     if (!opts.c_root or opts.link_inputs.len != 0) return false;
     for (opts.c_sources) |s| {
         if (s.flags.sanitizeC() == .full) break;
@@ -1636,7 +1640,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     }
     emit.shared_libs = shared_libs;
     if (inc_opt) |i| i.shared = shared_libs;
-    var link_inputs: ElfInput = .{ .arena = arena };
+    var link_inputs: ElfInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false, .dynamic = false, .shared_libs = &.{}, .lld = false, .arch = .x86_64 };
     // An executable or shared library links the C objects and the C++
     // runtime libraries; a static library holds the objects as members.
     link_inputs.shared = emit.shared;
@@ -1644,7 +1648,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     link_inputs.shared_libs = shared_libs;
     link_inputs.lld = opts.c_root;
     link_inputs.arch = if (opts.bs_target.arch() == .aarch64) .aarch64 else .x86_64;
-    var macho_inputs: MachOInput = .{ .arena = arena };
+    var macho_inputs: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
     const target_inputs: Emit.Inputs = if (opts.bs_target == .aarch64_macos) .{ .macho = &macho_inputs } else .{ .elf = &link_inputs };
     if (c_batch) |b| if (!emit.obj or emit.shared) {
         emit.inputs = target_inputs;
@@ -1791,8 +1795,8 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
         lint_state.record(init.io, r.dir);
     };
     stages.mark("cache record (after the link)");
-    stages.print();
-    if (stages.on) emit.codegen_stats.print("bs: codegen");
+    stages.report();
+    if (stages.on) emit.codegen_stats.report("bs: codegen");
     if (!linked) return if (emit.link_diagnostic) |d| .{ .errors = try dupeDiagnostics(arena, &.{d}) } else .failed;
     return .{ .ok = .{ .cache_hit = false, .at_alt = alt_path != null } };
 }
@@ -1844,7 +1848,7 @@ fn printEnv(init: std.process.Init) !void {
 
 /// The output's file name in its directory, as upstream names it; a
 /// dylib's on macOS.
-fn outputName(arena: std.mem.Allocator, command: Command, dynamic: bool, version: ?std.SemanticVersion, stem: []const u8, macos: bool) ![]const u8 {
+fn outputName(arena: Allocator, command: Command, dynamic: bool, version: ?std.SemanticVersion, stem: []const u8, macos: bool) ![]const u8 {
     return switch (command) {
         .build_obj, .test_obj => arena.print("{s}.o", .{stem}),
         .build_lib => if (!dynamic)
@@ -1862,9 +1866,9 @@ fn outputName(arena: std.mem.Allocator, command: Command, dynamic: bool, version
 
 /// `diags` with their strings copied to `arena`: they point into the Zcu
 /// and the Frontend's sources, which `compile` frees before it returns.
-fn dupeDiagnostics(arena: std.mem.Allocator, diags: []const diag.Diagnostic) ![]const diag.Diagnostic {
+fn dupeDiagnostics(arena: Allocator, diags: []const diag.Diagnostic) ![]const diag.Diagnostic {
     const S = struct {
-        fn loc(a: std.mem.Allocator, l: ?diag.Loc) !?diag.Loc {
+        fn loc(a: Allocator, l: ?diag.Loc) !?diag.Loc {
             var c = l orelse return null;
             c.path = try a.dupe(u8, c.path);
             c.source_line = try a.dupe(u8, c.source_line);
@@ -1988,7 +1992,7 @@ const LintState = struct {
         return .{ .hash = out };
     }
 
-    fn load(s: *LintState, arena: std.mem.Allocator, io: Io, dir: Io.Dir) !void {
+    fn load(s: *LintState, arena: Allocator, io: Io, dir: Io.Dir) !void {
         const bytes = dir.readFileAllocOptions(io, file_name, arena, .limited(1 << 26), .of(Frontend.Hash), null) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => {
@@ -2032,7 +2036,7 @@ const LintState = struct {
 
 /// The lint config's findings in the files it covers that this build
 /// loaded, by file and offset. Notes the files' keys in `state`.
-fn lintDiagnostics(arena: std.mem.Allocator, fe: *const Frontend, cfg: *const LintConfig, paths: diag.Paths, state: *LintState) ![]const diag.Diagnostic {
+fn lintDiagnostics(arena: Allocator, fe: *const Frontend, cfg: *const LintConfig, paths: diag.Paths, state: *LintState) ![]const diag.Diagnostic {
     var out: std.ArrayList(diag.Diagnostic) = .empty;
     state.covered_files.clearRetainingCapacity();
     defer state.sema_sig = semaSig(fe, cfg, state.covered_files.items);
@@ -2077,7 +2081,7 @@ fn semaSig(fe: *const Frontend, cfg: *const LintConfig, files: []const u32) ?Fro
 
 /// Sema's lint findings (`Zcu.lint_findings`) that the config reports, by
 /// file and offset, each once, without those an ignore comment covers.
-fn semaLintDiagnostics(arena: std.mem.Allocator, fe: *Frontend, zcu: *const Zcu, cfg: *const LintConfig, paths: diag.Paths) ![]const diag.Diagnostic {
+fn semaLintDiagnostics(arena: Allocator, fe: *Frontend, zcu: *const Zcu, cfg: *const LintConfig, paths: diag.Paths) ![]const diag.Diagnostic {
     const all = try arena.dupe(Zcu.LintFinding, zcu.lint_findings.items);
     std.mem.sortUnstable(Zcu.LintFinding, all, {}, struct {
         fn lessThan(_: void, a: Zcu.LintFinding, b: Zcu.LintFinding) bool {
@@ -2113,7 +2117,7 @@ fn semaLintDiagnostics(arena: std.mem.Allocator, fe: *Frontend, zcu: *const Zcu,
     return out.items;
 }
 
-fn appendInput(arena: std.mem.Allocator, list: *std.ArrayList(u8), path: []const u8) !void {
+fn appendInput(arena: Allocator, list: *std.ArrayList(u8), path: []const u8) !void {
     if (list.items.len != 0) try list.append(arena, 0);
     try list.appendSlice(arena, path);
 }
@@ -2281,11 +2285,11 @@ fn serveFailure(init: std.process.Init, lang: language.Language, diags: []const 
     }
 }
 
-pub fn serveUnsupported(server: *std.zig.Server, gpa: std.mem.Allocator, msg: []const u8) !void {
+pub fn serveUnsupported(server: *std.zig.Server, gpa: Allocator, msg: []const u8) !void {
     try serveErrors(server, gpa, &.{.{ .code = .unsupported, .loc = null, .msg = msg }}, null);
 }
 
-fn serveErrors(server: *std.zig.Server, gpa: std.mem.Allocator, diags: []const diag.Diagnostic, ref_limit: ?u32) !void {
+fn serveErrors(server: *std.zig.Server, gpa: Allocator, diags: []const diag.Diagnostic, ref_limit: ?u32) !void {
     var wip: std.zig.ErrorBundle.Wip = try .init(gpa);
     defer wip.deinit();
     try diag.toBundle(&wip, diags, ref_limit);
@@ -2313,7 +2317,7 @@ fn serveErrors(server: *std.zig.Server, gpa: std.mem.Allocator, diags: []const d
 /// configuration cache check, hash them all whenever its build script
 /// cannot be cached, and record each as a `--watch` input. With another
 /// lib directory (`--zig-lib-dir`, ZIG_LIB_DIR), every file is reported.
-pub fn prefixInputs(arena: std.mem.Allocator, io: Io, inputs: []const u8, job: struct { zig_lib_dir: []const u8, trusted_lib: bool, cache_dirs: Frontend.CacheDirs, build_root: ?[]const u8 }) ![]const u8 {
+pub fn prefixInputs(arena: Allocator, io: Io, inputs: []const u8, job: struct { zig_lib_dir: []const u8, trusted_lib: bool, cache_dirs: Frontend.CacheDirs, build_root: ?[]const u8 }) ![]const u8 {
     if (inputs.len == 0) return "";
     const cwd = try std.process.currentPathAlloc(io, arena);
     const Prefix = std.zig.Server.Message.PathPrefix;
@@ -2350,19 +2354,19 @@ pub fn prefixInputs(arena: std.mem.Allocator, io: Io, inputs: []const u8, job: s
 }
 
 test prefixInputs {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = std.testing.io;
+    const io = testing.io;
     const lib = "/z/lib";
     const dirs: Frontend.CacheDirs = .{ .local = "/p/.zig-cache", .global = "/g" };
     const inputs = try std.mem.join(arena, "\x00", &.{ try Io.Dir.path.join(arena, &.{ lib, "std/std.zig" }), "/p/build.zig", "/g/p/dep/build.zig" });
     // The default lib directory: its files are left out.
-    try std.testing.expectEqualStrings("\x05build.zig\x00\x04p/dep/build.zig", try prefixInputs(arena, io, inputs, .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
+    try testing.expectEqualStrings("\x05build.zig\x00\x04p/dep/build.zig", try prefixInputs(arena, io, inputs, .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
     // Nothing else to report: nothing to send.
-    try std.testing.expectEqualStrings("", try prefixInputs(arena, io, inputs[0..std.mem.findScalar(u8, inputs, 0).?], .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
+    try testing.expectEqualStrings("", try prefixInputs(arena, io, inputs[0..std.mem.findScalar(u8, inputs, 0).?], .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
     // Another lib directory: every file.
-    try std.testing.expectEqualStrings("\x02std/std.zig\x00\x05build.zig", try prefixInputs(arena, io, "/l/std/std.zig\x00/p/build.zig", .{ .zig_lib_dir = "/l", .trusted_lib = false, .cache_dirs = dirs, .build_root = "/p" }));
+    try testing.expectEqualStrings("\x02std/std.zig\x00\x05build.zig", try prefixInputs(arena, io, "/l/std/std.zig\x00/p/build.zig", .{ .zig_lib_dir = "/l", .trusted_lib = false, .cache_dirs = dirs, .build_root = "/p" }));
 }
 
 fn cleanExit(io: Io) void {
@@ -2373,7 +2377,7 @@ fn cleanExit(io: Io) void {
 /// The arguments a response file lists (`@file`, as upstream reads the
 /// ones `zig build` writes for long command lines): whitespace-separated,
 /// double-quoted with `\` escapes.
-fn readResponseFile(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const []const u8 {
+fn readResponseFile(arena: Allocator, io: Io, path: []const u8) ![]const []const u8 {
     const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 30)) catch |err| fatal("unable to read response file '{s}': {t}", .{ path, err });
     var out: std.ArrayList([]const u8) = .empty;
     var k: usize = 0;
@@ -2416,7 +2420,7 @@ fn runExe(init: std.process.Init, path: []const u8, run_args: []const []const u8
 /// Where `bs run` puts the program: a directory of the cache per
 /// compilation, so that running it again relinks in place. A program
 /// in another Zig language is another program.
-fn runBinPath(arena: std.mem.Allocator, io: Io, cache_dir: []const u8, compile_args: []const []const u8, zig_lib_dir: []const u8, lang: language.Language, stem: []const u8) ![]const u8 {
+fn runBinPath(arena: Allocator, io: Io, cache_dir: []const u8, compile_args: []const []const u8, zig_lib_dir: []const u8, lang: language.Language, stem: []const u8) ![]const u8 {
     var h: std.hash.Wyhash = .init(0);
     const cwd = try std.process.currentPathAlloc(io, arena);
     h.update(cwd);
@@ -2445,7 +2449,7 @@ fn runTest(init: std.process.Init, path: []const u8, temporary: bool) !void {
     }
 }
 
-fn testBinPath(arena: std.mem.Allocator, io: Io, cache_dir: []const u8, stem: []const u8) ![]const u8 {
+fn testBinPath(arena: Allocator, io: Io, cache_dir: []const u8, stem: []const u8) ![]const u8 {
     var r: [8]u8 = undefined;
     io.random(&r);
     return arena.print("{s}/tmp/{s}-{x}", .{ cache_dir, stem, &r });
@@ -2483,8 +2487,8 @@ const Stages = struct {
         s.len += (out catch return).len;
     }
 
-    fn print(s: *Stages) void {
-        if (s.on) std.debug.print("bs: {d:.1} ms in main: {s}\n", .{ @as(f64, @floatFromInt(s.total_ns)) / 1e6, s.buf[0..s.len] });
+    fn report(s: *Stages) void {
+        if (s.on) print("bs: {d:.1} ms in main: {s}\n", .{ @as(f64, @floatFromInt(s.total_ns)) / 1e6, s.buf[0..s.len] });
     }
 };
 
@@ -2499,7 +2503,7 @@ const DumpSink = struct {
     w: *Io.Writer,
 
     pub fn function(s: *DumpSink, zcu: *Zcu, ir: *const Ir) !void {
-        try print.dump(ir, &zcu.ip, s.w);
+        try IrPrint.dump(ir, &zcu.ip, s.w);
     }
 };
 
@@ -2560,7 +2564,7 @@ const cc_include_flags: std.StaticStringMap(u8) = .initComptime(.{
     .{ "-iframework", 1 << 4 }, .{ "-iframeworkwithsysroot", 1 << 6 },
 });
 
-fn addInclude(arena: std.mem.Allocator, argv: *std.ArrayList([]const u8), seen: *std.StringHashMapUnmanaged(u8), group: u8, arg: []const u8, dir: []const u8, joined: bool) !void {
+fn addInclude(arena: Allocator, argv: *std.ArrayList([]const u8), seen: *std.StringHashMapUnmanaged(u8), group: u8, arg: []const u8, dir: []const u8, joined: bool) !void {
     const gop = try seen.getOrPut(arena, dir);
     if (!gop.found_existing) gop.value_ptr.* = 0;
     if (gop.value_ptr.* & group != 0) return;
@@ -2641,11 +2645,11 @@ fn handToZig(init: std.process.Init, args: []const []const u8, opts: *const Opti
     fatal("unable to run '{s}': {t}", .{ zig, err });
 }
 
-pub fn setUnsupported(opts: *Options, comptime fmt: []const u8, arena: std.mem.Allocator, args: anytype) void {
+pub fn setUnsupported(opts: *Options, comptime fmt: []const u8, arena: Allocator, args: anytype) void {
     if (opts.unsupported == null) opts.unsupported = arena.print(fmt, args) catch fatal("out of memory", .{});
 }
 
-pub fn parseOptions(arena: std.mem.Allocator, io: Io, environ_map: *const std.process.Environ.Map, command: Command, args_in: []const []const u8) !Options {
+pub fn parseOptions(arena: Allocator, io: Io, environ_map: *const std.process.Environ.Map, command: Command, args_in: []const []const u8) !Options {
     var args = args_in;
     var root: ?[]const u8 = null;
     var positional_root = false;
@@ -3244,7 +3248,7 @@ pub fn parseOptions(arena: std.mem.Allocator, io: Io, environ_map: *const std.pr
 }
 
 /// `deps` without those that name one of `names` (`[alias=]name`).
-fn dropDeps(arena: std.mem.Allocator, deps: []const []const u8, names: []const []const u8) ![]const []const u8 {
+fn dropDeps(arena: Allocator, deps: []const []const u8, names: []const []const u8) ![]const []const u8 {
     var kept: std.ArrayList([]const u8) = .empty;
     for (deps) |spec| {
         const name = if (std.mem.findScalar(u8, spec, '=')) |e| spec[e + 1 ..] else spec;
@@ -3307,7 +3311,7 @@ pub fn nativeTarget(target: []const u8) []const u8 {
 /// An unsupported target replaces any other unsupported option's message:
 /// it is the reason the build cannot work (dhi's wasm32 step, which also
 /// passes `-fno-entry`).
-fn unsupportedTarget(opts: *Options, arena: std.mem.Allocator, target: []const u8) void {
+fn unsupportedTarget(opts: *Options, arena: Allocator, target: []const u8) void {
     opts.unsupported = null;
     setUnsupported(opts, "bs does not support the target '{s}'; it supports x86_64-linux, aarch64-linux, and aarch64-macos", arena, .{target});
 }
@@ -3317,7 +3321,7 @@ fn unsupportedTarget(opts: *Options, arena: std.mem.Allocator, target: []const u
 /// the native target and the target's default for an explicit one
 /// (`cpu.targetDefault`). `zig build` passes `-mcpu baseline` with an
 /// explicit target and `-mcpu native` for `-Dcpu=native`.
-pub fn resolveCpu(opts: *Options, arena: std.mem.Allocator, io: Io, mcpu: ?[]const u8) void {
+pub fn resolveCpu(opts: *Options, arena: Allocator, io: Io, mcpu: ?[]const u8) void {
     opts.mcpu = mcpu;
     const native = opts.target == null or std.mem.eql(u8, opts.target.?, "native");
     const macos = opts.bs_target == .aarch64_macos;
@@ -3338,7 +3342,7 @@ pub fn resolveCpu(opts: *Options, arena: std.mem.Allocator, io: Io, mcpu: ?[]con
     }
 }
 
-pub fn checkTarget(opts: *Options, arena: std.mem.Allocator, io: Io, target: []const u8) void {
+pub fn checkTarget(opts: *Options, arena: Allocator, io: Io, target: []const u8) void {
     if (std.mem.eql(u8, target, "native") and builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) {
         // As upstream's native target: this system's macOS version, as
         // both minimum and maximum.
@@ -3450,7 +3454,7 @@ const LibQuery = struct {
     /// `dirs`, or null if there is none. For macOS, a shared library is
     /// an SDK stub, `lib<name>.tbd`, before `lib<name>.dylib` and
     /// `lib<name>.so`, as upstream's.
-    fn find(q: LibQuery, arena: std.mem.Allocator, io: Io, dirs: []const []const u8, macos: bool) !?[]const u8 {
+    fn find(q: LibQuery, arena: Allocator, io: Io, dirs: []const []const u8, macos: bool) !?[]const u8 {
         const shared: []const []const u8 = if (macos) &.{ ".tbd", ".dylib", ".so" } else &.{".so"};
         const static: []const []const u8 = &.{".a"};
         const preferred = if (q.search.static) static else shared;
@@ -3470,7 +3474,7 @@ const LibQuery = struct {
         return null;
     }
 
-    fn exists(arena: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8, exts: []const []const u8) !?[]const u8 {
+    fn exists(arena: Allocator, io: Io, dir: []const u8, name: []const u8, exts: []const []const u8) !?[]const u8 {
         for (exts) |ext| {
             const path = try arena.print("{s}{s}lib{s}{s}", .{ dir, if (dir.len == 0 or dir[dir.len - 1] == '/') "" else "/", name, ext });
             if (Io.Dir.cwd().access(io, path, .{})) |_| return path else |_| {}
@@ -3482,7 +3486,7 @@ const LibQuery = struct {
 /// The libraries an aarch64-macos link binds imports to: the shared
 /// library arguments, then the public libraries their stubs re-export
 /// (`readTbds`).
-fn machoLibs(arena: std.mem.Allocator, io: Io, opts: *const Options) ![]const MachODylib {
+fn machoLibs(arena: Allocator, io: Io, opts: *const Options) ![]const MachODylib {
     var libs: std.ArrayList(MachODylib) = try .initCapacity(arena, opts.shared_libs.len);
     // Each library's re-exports, which only stubs list.
     const pending = try arena.alloc([]const []const u8, opts.shared_libs.len);
@@ -3506,7 +3510,7 @@ fn machoLibs(arena: std.mem.Allocator, io: Io, opts: *const Options) ![]const Ma
 }
 
 /// `Incremental.macho_libs_loader`'s: `machoLibs` of a `Job`.
-fn loadJobMachoLibs(ctx: *const anyopaque, arena: std.mem.Allocator) anyerror![]const MachODylib {
+fn loadJobMachoLibs(ctx: *const anyopaque, arena: Allocator) anyerror![]const MachODylib {
     const job: *const Job = @ptrCast(@alignCast(ctx));
     return machoLibs(arena, job.io, &job.opts);
 }
@@ -3525,7 +3529,7 @@ fn loadJobMachoLibs(ctx: *const anyopaque, arena: std.mem.Allocator) anyerror![]
 /// the public libraries they re-export to `libs` as implicit ones, as
 /// upstream "hoists" them (ld64's implicit linking). A private one's
 /// names merge into the stub that re-exports it.
-fn readTbds(arena: std.mem.Allocator, io: Io, libs: *std.ArrayList(MachODylib), pending: []const []const []const u8, lib_dirs: []const []const u8, framework_dirs: []const []const u8) !void {
+fn readTbds(arena: Allocator, io: Io, libs: *std.ArrayList(MachODylib), pending: []const []const []const u8, lib_dirs: []const []const u8, framework_dirs: []const []const u8) !void {
     var linked: std.StringHashMapUnmanaged(void) = .empty;
     // libSystem is linked always (`MachO`).
     try linked.put(arena, "/usr/lib/libSystem.B.dylib", {});
@@ -3599,7 +3603,7 @@ fn isPublicDylib(install_name: []const u8) bool {
 /// Framework `name`'s library in one of `dirs`, as upstream's
 /// `resolveFrameworkInput`: `<name>.framework/<name>.tbd` (the SDK's
 /// stubs), `.dylib`, or the bare `<name>`, which may be either.
-fn findFramework(arena: std.mem.Allocator, io: Io, dirs: []const []const u8, name: []const u8) !?[]const u8 {
+fn findFramework(arena: Allocator, io: Io, dirs: []const []const u8, name: []const u8) !?[]const u8 {
     for (dirs) |dir| for ([_][]const u8{ ".tbd", ".dylib", "" }) |ext| {
         const path = try arena.print("{s}/{s}.framework/{s}{s}", .{ std.mem.trimEnd(u8, dir, "/"), name, name, ext });
         if (Io.Dir.cwd().access(io, path, .{})) |_| return path else |_| {}
@@ -3625,7 +3629,7 @@ pub fn isGlibcLib(name: []const u8) bool {
 /// the target (`checkTarget`) gives (for the native target the system's,
 /// as upstream detects it), or musl for a musl target, linked statically;
 /// refuses the others.
-pub fn resolveGlibc(opts: *Options, arena: std.mem.Allocator) void {
+pub fn resolveGlibc(opts: *Options, arena: Allocator) void {
     if (opts.glibc_version != null) return;
     const target = opts.target orelse "native";
     if (opts.linux != null and opts.linux.?.abi == .musl) {
@@ -3654,12 +3658,12 @@ fn nextArg(args: []const []const u8, i: *usize, flag: []const u8) []const u8 {
 }
 
 fn fatalUsage() noreturn {
-    std.debug.print("{s}", .{usage});
+    print("{s}", .{usage});
     std.process.exit(1);
 }
 
 pub fn fatal(comptime format: []const u8, args: anytype) noreturn {
-    std.debug.print("error: " ++ format ++ "\n", args);
+    print("error: " ++ format ++ "\n", args);
     std.process.exit(1);
 }
 
@@ -3703,14 +3707,14 @@ test {
 test "a stub's re-exports are found by name in -F and -L directories first" {
     // A vendored SDK, as zine's: a package of stubs passed with `-F`,
     // whose re-exports name the system's paths, which hold no stubs.
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const stub = struct {
-        fn text(a: std.mem.Allocator, install_name: []const u8, reexports: []const u8, symbol: []const u8) ![]const u8 {
+        fn text(a: Allocator, install_name: []const u8, reexports: []const u8, symbol: []const u8) ![]const u8 {
             return a.print(
                 \\--- !tapi-tbd
                 \\tbd-version:     4
@@ -3742,16 +3746,16 @@ test "a stub's re-exports are found by name in -F and -L directories first" {
     try readTbds(arena, io, &libs, &.{pending}, &.{try arena.print("{s}/L", .{root})}, &.{try arena.print("{s}/F", .{root})});
     // Both are public, so the link has them as implicit libraries of
     // their own, read from the directories rather than the system paths.
-    try std.testing.expectEqual(3, libs.items.len);
-    for (libs.items[1..]) |lib| try std.testing.expect(lib.implicit);
-    try std.testing.expectEqualStrings("/usr/lib/libdepl.dylib", libs.items[1].install_name);
-    try std.testing.expect(libs.items[1].exports.contains("depl"));
-    try std.testing.expectEqualStrings("/System/Library/Frameworks/Dep.framework/Versions/A/Dep", libs.items[2].install_name);
-    try std.testing.expect(libs.items[2].exports.contains("dep"));
+    try testing.expectEqual(3, libs.items.len);
+    for (libs.items[1..]) |lib| try testing.expect(lib.implicit);
+    try testing.expectEqualStrings("/usr/lib/libdepl.dylib", libs.items[1].install_name);
+    try testing.expect(libs.items[1].exports.contains("depl"));
+    try testing.expectEqualStrings("/System/Library/Frameworks/Dep.framework/Versions/A/Dep", libs.items[2].install_name);
+    try testing.expect(libs.items[2].exports.contains("dep"));
 }
 
 test "checkTarget reads the macOS versions an aarch64-macos target names" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     // As upstream 0.17.1's builtin.os.version_range: a version is the
     // minimum, with the default maximum unless `...` names one.
@@ -3764,28 +3768,28 @@ test "checkTarget reads the macOS versions an aarch64-macos target names" {
     };
     for (cases) |c| {
         var opts: Options = .{ .command = .build_exe, .root_src_path = "a.zig" };
-        checkTarget(&opts, arena.allocator(), std.testing.io, c[0]);
-        try std.testing.expectEqual(null, opts.unsupported);
-        try std.testing.expectEqual(.aarch64_macos, opts.bs_target);
+        checkTarget(&opts, arena.allocator(), testing.io, c[0]);
+        try testing.expectEqual(null, opts.unsupported);
+        try testing.expectEqual(.aarch64_macos, opts.bs_target);
         const v = opts.macos_version;
-        try std.testing.expectEqual(c[1], [2]u32{ @intCast(v.min.major), @intCast(v.min.minor) });
-        try std.testing.expectEqual(c[2], [2]u32{ @intCast(v.max.major), @intCast(v.max.minor) });
+        try testing.expectEqual(c[1], [2]u32{ @intCast(v.min.major), @intCast(v.min.minor) });
+        try testing.expectEqual(c[2], [2]u32{ @intCast(v.max.major), @intCast(v.max.minor) });
     }
     var opts: Options = .{ .command = .build_exe, .root_src_path = "a.zig" };
-    checkTarget(&opts, arena.allocator(), std.testing.io, "aarch64-macos-gnu");
-    try std.testing.expect(opts.unsupported != null);
+    checkTarget(&opts, arena.allocator(), testing.io, "aarch64-macos-gnu");
+    try testing.expect(opts.unsupported != null);
     // An unsupported target's message replaces an unsupported option's.
     var wasm: Options = .{ .command = .build_exe, .root_src_path = "a.zig" };
     setUnsupported(&wasm, "{s}", arena.allocator(), .{unsupported_flags.get("-fno-entry").?});
-    checkTarget(&wasm, arena.allocator(), std.testing.io, "wasm32-freestanding");
-    try std.testing.expectStringStartsWith(wasm.unsupported.?, "bs does not support the target 'wasm32-freestanding'");
+    checkTarget(&wasm, arena.allocator(), testing.io, "wasm32-freestanding");
+    try testing.expectStringStartsWith(wasm.unsupported.?, "bs does not support the target 'wasm32-freestanding'");
     // The native target on a Mac: this system's version, both minimum and
     // maximum, as upstream's.
     if (builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) {
         var native: Options = .{ .command = .build_exe, .root_src_path = "a.zig" };
-        checkTarget(&native, arena.allocator(), std.testing.io, "native");
-        const host = (try std.zig.system.resolveTargetQuery(std.testing.io, .{})).os.version_range.semver.min;
-        try std.testing.expectEqual(.aarch64_macos, native.bs_target);
-        try std.testing.expect(native.macos_version.min.order(host) == .eq and native.macos_version.max.order(host) == .eq);
+        checkTarget(&native, arena.allocator(), testing.io, "native");
+        const host = (try std.zig.system.resolveTargetQuery(testing.io, .{})).os.version_range.semver.min;
+        try testing.expectEqual(.aarch64_macos, native.bs_target);
+        try testing.expect(native.macos_version.min.order(host) == .eq and native.macos_version.max.order(host) == .eq);
     }
 }

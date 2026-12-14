@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 pub const Package = @import("Maker/Package.zig");
 
 /// The modules of the build runner's compilation, as `-M` flags.
+// ast-grep-ignore: public-struct-field-default -- options bag: most deps lists are empty
 pub const CliModule = struct {
     name: []const u8,
     root_path: []const u8,

@@ -15,6 +15,7 @@
 //! an operand yet.
 
 const std = @import("std");
+const Io = std.Io;
 const Zcu = @import("../Zcu.zig");
 const InternPool = @import("../InternPool.zig");
 const Emit = @import("../Emit.zig");
@@ -171,7 +172,7 @@ fn assemble(comptime Asm: type, emit: *Emit, block: *const Zcu.GlobalAsm, nth: u
     }
     // Keyed by the unit's stable key and the block's place among its
     // blocks, which do not depend on analysis order or file numbers.
-    var aw: std.Io.Writer.Allocating = .init(arena);
+    var aw: Io.Writer.Allocating = .init(arena);
     aw.writer.writeAll("bs.asm\x00") catch return error.OutOfMemory;
     emit.zcu.unitKey(block.unit, &aw.writer) catch return error.OutOfMemory;
     aw.writer.print("\x00{d}", .{nth}) catch return error.OutOfMemory;
@@ -187,8 +188,10 @@ fn assemble(comptime Asm: type, emit: *Emit, block: *const Zcu.GlobalAsm, nth: u
         .section = .text,
         .alignment = alignment,
         .bytes = try arena.dupe(u8, e.code.items),
+        .zero_fill = 0,
         .targets = try arena.dupe(Atom.SymbolKey, e.refs.targets.keys()),
         .relocs = try arena.dupe(Atom.Reloc, e.refs.relocs.items),
+        .unwind = .none,
     });
     for (labels.items) |l| {
         const c_name = symbolName(target, l.name) orelse continue;

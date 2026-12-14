@@ -21,6 +21,7 @@
 //! the scalar lowerings use them, and x16 and x17 for addresses.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../../Ir.zig");
@@ -227,7 +228,7 @@ fn fromHere(cg: *CodeGen, inst: Inst.Index) ?[]const Inst.Index {
     const i = (cg.ssa.live.items(.def)[@backingInt(inst)] - 2) / 2;
     if (i < b.start or i >= b.start + b.len) return null;
     const insts = cg.ssa.blockInsts(cg.block)[i - b.start ..];
-    std.debug.assert(insts[0] == inst);
+    assert(insts[0] == inst);
     return insts;
 }
 
@@ -647,7 +648,7 @@ pub fn loadMem(cg: *CodeGen, r: VReg, m: Mem, bytes: u32) Error!void {
 fn storeChunk(cg: *CodeGen, dst: Dst, r: VReg, s: Shape, k: u32) Error!void {
     switch (dst) {
         .reg => |h| {
-            std.debug.assert(k == 0);
+            assert(k == 0);
             try move(cg, h, r);
         },
         .mem => |m| try storeMem(cg, m.plus(16 * k), r, @min(s.size, 16)),

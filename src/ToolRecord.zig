@@ -9,6 +9,7 @@
 //! its output directory as one entry, by the record's mtime.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const cache = @import("cache.zig");
 
@@ -57,7 +58,7 @@ fn entry(st: Io.File.Stat, hash: cache.Hash, path_len: usize, start_ns: i96) Ent
 /// end with the source. Not bs's identity: bs only chooses the
 /// arguments, and everything else the tool reads is a recorded file,
 /// checked by content.
-pub fn key(gpa: std.mem.Allocator, io: Io, kind: []const u8, tool_id: []const u8, lib: []const u8, args: []const []const u8) !cache.Hash {
+pub fn key(gpa: Allocator, io: Io, kind: []const u8, tool_id: []const u8, lib: []const u8, args: []const []const u8) !cache.Hash {
     var id: std.ArrayList(u8) = .empty;
     defer id.deinit(gpa);
     const cwd = try std.process.currentPathAlloc(io, gpa);
@@ -83,7 +84,7 @@ pub const Stats = std.StringHashMapUnmanaged(Io.File.Stat);
 /// file stats as recorded or, rehashed, has the recorded contents (the
 /// record then takes the new stats). Null without a usable record.
 /// `stats` keeps what it stats for later checks, in `stats_gpa`.
-pub fn check(arena: std.mem.Allocator, stats_gpa: std.mem.Allocator, io: Io, record_path: []const u8, out_path: []const u8, start_ns: i96, stats: ?*Stats) !?Check {
+pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []const u8, out_path: []const u8, start_ns: i96, stats: ?*Stats) !?Check {
     const cwd = Io.Dir.cwd();
     const rec = cwd.readFileAlloc(io, record_path, arena, .limited(64 << 20)) catch return null;
     if (rec.len < @sizeOf(Header)) return null;
@@ -149,7 +150,7 @@ pub const Commit = struct {
 /// Records a run of the tool: moves its output into place unless the bytes
 /// did not change, then writes the record. Returns the files the tool read,
 /// zero-separated.
-pub fn commit(arena: std.mem.Allocator, io: Io, c: Commit) ![]const u8 {
+pub fn commit(arena: Allocator, io: Io, c: Commit) ![]const u8 {
     const cwd = Io.Dir.cwd();
     const cwd_path = try std.process.currentPathAlloc(io, arena);
     // Every file the tool read, from the depfile: the source, then

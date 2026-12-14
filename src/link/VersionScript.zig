@@ -12,6 +12,7 @@
 //! first. What nothing matches stays global and unversioned.
 
 const std = @import("std");
+const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const VersionScript = @This();
 
@@ -304,7 +305,7 @@ const Parser = struct {
 };
 
 test "versions as lld assigns them: exact names, then wildcards by later node, then '*'" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const src =
@@ -327,9 +328,9 @@ test "versions as lld assigns them: exact names, then wildcards by later node, t
         .err => |e| return std.debug.panic("{d}: {s}", .{ e.offset, e.msg }),
     };
     const node_names = try vs.names(arena);
-    try std.testing.expectEqual(2, node_names.len);
-    try std.testing.expectEqualStrings("V_1.0", node_names[0]);
-    try std.testing.expectEqualStrings("V_1.1", node_names[1]);
+    try testing.expectEqual(2, node_names.len);
+    try testing.expectEqualStrings("V_1.0", node_names[0]);
+    try testing.expectEqualStrings("V_1.1", node_names[1]);
     const exports = [_][]const u8{ "a_old", "a_new", "b_*", "b_x", "c1", "c12", "hide_me", "d_exact", "e_7z", "e_x", "other" };
     var out: [exports.len]u16 = undefined;
     const unmatched = try vs.assign(arena, &exports, &.{}, &out);
@@ -339,35 +340,35 @@ test "versions as lld assigns them: exact names, then wildcards by later node, t
     // (local); c12: '?' is one byte; hide_me: hide_* (local) beats '*'
     // only by order, both local; e_7z: the later node's wildcard; e_x:
     // only V_1.0's.
-    try std.testing.expectEqualSlices(u16, &.{ v0, v1, v0, local, v1, local, local, v1, v1, v0, local }, &out);
-    try std.testing.expectEqual(0, unmatched.len);
+    try testing.expectEqualSlices(u16, &.{ v0, v1, v0, local, v1, local, local, v1, v1, v0, local }, &out);
+    try testing.expectEqual(0, unmatched.len);
 
     // An exact name nothing defines is reported; a wildcard is not.
     const few = [_][]const u8{"a_new"};
     var few_out: [1]u16 = undefined;
     const missing = try vs.assign(arena, &few, &.{"b_*"}, &few_out);
-    try std.testing.expectEqual(2, missing.len);
-    try std.testing.expectEqualStrings("a_old", missing[0].text);
-    try std.testing.expectEqualStrings("a_old;", src[missing[0].offset..][0..6]);
+    try testing.expectEqual(2, missing.len);
+    try testing.expectEqualStrings("a_old", missing[0].text);
+    try testing.expectEqualStrings("a_old;", src[missing[0].offset..][0..6]);
 }
 
 test "an anonymous node only sets visibility, and wildcard sets" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const vs = (try parse(arena, "t.map", "{ global: siv_webview_*; [!x]y?; local: *; };")).ok;
-    try std.testing.expectEqual(0, (try vs.names(arena)).len);
+    try testing.expectEqual(0, (try vs.names(arena)).len);
     const exports = [_][]const u8{ "siv_webview_new", "ay1", "xy1", "siv_other" };
     var out: [exports.len]u16 = undefined;
     _ = try vs.assign(arena, &exports, &.{}, &out);
-    try std.testing.expectEqualSlices(u16, &.{ global, global, local, local }, &out);
-    try std.testing.expect(glob("a\\*b", "a*b") and !glob("a\\*b", "axb"));
-    try std.testing.expect(glob("[a-c]*[!z]", "b-y") and !glob("[a-c]*[!z]", "d-y") and !glob("[a-c]*[!z]", "b-z"));
-    try std.testing.expect(glob("*a*a", "banana") and !glob("*a*a", "bananas"));
+    try testing.expectEqualSlices(u16, &.{ global, global, local, local }, &out);
+    try testing.expect(glob("a\\*b", "a*b") and !glob("a\\*b", "axb"));
+    try testing.expect(glob("[a-c]*[!z]", "b-y") and !glob("[a-c]*[!z]", "d-y") and !glob("[a-c]*[!z]", "b-z"));
+    try testing.expect(glob("*a*a", "banana") and !glob("*a*a", "bananas"));
 }
 
 test "a malformed script fails at the offending token" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for ([_]struct { []const u8, []const u8, []const u8 }{
@@ -379,7 +380,7 @@ test "a malformed script fails at the offending token" {
     }) |case| {
         const src, const at, const msg = case;
         const e = (try parse(arena, "t.map", src)).err;
-        try std.testing.expectEqualStrings(msg, e.msg);
-        try std.testing.expectEqual(if (at.len == 0) src.len else std.mem.findLast(u8, src, at).?, e.offset);
+        try testing.expectEqualStrings(msg, e.msg);
+        try testing.expectEqual(if (at.len == 0) src.len else std.mem.findLast(u8, src, at).?, e.offset);
     }
 }

@@ -13,6 +13,7 @@
 //! it and keeps its capacity, so building allocates only while it grows.
 
 const std = @import("std");
+const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const Ir = @import("../Ir.zig");
@@ -22,72 +23,72 @@ const Type = @import("../Type.zig");
 
 const Ssa = @This();
 
-values: std.MultiArrayList(Value) = .empty,
-blocks: std.ArrayList(Block) = .empty,
+values: std.MultiArrayList(Value),
+blocks: std.ArrayList(Block),
 /// Blocks in the structured IR's order, which numbers positions for
 /// liveness, allocation, and slot sharing.
-layout: std.ArrayList(Block.Index) = .empty,
+layout: std.ArrayList(Block.Index),
 /// Blocks in the order their code is emitted (`place`, passes 3 and 4):
 /// `layout` without the bypassed blocks and with the cold blocks moved to
 /// the end, `order[cold_start..]`.
-order: std.ArrayList(Block.Index) = .empty,
-cold_start: u32 = 0,
+order: std.ArrayList(Block.Index),
+cold_start: u32,
 /// Per block: whether it is cold, and the block a branch to it goes to:
 /// itself, or where it jumps if it is bypassed (`place`).
-cold: std.ArrayList(bool) = .empty,
-fwd: std.ArrayList(Block.Index) = .empty,
+cold: std.ArrayList(bool),
+fwd: std.ArrayList(Block.Index),
 /// Per block, from `liveness`: for a block from which every path ends the
 /// function's execution (doomed), where the clobber points that matter
 /// to its uses lie (`Doom`); `from` is `no_tie` for the other blocks.
-doom: std.ArrayList(Doom) = .empty,
+doom: std.ArrayList(Doom),
 /// Per block, from `place`: no branch reaches it after jump threading
 /// (`thread`), so it is not emitted.
-unreached: std.ArrayList(bool) = .empty,
+unreached: std.ArrayList(bool),
 /// Per block, from `place` with `cover` (`-ffuzz`): whether it is a
 /// coverage point, whose code starts by setting its counter.
-covered: std.ArrayList(bool) = .empty,
+covered: std.ArrayList(bool),
 /// Switch successors: per switch, its case blocks in IR order.
-extra: std.ArrayList(Block.Index) = .empty,
+extra: std.ArrayList(Block.Index),
 /// For each IR instruction that a `br` or `repeat` targets (`block`,
 /// `loop`), the block those jump to; indexed by IR instruction.
-targets: std.ArrayList(Block.Index) = .empty,
+targets: std.ArrayList(Block.Index),
 /// Loops, outer ones before the loops they contain, and per block the
 /// innermost loop containing it (an index into `loops`, or `no_loop`).
-loops: std.ArrayList(Loop) = .empty,
-block_loop: std.ArrayList(u32) = .empty,
+loops: std.ArrayList(Loop),
+block_loop: std.ArrayList(u32),
 /// No value gets a register and no variable is promoted: aarch64 sets it
 /// for functions that use the preserve_none convention.
-no_regs: bool = false,
+no_regs: bool,
 
 /// Liveness and register allocation, per IR instruction (values are IR
 /// instructions until the SSA gets its own ops). Positions number the
 /// values and terminators in layout order: value `i` is at `2 * i + 2`,
 /// and the terminator of a block whose values end before value `i` at
 /// `2 * i + 1`.
-live: std.MultiArrayList(Live) = .empty,
+live: std.MultiArrayList(Live),
 /// Frame-slot sharing, filled as the architecture emits values in layout
 /// order (see `takeSlot`).
-slots: Slots = .{},
+slots: Slots,
 /// Clobber points in `liveness`: per position, how many lie at or before
 /// it in blocks that continue, and in blocks that do not (`ret`,
 /// `unreachable`, a noreturn call).
-clobbers: std.ArrayList([2]u32) = .empty,
+clobbers: std.ArrayList([2]u32),
 /// Overflow operations whose results only their `struct_field_val`s read
 /// (`Fate.pair`), and those two values (or `no_tie`), from `plan`.
-pairs: std.AutoHashMapUnmanaged(u32, [2]u32) = .empty,
+pairs: std.AutoHashMapUnmanaged(u32, [2]u32),
 /// Scratch for `plan`: the allocs it considers promoting, and their loads.
-candidates: std.ArrayList(u32) = .empty,
-var_loads: std.ArrayList(u32) = .empty,
+candidates: std.ArrayList(u32),
+var_loads: std.ArrayList(u32),
 /// Their stores of undefined values, which go with a forwarded variable.
-var_undefs: std.ArrayList(u32) = .empty,
+var_undefs: std.ArrayList(u32),
 /// The innermost loop around each of `var_loads`.
-var_load_loops: std.ArrayList(u32) = .empty,
+var_load_loops: std.ArrayList(u32),
 /// Scratch for `deadFills`.
-fills: Fills = .{},
+fills: Fills,
 /// Per narrowing `intcast` that follows its safety check in the same body
 /// (`build`): the check's condition, for `heldBits`. A cast without its
 /// check (runtime safety off) has none.
-checked_casts: std.AutoHashMapUnmanaged(u32, Inst.Ref) = .empty,
+checked_casts: std.AutoHashMapUnmanaged(u32, Inst.Ref),
 
 pub const no_loop = std.math.maxInt(u32);
 
@@ -212,6 +213,7 @@ pub const Block = struct {
     };
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: successors written with it
 pub const Term = struct {
     tag: Tag,
     /// The IR instruction the terminator lowers, for its operands; for
@@ -1289,6 +1291,7 @@ const max_fill_allocs = 16;
 const max_fill_sweeps = 16;
 
 /// Scratch for `deadFills`, reused for the next function.
+// ast-grep-ignore: public-struct-field-default -- accumulator: the fill pass starts empty
 pub const Fills = struct {
     allocs: std.ArrayList(FillAlloc) = .empty,
     /// Per IR instruction: the candidate alloc a pointer points into, and
@@ -2240,6 +2243,7 @@ pub const Doom = struct {
 /// `returnError` is not on the path from a value to its use on the
 /// success path after it. A doomed block cannot reach a block after its
 /// `reach` in the layout.
+// ast-grep-ignore: public-struct-field-default -- counters: the dead-arm pass starts at zero
 pub const DeadArms = struct {
     /// Doomed blocks with clobber points, by `reach`.
     blocks: []Block.Index,
@@ -2799,6 +2803,7 @@ pub const max_regs = 32;
 /// interval, or, with `endpoints_only`, only when one computes it or
 /// reads it last: for clobber points, which the values that cross them
 /// survive in `survives` or are saved around (`split`).
+// ast-grep-ignore: public-struct-field-default -- options bag: the endpoints-only knob
 pub const Restriction = struct { regs: u32, counts: []const u32, endpoints_only: bool = false };
 
 /// The mask of register `r`, or 0 for `no_reg`.
@@ -2810,6 +2815,7 @@ fn regBit(r: u8) u32 {
 /// another value once the position passes the end of its interval. Slots
 /// are classed by size, rounded up to 8 bytes (16 for 16-byte aligned
 /// values), up to `max_slot` bytes; larger values get their own.
+// ast-grep-ignore: public-struct-field-default -- accumulator: free lists filled by alloc
 pub const Slots = struct {
     free: [2 * max_slot / 8]std.ArrayList(i32) = @splat(.empty),
     /// Slots in use, a min-heap by `end`.
@@ -3047,7 +3053,7 @@ const Builder = struct {
 
 test "blocks follow the structured IR's layout" {
     // fn f(c: bool) void { block { loop { cond_br(c, { br block }, { repeat }) } } ret }
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var insts: std.MultiArrayList(Inst) = .empty;
     defer insts.deinit(gpa);
     // Instructions: 0 arg, 1 block, 2 loop, 3 cond_br, 4 br, 5 repeat, 6 ret.
@@ -3065,34 +3071,34 @@ test "blocks follow the structured IR's layout" {
     try insts.append(gpa, .{ .tag = .br, .data = .{ .br = .{ .block_inst = @fromBackingInt(1), .operand = .void_value } } });
     try insts.append(gpa, .{ .tag = .repeat, .data = .{ .repeat = .{ .loop_inst = @fromBackingInt(2) } } });
     try insts.append(gpa, .{ .tag = .ret, .data = .{ .un_op = .void_value } });
-    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 9 };
-    var f: Ssa = .{};
+    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 9, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
+    var f: Ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty };
     defer f.deinit(gpa);
     try f.build(gpa, &ir);
 
     // entry [arg, block, loop] -fallthrough-> header [] -branch-> then
     // [] -jump-> exit, else [] -jump-> header; exit [] ret.
     const L = f.layout.items;
-    try std.testing.expectEqual(5, L.len);
+    try testing.expectEqual(5, L.len);
     const term = struct {
         fn of(fp: *const Ssa, blk: Block.Index) Term {
             return fp.blocks.items[@backingInt(blk)].term;
         }
     }.of;
-    try std.testing.expectEqualSlices(Inst.Index, &.{ @fromBackingInt(0), @fromBackingInt(1), @fromBackingInt(2) }, f.blockInsts(L[0]));
-    try std.testing.expectEqual(Term.Tag.fallthrough, term(&f, L[0]).tag);
-    try std.testing.expectEqual(@backingInt(L[1]), term(&f, L[0]).succ[0]);
-    try std.testing.expectEqual(Term.Tag.branch, term(&f, L[1]).tag);
-    try std.testing.expectEqual([2]u32{ @backingInt(L[2]), @backingInt(L[3]) }, term(&f, L[1]).succ);
+    try testing.expectEqualSlices(Inst.Index, &.{ @fromBackingInt(0), @fromBackingInt(1), @fromBackingInt(2) }, f.blockInsts(L[0]));
+    try testing.expectEqual(Term.Tag.fallthrough, term(&f, L[0]).tag);
+    try testing.expectEqual(@backingInt(L[1]), term(&f, L[0]).succ[0]);
+    try testing.expectEqual(Term.Tag.branch, term(&f, L[1]).tag);
+    try testing.expectEqual([2]u32{ @backingInt(L[2]), @backingInt(L[3]) }, term(&f, L[1]).succ);
     // then: br to the block's exit; else: repeat to the loop header.
-    try std.testing.expectEqual(@backingInt(L[4]), term(&f, L[2]).succ[0]);
-    try std.testing.expectEqual(@backingInt(L[1]), term(&f, L[3]).succ[0]);
-    try std.testing.expectEqual(Term.Tag.ret, term(&f, L[4]).tag);
+    try testing.expectEqual(@backingInt(L[4]), term(&f, L[2]).succ[0]);
+    try testing.expectEqual(@backingInt(L[1]), term(&f, L[3]).succ[0]);
+    try testing.expectEqual(Term.Tag.ret, term(&f, L[4]).tag);
 }
 
 test "an empty body falls through" {
     // Sema leaves `block(void, {})` for a comptime block in a runtime body.
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var insts: std.MultiArrayList(Inst) = .empty;
     defer insts.deinit(gpa);
     const extra = [_]u32{
@@ -3101,18 +3107,18 @@ test "an empty body falls through" {
     };
     try insts.append(gpa, .{ .tag = .block, .data = .{ .ty_pl = .{ .ty = .void_type, .payload = 0 } } });
     try insts.append(gpa, .{ .tag = .ret, .data = .{ .un_op = .void_value } });
-    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 1 };
-    var f: Ssa = .{};
+    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 1, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
+    var f: Ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty };
     defer f.deinit(gpa);
     try f.build(gpa, &ir);
 
     const L = f.layout.items;
-    try std.testing.expectEqual(2, L.len);
+    try testing.expectEqual(2, L.len);
     const entry = f.blocks.items[@backingInt(L[0])];
-    try std.testing.expectEqualSlices(Inst.Index, &.{@fromBackingInt(0)}, f.blockInsts(L[0]));
-    try std.testing.expectEqual(Term.Tag.fallthrough, entry.term.tag);
-    try std.testing.expectEqual(@backingInt(L[1]), entry.term.succ[0]);
-    try std.testing.expectEqual(Term.Tag.ret, f.blocks.items[@backingInt(L[1])].term.tag);
+    try testing.expectEqualSlices(Inst.Index, &.{@fromBackingInt(0)}, f.blockInsts(L[0]));
+    try testing.expectEqual(Term.Tag.fallthrough, entry.term.tag);
+    try testing.expectEqual(@backingInt(L[1]), entry.term.succ[0]);
+    try testing.expectEqual(Term.Tag.ret, f.blocks.items[@backingInt(L[1])].term.tag);
 }
 
 test "liveness extends over loops and ignores clobbers on paths that end" {
@@ -3120,7 +3126,7 @@ test "liveness extends over loops and ignores clobbers on paths that end" {
     //     block { loop { cond_br(c, { not(x); br block }, { breakpoint; trap }) } }
     //     ret
     // }
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var insts: std.MultiArrayList(Inst) = .empty;
     defer insts.deinit(gpa);
     const extra = [_]u32{
@@ -3140,8 +3146,8 @@ test "liveness extends over loops and ignores clobbers on paths that end" {
     try insts.append(gpa, .{ .tag = .breakpoint, .data = .{ .no_op = {} } });
     try insts.append(gpa, .{ .tag = .trap, .data = .{ .no_op = {} } });
     try insts.append(gpa, .{ .tag = .ret, .data = .{ .un_op = .void_value } });
-    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 11 };
-    var f: Ssa = .{};
+    const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 11, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
+    var f: Ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty };
     defer f.deinit(gpa);
     try f.build(gpa, &ir);
     try f.live.resize(gpa, ir.instructions.len);
@@ -3166,9 +3172,9 @@ test "liveness extends over loops and ignores clobbers on paths that end" {
     const x = 1;
     // x is defined before the loop and read in it: live through the loop's
     // last terminator, not just to its read.
-    try std.testing.expectEqual(f.loops.items[0].end, f.live.items(.end)[x]);
-    try std.testing.expect(f.live.items(.end)[x] > f.live.items(.def)[5]);
-    try std.testing.expect(!f.live.items(.crosses)[x]);
+    try testing.expectEqual(f.loops.items[0].end, f.live.items(.end)[x]);
+    try testing.expect(f.live.items(.end)[x] > f.live.items(.def)[5]);
+    try testing.expect(!f.live.items(.crosses)[x]);
     try f.liveness(gpa, &ir, Ctx{ .not_clobbers = true });
-    try std.testing.expect(f.live.items(.crosses)[x]);
+    try testing.expect(f.live.items(.crosses)[x]);
 }

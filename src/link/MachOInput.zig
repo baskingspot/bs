@@ -24,18 +24,18 @@ const MachO = @import("MachO.zig");
 const MachOInput = @This();
 
 arena: Allocator,
-objects: std.ArrayList(Object) = .empty,
-archives: std.ArrayList(ArchiveInput) = .empty,
+objects: std.ArrayList(Object),
+archives: std.ArrayList(ArchiveInput),
 /// Each external name the loaded objects define, strong over weak, else
 /// the first in input order.
-defs: std.StringHashMapUnmanaged(Def) = .empty,
+defs: std.StringHashMapUnmanaged(Def),
 /// COMMON symbols: the largest size and alignment of each name.
-commons: std.array_hash_map.String(Common) = .empty,
+commons: std.array_hash_map.String(Common),
 /// Names the loaded objects reference without defining, in first-use
 /// order.
-undefs: std.array_hash_map.String(void) = .empty,
+undefs: std.array_hash_map.String(void),
 /// Problems found while loading, as messages for the caller to report.
-errors: std.ArrayList([]const u8) = .empty,
+errors: std.ArrayList([]const u8),
 
 pub const Def = struct { object: u32, sym: u32, weak: bool };
 pub const Common = struct { size: u64, alignment: u64 };
@@ -408,6 +408,7 @@ pub fn undefinedSince(in: *const MachOInput, first: usize, out: *std.ArrayList([
 }
 
 /// Where a name resolves: an atom key and an offset in that atom.
+// ast-grep-ignore: public-struct-field-default -- flag: not an import unless told
 pub const Target = struct {
     key: SymbolKey,
     offset: u64,
@@ -584,6 +585,7 @@ fn unsupportedSection(s: macho.section_64) ?[]const u8 {
 }
 
 /// The atoms of the loaded objects, and the link-time values they use.
+// ast-grep-ignore: public-struct-field-default -- record: filled when it is read
 pub const Converted = struct {
     atoms: []const Atom,
     values: []const Elf.Value,
@@ -637,14 +639,18 @@ pub fn convert(in: *MachOInput, ctx: anytype) !Converted {
             .name = name,
             .section = .bss,
             .alignment = .fromByteUnits(std.math.ceilPowerOfTwoAssert(u64, @max(1, common.alignment))),
+            .bytes = &.{},
             .zero_fill = common.size,
+            .targets = &.{},
+            .relocs = &.{},
+            .unwind = .none,
         });
     }
     if (c.image_info) |info| {
         const bytes = try arena.alloc(u8, 8);
         std.mem.writeInt(u32, bytes[0..4], info[0], .little);
         std.mem.writeInt(u32, bytes[4..8], info[1], .little);
-        try atoms.append(arena, .{ .key = .fromName("mobj:objc_imageinfo"), .name = ".__objc_imageinfo", .section = .objc, .alignment = .@"4", .bytes = bytes });
+        try atoms.append(arena, .{ .key = .fromName("mobj:objc_imageinfo"), .name = ".__objc_imageinfo", .section = .objc, .alignment = .@"4", .bytes = bytes, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     }
     // A global absolute definition binds through `lookup`, the Zig
     // code's externs included, which no object relocation goes through,
@@ -752,6 +758,9 @@ fn Converter(comptime Ctx: type) type {
                 .alignment = if (std.mem.eql(u8, name16(&s.sectname), "__eh_frame")) .@"4" else sectionAlignment(s),
                 .bytes = if (kind.isZeroFill()) &.{} else bytes,
                 .zero_fill = if (kind.isZeroFill()) s.size else 0,
+                .targets = &.{},
+                .relocs = &.{},
+                .unwind = .none,
             }, rels.items, 0, s.size);
             for (pieces) |p| {
                 const name = if (literal) "" else c.tlvName(p.key) orelse c.pieceName(index, p.start);
@@ -762,6 +771,9 @@ fn Converter(comptime Ctx: type) type {
                     .alignment = if (literal) sectionAlignment(s) else pieceAlignment(s, p.start),
                     .bytes = if (kind.isZeroFill()) &.{} else bytes[@intCast(p.start)..@intCast(p.end)],
                     .zero_fill = if (kind.isZeroFill()) p.end - p.start else 0,
+                    .targets = &.{},
+                    .relocs = &.{},
+                    .unwind = .none,
                 }, rels.items, p.start, p.end);
             }
         }
@@ -882,7 +894,7 @@ fn Converter(comptime Ctx: type) type {
             // need (see `ElfInput`'s).
             if (std.mem.eql(u8, name, "__dso_handle")) {
                 const key: SymbolKey = .fromName("mobj:__dso_handle");
-                try c.atoms.append(c.in.arena, .{ .key = key, .name = name, .section = .rodata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)) });
+                try c.atoms.append(c.in.arena, .{ .key = key, .name = name, .section = .rodata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
                 return .{ .key = key, .offset = 0 };
             }
             if (try c.ctx.importSym(name, weak)) |key| return .{ .key = key, .offset = 0, .import = true };
@@ -959,7 +971,7 @@ fn Converter(comptime Ctx: type) type {
             const pointer = try arena.dupe(Atom.Reloc, &.{.init(0, .aarch64_abs64, 0, off)});
             const zeros: []const u8 = &@as([8]u8, @splat(0));
             const key: SymbolKey = .fromContents(.rodata, .@"8", zeros, targets, pointer);
-            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .rodata, .alignment = .@"8", .bytes = zeros, .targets = targets, .relocs = pointer });
+            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .rodata, .alignment = .@"8", .bytes = zeros, .zero_fill = 0, .targets = targets, .relocs = pointer, .unwind = .none });
             return key;
         }
 
@@ -1107,7 +1119,7 @@ test "objects and a Darwin archive from upstream's Clang and llvm-ar" {
     // test/link_input/macho_*.c, compiled for aarch64-macos by build.zig's
     // `addMachOInputs`; Archive.zig's tests check the archive itself.
     const lib = @embedFile("macho_input_lib.a");
-    var in: MachOInput = .{ .arena = arena };
+    var in: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
     try in.addObject("main.o", @embedFile("macho_input_main.o"));
     try in.addArchive("lib.a", lib);
     const Ctx = struct {
@@ -1204,7 +1216,7 @@ test "Objective-C sections keep their names, and the image infos merge into one"
     defer arena_state.deinit();
     // test/link_input/macho_objc_{a,b}.m, two root classes compiled by
     // build.zig's `addMachOInputs`.
-    var in: MachOInput = .{ .arena = arena_state.allocator() };
+    var in: MachOInput = .{ .arena = arena_state.allocator(), .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
     try in.addObject("a.o", @embedFile("macho_input_objc_a.o"));
     try in.addObject("b.o", @embedFile("macho_input_objc_b.o"));
     const Ctx = struct {

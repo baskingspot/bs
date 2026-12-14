@@ -7,6 +7,7 @@
 //! is the synchronization point once function bodies run in parallel.
 
 const std = @import("std");
+const print = std.debug.print;
 const frontend = @import("frontend");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -24,7 +25,7 @@ const Replay = @import("Replay.zig");
 const Sema = @import("Sema.zig");
 const Type = @import("Type.zig");
 const diag = @import("diag.zig");
-const print = @import("Ir/print.zig");
+const IrPrint = @import("Ir/print.zig");
 const Incremental = @import("Incremental.zig");
 const cpu_mod = @import("cpu.zig");
 const Linter = @import("lint/Linter.zig");
@@ -40,75 +41,75 @@ fe: *Frontend,
 language: Language,
 ip: InternPool,
 /// Root struct type of each file, `.none` until imported.
-file_root_types: std.ArrayList(InternPool.Index) = .empty,
-namespaces: std.ArrayList(Namespace) = .empty,
+file_root_types: std.ArrayList(InternPool.Index),
+namespaces: std.ArrayList(Namespace),
 /// Dependencies recorded per unit by `Sema.declareDependency`. Nothing
 /// persists them yet; the on-disk cache (milestone 6) will.
-deps: std.array_hash_map.Auto(AnalUnit, []const Dependee) = .empty,
+deps: std.array_hash_map.Auto(AnalUnit, []const Dependee),
 /// For units some of whose `deps` only the comptime evaluator's lowering
 /// read (see "Comptime evaluator" in docs/slop/architecture.md): the indices of
 /// those, ascending. Such an edge counts for invalidation, but the unit
 /// does not resolve its dependee itself. Arena-allocated.
-conditional_deps: std.AutoHashMapUnmanaged(AnalUnit, []const u32) = .empty,
+conditional_deps: std.AutoHashMapUnmanaged(AnalUnit, []const u32),
 /// What each unit whose analysis failed had read before it did, without
 /// conditional dependencies (`recordFailedDeps`): the units a failing
 /// build reaches through it, for `Replay.errorsReached`. Arena-allocated.
-failed_deps: std.AutoHashMapUnmanaged(AnalUnit, []const Dependee) = .empty,
+failed_deps: std.AutoHashMapUnmanaged(AnalUnit, []const Dependee),
 /// Empty dependee maps with their capacity kept, for Sema's per-unit sets
 /// (`Sema.takeDepMap`), so that each of the many units does not grow a
 /// fresh one. Per analysis thread once Sema runs in parallel.
-dep_maps: std.ArrayList(Incremental.DependeeMap) = .empty,
+dep_maps: std.ArrayList(Incremental.DependeeMap),
 /// Recently interned strings by the address of their bytes, for
 /// `Sema.getString` (allocated on first use). Sema-only.
-string_cache: []StringCacheEntry = &.{},
+string_cache: []StringCacheEntry,
 /// The pointer `Sema.navRef` makes to each resolved declaration, which
 /// code takes again and again. Sema-only.
-nav_ptrs: std.AutoHashMapUnmanaged(InternPool.NavIndex, InternPool.Index) = .empty,
+nav_ptrs: std.AutoHashMapUnmanaged(InternPool.NavIndex, InternPool.Index),
 /// The container types each tuple type holds by value, through arrays,
 /// optionals, error unions and tuples, each once, in the order a walk of
 /// its fields first meets them (`Sema.tupleContainers`): a ZON import's
 /// type can be a tuple of thousands of tuples. Sema-only.
-tuple_containers: std.AutoHashMapUnmanaged(InternPool.Index, []const InternPool.Index) = .empty,
+tuple_containers: std.AutoHashMapUnmanaged(InternPool.Index, []const InternPool.Index),
 /// The const pointer `Sema.analyzeRef` makes to each comptime-known value:
 /// code evaluated again and again takes the same values' addresses
 /// (`@typeInfo(T).@"struct".fields`, a method call on a constant).
 /// Sema-only.
-uav_refs: std.AutoHashMapUnmanaged(InternPool.Index, InternPool.Index) = .empty,
+uav_refs: std.AutoHashMapUnmanaged(InternPool.Index, InternPool.Index),
 /// `*const T` for each `T` that `Sema.analyzeRef` took a reference of.
 /// Sema-only.
-ref_ptr_types: std.AutoHashMapUnmanaged(InternPool.Index, InternPool.Index) = .empty,
+ref_ptr_types: std.AutoHashMapUnmanaged(InternPool.Index, InternPool.Index),
 /// Analysis state of runtime function bodies.
-funcs: std.array_hash_map.Auto(InternPool.Index, FuncState) = .empty,
-func_queue: std.ArrayList(InternPool.Index) = .empty,
+funcs: std.array_hash_map.Auto(InternPool.Index, FuncState),
+func_queue: std.ArrayList(InternPool.Index),
 /// Declarations whose address code took (`ensureNavTy`), whose values
 /// `analyzeAll` resolves later, as upstream queues a `nav_val` unit.
-nav_queue: std.ArrayList(InternPool.NavIndex) = .empty,
+nav_queue: std.ArrayList(InternPool.NavIndex),
 /// Structs whose layout this build resolved and that have non-`comptime`
 /// field defaults: their `struct_defaults` units, which `analyzeAll`
 /// analyzes whether or not anything reads a default (`queueDefaults`).
-defaults_queue: std.ArrayList(InternPool.Index) = .empty,
+defaults_queue: std.ArrayList(InternPool.Index),
 /// Nonzero while something is resolved that may be done without (an
 /// inlining decision a replay makes out of order, `Replay`'s
 /// `func_inline`): a dependency loop then ends that instead of being
 /// reported (`error.Speculation`).
-speculating: u32 = 0,
+speculating: u32,
 /// Whether the check of `std.lang.panic`'s handlers is running or found a
 /// bad one (`Sema.checkPanicHandlers`); a good result is memoized.
-panic_handlers: enum { idle, checking, bad } = .idle,
+panic_handlers: enum { idle, checking, bad },
 /// What each unit in progress asked for, innermost last: the edges a
 /// dependency loop's error reports (`Sema.failDepLoop`).
-dep_stack: std.ArrayList(Sema.DepFrame) = .empty,
+dep_stack: std.ArrayList(Sema.DepFrame),
 /// The dependencies a unit's first phase recorded when it ran on its own
 /// (`ensureNavTy`), which the rest of the unit declares first instead of
 /// analyzing the phase again.
-phase_deps: std.AutoHashMapUnmanaged(AnalUnit, PhaseDeps) = .empty,
+phase_deps: std.AutoHashMapUnmanaged(AnalUnit, PhaseDeps),
 /// Which unit queued which function (`queueFuncFrom`), for the on-disk
 /// cache: a unit loaded from it queues them again.
-func_refs: std.array_hash_map.Auto(FuncRef, void) = .empty,
+func_refs: std.array_hash_map.Auto(FuncRef, void),
 /// For each analyzed unit, the first unit that referred to it and where:
 /// the reference trace of its errors.
-referenced_by: std.AutoHashMapUnmanaged(AnalUnit, Reference) = .empty,
-next_func: usize = 0,
+referenced_by: std.AutoHashMapUnmanaged(AnalUnit, Reference),
+next_func: usize,
 /// `BS_SCHED_FUZZ=sema:<seed>`: `analyzeAll` takes its roots and queues
 /// in a random order, and a random item of the declarations, defaults and
 /// functions queued, as parallel analysis would. The cache's records must
@@ -118,127 +119,127 @@ sched_rng: ?std.Random.DefaultPrng = null,
 /// the `func_inline` result hash, and the functions that are not
 /// inlinable but return a slice of an argument's length (`ret_len`). A
 /// function not here is not inlinable and has no `ret_len`.
-inline_results: std.AutoHashMapUnmanaged(InternPool.Index, InlineResult) = .empty,
+inline_results: std.AutoHashMapUnmanaged(InternPool.Index, InlineResult),
 /// The `func_inline` result of a function that is not inlinable is this
 /// `^ 1`: the inlining variant (`Emit.inlineSalt`).
-inline_salt: cache.Hash = 0,
+inline_salt: cache.Hash,
 /// `std.lang.returnError` once Sema has emitted a call to it (`.none`
 /// before): a body whose only kept call is to it still inlines
 /// (`codegen/inline.zig`).
-return_error: InternPool.Index = .none,
+return_error: InternPool.Index,
 /// Function bodies analyzed out of queue order (to resolve an inferred
 /// error set), waiting to be passed to the sink.
-ready_irs: std.ArrayList(Ir) = .empty,
+ready_irs: std.ArrayList(Ir),
 /// `comptime` declarations, analyzed once each.
-comptime_decls: std.array_hash_map.Auto(ComptimeDecl, enum { queued, done }) = .empty,
+comptime_decls: std.array_hash_map.Auto(ComptimeDecl, enum { queued, done }),
 /// Memoized comptime calls, keyed by `Sema.comptimeCallKey`.
-comptime_memo: std.AutoHashMapUnmanaged(InternPool.Hash, Memo) = .empty,
+comptime_memo: std.AutoHashMapUnmanaged(InternPool.Hash, Memo),
 /// The comptime evaluator's state of each function called at comptime,
 /// and of each generic function per specialization (see `Sema.bcCall`).
 /// In memory only, like function IR.
-comptime_bodies: std.AutoHashMapUnmanaged(InternPool.Hash, ComptimeBody) = .empty,
+comptime_bodies: std.AutoHashMapUnmanaged(InternPool.Hash, ComptimeBody),
 /// Comptime loops the evaluator does not take over from the walker (see
 /// `Sema.bcOsr`), by file and the first instruction of the loop body.
-comptime_osr_off: std.AutoHashMapUnmanaged(OsrLoop, void) = .empty,
+comptime_osr_off: std.AutoHashMapUnmanaged(OsrLoop, void),
 /// Whether an aggregate value refers to a comptime allocation, cached for
 /// `Sema.refersToComptimeAlloc`: comptime calls check every argument, and
 /// large tables are passed again and again. A pure function of the value.
-comptime_alloc_refs: std.AutoHashMapUnmanaged(InternPool.Index, bool) = .empty,
+comptime_alloc_refs: std.AutoHashMapUnmanaged(InternPool.Index, bool),
 /// The value of each string literal (`Sema.stringLiteral`), by its bytes,
 /// which point into the interned string with the sentinel. A pure cache:
 /// the walker evaluates the same literals again and again.
-string_literals: std.StringHashMapUnmanaged(InternPool.Index) = .empty,
+string_literals: std.StringHashMapUnmanaged(InternPool.Index),
 /// Walker runs of a function before it is lowered for the comptime
 /// evaluator; 0 turns the evaluator off (`BS_COMPTIME_EVAL`).
-comptime_eval_threshold: u32 = 4,
+comptime_eval_threshold: u32,
 /// `BS_UNIT_TIMING=n`: analysis time per unit, for `printUnitTiming`.
 unit_timing: ?UnitTiming = null,
 /// Errors each function instance returns, for inferred error sets.
 /// Arena-allocated.
-inferred_errors: std.AutoHashMapUnmanaged(InternPool.Index, []const InternPool.String) = .empty,
+inferred_errors: std.AutoHashMapUnmanaged(InternPool.Index, []const InternPool.String),
 /// Function instances whose inferred error set is `anyerror`.
-anyerror_ies: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty,
+anyerror_ies: std.AutoHashMapUnmanaged(InternPool.Index, void),
 /// The largest `@setEvalBranchQuota` of the callers that instantiated each
 /// generic function instance, which its body runs with, as upstream.
 /// Not a recorded dependency: an edit that lowers a caller's quota leaves
 /// a cached instance green (upstream's order dependence, ziglang/zig#22410).
-branch_quotas: std.AutoHashMapUnmanaged(InternPool.Index, u32) = .empty,
-exports: std.ArrayList(Export) = .empty,
+branch_quotas: std.AutoHashMapUnmanaged(InternPool.Index, u32),
+exports: std.ArrayList(Export),
 /// Container-level assembly (`comptime { asm (...); }`), in analysis
 /// order, which Emit assembles into the module's code
 /// (src/codegen/global_asm.zig).
-global_asm: std.ArrayList(GlobalAsm) = .empty,
+global_asm: std.ArrayList(GlobalAsm),
 /// Files read by `@embedFile`, each once; `Dependee.embed_file` indexes it.
-embed_files: std.array_hash_map.String(EmbedFile) = .empty,
+embed_files: std.array_hash_map.String(EmbedFile),
 /// Zig 0.16's `@cImport`: translates C source for a module's C flags
 /// (main sets it, to `TranslateC.cImport`); null where nothing can.
 c_importer: ?CImporter = null,
 /// The translations this build's `@cImport`s made, each directory once
 /// (`Dependee.c_import` indexes it), with those an edit build made again
 /// before analysis (`Replay.create`).
-c_imports: std.ArrayList(CImport) = .empty,
+c_imports: std.ArrayList(CImport),
 /// translate-c's errors (ErrorBundle message bodies) of the failed
 /// `@cImport`s, reported after Sema's, as upstream's.
-c_import_errors: std.ArrayList([]const u8) = .empty,
+c_import_errors: std.ArrayList([]const u8),
 /// compiler_rt functions that CodeGen calls and the functions and
 /// variables the link resolves names to, by the stable key of their
 /// declaration; `analyzeAll` resolves each to its declaration (`.none`
 /// until then) and queues a function's body.
-rt_helpers: std.array_hash_map.String(InternPool.NavIndex) = .empty,
+rt_helpers: std.array_hash_map.String(InternPool.NavIndex),
 /// `bs test`: collect the main module's tests into `builtin.test_functions`.
-is_test: bool = false,
+is_test: bool,
 /// `-fsingle-threaded`: `threadlocal` variables are ordinary globals, as
 /// upstream (std's start code sets up no thread pointer then).
-single_threaded: bool = false,
+single_threaded: bool,
 /// `builtin.zig_backend`: the backend upstream would compile with
 /// (`main.Options.zigBackend`), whose rules Sema follows where upstream's
 /// backends differ (tail calls).
-backend: std.lang.CompilerBackend = .stage2_x86_64,
+backend: std.lang.CompilerBackend,
 /// `-mcpu`: the CPU code is generated for, whose features say which vector
 /// operations the backend lowers natively (`codegen/vector.zig`).
-cpu: std.Target.Cpu = cpu_mod.baseline,
+cpu: std.Target.Cpu,
 /// `-lc`: `extern "c"` declarations may be used (`Sema.checkExternLibName`).
-link_libc: bool = false,
+link_libc: bool,
 /// `-lc++`: `extern "c++"` and `extern "unwind"` declarations may be used.
-link_libcpp: bool = false,
+link_libcpp: bool,
 /// `bs test --test-filter`: keep only named tests whose fqn contains one.
-test_filters: []const []const u8 = &.{},
+test_filters: []const []const u8,
 /// Test declarations to run, in discovery order.
-test_functions: std.ArrayList(InternPool.NavIndex) = .empty,
-errors: std.ArrayList(ErrorMsg) = .empty,
+test_functions: std.ArrayList(InternPool.NavIndex),
+errors: std.ArrayList(ErrorMsg),
 /// `@compileLog` lines in analysis order (`Sema.zirCompileLog`). Like an
 /// error, any fails the build.
-compile_logs: std.ArrayList(CompileLog) = .empty,
+compile_logs: std.ArrayList(CompileLog),
 /// The files the project's lint config covers, a bit per file index;
 /// empty with lint off. Sema checks the ziglint rules it answers in code
 /// from these files (docs/slop/ziglint-in-bs.md).
-lint_covered: std.bit_set.Dynamic = .{},
+lint_covered: std.bit_set.Dynamic,
 /// Those rules' findings, in analysis order, possibly repeated (an
 /// instance of a generic function finds what another did). Like an error,
 /// any fails the build, after analysis.
-lint_findings: std.ArrayList(LintFinding) = .empty,
+lint_findings: std.ArrayList(LintFinding),
 /// The deprecated declarations of each file Z011 looked one up in
 /// (`deprecation`), in `deprecations_arena`, under `deprecations_mutex`:
 /// the cache's record reads them on every core.
-deprecations: std.AutoHashMapUnmanaged(u32, []const Linter.Deprecation) = .empty,
+deprecations: std.AutoHashMapUnmanaged(u32, []const Linter.Deprecation),
 deprecations_arena: std.heap.ArenaAllocator,
-deprecations_mutex: Io.Mutex = .init,
+deprecations_mutex: Io.Mutex,
 /// Which units' analysis evaluated a container declaration or `@import`
 /// whose namespace has `effects` (`Sema.createContainerType`). The cache
 /// makes an edit build analyze such a unit again rather than load it,
 /// unless loading it makes the type anyway (see `Incremental.record`).
-effect_uses: std.array_hash_map.Auto(EffectUse, void) = .empty,
+effect_uses: std.array_hash_map.Auto(EffectUse, void),
 /// Each unit's candidate names for the types it made (`offerName`),
 /// including those a memo hit made again, for the cache: an edit build
 /// offers the loaded units' candidates again (docs/slop/architecture.md, "Type
 /// names"). The value is the template, in `arena`.
-name_offers: std.array_hash_map.Auto(NameOffer, InternPool.Template) = .empty,
+name_offers: std.array_hash_map.Auto(NameOffer, InternPool.Template),
 /// Which types' names each unit's analysis rendered into a value
 /// (`@typeName`), for the cache, which must analyze such a unit again if a
 /// name it read changed.
-name_reads: std.array_hash_map.Auto(NameRead, void) = .empty,
+name_reads: std.array_hash_map.Auto(NameRead, void),
 /// Whether a name that analysis read changed afterwards (`offerName`).
-name_read_changed: bool = false,
+name_read_changed: bool,
 /// In a build redone because one did, the final names of the first
 /// attempt, by type stable hash; types get them as `TypeName.pinned`.
 name_pins: ?*const NamePins = null,
@@ -258,6 +259,7 @@ pub const NameOffer = struct { unit: AnalUnit, ty: InternPool.Index, creator: In
 pub const NameRead = struct { unit: AnalUnit, ty: InternPool.Index };
 pub const NamePins = std.AutoHashMapUnmanaged(InternPool.Hash, []const u8);
 
+// ast-grep-ignore: public-struct-field-default -- record: what its declaration says
 pub const Export = struct {
     target: union(enum) {
         nav: InternPool.NavIndex,
@@ -311,6 +313,7 @@ pub const Reference = struct { from: AnalUnit, file: u32, src: Sema.Src };
 /// A memoized comptime call's result, with the dependencies the call
 /// declared, which a unit that reuses the result declares too.
 /// Arena-allocated.
+// ast-grep-ignore: public-struct-field-default -- record: no names until the callee names
 pub const Memo = struct {
     result: InternPool.Index,
     deps: []const MemoDep,
@@ -386,6 +389,7 @@ pub const Bytecode = struct {
 pub const OsrLoop = struct { file: u32, inst: u32 };
 
 /// An integer type of 1 to 64 bits, for the evaluator's unboxed integers.
+// ast-grep-ignore: public-struct-field-default -- record: type and width set when made
 pub const BcInt = struct {
     ty: InternPool.Index = .none,
     bits: u8 = 0,
@@ -491,6 +495,7 @@ pub const EmbedFile = struct {
     bytes: []const u8,
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: declarations appended as resolved
 pub const Namespace = struct {
     file: u32,
     /// The nearest lexically enclosing namespace that is not inside a
@@ -531,6 +536,7 @@ pub const Namespace = struct {
     pub const none = std.math.maxInt(u32);
 };
 
+// ast-grep-ignore: public-struct-field-default -- diagnostic: the site fills what it has
 pub const ErrorMsg = struct {
     file: u32,
     span: Ast.Span,
@@ -559,6 +565,7 @@ pub const ErrorMsg = struct {
     /// `count` repeats of the same note in a row (a recursive call's
     /// frames) render once, as upstream. `call` marks a call-site frame of
     /// the comptime or inline call chain.
+    // ast-grep-ignore: public-struct-field-default -- diagnostic: the site fills what it has
     pub const Note = struct { file: u32, span: Ast.Span, msg: []const u8, count: u32 = 1, call: ?diag.CallKind = null, decl: bool = false, embed: bool = false, no_loc: bool = false };
 };
 
@@ -591,6 +598,66 @@ pub fn init(gpa: Allocator, io: Io, fe: *Frontend) !Zcu {
         .ip = try .init(gpa, io, 1),
         .arena = .init(gpa),
         .deprecations_arena = .init(gpa),
+        .file_root_types = .empty,
+        .namespaces = .empty,
+        .deps = .empty,
+        .conditional_deps = .empty,
+        .failed_deps = .empty,
+        .dep_maps = .empty,
+        .string_cache = &.{},
+        .nav_ptrs = .empty,
+        .tuple_containers = .empty,
+        .uav_refs = .empty,
+        .ref_ptr_types = .empty,
+        .funcs = .empty,
+        .func_queue = .empty,
+        .nav_queue = .empty,
+        .defaults_queue = .empty,
+        .speculating = 0,
+        .panic_handlers = .idle,
+        .dep_stack = .empty,
+        .phase_deps = .empty,
+        .func_refs = .empty,
+        .referenced_by = .empty,
+        .next_func = 0,
+        .inline_results = .empty,
+        .inline_salt = 0,
+        .return_error = .none,
+        .ready_irs = .empty,
+        .comptime_decls = .empty,
+        .comptime_memo = .empty,
+        .comptime_bodies = .empty,
+        .comptime_osr_off = .empty,
+        .comptime_alloc_refs = .empty,
+        .string_literals = .empty,
+        .comptime_eval_threshold = 4,
+        .inferred_errors = .empty,
+        .anyerror_ies = .empty,
+        .branch_quotas = .empty,
+        .exports = .empty,
+        .global_asm = .empty,
+        .embed_files = .empty,
+        .c_imports = .empty,
+        .c_import_errors = .empty,
+        .rt_helpers = .empty,
+        .is_test = false,
+        .single_threaded = false,
+        .backend = .stage2_x86_64,
+        .cpu = cpu_mod.baseline,
+        .link_libc = false,
+        .link_libcpp = false,
+        .test_filters = &.{},
+        .test_functions = .empty,
+        .errors = .empty,
+        .compile_logs = .empty,
+        .lint_covered = .{},
+        .lint_findings = .empty,
+        .deprecations = .empty,
+        .deprecations_mutex = .init,
+        .effect_uses = .empty,
+        .name_offers = .empty,
+        .name_reads = .empty,
+        .name_read_changed = false,
     };
     errdefer zcu.deinit();
     try zcu.file_root_types.appendNTimes(gpa, .none, fe.files.items.len);
@@ -948,7 +1015,7 @@ fn argumentOrigin(zcu: *const Zcu, arena: Allocator, paths: diag.Paths, e: Error
             count += 1;
         } else if (ip.keyAs(.tuple_type, p)) |t| for (t.types, 0..) |ft, j| {
             if (ip.keyTag(ft) != .error_union_type and ip.keyTag(ft) != .opt_type) continue;
-            const quoted = try arena.print("'{s}'", .{try print.typeAlloc(ip, ft, arena)});
+            const quoted = try arena.print("'{s}'", .{try IrPrint.typeAlloc(ip, ft, arena)});
             if (std.mem.find(u8, e.msg, quoted) == null) continue;
             found = .{ .param = i, .field = j, .ty = ft };
             count += 1;
@@ -1059,7 +1126,7 @@ fn unitName(zcu: *const Zcu, arena: Allocator, unit: AnalUnit) ![]const u8 {
     return switch (unit) {
         .nav_val => |nav| ip.stringSlice(ip.getNav(nav).name),
         .func => |func| ip.stringSlice(ip.getNav(ip.keyPayload(.func, func).owner_nav).name),
-        .type_layout, .struct_defaults => |ty| if (ip.containerType(ty) == null) "type" else try print.typeAlloc(ip, ty, arena),
+        .type_layout, .struct_defaults => |ty| if (ip.containerType(ty) == null) "type" else try IrPrint.typeAlloc(ip, ty, arena),
         .comptime_decl => "comptime",
     };
 }
@@ -1206,7 +1273,7 @@ pub fn createContainerType(
         if (d.kind != .unnamed_test and zcu.test_filters.len > 0) {
             var aw: Io.Writer.Allocating = .init(zcu.gpa);
             defer aw.deinit();
-            print.writeNavName(ip, nav, &aw.writer, .read) catch return error.OutOfMemory;
+            IrPrint.writeNavName(ip, nav, &aw.writer, .read) catch return error.OutOfMemory;
             const decl_fqn = aw.written();
             for (zcu.test_filters) |filter| {
                 if (std.mem.find(u8, decl_fqn, filter) != null) break;
@@ -1332,7 +1399,7 @@ pub fn offerName(zcu: *Zcu, ty: InternPool.Index, name: NameCandidate) !void {
 fn nameAlloc(ip: *const InternPool, ty: InternPool.Index, gpa: Allocator) ![]u8 {
     var aw: Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
-    print.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
+    IrPrint.writeTypeName(ip, ty, &aw.writer, .render) catch return error.OutOfMemory;
     return aw.toOwnedSlice();
 }
 
@@ -1359,7 +1426,7 @@ pub fn finalizeNames(zcu: *Zcu, pin_arena: Allocator) !?*const NamePins {
     for (0..ip.locals.len) |local| for (ip.localNames(local)) |name| {
         if (name.ty == .none) continue;
         aw.clearRetainingCapacity();
-        print.writeTypeName(ip, name.ty, &aw.writer, .render) catch return error.OutOfMemory;
+        IrPrint.writeTypeName(ip, name.ty, &aw.writer, .render) catch return error.OutOfMemory;
         try pins.put(pin_arena, ip.stableHash(name.ty), try pin_arena.dupe(u8, aw.written()));
     };
     return pins;
@@ -1453,6 +1520,7 @@ pub fn unitKey(zcu: *Zcu, unit: AnalUnit, w: *Io.Writer) !void {
     }
 }
 
+// ast-grep-ignore: public-struct-field-default -- counters: only with BS_UNIT_TIMING
 pub const UnitTiming = struct {
     /// How many units `printUnitTiming` prints.
     top: u32,
@@ -1494,15 +1562,15 @@ pub fn printUnitTiming(zcu: *Zcu) void {
         k[0] += 1;
         k[1] += v;
     }
-    std.debug.print("unit timing: {d} units, {d:.1} ms", .{ t.ns.count(), @as(f64, @floatFromInt(total)) / 1e6 });
+    print("unit timing: {d} units, {d:.1} ms", .{ t.ns.count(), @as(f64, @floatFromInt(total)) / 1e6 });
     var it = by_kind.iterator();
-    while (it.next()) |k| std.debug.print("; {s} {d}: {d:.1} ms", .{ @tagName(k.key), k.value[0], @as(f64, @floatFromInt(k.value[1])) / 1e6 });
-    std.debug.print("\n", .{});
+    while (it.next()) |k| print("; {s} {d}: {d:.1} ms", .{ @tagName(k.key), k.value[0], @as(f64, @floatFromInt(k.value[1])) / 1e6 });
+    print("\n", .{});
     for (t.ns.keys()[0..@min(t.top, t.ns.count())], t.ns.values()[0..@min(t.top, t.ns.count())]) |unit, ns| {
         var buf: [256]u8 = undefined;
         var w: Io.Writer = .fixed(&buf);
         zcu.unitKey(unit, &w) catch {}; // ziglint-ignore: Z026 -- only names a unit in a message
-        std.debug.print("{d:>9.2} ms  {s} {s}\n", .{ @as(f64, @floatFromInt(ns)) / 1e6, @tagName(unit), w.buffered() });
+        print("{d:>9.2} ms  {s} {s}\n", .{ @as(f64, @floatFromInt(ns)) / 1e6, @tagName(unit), w.buffered() });
     }
 }
 
@@ -1732,6 +1800,7 @@ fn isCoercedFunc(zcu: *Zcu, decl_val: InternPool.Index, item: InternPool.Func) b
     return d.comptime_bits & ~s.comptime_bits == 0;
 }
 
+// ast-grep-ignore: public-struct-field-default -- record: no return length when not inlined
 pub const InlineResult = struct {
     /// `not_inlinable` for a function here only for its `ret_len`.
     size: u32,

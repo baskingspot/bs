@@ -21,6 +21,7 @@ const Ssa = @import("Ssa.zig");
 const max_body = 64;
 
 /// Arrays kept from one function to the next on a worker.
+// ast-grep-ignore: public-struct-field-default -- scratch: filled by the pass
 pub const Scratch = struct {
     /// The instructions in bodies, in walk order (a block before its body).
     order: std.ArrayList(Inst.Index) = .empty,

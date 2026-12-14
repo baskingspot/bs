@@ -17,6 +17,7 @@
 //! `static_len` is also an InternPool index.
 
 const std = @import("std");
+const testing = std.testing;
 const frontend = @import("frontend");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -30,7 +31,7 @@ const InternPool = @This();
 gpa: Allocator,
 io: Io,
 /// The compilation's target, for the layout queries that differ (`Type`).
-target: Target = .x86_64_linux,
+target: Target,
 locals: []Local,
 shards: []Shard,
 /// Number of bits of an index that select the owning thread.
@@ -41,16 +42,16 @@ tid_shift: u5,
 local_mask: u32,
 /// Global error set: error name to error value. Error values are an
 /// in-memory detail; Atoms refer to errors by name (see docs/slop/architecture.md).
-errors_mutex: Io.Mutex = .init,
-error_names: std.ArrayList(String) = .empty,
-error_map: std.AutoHashMapUnmanaged(String, u32) = .empty,
+errors_mutex: Io.Mutex,
+error_names: std.ArrayList(String),
+error_map: std.AutoHashMapUnmanaged(String, u32),
 /// Stable hash to non-static item, for `indexOfHash` only: built on its
 /// first call and extended with the items added since (`Local.by_hash_len`).
 /// The dedup maps are keyed by `lookupHash`, which no stable hash can probe.
-by_hash_mutex: Io.Mutex = .init,
-by_hash: std.AutoHashMapUnmanaged(Hash, Index) = .empty,
+by_hash_mutex: Io.Mutex,
+by_hash: std.AutoHashMapUnmanaged(Hash, Index),
 /// Source of unique ids for comptime allocations.
-next_comptime_alloc: std.atomic.Value(u32) = .init(0),
+next_comptime_alloc: std.atomic.Value(u32),
 /// Stable hashes of the static items, derived from their index alone. Static
 /// keys refer to static items interned after them (the slice types refer to
 /// `.zero_u8`), so content hashes would read hashes that don't exist yet.
@@ -273,6 +274,7 @@ pub const NameIndex = enum(u32) { none = std.math.maxInt(u32), _ };
 /// the candidate of the least creator (docs/slop/architecture.md, "Type
 /// names"), so it can change while analysis runs: read it through
 /// `print.zig`'s renderers, on the Sema thread or after analysis.
+// ast-grep-ignore: public-struct-field-default -- record: no pin and no reader yet
 pub const TypeName = struct {
     /// The type it names; `.none` while the type is being interned.
     ty: Index = .none,
@@ -288,6 +290,7 @@ pub const TypeName = struct {
 
 /// A name with holes where other types' names go, rendered when read, so
 /// that renaming a type renames the types and declarations named after it.
+// ast-grep-ignore: public-struct-field-default -- record: no holes is the whole string
 pub const Template = struct {
     bytes: []const u8,
     holes: []const Hole = &.{},
@@ -302,6 +305,7 @@ pub const Template = struct {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: resolved type and status later
 pub const Nav = struct {
     /// Simple name of the declaration.
     name: String,
@@ -339,6 +343,7 @@ pub const Nav = struct {
 /// The fields and layout of a declared container type (struct, enum, union,
 /// or opaque). Owned by the type's `type_layout` analysis unit; read by
 /// others only after it resolves.
+// ast-grep-ignore: public-struct-field-default -- record: fields lowered as it resolves
 pub const ContainerInfo = struct {
     namespace: u32,
     layout: std.lang.Type.ContainerLayout,
@@ -463,6 +468,7 @@ pub const CallingConvention = enum(u8) {
     aarch64_preserve_none,
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: built once for the pointer kind
 pub const PtrType = struct {
     child: Index,
     sentinel: Index = .none,
@@ -495,6 +501,7 @@ pub const PtrType = struct {
     };
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: no sentinel unless declared
 pub const ArrayType = struct {
     len: u64,
     child: Index,
@@ -525,6 +532,7 @@ pub const ContainerType = struct {
 /// A tuple, or the type of an anonymous struct literal (`.{ .a = x }`),
 /// which upstream makes a struct type equal by its fields and literal.
 /// Both share layout and comptime fields, so they share this key.
+// ast-grep-ignore: public-struct-field-default -- record: unnamed is the positional one
 pub const TupleType = struct {
     types: []const Index,
     /// `.none` for runtime fields, else the comptime field value.
@@ -537,6 +545,7 @@ pub const TupleType = struct {
     name: NameIndex = .none,
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: built once for the signature
 pub const FuncType = struct {
     param_types: []const Index,
     return_type: Index,
@@ -599,6 +608,7 @@ pub const Float = struct {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: offset zero is the named one
 pub const Ptr = struct {
     ty: Index,
     base: BaseAddr,
@@ -638,6 +648,7 @@ pub const Aggregate = struct {
     };
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: no generic owner is the plain one
 pub const Func = struct {
     owner_nav: NavIndex,
     ty: Index,
@@ -950,6 +961,13 @@ pub fn init(gpa: Allocator, io: Io, thread_count: u32) !InternPool {
         .tid_width = tid_width,
         .tid_shift = 31 - tid_width,
         .local_mask = (@as(u32, 1) << (31 - tid_width)) - 1,
+        .target = .x86_64_linux,
+        .errors_mutex = .init,
+        .error_names = .empty,
+        .error_map = .empty,
+        .by_hash_mutex = .init,
+        .by_hash = .empty,
+        .next_comptime_alloc = .init(0),
     };
     for (ip.locals) |*l| l.* = .{ .arena = .init(gpa) };
     for (ip.shards) |*s| s.* = .{};
@@ -1677,6 +1695,7 @@ pub fn stableHash(ip: *const InternPool, index: Index) Hash {
 /// appended to a small buffer that is hashed in one call (chained for long
 /// inputs): per-field streaming updates cost more than the hash itself for
 /// typical keys.
+// ast-grep-ignore: public-struct-field-default -- hasher state: init clears, int feeds
 pub const Hasher = struct {
     buf: [buf_len]u8 = undefined,
     len: usize = 0,
@@ -2513,48 +2532,48 @@ comptime {
 }
 
 test "static items match their indices and deduplicate" {
-    var ip: InternPool = try .init(std.testing.allocator, std.testing.io, 1);
+    var ip: InternPool = try .init(testing.allocator, testing.io, 1);
     defer ip.deinit();
-    try std.testing.expectEqual(Index.u8_type, try ip.get(.main, .{ .int_type = .{ .signedness = .unsigned, .bits = 8 } }));
-    try std.testing.expectEqual(Index.slice_const_u8_type, try ip.get(.main, .{ .ptr_type = .{
+    try testing.expectEqual(Index.u8_type, try ip.get(.main, .{ .int_type = .{ .signedness = .unsigned, .bits = 8 } }));
+    try testing.expectEqual(Index.slice_const_u8_type, try ip.get(.main, .{ .ptr_type = .{
         .child = .u8_type,
         .flags = .{ .size = .slice, .is_const = true },
     } }));
-    try std.testing.expectEqual(Index.one_usize, try ip.getInt(.main, .usize_type, @as(u64, 1)));
-    try std.testing.expectEqual(Index.negative_one, try ip.getInt(.main, .comptime_int_type, @as(i64, -1)));
+    try testing.expectEqual(Index.one_usize, try ip.getInt(.main, .usize_type, @as(u64, 1)));
+    try testing.expectEqual(Index.negative_one, try ip.getInt(.main, .comptime_int_type, @as(i64, -1)));
     const arr = try ip.get(.main, .{ .array_type = .{ .len = 3, .child = .u8_type } });
-    try std.testing.expectEqual(arr, try ip.get(.main, .{ .array_type = .{ .len = 3, .child = .u8_type } }));
-    try std.testing.expect(arr != try ip.get(.main, .{ .array_type = .{ .len = 4, .child = .u8_type } }));
-    try std.testing.expectEqual(Index.type_type, ip.typeOf(arr));
+    try testing.expectEqual(arr, try ip.get(.main, .{ .array_type = .{ .len = 3, .child = .u8_type } }));
+    try testing.expect(arr != try ip.get(.main, .{ .array_type = .{ .len = 4, .child = .u8_type } }));
+    try testing.expectEqual(Index.type_type, ip.typeOf(arr));
 }
 
 test "floats are interned by their exact bits" {
-    var ip: InternPool = try .init(std.testing.allocator, std.testing.io, 1);
+    var ip: InternPool = try .init(testing.allocator, testing.io, 1);
     defer ip.deinit();
     const pz = try ip.getFloat(.main, .f64_type, @as(f64, 0.0));
     const nz = try ip.getFloat(.main, .f64_type, @as(f64, -0.0));
-    try std.testing.expect(pz != nz);
-    try std.testing.expect(ip.stableHash(pz) != ip.stableHash(nz));
-    try std.testing.expectEqual(pz, try ip.getFloat(.main, .f64_type, @as(f32, 0.0)));
+    try testing.expect(pz != nz);
+    try testing.expect(ip.stableHash(pz) != ip.stableHash(nz));
+    try testing.expectEqual(pz, try ip.getFloat(.main, .f64_type, @as(f32, 0.0)));
     const nan = try ip.getFloat(.main, .f32_type, std.math.nan(f32));
-    try std.testing.expectEqual(nan, try ip.getFloat(.main, .f32_type, std.math.nan(f64)));
+    try testing.expectEqual(nan, try ip.getFloat(.main, .f32_type, std.math.nan(f64)));
     // The same number in another type is another value.
-    try std.testing.expect(pz != try ip.getFloat(.main, .comptime_float_type, @as(f64, 0.0)));
+    try testing.expect(pz != try ip.getFloat(.main, .comptime_float_type, @as(f64, 0.0)));
     inline for (.{ .{ Index.f16_type, f16 }, .{ Index.f80_type, f80 }, .{ Index.f128_type, f128 } }) |p| {
         const v = try ip.getFloat(.main, p[0], @as(p[1], -1.5));
-        try std.testing.expectEqual(@as(f128, -1.5), ip.keyPayload(.float, v).toF128());
-        try std.testing.expectEqual(p[0], ip.typeOf(v));
+        try testing.expectEqual(@as(f128, -1.5), ip.keyPayload(.float, v).toF128());
+        try testing.expectEqual(p[0], ip.typeOf(v));
     }
     const third: f80 = 1.0 / 3.0;
     const v80 = try ip.getFloat(.main, .f80_type, third);
-    try std.testing.expectEqual(@as(u80, @bitCast(third)), @as(u80, @truncate(ip.keyPayload(.float, v80).bits())));
+    try testing.expectEqual(@as(u80, @bitCast(third)), @as(u80, @truncate(ip.keyPayload(.float, v80).bits())));
 }
 
 test "stable hashes do not depend on interning order or thread" {
-    const gpa = std.testing.allocator;
-    var a: InternPool = try .init(gpa, std.testing.io, 1);
+    const gpa = testing.allocator;
+    var a: InternPool = try .init(gpa, testing.io, 1);
     defer a.deinit();
-    var b: InternPool = try .init(gpa, std.testing.io, 4);
+    var b: InternPool = try .init(gpa, testing.io, 4);
     defer b.deinit();
     // Intern unrelated items first in one pool so indices differ.
     _ = try b.get(.main, .{ .array_type = .{ .len = 99, .child = .i64_type } });
@@ -2564,9 +2583,9 @@ test "stable hashes do not depend on interning order or thread" {
     const xa = try a.get(.main, .{ .array_type = .{ .len = 2, .child = pa } });
     const pb = try b.get(@fromBackingInt(3), .{ .ptr_type = .{ .child = .u32_type, .flags = .{ .size = .many } } });
     const xb = try b.get(@fromBackingInt(1), .{ .array_type = .{ .len = 2, .child = pb } });
-    try std.testing.expect(@backingInt(xa) != @backingInt(xb));
-    try std.testing.expectEqual(a.stableHash(xa), b.stableHash(xb));
+    try testing.expect(@backingInt(xa) != @backingInt(xb));
+    try testing.expectEqual(a.stableHash(xa), b.stableHash(xb));
     // Readers on any thread see the item interned by another.
-    try std.testing.expectEqual(pb, b.keyPayload(.array_type, xb).child);
-    try std.testing.expectEqual(xb, try b.get(.main, .{ .array_type = .{ .len = 2, .child = pb } }));
+    try testing.expectEqual(pb, b.keyPayload(.array_type, xb).child);
+    try testing.expectEqual(xb, try b.get(.main, .{ .array_type = .{ .len = 2, .child = pb } }));
 }

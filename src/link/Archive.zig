@@ -15,6 +15,7 @@
 //! and Darwin's, with BSD `#1/<n>` long names and a `__.SYMDEF` index.
 
 const std = @import("std");
+const testing = std.testing;
 const Io = std.Io;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
@@ -373,7 +374,7 @@ pub const Reader = struct {
 };
 
 test Reader {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -397,15 +398,15 @@ test Reader {
     std.mem.writeInt(u32, b.items[8 + 60 + 8 ..][0..4], m1, .big);
 
     const r: Reader = try .init(arena, b.items);
-    try std.testing.expectEqual(2, r.symbols.len);
-    try std.testing.expectEqualStrings("bar", r.symbols[1].name);
+    try testing.expectEqual(2, r.symbols.len);
+    try testing.expectEqualStrings("bar", r.symbols[1].name);
     const a = try r.member(r.symbols[0].member);
-    try std.testing.expectEqualStrings("a_rather_long_member.o", a.name);
-    try std.testing.expectEqualStrings("abc", a.bytes);
+    try testing.expectEqualStrings("a_rather_long_member.o", a.name);
+    try testing.expectEqualStrings("abc", a.bytes);
     const s = try r.member(r.symbols[1].member);
-    try std.testing.expectEqualStrings("s.o", s.name);
-    try std.testing.expectEqualStrings("xy", s.bytes);
-    try std.testing.expectError(error.ThinArchive, Reader.init(arena, "!<thin>\n"));
+    try testing.expectEqualStrings("s.o", s.name);
+    try testing.expectEqualStrings("xy", s.bytes);
+    try testing.expectError(error.ThinArchive, Reader.init(arena, "!<thin>\n"));
 
     // Darwin's, as `zig ar` writes it for macOS: BSD names and a
     // little-endian ranlib table.
@@ -425,18 +426,18 @@ test Reader {
     std.mem.writeInt(u32, d.items[table_at + 8 ..][0..4], d0, .little);
     std.mem.writeInt(u32, d.items[table_at + 16 ..][0..4], d1, .little);
     const dr: Reader = try .init(arena, d.items);
-    try std.testing.expectEqual(2, dr.symbols.len);
-    try std.testing.expectEqualStrings("_g", dr.symbols[1].name);
+    try testing.expectEqual(2, dr.symbols.len);
+    try testing.expectEqualStrings("_g", dr.symbols[1].name);
     const da = try dr.member(dr.symbols[0].member);
-    try std.testing.expectEqualStrings("a_long_member_name.o", da.name);
-    try std.testing.expectEqualStrings("ab\n", da.bytes);
+    try testing.expectEqualStrings("a_long_member_name.o", da.name);
+    try testing.expectEqualStrings("ab\n", da.bytes);
     const db = try dr.member(dr.symbols[1].member);
-    try std.testing.expectEqualStrings("b.o", db.name);
-    try std.testing.expectEqualStrings("xy", db.bytes);
+    try testing.expectEqualStrings("b.o", db.name);
+    try testing.expectEqualStrings("xy", db.bytes);
 }
 
 test "Darwin archive from upstream's llvm-ar" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // test/link_input/macho_member.c and macho_other.c for aarch64-macos,
@@ -444,11 +445,11 @@ test "Darwin archive from upstream's llvm-ar" {
     // `addMachOInputs`): a `#1/12` `__.SYMDEF` table and a `#1/36` name.
     const lib = @embedFile("macho_input_lib.a");
     const ar: Reader = try .init(arena, lib);
-    try std.testing.expectEqual(3, ar.symbols.len);
+    try testing.expectEqual(3, ar.symbols.len);
     for (ar.symbols, [_][]const u8{ "_first", "_second", "_unpulled" }, [_][]const u8{ "macho_input_long_member_name.o", "macho_input_long_member_name.o", "other.o" }) |sym, name, member| {
-        try std.testing.expectEqualStrings(name, sym.name);
+        try testing.expectEqualStrings(name, sym.name);
         const m = try ar.member(sym.member);
-        try std.testing.expectEqualStrings(member, m.name);
-        try std.testing.expectEqual(std.macho.MH_MAGIC_64, std.mem.readInt(u32, m.bytes[0..4], .little));
+        try testing.expectEqualStrings(member, m.name);
+        try testing.expectEqual(std.macho.MH_MAGIC_64, std.mem.readInt(u32, m.bytes[0..4], .little));
     }
 }

@@ -54,6 +54,7 @@ pub const Site = struct {
     column: u32,
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: what the scan finds
 pub const Scan = struct {
     /// Instructions with code outside cold bodies (those ending in
     /// `unreach` or `trap`: safety checks, `unreachable`) and error
@@ -417,6 +418,7 @@ pub fn splice(gpa: Allocator, ir: *Ir, splices: []const Splice) Allocator.Error!
 /// Copies a callee's instructions to `base +` their index in the caller
 /// (splicing), or a body of a function into the same function, each
 /// instruction to its index in `map` (`unroll.zig`).
+// ast-grep-ignore: public-struct-field-default -- record: the call's, absent for a copy
 pub const Copier = struct {
     gpa: Allocator,
     from: *const Ir,

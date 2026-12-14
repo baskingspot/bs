@@ -12,6 +12,7 @@
 //! lock guards the lists: large blocks are rare next to small ones.
 
 const std = @import("std");
+const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 
@@ -20,15 +21,20 @@ const BlockCache = @This();
 child: Allocator,
 /// Bytes the lists may hold.
 cap: usize,
-cached: usize = 0,
-mutex: std.atomic.Mutex = .unlocked,
+cached: usize,
+mutex: std.atomic.Mutex,
 /// Per class, the first free block; each holds the next one's address in
 /// its first word.
-heads: [class_count]usize = @splat(0),
+heads: [class_count]usize,
 
 /// The smallest block kept: SmpAllocator's slab size.
 const min_class = 16;
 const class_count = (@bitSizeOf(usize) - min_class) * 4;
+
+/// A cache over child that holds at most cap bytes of freed blocks.
+pub fn init(child: Allocator, cap: usize) BlockCache {
+    return .{ .child = child, .cap = cap, .cached = 0, .mutex = .unlocked, .heads = @splat(0) };
+}
 
 pub fn allocator(c: *BlockCache) Allocator {
     return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -121,46 +127,46 @@ fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) vo
 }
 
 test "size classes" {
-    try std.testing.expectEqual(null, classOf((64 << 10) - 1));
+    try testing.expectEqual(null, classOf((64 << 10) - 1));
     // Each class's size is its upper bound.
     for ([_]usize{ 64 << 10, 70 << 10, 80 << 10, 81 << 10, 127 << 10, 128 << 10, 129 << 10, 3 << 20, (3 << 20) + 1 }, [_]usize{ 64 << 10, 80 << 10, 80 << 10, 96 << 10, 128 << 10, 128 << 10, 160 << 10, 3 << 20, 7 << 19 }) |len, size| {
-        try std.testing.expectEqual(size, classSize(classOf(len).?));
+        try testing.expectEqual(size, classSize(classOf(len).?));
     }
 }
 
 test "reuses large blocks within its cap" {
-    var c: BlockCache = .{ .child = std.heap.page_allocator, .cap = 3 << 17 };
+    var c: BlockCache = .init(std.heap.page_allocator, 3 << 17);
     defer c.deinit();
     const a = c.allocator();
     // Small blocks go to the child.
     const small = try a.alloc(u8, 100);
     a.free(small);
-    try std.testing.expectEqual(0, c.cached);
+    try testing.expectEqual(0, c.cached);
     // A block of 70 KiB is in the 80 KiB class: it grows within it in
     // place, and a freed one serves the next request of its class.
     var big = try a.alloc(u8, 70 << 10);
-    try std.testing.expect(a.resize(big, 78 << 10));
+    try testing.expect(a.resize(big, 78 << 10));
     big = big.ptr[0 .. 78 << 10];
-    try std.testing.expect(!a.resize(big, 81 << 10));
-    try std.testing.expect(!a.resize(big, 1000));
+    try testing.expect(!a.resize(big, 81 << 10));
+    try testing.expect(!a.resize(big, 1000));
     const p = big.ptr;
     a.free(big);
-    try std.testing.expectEqual(80 << 10, c.cached);
+    try testing.expectEqual(80 << 10, c.cached);
     const again = try a.alloc(u8, 65 << 10);
-    try std.testing.expectEqual(p, again.ptr);
-    try std.testing.expectEqual(0, c.cached);
+    try testing.expectEqual(p, again.ptr);
+    try testing.expectEqual(0, c.cached);
     // Growing past the class moves it to another, contents and all. Where
     // the child cannot remap pages (macOS has no mremap), the block is
     // copied and the old one cached.
     again[100] = 7;
     const grown = try a.realloc(again, 200 << 10);
-    try std.testing.expectEqual(7, grown[100]);
+    try testing.expectEqual(7, grown[100]);
     const kept = c.cached;
-    try std.testing.expect(kept == 0 or kept == 80 << 10);
+    try testing.expect(kept == 0 or kept == 80 << 10);
     // The 224 KiB block fits under the cap; the 256 KiB one does not and
     // goes to the child.
     const other = try a.alloc(u8, 256 << 10);
     a.free(grown);
     a.free(other);
-    try std.testing.expectEqual(kept + (224 << 10), c.cached);
+    try testing.expectEqual(kept + (224 << 10), c.cached);
 }

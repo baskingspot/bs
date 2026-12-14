@@ -18,6 +18,8 @@
 //! the units it does not re-analyze.
 
 const std = @import("std");
+const print = std.debug.print;
+const assert = std.debug.assert;
 const frontend = @import("frontend");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -58,11 +60,11 @@ global: Io.Dir,
 local: Io.Dir,
 /// The size limit of the store and of the local cache's compilation
 /// directories (`BS_CACHE_MAX_SIZE`).
-max_bytes: u64 = cache.default_max_bytes,
+max_bytes: u64,
 /// Whether the local cache is the global one (`bs run`, a build outside
 /// a project): its compilation directories then share the global cache's
 /// limit with the store (`cache.globalShares`).
-local_is_global: bool = false,
+local_is_global: bool,
 /// The compilation's directory, locked by `lock` until `close`.
 dir: Io.Dir,
 lock: Io.File,
@@ -73,7 +75,7 @@ store_seed: Hash,
 /// `Emit.own_mem` of the build (`setOwnMem`), which decides code that the
 /// store's keys do not: mixed into `store_seed` and `donor_key`, and
 /// recorded in the manifest, whose replay needs the same.
-own_mem: Emit.OwnMem = .{},
+own_mem: Emit.OwnMem,
 /// `store_seed` and `donor_key` without `own_mem` mixed in.
 base_store_seed: Hash,
 base_donor_key: Hash,
@@ -93,12 +95,12 @@ trusted_lib: ?[:0]const u8 = null,
 /// (`donorKey`).
 donor_key: Hash,
 /// `BS_CACHE_DONOR=off` turns off publishing and using donors.
-donors: bool = true,
+donors: bool,
 /// The name of the donor `prev` is, if it is one.
 donor: ?[donor_name_len]u8 = null,
 /// The program's part of its donors' names (`donorTag`), set by
 /// `useDonor` and `startRecord`.
-donor_tag: [16]u8 = @splat('0'),
+donor_tag: [16]u8,
 /// What `donorTag` takes from the command: the subcommand and `--name`.
 donor_tag_seed: u64,
 /// `BS_CACHE_TIMING`: print where the cache's time goes.
@@ -106,25 +108,25 @@ timing: bool,
 /// `BS_CACHE_CHECK`: check that the last manifest's reverse edges predict
 /// every result this build changed, and that the recorded references
 /// reach every function. A gap fails the build (`finishRecord`).
-check: bool = false,
-check_failed: std.atomic.Value(bool) = .init(false),
+check: bool,
+check_failed: std.atomic.Value(bool),
 /// `--stack`, for a relink; part of the command line that keys the
 /// compilation.
-stack_size: u64 = 16 * 1024 * 1024,
+stack_size: u64,
 /// `-fstrip`: relinks link no debug info.
-strip: bool = false,
+strip: bool,
 /// What the build links, from the command (part of the compilation's key),
 /// and the stem of a library's object's name in its archive (its root
 /// source file's).
-output: Manifest.Output = .exe,
-archive_stem: []const u8 = "",
+output: Manifest.Output,
+archive_stem: []const u8,
 /// An executable that links glibc (`-lc`): its glibc version (in the
 /// compilation's key, `Job.compile_args`) and zig lib directory, from
 /// whose abilists a relink rebuilds the dynamic tables for the manifest's
 /// imports (`Glibc.dynamicOptions`), and the symbols the build already
 /// loaded, if it ran CodeGen.
 glibc_version: ?std.SemanticVersion = null,
-glibc_lib_dir: []const u8 = "",
+glibc_lib_dir: []const u8,
 glibc: ?*const Glibc = null,
 /// An executable's object and archive inputs, absolute, in command-line
 /// order: link-only inputs of the manifest (`link_input_prefix`), which
@@ -132,34 +134,34 @@ glibc: ?*const Glibc = null,
 /// them again (`linkWithInputs`), and a build after one changed replays
 /// eagerly (`linkInputsChanged`), so that `Emit.finish` binds the externs
 /// again.
-link_objects: []const []const u8 = &.{},
+link_objects: []const []const u8,
 /// The index in `link_objects` where the C objects and the C++ runtime's
 /// archives start, which `ElfInput.addArchive` takes as `runtime`.
-link_runtime_from: usize = std.math.maxInt(usize),
+link_runtime_from: usize,
 /// The index in `link_objects` where the runtime libraries start
 /// (`CSource.Batch.archives`: libc_nonshared.a, the C++ runtime), which
 /// come last. They are in the global cache under paths that name their
 /// contents, so every compilation keyed the same way links the same ones
 /// (`donorSharesLinkInputs`).
-link_archives_from: usize = std.math.maxInt(usize),
+link_archives_from: usize,
 /// Some of `link_objects` are still being made (a C source's record
 /// missed, and upstream's Clang is compiling it), so they may differ from
 /// the manifest's: the build replays eagerly, as after an edited object.
-link_objects_pending: bool = false,
+link_objects_pending: bool,
 /// Set by `relinkIfUnchanged` when link objects have new contents:
 /// `linkWithInputs` then checks that the Zig code's bindings to them are
 /// what a full build would make.
-objects_changed: bool = false,
+objects_changed: bool,
 /// Such an executable's shared library inputs, absolute, in command-line
 /// order: link-only inputs after `link_objects`. A relink parses them
 /// again for the dynamic tables (`loadShared`), and a build after one
 /// changed replays eagerly, as after a changed object: `Emit.finish` then
 /// binds the externs again, and an import no library defines any more is
 /// an error.
-link_shared: []const []const u8 = &.{},
+link_shared: []const []const u8,
 /// Their DT_NEEDED names without a DT_SONAME (`Options.shared_names` in
 /// main.zig), which the absolute paths are not.
-link_shared_names: []const []const u8 = &.{},
+link_shared_names: []const []const u8,
 /// The parsed `link_shared`, if the build parsed them (main.zig does in
 /// every build, for CodeGen's `exportTarget`).
 shared: ?[]const ElfShared = null,
@@ -181,11 +183,11 @@ macho_libs_loader: ?struct {
     load: *const fn (ctx: *const anyopaque, arena: Allocator) anyerror![]const MachODylib,
 } = null,
 /// `Emit.lld`.
-lld: bool = false,
+lld: bool,
 /// `-rdynamic` (`Glibc.dynamicOptions`).
-rdynamic: bool = false,
+rdynamic: bool,
 /// `Emit.force_undefined`.
-force_undefined: []const []const u8 = &.{},
+force_undefined: []const []const u8,
 /// The compilation's Zig language (`open`'s `lang`), whose compiler_rt a
 /// relink with objects resolves their references against
 /// (`Zcu.compilerRtExport`).
@@ -197,23 +199,23 @@ entry_name: ?[]const u8 = null,
 /// (`Emit.libc_first`): C sources alone, with no object inputs, a
 /// superset of `main.plainC`'s. An aarch64-macos relink with objects
 /// leaves it to a build, as it would need libSystem's exports.
-libc_first: bool = false,
+libc_first: bool,
 /// Whether a build that does not relink renews the output's mtime, as a
 /// relink would: `bs run`'s programs are trimmed by it.
-renew_output: bool = false,
+renew_output: bool,
 /// `BS_CACHE_VERIFY`: `replay` checks an edit build that loaded units
 /// by building again in full (`full`, the build's own environment then),
 /// which compares its nodes with the edit build's (`verifyNodes`).
-verify: enum { off, replay, full } = .off,
+verify: enum { off, replay, full },
 /// The lint config is not the last successful build's (`main.LintState`):
 /// the build must build, to report what the config now reports.
-lint_changed: bool = false,
+lint_changed: bool,
 /// `main.LintState.sema_sig` of this build, if Sema checks lint rules in
 /// any file: a donor is usable only if recorded with the same, and a
 /// donor this build publishes is marked with it (`lint_sig_name`).
 lint_sig: ?[16]u8 = null,
 /// For `verify`: the command line and environment to build again with.
-verify_argv: []const []const u8 = &.{},
+verify_argv: []const []const u8,
 verify_environ: ?*std.process.Environ.Map = null,
 /// The recording `startRecord` runs while the build links.
 recording: ?Io.Future(anyerror!Recorded) = null,
@@ -257,10 +259,36 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .timing = timing,
         .local_is_global = local_is_global,
         .trusted_lib = try trustedLib(gpa, io, zig_lib_dir, trusted_lib),
+        .max_bytes = cache.default_max_bytes,
+        .own_mem = .{},
+        .donors = true,
+        .donor_tag = @splat('0'),
+        .check = false,
+        .check_failed = .init(false),
+        .stack_size = 16 * 1024 * 1024,
+        .strip = false,
+        .output = .exe,
+        .archive_stem = "",
+        .glibc_lib_dir = "",
+        .link_objects = &.{},
+        .link_runtime_from = std.math.maxInt(usize),
+        .link_archives_from = std.math.maxInt(usize),
+        .link_objects_pending = false,
+        .objects_changed = false,
+        .link_shared = &.{},
+        .link_shared_names = &.{},
+        .lld = false,
+        .rdynamic = false,
+        .force_undefined = &.{},
+        .libc_first = false,
+        .renew_output = false,
+        .verify = .off,
+        .lint_changed = false,
+        .verify_argv = &.{},
     };
     inc.donor_key = inc.base_donor_key;
     inc.prev = Manifest.open(gpa, io, dir) catch |err| prev: {
-        if (timing) std.debug.print("cache: unable to open the manifest: {t}\n", .{err});
+        if (timing) print("cache: unable to open the manifest: {t}\n", .{err});
         break :prev null;
     };
     return inc;
@@ -423,7 +451,7 @@ pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u
         const same = try inc.sameContents(m, i);
         if (!same) {
             if (!objects_may_change or inc.output != .exe or !inc.isLinkObject(m.inputKey(i))) {
-                if (inc.timing) std.debug.print("cache: {d} inputs changed, first {s}\n", .{ changed.items.len, path });
+                if (inc.timing) print("cache: {d} inputs changed, first {s}\n", .{ changed.items.len, path });
                 return false;
             }
             objects_changed += 1;
@@ -455,7 +483,7 @@ pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u
     // relink again.
     defer if (restat) |*d| if (!m.shouldFold() or objects_changed != 0) d.append(io, inc.dir) catch {};
     if (objects_changed == 0 and inc.outputUnchanged(out_dir, sub_path)) {
-        if (inc.timing) std.debug.print("cache: no input changed and the output is as the last link left it; not relinking ({d:.2} ms, {d} rehashed)\n", .{ ms(t0, now(io)), changed.items.len });
+        if (inc.timing) print("cache: no input changed and the output is as the last link left it; not relinking ({d:.2} ms, {d} rehashed)\n", .{ ms(t0, now(io)), changed.items.len });
         return true;
     }
     inc.objects_changed = objects_changed != 0;
@@ -469,10 +497,10 @@ pub fn relinkIfUnchanged(inc: *Incremental, out_dir: Io.Dir, sub_path: []const u
     };
     if (objects_changed != 0) {
         inc.noteBaseRebound(.{ m.id, m.pack_id });
-        if (inc.timing) std.debug.print("cache: {d} link inputs changed and nothing else; relinked {d} atoms from the manifest in {d:.2} ms\n", .{ objects_changed, linked.atoms, ms(t0, now(io)) });
+        if (inc.timing) print("cache: {d} link inputs changed and nothing else; relinked {d} atoms from the manifest in {d:.2} ms\n", .{ objects_changed, linked.atoms, ms(t0, now(io)) });
         return true;
     }
-    if (inc.timing) std.debug.print("cache: no input changed; relinked {d} atoms in {d:.2} ms (manifest and {d} stats {d:.2}, {d} rehashed; packs mapped and input gathered {d:.2}, link {d:.2})\n", .{
+    if (inc.timing) print("cache: no input changed; relinked {d} atoms in {d:.2} ms (manifest and {d} stats {d:.2}, {d} rehashed; packs mapped and input gathered {d:.2}, link {d:.2})\n", .{
         linked.atoms, ms(t0, now(io)), m.inputCount(), ms(t0, t1), changed.items.len, ms(t1, linked.gathered), ms(linked.gathered, now(io)),
     });
     return true;
@@ -890,7 +918,7 @@ fn linkFrom(inc: *Incremental, m: *Manifest, out_dir: Io.Dir, sub_path: []const 
         // A damaged pack or manifest: build from scratch instead.
         error.InvalidInput, error.InvalidSymbols, error.InvalidDebugInfo => return inc.noLink("{t} (atom '{s}')", .{ err, diag.atom }),
         else => {
-            std.debug.print("error: link failed: {t} (atom '{s}')\n", .{ err, diag.atom });
+            print("error: link failed: {t} (atom '{s}')\n", .{ err, diag.atom });
             return err;
         },
     };
@@ -965,7 +993,7 @@ fn linkMachO(
         // A damaged pack or manifest: build from scratch instead.
         error.InvalidInput, error.InvalidSymbols, error.InvalidDebugInfo => return inc.noLink("{t} (atom '{s}')", .{ err, diag.atom }),
         else => {
-            std.debug.print("error: link failed: {t} (atom '{s}')\n", .{ err, diag.atom });
+            print("error: link failed: {t} (atom '{s}')\n", .{ err, diag.atom });
             return err;
         },
     };
@@ -1090,10 +1118,10 @@ fn linkWithInputs(
     gathered: Io.Timestamp,
 ) !?Linked {
     if (inc.macos != null) {
-        var objects: MachOInput = .{ .arena = arena };
+        var objects: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
         return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
     }
-    var objects: ElfInput = .{ .arena = arena, .dynamic = glibc != null, .shared_libs = shared, .lld = inc.lld, .arch = inc.arch };
+    var objects: ElfInput = .{ .arena = arena, .dynamic = glibc != null, .shared_libs = shared, .lld = inc.lld, .arch = inc.arch, .objects = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false };
     return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
 }
 
@@ -1278,7 +1306,11 @@ fn linkWithObjects(
         .name = name,
         .section = .bss,
         .alignment = .fromByteUnits(@as(u64, 1) << @min(@ctz(size), 5)),
+        .bytes = &.{},
         .zero_fill = size,
+        .targets = &.{},
+        .relocs = &.{},
+        .unwind = .none,
     });
     var seen: std.AutoHashMapUnmanaged(Atom.SymbolKey, void) = .empty;
     var kept: usize = 0;
@@ -1564,7 +1596,7 @@ fn linkFailed(inc: *const Incremental, err: anyerror, diag: Elf.Diagnostic) anye
     switch (err) {
         error.InvalidInput, error.InvalidSymbols, error.InvalidDebugInfo, error.UndefinedSymbol, error.DuplicateSymbol, error.InvalidRelocation, error.RelocationOverflow, error.AlignmentTooLarge => return inc.noLink("{t} (atom '{s}')", .{ err, diag.atom }),
         else => {
-            std.debug.print("error: link failed: {t} (atom '{s}')\n", .{ err, diag.atom });
+            print("error: link failed: {t} (atom '{s}')\n", .{ err, diag.atom });
             return err;
         },
     }
@@ -1578,7 +1610,7 @@ fn noLink(inc: *const Incremental, comptime fmt: []const u8, args: anytype) ?Lin
 /// Returns false for `relinkIfUnchanged`, saying why under
 /// `BS_CACHE_TIMING`.
 fn noRelink(inc: *const Incremental, comptime fmt: []const u8, args: anytype) bool {
-    if (inc.timing) std.debug.print("cache: not relinking: " ++ fmt ++ "\n", args);
+    if (inc.timing) print("cache: not relinking: " ++ fmt ++ "\n", args);
     return false;
 }
 
@@ -1592,7 +1624,7 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     const m = if (inc.prev) |*m| m else return;
     if (std.mem.eql(u8, mode, "off") or inc.verify == .full) return;
     if (m.own_mem != @as(u3, @bitCast(inc.own_mem))) {
-        if (inc.timing) std.debug.print("cache: not replaying: the last build called other memory functions of the program's\n", .{});
+        if (inc.timing) print("cache: not replaying: the last build called other memory functions of the program's\n", .{});
         return;
     }
     // A build whose objects or archives or shared libraries changed
@@ -1605,7 +1637,7 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     // the manifest's old link node (`baseRebound`), which a full build's
     // differs from, and fail to link with it.
     const rebound = has_inputs and inc.baseRebound(.{ m.id, m.pack_id });
-    if (rebound and inc.timing) std.debug.print("cache: replaying eagerly: the last relink bound the extern slots to changed objects\n", .{});
+    if (rebound and inc.timing) print("cache: replaying eagerly: the last relink bound the extern slots to changed objects\n", .{});
     // A lazy build does not run the exports it keeps, so it cannot tell
     // whether the program still defines the memory functions its code
     // calls (`Emit.ownMemDefined`); an eager one runs them all.
@@ -1614,11 +1646,11 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     const r = Replay.create(inc.gpa, inc.io, m, inc.dir, inc.arch, fe, zcu, emit, lazy, inc.donor != null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            if (inc.timing) std.debug.print("cache: not replaying: {t}\n", .{err});
+            if (inc.timing) print("cache: not replaying: {t}\n", .{err});
             return;
         },
     };
-    if (r.eager_why) |why| if (inc.timing) std.debug.print("cache: replaying the donor eagerly: {s}\n", .{why});
+    if (r.eager_why) |why| if (inc.timing) print("cache: replaying the donor eagerly: {s}\n", .{why});
     r.check = inc.check;
     r.timing = inc.timing;
     inc.replay = r;
@@ -1863,7 +1895,7 @@ pub fn useDonor(inc: *Incremental, fe: *const Frontend) !void {
         } else true;
         if (!linked) continue;
         if (c.mtime.durationTo(Io.Clock.real.now(io)).toNanoseconds() > donor_renew_ns) cache.setTimestamps(io, d, "manifest", .{ .access_timestamp = .now, .modify_timestamp = .now }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
-        if (inc.timing) std.debug.print("cache: first build: replaying donor {s}, {s} ({d} of its {d} inputs are this build's, builtin {s}; {d} candidates) in {d:.2} ms\n", .{
+        if (inc.timing) print("cache: first build: replaying donor {s}, {s} ({d} of its {d} inputs are this build's, builtin {s}; {d} candidates) in {d:.2} ms\n", .{
             &c.name, if (c.own) "the program's own" else "another program's", c.shared, c.m.inputCount(), if (c.builtin) "the same" else "different", candidates.items.len, ms(t0, now(io)),
         });
         inc.prev = c.m;
@@ -1871,7 +1903,7 @@ pub fn useDonor(inc: *Incremental, fe: *const Frontend) !void {
         _ = candidates.orderedRemove(ci);
         return;
     }
-    if (inc.timing) std.debug.print("cache: first build: no usable donor ({d} candidates)\n", .{candidates.items.len});
+    if (inc.timing) print("cache: first build: no usable donor ({d} candidates)\n", .{candidates.items.len});
 }
 
 /// Whether every debug path donor manifest `m`'s atoms name is one this
@@ -2109,6 +2141,7 @@ pub const DependeeContext = struct {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- accumulator: the lists start empty
 pub const Recorder = struct {
     gpa: Allocator,
     zcu: *Zcu,
@@ -2145,6 +2178,7 @@ pub const Recorder = struct {
     }
 
     /// What a unit's or dependee's node gets, and the node once made.
+    // ast-grep-ignore: public-struct-field-default -- record: what the unit may not have
     pub const Info = struct {
         key: Hash = 0,
         src_hash: Hash = 0,
@@ -2591,7 +2625,7 @@ pub fn layoutResultHash(ip: *const InternPool, ty: InternPool.Index) Hash {
     h.update(std.mem.asBytes(&info.alignment));
     // Sema sets it when a struct's or union's layout resolves; enums and
     // the rest are never comptime-only.
-    if (kind == .struct_type or kind == .union_type) std.debug.assert(info.comptime_only == .yes or info.comptime_only == .no);
+    if (kind == .struct_type or kind == .union_type) assert(info.comptime_only == .yes or info.comptime_only == .no);
     h.update(&.{@intFromBool(info.comptime_only == .yes)});
     const lo = h.final();
     return @as(Hash, id >> 64 ^ lo) << 64 | lo;
@@ -2622,7 +2656,7 @@ pub fn startRecord(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *con
     inc.forgetOutput();
     inc.donor_tag = inc.donorTag(fe);
     if (inc.timing) if (inc.replay) |r| r.printStats();
-    std.debug.assert(inc.recording == null);
+    assert(inc.recording == null);
     inc.recording = inc.io.async(record, .{ inc, fe, zcu, emit });
 }
 
@@ -2646,8 +2680,8 @@ fn finishRecordFallible(inc: *Incremental, linked: bool) !void {
         // a gap; the gaps are printed above.
         r.discard(inc);
         if (inc.verify == .full) {
-            std.debug.print("error: BS_CACHE_VERIFY: the edit build's nodes differ from a full build's\n", .{});
-        } else std.debug.print("error: BS_CACHE_CHECK found gaps in the recorded dependencies or references\n", .{});
+            print("error: BS_CACHE_VERIFY: the edit build's nodes differ from a full build's\n", .{});
+        } else print("error: BS_CACHE_CHECK found gaps in the recorded dependencies or references\n", .{});
         std.process.exit(1);
     }
     const waited = ms(t0, now(inc.io));
@@ -2655,7 +2689,7 @@ fn finishRecordFallible(inc: *Incremental, linked: bool) !void {
     defer r.discard(inc);
     try Manifest.Builder.place(&r.manifest, inc.io, inc.dir);
     if (r.empty_pack) |id| try Pack.writeEmpty(inc.io, inc.dir, @bitCast(id));
-    inc.publishDonor(r.base_names) catch |err| if (inc.timing) std.debug.print("cache: could not publish a donor: {t}\n", .{err});
+    inc.publishDonor(r.base_names) catch |err| if (inc.timing) print("cache: could not publish a donor: {t}\n", .{err});
     // Base packs the new manifest does not name.
     var it = inc.dir.iterate();
     while (it.next(inc.io) catch null) |e| {
@@ -2664,7 +2698,7 @@ fn finishRecordFallible(inc: *Incremental, linked: bool) !void {
             if (std.mem.eql(u8, name, e.name)) break;
         } else inc.dir.deleteFile(inc.io, e.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     }
-    if (inc.timing) std.debug.print("{s}; after the link, waited {d:.2} ms and placed in {d:.2} ms\n", .{ r.report, waited, ms(t0, now(inc.io)) - waited });
+    if (inc.timing) print("{s}; after the link, waited {d:.2} ms and placed in {d:.2} ms\n", .{ r.report, waited, ms(t0, now(inc.io)) - waited });
     switch (inc.verify) {
         .off => {},
         .replay => if (inc.replay != null) try inc.verifyReplay(),
@@ -2695,7 +2729,7 @@ fn verifyReplay(inc: *Incremental) !void {
         .exited => |code| if (code == 0) return,
         else => {},
     }
-    std.debug.print("error: BS_CACHE_VERIFY: the full build of this edit build failed or differed\n", .{});
+    print("error: BS_CACHE_VERIFY: the full build of this edit build failed or differed\n", .{});
     std.process.exit(1);
 }
 
@@ -2712,11 +2746,11 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
     const r = inc.replay orelse return null;
     if (!r.lazy) return null;
     if (emit.needs_inputs) {
-        if (inc.timing) std.debug.print("cache: building again eagerly: a declaration's data takes the address of a link input's symbol\n", .{});
+        if (inc.timing) print("cache: building again eagerly: a declaration's data takes the address of a link input's symbol\n", .{});
         return inc.fallBack();
     }
     if (r.late_unmapped) {
-        if (inc.timing) std.debug.print("cache: building again eagerly: a compiler_rt file that loaded late has no old ZIR to map\n", .{});
+        if (inc.timing) print("cache: building again eagerly: a compiler_rt file that loaded late has no old ZIR to map\n", .{});
         return inc.fallBack();
     }
     const gpa = inc.gpa;
@@ -2726,7 +2760,7 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
     const m = &inc.prev.?;
     const old_log = m.overlay.len;
     if (inc.donor != null) inc.installDonorBase() catch |err| {
-        if (inc.timing) std.debug.print("cache: building again eagerly: the donor's manifest could not be linked: {t}\n", .{err});
+        if (inc.timing) print("cache: building again eagerly: the donor's manifest could not be linked: {t}\n", .{err});
         return inc.fallBack();
     };
     errdefer inc.dropDonorBase();
@@ -2739,7 +2773,7 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
         // above.
         inc.dropLog(old_log);
         inc.dropDonorBase();
-        std.debug.print("error: BS_CACHE_CHECK found gaps in the recorded dependencies or references\n", .{});
+        print("error: BS_CACHE_CHECK found gaps in the recorded dependencies or references\n", .{});
         std.process.exit(1);
     }
     const t1 = now(io);
@@ -2768,7 +2802,7 @@ pub fn finishLazy(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *cons
         } else folded = .yes;
         try b.write(io, inc.dir, r.pack.id);
     }
-    if (inc.timing) std.debug.print("cache: recorded the edits in {d:.2} ms; linked {d} atoms from the manifest in {d:.2} ms (gathered {d:.2}){s}; {d:.2} ms in all\n", .{
+    if (inc.timing) print("cache: recorded the edits in {d:.2} ms; linked {d} atoms from the manifest in {d:.2} ms (gathered {d:.2}){s}; {d:.2} ms in all\n", .{
         ms(t0, t1),      linked.atoms, ms(t1, t2), ms(t1, linked.gathered),
         switch (folded) {
             .no => "",
@@ -2831,7 +2865,7 @@ fn fallBack(inc: *Incremental) error{LazyFallback} {
 pub fn checkLazyErrors(inc: *Incremental) !void {
     const r = inc.replay orelse return;
     if (!r.lazy or try r.errorsReached()) return;
-    if (inc.timing) std.debug.print("cache: building again eagerly: an error may be in a unit a full build does not reach\n", .{});
+    if (inc.timing) print("cache: building again eagerly: an error may be in a unit a full build does not reach\n", .{});
     return inc.fallBack();
 }
 
@@ -2845,7 +2879,7 @@ pub fn endReplay(inc: *Incremental) void {
 /// Why `recordDelta` falls back to an eager build, under
 /// `BS_CACHE_TIMING`.
 fn lazyFallback(inc: *const Incremental, comptime fmt: []const u8, args: anytype) error{Fallback} {
-    if (inc.timing) std.debug.print("cache: building again eagerly: " ++ fmt ++ "\n", args);
+    if (inc.timing) print("cache: building again eagerly: " ++ fmt ++ "\n", args);
     return error.Fallback;
 }
 
@@ -3270,7 +3304,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
         _ = try d.addErrorName(ip.stringSlice(name), @backingInt(Emit.errorKey(ip, name)));
     }
     try d.append(io, inc.dir);
-    if (inc.timing) std.debug.print("cache: wrote {d} nodes ({d} new), {d} atoms, {d} items, {d} flags, {d} sources to the log\n", .{
+    if (inc.timing) print("cache: wrote {d} nodes ({d} new), {d} atoms, {d} items, {d} flags, {d} sources to the log\n", .{
         n_written, n_new, new_atoms.items.len, enc.starts.items.len, d.flags.items.len, d.sources.items.len,
     });
 }
@@ -4630,7 +4664,7 @@ fn maintainLocal(inc: *const Incremental) void {
     const t0 = now(inc.io);
     const limit = if (inc.local_is_global) cache.globalShares(inc.max_bytes).compilations else inc.max_bytes;
     const r = cache.maintainCompilations(inc.gpa, inc.io, inc.local, limit, inc.prev == null or inc.donor != null) catch null;
-    if (inc.timing) if (r) |m| std.debug.print("cache: local cache {d} directories, {d} MiB; deleted {d}, leaving {d} MiB, in {d:.2} ms beside the link\n", .{ m.scanned, m.bytes >> 20, m.deleted, m.bytes_after >> 20, ms(t0, now(inc.io)) });
+    if (inc.timing) if (r) |m| print("cache: local cache {d} directories, {d} MiB; deleted {d}, leaving {d} MiB, in {d:.2} ms beside the link\n", .{ m.scanned, m.bytes >> 20, m.deleted, m.bytes_after >> 20, ms(t0, now(inc.io)) });
 }
 
 /// The global cache's limit, for every build, whether or not it wrote a
@@ -4646,7 +4680,7 @@ fn maintainGlobal(inc: *const Incremental) void {
     var dir = inc.global.openDir(io, "bs/store", .{ .iterate = true }) catch return;
     defer dir.close(io);
     const r = Store.maintainStale(inc.gpa, io, dir, shares.store) orelse return;
-    if (inc.timing) std.debug.print("cache: global store maintained: deleted {d}, evicted {d}, merged {d}, in {d:.2} ms\n", .{ r.deleted, r.evicted, r.merged, ms(t0, now(io)) });
+    if (inc.timing) print("cache: global store maintained: deleted {d}, evicted {d}, merged {d}, in {d:.2} ms\n", .{ r.deleted, r.evicted, r.merged, ms(t0, now(io)) });
 }
 
 /// Whether `a` and `b` are the same directory.
@@ -4777,7 +4811,7 @@ const Putter = struct {
                     buf.clearRetainingCapacity();
                 }
                 if (buf.items.len == 0) buf_off = put.offset;
-                std.debug.assert(buf_off + buf.items.len == put.offset);
+                assert(buf_off + buf.items.len == put.offset);
                 deps.clearRetainingCapacity();
                 for (n.deps) |e| {
                     const d = Manifest.Edge.nodeOf(e);
@@ -4911,7 +4945,7 @@ fn keyModule(fe: *const Frontend, part: []const u8) ?Frontend.Module.Index {
 
 fn checkPrediction(inc: *Incremental, r: *const Recorder, fe: *const Frontend) void {
     inc.checkPredictionFallible(r, fe) catch |err| {
-        std.debug.print("cache check: could not check the prediction: {t}\n", .{err});
+        print("cache check: could not check the prediction: {t}\n", .{err});
         inc.check_failed.store(true, .monotonic);
     };
 }
@@ -5018,7 +5052,7 @@ fn checkPredictionFallible(inc: *Incremental, r: *const Recorder, fe: *const Fro
             r.zcu.unitKey(u, &name.writer) catch {}; // ziglint-ignore: Z026 -- only names a unit in a message
             break;
         };
-        std.debug.print("cache check: {t} node {x} ({s}) changed its result but no changed source reaches it; it depended on:\n", .{ n.tag, n.key, name.written() });
+        print("cache check: {t} node {x} ({s}) changed its result but no changed source reaches it; it depended on:\n", .{ n.tag, n.key, name.written() });
         for (m.deps(i)) |e| {
             const dn = m.node(Manifest.Edge.nodeOf(e));
             name.clearRetainingCapacity();
@@ -5026,11 +5060,11 @@ fn checkPredictionFallible(inc: *Incremental, r: *const Recorder, fe: *const Fro
                 r.zcu.unitKey(u, &name.writer) catch {}; // ziglint-ignore: Z026 -- only names a unit in a message
                 break;
             };
-            std.debug.print("cache check:   {t} {x} {s}\n", .{ @as(Tag, @fromBackingInt(@intCast(dn.tag))), dn.key, name.written() });
+            print("cache check:   {t} {x} {s}\n", .{ @as(Tag, @fromBackingInt(@intCast(dn.tag))), dn.key, name.written() });
         }
     }
     if (missed != 0) inc.check_failed.store(true, .monotonic);
-    std.debug.print("cache check: {d} nodes ({d} new); {d} inputs changed ({d} without their old ZIR); {d} seeds from ZIR in {d:.2} ms reach {d}; {d} results changed, {d} missed\n", .{
+    print("cache check: {d} nodes ({d} new); {d} inputs changed ({d} without their old ZIR); {d} seeds from ZIR in {d:.2} ms reach {d}; {d} results changed, {d} missed\n", .{
         nodes.len, added, changed.items.len, stats.without_old_zir, seed_list.items.len, seeds_ms, seen.count(), n_changed, missed,
     });
 }
@@ -5327,13 +5361,13 @@ fn checkLiveReach(inc: *Incremental, rp: *const Replay, nodes: []const Node, fin
             differ[k] += 1;
             if (differ[k] > 5) continue;
             const tag: Tag = std.enums.fromInt(Tag, if (ni != NewGraph.none) @backingInt(nodes[ni].tag) else m.node(i).tag) orelse .link;
-            std.debug.print("cache check: {t} node {d} is {s} {s} but a full walk {s} it ({s}, {t})\n", .{
+            print("cache check: {t} node {d} is {s} {s} but a full walk {s} it ({s}, {t})\n", .{
                 tag,                                            i,                                               if (linked) "linked" else "flagged reached", if (ours) "" else "not", if (full) "reaches" else "does not reach",
                 if (ni != NewGraph.none) "written" else "kept", if (i < rp.state.len) rp.state[i] else .unknown,
             });
         }
     }
-    std.debug.print("cache check: lazy reach: flagged reached {d} extra, {d} missed; linked {d} extra, {d} missed\n", .{ differ[0], differ[1], differ[2], differ[3] });
+    print("cache check: lazy reach: flagged reached {d} extra, {d} missed; linked {d} extra, {d} missed\n", .{ differ[0], differ[1], differ[2], differ[3] });
     if (differ[0] + differ[1] + differ[2] + differ[3] != 0) inc.check_failed.store(true, .monotonic);
 }
 
@@ -5379,9 +5413,9 @@ fn markReached(gpa: Allocator, r: *const Recorder, roots: []const u32, b: *Manif
             r.zcu.unitKey(u, &name.writer) catch {}; // ziglint-ignore: Z026 -- only names a unit in a message
             break;
         };
-        std.debug.print("cache check: {t} node {s} {s}\n", .{ n.tag, name.written(), what });
+        print("cache check: {t} node {s} {s}\n", .{ n.tag, name.written(), what });
     }
-    std.debug.print("cache check: reach finds {d} of {d} nodes with atoms, and {d} functions without\n", .{ with_atoms - missed, with_atoms, extra });
+    print("cache check: reach finds {d} of {d} nodes with atoms, and {d} functions without\n", .{ with_atoms - missed, with_atoms, extra });
     return missed == 0;
 }
 
@@ -5405,9 +5439,9 @@ fn checkResults(gpa: Allocator, zcu: *Zcu, r: *const Recorder, enc: *const resul
             var name: Io.Writer.Allocating = .init(z.gpa);
             defer name.deinit();
             z.unitKey(unit, &name.writer) catch {}; // ziglint-ignore: Z026 -- only names a unit in a message
-            std.debug.print("cache check: the result of {t} {s} does not round-trip: {s}", .{ unit, name.written(), what });
-            if (dec.miss.reason != .none) std.debug.print(" (item {d}, {t}: {t})", .{ dec.miss.id, dec.miss.tag, dec.miss.reason });
-            std.debug.print("\n", .{});
+            print("cache check: the result of {t} {s} does not round-trip: {s}", .{ unit, name.written(), what });
+            if (dec.miss.reason != .none) print(" (item {d}, {t}: {t})", .{ dec.miss.id, dec.miss.tag, dec.miss.reason });
+            print("\n", .{});
         }
     };
     var subjects: usize = 0;
@@ -5493,7 +5527,7 @@ fn checkResults(gpa: Allocator, zcu: *Zcu, r: *const Recorder, enc: *const resul
         const got = results.decodeSubject(&d, words[sj[0]..][0..sj[1]]) catch null;
         if (got != null and subjectEql(got.?, want)) continue;
         mismatched += 1;
-        if (mismatched <= 10) std.debug.print("cache check: the subject of a {t} dependee does not round-trip\n", .{dep});
+        if (mismatched <= 10) print("cache check: the subject of a {t} dependee does not round-trip\n", .{dep});
     }
     for (r.dependee_list.items, r.dependee_info) |dep, info| switch (dep) {
         .func_ies => |func| {
@@ -5509,7 +5543,7 @@ fn checkResults(gpa: Allocator, zcu: *Zcu, r: *const Recorder, enc: *const resul
         else => {},
     };
     const f = enc.fallbacks;
-    std.debug.print("cache check: {d} results and {d} subjects round-trip through {d} items, {d} did not; {d} not encodable ({d} comptime pointers, {d} cycles, {d} too deep)\n", .{
+    print("cache check: {d} results and {d} subjects round-trip through {d} items, {d} did not; {d} not encodable ({d} comptime pointers, {d} cycles, {d} too deep)\n", .{
         checked, subjects, enc.starts.items.len, mismatched, unencodable, f.comptime_alloc, f.cycle, f.too_deep,
     });
     return mismatched == 0;
@@ -5598,7 +5632,7 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
             if (!read.contains(m.input(i)[1])) continue;
             if (try inc.sameContents(m, i)) continue;
             _, const path = m.input(i);
-            std.debug.print("cache verify: {s} changed since the last build; BS_CACHE_VERIFY=full only compares a full build with a manifest of the same inputs (set BS_CACHE_VERIFY=1 to verify an edit build)\n", .{path});
+            print("cache verify: {s} changed since the last build; BS_CACHE_VERIFY=full only compares a full build with a manifest of the same inputs (set BS_CACHE_VERIFY=1 to verify an edit build)\n", .{path});
             return false;
         }
     }
@@ -5621,7 +5655,7 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
             var name: Io.Writer.Allocating = .init(rec.gpa);
             defer name.deinit();
             nodeName(rec, ni, &name.writer);
-            std.debug.print("cache verify: {t} node {x} {s}: {s}\n", .{ n.tag, n.key, name.written(), what });
+            print("cache verify: {t} node {x} {s}: {s}\n", .{ n.tag, n.key, name.written(), what });
         }
         /// The unit or dependee behind node `ni`, for messages.
         fn nodeName(rec: *const Recorder, ni: usize, w: *Io.Writer) void {
@@ -5688,7 +5722,7 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
                 var name: Io.Writer.Allocating = .init(rec.gpa);
                 defer name.deinit();
                 nodeName(rec, @intCast(p[1]), &name.writer);
-                std.debug.print("cache verify:   the edit build lacks its dependency on {t} {s}\n", .{ rec.nodes.items[@intCast(p[1])].tag, name.written() });
+                print("cache verify:   the edit build lacks its dependency on {t} {s}\n", .{ rec.nodes.items[@intCast(p[1])].tag, name.written() });
             }
         }
     };
@@ -5740,7 +5774,7 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
         std.mem.sortUnstable([2]Hash, theirs.items, {}, V.lessThan);
         if (!std.mem.eql([2]Hash, mine.items, theirs.items)) {
             V.report(r, ni, n, "different references", &differ);
-            if (differ <= 20) std.debug.print("cache verify:   full build {any}\ncache verify:   edit build {any}\n", .{ mine.items, theirs.items });
+            if (differ <= 20) print("cache verify:   full build {any}\ncache verify:   edit build {any}\n", .{ mine.items, theirs.items });
         }
         const prev_atoms = m.atoms(pi);
         if (prev_atoms.len != n.atoms.len) {
@@ -5754,7 +5788,7 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
             named(&r.zcu.ip, emit, ai, .{ .key = 0, .targets = &.{} }).parent != prev_names.names[k].parentHash())
         {
             V.report(r, ni, n, "different atom name", &differ);
-            if (differ <= 20) std.debug.print("cache verify:   full build {s}\ncache verify:   edit build {s}\n", .{ emit.atoms.items[ai].name, prev_names.name(k) });
+            if (differ <= 20) print("cache verify:   full build {s}\ncache verify:   edit build {s}\n", .{ emit.atoms.items[ai].name, prev_names.name(k) });
             break;
         };
         for (n.atoms, prev_atoms) |ai, ref| {
@@ -5800,9 +5834,9 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
         // linking them would differ.
         if (m.atoms(@intCast(pi)).len == 0 or m.flags(@intCast(pi)).unlinked) continue;
         differ += 1;
-        if (differ <= 20) std.debug.print("cache verify: node {x} (kind {d}): only in the edit build\n", .{ pn.key, pn.tag });
+        if (differ <= 20) print("cache verify: node {x} (kind {d}): only in the edit build\n", .{ pn.key, pn.tag });
     }
-    std.debug.print("cache verify: {d} nodes compared with the edit build's, {d} differ\n", .{ r.nodes.items.len, differ });
+    print("cache verify: {d} nodes compared with the edit build's, {d} differ\n", .{ r.nodes.items.len, differ });
     return differ == 0;
 }
 

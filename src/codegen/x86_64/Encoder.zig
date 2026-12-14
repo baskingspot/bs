@@ -6,6 +6,7 @@
 //! are caller bugs and trip assertions.
 
 const std = @import("std");
+const testing = std.testing;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Atom = @import("../../link/Atom.zig");
@@ -14,43 +15,43 @@ const SymbolKey = Atom.SymbolKey;
 const Encoder = @This();
 
 gpa: Allocator,
-code: std.ArrayList(u8) = .empty,
+code: std.ArrayList(u8),
 /// The atom's `targets` (`refs.targets.keys()`) and `relocs` (`refs.relocs.items`).
-refs: Atom.RelocList = .{},
+refs: Atom.RelocList,
 /// The atom's `Debug.lines` (`lines.bytes.items`).
-lines: Atom.LineProgram = .{},
+lines: Atom.LineProgram,
 /// Offset each label is bound to, or `unbound`.
-labels: std.ArrayList(u32) = .empty,
+labels: std.ArrayList(u32),
 /// With `shorten`: per label, the number of `branches` before it, which
 /// are those emitted before it was bound.
-label_branches: std.ArrayList(u32) = .empty,
+label_branches: std.ArrayList(u32),
 /// rel32 fields that branch to a label not yet bound when they were emitted.
-fixups: std.ArrayList(struct { at: u32, label: Label }) = .empty,
+fixups: std.ArrayList(struct { at: u32, label: Label }),
 /// Whether `finishShortened` may shorten branches: set before emitting.
 /// Code that computes its own offsets, such as inline assembly, must not.
-shorten: bool = false,
+shorten: bool,
 /// With `shorten`: `jmp` and `jcc` instructions to labels, by offset,
 /// candidates for the short form.
-branches: std.ArrayList(struct { at: u32, label: Label }) = .empty,
+branches: std.ArrayList(struct { at: u32, label: Label }),
 /// With `shorten`: the rel32 fields of `leaLabel`s and of `call`s to
 /// labels, which shortening patches again.
-label_addrs: std.ArrayList(struct { at: u32, label: Label }) = .empty,
+label_addrs: std.ArrayList(struct { at: u32, label: Label }),
 /// After `finish` shortened branches: per branch, the bytes saved by the
 /// branches before it (one more entry for the total), for `mapOffset`.
-saved: std.ArrayList(u32) = .empty,
+saved: std.ArrayList(u32),
 /// Jump table entries (`labelDelta`): the 4 bytes at `at` hold `label`'s
 /// offset minus `base`'s, written once the labels' offsets are final.
-deltas: std.ArrayList(struct { at: u32, label: Label, base: Label }) = .empty,
+deltas: std.ArrayList(struct { at: u32, label: Label, base: Label }),
 /// With `shorten`: line rows and file switches until `finishShortened`,
 /// which writes them to `lines` at their final offsets; afterwards they go
 /// there directly.
-line_events: std.ArrayList(LineEvent) = .empty,
-finished: bool = false,
+line_events: std.ArrayList(LineEvent),
+finished: bool,
 /// The general-purpose registers the instructions encoded since it was
 /// last cleared write, by bit (`Reg`): their destinations and the ones
 /// they write implicitly. A call writes every caller-saved one. CodeGen
 /// checks it against the scratch registers each value may use.
-written: u16 = 0,
+written: u16,
 
 const LineEvent = struct { offset: u32, kind: enum { row, switch_to }, a: u32, b: u32 };
 
@@ -155,6 +156,7 @@ pub const Cond = enum(u4) {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- operand: optional parts absent
 pub const Mem = struct {
     base: Base = .none,
     index: ?Index = null,
@@ -171,6 +173,7 @@ pub const Mem = struct {
         /// Cannot have an index.
         rip,
     };
+    // ast-grep-ignore: public-struct-field-default -- operand: scale 1 is the unshifted one
     pub const Index = struct { reg: Reg, scale: Scale = .@"1" };
     pub const Scale = enum(u2) { @"1", @"2", @"4", @"8" };
 
@@ -195,7 +198,7 @@ pub const Label = enum(u32) { _ };
 pub const Target = union(enum) { label: Label, sym: SymbolKey };
 
 pub fn init(gpa: Allocator) Encoder {
-    return .{ .gpa = gpa };
+    return .{ .gpa = gpa, .code = .empty, .refs = .{}, .lines = .{}, .labels = .empty, .label_branches = .empty, .fixups = .empty, .shorten = false, .branches = .empty, .label_addrs = .empty, .saved = .empty, .deltas = .empty, .line_events = .empty, .finished = false, .written = 0 };
 }
 
 pub fn deinit(e: *Encoder) void {
@@ -1526,7 +1529,7 @@ fn sibByte(scale: u2, index: u3, base: u3) u8 {
 }
 
 test "encodings with special cases match GNU as" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     const foo: SymbolKey = .fromName("foo");
@@ -1552,18 +1555,18 @@ test "encodings with special cases match GNU as" {
         "48c7c0ffffffff" ++ "b8ffffffff" ++ "48b80000000001000000" ++ "4805e8030000" ++ "4183c180" ++ "400fb6c6" ++
         "4863c1" ++ "48d1e1" ++ "410f95c2" ++ "f24c0f2ac8" ++ "664c0f7ec0" ++ "c705000000000500" ++ "0000";
     var buf: [expected.len / 2]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
+    try testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
     // The immediate after the field shifts the addend: 8 - 4 - 4.
-    try std.testing.expectEqualSlices(SymbolKey, &.{foo}, e.refs.targets.keys());
-    try std.testing.expectEqualDeep(&[_]Atom.Reloc{.init(0x55, .x86_64_pc32, 0, 0)}, e.refs.relocs.items);
+    try testing.expectEqualSlices(SymbolKey, &.{foo}, e.refs.targets.keys());
+    try testing.expectEqualDeep(&[_]Atom.Reloc{.init(0x55, .x86_64_pc32, 0, 0)}, e.refs.relocs.items);
     // Further references share the target table entry.
     const bar: SymbolKey = .fromName("bar");
     try e.call(.{ .sym = bar });
     try e.jmp(.{ .sym = foo });
     try e.movImmValue(.r9, bar); // 41 b9 <value32 bar>
-    try std.testing.expectEqualSlices(u8, &.{ 0x41, 0xb9, 0, 0, 0, 0 }, e.code.items[0x67..]);
-    try std.testing.expectEqualSlices(SymbolKey, &.{ foo, bar }, e.refs.targets.keys());
-    try std.testing.expectEqualDeep(&[_]Atom.Reloc{
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0xb9, 0, 0, 0, 0 }, e.code.items[0x67..]);
+    try testing.expectEqualSlices(SymbolKey, &.{ foo, bar }, e.refs.targets.keys());
+    try testing.expectEqualDeep(&[_]Atom.Reloc{
         .init(0x55, .x86_64_pc32, 0, 0),
         .init(0x5e, .x86_64_pc32, 1, -4),
         .init(0x63, .x86_64_pc32, 0, -4),
@@ -1577,8 +1580,8 @@ test "encodings with special cases match GNU as" {
     try e.leaThreadLocal(.r12, bar);
     const tls_expected = "64488b042500000000" ++ "488d8000000000" ++ "644c8b242500000000" ++ "4d8da42400000000";
     var tls_buf: [tls_expected.len / 2]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&tls_buf, tls_expected), e.code.items);
-    try std.testing.expectEqualDeep(&[_]Atom.Reloc{
+    try testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&tls_buf, tls_expected), e.code.items);
+    try testing.expectEqualDeep(&[_]Atom.Reloc{
         .init(12, .x86_64_tpoff32, 0, 0),
         .init(29, .x86_64_tpoff32, 1, 0),
     }, e.refs.relocs.items);
@@ -1590,8 +1593,8 @@ test "encodings with special cases match GNU as" {
     try e.leaThreadLocalDynamic(.r12, foo, bar);
     const ld_expected = "488d3d00000000" ++ "e800000000" ++ "4c8da000000000";
     var ld_buf: [ld_expected.len / 2]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&ld_buf, ld_expected), e.code.items);
-    try std.testing.expectEqualDeep(&[_]Atom.Reloc{
+    try testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&ld_buf, ld_expected), e.code.items);
+    try testing.expectEqualDeep(&[_]Atom.Reloc{
         .init(3, .x86_64_tlsld, 0, -4),
         .init(8, .x86_64_pc32, 1, -4),
         .init(15, .x86_64_dtpoff32, 0, 0),
@@ -1607,8 +1610,8 @@ test "encodings with special cases match GNU as" {
     const ie_expected = "644c8b242500000000" ++ "4c032500000000" ++ "64488b042500000000" ++ "48030500000000" ++
         "66488d3d00000000" ++ "666648e800000000";
     var ie_buf: [ie_expected.len / 2]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&ie_buf, ie_expected), e.code.items);
-    try std.testing.expectEqualDeep(&[_]Atom.Reloc{
+    try testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&ie_buf, ie_expected), e.code.items);
+    try testing.expectEqualDeep(&[_]Atom.Reloc{
         .init(0xc, .x86_64_gottpoff, 0, -4),
         .init(0x1c, .x86_64_gottpoff, 0, -4),
         .init(0x24, .x86_64_tlsgd, 0, -4),
@@ -1617,7 +1620,7 @@ test "encodings with special cases match GNU as" {
 }
 
 test "branches to labels bound before and after them" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     const top = try e.newLabel();
@@ -1629,12 +1632,12 @@ test "branches to labels bound before and after them" {
     e.bind(out); // 12
     try e.ret();
     e.finish();
-    try std.testing.expectEqualSlices(u8, &.{ 0x0f, 0x84, 0x06, 0, 0, 0, 0xcc, 0xe9, 0xf4, 0xff, 0xff, 0xff, 0xc3 }, e.code.items);
-    try std.testing.expectEqual(0, e.refs.relocs.items.len);
+    try testing.expectEqualSlices(u8, &.{ 0x0f, 0x84, 0x06, 0, 0, 0, 0xcc, 0xe9, 0xf4, 0xff, 0xff, 0xff, 0xc3 }, e.code.items);
+    try testing.expectEqual(0, e.refs.relocs.items.len);
 }
 
 test "branches in reach take the short form and the code after them moves" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     e.shorten = true;
@@ -1658,14 +1661,14 @@ test "branches in reach take the short form and the code after them moves" {
     @memcpy(want[0..15], &[_]u8{ 0x74, 0x07, 0xe8, 0, 0, 0, 0, 0xeb, 0xf7, 0xc3, 0xe9, 0x82, 0, 0, 0 });
     @memset(want[15..145], 0xcc);
     want[145] = 0xc3;
-    try std.testing.expectEqualSlices(u8, &want, e.code.items);
-    try std.testing.expectEqual(3, e.refs.relocs.items[0].offset);
-    try std.testing.expectEqual(9, e.mapOffset(16));
-    try std.testing.expectEqual(9, e.lines.state.offset);
+    try testing.expectEqualSlices(u8, &want, e.code.items);
+    try testing.expectEqual(3, e.refs.relocs.items[0].offset);
+    try testing.expectEqual(9, e.mapOffset(16));
+    try testing.expectEqual(9, e.lines.state.offset);
 }
 
 test "a call to a label stays on it when branches between them shorten" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     e.shorten = true;
@@ -1678,11 +1681,11 @@ test "a call to a label stays on it when branches between them shorten" {
     e.bind(stub); // 12 -> 8
     try e.ret();
     try e.finishShortened();
-    try std.testing.expectEqualSlices(u8, &.{ 0xe8, 0x03, 0, 0, 0, 0x74, 0x00, 0xcc, 0xc3 }, e.code.items);
+    try testing.expectEqualSlices(u8, &.{ 0xe8, 0x03, 0, 0, 0, 0x74, 0x00, 0xcc, 0xc3 }, e.code.items);
 }
 
 test "bit scans, byte swaps, exchanges, and string ops match GNU as" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     try e.repMovsb(); // f3 a4
@@ -1701,11 +1704,11 @@ test "bit scans, byte swaps, exchanges, and string ops match GNU as" {
     const expected = "f3a4" ++ "f3aa" ++ "fd" ++ "fc" ++ "480fbdc1" ++ "450fbc0c24" ++ "66410fbdd2" ++ "0fc8" ++ "490fcb" ++ "480fcf" ++
         "4887db" ++ "44875008" ++ "4086ce";
     var buf: [expected.len / 2]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
+    try testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
 }
 
 test "movups, x87 instructions, and double shifts match GNU as" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     try e.movups(.{ .reg = .xmm1 }, .{ .mem = .at(.rax, 0) }); // 0f 10 08
@@ -1726,11 +1729,11 @@ test "movups, x87 instructions, and double shifts match GNU as" {
     const expected = "0f1008" ++ "440f114df0" ++ "0f10da" ++ "db6c2408" ++ "db7de0" ++ "41db2a" ++ "d900" ++ "dd1c24" ++
         "dee9" ++ "def9" ++ "d9fa" ++ "dfe9" ++ "ddd8" ++ "480fa5d0" ++ "4d0fadca";
     var buf: [expected.len / 2]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
+    try testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
 }
 
 test "packed SSE instructions match GNU as" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     try e.pint(.paddb, .xmm1, .{ .reg = .xmm2 });
@@ -1770,11 +1773,11 @@ test "packed SSE instructions match GNU as" {
     try e.pint(.psraw, .xmm0, .{ .reg = .xmm12 });
     const expected = "660ffcca66440f744de066410fefc766440ffbc3410f58d2660f59080fc2dc0166450fc25c24100466410f70d44ef20f70d3b1f3440f70cb00660f71d10866410f72f21f660f73db04660f73f20166410fd7c166440fd7d10f50ca66450f50de660f6f4df0f3450f7f4a08f30f6f0500000000660f3800ca66440f38404df066410f3837c766440f383fe3f2480f38f0c666f2410f38f1c9f24c0f38f15f08f20f38f1d3f0490fc70af0480fc74de0" ++ "660fd2cd" ++ "66440ff3cc" ++ "66410fe1c4";
     var buf: [expected.len / 2]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
+    try testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
 }
 
 test "AES-NI, PCLMULQDQ, and their VEX forms match GNU as" {
-    const gpa = std.testing.allocator;
+    const gpa = testing.allocator;
     var e: Encoder = .init(gpa);
     defer e.deinit();
     try e.pint38(.aesenc, .xmm1, .{ .reg = .xmm2 });
@@ -1797,5 +1800,5 @@ test "AES-NI, PCLMULQDQ, and their VEX forms match GNU as" {
     try e.vex66(.@"0f3a", 0x44, 1, 2, .{ .reg = .xmm3 }, 0x10); // vpclmulqdq $0x10
     const expected = "660f38dcca66440f38dd4df066410f38dec7660f38dfdc66440f38dbd2660f3adfca0166450f3a44ca11660f3a44400800c4e269dccbc44229ddcbc4c271de442410c4c279dbd0c4e379dfdc1bc5e9efcbc4c169efc9c5d173fe04c57970e1ffc4e36944cb10";
     var buf: [expected.len / 2]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
+    try testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&buf, expected), e.code.items);
 }

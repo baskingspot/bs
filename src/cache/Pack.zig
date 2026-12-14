@@ -22,6 +22,8 @@
 //! File: `Header`, then atom records (`cache.atoms`), each 16-byte aligned.
 
 const std = @import("std");
+const testing = std.testing;
+const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cache = @import("../cache.zig");
@@ -40,11 +42,12 @@ len: u64,
 map: Io.File.MemoryMap,
 /// Mappings replaced by appends, kept until `close` so atoms read from
 /// them stay valid.
-retired: std.ArrayList(Io.File.MemoryMap) = .empty,
+retired: std.ArrayList(Io.File.MemoryMap),
 /// Base packs, mapped: pack index `i` is `bases.items[i - 1]`.
-bases: std.ArrayList(Io.File.MemoryMap) = .empty,
+bases: std.ArrayList(Io.File.MemoryMap),
 
 /// Where a record is: 12 bytes, since a manifest holds one per Atom.
+// ast-grep-ignore: public-struct-field-default -- record: the pack itself is pack zero
 pub const AtomRef = extern struct {
     /// Offset in 16-byte units, so a pack can grow to 64 GiB.
     offset16: u32,
@@ -57,7 +60,7 @@ pub const AtomRef = extern struct {
     }
 
     pub fn initIn(pack: u32, off: u64, len: u32) AtomRef {
-        std.debug.assert(off % atoms_codec.alignment == 0);
+        assert(off % atoms_codec.alignment == 0);
         return .{ .offset16 = @intCast(off / atoms_codec.alignment), .len = len, .pack = pack };
     }
 
@@ -93,7 +96,7 @@ pub fn open(io: Io, dir: Io.Dir) !Pack {
         file.close(io);
         return create(io, dir);
     }
-    return .{ .file = file, .id = header.id, .len = len, .map = try cache.mapOpenFile(io, file, len, false) };
+    return .{ .file = file, .id = header.id, .len = len, .map = try cache.mapOpenFile(io, file, len, false), .retired = .empty, .bases = .empty };
 }
 
 /// Replaces the pack in `dir` with an empty one with a new id.
@@ -103,7 +106,7 @@ pub fn create(io: Io, dir: Io.Dir) !Pack {
     try writeEmpty(io, dir, header.id);
     const file = try dir.openFile(io, sub_path, .{ .mode = .read_write });
     errdefer file.close(io);
-    return .{ .file = file, .id = header.id, .len = @sizeOf(Header), .map = try cache.mapOpenFile(io, file, @sizeOf(Header), false) };
+    return .{ .file = file, .id = header.id, .len = @sizeOf(Header), .map = try cache.mapOpenFile(io, file, @sizeOf(Header), false), .retired = .empty, .bases = .empty };
 }
 
 /// Replaces the pack in `dir` with an empty one with id `id`, which a
@@ -213,7 +216,7 @@ pub const DebugFiles = struct {
 /// then. `arch` is the architecture whose unwind records `check` accepts.
 /// Free with `LinkAtoms.deinit`.
 pub fn linkAtoms(p: *const Pack, gpa: Allocator, arch: Atom.Unwind.Arch, refs: []const AtomRef, debug_atoms: []const u32, files: ?DebugFiles) !LinkAtoms {
-    if (files) |f| std.debug.assert(f.of.len == refs.len);
+    if (files) |f| assert(f.of.len == refs.len);
     const mems = try gpa.alloc([]align(16) const u8, 1 + p.bases.items.len);
     mems[0] = p.map.memory[0..p.len];
     for (mems[1..], p.bases.items) |*m, b| m.* = b.memory;
@@ -381,15 +384,15 @@ fn rewrite(p: *Pack, gpa: Allocator, io: Io, dir: Io.Dir, refs: []AtomRef, scope
 }
 
 test "append, reopen, decode, and compact" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const atoms = [_]Atom{
-        .{ .key = .fromName("a"), .name = "t:a", .section = .text, .bytes = &.{ 0x90, 0xc3 }, .unwind = .{ .kind = .frame_pointer, .saved = 0x5 } },
-        .{ .key = .fromName("b"), .name = "t:b", .section = .data, .alignment = .@"8", .bytes = "12345678" },
-        .{ .key = .fromName("c"), .name = "t:c", .section = .bss, .zero_fill = 64 },
+        .{ .key = .fromName("a"), .name = "t:a", .section = .text, .bytes = &.{ 0x90, 0xc3 }, .unwind = .{ .kind = .frame_pointer, .saved = 0x5 }, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
+        .{ .key = .fromName("b"), .name = "t:b", .section = .data, .alignment = .@"8", .bytes = "12345678", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("c"), .name = "t:c", .section = .bss, .zero_fill = 64, .alignment = .@"1", .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const debug = [_]Atom.Debug{.{ .atom = 0, .file = "t.zig", .name = "a", .base_line = 9, .lines = &.{0x13} }};
     var refs: [3]AtomRef = undefined;
@@ -406,7 +409,7 @@ test "append, reopen, decode, and compact" {
     }
     var p: Pack = try .open(io, tmp.dir);
     defer p.close(gpa, io);
-    try std.testing.expectEqual(id, p.id);
+    try testing.expectEqual(id, p.id);
     // Read in place as the linker's input. Atom a comes second here, and
     // its debug entry takes its file's one interned copy.
     const no_file = std.math.maxInt(u32);
@@ -416,38 +419,38 @@ test "append, reopen, decode, and compact" {
     const input = try p.linkAtoms(gpa, .x86_64, &order, &.{1}, .{ .of = &of, .names = names });
     defer input.deinit(gpa);
     for ([_]usize{ 1, 0, 2 }, 0..) |e, i| {
-        try std.testing.expect(input.check(i));
+        try testing.expect(input.check(i));
         try atoms_codec.expectEqualAtoms(atoms[e], input.atom(i));
     }
-    try std.testing.expectEqual(1, input.debugLen());
-    try std.testing.expectEqual(1, input.debugAtom(0));
+    try testing.expectEqual(1, input.debugLen());
+    try testing.expectEqual(1, input.debugAtom(0));
     const d = input.debug(0);
     try atoms_codec.expectEqualDebug(&debug[0], &d);
-    try std.testing.expectEqual(names[1].ptr, d.file.ptr);
+    try testing.expectEqual(names[1].ptr, d.file.ptr);
     // Records keep no names; the manifest supplies them.
-    try std.testing.expectEqualStrings("", input.atom(0).name);
+    try testing.expectEqualStrings("", input.atom(0).name);
     var named = input;
     named.names = &.{ "x.b", "x.a", "", "", "", "" };
-    try std.testing.expectEqualStrings("x.b", named.atom(0).name);
-    try std.testing.expectEqualStrings("x.a", named.atom(1).name);
+    try testing.expectEqualStrings("x.b", named.atom(0).name);
+    try testing.expectEqualStrings("x.a", named.atom(1).name);
     // Past the end of the pack, in a pack that is not there.
-    try std.testing.expect(!input.check(3));
-    try std.testing.expect(!input.check(4));
+    try testing.expect(!input.check(3));
+    try testing.expect(!input.check(4));
     // A reference whose length is not its record's.
     var short = order;
     short[5].len -= 16;
     const input_short = try p.linkAtoms(gpa, .x86_64, &short, &.{}, .{ .of = &of, .names = names });
     defer input_short.deinit(gpa);
-    try std.testing.expect(!input_short.check(5));
-    try std.testing.expectError(error.CorruptAtom, p.decode(.init(p.len, 64), .x86_64));
+    try testing.expect(!input_short.check(5));
+    try testing.expectError(error.CorruptAtom, p.decode(.init(p.len, 64), .x86_64));
 
     // Only b and a are live, in that order.
     var live = [_]AtomRef{ refs[1], refs[0] };
-    try std.testing.expect(!p.shouldCompact(liveBytes(&live)));
-    try std.testing.expect(p.shouldCompact(liveBytes(live[0..1])));
+    try testing.expect(!p.shouldCompact(liveBytes(&live)));
+    try testing.expect(p.shouldCompact(liveBytes(live[0..1])));
     try p.compact(gpa, io, tmp.dir, &live);
-    try std.testing.expect(p.id != id);
-    try std.testing.expectEqual(32 + liveBytes(&live), p.len);
+    try testing.expect(p.id != id);
+    try testing.expectEqual(32 + liveBytes(&live), p.len);
     try atoms_codec.expectEqualAtoms(atoms[1], (try p.decode(live[0], .x86_64)).atom);
     const a = try p.decode(live[1], .x86_64);
     try atoms_codec.expectEqualAtoms(atoms[0], a.atom);
@@ -457,9 +460,9 @@ test "append, reopen, decode, and compact" {
 }
 
 test "base packs are linked, decoded, and compacted away" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store_dir = try tmp.dir.createDirPathOpen(io, "store", .{});
     defer store_dir.close(io);
@@ -467,7 +470,7 @@ test "base packs are linked, decoded, and compacted away" {
     defer dir.close(io);
 
     // A store pack: 48 bytes of something else, then a record.
-    const atom: Atom = .{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{ 0x90, 0x90, 0x90, 0xc3 } };
+    const atom: Atom = .{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{ 0x90, 0x90, 0x90, 0xc3 }, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none };
     const debug: Atom.Debug = .{ .file = "t.zig", .name = "f", .base_line = 1, .lines = &.{1} };
     const len = atoms_codec.encodedLen(&atom, &debug);
     const bytes = try gpa.alloc(u8, 48 + len);
@@ -478,34 +481,34 @@ test "base packs are linked, decoded, and compacted away" {
 
     var p: Pack = try .open(io, dir);
     defer p.close(gpa, io);
-    try std.testing.expectEqual(1, try p.linkBase(gpa, io, store_dir, "p1.zsp", dir));
+    try testing.expectEqual(1, try p.linkBase(gpa, io, store_dir, "p1.zsp", dir));
     // The link outlives the store's name.
     try store_dir.deleteFile(io, "p1.zsp");
     var refs = [_]AtomRef{.initIn(1, 48, @intCast(len))};
     const d = try p.decode(refs[0], .x86_64);
     try atoms_codec.expectEqualAtoms(atom, d.atom);
     try atoms_codec.expectEqualDebug(&debug, &d.debug.?);
-    try std.testing.expectError(error.CorruptAtom, p.decode(.initIn(2, 0, 64), .x86_64));
+    try testing.expectError(error.CorruptAtom, p.decode(.initIn(2, 0, 64), .x86_64));
 
     // Compacting the pack's own records leaves the base's alone and drops
     // the two dead own records.
     var own: [1]AtomRef = undefined;
     for (0..3) |_| try p.append(gpa, io, &.{atom}, &.{}, &own);
     var both = [_]AtomRef{ refs[0], own[0] };
-    try std.testing.expect(p.shouldCompactOwn(&both));
+    try testing.expect(p.shouldCompactOwn(&both));
     try p.compactOwn(gpa, io, dir, &both);
-    try std.testing.expectEqual(refs[0], both[0]);
-    try std.testing.expectEqual(AtomRef.init(@sizeOf(Header), own[0].len), both[1]);
-    try std.testing.expectEqual(@sizeOf(Header) + own[0].len, p.len);
-    try std.testing.expectEqual(1, p.bases.items.len);
-    try std.testing.expect(!p.shouldCompactOwn(&both));
+    try testing.expectEqual(refs[0], both[0]);
+    try testing.expectEqual(AtomRef.init(@sizeOf(Header), own[0].len), both[1]);
+    try testing.expectEqual(@sizeOf(Header) + own[0].len, p.len);
+    try testing.expectEqual(1, p.bases.items.len);
+    try testing.expect(!p.shouldCompactOwn(&both));
     try atoms_codec.expectEqualAtoms(atom, (try p.decode(both[0], .x86_64)).atom);
     try atoms_codec.expectEqualAtoms(atom, (try p.decode(both[1], .x86_64)).atom);
 
     // 48 foreign bytes against `len` live ones: not yet worth compacting.
-    try std.testing.expect(!p.shouldCompact(liveBytes(&refs)));
+    try testing.expect(!p.shouldCompact(liveBytes(&refs)));
     try p.compact(gpa, io, dir, &refs);
-    try std.testing.expectEqual(0, refs[0].pack);
-    try std.testing.expectEqual(0, p.bases.items.len);
+    try testing.expectEqual(0, refs[0].pack);
+    try testing.expectEqual(0, p.bases.items.len);
     try atoms_codec.expectEqualAtoms(atom, (try p.decode(refs[0], .x86_64)).atom);
 }

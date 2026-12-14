@@ -16,6 +16,7 @@
 //! is named in a note (`Choice.minimum_zon`).
 
 const std = @import("std");
+const testing = std.testing;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const main = @import("main.zig");
@@ -190,18 +191,18 @@ test topField {
         \\}
     ;
     const got = topField(src, "minimum_zig_version").?;
-    try std.testing.expectEqualStrings("0.16.0", got.value);
-    try std.testing.expectEqual(std.mem.find(u8, src, "\"0.16.0\"").?, got.offset);
-    try std.testing.expect(topField(".{ .name = .x }", "minimum_zig_version") == null);
+    try testing.expectEqualStrings("0.16.0", got.value);
+    try testing.expectEqual(std.mem.find(u8, src, "\"0.16.0\"").?, got.offset);
+    try testing.expect(topField(".{ .name = .x }", "minimum_zig_version") == null);
 }
 
 test "Language.fromVersion" {
-    try std.testing.expectEqual(Language.zig_0_16, Language.fromVersion("0.16.0").?);
-    try std.testing.expectEqual(Language.zig_0_16, Language.fromVersion("0.16").?);
-    try std.testing.expectEqual(Language.zig_0_16, Language.fromVersion("0.16.0-dev.2+abc").?);
-    try std.testing.expectEqual(Language.zig_0_17, Language.fromVersion("0.17.1").?);
-    try std.testing.expect(Language.fromVersion("0.15.2") == null);
-    try std.testing.expect(Language.fromVersion("0.18.0") == null);
-    try std.testing.expect(Language.fromVersion("1.0.0") == null);
-    try std.testing.expect(Language.fromVersion("x") == null);
+    try testing.expectEqual(Language.zig_0_16, Language.fromVersion("0.16.0").?);
+    try testing.expectEqual(Language.zig_0_16, Language.fromVersion("0.16").?);
+    try testing.expectEqual(Language.zig_0_16, Language.fromVersion("0.16.0-dev.2+abc").?);
+    try testing.expectEqual(Language.zig_0_17, Language.fromVersion("0.17.1").?);
+    try testing.expect(Language.fromVersion("0.15.2") == null);
+    try testing.expect(Language.fromVersion("0.18.0") == null);
+    try testing.expect(Language.fromVersion("1.0.0") == null);
+    try testing.expect(Language.fromVersion("x") == null);
 }

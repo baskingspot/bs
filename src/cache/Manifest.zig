@@ -67,6 +67,8 @@
 //! checksummed; a torn record at the end is ignored and overwritten.
 
 const std = @import("std");
+const testing = std.testing;
+const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cache = @import("../cache.zig");
@@ -176,6 +178,7 @@ type_name_index: []const TypeNameRef,
 strings: []const u8,
 overlay: Overlay,
 
+// ast-grep-ignore: public-struct-field-default -- extern record: unused is padding
 pub const Node = extern struct {
     key: Hash,
     result_hash: Hash,
@@ -218,6 +221,7 @@ pub const StrRef = extern struct { off: u32, len: u32 };
 /// `prefix_len` of which are the final name of the type with stable hash
 /// `parent` (0: none), after which an edit build renames it when that
 /// type's name changes.
+// ast-grep-ignore: public-struct-field-default -- extern record: parent, unused padding
 pub const AtomName = extern struct {
     parent: [2]u64 = .{ 0, 0 },
     off: u32,
@@ -291,6 +295,7 @@ pub const Output = enum(u32) { exe, obj, lib, _ };
 /// A symbol an object defines for other objects, or one it leaves to them,
 /// by name (`ElfObject.Export`, `ElfObject.Import`). An export's `key` is
 /// the atom's; an import's is the key relocations name it by.
+// ast-grep-ignore: public-struct-field-default -- extern record: no flags is zero
 pub const LinkSymbol = extern struct {
     key: Hash,
     name: StrRef,
@@ -309,6 +314,7 @@ pub const LinkSymbol = extern struct {
 
 /// A node's offer of a name to a type (`type_name_index`), by the type's
 /// stable hash and the creator.
+// ast-grep-ignore: public-struct-field-default -- extern record: unused is padding
 pub const TypeNameRef = extern struct {
     ty: Hash,
     creator: Hash,
@@ -387,6 +393,7 @@ pub const Ref = extern struct {
     };
 };
 
+// ast-grep-ignore: public-struct-field-default -- extern record: unused is padding
 pub const Symbol = extern struct {
     key: [2]u64,
     number: u32,
@@ -473,6 +480,7 @@ const SymbolMap = struct {
 
 /// A new atom's symbols, for numbering: its key, its targets' keys, its
 /// debug source path, if it has debug info, and its name (`AtomName`).
+// ast-grep-ignore: public-struct-field-default -- accumulator: filled as the atom is read
 pub const AtomSymbols = struct {
     key: Hash,
     targets: []const Hash,
@@ -635,15 +643,15 @@ const InputDelta = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Node) == 80);
-    std.debug.assert(@sizeOf(Input) == 64);
-    std.debug.assert(@sizeOf(RecordHeader) == 64);
-    std.debug.assert(@sizeOf(NodeDelta) == 112);
-    std.debug.assert(@sizeOf(Symbol) == 24);
-    std.debug.assert(@sizeOf(InputDelta) == 80);
-    std.debug.assert(@sizeOf(LinkSymbol) == 32);
-    std.debug.assert(@sizeOf(TypeNameRef) == 48);
-    std.debug.assert(@sizeOf(AtomName) == 32);
+    assert(@sizeOf(Node) == 80);
+    assert(@sizeOf(Input) == 64);
+    assert(@sizeOf(RecordHeader) == 64);
+    assert(@sizeOf(NodeDelta) == 112);
+    assert(@sizeOf(Symbol) == 24);
+    assert(@sizeOf(InputDelta) == 80);
+    assert(@sizeOf(LinkSymbol) == 32);
+    assert(@sizeOf(TypeNameRef) == 48);
+    assert(@sizeOf(AtomName) == 32);
 }
 
 /// The log, applied. Slices point into `buf`.
@@ -1174,6 +1182,7 @@ pub fn typeNames(m: *const Manifest, index: u32) []const u32 {
 }
 
 /// The result items: the base's, then the log's.
+// ast-grep-ignore: public-struct-field-default -- accumulator: tables appended by the builder
 pub const Items = struct {
     base_words: []const u32 = &.{},
     base_starts: []const u32 = &.{},
@@ -1253,6 +1262,7 @@ pub fn atomNames(m: *const Manifest, index: u32) AtomNames {
 /// numbered atom, debug file and name, the atoms that have debug info,
 /// and the target runs they index: the base's, then the log's (as
 /// `Elf.Symbols.targets` and `targets_tail`).
+// ast-grep-ignore: public-struct-field-default -- record: fresh inputs recorded by a link
 pub const LinkInput = struct {
     refs: []const Pack.AtomRef,
     numbered: []const NumberedAtom,
@@ -1477,6 +1487,7 @@ pub fn shouldFold(m: *const Manifest) bool {
     return m.overlay.len > m.map.memory.len / 4;
 }
 
+// ast-grep-ignore: public-struct-field-default -- accumulator: set as the node is built
 pub const NodeInit = struct {
     key: Hash,
     result_hash: Hash,
@@ -1527,6 +1538,7 @@ const FileTable = struct {
 };
 
 /// One build's changes to a manifest, appended to its log.
+// ast-grep-ignore: public-struct-field-default -- accumulator: lists appended by the builder
 pub const Delta = struct {
     gpa: Allocator,
     base: *const Manifest,
@@ -1592,8 +1604,8 @@ pub const Delta = struct {
 
     /// Replaces a node's state after it was analyzed again. Its key stays.
     pub fn update(d: *Delta, index: u32, n: NodeInit) !void {
-        std.debug.assert(index < d.base.nodeCount());
-        std.debug.assert(d.base.node(index).key == n.key);
+        assert(index < d.base.nodeCount());
+        assert(d.base.node(index).key == n.key);
         try d.appendNode(index, n);
     }
 
@@ -1606,7 +1618,7 @@ pub const Delta = struct {
     }
 
     fn appendNode(d: *Delta, index: u32, n: NodeInit) !void {
-        std.debug.assert(n.symbols.len == n.atoms.len);
+        assert(n.symbols.len == n.atoms.len);
         const gpa = d.gpa;
         d.scratch_numbered.clearRetainingCapacity();
         d.scratch_files.clearRetainingCapacity();
@@ -1710,7 +1722,7 @@ pub const Delta = struct {
     /// Adds result items, numbered from `base.itemCount()` in order:
     /// `words`, where item `i` starts at `starts[i]`. Call once.
     pub fn addItems(d: *Delta, words: []const u32, starts: []const u32) !void {
-        std.debug.assert(d.item_starts.items.len == 0);
+        assert(d.item_starts.items.len == 0);
         const at: u32 = @intCast(d.item_words.items.len);
         try d.item_words.appendSlice(d.gpa, words);
         for (starts) |st| try d.item_starts.append(d.gpa, at + st);
@@ -1792,6 +1804,7 @@ fn appendPadded(gpa: Allocator, list: *std.ArrayList(u8), bytes: []const u8) !vo
 }
 
 /// Writes a new base.
+// ast-grep-ignore: public-struct-field-default -- accumulator: tables appended as it goes
 pub const Builder = struct {
     gpa: Allocator,
     /// `deps_start` and `atoms_start` index `edges` and `atom_refs`; the
@@ -2092,7 +2105,7 @@ pub const Builder = struct {
     /// and atom references are dropped by `write`.
     pub fn update(b: *Builder, index: u32, n: NodeInit) !void {
         const node_ptr = &b.nodes.items[index];
-        std.debug.assert(node_ptr.key == n.key);
+        assert(node_ptr.key == n.key);
         node_ptr.result_hash = n.result_hash;
         node_ptr.src_hash = n.src_hash;
         node_ptr.tag = n.tag;
@@ -2132,7 +2145,7 @@ pub const Builder = struct {
     /// Appends a node's atom references and numbers their symbols; returns
     /// the length of its target run.
     fn appendAtoms(b: *Builder, n: NodeInit) !u32 {
-        std.debug.assert(n.symbols.len == n.atoms.len);
+        assert(n.symbols.len == n.atoms.len);
         const gpa = b.gpa;
         try b.atom_refs.appendSlice(gpa, n.atoms);
         const first: u32 = @intCast(b.targets.items.len);
@@ -2591,9 +2604,9 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
     // creator, no recorded name, the template "S", no holes, no reads.
     const names_1 = [_]u32{ 1, 0x77, 0, 0, 0, 1, 0, 0, 0, 0, 1, 'S', 0, 0 };
     const names_4 = [_]u32{ 1, 0x77, 0, 0, 0, 2, 0, 0, 0, 0, 1, 'S', 0, 0 };
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "a" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "b" });
@@ -2606,7 +2619,7 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
     const old_time: Io.Timestamp = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s);
     try tmp.dir.setTimestamps(io, "a.zig", .{ .modify_timestamp = .{ .new = old_time } });
     try tmp.dir.setTimestamps(io, "b.zig", .{ .modify_timestamp = .{ .new = old_time } });
-    const t = std.testing;
+    const t = testing;
 
     try t.expectEqual(null, try Manifest.open(gpa, io, tmp.dir));
     {

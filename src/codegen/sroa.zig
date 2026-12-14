@@ -26,6 +26,7 @@ const max_fields = 8;
 /// An instruction the rewrite walk replaces with another value.
 pub const Seed = struct { inst: Inst.Index, ref: Inst.Ref };
 
+// ast-grep-ignore: public-struct-field-default -- scratch: filled by the pass
 pub const Scratch = struct {
     words: std.ArrayList(u32) = .empty,
     /// Instructions `run` inserts, grouped by the instruction they precede.

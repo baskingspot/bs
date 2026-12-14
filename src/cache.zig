@@ -27,6 +27,8 @@
 //! inside it are not checked on every access.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const Io = std.Io;
 
 pub const Store = @import("cache/Store.zig");
@@ -187,7 +189,7 @@ fn outputDirs(name: []const u8) ?[2][34]u8 {
 /// a few stats, and with `force`, which `Incremental` passes for a build
 /// that started a directory. `Incremental` runs it once the build's new
 /// pack is written, so that it counts. Returns null if it did not run.
-pub fn maintainCompilations(gpa: std.mem.Allocator, io: Io, local_cache: Io.Dir, max_bytes: u64, force: bool) !?MaintainResult {
+pub fn maintainCompilations(gpa: Allocator, io: Io, local_cache: Io.Dir, max_bytes: u64, force: bool) !?MaintainResult {
     const now = Io.Clock.real.now(io);
     // Made if missing: a global cache whose only entries are tools in
     // `bs/o` keeps its stamp here too.
@@ -251,7 +253,7 @@ pub fn maintainCompilations(gpa: std.mem.Allocator, io: Io, local_cache: Io.Dir,
     // Each directory's files, stat'ed on several threads: hundreds of
     // directories take milliseconds on one.
     const Worker = struct {
-        fn run(gpa_: std.mem.Allocator, io_: Io, local: Io.Dir, c_: Io.Dir, o_: ?Io.Dir, tc_: ?Io.Dir, entries_: []Entry, first: usize, stride: usize) void {
+        fn run(gpa_: Allocator, io_: Io, local: Io.Dir, c_: Io.Dir, o_: ?Io.Dir, tc_: ?Io.Dir, entries_: []Entry, first: usize, stride: usize) void {
             var i = first;
             while (i < entries_.len) : (i += stride) {
                 const entry = &entries_[i];
@@ -393,6 +395,7 @@ fn trimTemporary(io: Io, local_cache: Io.Dir, now: Io.Timestamp) void {
     }
 }
 
+// ast-grep-ignore: public-struct-field-default -- counters: maintenance adds to zero
 pub const MaintainResult = struct { scanned: u32, deleted: u32 = 0, bytes: u64, bytes_after: u64 = 0 };
 
 /// Maps `sub_path` read-only, or returns null if it does not exist.
@@ -439,10 +442,10 @@ pub fn hash(seed: u64, bytes: []const u8) Hash {
 }
 
 test "maintainCompilations evicts the least recently used unlocked directories past the limit" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const t = std.testing;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const t = testing;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try t.expectEqual(4 << 30, parseSize("4G"));
     try t.expectEqual(512 << 20, parseSize("512m"));
@@ -481,10 +484,10 @@ test "maintainCompilations evicts the least recently used unlocked directories p
 }
 
 test "maintainCompilations counts a compilation's two output directories and evicts them with it" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const t = std.testing;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const t = testing;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const now = Io.Clock.real.now(io);
     // a, the least recently used, has 300 bytes in its directory and 200
@@ -517,10 +520,10 @@ test "maintainCompilations counts a compilation's two output directories and evi
 }
 
 test "maintainCompilations counts translate-c records with their outputs and evicts them by the record's mtime" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const t = std.testing;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const t = testing;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const now = Io.Clock.real.now(io);
     var d = try compilationDir(io, tmp.dir, 0xc);
@@ -556,10 +559,10 @@ test "maintainCompilations counts translate-c records with their outputs and evi
 }
 
 test "setTimestamps takes a file another process deleted as not found" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try std.testing.expectError(error.FileNotFound, setTimestamps(io, tmp.dir, "gone", .{ .modify_timestamp = .now }));
+    try testing.expectError(error.FileNotFound, setTimestamps(io, tmp.dir, "gone", .{ .modify_timestamp = .now }));
 }
 
 test {
@@ -570,10 +573,10 @@ test {
 }
 
 test "maintainCompilations keeps tools in use and recent programs, and ranks tools after newer compilations" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const t = std.testing;
-    var tmp = std.testing.tmpDir(.{});
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const t = testing;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const now = Io.Clock.real.now(io);
     const ago = struct {

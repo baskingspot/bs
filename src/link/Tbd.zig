@@ -10,6 +10,7 @@
 //! of its stub).
 
 const std = @import("std");
+const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const MachODylib = @import("MachODylib.zig");
 
@@ -26,7 +27,7 @@ pub const Error = error{ OutOfMemory, InvalidTbd };
 /// documents of the stub itself: their exports are its too, from their own
 /// stubs. Names point into `text` or `arena`.
 pub fn dylib(arena: Allocator, path: []const u8, text: []const u8) Error!struct { MachODylib, []const []const u8 } {
-    var d: MachODylib = .{ .path = path, .install_name = "", .current_version = 0x10000, .compatibility_version = 0x10000 };
+    var d: MachODylib = .{ .path = path, .install_name = "", .current_version = 0x10000, .compatibility_version = 0x10000, .exports = .empty, .implicit = false };
     const info = try scan(MachODylib.Export, arena, text, &d.exports);
     d.install_name = info.install_name orelse return error.InvalidTbd;
     d.current_version = info.current_version;
@@ -188,23 +189,23 @@ test exports {
         \\    thread-local-symbols: [ _tls_one ]
         \\...
     ;
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var set: std.StringHashMapUnmanaged(void) = .empty;
     try exports(arena, text, &set);
-    for ([_][]const u8{ "memset", "memset_pattern4", "puts", "weak_one", "cos", "sin", "tls_one", "OBJC_CLASS_$_NSObject", "OBJC_METACLASS_$_NSObject" }) |n| try std.testing.expect(set.contains(n));
-    for ([_][]const u8{ "x86_only", "NSObject", "System", "R8289209$_write", "/usr/lib/system/libsystem_m.dylib" }) |n| try std.testing.expect(!set.contains(n));
-    try std.testing.expectEqual(9, set.count());
+    for ([_][]const u8{ "memset", "memset_pattern4", "puts", "weak_one", "cos", "sin", "tls_one", "OBJC_CLASS_$_NSObject", "OBJC_METACLASS_$_NSObject" }) |n| try testing.expect(set.contains(n));
+    for ([_][]const u8{ "x86_only", "NSObject", "System", "R8289209$_write", "/usr/lib/system/libsystem_m.dylib" }) |n| try testing.expect(!set.contains(n));
+    try testing.expectEqual(9, set.count());
 
     // As a library: libsystem_m is a document of the stub, so nothing is
     // left to read elsewhere.
     const lib, const external = try dylib(arena, "libSystem.tbd", text);
-    try std.testing.expectEqualStrings("/usr/lib/libSystem.B.dylib", lib.install_name);
-    try std.testing.expectEqual(0, external.len);
-    try std.testing.expectEqual(MachODylib.Export{ .weak = true, .tls = false }, lib.exports.get("weak_one").?);
-    try std.testing.expectEqual(MachODylib.Export{ .weak = false, .tls = true }, lib.exports.get("tls_one").?);
-    try std.testing.expectEqual(MachODylib.Export{ .weak = false, .tls = false }, lib.exports.get("sin").?);
+    try testing.expectEqualStrings("/usr/lib/libSystem.B.dylib", lib.install_name);
+    try testing.expectEqual(0, external.len);
+    try testing.expectEqual(MachODylib.Export{ .weak = true, .tls = false }, lib.exports.get("weak_one").?);
+    try testing.expectEqual(MachODylib.Export{ .weak = false, .tls = true }, lib.exports.get("tls_one").?);
+    try testing.expectEqual(MachODylib.Export{ .weak = false, .tls = false }, lib.exports.get("sin").?);
 }
 
 test dylib {
@@ -231,16 +232,16 @@ test dylib {
         \\...
         \\
     ;
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const lib, const external = try dylib(arena, "Cocoa.tbd", text);
-    try std.testing.expectEqualStrings("/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa", lib.install_name);
-    try std.testing.expectEqual(24 << 16, lib.current_version);
-    try std.testing.expectEqual((1 << 16) | (2 << 8) | 12, lib.compatibility_version);
-    try std.testing.expectEqual(2, external.len);
-    try std.testing.expectEqualStrings("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", external[0]);
-    try std.testing.expectEqualStrings("/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData", external[1]);
-    for ([_][]const u8{ "CocoaVersionNumber", "CocoaVersionString", "OBJC_EHTYPE_$_NSException", "OBJC_IVAR_$_NSObject.isa" }) |n| try std.testing.expect(lib.exports.contains(n));
-    try std.testing.expectEqual(4, lib.exports.count());
+    try testing.expectEqualStrings("/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa", lib.install_name);
+    try testing.expectEqual(24 << 16, lib.current_version);
+    try testing.expectEqual((1 << 16) | (2 << 8) | 12, lib.compatibility_version);
+    try testing.expectEqual(2, external.len);
+    try testing.expectEqualStrings("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", external[0]);
+    try testing.expectEqualStrings("/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData", external[1]);
+    for ([_][]const u8{ "CocoaVersionNumber", "CocoaVersionString", "OBJC_EHTYPE_$_NSException", "OBJC_IVAR_$_NSObject.isa" }) |n| try testing.expect(lib.exports.contains(n));
+    try testing.expectEqual(4, lib.exports.count());
 }

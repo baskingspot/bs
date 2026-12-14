@@ -18,6 +18,7 @@
 //! Works in /tmp/bs-bench-cache, with a warm page cache.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Atom = @import("link/Atom.zig");
 const Elf = @import("link/Elf.zig");
@@ -325,7 +326,7 @@ pub fn main(init: std.process.Init) !void {
 /// `Elf.emitInput` from the mapped records with the manifest's numbered
 /// symbols. Checks the output against `expected`, if given. Returns open,
 /// input gathering, emit, and total times.
-fn relinkOnce(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, entry: Atom.SymbolKey, expected: ?[]const u8) ![4]u64 {
+fn relinkOnce(gpa: Allocator, io: Io, dir: Io.Dir, entry: Atom.SymbolKey, expected: ?[]const u8) ![4]u64 {
     const t0 = now(io);
     var m = (try Manifest.open(gpa, io, dir)).?;
     defer m.close(gpa, io);
@@ -361,7 +362,7 @@ fn relinkOnce(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, entry: Atom.SymbolKey
 }
 
 /// The first of the atoms sharing a key, with their debug entries.
-fn dedupe(arena: std.mem.Allocator, all: []const Atom, all_debug: []const Atom.Debug) !struct { []Atom, []Atom.Debug } {
+fn dedupe(arena: Allocator, all: []const Atom, all_debug: []const Atom.Debug) !struct { []Atom, []Atom.Debug } {
     var seen: std.AutoHashMapUnmanaged(Atom.SymbolKey, void) = .empty;
     var kept: std.ArrayList(Atom) = .empty;
     const new_index = try arena.alloc(u32, all.len);
@@ -384,7 +385,7 @@ fn dedupe(arena: std.mem.Allocator, all: []const Atom, all_debug: []const Atom.D
 
 /// The global store: a first build's 30k puts and commit, lookups with 1,
 /// 8, and 64 packs, maintenance, and concurrent builds writing at once.
-fn benchStores(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rand: std.Random, work: Io.Dir, atoms: []const Atom, debug: []const Atom.Debug, entry: Atom.SymbolKey) !void {
+fn benchStores(gpa: Allocator, arena: Allocator, io: Io, rand: std.Random, work: Io.Dir, atoms: []const Atom, debug: []const Atom.Debug, entry: Atom.SymbolKey) !void {
     const print = std.debug.print;
     const n_threads = std.Thread.getCpuCount() catch 1;
     const dep_list = try arena.alloc(Store.Dep, deps_per_unit);
@@ -438,7 +439,7 @@ fn benchStores(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rand: s
     // ---- Packs.
     {
         const PutBatch = struct {
-            fn run(b: *Store.Batch, a: std.mem.Allocator, us: Units, ks: []const Store.Key, first: usize) void {
+            fn run(b: *Store.Batch, a: Allocator, us: Units, ks: []const Store.Key, first: usize) void {
                 for (ks, first..) |k, u| _ = b.put(a, k, us.contents(u)) catch @panic("put failed");
             }
         };
@@ -481,7 +482,7 @@ fn benchStores(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rand: s
         // /dev/shm is here), and the relink reads the Atoms from it.
         {
             const PutRec = struct {
-                fn run(b: *Store.Batch, a: std.mem.Allocator, us: Units, ks: []const Store.Key, first: usize, offs: []usize) void {
+                fn run(b: *Store.Batch, a: Allocator, us: Units, ks: []const Store.Key, first: usize, offs: []usize) void {
                     for (ks, first..) |k, u| offs[u] = b.put(a, k, us.contents(u)) catch @panic("put failed");
                 }
             };
@@ -619,7 +620,7 @@ fn benchStores(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, rand: s
         // Concurrent builds: each writes its own 30k entries on one thread
         // and commits.
         const BuildRun = struct {
-            fn run(a: std.mem.Allocator, io_: Io, dir: Io.Dir, us: Units, ks: []const Store.Key) void {
+            fn run(a: Allocator, io_: Io, dir: Io.Dir, us: Units, ks: []const Store.Key) void {
                 var st: Store = Store.open(a, io_, dir) catch @panic("open failed");
                 defer st.close(a, io_);
                 var b: Store.Batch = .{};
@@ -674,7 +675,7 @@ const Stats = struct {
 /// bench-link's mixed ELF set: functions with debug info calling hot and
 /// random functions and referencing nearby constants, constants (a quarter
 /// emitted twice), data with absolute relocations, and bss.
-fn generate(arena: std.mem.Allocator, rand: std.Random, keys: []const Atom.SymbolKey, names: []const []const u8) !struct { []Atom, []Atom.Debug } {
+fn generate(arena: Allocator, rand: std.Random, keys: []const Atom.SymbolKey, names: []const []const u8) !struct { []Atom, []Atom.Debug } {
     var atoms: std.ArrayList(Atom) = .empty;
     // Each function's debug info, by its index in `atoms` before shuffling.
     var debug: std.ArrayList(Atom.Debug) = .empty;
@@ -709,12 +710,12 @@ fn generate(arena: std.mem.Allocator, rand: std.Random, keys: []const Atom.Symbo
         }
         const name = names[i];
         try debug.append(arena, .{ .atom = @intCast(atoms.items.len), .file = files[i % files.len], .name = name[std.mem.findScalarLast(u8, name, ':').? + 1 ..], .base_line = rand.uintLessThan(u32, 5000), .lines = lines.bytes.items });
-        try atoms.append(arena, .{ .key = keys[i], .name = name, .section = .text, .alignment = .@"16", .bytes = bytes, .targets = try arena.dupe(Atom.SymbolKey, targets.keys()), .relocs = relocs.items, .unwind = .frame_pointer });
+        try atoms.append(arena, .{ .key = keys[i], .name = name, .section = .text, .alignment = .@"16", .bytes = bytes, .targets = try arena.dupe(Atom.SymbolKey, targets.keys()), .relocs = relocs.items, .unwind = .frame_pointer, .zero_fill = 0 });
     }
     for (0..n_rodata) |i| {
         const bytes = try arena.alloc(u8, rand.intRangeAtMost(u32, 8, 128));
         rand.bytes(bytes);
-        const a: Atom = .{ .key = keys[n_text + i], .name = names[n_text + i], .section = .rodata, .alignment = .@"8", .bytes = bytes };
+        const a: Atom = .{ .key = keys[n_text + i], .name = names[n_text + i], .section = .rodata, .alignment = .@"8", .bytes = bytes, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none };
         try atoms.append(arena, a);
         if (i % 4 == 0) try atoms.append(arena, a);
     }
@@ -726,11 +727,11 @@ fn generate(arena: std.mem.Allocator, rand: std.Random, keys: []const Atom.Symbo
         if (t[0] == t[1]) t[1] = keys[0];
         const relocs = try arena.dupe(Atom.Reloc, &.{ .init(0, .x86_64_abs64, 0, 0), .init(8, .x86_64_abs64, 1, 0) });
         const k = n_text + n_rodata + i;
-        try atoms.append(arena, .{ .key = keys[k], .name = names[k], .section = .data, .alignment = .@"8", .bytes = bytes, .targets = t, .relocs = relocs });
+        try atoms.append(arena, .{ .key = keys[k], .name = names[k], .section = .data, .alignment = .@"8", .bytes = bytes, .targets = t, .relocs = relocs, .zero_fill = 0, .unwind = .none });
     }
     for (0..n_bss) |i| {
         const k = n_text + n_rodata + n_data + i;
-        try atoms.append(arena, .{ .key = keys[k], .name = names[k], .section = .bss, .alignment = .@"8", .zero_fill = 64 });
+        try atoms.append(arena, .{ .key = keys[k], .name = names[k], .section = .bss, .alignment = .@"8", .zero_fill = 64, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     }
     // Shuffle, as parallel CodeGen finishes in arbitrary order; the debug
     // entries follow their atoms.
