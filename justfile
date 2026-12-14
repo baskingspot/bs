@@ -41,7 +41,7 @@ sched-check *ARGS:
     BS_CACHE_CHECK=1 tools/conformance/run.py --default-runner --edit-verify --sched-check {{ ARGS }}
     BS_CACHE_CHECK=1 tools/conformance/run.py --std --sched-check {{ ARGS }}
 
-[doc("Lint Zig, Python, shell, Nix, Markdown, the workflows, and this justfile: zig fmt, ruff, shellcheck, nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
+[doc("Lint Zig, Python, shell, Nix, Markdown, the workflows, and this justfile: zig fmt, ruff, shellcheck, nix fmt, oxfmt, actionlint, zizmor, baskingspot-lint, and just --fmt")]
 [group("lint")]
 lint:
     zig fmt --check src build.zig build.zig.zon tools bench
@@ -52,6 +52,7 @@ lint:
     oxfmt --check README.md AGENTS.md CHANGELOG.md .github
     actionlint
     zizmor .
+    baskingspot-lint src
     just --fmt --check
 
 [doc("ziglint with the rules in .ziglint.zon. CI blocks on it")]
