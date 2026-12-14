@@ -20,16 +20,16 @@
 //! register is loaded. 16-byte values live in
 //! memory (wide integers; f80 and f128).
 
+const InternPool = @import("../../InternPool.zig");
 const Ir = @import("../../Ir.zig");
 const Inst = Ir.Inst;
-const InternPool = @import("../../InternPool.zig");
 const Type = @import("../../Type.zig");
-const Encoder = @import("Encoder.zig");
 const CodeGen = @import("CodeGen.zig");
-const Mem = Encoder.Mem;
-const Reg = Encoder.Reg;
 const Error = CodeGen.Error;
 const offsetMem = CodeGen.offsetMem;
+const Encoder = @import("Encoder.zig");
+const Mem = Encoder.Mem;
+const Reg = Encoder.Reg;
 
 /// The pointer register: not one cmpxchg16b uses.
 const ptr_reg: Reg = .r10;
@@ -71,7 +71,7 @@ pub fn store(cg: *CodeGen, data: Inst.Data) Error!void {
     const v = try cg.memOf(data.bin_op.rhs);
     try cg.load(ptr_reg, data.bin_op.lhs);
     try loadValue(cg, .rsi, .rdi, v);
-    const m = Mem.at(ptr_reg, 0);
+    const m: Mem = .at(ptr_reg, 0);
     try e.mov(.qword, .{ .reg = .rax }, .{ .mem = m });
     try e.mov(.qword, .{ .reg = .rdx }, .{ .mem = offsetMem(m, 8) });
     try e.push(.rbx);
@@ -119,7 +119,7 @@ pub fn rmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const operand = try cg.memOf(x.operand);
     try cg.load(ptr_reg, x.ptr);
     try loadValue(cg, .rsi, .rdi, operand);
-    const m = Mem.at(ptr_reg, 0);
+    const m: Mem = .at(ptr_reg, 0);
     try e.mov(.qword, .{ .reg = .rax }, .{ .mem = m });
     try e.mov(.qword, .{ .reg = .rdx }, .{ .mem = offsetMem(m, 8) });
     try e.push(.rbx);

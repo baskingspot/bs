@@ -22,20 +22,21 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../../Ir.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
 const Type = @import("../../Type.zig");
-const Encoder = @import("Encoder.zig");
-const CodeGen = @import("CodeGen.zig");
 const shared = @import("../vector.zig");
 const Lane = shared.Lane;
+const CodeGen = @import("CodeGen.zig");
+const Error = CodeGen.Error;
+const Mem = CodeGen.Mem;
+const Encoder = @import("Encoder.zig");
 const Reg = Encoder.Reg;
 const VReg = Encoder.VReg;
-const Mem = CodeGen.Mem;
-const Error = CodeGen.Error;
 
 /// A vector type lowered as lanes.
 const Shape = struct {

@@ -6,6 +6,7 @@
 //!   rename FILE OLD NEW   FILE with every use of the declaration OLD
 //!                         renamed, `.OLD` member accesses included, on
 //!                         stdout; exit 2 if OLD also names a field
+
 const std = @import("std");
 const Io = std.Io;
 const Ast = std.zig.Ast;

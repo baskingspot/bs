@@ -40,9 +40,10 @@ const std = @import("std");
 const assert = std.debug.assert;
 const macho = std.macho;
 const Allocator = std.mem.Allocator;
-const MachOInput = @import("MachOInput.zig");
+
 const Archive = @import("Archive.zig");
 const Atom = @import("Atom.zig");
+const MachOInput = @import("MachOInput.zig");
 
 pub const Input = @import("ElfMerge.zig").Input;
 
@@ -314,7 +315,7 @@ pub fn merge(gpa: Allocator, arena: Allocator, inputs: []const Input, diag: *[]c
         const raw = o.bytes[s.reloff..][0 .. @as(usize, s.nreloc) * 8];
         var prev_type: u4 = reloc_addend;
         for (0..s.nreloc) |ri| {
-            const r = Reloc.read(raw[ri * 8 ..][0..8]);
+            const r: Reloc = .read(raw[ri * 8 ..][0..8]);
             if (r.address & 0x8000_0000 != 0 or @as(u64, r.address) >= s.size) {
                 diag.* = try arena.print("{s}: a relocation outside its section", .{o.path});
                 return error.InvalidObject;
@@ -577,10 +578,10 @@ test "a merged object has its inputs' sections, symbols and relocations" {
             const raw = o.bytes[s.reloff..][0 .. @as(usize, s.nreloc) * 8];
             const out_raw = out.bytes[os.reloff..][0 .. @as(usize, os.nreloc) * 8];
             for (0..s.nreloc) |ri| {
-                const r = Reloc.read(raw[ri * 8 ..][0..8]);
+                const r: Reloc = .read(raw[ri * 8 ..][0..8]);
                 n_relocs += 1;
                 const m = for (0..os.nreloc) |k| {
-                    const x = Reloc.read(out_raw[k * 8 ..][0..8]);
+                    const x: Reloc = .read(out_raw[k * 8 ..][0..8]);
                     if (x.address == base + r.address and x.type == r.type) break x;
                 } else return error.TestExpectedEqual;
                 try testing.expectEqual(r.pcrel, m.pcrel);

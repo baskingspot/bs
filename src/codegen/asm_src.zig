@@ -3,12 +3,14 @@
 //! function (both backends' `fail`).
 
 const std = @import("std");
-const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
+
+const frontend = @import("frontend");
 const Ast = frontend.Ast;
+
 const InternPool = @import("../InternPool.zig");
-const Zcu = @import("../Zcu.zig");
 const Atom = @import("../link/Atom.zig");
+const Zcu = @import("../Zcu.zig");
 
 pub const Loc = struct { file: u32, span: Ast.Span };
 

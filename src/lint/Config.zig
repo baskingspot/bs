@@ -9,9 +9,10 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+
 const diag = @import("../diag.zig");
-const Rule = @import("rules.zig").Rule;
 const Linter = @import("Linter.zig");
+const Rule = @import("rules.zig").Rule;
 
 const Config = @This();
 

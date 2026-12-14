@@ -17,23 +17,24 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../../Ir.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
 const Type = @import("../../Type.zig");
-const Encoder = @import("Encoder.zig");
-const CodeGen = @import("CodeGen.zig");
 const Ssa = @import("../Ssa.zig");
 const shared = @import("../vector.zig");
-const int128 = @import("int128.zig");
 const Lane = shared.Lane;
-const Reg = Encoder.Reg;
+const CodeGen = @import("CodeGen.zig");
+const Error = CodeGen.Error;
+const Encoder = @import("Encoder.zig");
 const Mem = Encoder.Mem;
+const Reg = Encoder.Reg;
 const Xmm = Encoder.Xmm;
 const XmmRm = Encoder.XmmRm;
-const Error = CodeGen.Error;
+const int128 = @import("int128.zig");
 
 /// A vector type lowered as lanes.
 pub const Shape = struct {

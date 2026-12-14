@@ -19,19 +19,21 @@
 //! 0.16's, which bs does not serve.
 
 const std = @import("std");
+const Cache = std.Build.Cache;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Cache = std.Build.Cache;
-const main = @import("main.zig");
-const Frontend = @import("Frontend.zig");
-const BuildRunner = @import("BuildRunner.zig");
-const toolchain = @import("toolchain.zig");
-const language = @import("language.zig");
-const cache = @import("cache.zig");
+
 const maker = @import("fetch");
+const CliModule = maker.CliModule;
 const Package = maker.Package;
 const Fetch = Package.Fetch;
-const CliModule = maker.CliModule;
+
+const BuildRunner = @import("BuildRunner.zig");
+const cache = @import("cache.zig");
+const Frontend = @import("Frontend.zig");
+const language = @import("language.zig");
+const main = @import("main.zig");
+const toolchain = @import("toolchain.zig");
 
 pub fn run(init: std.process.Init, args: []const []const u8, choice: language.Choice) !void {
     const arena = init.arena.allocator();

@@ -9,9 +9,9 @@
 //!
 //! Upstream zig 0.17.1 compiles it too, which keeps it honest.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const elf = std.elf;
+const builtin = @import("builtin");
 
 /// Sets up thread-local storage the way std.start does, from the program
 /// headers the auxiliary vector (after `envp`) points to.

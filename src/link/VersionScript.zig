@@ -12,8 +12,9 @@
 //! first. What nothing matches stays global and unversioned.
 
 const std = @import("std");
-const testing = std.testing;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const VersionScript = @This();
 
 /// The script's file, for messages.

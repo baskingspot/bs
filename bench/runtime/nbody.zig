@@ -1,4 +1,5 @@
 //! The n-body simulation: f64 arithmetic on small structs passed by value.
+
 const std = @import("std");
 
 /// Exported and mutable, so no compiler treats the problem size as known.

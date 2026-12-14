@@ -44,42 +44,43 @@
 //! it.
 
 const std = @import("std");
-const Io = std.Io;
-const frontend = @import("frontend");
-const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const frontend = @import("frontend");
+
+const Emit = @import("../../Emit.zig");
+const Frontend = @import("../../Frontend.zig");
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../../Ir.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
-const Type = @import("../../Type.zig");
-const Emit = @import("../../Emit.zig");
+const IrPrint = @import("../../Ir/print.zig");
 const Atom = @import("../../link/Atom.zig");
-const Frontend = @import("../../Frontend.zig");
-const asm_src = @import("../asm_src.zig");
 const SymbolKey = Atom.SymbolKey;
-const Encoder = @import("Encoder.zig");
+const Type = @import("../../Type.zig");
+const asm_src = @import("../asm_src.zig");
+const Ssa = @import("../Ssa.zig");
+const switch_br = @import("../switch_br.zig");
+const shared_vector = @import("../vector.zig");
+const view = @import("../view.zig");
 const asm_insn = @import("asm_insn.zig");
-const asm_sve = @import("asm_sve.zig");
-const AsmOperand = asm_insn.Operand;
-const AsmMem = asm_insn.Mem;
-const VKind = asm_insn.VKind;
-const Modifier = asm_insn.Modifier;
 const Arrangement = asm_insn.Arrangement;
 const ParsedReg = asm_insn.GpReg;
-const vector = @import("vector.zig");
-const int128 = @import("int128.zig");
-const shared_vector = @import("../vector.zig");
-const Ssa = @import("../Ssa.zig");
-const view = @import("../view.zig");
-const switch_br = @import("../switch_br.zig");
-const IrPrint = @import("../../Ir/print.zig");
-const Reg = Encoder.Reg;
-const VReg = Encoder.VReg;
-const Size = Encoder.Size;
+const Modifier = asm_insn.Modifier;
+const AsmOperand = asm_insn.Operand;
+const VKind = asm_insn.VKind;
+const asm_sve = @import("asm_sve.zig");
+const Encoder = @import("Encoder.zig");
 const Cond = Encoder.Cond;
 const Float = Encoder.Float;
+const Reg = Encoder.Reg;
+const Size = Encoder.Size;
+const VReg = Encoder.VReg;
+const int128 = @import("int128.zig");
+const vector = @import("vector.zig");
 
 const CodeGen = @This();
 

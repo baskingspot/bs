@@ -1,8 +1,10 @@
 //! The edit hunter's `swap` project: the module `vm`, or its sibling's
 //! root module.
+
 const std = @import("std");
-const revo = @import("revo");
+
 const capi = @import("capi");
+const revo = @import("revo");
 
 pub const Op = enum { add, mul, nop };
 

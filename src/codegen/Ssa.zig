@@ -13,12 +13,13 @@
 //! it and keeps its capacity, so building allocates only while it grows.
 
 const std = @import("std");
-const testing = std.testing;
-const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const InternPool = @import("../InternPool.zig");
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
-const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
 
 const Ssa = @This();

@@ -3,9 +3,9 @@
 //! `std.testing` (`DebugAllocator`'s `.{}` and `.leak`) as 0.16's
 //! lib/compiler/test_runner.zig sets it up. See test_runner.zig.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const testing = std.testing;
+const builtin = @import("builtin");
 
 pub fn main(init: std.process.Init.Minimal) void {
     var start: usize = 0;

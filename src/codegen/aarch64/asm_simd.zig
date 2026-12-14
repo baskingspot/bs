@@ -8,12 +8,13 @@
 //! which also decides what is an error.
 
 const std = @import("std");
+const Feature = std.Target.aarch64.Feature;
+
 const asm_insn = @import("asm_insn.zig");
+const Arrangement = asm_insn.Arrangement;
 const Asm = asm_insn.Asm;
 const Error = Asm.Error;
 const Operand = asm_insn.Operand;
-const Arrangement = asm_insn.Arrangement;
-const Feature = std.Target.aarch64.Feature;
 
 /// Element sizes an instruction takes, a bit for each: bytes, halfwords,
 /// words and doublewords.

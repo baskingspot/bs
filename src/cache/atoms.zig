@@ -26,11 +26,12 @@
 //! Records are host-endian; both of bs's targets are little-endian hosts.
 
 const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
 const Io = std.Io;
 const testing = std.testing;
-const print = std.debug.print;
-const assert = std.debug.assert;
 const builtin = @import("builtin");
+
 const Atom = @import("../link/Atom.zig");
 
 comptime {
@@ -189,7 +190,7 @@ pub fn encode(atom: *const Atom, debug: ?*const Atom.Debug, out: []u8) void {
     w.writeAll(atom.bytes) catch unreachable;
     if (debug) |d| {
         for ([_][]const u8{ d.file, d.name, d.lines, d.unit, d.files, d.inline_names, d.inline_units, d.foreign_lines }) |bytes| w.writeAll(bytes) catch unreachable;
-        const runs = DebugRuns.at(w.end, debugHeader(d));
+        const runs: DebugRuns = .at(w.end, debugHeader(d));
         w.splatByteAll(0, runs.patches - w.end) catch unreachable;
         w.writeAll(@ptrCast(d.patches)) catch unreachable;
         w.writeAll(@ptrCast(d.foreign_patches)) catch unreachable;
@@ -316,7 +317,7 @@ pub inline fn view(rec: [*]align(alignment) const u8) struct { atom: Atom, debug
         off += dh.inline_units_len;
         const foreign_lines = rec[off..][0..dh.foreign_lines_len];
         off += dh.foreign_lines_len;
-        const runs = DebugRuns.at(off, dh);
+        const runs: DebugRuns = .at(off, dh);
         const patches: [*]const u32 = @ptrCast(@alignCast(rec + runs.patches));
         const foreign_patches: [*]const u32 = @ptrCast(@alignCast(rec + runs.foreign_patches));
         const inlines: [*]const Atom.Debug.Inline = @ptrCast(@alignCast(rec + runs.inlines));

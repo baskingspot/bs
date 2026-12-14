@@ -15,10 +15,10 @@
 //! and Darwin's, with BSD `#1/<n>` long names and a `__.SYMDEF` index.
 
 const std = @import("std");
-const testing = std.testing;
-const Io = std.Io;
 const elf = std.elf;
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 /// A member to write: its name, without the trailing `/`, and an ELF64
 /// ET_REL.

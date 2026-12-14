@@ -13,8 +13,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const builtin = @import("builtin");
-const tables = @import("cpu_tables_0_16.zig");
+
 const cpu_mod = @import("cpu.zig");
+const tables = @import("cpu_tables_0_16.zig");
 
 /// A CPU in 0.16's names.
 pub const Names = struct {

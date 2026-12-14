@@ -15,7 +15,6 @@
       url = "github:baskingspot/nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    mattware.follows = "baskingspot/mattware";
   };
 
   outputs =
@@ -45,6 +44,7 @@
           # The pinned upstream Zig releases: 0.17.1 builds bs, 0.16.0 is the
           # release before, for BS_ZIG_0_16 (nix/toolchain.nix).
           toolchain = import ./nix/toolchain.nix { inherit pkgs system; };
+          orgPkgs = pkgs.extend inputs.baskingspot.overlays.default;
         in
         {
           packages.zig = toolchain.zig;
@@ -57,7 +57,7 @@
             ];
             packages = [
               toolchain.zig
-              inputs.mattware.packages.${system}.ziglint
+              orgPkgs.zig-bin."0.17".ziglint
               pkgs.python3
               pkgs.ruff
             ]

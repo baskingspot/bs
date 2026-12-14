@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");

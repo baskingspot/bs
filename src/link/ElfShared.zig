@@ -4,9 +4,10 @@
 //! in docs/slop/architecture.md). Read in place.
 
 const std = @import("std");
-const Atom = @import("Atom.zig");
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
+
+const Atom = @import("Atom.zig");
 
 const ElfShared = @This();
 

@@ -19,21 +19,22 @@
 //! build whose files all stat as recorded runs nothing.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const main = @import("main.zig");
+const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+const BuildRunner = @import("BuildRunner.zig");
 const cache = @import("cache.zig");
+const cpu016 = @import("cpu016.zig");
+const CSource = @import("CSource.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
-const BuildRunner = @import("BuildRunner.zig");
-const ToolRecord = @import("ToolRecord.zig");
-const CSource = @import("CSource.zig");
-const toolchain = @import("toolchain.zig");
-const language = @import("language.zig");
 const InternPool = @import("InternPool.zig");
+const language = @import("language.zig");
+const main = @import("main.zig");
+const toolchain = @import("toolchain.zig");
+const ToolRecord = @import("ToolRecord.zig");
 const Zcu = @import("Zcu.zig");
-const cpu016 = @import("cpu016.zig");
-const builtin = @import("builtin");
 
 const Request = struct {
     source: []const u8,

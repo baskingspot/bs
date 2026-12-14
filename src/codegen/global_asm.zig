@@ -16,12 +16,13 @@
 
 const std = @import("std");
 const Io = std.Io;
-const Zcu = @import("../Zcu.zig");
-const InternPool = @import("../InternPool.zig");
+
 const Emit = @import("../Emit.zig");
+const InternPool = @import("../InternPool.zig");
 const Atom = @import("../link/Atom.zig");
-const CodeGen = @import("x86_64/CodeGen.zig");
+const Zcu = @import("../Zcu.zig");
 const CodeGenA64 = @import("aarch64/CodeGen.zig");
+const CodeGen = @import("x86_64/CodeGen.zig");
 
 /// Assembles every block of `emit.zcu.global_asm` into atoms and their
 /// global symbols into `emit.asm_symbols`. Returns false after reporting

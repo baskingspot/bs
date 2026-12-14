@@ -6,15 +6,16 @@
 //! loads and stores, the logical instructions), and brings the rest here.
 
 const std = @import("std");
+const Feature = std.Target.aarch64.Feature;
+
 const Atom = @import("../../link/Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 const asm_simd = @import("asm_simd.zig");
 const Encoder = @import("Encoder.zig");
+const Cond = Encoder.Cond;
 const Reg = Encoder.Reg;
 const VReg = Encoder.VReg;
-const Cond = Encoder.Cond;
 const Width = Encoder.Width;
-const Feature = std.Target.aarch64.Feature;
 
 /// The sf bit of an instruction on registers of width `w`.
 fn sfBit(w: Width) u32 {

@@ -17,19 +17,20 @@
 //! nothing.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const print = std.debug.print;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const cache = @import("cache.zig");
-const diag = @import("diag.zig");
-const ToolRecord = @import("ToolRecord.zig");
-const toolchain = @import("toolchain.zig");
-const Language = @import("language.zig").Language;
 const cpu_mod = @import("cpu.zig");
-const ar = @import("link/Archive.zig");
+const diag = @import("diag.zig");
 const Incremental = @import("Incremental.zig");
+const Language = @import("language.zig").Language;
+const ar = @import("link/Archive.zig");
 const main = @import("main.zig");
 const Musl = @import("Musl.zig");
+const toolchain = @import("toolchain.zig");
+const ToolRecord = @import("ToolRecord.zig");
 const upstream_lists = @import("upstream_lists.zig");
 
 const CSource = @This();

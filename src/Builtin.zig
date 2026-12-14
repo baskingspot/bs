@@ -14,9 +14,10 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const InternPool = @import("InternPool.zig");
+
 const cpu_mod = @import("cpu.zig");
 const cpu016 = @import("cpu016.zig");
+const InternPool = @import("InternPool.zig");
 const Language = @import("language.zig").Language;
 
 pub const OutputMode = enum { Exe, Obj, Lib };

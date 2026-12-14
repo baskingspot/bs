@@ -29,36 +29,38 @@
 //! 64-bit extended values that are truncated back.
 
 const std = @import("std");
-const Io = std.Io;
-const testing = std.testing;
-const frontend = @import("frontend");
-const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const frontend = @import("frontend");
+
+const cpu_mod = @import("../../cpu.zig");
+const Emit = @import("../../Emit.zig");
+const Frontend = @import("../../Frontend.zig");
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../../Ir.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
-const Type = @import("../../Type.zig");
-const Emit = @import("../../Emit.zig");
+const IrPrint = @import("../../Ir/print.zig");
 const Atom = @import("../../link/Atom.zig");
-const Frontend = @import("../../Frontend.zig");
 const SymbolKey = Atom.SymbolKey;
-const Encoder = @import("Encoder.zig");
+const Type = @import("../../Type.zig");
+const asm_src = @import("../asm_src.zig");
+const Ssa = @import("../Ssa.zig");
+const switch_br = @import("../switch_br.zig");
+const view = @import("../view.zig");
 const asm_insn = @import("asm_insn.zig");
 const asm_sse = @import("asm_sse.zig");
-const asm_src = @import("../asm_src.zig");
-const cpu_mod = @import("../../cpu.zig");
-const Ssa = @import("../Ssa.zig");
-const view = @import("../view.zig");
-const switch_br = @import("../switch_br.zig");
-const vector = @import("vector.zig");
 const atomic128 = @import("atomic128.zig");
-const IrPrint = @import("../../Ir/print.zig");
-const int128 = @import("int128.zig");
-const Reg = Encoder.Reg;
+const Encoder = @import("Encoder.zig");
 const Mem = Encoder.Mem;
+const Reg = Encoder.Reg;
 const Size = Encoder.Size;
+const int128 = @import("int128.zig");
+const vector = @import("vector.zig");
 
 const CodeGen = @This();
 
@@ -2054,7 +2056,7 @@ pub fn memOf(cg: *CodeGen, ref: Ref) Error!Mem {
 fn spillPair(cg: *CodeGen, inst: Inst.Index, p: Regs) Error!Mem {
     const gop = try cg.pair_spills.getOrPut(cg.gpa, @backingInt(inst));
     if (!gop.found_existing) gop.value_ptr.* = try cg.allocSlot(16, 8);
-    const m = Mem.at(.rbp, gop.value_ptr.*);
+    const m: Mem = .at(.rbp, gop.value_ptr.*);
     try cg.e.mov(.qword, .{ .mem = m }, .{ .reg = p.lo });
     try cg.e.mov(.qword, .{ .mem = offsetMem(m, 8) }, .{ .reg = p.hi });
     return m;
@@ -2064,7 +2066,7 @@ fn spillPair(cg: *CodeGen, inst: Inst.Index, p: Regs) Error!Mem {
 fn spillReg(cg: *CodeGen, inst: Inst.Index, r: Reg) Error!Mem {
     const gop = try cg.pair_spills.getOrPut(cg.gpa, @backingInt(inst));
     if (!gop.found_existing) gop.value_ptr.* = try cg.allocSlot(8, 8);
-    const m = Mem.at(.rbp, gop.value_ptr.*);
+    const m: Mem = .at(.rbp, gop.value_ptr.*);
     try cg.e.mov(.qword, .{ .mem = m }, .{ .reg = r });
     return m;
 }
@@ -2075,7 +2077,7 @@ fn spillXmm(cg: *CodeGen, inst: Inst.Index, x: Encoder.Xmm) Error!Mem {
     const gop = try cg.pair_spills.getOrPut(cg.gpa, @backingInt(inst));
     const size = Type.abiSize(cg.ip, cg.heldType(inst));
     if (!gop.found_existing) gop.value_ptr.* = try cg.allocSlot(@max(size, 8), @max(size, 8));
-    const m = Mem.at(.rbp, gop.value_ptr.*);
+    const m: Mem = .at(.rbp, gop.value_ptr.*);
     try cg.storeXmm(m, x, size);
     return m;
 }
@@ -2678,7 +2680,7 @@ const hint_rax: u8 = 0xfd;
 
 /// `r`'s index in `alloc_regs`, or `Ssa.no_reg`.
 fn allocIndex(r: Reg) u8 {
-    const i = std.mem.findScalar(Reg, &alloc_regs, r) orelse return Ssa.no_reg;
+    const i = std.mem.findScalar(Reg, &alloc_regs, r) orelse return Ssa.no_reg; // ziglint-ignore: Z010 -- a u8 constant of Ssa, which `.no_reg` cannot name
     return @intCast(i);
 }
 
@@ -3293,7 +3295,7 @@ fn loadArgRegs(cg: *CodeGen, args: []const Ref, tys: []const Index, locs: []cons
                     if (o.reads != null) break k;
                 } else 0
             ];
-            const slot = Mem.at(.rbp, try cg.allocSlot(16, 8));
+            const slot: Mem = .at(.rbp, try cg.allocSlot(16, 8));
             if (m.hi) |_| {
                 try cg.loadPair(.r10, .rax, m.arg);
                 try cg.e.mov(.qword, .{ .mem = offsetMem(slot, 8) }, .{ .reg = .rax });
@@ -3468,7 +3470,7 @@ fn genSplit(cg: *CodeGen, inst: Inst.Index, q: u32) Error!void {
     for (cg.split_now.items) |s| {
         cg.homes[s.v] = s.home;
         if (!s.reload or !returns or std.meta.eql(s.home, result)) continue;
-        const m = Mem.at(.rbp, cg.pair_spills.get(s.v).?);
+        const m: Mem = .at(.rbp, cg.pair_spills.get(s.v).?);
         switch (s.home) {
             .reg => |r| try cg.e.mov(.qword, .{ .reg = r }, .{ .mem = m }),
             .xmm => |x| try cg.loadXmm(x, memVal(cg.heldType(@fromBackingInt(s.v)), m)),
@@ -5068,8 +5070,8 @@ fn tiedOperand(cg: *CodeGen, inst: Inst.Index) u32 {
     }
     var t: T = .{};
     Ssa.forEachOperand(ir, inst, &t);
-    const first = t.first orelse return Ssa.no_tie;
-    const i = first.toIndex() orelse return Ssa.no_tie;
+    const first = t.first orelse return Ssa.no_tie; // ziglint-ignore: Z010 -- a u32 constant of Ssa, which `.no_tie` cannot name
+    const i = first.toIndex() orelse return Ssa.no_tie; // ziglint-ignore: Z010 -- a u32 constant of Ssa, which `.no_tie` cannot name
     // A by-reference argument's register holds its address (`Home.ind`),
     // whose memory the lowering may still read after writing the result.
     if (ir.instructions.items(.tag)[@backingInt(i)] == .arg and cg.fn_ty.cc == .auto and
@@ -7896,7 +7898,7 @@ fn atomicRmw(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const ty = data.ty_pl.ty;
     const bytes = Type.abiSize(ip, ty);
     const size = sizeOf(bytes);
-    const mem = Mem.at(.rcx, 0);
+    const mem: Mem = .at(.rcx, 0);
     try cg.load(.rcx, x.ptr);
     try cg.load(.rdx, x.operand);
     if (x.operation() != .Xchg and cg.isFloat(ty)) if (cg.sseType(ty)) |ft| {
@@ -9016,7 +9018,7 @@ fn loadVal(cg: *CodeGen, reg: Reg, v: Val) Error!void {
 fn valMem(cg: *CodeGen, v: Val) Error!Mem {
     if (v.loc == .mem) return v.loc.mem;
     const size = Type.abiSize(cg.ip, v.ty);
-    const m = Mem.at(.rbp, try cg.allocSlot(size, Type.abiAlignment(cg.ip, v.ty)));
+    const m: Mem = .at(.rbp, try cg.allocSlot(size, Type.abiAlignment(cg.ip, v.ty)));
     if (v.loc == .imm and !cg.passInRegs(v.ty)) {
         try cg.fillMem(m, size, 0xaa);
     } else if (v.loc == .xmm) {
@@ -9477,7 +9479,7 @@ fn setupCParams(cg: *CodeGen) Error!void {
         if (class == .none) continue;
         if (class == .elems) {
             // Gather the elements into the vector's bit mask.
-            const m = Mem.at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
+            const m: Mem = .at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
             cg.homes[@backingInt(inst)] = .{ .slot = m.disp };
             for (0..size / 8) |i| try cg.e.mov(.qword, .{ .mem = offsetMem(m, 8 * i) }, .{ .imm = 0 });
             const regs = @min(class.elems, 6 - gp);
@@ -9503,7 +9505,7 @@ fn setupCParams(cg: *CodeGen) Error!void {
             stack += @intCast(std.mem.alignForward(u64, size, 8));
             continue;
         }
-        const m = Mem.at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
+        const m: Mem = .at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
         cg.homes[@backingInt(inst)] = .{ .slot = m.disp };
         switch (class) {
             .int => try cg.storeReg(m, c_arg_regs[gp], size),
@@ -9598,7 +9600,7 @@ fn cVaArg(cg: *CodeGen, inst: Inst.Index, ty: Index, list: Ref) Error!void {
             try cg.e.alu(.cmp, .dword, .{ .reg = .rax }, .{ .imm = 176 - 16 * @as(i32, n.sse) });
             try cg.e.jcc(.a, .{ .label = on_stack });
         }
-        const slot = Mem.at(.rbp, try cg.allocSlot(16, 8));
+        const slot: Mem = .at(.rbp, try cg.allocSlot(16, 8));
         for (class.agg, 0..) |eb, i| {
             if (eb == .none) continue;
             const field: u32, const step: i32 = if (eb == .int) .{ 0, 8 } else .{ 4, 16 };
@@ -9727,7 +9729,7 @@ fn winCallArgs(cg: *CodeGen, args: []const Val, ret_ty: Index, dst: ?Mem, var_ar
         try cg.copyMem(m.*, try cg.valMem(a), size);
     };
     for (args, pos, mems) |a, p, m| if (p >= 4) {
-        const at = Mem.at(.rsp, @intCast(32 + 8 * (p - 4)));
+        const at: Mem = .at(.rsp, @intCast(32 + 8 * (p - 4)));
         switch (cg.winClass(a.ty, false)) {
             .none => {},
             .int, .sse => try cg.copyMem(at, try cg.valMem(a), Type.abiSize(ip, a.ty)),
@@ -9801,14 +9803,14 @@ fn setupWinParams(cg: *CodeGen) Error!void {
             try refs.append(cg.gpa, .{ .inst = inst, .ptr = off });
             continue;
         }
-        const m = Mem.at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
+        const m: Mem = .at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
         cg.homes[@backingInt(inst)] = .{ .slot = m.disp };
         if (class == .int) try cg.storeReg(m, win_arg_regs[p], size) else try cg.storeXmm(m, xmm_args[p], size);
     }
     for (refs.items) |ref| {
         const ty = cg.ir.instructions.items(.data)[@backingInt(ref.inst)].arg.ty;
         const size = Type.abiSize(ip, ty);
-        const m = Mem.at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
+        const m: Mem = .at(.rbp, try cg.allocSlot(size, Type.abiAlignment(ip, ty)));
         try cg.e.mov(.qword, .{ .reg = cg.r11() }, .{ .mem = Mem.at(.rbp, ref.ptr) });
         try cg.copyMem(m, Mem.at(cg.r11(), 0), size);
         cg.homes[@backingInt(ref.inst)] = .{ .slot = m.disp };
@@ -10343,7 +10345,7 @@ fn intFromFloat(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
     const rt_ty = rtIntType(info.bits, info.signedness);
     if (Type.abiSize(ip, rt_ty) == size) return cg.rtCall("int_from_float.zig", name, &.{operand}, rt_ty, dst);
     // A narrower result: the value fits, so its low bytes are normalized.
-    const tmp = Mem.at(.rbp, try cg.allocSlot(Type.abiSize(ip, rt_ty), Type.abiAlignment(ip, rt_ty)));
+    const tmp: Mem = .at(.rbp, try cg.allocSlot(Type.abiSize(ip, rt_ty), Type.abiAlignment(ip, rt_ty)));
     try cg.rtCall("int_from_float.zig", name, &.{operand}, rt_ty, tmp);
     try cg.copyMem(dst, tmp, size);
 }
@@ -10491,8 +10493,8 @@ fn mulLimbsLoop(cg: *CodeGen, dst: Mem, lhs: Mem, rhs: Mem, n: u32) Error!void {
     // operands, which may be constants.
     try e.lea(.qword, .r10, lhs);
     try e.lea(.qword, cg.r11(), rhs);
-    const lhs_at = Mem.at(.r10, 0);
-    const rhs_at = Mem.at(cg.r11(), 0);
+    const lhs_at: Mem = .at(.r10, 0);
+    const rhs_at: Mem = .at(cg.r11(), 0);
     const outer = try e.newLabel();
     const inner = try e.newLabel();
     const last = try e.newLabel();
@@ -10531,7 +10533,7 @@ fn mulLimbsLoop(cg: *CodeGen, dst: Mem, lhs: Mem, rhs: Mem, n: u32) Error!void {
 fn shiftWide(cg: *CodeGen, left: bool, dst: Mem, ty: Index, v: Val, amount: Val) Error!void {
     const e = &cg.e;
     const n = cg.limbCount(ty);
-    const buf = Mem.at(.rbp, try cg.allocSlot(@as(u64, n) * 16, 8));
+    const buf: Mem = .at(.rbp, try cg.allocSlot(@as(u64, n) * 16, 8));
     const src_half = if (left) limb(buf, n) else buf;
     const pad_half = if (left) buf else limb(buf, n);
     try cg.copyMem(src_half, v.loc.mem, @as(u64, n) * 8);

@@ -7,8 +7,8 @@
 //! Copyright (c) Zig contributors. MIT licensed (see LICENSE-ZIG).
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
 /// The sources of libc.a for `arch` among a language's `src_files`
 /// (`CSource.Recipe.musl_sources`), relative to the lib directory's

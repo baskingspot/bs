@@ -7,29 +7,30 @@
 //! is the synchronization point once function bodies run in parallel.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const print = std.debug.print;
-const frontend = @import("frontend");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+
+const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 
-const Frontend = @import("Frontend.zig");
-const Language = @import("language.zig").Language;
-const compiler_rt_exports = @import("compiler_rt_exports.zig");
 const cache = @import("cache.zig");
+const compiler_rt_exports = @import("compiler_rt_exports.zig");
+const cpu_mod = @import("cpu.zig");
+const diag = @import("diag.zig");
+const Frontend = @import("Frontend.zig");
+const Incremental = @import("Incremental.zig");
 const InternPool = @import("InternPool.zig");
 const Ir = @import("Ir.zig");
+const IrPrint = @import("Ir/print.zig");
+const Language = @import("language.zig").Language;
+const Linter = @import("lint/Linter.zig");
+const lint_rules = @import("lint/rules.zig");
 const Replay = @import("Replay.zig");
 const Sema = @import("Sema.zig");
 const Type = @import("Type.zig");
-const diag = @import("diag.zig");
-const IrPrint = @import("Ir/print.zig");
-const Incremental = @import("Incremental.zig");
-const cpu_mod = @import("cpu.zig");
-const Linter = @import("lint/Linter.zig");
-const lint_rules = @import("lint/rules.zig");
 
 const Zcu = @This();
 

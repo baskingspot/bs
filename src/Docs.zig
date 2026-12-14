@@ -16,6 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+
 const main = @import("main.zig");
 
 const viewer = @embedFile("docs_wasm");

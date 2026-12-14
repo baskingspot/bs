@@ -8,10 +8,10 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const testing = std.testing;
-const builtin = @import("builtin");
 const Cpu = std.Target.Cpu;
 const x86 = std.Target.x86;
+const testing = std.testing;
+const builtin = @import("builtin");
 
 /// x86_64's baseline CPU, the default for an explicit target.
 pub const baseline: Cpu = x86.cpu.x86_64.toCpu(.x86_64);

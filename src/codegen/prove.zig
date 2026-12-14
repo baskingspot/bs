@@ -28,9 +28,10 @@
 //! InternPool only.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");

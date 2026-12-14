@@ -1,4 +1,5 @@
 //! std.AutoHashMap(u64, u64): hashing, probing, growth, and lookups.
+
 const std = @import("std");
 
 /// Exported and mutable, so no compiler treats the problem size as known.

@@ -31,8 +31,9 @@
 const std = @import("std");
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
-const ElfInput = @import("ElfInput.zig");
+
 const Atom = @import("Atom.zig");
+const ElfInput = @import("ElfInput.zig");
 
 pub const Input = struct { path: []const u8, bytes: []const u8 };
 

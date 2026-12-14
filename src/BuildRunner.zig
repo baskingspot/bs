@@ -12,15 +12,16 @@
 //! build with nothing changed reuses it without relinking.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const main = @import("main.zig");
+const Allocator = std.mem.Allocator;
+
+const Build16 = @import("Build16.zig");
 const cache = @import("cache.zig");
 const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
-const toolchain = @import("toolchain.zig");
 const language = @import("language.zig");
-const Build16 = @import("Build16.zig");
+const main = @import("main.zig");
+const toolchain = @import("toolchain.zig");
 
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const arena = init.arena.allocator();

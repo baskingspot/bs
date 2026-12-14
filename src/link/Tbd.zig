@@ -10,8 +10,9 @@
 //! of its stub).
 
 const std = @import("std");
-const testing = std.testing;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const MachODylib = @import("MachODylib.zig");
 
 /// Adds the names `text` exports, without Darwin's leading underscore, to

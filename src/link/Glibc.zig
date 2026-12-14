@@ -10,13 +10,17 @@
 
 const std = @import("std");
 const Io = std.Io;
-const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const Version = std.SemanticVersion;
-const Glibc = @This();
-const ElfObject = @import("ElfObject.zig");
+const testing = std.testing;
+
 const ElfDynamic = @import("ElfDynamic.zig");
+const ElfObject = @import("ElfObject.zig");
 const ElfShared = @import("ElfShared.zig");
+
+pub const Arch = @import("Atom.zig").Unwind.Arch;
+
+const Glibc = @This();
 
 pub const Lib = struct {
     name: []const u8,
@@ -56,8 +60,6 @@ fn soname(arch: Arch, lib: u8) []const u8 {
     if (lib == lib_ld) return Io.Dir.path.basename(interp(arch));
     return libs[lib].soname;
 }
-
-pub const Arch = @import("Atom.zig").Unwind.Arch;
 
 /// The names glibc gives the data object `name` names, at one address, or
 /// none. abilists does not say which names share one, so an executable

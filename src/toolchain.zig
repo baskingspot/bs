@@ -7,13 +7,14 @@
 //! "Finding upstream zig" in docs/slop/architecture.md).
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
-const Io = std.Io;
 const build_options = @import("build_options");
+
 const cache = @import("cache.zig");
-const main = @import("main.zig");
 const Language = @import("language.zig").Language;
+const main = @import("main.zig");
 
 pub const Found = struct { found: ?[]const u8, looked: []const u8 };
 

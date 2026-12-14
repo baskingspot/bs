@@ -1,4 +1,5 @@
 //! Sieve of Eratosthenes: tight loops over a byte array, with bounds checks.
+
 const std = @import("std");
 
 /// Exported and mutable, so no compiler treats the problem size as known.

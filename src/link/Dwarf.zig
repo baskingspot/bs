@@ -31,12 +31,14 @@
 //! (`Atom.Debug.lines`).
 
 const std = @import("std");
-const Io = std.Io;
 const assert = std.debug.assert;
 const DW = std.dwarf;
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
+
 const Atom = @import("Atom.zig");
 const ref = @import("Elf.zig").ref;
+
 const Dwarf = @This();
 
 /// The output's units, in first-use order, with what `place` built.
@@ -981,7 +983,7 @@ pub const ChunkWriter = struct {
     /// Writes the entry `debug` of the `size`-byte function at `addr`,
     /// whose file is `file_of` (see `layOutChunk`) and whose symbol is
     /// `linkage_name`.
-    pub inline fn entry(w: *ChunkWriter, debug: *const Atom.Debug, linkage_name: []const u8, addr: u64, size: u64, file_of: u32) void {
+    pub inline fn entry(w: *ChunkWriter, debug: *const Atom.Debug, linkage_name: []const u8, addr: u64, size: u64, file_of: u32) void { // ziglint-ignore: Z037 -- pub inline, called from Elf.zig and MachO.zig; Z037 reads `pub inline` as private
         const k = file_of >> file_bits;
         const files: FileMap = .{ .c = w.c, .locals = w.c.locals.items[w.c.local_starts.items[w.n]..], .file = w.c.file_map[file_of & (1 << file_bits) - 1] };
         w.n += 1;

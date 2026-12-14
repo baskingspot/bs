@@ -61,30 +61,31 @@
 //! address for the calling thread in x0.
 
 const std = @import("std");
-const Io = std.Io;
-const testing = std.testing;
-const assert = std.debug.assert;
-const builtin = @import("builtin");
-const macho = std.macho;
-const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const Atom = @import("Atom.zig");
-const Dwarf = @import("Dwarf.zig");
+const assert = std.debug.assert;
 /// DW_AT_language of the compile units: C99, as upstream's LLVM backend
 /// (its macOS Debug default) writes it, since lldb has no Zig type system
 /// and shows no functions or inlined frames for DW_LANG_Zig units.
 const dwarf_language = std.dwarf.LANG.C99;
-const Elf = @import("Elf.zig");
-const a64 = @import("aarch64.zig");
-const MachODylib = @import("MachODylib.zig");
+const Io = std.Io;
+const macho = std.macho;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const builtin = @import("builtin");
+
 const Encoder = @import("../codegen/aarch64/Encoder.zig");
+const a64 = @import("aarch64.zig");
 const pageDelta = a64.pageDelta;
-const patchAdrp = a64.patchAdrp;
 const pageOffScale = a64.pageOffScale;
+const patchAdrp = a64.patchAdrp;
+const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
-const SymbolTable = Elf.SymbolTable;
+const Dwarf = @import("Dwarf.zig");
+const Elf = @import("Elf.zig");
 const parallel = Elf.parallel;
+const SymbolTable = Elf.SymbolTable;
 const writeStruct = Elf.writeStruct;
+const MachODylib = @import("MachODylib.zig");
 
 comptime {
     // Structs are copied into the output as host bytes.
@@ -898,7 +899,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype,
     // the kernel maps every page the starts list from the file, so a
     // listed zero-fill page (__bss, __thread_bss) would read the bytes
     // that follow __DATA in the file instead of zeros.
-    const cf = ChainedFixupsLayout.init(n_segs, @intFromBool(dylib == null), seg_present, fixups_seg, seg_start, seg_file_end, bind_imports);
+    const cf: ChainedFixupsLayout = .init(n_segs, @intFromBool(dylib == null), seg_present, fixups_seg, seg_start, seg_file_end, bind_imports);
     const fixups_off = linkedit_off;
     const trie_off = fixups_off + cf.size;
     // A dylib's exports trie, from where its atoms went.
@@ -2731,10 +2732,8 @@ const ChainedFixupsLayout = struct {
     /// numbered in order.
     seg_ordinal: [3]u32,
 
-    const header_size = 28;
     const starts_off = 32;
     const dyld_chained_ptr_64_offset = 6;
-    const dyld_chained_ptr_start_none = 0xffff;
     const dyld_chained_import = 1;
 
     /// `first_ordinal` is __TEXT's segment index: 1 after an executable's

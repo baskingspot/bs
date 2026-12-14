@@ -32,14 +32,15 @@
 
 const std = @import("std");
 const Io = std.Io;
-const testing = std.testing;
 const macho = std.macho;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const Atom = @import("Atom.zig");
+const SymbolKey = Atom.SymbolKey;
 const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
 const MachO = @import("MachO.zig");
-const SymbolKey = Atom.SymbolKey;
 
 pub const Export = ElfDynamic.Export;
 pub const Import = ElfDynamic.Import;

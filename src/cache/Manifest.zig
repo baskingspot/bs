@@ -67,14 +67,16 @@
 //! checksummed; a torn record at the end is ignored and overwritten.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const cache = @import("../cache.zig");
+const Hash = cache.Hash;
 const Pack = @import("Pack.zig");
 const result_codec = @import("results.zig");
-const Hash = cache.Hash;
+
 pub const NumberedAtom = @import("../link/Elf.zig").NumberedAtom;
 
 const Manifest = @This();

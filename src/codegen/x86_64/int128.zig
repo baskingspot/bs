@@ -13,18 +13,19 @@
 //! products of a multiplication.
 
 const std = @import("std");
-const Ir = @import("../../Ir.zig");
-const Inst = Ir.Inst;
+
 const InternPool = @import("../../InternPool.zig");
 const Index = InternPool.Index;
+const Ir = @import("../../Ir.zig");
+const Inst = Ir.Inst;
 const Type = @import("../../Type.zig");
-const Encoder = @import("Encoder.zig");
-const CodeGen = @import("CodeGen.zig");
 const Ssa = @import("../Ssa.zig");
-const Reg = Encoder.Reg;
-const Operand = Encoder.Operand;
+const CodeGen = @import("CodeGen.zig");
 const Error = CodeGen.Error;
 const offsetMem = CodeGen.offsetMem;
+const Encoder = @import("Encoder.zig");
+const Operand = Encoder.Operand;
+const Reg = Encoder.Reg;
 
 /// Whether `ty` is an integer type lowered here.
 pub fn is128(ip: *const InternPool, ty: Index) bool {

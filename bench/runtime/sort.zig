@@ -1,5 +1,6 @@
 //! std.mem.sort (block sort) and std.mem.sortUnstable (pdqsort) on u32s:
 //! generic std code, comparator calls, and memory traffic.
+
 const std = @import("std");
 
 /// Exported and mutable, so no compiler treats the problem size as known.

@@ -2,7 +2,9 @@
 //! text (ASCII, accented, CJK, emoji) into a 200x60 screen each frame and
 //! renders the frame's escape sequences into memory. Prints the bytes
 //! rendered and a hash of the last frame, so builds can be compared.
+
 const std = @import("std");
+
 const vaxis = @import("vaxis");
 
 /// Exported and mutable, so no compiler treats the problem size as known.

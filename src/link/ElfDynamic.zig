@@ -20,8 +20,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
-const Atom = @import("Atom.zig");
+
 const a64 = @import("aarch64.zig");
+const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 
 /// A symbol the output defines for other modules: the atom `key` (or a

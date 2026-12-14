@@ -6,9 +6,10 @@
 //! are caller bugs and trip assertions.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const Atom = @import("../../link/Atom.zig");
 const SymbolKey = Atom.SymbolKey;
 

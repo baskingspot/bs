@@ -1,5 +1,6 @@
 //! std.fmt through a std.Io.Writer: formatting integers and strings,
 //! interface (vtable) calls, and slices.
+
 const std = @import("std");
 
 /// Exported and mutable, so no compiler treats the problem size as known.

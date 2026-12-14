@@ -16,9 +16,10 @@
 //! is named in a note (`Choice.minimum_zon`).
 
 const std = @import("std");
-const testing = std.testing;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const main = @import("main.zig");
 
 pub const Language = @import("frontend").Language;

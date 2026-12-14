@@ -6,9 +6,10 @@
 //! on the same keys.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 const print = std.debug.print;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const InternPool = @import("InternPool.zig");
 const Index = InternPool.Index;
 const Key = InternPool.Key;

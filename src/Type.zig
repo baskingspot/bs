@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+
 const InternPool = @import("InternPool.zig");
 const Index = InternPool.Index;
 

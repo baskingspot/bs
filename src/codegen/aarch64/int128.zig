@@ -13,18 +13,19 @@
 //! (`Out`), else in x9 and x10, which it then moves home.
 
 const std = @import("std");
+
+const InternPool = @import("../../InternPool.zig");
+const Index = InternPool.Index;
 const Ir = @import("../../Ir.zig");
 const Inst = Ir.Inst;
 const Ref = Inst.Ref;
-const InternPool = @import("../../InternPool.zig");
-const Index = InternPool.Index;
 const Type = @import("../../Type.zig");
-const Encoder = @import("Encoder.zig");
-const CodeGen = @import("CodeGen.zig");
 const Ssa = @import("../Ssa.zig");
-const Reg = Encoder.Reg;
-const Cond = Encoder.Cond;
+const CodeGen = @import("CodeGen.zig");
 const Error = CodeGen.Error;
+const Encoder = @import("Encoder.zig");
+const Cond = Encoder.Cond;
+const Reg = Encoder.Reg;
 
 /// Whether `ty` is an integer type lowered here.
 pub fn is128(ip: *const InternPool, ty: Index) bool {
@@ -66,7 +67,7 @@ pub fn tiedOperand(cg: *CodeGen, inst: Inst.Index) u32 {
         .not, .intcast, .trunc, .bitcast => data.ty_op.operand,
         else => return Ssa.no_tie,
     };
-    const i = ref.toIndex() orelse return Ssa.no_tie;
+    const i = ref.toIndex() orelse return Ssa.no_tie; // ziglint-ignore: Z010 -- a u32 constant of Ssa, which `.no_tie` cannot name
     return if (lowers(cg, inst) == .pair and is128(cg.ip, cg.typeOf(ref))) @backingInt(i) else Ssa.no_tie;
 }
 

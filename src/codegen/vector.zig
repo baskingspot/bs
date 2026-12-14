@@ -12,11 +12,12 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
-const Type = @import("../Type.zig");
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
+const Type = @import("../Type.zig");
 const Ssa = @import("Ssa.zig");
 
 pub const Op = union(enum) {

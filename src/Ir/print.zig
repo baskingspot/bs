@@ -9,14 +9,16 @@
 //! ```
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Writer = Io.Writer;
+const Allocator = std.mem.Allocator;
+
+const Language = @import("frontend").Language;
+
 const InternPool = @import("../InternPool.zig");
 const Ir = @import("../Ir.zig");
-const Type = @import("../Type.zig");
-const Language = @import("frontend").Language;
 const Inst = Ir.Inst;
+const Type = @import("../Type.zig");
 
 pub fn dump(ir: *const Ir, ip: *const InternPool, w: *Writer) Writer.Error!void {
     const func = ip.keyPayload(.func, ir.func);

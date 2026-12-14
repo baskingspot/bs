@@ -4,12 +4,13 @@
 //! docs/slop/architecture.md for the output form and its rules.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const testing = std.testing;
 const print = std.debug.print;
-const frontend = @import("frontend");
+const Io = std.Io;
 const Writer = Io.Writer;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const frontend = @import("frontend");
 
 /// A kind of error, stable once released: never renamed or reused. Text
 /// output shows it as `error[<name>]`; `unclassified` is not shown.
@@ -686,13 +687,13 @@ pub fn builtinHint(name: []const u8) ?[]const u8 {
 test migrationHint {
     try testing.expect(migrationHint("std", "io", null) != null);
     // Generic arguments are ignored, and `*` covers a container.
-    try testing.expect(std.mem.startsWith(u8, migrationHint("array_list.Aligned(u8,null)", "init", null).?, "std.ArrayList is unmanaged"));
-    try testing.expect(std.mem.startsWith(u8, migrationHint("os", "fd_t", null).?, "std.os keeps"));
+    try testing.expectStringStartsWith(migrationHint("array_list.Aligned(u8,null)", "init", null).?, "std.ArrayList is unmanaged");
+    try testing.expectStringStartsWith(migrationHint("os", "fd_t", null).?, "std.os keeps");
     try testing.expectEqual(null, migrationHint("mem", "eql", null));
     try testing.expectEqual(null, migrationHint("array_list.Alignedd", "init", null));
     // The name accessed next picks a hint for the path.
-    try testing.expect(std.mem.startsWith(u8, migrationHint("std", "io", "AnyWriter").?, "std.io.AnyWriter"));
-    try testing.expect(std.mem.startsWith(u8, migrationHint("std", "io", "getStdOut").?, "std.io is now"));
+    try testing.expectStringStartsWith(migrationHint("std", "io", "AnyWriter").?, "std.io.AnyWriter");
+    try testing.expectStringStartsWith(migrationHint("std", "io", "getStdOut").?, "std.io is now");
     try testing.expect(migrationHint("@typeInfo(lang.Type).@\"union\".tag_type.?", "Int", null) != null);
 }
 
@@ -980,8 +981,6 @@ fn sourceExcerpt(l: Loc) ?[]const u8 {
     line = std.mem.trim(u8, line, " \t");
     return if (line.len == 0) null else line;
 }
-
-const JsonLoc = struct { file: []const u8, line: u32, col: u32, span: [2]u32 };
 
 fn renderJson(w: *Writer, d: Diagnostic) Writer.Error!void {
     const JsonNote = struct { file: ?[]const u8 = null, line: ?u32 = null, col: ?u32 = null, span: ?[2]u32 = null, msg: []const u8, count: ?u32 = null, src: ?[]const u8 = null };

@@ -13,16 +13,17 @@
 //! the caller's constants. Runs on the Sema thread, which may intern.
 
 const std = @import("std");
-const testing = std.testing;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
 const Tag = Inst.Tag;
 const Type = @import("../Type.zig");
-const Ssa = @import("Ssa.zig");
 const sroa = @import("sroa.zig");
+const Ssa = @import("Ssa.zig");
 
 /// What an operand must be for a rule to match.
 const Pat = enum {

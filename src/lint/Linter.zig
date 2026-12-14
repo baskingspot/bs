@@ -32,13 +32,15 @@
 //! SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const testing = std.testing;
-const print = std.debug.print;
 const assert = std.debug.assert;
+const print = std.debug.print;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
+
 const rules = @import("rules.zig");
 
 const Linter = @This();

@@ -10,13 +10,14 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Encoder = @import("Encoder.zig");
-const asm_insn = @import("asm_insn.zig");
-const Reg = Encoder.Reg;
-const Xmm = Encoder.Xmm;
-const Size = Encoder.Size;
 const Feature = std.Target.x86.Feature;
+
+const asm_insn = @import("asm_insn.zig");
 const Fail = asm_insn.Fail;
+const Encoder = @import("Encoder.zig");
+const Reg = Encoder.Reg;
+const Size = Encoder.Size;
+const Xmm = Encoder.Xmm;
 
 pub const Operand = union(enum) {
     xmm: Xmm,

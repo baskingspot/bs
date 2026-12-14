@@ -204,7 +204,7 @@ The rest is the org's:
 - Commits are signed, and the subject is one line, `area: summary`. A body
   says why when the subject cannot. Do not rewrite pushed history. GitHub
   rejects an unsigned commit on `main`.
-- Format and lint every language that ships or that CI depends on: `zig fmt`
+- Format and lint every language that ships or that CI depends on: `ziglint fmt`
   for Zig, ruff for Python, shellcheck for shell. `just lint` runs them.
   `tools/mchunt/` is a test driver and is exempt.
 - Pin every GitHub Action by SHA with a version comment. The workflows call

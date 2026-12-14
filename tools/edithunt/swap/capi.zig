@@ -1,5 +1,6 @@
 //! The edit hunter's `swap` project: `@import("revo")` names root.zig's
 //! module, whose name differs between the two programs.
+
 const revo = @import("revo");
 
 pub fn scaled(x: u32) u32 {

@@ -18,14 +18,15 @@
 //! Works in /tmp/bs-bench-cache, with a warm page cache.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Atom = @import("link/Atom.zig");
-const Elf = @import("link/Elf.zig");
+const Allocator = std.mem.Allocator;
+
 const cache = @import("cache.zig");
 const Manifest = cache.Manifest;
 const Pack = cache.Pack;
 const Store = cache.Store;
+const Atom = @import("link/Atom.zig");
+const Elf = @import("link/Elf.zig");
 
 const n_text = 80_000;
 const n_rodata = 15_000;

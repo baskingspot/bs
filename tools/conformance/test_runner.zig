@@ -23,9 +23,9 @@
 //! own runner. Output uses the raw `write` system call rather than `std.Io`
 //! writers, to keep the runner's own language and std surface small.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const testing = std.testing;
+const builtin = @import("builtin");
 
 pub fn main(init: std.process.Init.Minimal) void {
     var start: usize = 0;

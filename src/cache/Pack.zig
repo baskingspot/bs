@@ -22,14 +22,15 @@
 //! File: `Header`, then atom records (`cache.atoms`), each 16-byte aligned.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const cache = @import("../cache.zig");
-const atoms_codec = @import("atoms.zig");
-const Atom = @import("../link/Atom.zig");
 const Hash = cache.Hash;
+const Atom = @import("../link/Atom.zig");
+const atoms_codec = @import("atoms.zig");
 
 const Pack = @This();
 
@@ -301,14 +302,14 @@ pub const LinkAtoms = struct {
         return d;
     }
 
-    pub inline fn prefetch(in: LinkAtoms, i: usize, comptime keys: bool) void {
+    pub inline fn prefetch(in: LinkAtoms, i: usize, comptime keys: bool) void { // ziglint-ignore: Z037 -- pub inline, called from Incremental.zig; Z037 reads `pub inline` as private
         _ = keys;
         const p = in.rec(i);
         @prefetch(p, .{});
         @prefetch(p + 64, .{});
     }
 
-    pub inline fn prefetchDebug(in: LinkAtoms, j: usize) void {
+    pub inline fn prefetchDebug(in: LinkAtoms, j: usize) void { // ziglint-ignore: Z037 -- pub inline, called from Incremental.zig; Z037 reads `pub inline` as private
         @prefetch(in.rec(in.debug_atoms[j]), .{});
     }
 };

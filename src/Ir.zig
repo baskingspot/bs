@@ -9,9 +9,12 @@
 //! target-independent and precise enough to interpret.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
 const InternPool = @import("InternPool.zig");
+
+pub const dump = @import("Ir/print.zig").dump;
 
 const Ir = @This();
 
@@ -828,5 +831,3 @@ pub fn typeOfIndex(ir: *const Ir, inst: Inst.Index, ip: *const InternPool) Inter
         },
     };
 }
-
-pub const dump = @import("Ir/print.zig").dump;

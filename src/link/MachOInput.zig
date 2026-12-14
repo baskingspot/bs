@@ -14,9 +14,10 @@
 const std = @import("std");
 const macho = std.macho;
 const Allocator = std.mem.Allocator;
+
+const Archive = @import("Archive.zig");
 const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
-const Archive = @import("Archive.zig");
 const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
 const MachO = @import("MachO.zig");
@@ -355,7 +356,7 @@ fn readTlvs(in: *MachOInput, o: *Object) Error!void {
         @memset(list, null);
         const relocs = o.bytes[s.reloff..][0 .. @as(usize, s.nreloc) * 8];
         for (0..s.nreloc) |k| {
-            const r = Reloc.read(relocs[k * 8 ..][0..8]);
+            const r: Reloc = .read(relocs[k * 8 ..][0..8]);
             if (r.address % 24 != 16 or r.type != @backingInt(macho.reloc_type_arm64.ARM64_RELOC_UNSIGNED) or !r.external or r.address / 24 >= list.len) continue;
             if (r.symbolnum >= o.syms.len) return error.InvalidObject;
             const sym = o.syms[r.symbolnum];

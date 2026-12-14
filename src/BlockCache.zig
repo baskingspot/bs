@@ -12,9 +12,9 @@
 //! lock guards the lists: large blocks are rare next to small ones.
 
 const std = @import("std");
-const testing = std.testing;
-const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const BlockCache = @This();
 

@@ -26,16 +26,19 @@
 //! unit again (`Encoder.fallbacks` counts them by kind).
 
 const std = @import("std");
-const Io = std.Io;
 const assert = std.debug.assert;
-const frontend = @import("frontend");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
+
+const frontend = @import("frontend");
 const Zir = frontend.Zir;
+
 const InternPool = @import("../InternPool.zig");
-const Zcu = @import("../Zcu.zig");
-const IrPrint = @import("../Ir/print.zig");
-const Index = InternPool.Index;
 const Hash = InternPool.Hash;
+const Index = InternPool.Index;
+const IrPrint = @import("../Ir/print.zig");
+const Zcu = @import("../Zcu.zig");
+
 pub const Items = @import("Manifest.zig").Items;
 
 /// An operand: a static index (below `InternPool.static_len`), `none_ref`,

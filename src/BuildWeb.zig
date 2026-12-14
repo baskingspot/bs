@@ -10,8 +10,9 @@
 
 const std = @import("std");
 const Io = std.Io;
-const main = @import("main.zig");
+
 const cache = @import("cache.zig");
+const main = @import("main.zig");
 
 const wasm = @embedFile("build_web_wasm");
 

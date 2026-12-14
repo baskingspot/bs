@@ -18,37 +18,39 @@
 //! the units it does not re-analyze.
 
 const std = @import("std");
-const print = std.debug.print;
 const assert = std.debug.assert;
-const frontend = @import("frontend");
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+
+const frontend = @import("frontend");
+
 const cache = @import("cache.zig");
+const atoms_codec = cache.atoms;
+const Hash = cache.Hash;
 const Manifest = cache.Manifest;
 const Pack = cache.Pack;
-const Store = cache.Store;
-const atoms_codec = cache.atoms;
-const seeds = cache.seeds;
 const results = cache.results;
-const Hash = cache.Hash;
-const Frontend = @import("Frontend.zig");
-const Language = @import("language.zig").Language;
-const InternPool = @import("InternPool.zig");
-const Zcu = @import("Zcu.zig");
+const seeds = cache.seeds;
+const Store = cache.Store;
 const Emit = @import("Emit.zig");
+const Frontend = @import("Frontend.zig");
+const InternPool = @import("InternPool.zig");
+const Language = @import("language.zig").Language;
+const Archive = @import("link/Archive.zig");
 const Atom = @import("link/Atom.zig");
 const Elf = @import("link/Elf.zig");
-const ElfObject = @import("link/ElfObject.zig");
 const ElfDynamic = @import("link/ElfDynamic.zig");
-const Glibc = @import("link/Glibc.zig");
-const Archive = @import("link/Archive.zig");
-const ElfMerge = @import("link/ElfMerge.zig");
 const ElfInput = @import("link/ElfInput.zig");
-const MachOInput = @import("link/MachOInput.zig");
+const ElfMerge = @import("link/ElfMerge.zig");
+const ElfObject = @import("link/ElfObject.zig");
 const ElfShared = @import("link/ElfShared.zig");
+const Glibc = @import("link/Glibc.zig");
 const MachO = @import("link/MachO.zig");
 const MachODylib = @import("link/MachODylib.zig");
+const MachOInput = @import("link/MachOInput.zig");
 const Replay = @import("Replay.zig");
+const Zcu = @import("Zcu.zig");
 
 const Incremental = @This();
 

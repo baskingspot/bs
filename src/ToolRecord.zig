@@ -9,8 +9,9 @@
 //! its output directory as one entry, by the record's mtime.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const cache = @import("cache.zig");
 
 /// A record: `Header`, `n` `Entry`s, then the paths.

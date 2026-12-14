@@ -41,17 +41,18 @@
 //! .data.rel.ro, so the object links into PIEs and shared objects.
 
 const std = @import("std");
-const Io = std.Io;
-const testing = std.testing;
 const assert = std.debug.assert;
 const elf = std.elf;
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const a64_fields = @import("aarch64.zig");
 const Atom = @import("Atom.zig");
+const SymbolKey = Atom.SymbolKey;
 const Dwarf = @import("Dwarf.zig");
 const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
-const SymbolKey = Atom.SymbolKey;
-const a64_fields = @import("aarch64.zig");
 
 /// A symbol the object defines for other objects: the atom `key`, as
 /// `name`.

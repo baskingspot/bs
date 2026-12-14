@@ -1,9 +1,11 @@
 //! The edit hunter's `swap` project (see hunt.py's `Project`): revo's
 //! module layout. Its sibling builds vm.zig as the root module and this
 //! file as the module `vm`.
+
 const std = @import("std");
-const vm = @import("vm");
+
 const capi = @import("capi");
+const vm = @import("vm");
 
 pub const baselib = struct {
     pub const version: u32 = 3;

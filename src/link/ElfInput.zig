@@ -13,12 +13,13 @@
 const std = @import("std");
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
+
+const Archive = @import("Archive.zig");
 const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
-const Archive = @import("Archive.zig");
-const ElfShared = @import("ElfShared.zig");
 const Elf = @import("Elf.zig");
 const ElfDynamic = @import("ElfDynamic.zig");
+const ElfShared = @import("ElfShared.zig");
 
 const ElfInput = @This();
 

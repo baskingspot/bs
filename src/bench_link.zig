@@ -34,9 +34,10 @@
 //! the previous output in place and into a new file, on 1 and all threads.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 const print = std.debug.print;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const Atom = @import("link/Atom.zig");
 const Elf = @import("link/Elf.zig");
 const MachO = @import("link/MachO.zig");

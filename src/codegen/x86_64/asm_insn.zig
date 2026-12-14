@@ -13,13 +13,14 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Encoder = @import("Encoder.zig");
-const Reg = Encoder.Reg;
-const Size = Encoder.Size;
-const Mem = Encoder.Mem;
-const Cond = Encoder.Cond;
-const Rm = Encoder.Rm;
 const Feature = std.Target.x86.Feature;
+
+const Encoder = @import("Encoder.zig");
+const Cond = Encoder.Cond;
+const Mem = Encoder.Mem;
+const Reg = Encoder.Reg;
+const Rm = Encoder.Rm;
+const Size = Encoder.Size;
 
 pub const Operand = union(enum) {
     /// `named` for a `%[name]` operand, which a size suffix resizes.

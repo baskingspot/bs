@@ -42,15 +42,16 @@
 //! `count` sorted keys, `count` `Loc`s, and a 257-entry fan-out table.
 
 const std = @import("std");
-const testing = std.testing;
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
 const cache = @import("../cache.zig");
-const Language = @import("../language.zig").Language;
-const atoms_codec = @import("atoms.zig");
-const Atom = @import("../link/Atom.zig");
 const Hash = cache.Hash;
+const Language = @import("../language.zig").Language;
+const Atom = @import("../link/Atom.zig");
+const atoms_codec = @import("atoms.zig");
 
 const Store = @This();
 
@@ -687,7 +688,10 @@ pub fn write(store: *Store, gpa: Allocator, io: Io, batches: []Batch, keep: ?Io.
     const now: i64 = @intCast(store.opened.toNanoseconds());
     const id = store.next_id;
     store.next_id = null;
-    const k = keep orelse return try writePack(gpa, io, store.dir, parts[0..n_parts], now, now, id);
+    const k = keep orelse {
+        const value = try writePack(gpa, io, store.dir, parts[0..n_parts], now, now, id);
+        return value;
+    };
     const name = try writePack(gpa, io, k, parts[0..n_parts], now, now, id);
     try placeInStore(io, k, store.dir, &name);
     return name;

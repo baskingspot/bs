@@ -7,9 +7,9 @@
 //! produced it (CodeGen's arena, the cache) keeps them alive until the link.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-const assert = std.debug.assert;
 
 const Atom = @This();
 
@@ -913,8 +913,8 @@ test "content keys distinguish relocation targets" {
     const b: SymbolKey = .fromName("b");
     const bytes: [8]u8 = @splat(0);
     const relocs: []const Reloc = &.{.init(0, .x86_64_abs64, 0, 0)};
-    const ka = SymbolKey.fromContents(.rodata, .@"8", &bytes, &.{a}, relocs);
-    const kb = SymbolKey.fromContents(.rodata, .@"8", &bytes, &.{b}, relocs);
+    const ka: SymbolKey = .fromContents(.rodata, .@"8", &bytes, &.{a}, relocs);
+    const kb: SymbolKey = .fromContents(.rodata, .@"8", &bytes, &.{b}, relocs);
     try testing.expect(ka != kb);
     try testing.expectEqual(ka, SymbolKey.fromContents(.rodata, .@"8", &bytes, &.{a}, relocs));
 }

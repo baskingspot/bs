@@ -1,4 +1,5 @@
 //! Recursive calls: call overhead, argument passing, and the return path.
+
 const std = @import("std");
 
 /// Exported and mutable, so no compiler treats the problem size as known.

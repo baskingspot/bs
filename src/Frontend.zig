@@ -17,20 +17,22 @@
 //! which thread lowered what.
 
 const std = @import("std");
-const testing = std.testing;
+const assert = std.debug.assert;
 const print = std.debug.print;
-const frontend = @import("frontend");
-const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const builtin = @import("builtin");
+
+const frontend = @import("frontend");
 const Ast = frontend.Ast;
-const Zir = frontend.Zir;
 const AstGen = frontend.AstGen;
-const assert = std.debug.assert;
+const Zir = frontend.Zir;
+
+const zirDir = @import("cache.zig").zirDir;
+const Language = @import("language.zig").Language;
 const LintConfig = @import("lint/Config.zig");
 const Linter = @import("lint/Linter.zig");
-const Language = @import("language.zig").Language;
-const zirDir = @import("cache.zig").zirDir;
 
 const Frontend = @This();
 
@@ -1122,22 +1124,13 @@ const CacheDir = struct {
         return .{ .{ .instructions = insts, .extra = extra, .string_bytes = string_bytes }, mm, summary };
     }
 
-    /// The summary of the cached ZIR for `hash`, read into `buf`.
-    fn loadSummary(cd: *const CacheDir, gpa: Allocator, io: Io, hash: Hash, buf: *std.ArrayList(u8)) !Summary {
-        const name = std.fmt.bytesToHex(hash, .lower);
-        const f = try cd.dir.openFile(io, &name, .{});
-        defer f.close(io);
-        _, _, const summary = try readSummary(f, gpa, io, buf);
-        return summary;
-    }
-
     fn readSummary(f: Io.File, gpa: Allocator, io: Io, buf: *std.ArrayList(u8)) !struct { BlobHeader, BlobLayout, Summary } {
         try buf.resize(gpa, @max(buf.capacity, 4096));
         buf.items.len = try f.readPositionalAll(io, buf.items, 0);
         if (buf.items.len < @sizeOf(BlobHeader)) return error.CorruptCache;
         const header = std.mem.bytesToValue(BlobHeader, buf.items[0..@sizeOf(BlobHeader)]);
         if (!std.mem.eql(u8, &header.magic, &blob_magic)) return error.CorruptCache;
-        const layout = BlobLayout.of(header);
+        const layout: BlobLayout = .of(header);
         if (buf.items.len < layout.tags) {
             const have = buf.items.len;
             try buf.resize(gpa, layout.tags);
@@ -1178,7 +1171,7 @@ const CacheDir = struct {
             .summary_len = @intCast(summary.names.len),
             .flags = .{ .has_errors = summary.has_errors },
         };
-        const layout = BlobLayout.of(header);
+        const layout: BlobLayout = .of(header);
         const data_bytes: []const u8 = if (data_has_safety_tag) data: {
             const raw = try gpa.alloc([8]u8, n);
             for (raw, zir.instructions.items(.data)) |*r, *data| r.* = @as(*const HackDataLayout, @ptrCast(data)).data;

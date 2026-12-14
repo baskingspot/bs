@@ -53,21 +53,23 @@
 //! (`x86_64_tlsld`, `x86_64_dtpoff32`).
 
 const std = @import("std");
-const Io = std.Io;
-const testing = std.testing;
 const assert = std.debug.assert;
-const builtin = @import("builtin");
-const elf = std.elf;
-const Allocator = std.mem.Allocator;
-const Atom = @import("Atom.zig");
-const Dwarf = @import("Dwarf.zig");
-const ElfDynamic = @import("ElfDynamic.zig");
-const a64 = @import("aarch64.zig");
-const Encoder = @import("../codegen/x86_64/Encoder.zig");
 /// DW_AT_language of the compile units: Zig, as upstream's self-hosted
 /// backend (its Linux Debug default) writes it, which gdb reads.
 const dwarf_language = std.dwarf.LANG.Zig;
+const elf = std.elf;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const builtin = @import("builtin");
+
+const Encoder = @import("../codegen/x86_64/Encoder.zig");
+const a64 = @import("aarch64.zig");
+const Atom = @import("Atom.zig");
 const SymbolKey = Atom.SymbolKey;
+const Dwarf = @import("Dwarf.zig");
+const ElfDynamic = @import("ElfDynamic.zig");
+
 const Elf = @This();
 
 comptime {

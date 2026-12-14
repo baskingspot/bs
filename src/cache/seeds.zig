@@ -28,13 +28,15 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const frontend = @import("frontend");
 const Allocator = std.mem.Allocator;
+
+const frontend = @import("frontend");
 const Zir = frontend.Zir;
+
 const Frontend = @import("../Frontend.zig");
-const Manifest = @import("Manifest.zig");
 const Tag = @import("../Incremental.zig").Tag;
 const Linter = @import("../lint/Linter.zig");
+const Manifest = @import("Manifest.zig");
 
 /// An input whose content changed since the manifest was written.
 pub const Changed = struct {

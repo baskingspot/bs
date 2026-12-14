@@ -11,28 +11,32 @@
 //! "Comptime memory" section.
 
 const std = @import("std");
-const Io = std.Io;
-const testing = std.testing;
-const frontend = @import("frontend");
-const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
-const Ast = frontend.Ast;
-const Linter = @import("lint/Linter.zig");
-const lint_rules = @import("lint/rules.zig");
-const Zir = frontend.Zir;
-const BigInt = std.math.big.int.Managed;
+const Io = std.Io;
 const BigIntConst = std.math.big.int.Const;
+const BigInt = std.math.big.int.Managed;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
+const frontend = @import("frontend");
+const Ast = frontend.Ast;
+const Zir = frontend.Zir;
+
+const vector = @import("codegen/vector.zig");
+const diag = @import("diag.zig");
+const OriginKind = @import("diag.zig").OriginKind;
+const Frontend = @import("Frontend.zig");
+const Incremental = @import("Incremental.zig");
+const DependeeMap = @import("Incremental.zig").DependeeMap;
 const InternPool = @import("InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("Ir.zig");
 const Ref = Ir.Inst.Ref;
+const IrPrint = @import("Ir/print.zig");
+const Linter = @import("lint/Linter.zig");
+const lint_rules = @import("lint/rules.zig");
 const Type = @import("Type.zig");
 const Zcu = @import("Zcu.zig");
-const IrPrint = @import("Ir/print.zig");
-const vector = @import("codegen/vector.zig");
-const diag = @import("diag.zig");
-const Incremental = @import("Incremental.zig");
 
 const Sema = @This();
 
@@ -3047,8 +3051,6 @@ fn addDep(sema: *Sema, dependee: Zcu.Dependee, conditional: bool) !u32 {
     try sema.deps_conditional.append(sema.gpa, conditional);
     return len;
 }
-
-const DependeeMap = @import("Incremental.zig").DependeeMap;
 
 /// An empty dependee map, with capacity from an earlier unit if one is
 /// pooled.
@@ -8916,21 +8918,6 @@ fn resolveMemberBody(sema: *Sema, block: *Block, body: []const Zir.Inst.Index, b
     return sema.resolveInlineBody(block, body, break_target);
 }
 
-/// Stable key of a comptime call: the callee's key and the stable hashes of
-/// its arguments.
-fn inliningKey(sema: *Sema, inlining: *const Block.Inlining) Allocator.Error![]const u8 {
-    const ip = sema.ip;
-    var aw: Io.Writer.Allocating = .init(sema.arena);
-    const w = &aw.writer;
-    w.print("{s}(", .{ip.stringSlice(ip.getNav(ip.keyPayload(.func, inlining.func).owner_nav).key)}) catch return error.OutOfMemory;
-    for (inlining.args, 0..) |arg, i| {
-        if (i != 0) w.writeAll(",") catch return error.OutOfMemory;
-        if (arg != .none) w.print("{x}", .{ip.stableHash(arg)}) catch return error.OutOfMemory;
-    }
-    w.writeAll(")") catch return error.OutOfMemory;
-    return aw.written();
-}
-
 fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref {
     const data = sema.code.instructions.items(.data)[@backingInt(inst)].ptr_type;
     const extra = sema.code.extraData(Zir.Inst.PtrType, data.payload_index);
@@ -13534,13 +13521,6 @@ fn forgetConstAlloc(sema: *Sema, root: Ir.Inst.Index) void {
     _ = sema.const_allocs.remove(root);
 }
 
-/// Stops tracking the `const` local `ptr` addresses, which something other
-/// than a store writes.
-fn forgetConstAllocOf(sema: *Sema, ptr: Ref) void {
-    if (sema.const_allocs.count() == 0) return;
-    if (sema.constAllocRoot(ptr)) |r| sema.forgetConstAlloc(r.alloc);
-}
-
 /// `const` local `alloc`, done being initialized, as a pointer to a
 /// comptime-known value if every store into it was comptime-known, as
 /// upstream does; else null. The runtime stores stay but go unread.
@@ -14988,7 +14968,10 @@ fn reinterpretLoad(sema: *Sema, block: *Block, src: Src, ptr: Index) CompileErro
             // The field viewed as a one-element array (`*T` to `*[1]T`).
             if (sema.ip.keyTag(ty) == .array_type and sema.ip.keyPayload(.array_type, ty).len == 1 and
                 sema.ip.keyPayload(.array_type, ty).child == sema.ip.typeOf(v))
-                return try sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = &.{v} } } });
+            {
+                const value = try sema.intern(.{ .aggregate = .{ .ty = ty, .storage = .{ .elems = &.{v} } } });
+                return value;
+            }
             return v;
         }
         return sema.failUnsupported(block, src, "reinterpreting memory at comptime");
@@ -15303,7 +15286,10 @@ fn readMemBytes(sema: *Sema, ty: Index, buf_in: []const u8, undef: []const bool)
             const fv = (try sema.readMemBytes(ft, buf[0..@intCast(fs)], undef[0..@intCast(fs)])) orelse continue;
             best = .{ .i = @intCast(i), .size = fs, .val = fv };
         }
-        const b = best orelse return try sema.undefValue(ty);
+        const b = best orelse {
+            const value = try sema.undefValue(ty);
+            return value;
+        };
         const result = try sema.intern(.{ .un = .{ .ty = ty, .tag = try sema.unionFieldTagValue(ty, b.i), .val = b.val } });
         return result;
     }
@@ -15839,8 +15825,6 @@ fn failInvalidFieldAccess(sema: *Sema, block: *Block, src: Src, ty: Index, name:
     try sema.noteOrigin(block, src, .operand, if (Type.class(ip, ty) == .optional) .optional else .error_union);
     return err;
 }
-
-const OriginKind = @import("diag.zig").OriginKind;
 
 /// Notes where the value at `operand` (`depth` into it) comes from, for
 /// the most recent error, and gives the error the fix there
@@ -22079,7 +22063,7 @@ fn inlineCall(sema: *Sema, caller: *Block, src: Src, func: Index, args: []Ref, h
     defer sema.inline_depth -= 1;
     const f = ip.keyPayload(.func, func);
     const fn_ty = ip.keyPayload(.func_type, f.ty);
-    const saved = CalleeScope.enter(sema, func);
+    const saved: CalleeScope = .enter(sema, func);
     defer saved.leave(sema);
     // Parameter and return types evaluate at comptime, the body at runtime.
     var ct_block = sema.calleeBlock(caller, func);
@@ -22192,7 +22176,7 @@ fn genericParamType(sema: *Sema, caller: *Block, src: Src, func: Index, prior: [
     // that exceeds it here exceeds it there too).
     const saved_count = sema.branch_count;
     defer sema.branch_count = saved_count;
-    const saved = CalleeScope.enter(sema, func);
+    const saved: CalleeScope = .enter(sema, func);
     defer saved.leave(sema);
     var callee_block = sema.calleeBlock(caller, func);
     defer callee_block.deinitInsts();
@@ -22360,7 +22344,7 @@ fn walkComptimeCall(sema: *Sema, caller: *Block, src: Src, func: Index, args: []
     defer if (sema.bc) |bc| {
         bc.depth -= 1;
     };
-    const saved = CalleeScope.enter(sema, func);
+    const saved: CalleeScope = .enter(sema, func);
     defer saved.leave(sema);
     var callee_block = sema.calleeBlock(caller, func);
     defer callee_block.deinitInsts();
@@ -23331,7 +23315,7 @@ const BcExit = union(enum) {
 fn bcRun(sema: *Sema, caller: *Block, src: Src, func: Index, body: *const Zcu.Bytecode, args: []const Index) BcError!Index {
     const gpa = sema.gpa;
     const declared = try sema.bcDeclareBody(body);
-    const saved = CalleeScope.enter(sema, func);
+    const saved: CalleeScope = .enter(sema, func);
     defer saved.leave(sema);
     var block = sema.calleeBlock(caller, func);
     defer block.deinitInsts();
@@ -23918,7 +23902,7 @@ fn instantiate(sema: *Sema, caller: *Block, src: Src, func: Index, args: []Ref, 
     var runtime_types: std.ArrayList(Index) = .empty;
     var runtime_args: std.ArrayList(Ref) = .empty;
     const ret_ty = blk: {
-        const saved = CalleeScope.enter(sema, func);
+        const saved: CalleeScope = .enter(sema, func);
         defer saved.leave(sema);
         var callee_block = sema.calleeBlock(caller, func);
         defer callee_block.deinitInsts();
@@ -24642,8 +24626,6 @@ fn zirShuffle(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ref
 
 // ---------------------------------------------------------------------------
 // Tests: analyze a source file and compare the IR dump or the errors.
-
-const Frontend = @import("Frontend.zig");
 
 /// Appended to test sources: these tests have no std, so safety checks
 /// call these handlers, as a root `panic` namespace overrides std's.

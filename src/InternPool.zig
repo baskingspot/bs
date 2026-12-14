@@ -17,14 +17,15 @@
 //! `static_len` is also an InternPool index.
 
 const std = @import("std");
-const testing = std.testing;
-const frontend = @import("frontend");
-const Io = std.Io;
-const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
-const Zir = frontend.Zir;
+const Io = std.Io;
 const BigIntConst = std.math.big.int.Const;
 const Limb = std.math.big.Limb;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const frontend = @import("frontend");
+const Zir = frontend.Zir;
 
 const InternPool = @This();
 
@@ -1620,7 +1621,7 @@ inline fn itemOf(ip: *const InternPool, index: Index) ItemRef {
 }
 
 /// The `Key` tag of `index`, from its item tag alone.
-pub inline fn keyTag(ip: *const InternPool, index: Index) KeyTag {
+pub inline fn keyTag(ip: *const InternPool, index: Index) KeyTag { // ziglint-ignore: Z037 -- pub inline, called throughout src; Z037 reads `pub inline` as private
     return keyTagOf(ip.itemOf(index).tag);
 }
 

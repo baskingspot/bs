@@ -18,18 +18,20 @@
 //! serializes (`bs build --print-configuration-path`): each import under
 //! its import name, and each step's root module under the step's name.
 
-const Doc = @This();
-
 const std = @import("std");
-const Io = std.Io;
-const Allocator = std.mem.Allocator;
+
 const frontend = @import("frontend");
-const Ast = frontend.Ast;
-const Configuration = std.Build.Configuration;
-const main = @import("main.zig");
+
 const Frontend = @import("Frontend.zig");
 const language = @import("language.zig");
+const main = @import("main.zig");
 const toolchain = @import("toolchain.zig");
+
+const Doc = @This();
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Ast = frontend.Ast;
+const Configuration = std.Build.Configuration;
 
 arena: Allocator,
 io: Io,

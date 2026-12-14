@@ -4,13 +4,14 @@
 //! LICENSE-ZIG).
 
 const std = @import("std");
-const frontend = @import("frontend");
 const Io = std.Io;
 const mem = std.mem;
-const process = std.process;
 const Allocator = std.mem.Allocator;
-const Color = std.zig.Color;
+const process = std.process;
 const fatal = std.process.fatal;
+const Color = std.zig.Color;
+
+const frontend = @import("frontend");
 
 const usage_fmt =
     \\Usage: zig fmt [file]...

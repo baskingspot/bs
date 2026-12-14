@@ -13,27 +13,29 @@
 
 const std = @import("std");
 const print = std.debug.print;
-const frontend = @import("frontend");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+
+const frontend = @import("frontend");
 const Zir = frontend.Zir;
+
 const cache = @import("cache.zig");
-const inline_ir = @import("codegen/inline.zig");
+const Hash = cache.Hash;
 const Manifest = cache.Manifest;
 const Pack = cache.Pack;
 const results = cache.results;
-const IrPrint = @import("Ir/print.zig");
 const seeds = cache.seeds;
-const Hash = cache.Hash;
-const Frontend = @import("Frontend.zig");
-const InternPool = @import("InternPool.zig");
-const Zcu = @import("Zcu.zig");
+const inline_ir = @import("codegen/inline.zig");
 const Emit = @import("Emit.zig");
-const Atom = @import("link/Atom.zig");
+const Frontend = @import("Frontend.zig");
 const Incremental = @import("Incremental.zig");
-const Sema = @import("Sema.zig");
 const Tag = Incremental.Tag;
+const InternPool = @import("InternPool.zig");
 const Index = InternPool.Index;
+const IrPrint = @import("Ir/print.zig");
+const Atom = @import("link/Atom.zig");
+const Sema = @import("Sema.zig");
+const Zcu = @import("Zcu.zig");
 
 const Replay = @This();
 

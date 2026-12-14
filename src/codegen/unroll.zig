@@ -10,12 +10,13 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
 const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
-const Ssa = @import("Ssa.zig");
 const inline_ir = @import("inline.zig");
+const Ssa = @import("Ssa.zig");
 
 /// The most iterations a loop is unrolled for.
 pub const max_trips = 8;
