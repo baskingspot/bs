@@ -31,6 +31,11 @@ heads: [class_count]usize,
 const min_class = 16;
 const class_count = (@bitSizeOf(usize) - min_class) * 4;
 
+/// A cache over child that holds at most cap bytes of freed blocks.
+pub fn init(child: Allocator, cap: usize) BlockCache {
+    return .{ .child = child, .cap = cap, .cached = 0, .mutex = .unlocked, .heads = @splat(0) };
+}
+
 pub fn allocator(c: *BlockCache) Allocator {
     return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
 }
@@ -130,7 +135,7 @@ test "size classes" {
 }
 
 test "reuses large blocks within its cap" {
-    var c: BlockCache = .{ .child = std.heap.page_allocator, .cap = 3 << 17, .cached = 0, .mutex = .unlocked, .heads = @splat(0) };
+    var c: BlockCache = .init(std.heap.page_allocator, 3 << 17);
     defer c.deinit();
     const a = c.allocator();
     // Small blocks go to the child.

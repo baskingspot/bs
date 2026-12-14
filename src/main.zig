@@ -408,7 +408,7 @@ const own_gpa = builtin.mode == .debug or (builtin.mode == .safe and !builtin.li
 /// blocks for reuse (`BlockCache`), under the ReleaseSafe SafeAllocator.
 /// More buys little: on ghostty's lib-vt, 128 MiB took 1 s off a 9.9 s
 /// cold build at 145 MB more peak memory, 16 MiB 0.6 s at 32 MB.
-var block_cache: BlockCache = .{ .child = std.heap.smp_allocator, .cap = 16 << 20 };
+var block_cache: BlockCache = .init(std.heap.smp_allocator, 16 << 20);
 const use_block_cache = builtin.mode != .debug and !builtin.link_libc;
 
 pub fn main(init_std: std.process.Init) !void {

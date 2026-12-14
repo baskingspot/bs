@@ -57,7 +57,7 @@ pub const Options = struct {
 pub const Error = error{ OutOfMemory, UndefinedSymbol, UnsupportedRelocation, RelocationOverflow };
 
 /// Writes the object of `atoms` to `sub_path` in `dir`.
-pub fn link(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
+pub fn link(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
     const bytes = try emit(gpa, atoms, options);
     defer gpa.free(bytes);
     try dir.writeFile(io, .{ .sub_path = sub_path, .data = bytes });

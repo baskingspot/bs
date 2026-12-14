@@ -1049,7 +1049,7 @@ fn countPacks(io: Io, dir: Io.Dir) !usize {
 test "entries round-trip through packs, are checked, copied forward, merged, and trimmed" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const t = std.testing;
+    const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1157,7 +1157,7 @@ test "entries round-trip through packs, are checked, copied forward, merged, and
 test "merges leave large packs alone, and the size limit evicts the least recently used" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const t = std.testing;
+    const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const big_payload = try gpa.alloc(u8, 64 << 10);
@@ -1261,7 +1261,7 @@ test "merges leave large packs alone, and the size limit evicts the least recent
 test "the store's limit holds for ZIR written by builds that commit nothing" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const t = std.testing;
+    const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var store_dir = try tmp.dir.createDirPathOpen(io, "bs/store", .{ .open_options = .{ .iterate = true } });
@@ -1292,7 +1292,7 @@ test "the store's limit holds for ZIR written by builds that commit nothing" {
 test "a pack written in place reads back like a committed batch" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const t = std.testing;
+    const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const keep = try tmp.dir.createDirPathOpen(io, "c", .{});

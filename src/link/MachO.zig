@@ -244,13 +244,13 @@ pub const Error = Elf.Error;
 /// mapping must be invalidated with msync(MS_INVALIDATE) before exec, or
 /// the kernel kills every run of the file (golang/go#42684), which costs
 /// another 4 ms.
-pub fn link(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
+pub fn link(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
     return linkInput(gpa, io, dir, sub_path, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options);
 }
 
 /// `link` with the atoms and their debug info read from `input`, which has
 /// `Elf.AtomSlice`'s declarations; `options.debug` is not used.
-pub fn linkInput(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, input: anytype, options: Options) !void {
+pub fn linkInput(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, input: anytype, options: Options) !void {
     var o = options;
     if (o.identifier == null) o.identifier = Io.Dir.path.basename(sub_path);
     var out: Elf.MemoryOutput = .{ .gpa = gpa };
@@ -288,12 +288,12 @@ pub fn linkInput(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, 
 
 /// Links `atoms` into the bytes of an executable, owned by the caller,
 /// the same as `link` writes; the dSYM is not built.
-pub fn emit(gpa: Allocator, io: std.Io, atoms: []const Atom, options: Options) Error![]u8 {
+pub fn emit(gpa: Allocator, io: Io, atoms: []const Atom, options: Options) Error![]u8 {
     return emitInput(gpa, io, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options);
 }
 
 /// `emit` with the atoms read from `input` (see `linkInput`).
-pub fn emitInput(gpa: Allocator, io: std.Io, input: anytype, options: Options) Error![]u8 {
+pub fn emitInput(gpa: Allocator, io: Io, input: anytype, options: Options) Error![]u8 {
     var out: Elf.MemoryOutput = .{ .gpa = gpa };
     errdefer gpa.free(out.buf);
     try build(gpa, io, input, options, &out, {}, "");
@@ -311,7 +311,7 @@ pub const Emitted = struct { exe: []u8, dsym: []u8 };
 /// `emit`, and the DWARF file that `link` writes into the dSYM bundle
 /// (empty without debug info). The N_OSO of `Options.stabs` names no
 /// path.
-pub fn emitWithDsym(gpa: Allocator, io: std.Io, atoms: []const Atom, options: Options) Error!Emitted {
+pub fn emitWithDsym(gpa: Allocator, io: Io, atoms: []const Atom, options: Options) Error!Emitted {
     const input: Elf.AtomSlice = .{ .atoms = atoms, .debug_entries = options.debug };
     var out: Elf.MemoryOutput = .{ .gpa = gpa };
     errdefer gpa.free(out.buf);
@@ -471,7 +471,7 @@ const mh_execute_header = "__mh_execute_header";
 /// links fixups into per-page chains, and a parallel pass that hashes
 /// pages for the code signature.
 /// `oso` is the dSYM's path, for `Options.stabs`.
-fn build(gpa: Allocator, io: std.Io, input: anytype, options: Options, out: anytype, dsym_out: anytype, oso: []const u8) !void {
+fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype, dsym_out: anytype, oso: []const u8) !void {
     const Link = LinkOf(@TypeOf(input));
     var unused_diag: Diagnostic = .{};
     const diag = options.diag orelse &unused_diag;
@@ -2843,7 +2843,7 @@ fn checkEntry(l: anytype, index: usize, key: SymbolKey, diag: *Diagnostic) Error
     return error.InvalidRelocation;
 }
 
-fn sign(io: std.Io, n_threads: usize, buf: []u8, sig_off: u32, uuid_at: usize, identifier: []const u8, text_end: u64, main_binary: bool) !void {
+fn sign(io: Io, n_threads: usize, buf: []u8, sig_off: u32, uuid_at: usize, identifier: []const u8, text_end: u64, main_binary: bool) !void {
     const n_slots = std.math.divCeil(u32, sig_off, sig_page_size) catch unreachable;
     const cd_off = sig_off + @sizeOf(macho.SuperBlob) + @sizeOf(macho.BlobIndex);
     const ident_off = @sizeOf(macho.CodeDirectory);

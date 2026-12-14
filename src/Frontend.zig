@@ -2400,7 +2400,7 @@ test "reuses cached ZIR, drops stale guessed imports, and reports errors in cach
 test "drops the ZIR of edited sources once no build maps it" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const t = std.testing;
+    const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const old: Io.File.SetTimestamp = .{ .new = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s) };

@@ -68,7 +68,7 @@ pub const Symbols = struct {
 
 /// Writes the object of `atoms` to `sub_path` in `dir`, overwriting the
 /// old one in place when that is safe, as `Elf.link` does.
-pub fn link(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Elf.Options, symbols: Symbols) !void {
+pub fn link(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Elf.Options, symbols: Symbols) !void {
     return linkInput(gpa, io, dir, sub_path, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options, symbols);
 }
 
@@ -76,7 +76,7 @@ pub fn link(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, atoms
 /// `Elf.linkInput` reads them, such as the cache's mapped packs. With
 /// `options.symbols` (numbered, as the cache's manifest numbers them), its
 /// `values` must give each import's number the value 0.
-pub fn linkInput(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, input: anytype, options: Elf.Options, symbols: Symbols) !void {
+pub fn linkInput(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, input: anytype, options: Elf.Options, symbols: Symbols) !void {
     const obj = try build(gpa, io, input, options, symbols);
     defer obj.deinit(gpa);
     var out: Elf.ReusedOutput = .{ .dir = dir, .sub_path = sub_path, .writes = .pwrite, .executable = false };
@@ -90,12 +90,12 @@ pub fn linkInput(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, 
 /// The bytes of the object of `atoms`, owned by the caller. `options` are
 /// `Elf.emit`'s, without `entry` or `symbols`; an undefined export fails
 /// with `error.UndefinedSymbol`.
-pub fn emit(gpa: Allocator, io: std.Io, atoms: []const Atom, options: Elf.Options, symbols: Symbols) Elf.Error![]u8 {
+pub fn emit(gpa: Allocator, io: Io, atoms: []const Atom, options: Elf.Options, symbols: Symbols) Elf.Error![]u8 {
     return emitInput(gpa, io, Elf.AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options, symbols);
 }
 
 /// `emit` with the atoms read from `input` (see `linkInput`).
-pub fn emitInput(gpa: Allocator, io: std.Io, input: anytype, options: Elf.Options, symbols: Symbols) Elf.Error![]u8 {
+pub fn emitInput(gpa: Allocator, io: Io, input: anytype, options: Elf.Options, symbols: Symbols) Elf.Error![]u8 {
     const obj = try build(gpa, io, input, options, symbols);
     defer obj.deinit(gpa);
     // A new buffer, not the image resized: `Elf.emitInput` advised the
@@ -119,7 +119,7 @@ const Object = struct {
     }
 };
 
-fn build(gpa: Allocator, io: std.Io, input: anytype, options: Elf.Options, symbols: Symbols) Elf.Error!Object {
+fn build(gpa: Allocator, io: Io, input: anytype, options: Elf.Options, symbols: Symbols) Elf.Error!Object {
     var unused_diag: Elf.Diagnostic = .{};
     const diag = options.diag orelse &unused_diag;
 

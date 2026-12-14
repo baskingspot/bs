@@ -2619,7 +2619,7 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
     const old_time: Io.Timestamp = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s);
     try tmp.dir.setTimestamps(io, "a.zig", .{ .modify_timestamp = .{ .new = old_time } });
     try tmp.dir.setTimestamps(io, "b.zig", .{ .modify_timestamp = .{ .new = old_time } });
-    const t = std.testing;
+    const t = testing;
 
     try t.expectEqual(null, try Manifest.open(gpa, io, tmp.dir));
     {

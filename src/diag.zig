@@ -214,9 +214,9 @@ pub const Paths = struct {
     lib_dir: []const u8,
     cwd: []const u8,
     /// Reads a failing file again for facts about its error (candidates).
-    io: std.Io,
+    io: Io,
 
-    pub fn init(arena: Allocator, io: std.Io, zig_lib_dir: []const u8) !Paths {
+    pub fn init(arena: Allocator, io: Io, zig_lib_dir: []const u8) !Paths {
         const cwd = try std.process.currentPathAlloc(io, arena);
         return .{ .lib_dir = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, zig_lib_dir }), .cwd = cwd, .io = io };
     }

@@ -363,7 +363,7 @@ pub fn decode(bytes: []align(alignment) const u8, arch: Atom.Unwind.Arch) Decode
 
 /// Compares atoms, ignoring the name, which records do not keep.
 pub fn expectEqualAtoms(expected: Atom, actual: Atom) !void {
-    const t = std.testing;
+    const t = testing;
     try t.expectEqual(expected.key, actual.key);
     try t.expectEqual(expected.section, actual.section);
     try t.expectEqual(expected.alignment, actual.alignment);
@@ -376,7 +376,7 @@ pub fn expectEqualAtoms(expected: Atom, actual: Atom) !void {
 
 /// Compares debug info, ignoring `atom`.
 pub fn expectEqualDebug(expected: ?*const Atom.Debug, actual: ?*const Atom.Debug) !void {
-    const t = std.testing;
+    const t = testing;
     try t.expectEqual(expected == null, actual == null);
     if (expected) |e| {
         const a = actual.?;

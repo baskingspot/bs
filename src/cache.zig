@@ -444,7 +444,7 @@ pub fn hash(seed: u64, bytes: []const u8) Hash {
 test "maintainCompilations evicts the least recently used unlocked directories past the limit" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const t = std.testing;
+    const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try t.expectEqual(4 << 30, parseSize("4G"));
@@ -486,7 +486,7 @@ test "maintainCompilations evicts the least recently used unlocked directories p
 test "maintainCompilations counts a compilation's two output directories and evicts them with it" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const t = std.testing;
+    const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const now = Io.Clock.real.now(io);
@@ -522,7 +522,7 @@ test "maintainCompilations counts a compilation's two output directories and evi
 test "maintainCompilations counts translate-c records with their outputs and evicts them by the record's mtime" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const t = std.testing;
+    const t = testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const now = Io.Clock.real.now(io);

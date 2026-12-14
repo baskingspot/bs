@@ -390,13 +390,13 @@ pub const Target = union(enum) {
 /// previous output is overwritten in place when that is safe (see
 /// `ReusedOutput`), which saves the kernel allocating and zeroing every
 /// page again.
-pub fn link(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
+pub fn link(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, atoms: []const Atom, options: Options) !void {
     return linkInput(gpa, io, dir, sub_path, AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options);
 }
 
 /// `link` with the atoms and their debug info read from `input`, which has
 /// `AtomSlice`'s declarations; `options.debug` is not used.
-pub fn linkInput(gpa: Allocator, io: std.Io, dir: Io.Dir, sub_path: []const u8, input: anytype, options: Options) !void {
+pub fn linkInput(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, input: anytype, options: Options) !void {
     var out: ReusedOutput = .{ .dir = dir, .sub_path = sub_path, .writes = options.file_writes };
     defer out.close(io);
     errdefer dir.deleteFile(io, sub_path) catch {};
@@ -500,7 +500,7 @@ pub const ReusedOutput = struct {
     /// changed (`Link.writeChanged`).
     old_len: u64 = 0,
 
-    pub fn target(o: *ReusedOutput, io: std.Io, len: usize) !Target {
+    pub fn target(o: *ReusedOutput, io: Io, len: usize) !Target {
         const in_place = builtin.os.tag == .linux and o.reuse(io, len);
         if (!in_place) {
             o.dir.deleteFile(io, o.sub_path) catch |err| switch (err) {
@@ -527,7 +527,7 @@ pub const ReusedOutput = struct {
         return .{ .memory = o.map };
     }
 
-    fn reuse(o: *ReusedOutput, io: std.Io, len: usize) bool {
+    fn reuse(o: *ReusedOutput, io: Io, len: usize) bool {
         const file = o.dir.openFile(io, o.sub_path, .{ .mode = .read_write, .follow_symlinks = false }) catch return false;
         const st = file.stat(io) catch return closed(io, file);
         if (st.kind != .file or st.nlink != 1 or (@backingInt(st.permissions) & 0o111 != 0) != o.executable) return closed(io, file);
@@ -543,7 +543,7 @@ pub const ReusedOutput = struct {
         return true;
     }
 
-    fn closed(io: std.Io, file: Io.File) bool {
+    fn closed(io: Io, file: Io.File) bool {
         file.close(io);
         return false;
     }
@@ -562,21 +562,21 @@ pub const ReusedOutput = struct {
         return resident * 8 >= map.len / std.heap.page_size_min * 7;
     }
 
-    pub fn close(o: *ReusedOutput, io: std.Io) void {
+    pub fn close(o: *ReusedOutput, io: Io) void {
         if (o.map.len > 0) std.posix.munmap(o.map);
         if (o.file) |f| f.close(io);
     }
 };
 
 /// Links `atoms` into the bytes of an executable, owned by the caller.
-pub fn emit(gpa: Allocator, io: std.Io, atoms: []const Atom, options: Options) Error![]u8 {
+pub fn emit(gpa: Allocator, io: Io, atoms: []const Atom, options: Options) Error![]u8 {
     return emitInput(gpa, io, AtomSlice{ .atoms = atoms, .debug_entries = options.debug }, options);
 }
 
 /// `emit` with the atoms and their debug info read from `input` (see
 /// `linkInput`). The buffer is advised for huge pages, which can split its
 /// mapping in several: free it, but do not resize it.
-pub fn emitInput(gpa: Allocator, io: std.Io, input: anytype, options: Options) Error![]u8 {
+pub fn emitInput(gpa: Allocator, io: Io, input: anytype, options: Options) Error![]u8 {
     var out: MemoryOutput = .{ .gpa = gpa };
     errdefer gpa.free(out.buf);
     try build(gpa, io, input, options, &out);
@@ -588,12 +588,12 @@ pub const MemoryOutput = struct {
     gpa: Allocator,
     buf: []u8 = &.{},
 
-    pub fn buffer(o: *MemoryOutput, _: std.Io, len: usize) Error![]u8 {
+    pub fn buffer(o: *MemoryOutput, _: Io, len: usize) Error![]u8 {
         o.buf = try o.gpa.alloc(u8, len);
         return o.buf;
     }
 
-    fn target(o: *MemoryOutput, io: std.Io, len: usize) Error!Target {
+    fn target(o: *MemoryOutput, io: Io, len: usize) Error!Target {
         return .{ .memory = try o.buffer(io, len) };
     }
 };
@@ -728,7 +728,7 @@ fn shName(comptime name: []const u8) u32 {
 ///     keep their input order within a section.
 ///  3. Copy: each chunk copies its atoms' bytes, applies their relocations,
 ///     and writes their symbols; chunks write disjoint parts of the output.
-fn build(gpa: Allocator, io: std.Io, input: anytype, options: Options, out: anytype) !void {
+fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype) !void {
     const Link = LinkOf(@TypeOf(input));
     const n_atoms = input.len();
     var unused_diag: Diagnostic = .{};
@@ -2467,7 +2467,7 @@ fn LinkOf(comptime Input: type) type {
 
 /// Runs `task(ctx, i, thread)` for every i < n_tasks on up to `n_threads`
 /// threads, the calling thread included.
-pub fn parallel(ctx: anytype, comptime task: fn (@TypeOf(ctx), usize, usize) void, io: std.Io, n_threads: usize, n_tasks: usize) Io.Cancelable!void {
+pub fn parallel(ctx: anytype, comptime task: fn (@TypeOf(ctx), usize, usize) void, io: Io, n_threads: usize, n_tasks: usize) Io.Cancelable!void {
     const Ctx = @TypeOf(ctx);
     const Worker = struct {
         fn work(c: Ctx, next: *std.atomic.Value(usize), total: usize, thread: usize) void {
@@ -4107,7 +4107,7 @@ test "std.debug unwinds frame-pointer frames through .eh_frame_hdr and stops at 
 }
 
 /// Loads `elf_bytes` the way std.debug does for stack traces.
-fn testElfFile(io: std.Io, elf_bytes: []const u8) !std.debug.ElfFile {
+fn testElfFile(io: Io, elf_bytes: []const u8) !std.debug.ElfFile {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "exe", .data = elf_bytes });

@@ -339,7 +339,7 @@ ret_lens: std.AutoHashMapUnmanaged(Index, u32),
 /// in a build that loads and analyzes units in turn.
 // ast-grep-ignore: public-struct-field-default -- worker pool state: queues start empty
 pub const Pool = struct {
-    io: std.Io,
+    io: Io,
     mutex: Io.Mutex = .init,
     /// Signaled when a job is added or the pool stops.
     work: Io.Condition = .init,
@@ -1151,7 +1151,7 @@ fn submit(emit: *Emit, ir_in: Ir, exports: ExportsView) !void {
 
 /// Under `BS_SCHED_FUZZ`: sometimes sleeps up to half a millisecond,
 /// sometimes yields.
-fn fuzzDelay(io: std.Io, random: std.Random) void {
+fn fuzzDelay(io: Io, random: std.Random) void {
     switch (random.uintLessThan(u8, 8)) {
         0, 1 => io.sleep(.{ .nanoseconds = random.uintLessThan(u32, 500_000) }, .awake) catch {}, // ziglint-ignore: Z026 -- only jitter for the test
         2, 3 => std.Thread.yield() catch {}, // ziglint-ignore: Z026 -- only jitter for the test
@@ -1798,7 +1798,7 @@ pub fn funcDebugName(emit: *Emit, func: Index) ![]const u8 {
 
 /// Links the atoms `finish` prepared into `sub_path`. Returns false, after
 /// printing the error, if the link failed.
-pub fn link(emit: *Emit, io: std.Io, dir: Io.Dir, sub_path: []const u8) !bool {
+pub fn link(emit: *Emit, io: Io, dir: Io.Dir, sub_path: []const u8) !bool {
     var diag: Elf.Diagnostic = .{};
     // Source paths are as the compiler opened them, relative to the cwd.
     const cwd = try std.process.currentPathAlloc(io, emit.gpa);

@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn bench(comptime format: Format, gpa: Allocator, arena: Allocator, io: std.Io) !void {
+fn bench(comptime format: Format, gpa: Allocator, arena: Allocator, io: Io) !void {
     const L = switch (format) {
         .elf => Elf,
         .macho => MachO,
@@ -194,7 +194,7 @@ fn bench(comptime format: Format, gpa: Allocator, arena: Allocator, io: std.Io) 
 /// The floor for `threads` threads: copy every atom's bytes once into a
 /// fresh buffer, faulted in the way `emit` faults in its output, each thread
 /// a contiguous run of atoms.
-fn floor(gpa: Allocator, io: std.Io, atoms: []const Atom, threads: usize) !u64 {
+fn floor(gpa: Allocator, io: Io, atoms: []const Atom, threads: usize) !u64 {
     const t = Io.Timestamp.now(io, .awake);
     var starts: [64]usize = undefined;
     const n = @min(threads, starts.len - 1);
@@ -228,7 +228,7 @@ fn floor(gpa: Allocator, io: std.Io, atoms: []const Atom, threads: usize) !u64 {
 
 /// Times the numbered-symbol link of the atoms the key-based link keeps,
 /// scattered as generated and packed in link order.
-fn benchNumbered(gpa: Allocator, arena: Allocator, io: std.Io, all: []const Atom, all_debug: []const Atom.Debug, options: Elf.Options, expected: []const u8, expected_stripped: []const u8, cpus: usize) !void {
+fn benchNumbered(gpa: Allocator, arena: Allocator, io: Io, all: []const Atom, all_debug: []const Atom.Debug, options: Elf.Options, expected: []const u8, expected_stripped: []const u8, cpus: usize) !void {
     // Number the kept atoms in link order, as a first build's manifest would.
     var numbers: std.AutoHashMapUnmanaged(Atom.SymbolKey, u32) = .empty;
     var kept: std.ArrayList(Atom) = .empty;
@@ -314,7 +314,7 @@ fn benchNumbered(gpa: Allocator, arena: Allocator, io: std.Io, all: []const Atom
 /// file: over the previous output, which it overwrites in place, and into
 /// a new file (the old one deleted beforehand, untimed). Checks that each
 /// writes `expected`.
-fn linkToFile(gpa: Allocator, io: std.Io, atoms: []const Atom, single: Elf.Options, parallel: Elf.Options, expected: []const u8, cpus: usize) !void {
+fn linkToFile(gpa: Allocator, io: Io, atoms: []const Atom, single: Elf.Options, parallel: Elf.Options, expected: []const u8, cpus: usize) !void {
     const cwd = Io.Dir.cwd();
     for ([_][]const u8{ "in place", "new file" }) |case| {
         const fresh = case[0] == 'n';
@@ -341,7 +341,7 @@ fn linkToFile(gpa: Allocator, io: std.Io, atoms: []const Atom, single: Elf.Optio
 
 /// `benchNumbered` for Mach-O, which numbers its imports too and has no
 /// debug info. Compares against the key-based link of the kept atoms.
-fn benchNumberedMachO(gpa: Allocator, arena: Allocator, io: std.Io, all: []const Atom, options: MachO.Options, cpus: usize) !void {
+fn benchNumberedMachO(gpa: Allocator, arena: Allocator, io: Io, all: []const Atom, options: MachO.Options, cpus: usize) !void {
     var numbers: std.AutoHashMapUnmanaged(Atom.SymbolKey, u32) = .empty;
     var kept: std.ArrayList(Atom) = .empty;
     for (all) |a| {
@@ -416,7 +416,7 @@ fn put(comptime T: type, pack: []align(16) u8, at: *usize, items: []const T) []c
 }
 
 /// Panics, saying where, unless `out_path` holds `expected`.
-fn checkFile(gpa: Allocator, io: std.Io, expected: []const u8) !void {
+fn checkFile(gpa: Allocator, io: Io, expected: []const u8) !void {
     const file = try Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
     defer gpa.free(file);
     const first = std.mem.findDiff(u8, file, expected) orelse return;
@@ -424,7 +424,7 @@ fn checkFile(gpa: Allocator, io: std.Io, expected: []const u8) !void {
 }
 
 /// Times `emit`, and for Mach-O with debug info, building the dSYM too.
-fn timeEmit(comptime L: type, gpa: Allocator, io: std.Io, atoms: []const Atom, options: L.Options) !u64 {
+fn timeEmit(comptime L: type, gpa: Allocator, io: Io, atoms: []const Atom, options: L.Options) !u64 {
     const t = Io.Timestamp.now(io, .awake);
     if (L == MachO and options.debug.len > 0) {
         const out = try MachO.emitWithDsym(gpa, io, atoms, options);
@@ -555,7 +555,7 @@ fn generate(arena: Allocator, rand: std.Random, keys: []const Atom.SymbolKey, na
     return .{ shuffled, debug.items };
 }
 
-fn elapsed(io: std.Io, start: Io.Timestamp) u64 {
+fn elapsed(io: Io, start: Io.Timestamp) u64 {
     return @intCast(start.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds);
 }
 
