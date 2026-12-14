@@ -76,9 +76,9 @@ ssa: *const Ssa,
 /// Each SSA block's label, by block index.
 labels: []Encoder.Label,
 /// Bytes of stack slots below rbp.
-slots_size: u32 = 0,
+slots_size: u32,
 /// Largest outgoing argument area of any call.
-out_args_size: u32 = 0,
+out_args_size: u32,
 /// rbp offset of the slot holding the result pointer (for results returned
 /// in memory).
 ret_ptr_slot: ?i32 = null,
@@ -90,111 +90,111 @@ win_save: ?i32 = null,
 /// From `planCopies`: `*const` allocs that may alias the memory of the
 /// value they are initialized with, and those values, whose slots are
 /// not shared.
-copy_of: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-copy_private: std.AutoHashMapUnmanaged(u32, void) = .empty,
+copy_of: std.AutoHashMapUnmanaged(u32, u32),
+copy_private: std.AutoHashMapUnmanaged(u32, void),
 /// `copy_of` allocs whose initializer is a by-reference argument: the
 /// alloc's value is the argument's pointer (`planCopies`).
-ref_alias: std.AutoHashMapUnmanaged(u32, void) = .empty,
+ref_alias: std.AutoHashMapUnmanaged(u32, void),
 /// `*const` allocs whose address escapes (`sealedRef`), computed for
 /// the first call that asks: empty until then.
-escaped: std.DynamicBitSetUnmanaged = .{},
+escaped: std.DynamicBitSetUnmanaged,
 /// From `planConstAliases`: `*const` allocs initialized with a constant
 /// in memory that are that constant's memory.
-const_alias: std.AutoHashMapUnmanaged(u32, Index) = .empty,
+const_alias: std.AutoHashMapUnmanaged(u32, Index),
 /// From `planCopies`: values whose slot is that of the block their `br`
 /// exits, by value.
-slot_alias: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+slot_alias: std.AutoHashMapUnmanaged(u32, u32),
 /// From `planPayloadRegions`: allocs that share one frame region with the
 /// error union of the call whose payload initializes them, by alloc: the
 /// call and the block that unwraps it. The region holds the error union,
 /// and the alloc and the block are its payload.
-payload_region: std.AutoHashMapUnmanaged(u32, [2]u32) = .empty,
+payload_region: std.AutoHashMapUnmanaged(u32, [2]u32),
 /// From `planDeferred`: aggregates and calls built in the memory of the
 /// store that is their only user, with the store's pointer, by value.
 /// `Ref.none` is this function's result memory (an aggregate that a `ret`
 /// returns).
-in_place: std.AutoHashMapUnmanaged(u32, Ref) = .empty,
+in_place: std.AutoHashMapUnmanaged(u32, Ref),
 /// The aggregates some user reads whole (`readWhole`), once computed.
-read_whole: std.DynamicBitSetUnmanaged = .{},
-read_whole_known: bool = false,
+read_whole: std.DynamicBitSetUnmanaged,
+read_whole_known: bool,
 /// From `planRotates`: `bit_or`s that are rotates, with what they rotate
 /// left and by how much, by value.
-rotates: std.AutoHashMapUnmanaged(u32, Rotate) = .empty,
+rotates: std.AutoHashMapUnmanaged(u32, Rotate),
 /// From `planMulWide`: factors of 128-bit products computed with one
 /// `mul` that `planMulWide` stopped computing (`Home.dead`), by value.
-mul_dead: std.AutoHashMapUnmanaged(u32, void) = .empty,
+mul_dead: std.AutoHashMapUnmanaged(u32, void),
 /// rbp offset of the slot holding the error return trace pointer: an
 /// `.auto` function's from r9, another's from `set_err_return_trace`.
 /// Null in a function that has none, whose `.auto` calls pass null.
 trace_slot: ?i32 = null,
 /// The callee-saved registers the function's values use (`alloc_regs`
 /// bits), which the prologue saves below rbp and every return restores.
-saved: u32 = 0,
+saved: u32,
 /// From `planScratch`: per register of `scratch_regs` and position (as
 /// `Ssa.clobbers`), how many values and terminators before it may write
 /// that register (`scratchUse`).
-scratch_counts: [scratch_regs.len]std.ArrayList(u32) = @splat(.empty),
+scratch_counts: [scratch_regs.len]std.ArrayList(u32),
 /// From `planScratch`: per value (by position in `Ssa.values`) and per
 /// block's terminator, the registers `scratchUse` said it may write when
 /// the allocator was told, which emission checks against (`checkWrites`).
-scratch_values: std.ArrayList(u16) = .empty,
-scratch_terms: std.ArrayList(u16) = .empty,
+scratch_values: std.ArrayList(u16),
+scratch_terms: std.ArrayList(u16),
 /// `Ssa.liveness` ran, so value slots are shared by lifetime.
-live: bool = false,
+live: bool,
 /// The function's one epilogue, which ends its code (`Atom.Unwind.epilogue`):
 /// returns other than one in the last block emitted jump to it. Null until
 /// a return needs it.
 ret_label: ?Encoder.Label = null,
 /// `ret_label` is bound: the epilogue is emitted.
-ret_bound: bool = false,
+ret_bound: bool,
 /// Where the epilogue's `ret` ends, before shortening.
-ret_end: u32 = 0,
+ret_end: u32,
 /// Panic calls in code the backend inlined, which call a chain of stubs
 /// emitted after the epilogue instead of the handler (`panicThroughStubs`),
 /// with the inlined calls open at each (`stub_open`), and the stubs'
 /// bytes so far.
-stub_chains: std.ArrayList(StubChain) = .empty,
-stub_open: std.ArrayList(OpenInline) = .empty,
-stub_bytes: u32 = 0,
+stub_chains: std.ArrayList(StubChain),
+stub_open: std.ArrayList(OpenInline),
+stub_bytes: u32,
 /// Emitting the cold blocks, after the others: their values get slots of
 /// their own (see `Ssa.place`).
-in_cold: bool = false,
+in_cold: bool,
 /// Per cold block, in `Ssa.order`, the debug state where it would have
 /// been emitted in place: its row and the inlined calls open there
 /// (`cold_open[open_start..][0..open_len]`).
-cold_starts: std.ArrayList(ColdStart) = .empty,
+cold_starts: std.ArrayList(ColdStart),
 /// `-ffuzz`: the key of the function's coverage counters, and the code
 /// offset of each coverage point, in counter order.
 cover_key: SymbolKey = undefined,
-cover_pcs: std.ArrayList(u32) = .empty,
-cold_open: std.ArrayList(OpenInline) = .empty,
+cover_pcs: std.ArrayList(u32),
+cold_open: std.ArrayList(OpenInline),
 /// The function contains inline assembly (`planRegisters`).
-has_asm: bool = false,
+has_asm: bool,
 /// From `planRegisters`: the prologue only moves the arguments from the
 /// registers they arrive in, or stores them whole, writing no register
 /// but their homes and r11 (`plainArgs`).
-plain_args: bool = false,
+plain_args: bool,
 /// An inline assembly statement failed and reported its error; the
 /// others still report theirs, then the function fails.
-asm_failed: bool = false,
+asm_failed: bool,
 /// From `planRegisters`: per position (as `Ssa.clobbers`), how many
 /// inline assembly statements come at or before it.
-asm_counts: std.ArrayList(u32) = .empty,
+asm_counts: std.ArrayList(u32),
 /// Per value in two registers that code read from memory, or in a
 /// register saved around clobber points (`split_vals`): its slot.
-pair_spills: std.AutoHashMapUnmanaged(u32, i32) = .empty,
+pair_spills: std.AutoHashMapUnmanaged(u32, i32),
 /// The values that may cross a clobber point in a register that does not
 /// survive it (`planSplits`), for `Ssa.allocate`.
-split: std.bit_set.Dynamic = .{},
+split: std.bit_set.Dynamic,
 /// The values that got such a register: each clobber point they cross
 /// stores them to their slot first, and they are read from there and
 /// reloaded after it (`genSplit`). Loads that share such a value's
 /// register follow it (`of`, else the value itself). A value that does
 /// not change (not a variable or a block result) is stored once per block
 /// (`stored`, the last block that stored it).
-split_vals: std.ArrayList(struct { v: u32, of: u32, stored: u32 = no_base }) = .empty,
+split_vals: std.ArrayList(struct { v: u32, of: u32, stored: u32 = no_base }),
 /// The block `genBlock` emits.
-cur_block: u32 = 0,
+cur_block: u32,
 /// The frame slot the current block last stored a register to, a value's
 /// spill slot (`setResult`) or a variable's (`.store`), while the register
 /// still holds what it stored and nothing may have written the slot since
@@ -203,41 +203,41 @@ cur_block: u32 = 0,
 held: ?struct { off: i32, reg: Reg } = null,
 /// The registers the current value wrote before it set `held`; the
 /// encoder's `written` holds those it wrote since.
-held_before: u16 = 0,
+held_before: u16,
 /// Whether the current value set `held`.
-held_new: bool = false,
+held_new: bool,
 /// Whether `genBlock` is emitting a value, the only code that sets `held`.
-holding: bool = false,
+holding: bool,
 /// The block `genBlock` emitted last if `held` was still valid at its end:
 /// its terminator writes neither memory nor the register. A block whose
 /// only predecessor that is (`only_pred`) keeps `held`. Else `no_base`.
-held_from: u32 = no_base,
+held_from: u32,
 /// From `planDeferred`: per block, its only predecessor after forwarding;
 /// `maxInt` for none, `maxInt - 1` for several.
-only_pred: std.ArrayList(u32) = .empty,
+only_pred: std.ArrayList(u32),
 /// From `planVarShares`: loads of promoted variables in memory that read
 /// the variable's slot as their own.
-var_share: std.bit_set.Dynamic = .{},
+var_share: std.bit_set.Dynamic,
 /// Scratch for `planVarShares`: per variable, how many loads and stores
 /// it has; and the variables' stores, with the positions they write at.
-var_counts: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-var_stores: std.ArrayList(struct { v: u32, pos: u32, rhs: Ref }) = .empty,
+var_counts: std.AutoHashMapUnmanaged(u32, u32),
+var_stores: std.ArrayList(struct { v: u32, pos: u32, rhs: Ref }),
 /// Scratch for `genSplit`: the values saved around the current clobber
 /// point, with their homes.
-split_now: std.ArrayList(struct { v: u32, home: Home, reload: bool }) = .empty,
+split_now: std.ArrayList(struct { v: u32, home: Home, reload: bool }),
 /// The call arguments that do not cross their call (`exemptArgs`), with
 /// the allocator index of the register they are passed in.
-arg_hints: std.ArrayList(struct { v: u32, r: u8 }) = .empty,
+arg_hints: std.ArrayList(struct { v: u32, r: u8 }),
 /// The condition under which the last overflow operation whose bit its
 /// block's branch reads from the flags (`Home.fused`) overflowed.
-ovf_cc: Encoder.Cond = .o,
+ovf_cc: Encoder.Cond,
 /// Scratch for `.auto` argument classification (`argScratch`).
-arg_tys: std.ArrayList(Index) = .empty,
-arg_locs: std.ArrayList(AutoArg) = .empty,
-arg_refs: std.ArrayList(ArgRef) = .empty,
+arg_tys: std.ArrayList(Index),
+arg_locs: std.ArrayList(AutoArg),
+arg_refs: std.ArrayList(ArgRef),
 /// Inline assembly marked the return address undefined (`.cfi_undefined
 /// %rip`): this is the outermost frame.
-outermost_frame: bool = false,
+outermost_frame: bool,
 /// Assembling container-level assembly (`GlobalAsm`): where errors go.
 global_asm: ?GlobalAsm.Src = null,
 /// Assembling inline assembly: the template's line being assembled, from
@@ -245,20 +245,20 @@ global_asm: ?GlobalAsm.Src = null,
 asm_line: ?u32 = null,
 /// In a variadic C function: where the prologue saved the argument
 /// registers, and what the named parameters used of them and of the stack.
-va: struct { save: i32 = 0, gp: u8 = 0, sse: u8 = 0, stack: u32 = 0 } = .{},
+va: struct { save: i32 = 0, gp: u8 = 0, sse: u8 = 0, stack: u32 = 0 },
 /// Debug info: the last line row (relative to the innermost open inline
 /// call's declaration, or the function's), the inlined calls, the source
 /// files other than the function's that they come from, and the open
 /// calls, innermost last.
-dbg_line: u32 = 0,
-dbg_column: u32 = 0,
-dbg_inlines: std.ArrayList(Atom.Debug.Inline) = .empty,
-dbg_inline_names: std.ArrayList(u8) = .empty,
-dbg_inline_callees: std.ArrayList(SymbolKey) = .empty,
+dbg_line: u32,
+dbg_column: u32,
+dbg_inlines: std.ArrayList(Atom.Debug.Inline),
+dbg_inline_names: std.ArrayList(u8),
+dbg_inline_callees: std.ArrayList(SymbolKey),
 /// The modules of `Atom.Debug.inline_units` (`Emit.inlineUnit`).
-dbg_inline_units: std.ArrayList(Frontend.Module.Index) = .empty,
-dbg_files: std.ArrayList(u32) = .empty,
-dbg_open: std.ArrayList(OpenInline) = .empty,
+dbg_inline_units: std.ArrayList(Frontend.Module.Index),
+dbg_files: std.ArrayList(u32),
+dbg_open: std.ArrayList(OpenInline),
 
 /// An inlined call whose end is not reached yet, and the caller's row to
 /// resume after it.
@@ -367,6 +367,66 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
         .addr_base = try gpa.alloc(u32, ir.instructions.len),
         .ssa = &emit.ssa,
         .labels = try gpa.alloc(Encoder.Label, emit.ssa.blocks.items.len),
+        .slots_size = 0,
+        .out_args_size = 0,
+        .copy_of = .empty,
+        .copy_private = .empty,
+        .ref_alias = .empty,
+        .escaped = .{},
+        .const_alias = .empty,
+        .slot_alias = .empty,
+        .payload_region = .empty,
+        .in_place = .empty,
+        .read_whole = .{},
+        .read_whole_known = false,
+        .rotates = .empty,
+        .mul_dead = .empty,
+        .saved = 0,
+        .scratch_counts = @splat(.empty),
+        .scratch_values = .empty,
+        .scratch_terms = .empty,
+        .live = false,
+        .ret_bound = false,
+        .ret_end = 0,
+        .stub_chains = .empty,
+        .stub_open = .empty,
+        .stub_bytes = 0,
+        .in_cold = false,
+        .cold_starts = .empty,
+        .cover_pcs = .empty,
+        .cold_open = .empty,
+        .has_asm = false,
+        .plain_args = false,
+        .asm_failed = false,
+        .asm_counts = .empty,
+        .pair_spills = .empty,
+        .split = .{},
+        .split_vals = .empty,
+        .cur_block = 0,
+        .held_before = 0,
+        .held_new = false,
+        .holding = false,
+        .held_from = no_base,
+        .only_pred = .empty,
+        .var_share = .{},
+        .var_counts = .empty,
+        .var_stores = .empty,
+        .split_now = .empty,
+        .arg_hints = .empty,
+        .ovf_cc = .o,
+        .arg_tys = .empty,
+        .arg_locs = .empty,
+        .arg_refs = .empty,
+        .outermost_frame = false,
+        .va = .{},
+        .dbg_line = 0,
+        .dbg_column = 0,
+        .dbg_inlines = .empty,
+        .dbg_inline_names = .empty,
+        .dbg_inline_callees = .empty,
+        .dbg_inline_units = .empty,
+        .dbg_files = .empty,
+        .dbg_open = .empty,
     };
     defer {
         cg.e.deinit();
@@ -522,6 +582,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
         // the functions before this one. `fn f() align(n)` raises it.
         .alignment = .fromByteUnits(@max(64, nav.alignment)),
         .bytes = try arena.dupe(u8, cg.e.code.items),
+        .zero_fill = 0,
         .targets = try arena.dupe(SymbolKey, cg.e.refs.targets.keys()),
         .relocs = try arena.dupe(Atom.Reloc, cg.e.refs.relocs.items),
         // `cg.saved` has `Atom.Unwind.saved`'s x86_64 bits: the prologue
@@ -8200,6 +8261,7 @@ fn assemble(cg: *CodeGen, source: []const u8, names: *const std.StringHashMapUnm
 /// src/codegen/global_asm.zig drives one statement at a time: the inline
 /// assembler without a function, on a CodeGen with only `emit`, `gpa`, `e`,
 /// `outermost_frame` and `global_asm` set, which is all it reads.
+// ast-grep-ignore: public-struct-field-default -- accumulator: labels added by assembly
 pub const GlobalAsm = struct {
     cg: CodeGen,
     locals: LocalLabels = .{},

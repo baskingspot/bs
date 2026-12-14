@@ -61,13 +61,13 @@ packs: []PackFile,
 /// When `open` ran, which ages are measured against.
 opened: Io.Timestamp,
 /// Hits in old packs, written again by the next `commit`.
-forward: std.ArrayList(Forward) = .empty,
+forward: std.ArrayList(Forward),
 /// `commit` evicts the least recently used packs while they total more.
-max_bytes: u64 = cache.default_max_bytes,
+max_bytes: u64,
 /// The size of the packs `open` found but could not read: another bs's
 /// format, or damaged. They count toward `max_bytes` too.
-other_bytes: u64 = 0,
-forward_mutex: Io.Mutex = .init,
+other_bytes: u64,
+forward_mutex: Io.Mutex,
 /// The id of the pack the next `commit` writes, if `reserveName` chose it.
 next_id: ?Hash = null,
 
@@ -239,7 +239,7 @@ pub fn open(gpa: Allocator, io: Io, global_cache: Io.Dir) !Store {
     const packs = try loadPacks(gpa, io, dir, &others);
     var other_bytes: u64 = 0;
     for (others.items) |o| other_bytes += o.size;
-    return .{ .dir = dir, .packs = packs, .opened = Io.Clock.real.now(io), .other_bytes = other_bytes };
+    return .{ .dir = dir, .packs = packs, .opened = Io.Clock.real.now(io), .forward = .empty, .max_bytes = cache.default_max_bytes, .other_bytes = other_bytes, .forward_mutex = .init };
 }
 
 /// A pack that `openPack` cannot read: written by a bs whose pack format
@@ -343,6 +343,7 @@ fn refreshUsed(store: *Store, io: Io) void {
 
 /// An entry in a mapped pack. Its slices, and the atoms it decodes, stay
 /// valid until the store is closed.
+// ast-grep-ignore: public-struct-field-default -- record: written by the store reader
 pub const Entry = struct {
     bytes: []align(16) const u8,
     /// Which of the store's packs holds it (`packName`), and where.
@@ -474,6 +475,7 @@ fn noteUse(store: *Store, gpa: Allocator, io: Io, p: *PackFile, key: Key, bytes:
     }
 }
 
+// ast-grep-ignore: public-struct-field-default -- record: an item with no payload
 pub const Contents = struct {
     /// The hash of the unit's own source (`src_hash`), checked on use.
     src_hash: Hash,
@@ -488,6 +490,7 @@ pub const Contents = struct {
 
 /// New entries, written as one pack by `commit`. Not thread-safe: each
 /// worker fills its own, and `commit` writes them all.
+// ast-grep-ignore: public-struct-field-default -- accumulator: bytes appended by the writer
 pub const Batch = struct {
     /// The entries, each 16-byte aligned.
     bytes: std.array_list.Aligned(u8, .@"16") = .empty,
@@ -837,12 +840,14 @@ pub fn maintainStale(gpa: Allocator, io: Io, dir: Io.Dir, max_bytes: u64) ?Maint
     return maintain(gpa, io, dir, .{ .trim = trim_due, .now = now, .max_bytes = max_bytes }) catch null;
 }
 
+// ast-grep-ignore: public-struct-field-default -- options bag: the byte budget knob
 pub const MaintainOptions = struct {
     trim: bool,
     now: Io.Timestamp,
     max_bytes: u64 = cache.default_max_bytes,
 };
 
+// ast-grep-ignore: public-struct-field-default -- counters: maintenance adds to zero
 pub const MaintainResult = struct { deleted: u32 = 0, evicted: u32 = 0, merged: u32 = 0 };
 
 /// Under the store's maintenance lock, unless another build holds it:
@@ -1049,8 +1054,8 @@ test "entries round-trip through packs, are checked, copied forward, merged, and
     defer tmp.cleanup();
 
     const atoms = [_]Atom{
-        .{ .key = .fromName("c"), .name = "t:c", .section = .rodata, .alignment = .@"8", .bytes = "abcdefgh" },
-        .{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{0xc3}, .unwind = .frame_pointer },
+        .{ .key = .fromName("c"), .name = "t:c", .section = .rodata, .alignment = .@"8", .bytes = "abcdefgh", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{0xc3}, .unwind = .frame_pointer, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
     };
     const debug = [_]Atom.Debug{.{ .atom = 1, .file = "t.zig", .name = "f", .base_line = 3, .lines = &.{1} }};
     const deps = [_]Dep{ .{ .key = 1, .result_hash = 10 }, .{ .key = 2, .result_hash = 20 } };
@@ -1293,7 +1298,7 @@ test "a pack written in place reads back like a committed batch" {
     const keep = try tmp.dir.createDirPathOpen(io, "c", .{});
     defer keep.close(io);
 
-    const atoms = [_]Atom{.{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{0xc3} }};
+    const atoms = [_]Atom{.{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none }};
     const contents = [_]Contents{
         .{ .src_hash = 1, .result_hash = 2, .atoms = &atoms },
         .{ .src_hash = 3, .result_hash = 4, .deps = &.{.{ .key = 5, .result_hash = 6 }}, .payload = "xyz" },

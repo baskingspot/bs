@@ -45,6 +45,7 @@ pub const Changed = struct {
     file: ?Frontend.File.Index,
 };
 
+// ast-grep-ignore: public-struct-field-default -- counters: the seed pass adds to zero
 pub const Stats = struct {
     /// Changed inputs whose old ZIR the cache no longer had.
     without_old_zir: u32 = 0,
@@ -56,6 +57,7 @@ pub const InstMap = std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index);
 /// of its recorded ZIR to the new ZIR's (`mapOldZirToNew`), or null if
 /// there is none (no old ZIR, or the file is no longer loaded). An edit
 /// build resolves the instructions that cached results name with it.
+// ast-grep-ignore: public-struct-field-default -- accumulator: maps filled by the seed pass
 pub const InstMaps = struct {
     maps: std.AutoHashMapUnmanaged(u32, ?InstMap) = .empty,
 

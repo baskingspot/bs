@@ -93,7 +93,7 @@ pub const Symbol = struct {
 };
 
 arena: std.heap.ArenaAllocator,
-arch: Arch = .x86_64,
+arch: Arch,
 versions: []const Version,
 symbols: std.StringHashMapUnmanaged(Symbol),
 
@@ -447,9 +447,9 @@ test load {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var lib_a: ElfShared = .{ .path = "liba.so", .soname = "liba.so", .undefs = &.{ .{ .name = "__tls_get_addr", .weak = false }, .{ .name = "sin", .weak = true } } };
+    var lib_a: ElfShared = .{ .path = "liba.so", .soname = "liba.so", .symbols = .empty, .undefs = &.{ .{ .name = "__tls_get_addr", .weak = false }, .{ .name = "sin", .weak = true } } };
     try lib_a.symbols.put(arena, "a", .{ .version = null, .object = false, .size = 0, .value = 0 });
-    const lib_b: ElfShared = .{ .path = "libb.so", .soname = "libb.so", .undefs = &.{.{ .name = "cos", .weak = false }} };
+    const lib_b: ElfShared = .{ .path = "libb.so", .soname = "libb.so", .symbols = .empty, .undefs = &.{.{ .name = "cos", .weak = false }} };
     var imports = [_]ElfObject.Import{.{ .key = .fromName("a"), .name = "a" }};
     const opts = try g236.dynamicOptions(arena, &imports, &.{}, &.{}, &.{ lib_a, lib_b }, true, false);
     try testing.expectEqual(3, opts.needed.len);

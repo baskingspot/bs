@@ -27,7 +27,7 @@ pub const Error = error{ OutOfMemory, InvalidTbd };
 /// documents of the stub itself: their exports are its too, from their own
 /// stubs. Names point into `text` or `arena`.
 pub fn dylib(arena: Allocator, path: []const u8, text: []const u8) Error!struct { MachODylib, []const []const u8 } {
-    var d: MachODylib = .{ .path = path, .install_name = "", .current_version = 0x10000, .compatibility_version = 0x10000 };
+    var d: MachODylib = .{ .path = path, .install_name = "", .current_version = 0x10000, .compatibility_version = 0x10000, .exports = .empty, .implicit = false };
     const info = try scan(MachODylib.Export, arena, text, &d.exports);
     d.install_name = info.install_name orelse return error.InvalidTbd;
     d.current_version = info.current_version;

@@ -710,12 +710,12 @@ fn generate(arena: Allocator, rand: std.Random, keys: []const Atom.SymbolKey, na
         }
         const name = names[i];
         try debug.append(arena, .{ .atom = @intCast(atoms.items.len), .file = files[i % files.len], .name = name[std.mem.findScalarLast(u8, name, ':').? + 1 ..], .base_line = rand.uintLessThan(u32, 5000), .lines = lines.bytes.items });
-        try atoms.append(arena, .{ .key = keys[i], .name = name, .section = .text, .alignment = .@"16", .bytes = bytes, .targets = try arena.dupe(Atom.SymbolKey, targets.keys()), .relocs = relocs.items, .unwind = .frame_pointer });
+        try atoms.append(arena, .{ .key = keys[i], .name = name, .section = .text, .alignment = .@"16", .bytes = bytes, .targets = try arena.dupe(Atom.SymbolKey, targets.keys()), .relocs = relocs.items, .unwind = .frame_pointer, .zero_fill = 0 });
     }
     for (0..n_rodata) |i| {
         const bytes = try arena.alloc(u8, rand.intRangeAtMost(u32, 8, 128));
         rand.bytes(bytes);
-        const a: Atom = .{ .key = keys[n_text + i], .name = names[n_text + i], .section = .rodata, .alignment = .@"8", .bytes = bytes };
+        const a: Atom = .{ .key = keys[n_text + i], .name = names[n_text + i], .section = .rodata, .alignment = .@"8", .bytes = bytes, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none };
         try atoms.append(arena, a);
         if (i % 4 == 0) try atoms.append(arena, a);
     }
@@ -727,11 +727,11 @@ fn generate(arena: Allocator, rand: std.Random, keys: []const Atom.SymbolKey, na
         if (t[0] == t[1]) t[1] = keys[0];
         const relocs = try arena.dupe(Atom.Reloc, &.{ .init(0, .x86_64_abs64, 0, 0), .init(8, .x86_64_abs64, 1, 0) });
         const k = n_text + n_rodata + i;
-        try atoms.append(arena, .{ .key = keys[k], .name = names[k], .section = .data, .alignment = .@"8", .bytes = bytes, .targets = t, .relocs = relocs });
+        try atoms.append(arena, .{ .key = keys[k], .name = names[k], .section = .data, .alignment = .@"8", .bytes = bytes, .targets = t, .relocs = relocs, .zero_fill = 0, .unwind = .none });
     }
     for (0..n_bss) |i| {
         const k = n_text + n_rodata + n_data + i;
-        try atoms.append(arena, .{ .key = keys[k], .name = names[k], .section = .bss, .alignment = .@"8", .zero_fill = 64 });
+        try atoms.append(arena, .{ .key = keys[k], .name = names[k], .section = .bss, .alignment = .@"8", .zero_fill = 64, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     }
     // Shuffle, as parallel CodeGen finishes in arbitrary order; the debug
     // entries follow their atoms.

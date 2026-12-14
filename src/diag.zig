@@ -126,6 +126,7 @@ pub const Loc = struct {
     in_lib: bool,
 };
 
+// ast-grep-ignore: public-struct-field-default -- diagnostic: the site fills what it has
 pub const Note = struct {
     loc: ?Loc,
     msg: []const u8,
@@ -143,6 +144,7 @@ pub const Note = struct {
 /// or a generic function's instantiation (its parameter and return types).
 pub const CallKind = enum { @"inline", @"comptime", generic };
 
+// ast-grep-ignore: public-struct-field-default -- diagnostic: the site fills what it has
 pub const Diagnostic = struct {
     code: Code = .unclassified,
     /// The ziglint rule (`Z026`) of a `style` or `deprecated` finding,

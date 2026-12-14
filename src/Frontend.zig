@@ -42,26 +42,26 @@ zig_lib_dir: []const u8,
 /// holds a module's files' stats. Every file's ZIR, keyed by content, is
 /// in the global one (`blobCache`). Null entries (the default) keep
 /// everything in memory.
-caches: [2]?CacheDir = .{ null, null },
+caches: [2]?CacheDir,
 /// Set at the first failure to write ZIR or an index to a cache, which
 /// alone is reported.
-zir_save_failed: std.atomic.Value(bool) = .init(false),
-files: std.ArrayList(File) = .empty,
+zir_save_failed: std.atomic.Value(bool),
+files: std.ArrayList(File),
 /// Maps `"<module index>:<sub_path>"` to its file.
-file_map: std.StringHashMapUnmanaged(File.Index) = .empty,
-modules: std.ArrayList(Module) = .empty,
+file_map: std.StringHashMapUnmanaged(File.Index),
+modules: std.ArrayList(Module),
 /// The ZON files the loaded files import by path (`Job.zon_imports`), each
 /// once: Sema reads only those it analyzes, but each must exist, so the
 /// cache records them all as inputs (`Incremental`).
-zon_imports: std.ArrayList(ZonImport) = .empty,
+zon_imports: std.ArrayList(ZonImport),
 /// The module whose tests `bs test` runs; `root` outside of tests.
-main_module: Module.Index = .root,
+main_module: Module.Index,
 /// The project's lint config, unless lint is off: the files it covers
 /// that this build lowers get their lint findings from the same syntax tree
 /// (`lintFindings`).
 lint: ?*const LintConfig = null,
 /// `Options.root_name`: what `displayName` calls `main_module`.
-root_name: []const u8 = "root",
+root_name: []const u8,
 /// See `Options.load_std`.
 load_std: bool,
 /// The Zig language of the compilation (`Options.language`), which keys
@@ -77,14 +77,14 @@ fuzzer_root: ?Module.Index = null,
 /// Whether any module has `error_tracing`, as upstream's
 /// `Config.any_error_tracing`: only then do functions other than `.auto`
 /// ones set up a trace for their `.auto` callees.
-any_error_tracing: bool = true,
+any_error_tracing: bool,
 /// With `Options.c_runtimes` and `Options.ubsan_rt`: the module of
 /// `<lib>/ubsan_rt.zig`, whose `__ubsan_handle_*` exports `zig cc`'s
 /// Debug objects call. It shares the main std and builtin.
 ubsan_rt: ?Module.Index = null,
 /// With `Options.c_runtimes`: compiler_rt's `ssp_sub_path` is a root, for
 /// `__stack_chk_fail` and `__stack_chk_guard`.
-ssp_root: bool = false,
+ssp_root: bool,
 /// With `Options.zigc`: the module of `<lib>/c.zig`, upstream's libc in
 /// Zig, whose weak exports (`memcpy`, `malloc`, the math functions and
 /// others) replace the musl sources that libc.a leaves out. It shares
@@ -92,11 +92,12 @@ ssp_root: bool = false,
 /// compilation unit.
 zigc: ?Module.Index = null,
 /// What `loadAll` and `loadFile` did, for `BS_FRONTEND_TIMING`.
-stats: Stats = .{},
+stats: Stats,
 /// AstGen errors in files `loadFile` loaded, for the caller to report
 /// with its own.
-late_errors: std.ArrayList(std.zig.ErrorBundle) = .empty,
+late_errors: std.ArrayList(std.zig.ErrorBundle),
 
+// ast-grep-ignore: public-struct-field-default -- module state: filled as it loads files
 pub const Module = struct {
     /// Name used in `@import("name")`.
     name: []const u8,
@@ -158,6 +159,7 @@ pub const CacheKind = enum(u1) { local, global };
 pub const Dep = struct { name: []const u8, module: Module.Index };
 
 /// A module given on the command line (`--dep a --dep b=c -Mname=path`).
+// ast-grep-ignore: public-struct-field-default -- options bag: most callers leave it alone
 pub const ModuleArg = struct {
     name: []const u8,
     path: []const u8,
@@ -184,6 +186,7 @@ pub const ModuleArg = struct {
     builtin_dir: ?[]const u8 = null,
 };
 
+// ast-grep-ignore: public-struct-field-default -- file state: locks open, ready at load
 pub const File = struct {
     module: Module.Index,
     /// Path relative to the module's `root_dir`.
@@ -216,6 +219,7 @@ pub const Syntax = struct {
 
 pub const Hash = [16]u8;
 
+// ast-grep-ignore: public-struct-field-default -- counters: loading adds to zero
 pub const Stats = struct {
     files: u32 = 0,
     /// Stat matched the index; the source was not read.
@@ -235,6 +239,7 @@ pub const Stats = struct {
     finish_ns: u64 = 0,
 };
 
+// ast-grep-ignore: public-struct-field-default -- options bag: the compilation's knobs
 pub const Options = struct {
     /// Root source file of the root module (the test runner under `bs test`).
     root_src_path: []const u8,
@@ -304,7 +309,7 @@ pub fn testsStd(gpa: Allocator, zig_lib_dir: []const u8, main_src_path: []const 
 }
 
 pub fn init(gpa: Allocator, io: Io, zig_lib_dir: []const u8, options: Options) !Frontend {
-    var fe: Frontend = .{ .gpa = gpa, .io = io, .zig_lib_dir = zig_lib_dir, .load_std = options.load_std, .root_name = options.root_name, .language = options.language, .syntax_language = options.syntax_language orelse options.language };
+    var fe: Frontend = .{ .gpa = gpa, .io = io, .zig_lib_dir = zig_lib_dir, .load_std = options.load_std, .root_name = options.root_name, .language = options.language, .syntax_language = options.syntax_language orelse options.language, .caches = .{ null, null }, .zir_save_failed = .init(false), .files = .empty, .file_map = .empty, .modules = .empty, .zon_imports = .empty, .main_module = .root, .any_error_tracing = true, .ssp_root = false, .stats = .{}, .late_errors = .empty };
     errdefer fe.deinit();
     // The root module and the module under test are named by their roles,
     // not their `-M` name (`root_name`): cache keys name modules

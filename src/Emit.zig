@@ -62,120 +62,120 @@ gpa: Allocator,
 /// Owns atom bytes, relocations, and names.
 arena: std.heap.ArenaAllocator,
 zcu: *Zcu,
-atoms: std.ArrayList(Atom) = .empty,
+atoms: std.ArrayList(Atom),
 /// Debug info of the function atoms, in atom order.
-debug: std.ArrayList(Atom.Debug) = .empty,
+debug: std.ArrayList(Atom.Debug),
 /// Content-addressed atoms already emitted.
-content_keys: std.AutoHashMapUnmanaged(SymbolKey, void) = .empty,
+content_keys: std.AutoHashMapUnmanaged(SymbolKey, void),
 /// Declarations whose data the code refers to; lowered by `finish`.
-navs: std.array_hash_map.Auto(InternPool.NavIndex, void) = .empty,
+navs: std.array_hash_map.Auto(InternPool.NavIndex, void),
 /// How many of `navs` were lowered (`lowerNavs`).
-navs_done: usize = 0,
+navs_done: usize,
 /// A lazy edit build (`Replay.lazy`): `finish` lowers only this build's
 /// data, and the link's own atoms come from the cache.
-lazy: bool = false,
+lazy: bool,
 /// Error names referenced by `value*` relocations.
-errors: std.array_hash_map.Auto(InternPool.String, void) = .empty,
+errors: std.array_hash_map.Auto(InternPool.String, void),
 /// External symbols the code reads the address of (`@extern`), by name,
 /// and whether every reference is weak. `finish` writes each one's slot.
-externs: std.array_hash_map.String(bool) = .empty,
+externs: std.array_hash_map.String(bool),
 /// For each bound slot at offset 0, its `externAddrKey` and where the
 /// slot binds the symbol, for `link` (`lowerExternSlots`).
-aliases: std.ArrayList(Alias) = .empty,
+aliases: std.ArrayList(Alias),
 /// The global symbols container-level assembly defines, by the name Zig
 /// code and C objects know them by, at offsets in its atoms
 /// (codegen/global_asm.zig).
-asm_symbols: std.array_hash_map.String(ExternTarget) = .empty,
+asm_symbols: std.array_hash_map.String(ExternTarget),
 /// The named labels functions' inline assembly defines, by the name Zig
 /// code and C objects know them by (`asmSymbolName`), at offsets in the
 /// functions' atoms (`defineAsmLabel`).
-asm_labels: std.array_hash_map.String(AsmLabel) = .empty,
+asm_labels: std.array_hash_map.String(AsmLabel),
 /// The `linksection` of functions that state a literal one, by their
 /// atoms' keys (`placeInSection`), which `groupByOwner` keeps together.
-link_sections: std.AutoHashMapUnmanaged(SymbolKey, LinkSection) = .empty,
+link_sections: std.AutoHashMapUnmanaged(SymbolKey, LinkSection),
 /// Whether code reads `error_name_table`.
-uses_error_names: bool = false,
+uses_error_names: bool,
 /// Compile errors that codegen reports (unsupported constructs), rendered
 /// like Sema's.
-failed: bool = false,
+failed: bool,
 /// The entry symbol, once `finish` found it.
 entry: ?SymbolKey = null,
 /// Whether the output is a relocatable object (`bs build-obj`): it needs
 /// no entry, its exports are symbols for other objects, and symbols it
 /// does not define are imported from them.
-obj: bool = false,
+obj: bool,
 /// Which of `memcpy`, `memmove` and `memset` the program defines in Zig
 /// (`ownMemDefined`): only those do `@memcpy`, `@memmove` and `@memset`
 /// call (`CodeGen.memCall`); the others stay inline. Fixed for the whole
 /// compilation, before analysis: `main.compileReplaying` predicts it
 /// (`predictOwnMem`, or the last build's manifest), and builds again
 /// with the real set when analysis finds another.
-own_mem: OwnMem = .{},
+own_mem: OwnMem,
 /// How code reaches thread-locals: `.pic` is position-independent code
 /// that may end up in a shared object (`-fPIC`), which uses the
 /// local-dynamic model; `.pie` and `.none` use local-exec. `.pic` and
 /// `.pie` images put .rodata with absolute addresses in .data.rel.ro.
-pic: enum { none, pic, pie } = .none,
+pic: enum { none, pic, pie },
 /// Whether the output is a shared object (`bs build-lib -dynamic`), with
 /// `obj` set too: it needs no entry, its exports are its dynamic symbols,
 /// and symbols that neither it nor compiler_rt defines are imported from
 /// the modules that load it.
-shared: bool = false,
+shared: bool,
 /// The shared object's DT_SONAME.
 soname: ?[]const u8 = null,
 /// A shared object's version script (`--version-script`), and whether it
 /// may name what nothing defines (`--undefined-version`).
 version_script: ?*const VersionScript = null,
-allow_undefined_version: bool = false,
+allow_undefined_version: bool,
 /// The input objects' definitions the version script makes local, which
 /// no longer reach the exports.
-version_locals: []const []const u8 = &.{},
+version_locals: []const []const u8,
 /// An aarch64-macos dylib's install name (`-install_name`; else its
 /// output path, as upstream's) and current version (`--version`, else
 /// 1.0.0), for LC_ID_DYLIB.
 install_name: ?[]const u8 = null,
-dylib_version: u32 = 0x10000,
+dylib_version: u32,
 /// The dylibs an aarch64-macos image links against besides libSystem:
 /// an import one of them exports binds to the first such, else to
 /// libSystem. `runpath`'s directories become LC_RPATHs.
-macho_libs: []const MachODylib = &.{},
+macho_libs: []const MachODylib,
 /// The diagnostic of a failed link that the compiler reports as an error
 /// (`linkFailed`), not on stderr.
 link_diagnostic: ?Diag.Diagnostic = null,
 /// `--stack`: the executable's main thread stack size.
-stack_size: u64 = 16 * 1024 * 1024,
+stack_size: u64,
 /// aarch64-macos: the minimum macOS, LC_BUILD_VERSION's.
-macos_min: std.SemanticVersion = Builtin.macos_default.min,
+macos_min: std.SemanticVersion,
 /// aarch64-macos: the SDK's version (`main.Options.macos_sdk`),
 /// LC_BUILD_VERSION's.
 macos_sdk: ?std.SemanticVersion = null,
 /// `-fstrip`: link no debug info.
-strip: bool = false,
+strip: bool,
 /// `-fentry=<symbol>`, if given.
 entry_name: ?[]const u8 = null,
 /// `-ffuzz`: CodeGen instruments the main module family's functions with
 /// coverage points (docs/slop/architecture.md, "Fuzzing").
-fuzz: bool = false,
+fuzz: bool,
 /// An executable that links glibc (`-lc`): names neither the compilation
 /// nor compiler_rt exports resolve to glibc's symbols, imported.
 glibc: ?*const Glibc = null,
 /// Such an executable's shared library inputs, whose symbols come before
 /// glibc's (`Glibc.dynamicOptions`), and its DT_RUNPATH.
-shared_libs: []const ElfShared = &.{},
+shared_libs: []const ElfShared,
 runpath: ?[]const u8 = null,
 /// The program is C only, which upstream links with lld rather than its
 /// own linker (`Glibc.dynamicOptions`).
-lld: bool = false,
+lld: bool,
 /// `-rdynamic`: a dynamic executable exports all its definitions.
-rdynamic: bool = false,
+rdynamic: bool,
 /// `--force_undefined`: names the link treats as referenced, so that the
 /// archive members defining them load, as lld's and ld64's `-u`. On
 /// Mach-O one that nothing defines is an error, as upstream's.
-force_undefined: []const []const u8 = &.{},
+force_undefined: []const []const u8,
 /// Plain C against glibc or libSystem (`main.plainC`): names the libc
 /// defines resolve to it before compiler_rt, as upstream's compiler_rt
 /// archive after libc leaves them (`memset`, `memcpy`, libm's functions).
-libc_first: bool = false,
+libc_first: bool,
 /// With `libc_first` on aarch64-macos: the names libSystem's stub exports
 /// to arm64, without the leading underscore (link/Tbd.zig).
 libsystem: ?*const std.StringHashMapUnmanaged(void) = null,
@@ -189,123 +189,123 @@ inputs: ?Inputs = null,
 /// converts them and binds the externs (`Incremental.linkFrom`): a
 /// declaration's data cannot bind to them here, so `externDataTarget` sets
 /// `needs_inputs` and the build goes eager (`Incremental.finishLazy`).
-inputs_deferred: bool = false,
-needs_inputs: bool = false,
+inputs_deferred: bool,
+needs_inputs: bool,
 /// An executable with object, archive or C inputs, eager or lazy, set
 /// before the workers start: an `extern threadlocal` may name one of the
 /// inputs' (`tlsTarget`).
-has_inputs: bool = false,
+has_inputs: bool,
 /// C sources compiling while the build analyzes (CSource.zig): the first
 /// `sync` waits for them and adds their objects to `inputs`, before it
 /// pulls archive members and compiler_rt for them.
 c_batch: ?*CSource.Batch = null,
 /// In an object, the symbols other objects define, by name. On
 /// aarch64-macos, the symbols libSystem defines.
-imports: std.array_hash_map.String(ImportFlags) = .empty,
+imports: std.array_hash_map.String(ImportFlags),
 /// The imports the executable copies (R_X86_64_COPY) and their sizes, a
 /// subset of `imports`, for data C objects reach without the GOT.
-copies: std.array_hash_map.String(u64) = .empty,
+copies: std.array_hash_map.String(u64),
 /// In an object, its exports, once `finish` found them; in an executable
 /// with link inputs or shared libraries, its Zig exports.
-exports: std.ArrayList(ElfObject.Export) = .empty,
+exports: std.ArrayList(ElfObject.Export),
 /// An executable's input objects' global definitions, when it has shared
 /// libraries, which may name them (`Glibc.dynamicOptions`).
-input_exports: []const ElfDynamic.Export = &.{},
+input_exports: []const ElfDynamic.Export,
 /// What produced each atom, for the on-disk cache (`Incremental`).
-atom_owners: std.ArrayList(Owner) = .empty,
+atom_owners: std.ArrayList(Owner),
 /// After `finish`, parallel to `atoms`: where each atom's name comes from
 /// a type's (`nameAtoms`), for the cache, which renames a loaded atom when
 /// the type's final name changes.
-atom_names: std.ArrayList(AtomName) = .empty,
+atom_names: std.ArrayList(AtomName),
 /// Content-addressed atoms each unit referred to.
-content_uses: std.ArrayList(ContentUse) = .empty,
+content_uses: std.ArrayList(ContentUse),
 /// What each unit's code requested besides its atoms (declarations' data,
 /// error codes, external symbols, compiler_rt helpers, the error name
 /// table), possibly repeated, for the on-disk cache: a unit loaded from it
 /// requests them again.
-unit_refs: std.ArrayList(UnitRef) = .empty,
+unit_refs: std.ArrayList(UnitRef),
 /// What the link's own atoms requested (`unit_refs` without a unit).
-link_refs: std.ArrayList(@FieldType(UnitRef, "ref")) = .empty,
+link_refs: std.ArrayList(@FieldType(UnitRef, "ref")),
 /// The content atoms the link's own atoms used (`content_uses` without a
 /// unit).
-link_content_uses: std.ArrayList(SymbolKey) = .empty,
+link_content_uses: std.ArrayList(SymbolKey),
 /// The owner of atoms added now.
-owner: Owner = .link,
+owner: Owner,
 /// `uavKey`'s results, by value and alignment. Each one's lowering
 /// requested `uav_refs[refs_start..][0..refs_len]` and used the content
 /// atoms `uav_uses[uses_start..][0..uses_len]`, which a later owner of a
 /// hit records again, as lowering anew would.
-uav_memo: std.AutoHashMapUnmanaged(struct { val: Index, alignment: u64 }, UavMemo) = .empty,
-uav_refs: std.ArrayList(@FieldType(UnitRef, "ref")) = .empty,
-uav_uses: std.ArrayList(SymbolKey) = .empty,
+uav_memo: std.AutoHashMapUnmanaged(struct { val: Index, alignment: u64 }, UavMemo),
+uav_refs: std.ArrayList(@FieldType(UnitRef, "ref")),
+uav_uses: std.ArrayList(SymbolKey),
 /// Lowerings in progress that record into `uav_refs` and `uav_uses`.
-uav_capturing: u32 = 0,
+uav_capturing: u32,
 /// `exportTarget` calls, whose results can change while analysis runs: a
 /// lowering that made one is not memoized.
-export_lookups: u32 = 0,
+export_lookups: u32,
 /// The error codes `finish` assigned, for `link`.
-error_values: std.ArrayList(Elf.Value) = .empty,
+error_values: std.ArrayList(Elf.Value),
 /// The inputs' symbols within their atoms, for `link` (in `inputs`' arena).
-input_symbols: []const Elf.LocalSymbol = &.{},
+input_symbols: []const Elf.LocalSymbol,
 /// Their unwind and debug sections (`Elf.Options.input_sections`).
-input_sections: []const Elf.InputSection = &.{},
+input_sections: []const Elf.InputSection,
 /// The Mach-O input objects' functions' compact unwind entries.
-input_unwind: []const MachO.UnwindRecord = &.{},
+input_unwind: []const MachO.UnwindRecord,
 /// Time spent in `CodeGen.generate`, for `BS_TIMING`.
-codegen_ns: u64 = 0,
+codegen_ns: u64,
 /// `BS_BENCH_CODEGEN`: a copy of every function's IR, which
 /// `benchCodegen` generates again after analysis.
 bench_irs: ?std.ArrayList(Ir) = null,
 /// The SSA form of the function being generated, reused for the next.
-ssa: Ssa = .{},
+ssa: Ssa,
 /// `rewrite.run`'s arrays, reused for the next function.
-rewrite_scratch: rewrite.Scratch = .{},
+rewrite_scratch: rewrite.Scratch,
 /// `sroa.run`'s, likewise.
-sroa_scratch: sroa.Scratch = .{},
+sroa_scratch: sroa.Scratch,
 /// `prove.run`'s arrays, on a worker, reused for the next function.
-prove_scratch: prove.Scratch = .{},
+prove_scratch: prove.Scratch,
 /// `deadblock.run`'s, likewise.
-deadblock_scratch: deadblock.Scratch = .{},
+deadblock_scratch: deadblock.Scratch,
 /// `forward.run`'s arrays, on a worker, reused for the next function.
-forward_scratch: std.ArrayList(u32) = .empty,
+forward_scratch: std.ArrayList(u32),
 /// Whether `prove.run` removes the checks it proves (`BS_PROVE=off`
 /// turns it off, to compare a program's behavior with and without).
-prove_on: bool = true,
+prove_on: bool,
 /// Whether `forward.run` forwards copies and loads (`BS_FORWARD=off`
 /// turns it off, to compare a program's behavior with and without).
-forward_on: bool = true,
+forward_on: bool,
 /// Per-stage backend time and size, for `BS_TIMING` and bench-codegen.
-codegen_stats: CodeGenStats = .{},
+codegen_stats: CodeGenStats,
 /// The CodeGen workers, on the main Emit (`startPool`).
 pool: ?*Pool = null,
 /// Whether analysis still runs: the main Emit collects compiler_rt
 /// requests in `rt_pending` until then.
-analyzing: bool = false,
+analyzing: bool,
 /// How many of `inputs`' objects `pullInputs` requested compiler_rt for.
-inputs_requested: usize = 0,
+inputs_requested: usize,
 /// Compiler_rt functions requested while analysis runs, which `sync`
 /// hands to the Zcu once its function queue is empty, in request order.
 /// So the point where Sema learns of them does not depend on when CodeGen
 /// ran.
-rt_pending: std.array_hash_map.String(void) = .empty,
+rt_pending: std.array_hash_map.String(void),
 /// The exports snapshot last handed to a worker (`exportsSnapshot`), and
 /// how many of its declarations were not resolved yet.
-export_snap: ExportsView = .{ .list = &.{}, .resolved = &.{} },
-export_snap_unresolved: u32 = 0,
+export_snap: ExportsView,
+export_snap_unresolved: u32,
 /// Whether this is a worker's Emit, whose output `mergeOut` moves into the
 /// main Emit. A worker changes nothing shared: what would (compiler_rt
 /// requests, imports, compile errors) is logged for the merge.
-is_worker: bool = false,
+is_worker: bool,
 /// On a worker: requests that change state shared beyond this Emit, in
 /// order.
-side: std.ArrayList(Side) = .empty,
+side: std.ArrayList(Side),
 /// On a worker: the compiler_rt keys requested, owned.
-rt_keys: std.StringHashMapUnmanaged(void) = .empty,
+rt_keys: std.StringHashMapUnmanaged(void),
 /// On a worker: compile errors CodeGen reported (`addError`).
-codegen_errors: std.ArrayList(Zcu.ErrorMsg) = .empty,
+codegen_errors: std.ArrayList(Zcu.ErrorMsg),
 /// On a worker: the exports as they were when Sema handed over the
 /// function being generated.
-exports_view: ExportsView = .{ .list = &.{}, .resolved = &.{} },
+exports_view: ExportsView,
 
 /// Whether calls of small functions are inlined (`codegen/inline.zig`),
 /// with which budget, and whether only callees that cannot panic are
@@ -313,20 +313,20 @@ exports_view: ExportsView = .{ .list = &.{}, .resolved = &.{} },
 /// function's candidate callees are decided before it is generated
 /// (`inlineFate`), bringing them to the end of their analysis out of
 /// queue order if needed, as a function's inferred error set is.
-inlining: bool = false,
-inline_safe: bool = false,
-inline_budget: u32 = inline_ir.budget,
+inlining: bool,
+inline_safe: bool,
+inline_budget: u32,
 /// Each decided function's fate.
-inline_fates: std.AutoHashMapUnmanaged(Index, Fate) = .empty,
+inline_fates: std.AutoHashMapUnmanaged(Index, Fate),
 /// The inlinable bodies, already inlined into themselves.
-inline_bodies: std.ArrayList(Ir) = .empty,
+inline_bodies: std.ArrayList(Ir),
 /// The functions whose fate is being decided, which a cycle of calls
 /// reaches again.
-inline_active: std.ArrayList(Index) = .empty,
+inline_active: std.ArrayList(Index),
 /// Each function seen so far that returns a slice whose length is one of
 /// its arguments: that argument (`inline_ir.retLen`), recorded before its
 /// callees are decided, so a cycle of calls reads it too.
-ret_lens: std.AutoHashMapUnmanaged(Index, u32) = .empty,
+ret_lens: std.AutoHashMapUnmanaged(Index, u32),
 
 /// The CodeGen workers. Sema hands each analyzed function over as a job
 /// (`functionOwned`); workers take jobs in order, and `mergeJobs` waits
@@ -337,6 +337,7 @@ ret_lens: std.AutoHashMapUnmanaged(Index, u32) = .empty,
 /// made: its output goes into the last Emit, `loads` (`beginLoad`), so a
 /// load does not wait for the jobs before it, and CodeGen stays parallel
 /// in a build that loads and analyzes units in turn.
+// ast-grep-ignore: public-struct-field-default -- worker pool state: queues start empty
 pub const Pool = struct {
     io: std.Io,
     mutex: Io.Mutex = .init,
@@ -429,6 +430,7 @@ const Side = union(enum) {
 };
 
 /// How an object refers to an imported symbol.
+// ast-grep-ignore: public-struct-field-default -- bit flags: none set until asked for
 pub const ImportFlags = struct {
     /// Every reference is weak.
     weak: bool = false,
@@ -521,6 +523,7 @@ pub const ExportsView = struct {
     resolved: ?[]const bool = null,
 };
 
+// ast-grep-ignore: public-struct-field-default -- counters: the pass adds to zero
 pub const CodeGenStats = struct {
     /// The rewrite rules (`rewrite.run`, on the Sema thread), and the
     /// instructions and branches they folded.
@@ -596,6 +599,7 @@ pub const CodeGenStats = struct {
 /// An atom's name is type `parent`'s name, which is its first
 /// `prefix_len` bytes, and the rest; `parent` is `.none` for a name that
 /// comes from no type.
+// ast-grep-ignore: public-struct-field-default -- record: a name from no type has none
 pub const AtomName = struct { parent: Index = .none, prefix_len: u32 = 0 };
 
 pub const Owner = union(enum) {
@@ -640,6 +644,7 @@ pub const AsmLabelFlags = packed struct(u8) { global: bool = false, hidden: bool
 /// Where a function's inline assembly defines a named label. `ambiguous`:
 /// more than one place does, as when two functions' assembly defines it,
 /// which LLVM's assembler rejects, so that no branch binds to it.
+// ast-grep-ignore: public-struct-field-default -- flag: unambiguous until two define it
 pub const AsmLabel = struct { target: ExternTarget, flags: AsmLabelFlags, ambiguous: bool = false };
 
 /// The name Zig code and C know inline assembly symbol `name` by: on
@@ -697,7 +702,7 @@ fn putAsmLabel(emit: *Emit, name: []const u8, label: AsmLabel) !void {
 }
 
 pub fn init(gpa: Allocator, zcu: *Zcu) Emit {
-    return .{ .gpa = gpa, .arena = .init(gpa), .zcu = zcu };
+    return .{ .gpa = gpa, .arena = .init(gpa), .zcu = zcu, .atoms = .empty, .debug = .empty, .content_keys = .empty, .navs = .empty, .navs_done = 0, .lazy = false, .errors = .empty, .externs = .empty, .aliases = .empty, .asm_symbols = .empty, .asm_labels = .empty, .link_sections = .empty, .uses_error_names = false, .failed = false, .obj = false, .own_mem = .{}, .pic = .none, .shared = false, .allow_undefined_version = false, .version_locals = &.{}, .dylib_version = 0x10000, .macho_libs = &.{}, .stack_size = 16 * 1024 * 1024, .macos_min = Builtin.macos_default.min, .strip = false, .fuzz = false, .shared_libs = &.{}, .lld = false, .rdynamic = false, .force_undefined = &.{}, .libc_first = false, .inputs_deferred = false, .needs_inputs = false, .has_inputs = false, .imports = .empty, .copies = .empty, .exports = .empty, .input_exports = &.{}, .atom_owners = .empty, .atom_names = .empty, .content_uses = .empty, .unit_refs = .empty, .link_refs = .empty, .link_content_uses = .empty, .owner = .link, .uav_memo = .empty, .uav_refs = .empty, .uav_uses = .empty, .uav_capturing = 0, .export_lookups = 0, .error_values = .empty, .input_symbols = &.{}, .input_sections = &.{}, .input_unwind = &.{}, .codegen_ns = 0, .ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty }, .rewrite_scratch = .{}, .sroa_scratch = .{}, .prove_scratch = .{}, .deadblock_scratch = .{}, .forward_scratch = .empty, .prove_on = true, .forward_on = true, .codegen_stats = .{}, .analyzing = false, .inputs_requested = 0, .rt_pending = .empty, .export_snap = .{ .list = &.{}, .resolved = &.{} }, .export_snap_unresolved = 0, .is_worker = false, .side = .empty, .rt_keys = .empty, .codegen_errors = .empty, .exports_view = .{ .list = &.{}, .resolved = &.{} }, .inlining = false, .inline_safe = false, .inline_budget = inline_ir.budget, .inline_fates = .empty, .inline_bodies = .empty, .inline_active = .empty, .ret_lens = .empty };
 }
 
 pub fn deinit(emit: *Emit) void {
@@ -1005,6 +1010,9 @@ fn inlineProcess(emit: *Emit, ir_in: Ir, mode: ProcessMode) Allocator.Error!bool
             .main_block = ir.main_block,
             .rbrace_line = ir.rbrace_line,
             .rbrace_column = ir.rbrace_column,
+            .disable_instrumentation = false,
+            .disable_intrinsics = false,
+            .ret_lens = &.{},
         });
         try emit.inline_fates.put(gpa, func, .{ .yes = .{ .size = size, .hash = hash, .straight = straight, .body = @intCast(emit.inline_bodies.items.len - 1) } });
         try zcu.inline_results.put(gpa, func, .{ .size = size, .hash = hash, .ret_len = ret_len1, .straight = straight });
@@ -1118,6 +1126,9 @@ fn submit(emit: *Emit, ir_in: Ir, exports: ExportsView) !void {
             .main_block = ir.main_block,
             .rbrace_line = ir.rbrace_line,
             .rbrace_column = ir.rbrace_column,
+            .disable_instrumentation = false,
+            .disable_intrinsics = false,
+            .ret_lens = &.{},
         });
     }
     const pool = emit.pool orelse {
@@ -1332,7 +1343,11 @@ fn convertInputs(emit: *Emit, inputs: Inputs) !bool {
         // As the object's own alignment, which abilists does not give:
         // the largest power of two dividing its size, up to 32.
         .alignment = .fromByteUnits(@as(u64, 1) << @min(@ctz(size), 5)),
+        .bytes = &.{},
         .zero_fill = size,
+        .targets = &.{},
+        .relocs = &.{},
+        .unwind = .none,
     });
     try emit.error_values.appendSlice(emit.gpa, converted.values);
     emit.input_symbols = converted.symbols;
@@ -1915,6 +1930,7 @@ pub fn link(emit: *Emit, io: std.Io, dir: Io.Dir, sub_path: []const u8) !bool {
 /// A name compiler_rt exports its function `key` under (`rtNames`), or,
 /// with `label`, a named label `offset` bytes into function `key` that
 /// its inline assembly defines (`asmLabelNames`).
+// ast-grep-ignore: public-struct-field-default -- record: no offset and no label flags
 pub const RtName = struct { key: SymbolKey, name: []const u8, offset: u32 = 0, label: ?AsmLabelFlags = null };
 
 /// The labels functions' inline assembly defines that LLVM's assembler
@@ -2264,6 +2280,7 @@ pub fn useImport(emit: *Emit, name: []const u8, flags: ImportFlags) !SymbolKey {
     return importKey(name);
 }
 
+// ast-grep-ignore: public-struct-field-default -- flag: not a TLS slot unless told
 pub const TlsTarget = struct {
     key: SymbolKey,
     /// Defined in the module the final link makes: the compilation's own.
@@ -2397,13 +2414,16 @@ fn lowerExternSlots(emit: *Emit) !bool {
             .section = .rodata,
             .alignment = .@"8",
             .bytes = bytes,
+            .zero_fill = 0,
             .targets = targets,
             .relocs = relocs,
+            .unwind = .none,
         });
     }
     return ok;
 }
 
+// ast-grep-ignore: public-struct-field-default -- record: a symbol with no addend
 pub const ExternTarget = struct { key: SymbolKey, addend: i64 = 0 };
 
 /// The entry point's alias when an object defines it inside its
@@ -2842,15 +2862,17 @@ pub fn addCoverage(emit: *Emit, func: SymbolKey, pcs: []const u32) !void {
     @memset(bytes, 0);
     const relocs = try arena.alloc(Atom.Reloc, pcs.len);
     for (relocs, pcs, 0..) |*r, pc, i| r.* = .init(@intCast(8 * i), .x86_64_abs64, 0, @intCast(pc));
-    try emit.addAtom(.{ .key = keys[0], .name = "", .section = .sancov_cntrs, .zero_fill = pcs.len });
+    try emit.addAtom(.{ .key = keys[0], .name = "", .section = .sancov_cntrs, .zero_fill = pcs.len, .alignment = .@"1", .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     try emit.addAtom(.{
         .key = keys[1],
         .name = "",
         .section = .sancov_pcs,
         .alignment = .@"8",
         .bytes = bytes,
+        .zero_fill = 0,
         .targets = try arena.dupe(SymbolKey, &.{func}),
         .relocs = relocs,
+        .unwind = .none,
     });
 }
 
@@ -2872,8 +2894,10 @@ pub fn contentAtom(emit: *Emit, alignment: u64, bytes: []const u8, targets: []co
         .section = .rodata,
         .alignment = a,
         .bytes = try arena.dupe(u8, bytes),
+        .zero_fill = 0,
         .targets = try arena.dupe(SymbolKey, targets),
         .relocs = try arena.dupe(Atom.Reloc, relocs),
+        .unwind = .none,
     });
     return key;
 }
@@ -2949,6 +2973,8 @@ fn emitErrorNameTable(emit: *Emit) !void {
         .bytes = bytes,
         .targets = try emit.allocator().dupe(SymbolKey, refs.targets.keys()),
         .relocs = try emit.allocator().dupe(Atom.Reloc, refs.relocs.items),
+        .zero_fill = 0,
+        .unwind = .none,
     });
 }
 
@@ -3051,15 +3077,17 @@ fn lowerNav(emit: *Emit, nav_index: InternPool.NavIndex) !void {
     // .rodata, as LLVM keeps them.
     if (!nav.is_const and refs.relocs.items.len == 0 and
         (ip.keyTag(nav.val) == .undef or std.mem.allEqual(u8, bytes, 0)))
-        return emit.addAtom(.{ .key = key, .name = name_later, .section = if (nav.is_threadlocal) .tbss else .bss, .alignment = alignment, .zero_fill = bytes.len });
+        return emit.addAtom(.{ .key = key, .name = name_later, .section = if (nav.is_threadlocal) .tbss else .bss, .alignment = alignment, .zero_fill = bytes.len, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     try emit.addAtom(.{
         .key = key,
         .name = name_later,
         .section = if (nav.is_threadlocal) .tdata else if (nav.is_const) .rodata else .data,
         .alignment = alignment,
         .bytes = bytes,
+        .zero_fill = 0,
         .targets = try arena.dupe(SymbolKey, refs.targets.keys()),
         .relocs = try arena.dupe(Atom.Reloc, refs.relocs.items),
+        .unwind = .none,
     });
 }
 
@@ -3097,10 +3125,10 @@ test "a relink in the manifest's order reproduces the fresh link, with mixed ali
         const bytes = try arena.alloc(u8, 1 + j % 13);
         @memset(bytes, @intCast(j));
         const a = alignments[j % 4];
-        c.* = .{ .key = .fromContents(.rodata, a, bytes, &.{}, &.{}), .name = "", .section = .rodata, .alignment = a, .bytes = bytes };
+        c.* = .{ .key = .fromContents(.rodata, a, bytes, &.{}, &.{}), .name = "", .section = .rodata, .alignment = a, .bytes = bytes, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none };
     }
     const start: SymbolKey = .fromName("_start");
-    try atoms.append(gpa, .{ .key = start, .name = "_start", .section = .text, .bytes = &.{ 0xe8, 0, 0, 0, 0, 0xcc }, .targets = &.{.fromName("f0")}, .relocs = &.{.init(1, .x86_64_pc32, 0, -4)} });
+    try atoms.append(gpa, .{ .key = start, .name = "_start", .section = .text, .bytes = &.{ 0xe8, 0, 0, 0, 0, 0xcc }, .targets = &.{.fromName("f0")}, .relocs = &.{.init(1, .x86_64_pc32, 0, -4)}, .alignment = .@"1", .zero_fill = 0, .unwind = .none });
     try owners.append(gpa, .link);
     for (constants) |c| {
         try atoms.append(gpa, c);
@@ -3114,7 +3142,7 @@ test "a relink in the manifest's order reproduces the fresh link, with mixed ali
         @memset(bytes, 0x90);
         const target = constants[i % constants.len].key;
         try debug.append(gpa, .{ .atom = @intCast(atoms.items.len), .file = "t.zig", .name = name, .base_line = @intCast(i), .lines = &.{} });
-        try atoms.append(gpa, .{ .key = .fromName(name), .name = name, .section = .text, .alignment = alignments[i % 3], .bytes = bytes, .targets = try arena.dupe(SymbolKey, &.{target}), .relocs = &.{.init(1, .x86_64_pc32, 0, -4)}, .unwind = .frame_pointer });
+        try atoms.append(gpa, .{ .key = .fromName(name), .name = name, .section = .text, .alignment = alignments[i % 3], .bytes = bytes, .targets = try arena.dupe(SymbolKey, &.{target}), .relocs = &.{.init(1, .x86_64_pc32, 0, -4)}, .unwind = .frame_pointer, .zero_fill = 0 });
         try owners.append(gpa, .{ .unit = unit });
         if (i % 7 == 0) {
             try atoms.append(gpa, constants[i % constants.len]);
@@ -3123,11 +3151,11 @@ test "a relink in the manifest's order reproduces the fresh link, with mixed ali
         // A unit's second atom, after other units' atoms.
         if (i % 11 == 10) {
             const extra = try arena.print("data{d}", .{i});
-            try atoms.append(gpa, .{ .key = .fromName(extra), .name = extra, .section = .data, .alignment = alignments[i % 4], .bytes = try arena.dupe(u8, "abcdefgh") });
+            try atoms.append(gpa, .{ .key = .fromName(extra), .name = extra, .section = .data, .alignment = alignments[i % 4], .bytes = try arena.dupe(u8, "abcdefgh"), .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
             try owners.append(gpa, .{ .unit = .{ .func = @fromBackingInt(@intCast(100_000 + i - 5)) } });
         }
     }
-    try atoms.append(gpa, .{ .key = .fromName("tail"), .name = "tail", .section = .bss, .alignment = .@"64", .zero_fill = 100 });
+    try atoms.append(gpa, .{ .key = .fromName("tail"), .name = "tail", .section = .bss, .alignment = .@"64", .zero_fill = 100, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     try owners.append(gpa, .link);
 
     const ungrouped = try Elf.emit(gpa, io, atoms.items, .{ .entry = start, .debug = debug.items });

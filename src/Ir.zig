@@ -23,19 +23,19 @@ func: InternPool.Index,
 main_block: u32,
 /// The function's closing brace, relative to its declaration like
 /// `dbg_stmt`, for the epilogue's line row.
-rbrace_line: u32 = 0,
-rbrace_column: u32 = 0,
+rbrace_line: u32,
+rbrace_column: u32,
 /// The body called `@disableInstrumentation()`: no coverage points under
 /// `-ffuzz`.
-disable_instrumentation: bool = false,
+disable_instrumentation: bool,
 /// The body called `@disableIntrinsics()`: its memory builtins are lowered
 /// inline, never to calls of `memcpy`, `memmove` and `memset`, and the
 /// backend inliner leaves it alone, so that its builtins stay inline.
-disable_intrinsics: bool = false,
+disable_intrinsics: bool,
 /// Callees of calls in this IR that return a slice whose length is one
 /// of their arguments (`inline.retLen`), owned. Set by Emit, read by
 /// prove.
-ret_lens: []const RetLen = &.{},
+ret_lens: []const RetLen,
 
 pub const RetLen = struct {
     callee: InternPool.Index,
@@ -463,6 +463,7 @@ pub const Inst = struct {
     };
 };
 
+// ast-grep-ignore: public-struct-field-default -- flag set: none until the instruction has
 pub const DbgInline = struct {
     line: u32,
     column: u32,
@@ -554,6 +555,7 @@ pub const SwitchCases = struct {
 };
 
 /// Trailing: `args_len` `Ref`s.
+// ast-grep-ignore: public-struct-field-default -- flag set: none until the call has one
 pub const Call = struct {
     /// The callee's return type, with an inferred error set resolved to
     /// the callee's own (`inferred_error_set_type`).

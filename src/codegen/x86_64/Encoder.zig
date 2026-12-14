@@ -15,43 +15,43 @@ const SymbolKey = Atom.SymbolKey;
 const Encoder = @This();
 
 gpa: Allocator,
-code: std.ArrayList(u8) = .empty,
+code: std.ArrayList(u8),
 /// The atom's `targets` (`refs.targets.keys()`) and `relocs` (`refs.relocs.items`).
-refs: Atom.RelocList = .{},
+refs: Atom.RelocList,
 /// The atom's `Debug.lines` (`lines.bytes.items`).
-lines: Atom.LineProgram = .{},
+lines: Atom.LineProgram,
 /// Offset each label is bound to, or `unbound`.
-labels: std.ArrayList(u32) = .empty,
+labels: std.ArrayList(u32),
 /// With `shorten`: per label, the number of `branches` before it, which
 /// are those emitted before it was bound.
-label_branches: std.ArrayList(u32) = .empty,
+label_branches: std.ArrayList(u32),
 /// rel32 fields that branch to a label not yet bound when they were emitted.
-fixups: std.ArrayList(struct { at: u32, label: Label }) = .empty,
+fixups: std.ArrayList(struct { at: u32, label: Label }),
 /// Whether `finishShortened` may shorten branches: set before emitting.
 /// Code that computes its own offsets, such as inline assembly, must not.
-shorten: bool = false,
+shorten: bool,
 /// With `shorten`: `jmp` and `jcc` instructions to labels, by offset,
 /// candidates for the short form.
-branches: std.ArrayList(struct { at: u32, label: Label }) = .empty,
+branches: std.ArrayList(struct { at: u32, label: Label }),
 /// With `shorten`: the rel32 fields of `leaLabel`s and of `call`s to
 /// labels, which shortening patches again.
-label_addrs: std.ArrayList(struct { at: u32, label: Label }) = .empty,
+label_addrs: std.ArrayList(struct { at: u32, label: Label }),
 /// After `finish` shortened branches: per branch, the bytes saved by the
 /// branches before it (one more entry for the total), for `mapOffset`.
-saved: std.ArrayList(u32) = .empty,
+saved: std.ArrayList(u32),
 /// Jump table entries (`labelDelta`): the 4 bytes at `at` hold `label`'s
 /// offset minus `base`'s, written once the labels' offsets are final.
-deltas: std.ArrayList(struct { at: u32, label: Label, base: Label }) = .empty,
+deltas: std.ArrayList(struct { at: u32, label: Label, base: Label }),
 /// With `shorten`: line rows and file switches until `finishShortened`,
 /// which writes them to `lines` at their final offsets; afterwards they go
 /// there directly.
-line_events: std.ArrayList(LineEvent) = .empty,
-finished: bool = false,
+line_events: std.ArrayList(LineEvent),
+finished: bool,
 /// The general-purpose registers the instructions encoded since it was
 /// last cleared write, by bit (`Reg`): their destinations and the ones
 /// they write implicitly. A call writes every caller-saved one. CodeGen
 /// checks it against the scratch registers each value may use.
-written: u16 = 0,
+written: u16,
 
 const LineEvent = struct { offset: u32, kind: enum { row, switch_to }, a: u32, b: u32 };
 
@@ -156,6 +156,7 @@ pub const Cond = enum(u4) {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- operand: optional parts absent
 pub const Mem = struct {
     base: Base = .none,
     index: ?Index = null,
@@ -172,6 +173,7 @@ pub const Mem = struct {
         /// Cannot have an index.
         rip,
     };
+    // ast-grep-ignore: public-struct-field-default -- operand: scale 1 is the unshifted one
     pub const Index = struct { reg: Reg, scale: Scale = .@"1" };
     pub const Scale = enum(u2) { @"1", @"2", @"4", @"8" };
 
@@ -196,7 +198,7 @@ pub const Label = enum(u32) { _ };
 pub const Target = union(enum) { label: Label, sym: SymbolKey };
 
 pub fn init(gpa: Allocator) Encoder {
-    return .{ .gpa = gpa };
+    return .{ .gpa = gpa, .code = .empty, .refs = .{}, .lines = .{}, .labels = .empty, .label_branches = .empty, .fixups = .empty, .shorten = false, .branches = .empty, .label_addrs = .empty, .saved = .empty, .deltas = .empty, .line_events = .empty, .finished = false, .written = 0 };
 }
 
 pub fn deinit(e: *Encoder) void {

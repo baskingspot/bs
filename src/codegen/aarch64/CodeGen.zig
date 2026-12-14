@@ -98,16 +98,16 @@ ssa: *const Ssa,
 /// Each SSA block's label, by block index.
 labels: []Encoder.Label,
 /// Bytes of value slots, above the outgoing argument area.
-slots_size: u32 = 0,
+slots_size: u32,
 /// Bytes of the outgoing argument area at sp, a multiple of 16, fixed
 /// before emission (`outgoingArgsSize`).
-out_args_size: u32 = 0,
+out_args_size: u32,
 /// The slot holding the result pointer, for results returned in memory.
 ret_ptr_slot: ?Mem = null,
 /// From `planInPlace`: values built in the memory of the store that is
 /// their only user, with the store's pointer, by value. `Ref.none` is this
 /// function's result memory (an aggregate that a `ret` returns).
-in_place: std.AutoHashMapUnmanaged(u32, Ref) = .empty,
+in_place: std.AutoHashMapUnmanaged(u32, Ref),
 /// The slot holding the error return trace pointer. In an `.auto`
 /// function (`trace_x15`), x15 saved around what may write it; in another,
 /// the trace from `set_err_return_trace`, or null when it has none, and
@@ -119,62 +119,62 @@ trace_slot: ?Mem = null,
 /// that may write it (a call of another convention, compiler_rt, inline
 /// assembly that names x15 or calls; `saveTrace`), so it returns with x15
 /// as it got it too.
-trace_x15: bool = false,
+trace_x15: bool,
 /// `Ssa.liveness` ran, so value slots are shared by lifetime.
-live: bool = false,
+live: bool,
 /// From `planScratch`: per register of `scratch_regs` and position (as
 /// `Ssa.clobbers`), how many values and terminators before it that are no
 /// clobber point may write that register (`scratchUse`).
-scratch_counts: [scratch_regs.len]std.ArrayList(u32) = @splat(.empty),
+scratch_counts: [scratch_regs.len]std.ArrayList(u32),
 /// From `planScratch`: per value (by position in `Ssa.values`) and per
 /// block's terminator, the registers `scratchUse` said it may write, as
 /// `Encoder.written` holds them, which `checkWrites` checks against.
-scratch_values: std.ArrayList(u32) = .empty,
-scratch_terms: std.ArrayList(u32) = .empty,
+scratch_values: std.ArrayList(u32),
+scratch_terms: std.ArrayList(u32),
 /// Per position, how many clobber points lie at or before it
 /// (`clobber_counts`), and the position itself (`always_counts`), for
 /// `allocateRegs`' restrictions.
-clobber_counts: std.ArrayList(u32) = .empty,
-always_counts: std.ArrayList(u32) = .empty,
+clobber_counts: std.ArrayList(u32),
+always_counts: std.ArrayList(u32),
 /// `argsPlain`, for `scratchUse`.
-plain_args: bool = false,
+plain_args: bool,
 /// The values `Ssa.allocate` may keep in a register that does not survive
 /// the clobber points they cross, saved and restored around each one.
 /// None yet.
-split: std.bit_set.Dynamic = .{},
+split: std.bit_set.Dynamic,
 /// The condition under which the last overflow operation whose bit its
 /// block's branch reads from the flags (`fate == .fused`) overflowed.
-ovf_cc: Cond = .vs,
+ovf_cc: Cond,
 /// Emitting the cold blocks, after the others.
-in_cold: bool = false,
+in_cold: bool,
 /// The block being emitted.
-block: Ssa.Block.Index = .none,
+block: Ssa.Block.Index,
 /// Per cold block, in `Ssa.order`, the debug state where it would have
 /// been emitted in place (as in the x86_64 backend).
-cold_starts: std.ArrayList(ColdStart) = .empty,
-cold_open: std.ArrayList(OpenInline) = .empty,
+cold_starts: std.ArrayList(ColdStart),
+cold_open: std.ArrayList(OpenInline),
 /// The pairs of x19-x28 the prologue saves, as `Atom.Unwind.saved` holds
 /// them: x19/x20 0x1 through x27/x28 0x10.
-saved: u16 = 0,
+saved: u16,
 /// Scratch slots for register values an instruction needs in memory,
 /// reused by each instruction from `tmp_next` on (`tempSlot`).
-tmp_slots: std.ArrayList(Mem) = .empty,
-tmp_next: u32 = 0,
+tmp_slots: std.ArrayList(Mem),
+tmp_next: u32,
 /// Some value lives in v20-v29 (`allocateRegs`).
-vregs: bool = false,
+vregs: bool,
 /// As `tmp_slots`, of 16 bytes (`tempSlot16`).
-tmp16_slots: std.ArrayList(Mem) = .empty,
-tmp16_next: u32 = 0,
+tmp16_slots: std.ArrayList(Mem),
+tmp16_next: u32,
 /// Results in a register written to a scratch slot (`resultMem`), moved
 /// to the register when the instruction's code is done (`flushResults`).
-pending: std.ArrayList(Pending) = .empty,
+pending: std.ArrayList(Pending),
 /// Loads whose users read them in place (`view.plan`): such a load's home
 /// is the memory it points to (`Home.slot`) when its pointer is an
 /// address or in a register, and else a copy, as any other load's.
-views: std.DynamicBitSetUnmanaged = .{},
+views: std.DynamicBitSetUnmanaged,
 /// Inline assembly marked the return address undefined (`.cfi_undefined
 /// lr`): this is the outermost frame.
-outermost_frame: bool = false,
+outermost_frame: bool,
 /// Assembling container-level assembly (`GlobalAsm`): where errors go.
 global_asm: ?GlobalAsm.Src = null,
 /// Assembling inline assembly: the template's line being assembled, from
@@ -182,33 +182,33 @@ global_asm: ?GlobalAsm.Src = null,
 asm_line: ?u32 = null,
 /// An inline assembly statement failed and reported its error; the
 /// others still report theirs, then the function fails.
-asm_failed: bool = false,
+asm_failed: bool,
 /// In a variadic C function: the stack bytes the named parameters use.
-va_stack: u32 = 0,
+va_stack: u32,
 /// Named labels this function's own inline assembly defines (not code
 /// the backend inlined), which other functions' assembly may branch to,
 /// as all of a module's assembly is one file to LLVM's assembler.
-asm_defs: std.ArrayList(AsmDef) = .empty,
+asm_defs: std.ArrayList(AsmDef),
 /// Some inline assembly branches to a label it does not define, which is
 /// a relocation (`Encoder.labelToSym`), appended out of order.
-asm_extern_labels: bool = false,
+asm_extern_labels: bool,
 /// Debug info, as in the x86_64 backend.
-dbg_line: u32 = 0,
-dbg_column: u32 = 0,
-dbg_inlines: std.ArrayList(Atom.Debug.Inline) = .empty,
-dbg_inline_names: std.ArrayList(u8) = .empty,
-dbg_inline_callees: std.ArrayList(SymbolKey) = .empty,
+dbg_line: u32,
+dbg_column: u32,
+dbg_inlines: std.ArrayList(Atom.Debug.Inline),
+dbg_inline_names: std.ArrayList(u8),
+dbg_inline_callees: std.ArrayList(SymbolKey),
 /// The modules of `Atom.Debug.inline_units` (`Emit.inlineUnit`).
-dbg_inline_units: std.ArrayList(Frontend.Module.Index) = .empty,
-dbg_files: std.ArrayList(u32) = .empty,
-dbg_open: std.ArrayList(OpenInline) = .empty,
+dbg_inline_units: std.ArrayList(Frontend.Module.Index),
+dbg_files: std.ArrayList(u32),
+dbg_open: std.ArrayList(OpenInline),
 /// Panic calls in code the backend inlined, which call a chain of stubs
 /// emitted after the blocks instead of the handler (`panicThroughStubs`),
 /// with the inlined calls open at each (`stub_open`), and the stubs'
 /// bytes so far (as in the x86_64 backend).
-stub_chains: std.ArrayList(StubChain) = .empty,
-stub_open: std.ArrayList(OpenInline) = .empty,
-stub_bytes: u32 = 0,
+stub_chains: std.ArrayList(StubChain),
+stub_open: std.ArrayList(OpenInline),
+stub_bytes: u32,
 
 /// An inlined call whose end is not reached yet, and the caller's row to
 /// resume after it.
@@ -323,6 +323,47 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
         .pair_base = try gpa.alloc(u32, ir.instructions.len),
         .ssa = &emit.ssa,
         .labels = try gpa.alloc(Encoder.Label, emit.ssa.blocks.items.len),
+        .slots_size = 0,
+        .out_args_size = 0,
+        .in_place = .empty,
+        .saved = 0,
+        .scratch_counts = @splat(.empty),
+        .scratch_values = .empty,
+        .scratch_terms = .empty,
+        .live = false,
+        .stub_chains = .empty,
+        .stub_open = .empty,
+        .stub_bytes = 0,
+        .in_cold = false,
+        .cold_starts = .empty,
+        .cold_open = .empty,
+        .plain_args = false,
+        .asm_failed = false,
+        .split = .{},
+        .ovf_cc = .vs,
+        .outermost_frame = false,
+        .dbg_line = 0,
+        .dbg_column = 0,
+        .dbg_inlines = .empty,
+        .dbg_inline_names = .empty,
+        .dbg_inline_callees = .empty,
+        .dbg_inline_units = .empty,
+        .dbg_files = .empty,
+        .dbg_open = .empty,
+        .trace_x15 = false,
+        .clobber_counts = .empty,
+        .always_counts = .empty,
+        .block = .none,
+        .tmp_slots = .empty,
+        .tmp_next = 0,
+        .vregs = false,
+        .tmp16_slots = .empty,
+        .tmp16_next = 0,
+        .pending = .empty,
+        .views = .{},
+        .va_stack = 0,
+        .asm_defs = .empty,
+        .asm_extern_labels = false,
     };
     defer {
         cg.e.deinit();
@@ -470,6 +511,7 @@ pub fn generate(emit: *Emit, ir: *const Ir) Error!void {
         // Inline assembly's `.p2align` pads from the start of the code.
         .alignment = std.mem.Alignment.fromByteUnits(@max(4, nav.alignment)).max(cg.e.alignment),
         .bytes = try arena.dupe(u8, cg.e.code.items),
+        .zero_fill = 0,
         .targets = try arena.dupe(SymbolKey, cg.e.refs.targets.keys()),
         .relocs = try arena.dupe(Atom.Reloc, cg.e.refs.relocs.items),
         .unwind = if (cg.outermost_frame) .outermost else if (naked) .none else unwind,
@@ -5374,6 +5416,7 @@ fn parseReg(name: []const u8) ?ParsedReg {
 /// src/codegen/global_asm.zig drives one statement at a time: the inline
 /// assembler without a function, on a CodeGen with only `emit`, `gpa`, `e`,
 /// `outermost_frame` and `global_asm` set, which is all it reads.
+// ast-grep-ignore: public-struct-field-default -- accumulator: labels added by assembly
 pub const GlobalAsm = struct {
     cg: CodeGen,
     locals: LocalLabels = .{},

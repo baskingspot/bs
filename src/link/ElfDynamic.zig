@@ -26,6 +26,7 @@ const SymbolKey = Atom.SymbolKey;
 
 /// A symbol the output defines for other modules: the atom `key` (or a
 /// part of it), as `name`.
+// ast-grep-ignore: public-struct-field-default -- record: flags from its declaration
 pub const Export = struct {
     key: SymbolKey,
     name: []const u8,
@@ -44,6 +45,7 @@ pub const Export = struct {
     /// import it replaces (`Import.version` and `Import.library`).
     copy: ?Copy = null,
 
+    // ast-grep-ignore: public-struct-field-default -- flag: not an alias unless told
     pub const Copy = struct {
         version: ?[]const u8,
         library: u32,
@@ -56,6 +58,7 @@ pub const Export = struct {
 
 /// A symbol the output references and another module defines. Relocations
 /// name it by `key`, which no atom may have.
+// ast-grep-ignore: public-struct-field-default -- record: flags from its declaration
 pub const Import = struct {
     key: SymbolKey,
     name: []const u8,
@@ -80,6 +83,7 @@ pub const Import = struct {
 };
 
 /// What makes an image a shared object.
+// ast-grep-ignore: public-struct-field-default -- options bag: the dynamic section's knobs
 pub const Options = struct {
     exports: []const Export = &.{},
     imports: []const Import = &.{},
@@ -125,6 +129,7 @@ pub fn pltEntrySize(arch: Atom.Unwind.Arch) u32 {
     return if (arch == .aarch64) 16 else 8;
 }
 
+// ast-grep-ignore: public-struct-field-default -- accumulator: offsets filled when written
 pub const Tables = struct {
     /// Indices in `Options.exports` of the exports in .dynsym, in .dynsym
     /// order, after the imports.
@@ -416,6 +421,7 @@ pub fn pltEntry(arch: Atom.Unwind.Arch, e: []u8, stub: u64, slot: u64) void {
 }
 
 /// The addresses .dynamic points at.
+// ast-grep-ignore: public-struct-field-default -- counters: filled when tables are written
 pub const Addresses = struct {
     dynsym: u64,
     dynstr: u64,
@@ -430,6 +436,7 @@ pub const Addresses = struct {
     /// .fini_array, which the loader runs. Empty ones get no entries.
     arrays: [3]Array = @splat(.{}),
 
+    // ast-grep-ignore: public-struct-field-default -- record: an empty array entry
     pub const Array = struct { addr: u64 = 0, size: u64 = 0 };
 };
 

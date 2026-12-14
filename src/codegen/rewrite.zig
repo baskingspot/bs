@@ -88,6 +88,7 @@ const by_tag: [@typeInfo(Tag).@"enum".field_names.len][]const Rule = blk: {
     break :blk lists;
 };
 
+// ast-grep-ignore: public-struct-field-default -- counters: the pass adds to zero
 pub const Stats = struct {
     /// Instructions replaced, and `cond_br`s whose condition became
     /// constant.
@@ -95,6 +96,7 @@ pub const Stats = struct {
     branches: u32 = 0,
 };
 
+// ast-grep-ignore: public-struct-field-default -- scratch: filled by the pass
 pub const Scratch = struct {
     words: std.ArrayList(u32) = .empty,
     brs: std.ArrayList(Inst.Index) = .empty,

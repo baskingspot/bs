@@ -25,6 +25,7 @@ pub const OutputMode = enum { Exe, Obj, Lib };
 /// (`std.Target.Os.VersionRange.default`).
 pub const macos_default: std.SemanticVersion.Range = .{ .min = .{ .major = 15, .minor = 0, .patch = 0 }, .max = .{ .major = 27, .minor = 0, .patch = 0 } };
 
+// ast-grep-ignore: public-struct-field-default -- options bag: the builtin module's knobs
 pub const Options = struct {
     /// The Zig language of the compilation, whose release's version
     /// `builtin.zig_version` reports.

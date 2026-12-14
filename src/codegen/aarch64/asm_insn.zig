@@ -56,6 +56,7 @@ pub const Operand = union(enum) {
 /// A memory operand as written. An index register's shift amount is
 /// checked against the access size once the instruction is known
 /// (CodeGen's `asmMem`).
+// ast-grep-ignore: public-struct-field-default -- operand: optional parts absent
 pub const Mem = struct {
     mem: Encoder.Mem,
     shift: ?u8 = null,
@@ -146,6 +147,7 @@ pub const GpReg = struct { reg: Reg, width: Width };
 /// One instruction being assembled: the CPU whose features say which
 /// instructions exist, the statement for messages, and after
 /// `error.AsmInvalid` the message.
+// ast-grep-ignore: public-struct-field-default -- record: filled by the assembler
 pub const Asm = struct {
     cpu: *const std.Target.Cpu,
     line: []const u8,

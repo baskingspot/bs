@@ -49,6 +49,7 @@ pub const KeyTag = std.meta.Tag(InternPool.Key);
 /// recurse).
 const max_depth = 1000;
 
+// ast-grep-ignore: public-struct-field-default -- accumulator: tables appended by the encoder
 pub const Encoder = struct {
     gpa: Allocator,
     zcu: *Zcu,
@@ -492,6 +493,7 @@ pub const GeneratedTag = struct {
 };
 
 /// Why a decode failed, for `BS_CACHE_CHECK`.
+// ast-grep-ignore: public-struct-field-default -- record: unexplained until the reader says
 pub const Miss = struct {
     id: u32 = 0,
     tag: KeyTag = .int_type,
@@ -504,6 +506,7 @@ pub const Miss = struct {
 /// the run has an item with its hash (the round-trip check); otherwise
 /// such an item is taken as it is.
 pub fn Decoder(comptime Resolver: type) type {
+    // ast-grep-ignore: public-struct-field-default -- accumulator: scratch filled by the reads
     return struct {
         const Self = @This();
 
@@ -1165,6 +1168,7 @@ pub const Names = struct {
     }
 
     /// Reads names that `encode` wrote.
+    // ast-grep-ignore: public-struct-field-default -- cursor: init starts, reads count down
     pub const Reader = struct {
         c: Cursor,
         offers_left: u32,

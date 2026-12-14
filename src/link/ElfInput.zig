@@ -23,45 +23,45 @@ const ElfDynamic = @import("ElfDynamic.zig");
 const ElfInput = @This();
 
 arena: Allocator,
-objects: std.ArrayList(Object) = .empty,
-archives: std.ArrayList(ArchiveInput) = .empty,
+objects: std.ArrayList(Object),
+archives: std.ArrayList(ArchiveInput),
 /// Each global name the loaded objects define, strong over weak, else
 /// the first in input order.
-defs: std.StringHashMapUnmanaged(Def) = .empty,
+defs: std.StringHashMapUnmanaged(Def),
 /// The most constraining visibility (STV_INTERNAL 1, STV_HIDDEN 2,
 /// STV_PROTECTED 3) of the names that any object's symbol, a reference
 /// or a definition, gives one other than STV_DEFAULT, as the ELF gABI
 /// and lld merge it: a name defined with default visibility but
 /// referenced as hidden is hidden. Names not here are STV_DEFAULT.
-visibility: std.StringHashMapUnmanaged(u2) = .empty,
+visibility: std.StringHashMapUnmanaged(u2),
 /// COMMON symbols: the largest size and alignment of each name, which one
 /// zero-filled atom gets, unless an object defines the name.
-commons: std.array_hash_map.String(Common) = .empty,
+commons: std.array_hash_map.String(Common),
 /// COMDAT group signatures, each kept in its first object.
-groups: std.StringHashMapUnmanaged(void) = .empty,
+groups: std.StringHashMapUnmanaged(void),
 /// Names the loaded objects reference without defining, in first-use
 /// order; some may be defined later (by a member pulled after).
-undefs: std.array_hash_map.String(void) = .empty,
+undefs: std.array_hash_map.String(void),
 /// Problems found while loading, as messages for the caller to report.
-errors: std.ArrayList([]const u8) = .empty,
+errors: std.ArrayList([]const u8),
 /// The output is a shared object (`build-lib -dynamic`): thread-locals
 /// keep their dynamic models, and absolute 32-bit addresses are errors.
-shared: bool = false,
+shared: bool,
 /// The loader relocates the output (an executable linking glibc, or a
 /// shared object): GNU indirect functions resolve through it
 /// (`ifuncAtoms`); otherwise they are errors.
-dynamic: bool = false,
+dynamic: bool,
 /// The shared libraries the link imports from. Upstream's linker sees
 /// them before the C++ runtime's archives (`addArchive`'s `runtime`), so
 /// a name one of them defines pulls no member from those archives.
-shared_libs: []const ElfShared = &.{},
+shared_libs: []const ElfShared,
 /// A C-only program, which upstream links with lld: the objects' globals
 /// of default or protected visibility are listed in .symtab as global
 /// (`Elf.LocalSymbol.bind`), as lld lists them, rather than local, as
 /// upstream's own linker lists them in programs with Zig code.
-lld: bool = false,
+lld: bool,
 /// The architecture of the objects the link takes.
-arch: Atom.Unwind.Arch = .x86_64,
+arch: Atom.Unwind.Arch,
 
 pub const Def = struct { object: u32, sym: u32, weak: bool };
 pub const Common = struct { size: u64, alignment: u64 };
@@ -320,6 +320,7 @@ pub fn undefinedSince(in: *const ElfInput, first: usize, out: *std.ArrayList([]c
 
 /// Where a name the objects define resolves: an atom key and an offset in
 /// that atom.
+// ast-grep-ignore: public-struct-field-default -- flag: not an import unless told
 pub const Target = struct {
     key: SymbolKey,
     offset: u64,
@@ -403,13 +404,13 @@ fn ifuncAtoms(in: *ElfInput, o: *const Object, s: u32) Allocator.Error!struct { 
         &[_]u8{ 0xff, 0x25, 0, 0, 0, 0, 0xcc, 0xcc };
     const slot_targets = try in.arena.dupe(SymbolKey, &.{sectionKey(o, sym.st_shndx)});
     const slot_relocs = try in.arena.dupe(Atom.Reloc, &.{.init(0, if (a64) .aarch64_irelative else .x86_64_irelative, 0, @intCast(sym.st_value))});
-    const slot: Atom = .{ .key = .fromContents(.data, .@"8", zeros, slot_targets, slot_relocs), .name = "", .section = .data, .alignment = .@"8", .bytes = zeros, .targets = slot_targets, .relocs = slot_relocs };
+    const slot: Atom = .{ .key = .fromContents(.data, .@"8", zeros, slot_targets, slot_relocs), .name = "", .section = .data, .alignment = .@"8", .bytes = zeros, .targets = slot_targets, .relocs = slot_relocs, .zero_fill = 0, .unwind = .none };
     const stub_targets = try in.arena.dupe(SymbolKey, &.{slot.key});
     const stub_relocs: []const Atom.Reloc = if (a64)
         try in.arena.dupe(Atom.Reloc, &.{ .init(0, .aarch64_page21, 0, 0), .init(4, .aarch64_pageoff12, 0, 0) })
     else
         try in.arena.dupe(Atom.Reloc, &.{.init(2, .x86_64_pc32, 0, -4)});
-    const stub: Atom = .{ .key = .fromContents(.text, .@"8", jmp, stub_targets, stub_relocs), .name = o.symName(sym), .section = .text, .alignment = .@"8", .bytes = jmp, .targets = stub_targets, .relocs = stub_relocs };
+    const stub: Atom = .{ .key = .fromContents(.text, .@"8", jmp, stub_targets, stub_relocs), .name = o.symName(sym), .section = .text, .alignment = .@"8", .bytes = jmp, .targets = stub_targets, .relocs = stub_relocs, .zero_fill = 0, .unwind = .none };
     return .{ .slot = slot, .stub = stub };
 }
 
@@ -589,7 +590,11 @@ pub fn convert(in: *ElfInput, ctx: anytype) !Converted {
             .name = name,
             .section = .bss,
             .alignment = .fromByteUnits(std.math.ceilPowerOfTwoAssert(u64, @max(1, common.alignment))),
+            .bytes = &.{},
             .zero_fill = common.size,
+            .targets = &.{},
+            .relocs = &.{},
+            .unwind = .none,
         });
     }
     // A global absolute definition (`.set sym, 0x1234`) binds through
@@ -750,6 +755,10 @@ fn Converter(comptime Ctx: type) type {
                     .section = kind,
                     .alignment = it.alignment,
                     .bytes = it.pieceBytes(p),
+                    .zero_fill = 0,
+                    .targets = &.{},
+                    .relocs = &.{},
+                    .unwind = .none,
                 });
                 if (o.rela_of[index] != 0) return c.fail("{s}: relocations in merged section '{s}' are not supported", .{ o.path, name });
                 return;
@@ -785,6 +794,7 @@ fn Converter(comptime Ctx: type) type {
                 .zero_fill = if (kind.isZeroFill()) sh.sh_size else 0,
                 .targets = try arena.dupe(SymbolKey, c.list.targets.keys()),
                 .relocs = try arena.dupe(Atom.Reloc, c.list.relocs.items),
+                .unwind = .none,
             });
         }
 
@@ -1063,7 +1073,7 @@ fn Converter(comptime Ctx: type) type {
             // Only its address matters, which must be in the image.
             if (std.mem.eql(u8, name, "__dso_handle")) {
                 const key: SymbolKey = .fromName("obj:__dso_handle");
-                try c.atoms.append(c.in.arena, .{ .key = key, .name = name, .section = .rodata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)) });
+                try c.atoms.append(c.in.arena, .{ .key = key, .name = name, .section = .rodata, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
                 return .{ .key = key, .offset = 0 };
             }
             if (try c.ctx.importSym(name, weak)) |key| return .{ .key = key, .offset = 0, .import = true };
@@ -1369,7 +1379,7 @@ fn Converter(comptime Ctx: type) type {
             const relocs = try arena.dupe(Atom.Reloc, &.{.init(2, .x86_64_pc32, 0, -4)});
             const code: []const u8 = &.{ 0xff, 0x25, 0, 0, 0, 0 };
             const key: SymbolKey = .fromContents(.text, .@"8", code, targets, relocs);
-            try c.atoms.append(arena, .{ .key = key, .name = try arena.print("{s}@plt", .{name}), .section = .text, .alignment = .@"8", .bytes = code, .targets = targets, .relocs = relocs });
+            try c.atoms.append(arena, .{ .key = key, .name = try arena.print("{s}@plt", .{name}), .section = .text, .alignment = .@"8", .bytes = code, .targets = targets, .relocs = relocs, .zero_fill = 0, .unwind = .none });
             return key;
         }
 
@@ -1443,7 +1453,7 @@ fn Converter(comptime Ctx: type) type {
                 try arena.dupe(Atom.Reloc, &.{ .init(0, .x86_64_dtpmod64, 0, 0), .init(8, .x86_64_dtpoff32, 0, off) });
             const zeros: []const u8 = &@as([16]u8, @splat(0));
             const key: SymbolKey = .fromContents(.data, .@"8", zeros, targets, relocs);
-            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .data, .alignment = .@"8", .bytes = zeros, .targets = targets, .relocs = relocs });
+            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .data, .alignment = .@"8", .bytes = zeros, .targets = targets, .relocs = relocs, .zero_fill = 0, .unwind = .none });
             return key;
         }
 
@@ -1617,7 +1627,7 @@ fn Converter(comptime Ctx: type) type {
             const relocs = try arena.dupe(Atom.Reloc, &.{ .init(0, .aarch64_page21, 0, 0), .init(4, .aarch64_pageoff12, 0, 0) });
             const code: []const u8 = &.{ 0x10, 0x00, 0x00, 0x90, 0x10, 0x02, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6 };
             const key: SymbolKey = .fromContents(.text, .@"4", code, targets, relocs);
-            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .text, .alignment = .@"4", .bytes = code, .targets = targets, .relocs = relocs });
+            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .text, .alignment = .@"4", .bytes = code, .targets = targets, .relocs = relocs, .zero_fill = 0, .unwind = .none });
             return key;
         }
 
@@ -1642,7 +1652,7 @@ fn Converter(comptime Ctx: type) type {
             const relocs = try arena.dupe(Atom.Reloc, &.{.init(0, kind, 0, off)});
             const zeros: []const u8 = &@as([8]u8, @splat(0));
             const key: SymbolKey = .fromContents(.rodata, .@"8", zeros, targets, relocs);
-            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .rodata, .alignment = .@"8", .bytes = zeros, .targets = targets, .relocs = relocs });
+            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .rodata, .alignment = .@"8", .bytes = zeros, .targets = targets, .relocs = relocs, .zero_fill = 0, .unwind = .none });
             return key;
         }
 
@@ -1656,7 +1666,7 @@ fn Converter(comptime Ctx: type) type {
             const relocs = try arena.dupe(Atom.Reloc, &.{.init(0, if (c.in.arch == .aarch64) .aarch64_tprel64 else .x86_64_tpoff64, 0, 0)});
             const zeros: []const u8 = &@as([8]u8, @splat(0));
             const key: SymbolKey = .fromContents(.rodata, .@"8", zeros, targets, relocs);
-            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .rodata, .alignment = .@"8", .bytes = zeros, .targets = targets, .relocs = relocs });
+            try c.atoms.append(arena, .{ .key = key, .name = "", .section = .rodata, .alignment = .@"8", .bytes = zeros, .targets = targets, .relocs = relocs, .zero_fill = 0, .unwind = .none });
             return key;
         }
     };

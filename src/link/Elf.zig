@@ -75,6 +75,7 @@ comptime {
     assert(builtin.cpu.arch.endian() == .little);
 }
 
+// ast-grep-ignore: public-struct-field-default -- options bag: the link's knobs
 pub const Options = struct {
     /// Null for no entry point (e_entry 0), as `ElfObject` builds its
     /// image.
@@ -149,6 +150,7 @@ pub const Alias = struct { key: SymbolKey, target: SymbolKey, addend: i64 };
 /// `Options.aliases[i]`'s number and its target's (`Symbols.aliases`).
 pub const NumberedAlias = struct { symbol: u32, target: u32 };
 
+// ast-grep-ignore: public-struct-field-default -- record: what the input says
 pub const LocalSymbol = struct {
     name: []const u8,
     atom: SymbolKey,
@@ -170,6 +172,7 @@ pub const LocalSymbol = struct {
 
 /// An input object's section that is copied rather than made atoms of
 /// (docs/slop/architecture.md, "Unwind and debug info").
+// ast-grep-ignore: public-struct-field-default -- record: targets appended by the reader
 pub const InputSection = struct {
     kind: InputKind,
     /// The object, for diagnostics.
@@ -270,6 +273,7 @@ pub const Value = struct { key: SymbolKey, value: u64 };
 /// The output is byte-identical to the key-based link of the same atoms.
 /// (Not necessarily to that of a longer list with duplicates: layout works
 /// in chunks of input atoms, and dropping some moves chunk boundaries.)
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the linker
 pub const Symbols = struct {
     /// One per atom.
     atoms: []const NumberedAtom,
@@ -334,6 +338,7 @@ pub fn boundKeys() [bound_sections.len * 2]SymbolKey {
     return keys;
 }
 
+// ast-grep-ignore: public-struct-field-default -- diagnostic: the site fills what it has
 pub const Diagnostic = struct {
     /// Atom whose definition or relocation failed.
     atom: []const u8 = "",
@@ -480,6 +485,7 @@ pub inline fn ref(p: anytype) switch (@typeInfo(@TypeOf(p.*))) {
 /// file, so that a running old executable keeps its own inode. The size
 /// changes with `ftruncate`, never through 0: ext4 starts writeback of a
 /// file truncated to 0 and rewritten when it is closed.
+// ast-grep-ignore: public-struct-field-default -- record: executable until told otherwise
 pub const ReusedOutput = struct {
     dir: Io.Dir,
     sub_path: []const u8,
@@ -577,6 +583,7 @@ pub fn emitInput(gpa: Allocator, io: std.Io, input: anytype, options: Options) E
     return out.buf;
 }
 
+// ast-grep-ignore: public-struct-field-default -- record: no buffer until the link fills
 pub const MemoryOutput = struct {
     gpa: Allocator,
     buf: []u8 = &.{},
@@ -2882,6 +2889,7 @@ fn overflow(a: *const Atom, r: Atom.Reloc, diag: *Diagnostic) Error {
 
 /// For tests: an input that returns records by value, as a cache's pack
 /// does, and asserts that the linker checks each atom before it reads it.
+// ast-grep-ignore: public-struct-field-default -- record: no bad offsets named
 pub const TestInput = struct {
     slice: AtomSlice,
     checked: []std.atomic.Value(bool),
@@ -2967,15 +2975,13 @@ test "links and runs a program that writes from rodata and exits with 42" {
     try s.syscall();
     s.finish();
 
-    const msg_atom: Atom = .{ .key = msg, .name = "__anon_msg", .section = .rodata, .bytes = msg_text };
+    const msg_atom: Atom = .{ .key = msg, .name = "__anon_msg", .section = .rodata, .bytes = msg_text, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none };
     const atoms = [_]Atom{
-        .{ .key = start, .name = "_start", .section = .text, .alignment = .@"16", .bytes = s.code.items, .targets = s.refs.targets.keys(), .relocs = s.refs.relocs.items },
+        .{ .key = start, .name = "_start", .section = .text, .alignment = .@"16", .bytes = s.code.items, .targets = s.refs.targets.keys(), .relocs = s.refs.relocs.items, .zero_fill = 0, .unwind = .none },
         msg_atom,
-        .{ .key = write_msg, .name = "write_msg", .section = .text, .alignment = .@"16", .bytes = w.code.items, .targets = w.refs.targets.keys(), .relocs = w.refs.relocs.items },
-        .{ .key = status, .name = "status", .section = .bss, .alignment = .@"4", .zero_fill = 4 },
-        .{ .key = msg_ptr, .name = "msg_ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{msg}, .relocs = &.{
-            .init(0, .x86_64_abs64, 0, 0),
-        } },
+        .{ .key = write_msg, .name = "write_msg", .section = .text, .alignment = .@"16", .bytes = w.code.items, .targets = w.refs.targets.keys(), .relocs = w.refs.relocs.items, .zero_fill = 0, .unwind = .none },
+        .{ .key = status, .name = "status", .section = .bss, .alignment = .@"4", .zero_fill = 4, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = msg_ptr, .name = "msg_ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{msg}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
         // A second function's copy of the same constant.
         msg_atom,
     };
@@ -3072,7 +3078,17 @@ test "links and runs a program that writes from rodata and exits with 42" {
     try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, result.term);
 
     // The same key with different contents is a conflict, not a duplicate.
-    const conflicting = [_]Atom{ atoms[0], .{ .key = start, .name = "other", .section = .text, .bytes = "\xc3" } };
+    const conflicting = [_]Atom{ atoms[0], .{
+        .key = start,
+        .name = "other",
+        .section = .text,
+        .bytes = "\xc3",
+        .alignment = .@"1",
+        .zero_fill = 0,
+        .targets = &.{},
+        .relocs = &.{},
+        .unwind = .none,
+    } };
     try testing.expectError(error.DuplicateSymbol, emit(gpa, io, &conflicting, .{ .entry = start, .diag = &diag }));
     try testing.expectEqualStrings("other", diag.atom);
 
@@ -3097,8 +3113,8 @@ test "links and runs a program that writes from rodata and exits with 42" {
     // its own; the symbols within it do.
     const sect: SymbolKey = .fromName("sect");
     const unnamed = atoms ++ [_]Atom{
-        .{ .key = sect, .name = ".data", .section = .data, .bytes = "abcdefgh" },
-        .{ .key = .fromName("anon"), .name = "", .section = .rodata, .bytes = "z" },
+        .{ .key = sect, .name = ".data", .section = .data, .bytes = "abcdefgh", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("anon"), .name = "", .section = .rodata, .bytes = "z", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     with_locals.local_symbols = &.{.{ .name = "in_sect", .atom = sect, .offset = 4, .size = 4 }};
     const unnamed_bytes = try emit(gpa, io, &unnamed, with_locals);
@@ -3150,23 +3166,12 @@ test "a shared object links the same with numbered symbols" {
         "\xe8\x00\x00\x00\x00" ++ "\x48\x8d\x80\x00\x00\x00\x00" ++ "\xc3";
     const zeros: [16]u8 = @splat(0);
     const atoms = [_]Atom{
-        .{ .key = f, .name = "f", .section = .text, .alignment = .@"16", .bytes = code, .targets = &.{ g, ElfDynamic.dynamic_key, tv, get_addr }, .relocs = &.{
-            .init(1, .x86_64_pc32, 0, -4),
-            .init(8, .x86_64_pc32, 1, -4),
-            .init(15, .x86_64_tlsld, 2, -4),
-            .init(20, .x86_64_pc32, 3, -4),
-            .init(27, .x86_64_dtpoff32, 2, 0),
-        } },
-        .{ .key = tv, .name = "tv", .section = .tdata, .alignment = .@"4", .bytes = zeros[0..4] },
+        .{ .key = f, .name = "f", .section = .text, .alignment = .@"16", .bytes = code, .targets = &.{ g, ElfDynamic.dynamic_key, tv, get_addr }, .relocs = &.{ .init(1, .x86_64_pc32, 0, -4), .init(8, .x86_64_pc32, 1, -4), .init(15, .x86_64_tlsld, 2, -4), .init(20, .x86_64_pc32, 3, -4), .init(27, .x86_64_dtpoff32, 2, 0) }, .zero_fill = 0, .unwind = .none },
+        .{ .key = tv, .name = "tv", .section = .tdata, .alignment = .@"4", .bytes = zeros[0..4], .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
         // An address of the object's own (RELATIVE) and of an import's.
-        .{ .key = ptrs, .name = "ptrs", .section = .data, .alignment = .@"8", .bytes = &zeros, .targets = &.{ f, g }, .relocs = &.{
-            .init(0, .x86_64_abs64, 0, 0),
-            .init(8, .x86_64_abs64, 1, 0),
-        } },
+        .{ .key = ptrs, .name = "ptrs", .section = .data, .alignment = .@"8", .bytes = &zeros, .targets = &.{ f, g }, .relocs = &.{ .init(0, .x86_64_abs64, 0, 0), .init(8, .x86_64_abs64, 1, 0) }, .zero_fill = 0, .unwind = .none },
         // In .data.rel.ro.
-        .{ .key = table, .name = "table", .section = .rodata, .alignment = .@"8", .bytes = zeros[0..8], .targets = &.{f}, .relocs = &.{
-            .init(0, .x86_64_abs64, 0, 0),
-        } },
+        .{ .key = table, .name = "table", .section = .rodata, .alignment = .@"8", .bytes = zeros[0..8], .targets = &.{f}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
     };
     const dynamic: ElfDynamic.Options = .{
         // `f` twice, as two `@export`s of one function give.
@@ -3244,13 +3249,13 @@ test "a dynamically linked executable links the same with numbered symbols and r
             .init(3, .x86_64_pc32, 0, -4),
             .init(9, .x86_64_pc32, 1, -4),
             .init(20, .x86_64_pc32, 2, -4),
-        } },
-        .{ .key = msg, .name = "msg", .section = .rodata, .bytes = "hi from ld.so\x00" },
+        }, .alignment = .@"1", .zero_fill = 0, .unwind = .none },
+        .{ .key = msg, .name = "msg", .section = .rodata, .bytes = "hi from ld.so\x00", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
         // The slots, in .rodata, move to .data.rel.ro for the loader.
-        .{ .key = puts_slot, .name = "extern.puts", .section = .rodata, .alignment = .@"8", .bytes = &zeros, .targets = &.{puts}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)} },
-        .{ .key = exit_slot, .name = "extern.exit", .section = .rodata, .alignment = .@"8", .bytes = &zeros, .targets = &.{exit}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)} },
+        .{ .key = puts_slot, .name = "extern.puts", .section = .rodata, .alignment = .@"8", .bytes = &zeros, .targets = &.{puts}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = exit_slot, .name = "extern.exit", .section = .rodata, .alignment = .@"8", .bytes = &zeros, .targets = &.{exit}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
         // An address of the image's own stays static.
-        .{ .key = own, .name = "own", .section = .data, .alignment = .@"8", .bytes = &zeros, .targets = &.{msg}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)} },
+        .{ .key = own, .name = "own", .section = .data, .alignment = .@"8", .bytes = &zeros, .targets = &.{msg}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none },
     };
     const dynamic: ElfDynamic.Options = .{
         .imports = &.{
@@ -3320,9 +3325,9 @@ test "an alias links as a reference to its target, with numbered symbols too" {
     };
     var atoms: [2][3]Atom = undefined;
     for (&atoms, [_][]const SymbolKey{ via, direct }, &relocs) |*set, targets, *set_relocs| set.* = .{
-        .{ .key = start, .name = "_start", .section = .text, .bytes = "\xcc" },
-        .{ .key = msg, .name = "msg", .section = .rodata, .bytes = "hi from ld.so\x00" },
-        .{ .key = .fromName("table"), .name = "table", .section = .rodata, .alignment = .@"8", .bytes = &zeros, .targets = targets, .relocs = set_relocs },
+        .{ .key = start, .name = "_start", .section = .text, .bytes = "\xcc", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = msg, .name = "msg", .section = .rodata, .bytes = "hi from ld.so\x00", .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("table"), .name = "table", .section = .rodata, .alignment = .@"8", .bytes = &zeros, .targets = targets, .relocs = set_relocs, .zero_fill = 0, .unwind = .none },
     };
     const dynamic: ElfDynamic.Options = .{
         .imports = &.{.{ .key = puts, .name = "puts", .version = "GLIBC_2.2.5", .library = 0 }},
@@ -3473,13 +3478,13 @@ test "thread-locals in .tdata and .tbss read back after static TLS setup" {
     e.finish();
 
     const atoms = [_]Atom{
-        .{ .key = start, .name = "_start", .section = .text, .bytes = e.code.items, .targets = e.refs.targets.keys(), .relocs = e.refs.relocs.items },
-        .{ .key = a, .name = "a", .section = .tdata, .alignment = .@"4", .bytes = &.{ 0x44, 0x33, 0x22, 0x11 } },
-        .{ .key = b, .name = "b", .section = .tbss, .alignment = .@"8", .zero_fill = 8 },
-        .{ .key = c, .name = "c", .section = .tdata, .alignment = .@"16", .bytes = &.{7} },
-        .{ .key = d, .name = "d", .section = .tbss, .alignment = .@"32", .zero_fill = 4 },
-        .{ .key = .fromName("counter"), .name = "counter", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0xab)) },
-        .{ .key = area, .name = "tls_area", .section = .bss, .alignment = .@"64", .zero_fill = 4096 },
+        .{ .key = start, .name = "_start", .section = .text, .bytes = e.code.items, .targets = e.refs.targets.keys(), .relocs = e.refs.relocs.items, .alignment = .@"1", .zero_fill = 0, .unwind = .none },
+        .{ .key = a, .name = "a", .section = .tdata, .alignment = .@"4", .bytes = &.{ 0x44, 0x33, 0x22, 0x11 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = b, .name = "b", .section = .tbss, .alignment = .@"8", .zero_fill = 8, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = c, .name = "c", .section = .tdata, .alignment = .@"16", .bytes = &.{7}, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = d, .name = "d", .section = .tbss, .alignment = .@"32", .zero_fill = 4, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("counter"), .name = "counter", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0xab)), .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = area, .name = "tls_area", .section = .bss, .alignment = .@"64", .zero_fill = 4096, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const bytes = try emit(gpa, io, &atoms, .{ .entry = start });
     defer gpa.free(bytes);
@@ -3540,7 +3545,7 @@ test "thread-locals in .tdata and .tbss read back after static TLS setup" {
     var be: Encoder = .init(arena);
     try be.leaThreadLocal(.rax, start);
     be.finish();
-    bad[0] = .{ .key = start, .name = "_start", .section = .text, .bytes = be.code.items, .targets = be.refs.targets.keys(), .relocs = be.refs.relocs.items };
+    bad[0] = .{ .key = start, .name = "_start", .section = .text, .bytes = be.code.items, .targets = be.refs.targets.keys(), .relocs = be.refs.relocs.items, .alignment = .@"1", .zero_fill = 0, .unwind = .none };
     try testing.expectError(error.InvalidRelocation, emit(gpa, io, &bad, .{ .entry = start, .diag = &diag }));
     try testing.expectEqual(start, diag.target.?);
 }
@@ -3567,7 +3572,7 @@ test "links many chunks of atoms the same way on any number of threads" {
     var constants: [50]Atom = undefined;
     for (&constants, 0..) |*c, j| {
         const bytes = try arena.dupe(u8, std.mem.asBytes(&@as(u32, @intCast(j + 1))));
-        c.* = .{ .key = .fromContents(.rodata, .@"4", bytes, &.{}, &.{}), .name = "", .section = .rodata, .alignment = .@"4", .bytes = bytes };
+        c.* = .{ .key = .fromContents(.rodata, .@"4", bytes, &.{}, &.{}), .name = "", .section = .rodata, .alignment = .@"4", .bytes = bytes, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none };
     }
     const fkey = struct {
         fn f(i: usize) SymbolKey {
@@ -3602,9 +3607,9 @@ test "links many chunks of atoms the same way on any number of threads" {
         // span chunks.
         const name = try arena.print("f{d}", .{i});
         try debug.append(arena, .{ .atom = @intCast(atoms.items.len), .file = files[i / 1000 % files.len], .name = name, .base_line = @intCast(i), .lines = e.lines.bytes.items, .unit = units[i / 300 % units.len] });
-        try atoms.append(arena, .{ .key = fkey(i), .name = name, .section = .text, .alignment = alignments[i % 3], .bytes = e.code.items, .targets = e.refs.targets.keys(), .relocs = e.refs.relocs.items, .unwind = .frame_pointer });
+        try atoms.append(arena, .{ .key = fkey(i), .name = name, .section = .text, .alignment = alignments[i % 3], .bytes = e.code.items, .targets = e.refs.targets.keys(), .relocs = e.refs.relocs.items, .unwind = .frame_pointer, .zero_fill = 0 });
         try atoms.append(arena, constants[i % 50]);
-        if (i % 7 == 0) try atoms.append(arena, .{ .key = fkey(n + i), .name = "pad", .section = .bss, .alignment = .@"8", .zero_fill = i % 13 });
+        if (i % 7 == 0) try atoms.append(arena, .{ .key = fkey(n + i), .name = "pad", .section = .bss, .alignment = .@"8", .zero_fill = i % 13, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none });
     }
 
     var f: Encoder = .init(arena);
@@ -3617,14 +3622,14 @@ test "links many chunks of atoms the same way on any number of threads" {
     try f.mov(.dword, .{ .reg = .rax }, .{ .imm = 60 });
     try f.syscall();
     f.finish();
-    try atoms.append(arena, .{ .key = finish, .name = "finish", .section = .text, .bytes = f.code.items, .targets = f.refs.targets.keys(), .relocs = f.refs.relocs.items });
-    try atoms.append(arena, .{ .key = msg, .name = "msg", .section = .rodata, .bytes = msg_text });
-    try atoms.append(arena, .{ .key = msg_ptr, .name = "msg_ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{msg}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)} });
+    try atoms.append(arena, .{ .key = finish, .name = "finish", .section = .text, .bytes = f.code.items, .targets = f.refs.targets.keys(), .relocs = f.refs.relocs.items, .alignment = .@"1", .zero_fill = 0, .unwind = .none });
+    try atoms.append(arena, .{ .key = msg, .name = "msg", .section = .rodata, .bytes = msg_text, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none });
+    try atoms.append(arena, .{ .key = msg_ptr, .name = "msg_ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{msg}, .relocs = &.{.init(0, .x86_64_abs64, 0, 0)}, .zero_fill = 0, .unwind = .none });
     var s: Encoder = .init(arena);
     try s.alu(.xor, .dword, .{ .reg = .rbx }, .{ .reg = .rbx });
     try s.call(.{ .sym = fkey(0) });
     s.finish();
-    try atoms.append(arena, .{ .key = start, .name = "_start", .section = .text, .bytes = s.code.items, .targets = s.refs.targets.keys(), .relocs = s.refs.relocs.items });
+    try atoms.append(arena, .{ .key = start, .name = "_start", .section = .text, .bytes = s.code.items, .targets = s.refs.targets.keys(), .relocs = s.refs.relocs.items, .alignment = .@"1", .zero_fill = 0, .unwind = .none });
 
     const one = try emit(gpa, io, atoms.items, .{ .entry = start, .threads = 1, .debug = debug.items, .comp_dir = "/w" });
     defer gpa.free(one);
@@ -3709,10 +3714,10 @@ test "line programs decode with std.debug.Dwarf" {
     const code: [400]u8 = @splat(0xcc);
     const key: SymbolKey = .fromName("f");
     const atoms = [_]Atom{
-        .{ .key = .fromName("no debug"), .name = "h", .section = .text, .bytes = &.{ 0xc3, 0xc3, 0xc3 } },
-        .{ .key = key, .name = "root:f", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer },
-        .{ .key = .fromName("g"), .name = "root:g", .section = .text, .bytes = &.{0xc3} },
-        .{ .key = .fromName("g"), .name = "root:g", .section = .text, .bytes = &.{0xc3} },
+        .{ .key = .fromName("no debug"), .name = "h", .section = .text, .bytes = &.{ 0xc3, 0xc3, 0xc3 }, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = key, .name = "root:f", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer, .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
+        .{ .key = .fromName("g"), .name = "root:g", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("g"), .name = "root:g", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const debug = [_]Atom.Debug{
         .{ .atom = 1, .file = "src/f.zig", .name = "f", .base_line = 1000, .lines = lp.bytes.items },
@@ -3782,10 +3787,10 @@ test "line programs decode with std.debug.Dwarf" {
     const code64: [64]u8 = @splat(0xcc);
     const main_key: SymbolKey = .fromName("main");
     const atoms2 = [_]Atom{
-        .{ .key = .fromName("no debug"), .name = "h", .section = .text, .bytes = &.{ 0xc3, 0xc3, 0xc3 } },
-        .{ .key = main_key, .name = "main", .section = .text, .alignment = .@"16", .bytes = &code64, .unwind = .frame_pointer },
-        .{ .key = .fromName("g"), .name = "g", .section = .text, .bytes = &.{0xc3} },
-        .{ .key = .fromName("k"), .name = "k", .section = .text, .bytes = &.{0xc3} },
+        .{ .key = .fromName("no debug"), .name = "h", .section = .text, .bytes = &.{ 0xc3, 0xc3, 0xc3 }, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = main_key, .name = "main", .section = .text, .alignment = .@"16", .bytes = &code64, .unwind = .frame_pointer, .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
+        .{ .key = .fromName("g"), .name = "g", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("k"), .name = "k", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const debug2 = [_]Atom.Debug{
         .{ .atom = 1, .file = "src/main.zig", .name = "main", .base_line = 10, .lines = mp.bytes.items, .unit = "src/main.zig", .files = "/zig/std/start.zig\x00/zig/std/mem.zig\x00", .inlines = &inlines, .inline_names = "callMaininner", .patches = mp.patches.items },
@@ -3856,9 +3861,9 @@ test "input sections follow bs's parts, relocated, and their FDEs join the sorte
     // A C function between two of bs's, whose search table entry must
     // land between theirs.
     const atoms = [_]Atom{
-        .{ .key = f, .name = "f", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer },
-        .{ .key = c, .name = "c", .section = .text, .alignment = .@"16", .bytes = &code },
-        .{ .key = .fromName("g"), .name = "g", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer },
+        .{ .key = f, .name = "f", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer, .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
+        .{ .key = c, .name = "c", .section = .text, .alignment = .@"16", .bytes = &code, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("g"), .name = "g", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer, .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
     };
     const debug = [_]Atom.Debug{
         .{ .atom = 0, .file = "a.zig", .name = "f", .base_line = 0, .lines = &.{} },
@@ -3919,18 +3924,18 @@ test "std.debug unwinds frame-pointer frames through .eh_frame_hdr and stops at 
     const code: [64]u8 = @splat(0xcc);
     const key: SymbolKey = .fromName("f");
     const atoms = [_]Atom{
-        .{ .key = .fromName("no debug"), .name = "h", .section = .text, .bytes = &.{ 0xc3, 0xc3, 0xc3 } },
-        .{ .key = key, .name = "f", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer },
-        .{ .key = .fromName("naked"), .name = "naked", .section = .text, .bytes = &.{ 0xcc, 0xcc } },
-        .{ .key = .fromName("f"), .name = "f", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer },
+        .{ .key = .fromName("no debug"), .name = "h", .section = .text, .bytes = &.{ 0xc3, 0xc3, 0xc3 }, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = key, .name = "f", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer, .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
+        .{ .key = .fromName("naked"), .name = "naked", .section = .text, .bytes = &.{ 0xcc, 0xcc }, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("f"), .name = "f", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .frame_pointer, .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
         // Saves rbx, r13, and r15: `push rbx` at 4, `push r13` at 5, and
         // `push r15` at 7, after `push rbp; mov rbp, rsp`; ends with its
         // epilogue's `ret`.
-        .{ .key = .fromName("g"), .name = "g", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .{ .kind = .frame_pointer, .epilogue = 1, .saved = 0x15 } },
-        .{ .key = .fromName("_start"), .name = "_start", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .outermost },
+        .{ .key = .fromName("g"), .name = "g", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .{ .kind = .frame_pointer, .epilogue = 1, .saved = 0x15 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
+        .{ .key = .fromName("_start"), .name = "_start", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .outermost, .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
         // Saves rbx and r12 (prologue ends at 7); its `ret` is at 40, then
         // frameless stubs until 50, then 14 bytes of stack probes.
-        .{ .key = .fromName("k"), .name = "k", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .{ .kind = .frame_pointer, .epilogue = 24, .probes = 14, .saved = 0x3 } },
+        .{ .key = .fromName("k"), .name = "k", .section = .text, .alignment = .@"16", .bytes = &code, .unwind = .{ .kind = .frame_pointer, .epilogue = 24, .probes = 14, .saved = 0x3 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
     };
     const debug = [_]Atom.Debug{
         .{ .atom = 1, .file = "a.zig", .name = "f", .base_line = 0, .lines = &.{} },
@@ -4177,7 +4182,7 @@ test "an aarch64 branch out of range reports its caller, target and kind" {
     const far: SymbolKey = .fromName("far");
     // `bl far+8`, with far 8 GiB up: beyond branch26's ±128 MiB.
     const atoms = [_]Atom{
-        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &.{ 0, 0, 0, 0x94 }, .targets = &.{far}, .relocs = &.{.init(0, .aarch64_branch26, 0, 8)} },
+        .{ .key = main, .name = "main", .section = .text, .alignment = .@"4", .bytes = &.{ 0, 0, 0, 0x94 }, .targets = &.{far}, .relocs = &.{.init(0, .aarch64_branch26, 0, 8)}, .zero_fill = 0, .unwind = .none },
     };
     var diag: Diagnostic = .{};
     try testing.expectError(error.RelocationOverflow, emit(gpa, io, &atoms, .{ .entry = main, .arch = .aarch64, .values = &.{.{ .key = far, .value = 1 << 33 }}, .diag = &diag }));

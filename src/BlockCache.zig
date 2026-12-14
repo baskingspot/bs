@@ -21,11 +21,11 @@ const BlockCache = @This();
 child: Allocator,
 /// Bytes the lists may hold.
 cap: usize,
-cached: usize = 0,
-mutex: std.atomic.Mutex = .unlocked,
+cached: usize,
+mutex: std.atomic.Mutex,
 /// Per class, the first free block; each holds the next one's address in
 /// its first word.
-heads: [class_count]usize = @splat(0),
+heads: [class_count]usize,
 
 /// The smallest block kept: SmpAllocator's slab size.
 const min_class = 16;
@@ -130,7 +130,7 @@ test "size classes" {
 }
 
 test "reuses large blocks within its cap" {
-    var c: BlockCache = .{ .child = std.heap.page_allocator, .cap = 3 << 17 };
+    var c: BlockCache = .{ .child = std.heap.page_allocator, .cap = 3 << 17, .cached = 0, .mutex = .unlocked, .heads = @splat(0) };
     defer c.deinit();
     const a = c.allocator();
     // Small blocks go to the child.

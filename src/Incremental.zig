@@ -60,11 +60,11 @@ global: Io.Dir,
 local: Io.Dir,
 /// The size limit of the store and of the local cache's compilation
 /// directories (`BS_CACHE_MAX_SIZE`).
-max_bytes: u64 = cache.default_max_bytes,
+max_bytes: u64,
 /// Whether the local cache is the global one (`bs run`, a build outside
 /// a project): its compilation directories then share the global cache's
 /// limit with the store (`cache.globalShares`).
-local_is_global: bool = false,
+local_is_global: bool,
 /// The compilation's directory, locked by `lock` until `close`.
 dir: Io.Dir,
 lock: Io.File,
@@ -75,7 +75,7 @@ store_seed: Hash,
 /// `Emit.own_mem` of the build (`setOwnMem`), which decides code that the
 /// store's keys do not: mixed into `store_seed` and `donor_key`, and
 /// recorded in the manifest, whose replay needs the same.
-own_mem: Emit.OwnMem = .{},
+own_mem: Emit.OwnMem,
 /// `store_seed` and `donor_key` without `own_mem` mixed in.
 base_store_seed: Hash,
 base_donor_key: Hash,
@@ -95,12 +95,12 @@ trusted_lib: ?[:0]const u8 = null,
 /// (`donorKey`).
 donor_key: Hash,
 /// `BS_CACHE_DONOR=off` turns off publishing and using donors.
-donors: bool = true,
+donors: bool,
 /// The name of the donor `prev` is, if it is one.
 donor: ?[donor_name_len]u8 = null,
 /// The program's part of its donors' names (`donorTag`), set by
 /// `useDonor` and `startRecord`.
-donor_tag: [16]u8 = @splat('0'),
+donor_tag: [16]u8,
 /// What `donorTag` takes from the command: the subcommand and `--name`.
 donor_tag_seed: u64,
 /// `BS_CACHE_TIMING`: print where the cache's time goes.
@@ -108,25 +108,25 @@ timing: bool,
 /// `BS_CACHE_CHECK`: check that the last manifest's reverse edges predict
 /// every result this build changed, and that the recorded references
 /// reach every function. A gap fails the build (`finishRecord`).
-check: bool = false,
-check_failed: std.atomic.Value(bool) = .init(false),
+check: bool,
+check_failed: std.atomic.Value(bool),
 /// `--stack`, for a relink; part of the command line that keys the
 /// compilation.
-stack_size: u64 = 16 * 1024 * 1024,
+stack_size: u64,
 /// `-fstrip`: relinks link no debug info.
-strip: bool = false,
+strip: bool,
 /// What the build links, from the command (part of the compilation's key),
 /// and the stem of a library's object's name in its archive (its root
 /// source file's).
-output: Manifest.Output = .exe,
-archive_stem: []const u8 = "",
+output: Manifest.Output,
+archive_stem: []const u8,
 /// An executable that links glibc (`-lc`): its glibc version (in the
 /// compilation's key, `Job.compile_args`) and zig lib directory, from
 /// whose abilists a relink rebuilds the dynamic tables for the manifest's
 /// imports (`Glibc.dynamicOptions`), and the symbols the build already
 /// loaded, if it ran CodeGen.
 glibc_version: ?std.SemanticVersion = null,
-glibc_lib_dir: []const u8 = "",
+glibc_lib_dir: []const u8,
 glibc: ?*const Glibc = null,
 /// An executable's object and archive inputs, absolute, in command-line
 /// order: link-only inputs of the manifest (`link_input_prefix`), which
@@ -134,34 +134,34 @@ glibc: ?*const Glibc = null,
 /// them again (`linkWithInputs`), and a build after one changed replays
 /// eagerly (`linkInputsChanged`), so that `Emit.finish` binds the externs
 /// again.
-link_objects: []const []const u8 = &.{},
+link_objects: []const []const u8,
 /// The index in `link_objects` where the C objects and the C++ runtime's
 /// archives start, which `ElfInput.addArchive` takes as `runtime`.
-link_runtime_from: usize = std.math.maxInt(usize),
+link_runtime_from: usize,
 /// The index in `link_objects` where the runtime libraries start
 /// (`CSource.Batch.archives`: libc_nonshared.a, the C++ runtime), which
 /// come last. They are in the global cache under paths that name their
 /// contents, so every compilation keyed the same way links the same ones
 /// (`donorSharesLinkInputs`).
-link_archives_from: usize = std.math.maxInt(usize),
+link_archives_from: usize,
 /// Some of `link_objects` are still being made (a C source's record
 /// missed, and upstream's Clang is compiling it), so they may differ from
 /// the manifest's: the build replays eagerly, as after an edited object.
-link_objects_pending: bool = false,
+link_objects_pending: bool,
 /// Set by `relinkIfUnchanged` when link objects have new contents:
 /// `linkWithInputs` then checks that the Zig code's bindings to them are
 /// what a full build would make.
-objects_changed: bool = false,
+objects_changed: bool,
 /// Such an executable's shared library inputs, absolute, in command-line
 /// order: link-only inputs after `link_objects`. A relink parses them
 /// again for the dynamic tables (`loadShared`), and a build after one
 /// changed replays eagerly, as after a changed object: `Emit.finish` then
 /// binds the externs again, and an import no library defines any more is
 /// an error.
-link_shared: []const []const u8 = &.{},
+link_shared: []const []const u8,
 /// Their DT_NEEDED names without a DT_SONAME (`Options.shared_names` in
 /// main.zig), which the absolute paths are not.
-link_shared_names: []const []const u8 = &.{},
+link_shared_names: []const []const u8,
 /// The parsed `link_shared`, if the build parsed them (main.zig does in
 /// every build, for CodeGen's `exportTarget`).
 shared: ?[]const ElfShared = null,
@@ -183,11 +183,11 @@ macho_libs_loader: ?struct {
     load: *const fn (ctx: *const anyopaque, arena: Allocator) anyerror![]const MachODylib,
 } = null,
 /// `Emit.lld`.
-lld: bool = false,
+lld: bool,
 /// `-rdynamic` (`Glibc.dynamicOptions`).
-rdynamic: bool = false,
+rdynamic: bool,
 /// `Emit.force_undefined`.
-force_undefined: []const []const u8 = &.{},
+force_undefined: []const []const u8,
 /// The compilation's Zig language (`open`'s `lang`), whose compiler_rt a
 /// relink with objects resolves their references against
 /// (`Zcu.compilerRtExport`).
@@ -199,23 +199,23 @@ entry_name: ?[]const u8 = null,
 /// (`Emit.libc_first`): C sources alone, with no object inputs, a
 /// superset of `main.plainC`'s. An aarch64-macos relink with objects
 /// leaves it to a build, as it would need libSystem's exports.
-libc_first: bool = false,
+libc_first: bool,
 /// Whether a build that does not relink renews the output's mtime, as a
 /// relink would: `bs run`'s programs are trimmed by it.
-renew_output: bool = false,
+renew_output: bool,
 /// `BS_CACHE_VERIFY`: `replay` checks an edit build that loaded units
 /// by building again in full (`full`, the build's own environment then),
 /// which compares its nodes with the edit build's (`verifyNodes`).
-verify: enum { off, replay, full } = .off,
+verify: enum { off, replay, full },
 /// The lint config is not the last successful build's (`main.LintState`):
 /// the build must build, to report what the config now reports.
-lint_changed: bool = false,
+lint_changed: bool,
 /// `main.LintState.sema_sig` of this build, if Sema checks lint rules in
 /// any file: a donor is usable only if recorded with the same, and a
 /// donor this build publishes is marked with it (`lint_sig_name`).
 lint_sig: ?[16]u8 = null,
 /// For `verify`: the command line and environment to build again with.
-verify_argv: []const []const u8 = &.{},
+verify_argv: []const []const u8,
 verify_environ: ?*std.process.Environ.Map = null,
 /// The recording `startRecord` runs while the build links.
 recording: ?Io.Future(anyerror!Recorded) = null,
@@ -259,6 +259,32 @@ pub fn open(gpa: Allocator, io: Io, dirs: Frontend.CacheDirs, args: []const []co
         .timing = timing,
         .local_is_global = local_is_global,
         .trusted_lib = try trustedLib(gpa, io, zig_lib_dir, trusted_lib),
+        .max_bytes = cache.default_max_bytes,
+        .own_mem = .{},
+        .donors = true,
+        .donor_tag = @splat('0'),
+        .check = false,
+        .check_failed = .init(false),
+        .stack_size = 16 * 1024 * 1024,
+        .strip = false,
+        .output = .exe,
+        .archive_stem = "",
+        .glibc_lib_dir = "",
+        .link_objects = &.{},
+        .link_runtime_from = std.math.maxInt(usize),
+        .link_archives_from = std.math.maxInt(usize),
+        .link_objects_pending = false,
+        .objects_changed = false,
+        .link_shared = &.{},
+        .link_shared_names = &.{},
+        .lld = false,
+        .rdynamic = false,
+        .force_undefined = &.{},
+        .libc_first = false,
+        .renew_output = false,
+        .verify = .off,
+        .lint_changed = false,
+        .verify_argv = &.{},
     };
     inc.donor_key = inc.base_donor_key;
     inc.prev = Manifest.open(gpa, io, dir) catch |err| prev: {
@@ -1092,10 +1118,10 @@ fn linkWithInputs(
     gathered: Io.Timestamp,
 ) !?Linked {
     if (inc.macos != null) {
-        var objects: MachOInput = .{ .arena = arena };
+        var objects: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
         return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
     }
-    var objects: ElfInput = .{ .arena = arena, .dynamic = glibc != null, .shared_libs = shared, .lld = inc.lld, .arch = inc.arch };
+    var objects: ElfInput = .{ .arena = arena, .dynamic = glibc != null, .shared_libs = shared, .lld = inc.lld, .arch = inc.arch, .objects = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false };
     return inc.linkWithObjects(&objects, arena, maps, m, pack_atoms, numbered, exports, rt, imports, glibc, shared, out_dir, sub_path, cwd, gathered);
 }
 
@@ -1280,7 +1306,11 @@ fn linkWithObjects(
         .name = name,
         .section = .bss,
         .alignment = .fromByteUnits(@as(u64, 1) << @min(@ctz(size), 5)),
+        .bytes = &.{},
         .zero_fill = size,
+        .targets = &.{},
+        .relocs = &.{},
+        .unwind = .none,
     });
     var seen: std.AutoHashMapUnmanaged(Atom.SymbolKey, void) = .empty;
     var kept: usize = 0;
@@ -2111,6 +2141,7 @@ pub const DependeeContext = struct {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- accumulator: the lists start empty
 pub const Recorder = struct {
     gpa: Allocator,
     zcu: *Zcu,
@@ -2147,6 +2178,7 @@ pub const Recorder = struct {
     }
 
     /// What a unit's or dependee's node gets, and the node once made.
+    // ast-grep-ignore: public-struct-field-default -- record: what the unit may not have
     pub const Info = struct {
         key: Hash = 0,
         src_hash: Hash = 0,

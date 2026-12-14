@@ -44,6 +44,7 @@ const SymbolKey = Atom.SymbolKey;
 pub const Export = ElfDynamic.Export;
 pub const Import = ElfDynamic.Import;
 
+// ast-grep-ignore: public-struct-field-default -- options bag: the object's knobs
 pub const Options = struct {
     values: []const Elf.Value = &.{},
     exports: []const Export = &.{},
@@ -544,14 +545,10 @@ test "an object and a Darwin archive of it read back with MachOInput" {
     // add x0, x0, tl@TLVPPAGEOFF. helper: ret. ptr: .quad entry + 8.
     const insns = [_]u32{ 0x94000000, 0x52800000, 0x90000001, 0xf9400021, 0x90000000, 0x91000000 };
     const atoms = [_]Atom{
-        .{ .key = entry, .name = "entry", .section = .text, .alignment = .@"4", .bytes = std.mem.sliceAsBytes(&insns), .targets = &.{ helper, code, ext, tl }, .relocs = &.{
-            .init(0, .aarch64_branch26, 0, 0),        .init(4, .aarch64_movw_value16, 1, 0),
-            .init(8, .aarch64_got_load_page21, 2, 0), .init(12, .aarch64_got_load_pageoff12, 2, 0),
-            .init(16, .aarch64_tlvp_page21, 3, 0),    .init(20, .aarch64_tlvp_pageoff12, 3, 0),
-        } },
-        .{ .key = helper, .name = "helper", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 } },
-        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{entry}, .relocs = &.{.init(0, .aarch64_abs64, 0, 8)} },
-        .{ .key = tl, .name = "tl", .section = .tbss, .alignment = .@"4", .zero_fill = 4 },
+        .{ .key = entry, .name = "entry", .section = .text, .alignment = .@"4", .bytes = std.mem.sliceAsBytes(&insns), .targets = &.{ helper, code, ext, tl }, .relocs = &.{ .init(0, .aarch64_branch26, 0, 0), .init(4, .aarch64_movw_value16, 1, 0), .init(8, .aarch64_got_load_page21, 2, 0), .init(12, .aarch64_got_load_pageoff12, 2, 0), .init(16, .aarch64_tlvp_page21, 3, 0), .init(20, .aarch64_tlvp_pageoff12, 3, 0) }, .zero_fill = 0, .unwind = .none },
+        .{ .key = helper, .name = "helper", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{entry}, .relocs = &.{.init(0, .aarch64_abs64, 0, 8)}, .zero_fill = 0, .unwind = .none },
+        .{ .key = tl, .name = "tl", .section = .tbss, .alignment = .@"4", .zero_fill = 4, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const obj = try emit(gpa, &atoms, .{
         .values = &.{.{ .key = code, .value = 7 }},
@@ -565,7 +562,7 @@ test "an object and a Darwin archive of it read back with MachOInput" {
     // A second member's hidden (private external) function, which the
     // index names too, as upstream's and ranlib's do.
     const hidden: SymbolKey = .fromName("hidden");
-    const hidden_obj = try emit(gpa, &.{.{ .key = hidden, .name = "hidden", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 } }}, .{
+    const hidden_obj = try emit(gpa, &.{.{ .key = hidden, .name = "hidden", .section = .text, .alignment = .@"4", .bytes = &.{ 0xc0, 0x03, 0x5f, 0xd6 }, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none }}, .{
         .exports = &.{.{ .key = hidden, .name = "hidden", .visibility = .hidden }},
     });
     defer gpa.free(hidden_obj);
@@ -575,7 +572,7 @@ test "an object and a Darwin archive of it read back with MachOInput" {
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var in: MachOInput = .{ .arena = arena_state.allocator() };
+    var in: MachOInput = .{ .arena = arena_state.allocator(), .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
     try in.addArchive("lib.a", lib);
     const Ctx = struct {
         const Self = @This();

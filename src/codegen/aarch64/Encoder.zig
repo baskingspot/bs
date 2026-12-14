@@ -16,32 +16,32 @@ const SymbolKey = Atom.SymbolKey;
 const Encoder = @This();
 
 gpa: Allocator,
-code: std.ArrayList(u8) = .empty,
+code: std.ArrayList(u8),
 /// The atom's `targets` (`refs.targets.keys()`) and `relocs` (`refs.relocs.items`).
-refs: Atom.RelocList = .{},
+refs: Atom.RelocList,
 /// Offset each label is bound to, or `unbound`.
-labels: std.ArrayList(u32) = .empty,
+labels: std.ArrayList(u32),
 /// Every reference to a label, in code order; `finish` patches them.
-fixups: std.ArrayList(Fixup) = .empty,
+fixups: std.ArrayList(Fixup),
 /// After `finish`: the offsets, before relaxation, of the conditional
 /// branches it relaxed, in increasing order (see `finalOffset`).
-relaxed: std.ArrayList(u32) = .empty,
+relaxed: std.ArrayList(u32),
 /// The alignment the code needs where it is placed: an instruction's, or
 /// the largest that `alignTo` padded to.
-alignment: std.mem.Alignment = .@"4",
+alignment: std.mem.Alignment,
 /// The atom's `Debug.lines`, written by `finish` from `line_events` at the
 /// rows' final offsets.
-lines: Atom.LineProgram = .{},
-line_events: std.ArrayList(LineEvent) = .empty,
+lines: Atom.LineProgram,
+line_events: std.ArrayList(LineEvent),
 /// The calls (`bl`, `blr`) emitted, which the code generator checks
 /// against the instructions it expects to call.
-calls: u32 = 0,
+calls: u32,
 /// The general-purpose registers the instructions encoded since it was
 /// last cleared write, by bit (`Reg`, x0-x30): their destinations and the
 /// ones they write implicitly. A call writes every caller-saved one.
 /// CodeGen checks it against the scratch registers each value may use.
 /// `raw` records nothing: its callers record what their word writes.
-written: u32 = 0,
+written: u32,
 
 const LineEvent = struct { offset: u32, kind: enum { row, switch_to }, a: u32, b: u32 };
 
@@ -214,6 +214,7 @@ pub const Cond = enum(u4) {
 };
 
 /// A memory operand of a load or store.
+// ast-grep-ignore: public-struct-field-default -- operand: optional parts absent
 pub const Mem = struct {
     /// An x register or sp.
     base: Reg,
@@ -243,6 +244,7 @@ pub const Mem = struct {
         got_page_off: SymbolKey,
     };
 
+    // ast-grep-ignore: public-struct-field-default -- operand: optional parts absent
     pub const Index = struct {
         /// An x register for `lsl` and `sxtx`, a w register for `uxtw` and
         /// `sxtw`.
@@ -260,6 +262,7 @@ pub const Mem = struct {
 };
 
 /// A symbol and addend, the target of an address relocation.
+// ast-grep-ignore: public-struct-field-default -- operand: no addend is the symbol
 pub const SymRef = struct { sym: SymbolKey, addend: i32 = 0 };
 
 pub const Shift = enum(u2) { lsl, lsr, asr, ror };
@@ -287,6 +290,7 @@ pub const AddOperand = union(enum) {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- operand: unshifted is the plain one
 pub const ShiftedReg = struct { reg: Reg, shift: Shift = .lsl, amount: u6 = 0 };
 
 /// Second source operand of the logical instructions.
@@ -351,7 +355,7 @@ pub fn writes(e: *Encoder, r: Reg) void {
 }
 
 pub fn init(gpa: Allocator) Encoder {
-    return .{ .gpa = gpa };
+    return .{ .gpa = gpa, .code = .empty, .refs = .{}, .labels = .empty, .fixups = .empty, .relaxed = .empty, .alignment = .@"4", .lines = .{}, .line_events = .empty, .calls = 0, .written = 0 };
 }
 
 pub fn deinit(e: *Encoder) void {

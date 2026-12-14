@@ -96,6 +96,7 @@ pub const Command = enum {
 };
 
 /// Options shared by the compile commands. Spelled like `zig build-exe`.
+// ast-grep-ignore: public-struct-field-default -- options bag: the CLI sets its knobs
 pub const Options = struct {
     command: Command,
     root_src_path: []const u8,
@@ -1639,7 +1640,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     }
     emit.shared_libs = shared_libs;
     if (inc_opt) |i| i.shared = shared_libs;
-    var link_inputs: ElfInput = .{ .arena = arena };
+    var link_inputs: ElfInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .visibility = .empty, .commons = .empty, .groups = .empty, .undefs = .empty, .errors = .empty, .shared = false, .dynamic = false, .shared_libs = &.{}, .lld = false, .arch = .x86_64 };
     // An executable or shared library links the C objects and the C++
     // runtime libraries; a static library holds the objects as members.
     link_inputs.shared = emit.shared;
@@ -1647,7 +1648,7 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     link_inputs.shared_libs = shared_libs;
     link_inputs.lld = opts.c_root;
     link_inputs.arch = if (opts.bs_target.arch() == .aarch64) .aarch64 else .x86_64;
-    var macho_inputs: MachOInput = .{ .arena = arena };
+    var macho_inputs: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
     const target_inputs: Emit.Inputs = if (opts.bs_target == .aarch64_macos) .{ .macho = &macho_inputs } else .{ .elf = &link_inputs };
     if (c_batch) |b| if (!emit.obj or emit.shared) {
         emit.inputs = target_inputs;

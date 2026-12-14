@@ -188,8 +188,10 @@ fn assemble(comptime Asm: type, emit: *Emit, block: *const Zcu.GlobalAsm, nth: u
         .section = .text,
         .alignment = alignment,
         .bytes = try arena.dupe(u8, e.code.items),
+        .zero_fill = 0,
         .targets = try arena.dupe(Atom.SymbolKey, e.refs.targets.keys()),
         .relocs = try arena.dupe(Atom.Reloc, e.refs.relocs.items),
+        .unwind = .none,
     });
     for (labels.items) |l| {
         const c_name = symbolName(target, l.name) orelse continue;

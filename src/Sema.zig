@@ -45,169 +45,169 @@ file: u32,
 code: *const Zir,
 owner: Zcu.AnalUnit,
 /// The declaration whose value is being analyzed, for `nav_val` units.
-owner_nav: InternPool.NavIndex = .none,
+owner_nav: InternPool.NavIndex,
 /// The runtime function whose body is being analyzed, or `.none`.
-func: Index = .none,
+func: Index,
 /// Whether `func` has the naked calling convention, which rules out
 /// stack use and runtime calls in its body and in its inline callees.
-func_is_naked: bool = false,
+func_is_naked: bool,
 /// Return type of the function whose body (runtime, or comptime-inlined)
 /// is being analyzed.
-fn_ret_ty: Index = .none,
+fn_ret_ty: Index,
 /// See `panicNamespace`; `.none` until resolved.
-panic_ns: Index = .none,
+panic_ns: Index,
 /// The error an `unreachable` reports, in a body that runs for it and
 /// only ends in `unreachable` (`errorUnwrapBody`).
-unwrap_err: Ref = .none,
+unwrap_err: Ref,
 /// `@disableInstrumentation()` ran in `func`'s body (`Ir.disable_instrumentation`).
-disable_instrumentation: bool = false,
+disable_instrumentation: bool,
 /// `@disableIntrinsics()` ran in `func`'s body (`Ir.disable_intrinsics`).
-disable_intrinsics: bool = false,
+disable_intrinsics: bool,
 /// The member body of a container that its layout or defaults are
 /// evaluating (`resolveMemberBody`): the anonymous types it makes are
 /// numbered from its start.
 member_base: ?MemberBase = null,
-ir_insts: std.MultiArrayList(Ir.Inst) = .empty,
-ir_extra: std.ArrayList(u32) = .empty,
-inst_map: InstMap = .{},
+ir_insts: std.MultiArrayList(Ir.Inst),
+ir_extra: std.ArrayList(u32),
+inst_map: InstMap,
 /// Emptied instruction lists of finished blocks, which `Block.child`
 /// reuses: analysis makes millions of short-lived child blocks.
-insts_pool: std.ArrayList(std.ArrayList(Ir.Inst.Index)) = .empty,
+insts_pool: std.ArrayList(std.ArrayList(Ir.Inst.Index)),
 /// Why this unit's next layout request asks (`resolveLayoutFor`).
-dep_reason: DepReason = .none,
+dep_reason: DepReason,
 /// Resolving the declared type of `owner`'s declaration: its `nav_ty` in
 /// a dependency loop.
-nav_ty_phase: bool = false,
+nav_ty_phase: bool,
 /// Emptied `SwitchSeen`s to reuse: a switch evaluated in a comptime loop
 /// would otherwise allocate its sets from the arena every time.
-switch_seen_pool: std.ArrayList(SwitchSeen) = .empty,
-deps: std.ArrayList(Zcu.Dependee) = .empty,
+switch_seen_pool: std.ArrayList(SwitchSeen),
+deps: std.ArrayList(Zcu.Dependee),
 /// Per entry of `deps`: whether only a lowering for the comptime
 /// evaluator read it (see `Zcu.conditional_deps`).
-deps_conditional: std.ArrayList(bool) = .empty,
+deps_conditional: std.ArrayList(bool),
 /// Whether `finish` recorded `deps`: otherwise the unit failed, and
 /// `destroy` records what it read (`Zcu.recordFailedDeps`).
-finished: bool = false,
+finished: bool,
 /// The entries of `deps` with their indices, once it is long enough to
 /// search this way.
-deps_set: DependeeMap = .empty,
+deps_set: DependeeMap,
 /// Recently declared dependencies, by a hash of the dependee: one more
 /// index into `deps` (0 for none). Analysis declares the same few over and
 /// over (each element of a large literal resolves the same layouts).
-dep_cache: [256]u32 = @splat(0),
+dep_cache: [256]u32,
 /// The same inside a memoizable comptime call: one more index into
 /// `memo_deps` (0 for none). An entry at or after `memo_start` is in the
 /// call's dependencies, and so in `deps`, at least as plain as it is there.
-memo_dep_cache: [256]u32 = @splat(0),
+memo_dep_cache: [256]u32,
 /// Recent results of `fieldPtrAt` through an aggregate that is not
 /// packed, by a hash of the pointer type, field type and index: a
 /// function reaches the same few fields over and over.
-field_ptr_cache: [64]FieldPtrEntry = @splat(.{}),
+field_ptr_cache: [64]FieldPtrEntry,
 /// When this unit's analysis started, for `Zcu.unit_timing`.
 timer: [2]u64,
 /// What a name in the current file's ZIR resolved to in a type: each row
 /// of a large literal looks up the same field names and enum literals.
 /// Only while `nameCacheable`.
-name_cache: std.AutoHashMapUnmanaged(NameKey, u32) = .empty,
+name_cache: std.AutoHashMapUnmanaged(NameKey, u32),
 /// The dependencies declared by the memoizable comptime calls in progress,
 /// innermost last, for their memo entries (see `Zcu.Memo`): the entries
 /// from `memo_start` on are the innermost call's. Empty outside calls.
-memo_deps: std.ArrayList(MemoCollected) = .empty,
+memo_deps: std.ArrayList(MemoCollected),
 /// The last entry of `memo_deps` for each dependee, evaluator body and
 /// container type with effects.
-memo_pos: DependeeMap = .empty,
-memo_body_pos: std.AutoHashMapUnmanaged(*const Zcu.Bytecode, u32) = .empty,
-memo_effect_pos: std.AutoHashMapUnmanaged(Index, u32) = .empty,
+memo_pos: DependeeMap,
+memo_body_pos: std.AutoHashMapUnmanaged(*const Zcu.Bytecode, u32),
+memo_effect_pos: std.AutoHashMapUnmanaged(Index, u32),
 /// Null outside memoizable comptime calls.
 memo_start: ?u32 = null,
 /// Counts the memoizable calls started: a dependency declared at the
 /// current epoch is in this unit's `deps` and in the innermost call's.
-memo_epoch: u32 = 0,
+memo_epoch: u32,
 comptime_break_inst: Zir.Inst.Index = undefined,
-comptime_allocs: std.AutoHashMapUnmanaged(u32, ComptimeAlloc) = .empty,
+comptime_allocs: std.AutoHashMapUnmanaged(u32, ComptimeAlloc),
 /// Parameters collected by `param` instructions for the next `func`
 /// instruction (a function prototype or function type). Arena-allocated.
-params: std.ArrayList(Block.Param) = .empty,
-inferred_allocs: std.AutoHashMapUnmanaged(Ir.Inst.Index, InferredAlloc) = .empty,
+params: std.ArrayList(Block.Param),
+inferred_allocs: std.AutoHashMapUnmanaged(Ir.Inst.Index, InferredAlloc),
 /// Runtime `const` locals initialized through a result pointer that may
 /// still be comptime-known (see `foldConstAlloc`), by `alloc` instruction.
-const_allocs: std.AutoHashMapUnmanaged(Ir.Inst.Index, ConstAlloc) = .empty,
+const_allocs: std.AutoHashMapUnmanaged(Ir.Inst.Index, ConstAlloc),
 /// Field indices of the bit pointers (`bitcast`s) into packed fields of
 /// `const_allocs`. Arena-allocated.
-packed_field_ptrs: std.AutoHashMapUnmanaged(Ir.Inst.Index, u32) = .empty,
+packed_field_ptrs: std.AutoHashMapUnmanaged(Ir.Inst.Index, u32),
 /// The last store into part of a packed host integer (`analyzeStore`).
 packed_chain: ?PackedChain = null,
 /// The last field pointer of a struct literal stored through a pointer,
 /// and the literal's pointer.
-init_field: struct { ptr: Ref = .none, base: Ref = .none } = .{},
+init_field: struct { ptr: Ref = .none, base: Ref = .none },
 /// Mutable pointers to comptime fields' values, which stores may only
 /// check. Arena-allocated.
-comptime_field_ptrs: std.AutoHashMapUnmanaged(Index, void) = .empty,
+comptime_field_ptrs: std.AutoHashMapUnmanaged(Index, void),
 /// The errors `func` returns so far, for its inferred error set; published
 /// to `Zcu.inferred_errors` when its analysis ends. Arena-allocated.
-ies_names: std.ArrayList(InternPool.String) = .empty,
+ies_names: std.ArrayList(InternPool.String),
 /// `runtimeDummy`'s instruction for each type, in the arena.
-runtime_dummies: std.AutoHashMapUnmanaged(Index, Ref) = .empty,
+runtime_dummies: std.AutoHashMapUnmanaged(Index, Ref),
 /// Whether `func`'s inferred error set took in `anyerror`.
-ies_anyerror: bool = false,
+ies_anyerror: bool,
 /// For each runtime bool vector being initialized through a result pointer,
 /// the `[N]bool` local its elements are stored to first: bit-packed
 /// elements have no addresses. Arena-allocated.
-bool_vector_inits: std.AutoHashMapUnmanaged(Ref, Ref) = .empty,
+bool_vector_inits: std.AutoHashMapUnmanaged(Ref, Ref),
 /// Whether a peer of the current `resolvePeerTypes` is comptime-known.
-peers_comptime_known: bool = false,
+peers_comptime_known: bool,
 /// The field types of the last tuple peers that failed to resolve with
 /// "struct field has conflicting types", for its "type here" notes.
 peer_field_tys: ?[2]Index = null,
-branch_quota: u32 = 1000,
-branch_count: u32 = 0,
+branch_quota: u32,
+branch_count: u32,
 /// The largest `@setEvalBranchQuota` of the comptime call in progress,
 /// which its memo entry raises the quota to on a hit, as upstream.
-quota_request: u32 = 0,
+quota_request: u32,
 /// The statement position of the last `dbg_stmt` added, relative to the
 /// declaration of the function or inline call being analyzed: where an
 /// inline call made now is called from.
-dbg_line: u32 = 0,
-dbg_column: u32 = 0,
+dbg_line: u32,
+dbg_column: u32,
 /// Nesting of runtime inline calls, to fail on unbounded inline recursion.
-inline_depth: u32 = 0,
+inline_depth: u32,
 /// Set while this Sema lowers a function body for the comptime evaluator
 /// (see "Comptime evaluator").
 bc: ?*BcLowering = null,
 /// Stores to comptime allocations older than `bc_first_alloc`, to undo
 /// when an evaluator run aborts (see `BcUndo`). Empty outside runs.
-bc_undo: std.ArrayList(BcUndo) = .empty,
+bc_undo: std.ArrayList(BcUndo),
 /// The first comptime allocation of the innermost evaluator run that the
 /// ZIR walker started; 0 (log nothing) outside runs.
-bc_first_alloc: u32 = 0,
+bc_first_alloc: u32,
 /// The evaluator bodies whose dependencies this unit has declared, each
 /// with the `memo_epoch` at which each of its `comptime_dep`s was last
 /// declared (see `bcExec`). Arena-allocated arrays.
-bc_declared: std.AutoHashMapUnmanaged(*const Zcu.Bytecode, []u32) = .empty,
+bc_declared: std.AutoHashMapUnmanaged(*const Zcu.Bytecode, []u32),
 /// The main body's `Ir.Block` payload in `ir_extra`, once lowering ends.
-bc_main_block: u32 = 0,
+bc_main_block: u32,
 /// While lowering, the block being analyzed, for `comptime_dep`.
 bc_block: ?*Block = null,
 /// Whether `func` uses an error return trace, as upstream's
 /// `has_error_trace`: an `.auto` function gets one from its caller; another
 /// needs one set up at entry once it calls an `.auto` function.
-has_error_trace: bool = false,
+has_error_trace: bool,
 /// Whether the code being analyzed saves and restores error return traces
 /// and reads them (`@errorReturnTrace`): as upstream, its module's option
 /// (`Frontend.Module.error_tracing`), so an inline call follows the
 /// callee's module (`CalleeScope`); and only where `pushes_traces`.
-error_tracing: bool = false,
+error_tracing: bool,
 /// Whether `func`'s returns push onto the error return trace: as upstream,
 /// in every module once any module traces (`any_error_tracing`), with std,
 /// except in compiler_rt and the fuzzer's family (built in ReleaseFast
 /// upstream, with no tracing) and naked functions (which have no frame).
-pushes_traces: bool = false,
+pushes_traces: bool,
 /// The error return trace's index on entry to the function or inline call
 /// being analyzed (`save_err_return_trace_index`), or `.none`.
-err_ret_index_on_entry: Ref = .none,
+err_ret_index_on_entry: Ref,
 /// Whether an argument of the call being analyzed is an error (or error
 /// union), whose trace the call pops (see `zirCall`).
-any_arg_is_error: bool = false,
+any_arg_is_error: bool,
 /// See `traceInfo`; looked up once per function.
 trace_info: ?TraceInfo = null,
 
@@ -344,6 +344,7 @@ const InferredAlloc = struct {
     alignment: u64 = 0,
 };
 
+// ast-grep-ignore: public-struct-field-default -- record: instructions empty until added
 pub const Block = struct {
     parent: ?*Block,
     sema: *Sema,
@@ -404,6 +405,7 @@ pub const Block = struct {
         switch_continue: ?struct { loop_inst: Ir.Inst.Index, operand_ptr: Ref, operand_ty: Index } = null,
     };
 
+    // ast-grep-ignore: public-struct-field-default -- accumulator: results appended by branches
     pub const Merges = struct {
         block_inst: Ir.Inst.Index,
         results: std.ArrayList(Ref) = .empty,
@@ -420,6 +422,7 @@ pub const Block = struct {
     };
 
     /// A comptime call, or a runtime inline call, being evaluated.
+    // ast-grep-ignore: public-struct-field-default -- record: merge and value unknown until run
     pub const Inlining = struct {
         func: Index,
         ret_ty: Index,
@@ -1072,6 +1075,61 @@ fn create(zcu: *Zcu, arena: Allocator, file: u32, owner: Zcu.AnalUnit) Sema {
         .code = &zcu.file(file).zir,
         .owner = owner,
         .timer = if (zcu.unit_timing) |*t| t.start(zcu.io) else undefined,
+        .owner_nav = .none,
+        .func = .none,
+        .func_is_naked = false,
+        .fn_ret_ty = .none,
+        .panic_ns = .none,
+        .unwrap_err = .none,
+        .disable_instrumentation = false,
+        .disable_intrinsics = false,
+        .ir_insts = .empty,
+        .ir_extra = .empty,
+        .inst_map = .{},
+        .insts_pool = .empty,
+        .dep_reason = .none,
+        .nav_ty_phase = false,
+        .switch_seen_pool = .empty,
+        .deps = .empty,
+        .deps_conditional = .empty,
+        .finished = false,
+        .deps_set = .empty,
+        .dep_cache = @splat(0),
+        .memo_dep_cache = @splat(0),
+        .field_ptr_cache = @splat(.{}),
+        .name_cache = .empty,
+        .memo_deps = .empty,
+        .memo_pos = .empty,
+        .memo_body_pos = .empty,
+        .memo_effect_pos = .empty,
+        .memo_epoch = 0,
+        .comptime_allocs = .empty,
+        .params = .empty,
+        .inferred_allocs = .empty,
+        .const_allocs = .empty,
+        .packed_field_ptrs = .empty,
+        .init_field = .{},
+        .comptime_field_ptrs = .empty,
+        .ies_names = .empty,
+        .runtime_dummies = .empty,
+        .ies_anyerror = false,
+        .bool_vector_inits = .empty,
+        .peers_comptime_known = false,
+        .branch_quota = 1000,
+        .branch_count = 0,
+        .quota_request = 0,
+        .dbg_line = 0,
+        .dbg_column = 0,
+        .inline_depth = 0,
+        .bc_undo = .empty,
+        .bc_first_alloc = 0,
+        .bc_declared = .empty,
+        .bc_main_block = 0,
+        .has_error_trace = false,
+        .error_tracing = false,
+        .pushes_traces = false,
+        .err_ret_index_on_entry = .none,
+        .any_arg_is_error = false,
     };
 }
 
@@ -2140,6 +2198,7 @@ pub fn analyzeFuncBody(zcu: *Zcu, func_index: Index) CompileError!Ir {
         .rbrace_column = @as(u16, @truncate(src_locs.columns >> 16)),
         .disable_instrumentation = sema.disable_instrumentation,
         .disable_intrinsics = sema.disable_intrinsics,
+        .ret_lens = &.{},
     };
     _ = &ir;
     return ir;
@@ -3721,7 +3780,7 @@ fn intern(sema: *Sema, key: InternPool.Key) !Index {
 
 fn typeOf(sema: *Sema, ref: Ref) Index {
     if (ref.toInterned()) |i| return sema.ip.typeOf(i);
-    const ir: Ir = .{ .instructions = sema.ir_insts.slice(), .extra = sema.ir_extra.items, .func = .none, .main_block = 0 };
+    const ir: Ir = .{ .instructions = sema.ir_insts.slice(), .extra = sema.ir_extra.items, .func = .none, .main_block = 0, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
     return ir.typeOfIndex(ref.toIndex().?, sema.ip);
 }
 
@@ -22707,6 +22766,11 @@ fn bcFinish(sema: *Sema, ok: bool, n_errors: usize, params: []const Zcu.Bytecode
         .extra = extra,
         .func = sema.func,
         .main_block = sema.bc_main_block,
+        .rbrace_line = 0,
+        .rbrace_column = 0,
+        .disable_instrumentation = false,
+        .disable_intrinsics = false,
+        .ret_lens = &.{},
     };
     errdefer ir.instructions.deinit(gpa);
     var in_frame = try bcInFrame(gpa, &ir);

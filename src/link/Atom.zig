@@ -24,21 +24,21 @@ key: SymbolKey,
 /// section, named for diagnostics), writes no symbol.
 name: []const u8,
 section: Section,
-alignment: std.mem.Alignment = .@"1",
+alignment: std.mem.Alignment,
 /// Machine code or initialized data. Must be empty for `.bss` and `.tbss`.
-bytes: []const u8 = &.{},
+bytes: []const u8,
 /// Size of a `.bss` or `.tbss` atom. Must be 0 for other sections.
-zero_fill: u64 = 0,
+zero_fill: u64,
 /// The distinct symbols (or link-time values) this atom references, each
 /// once. Relocations refer to them by index, which keeps relocation records
 /// small and lets the linker resolve each key once per atom.
-targets: []const SymbolKey = &.{},
+targets: []const SymbolKey,
 /// Sorted by offset. Must be empty for `.bss` and `.tbss`.
-relocs: []const Reloc = &.{},
+relocs: []const Reloc,
 /// How the function's frame unwinds, from which the linkers write call
 /// frame information. It describes the code, not its debug info, so it is
 /// the atom's. Data atoms and naked functions keep `.none`.
-unwind: Unwind = .none,
+unwind: Unwind,
 /// 128-bit stable identity of a symbol. Derived from the unit key for
 /// declarations (`fromName`) and from the contents for anonymous constants
 /// (`fromContents`), never from in-memory indices. Two atoms with the same key
@@ -360,6 +360,7 @@ pub const Reloc = extern struct {
 
 /// Builds an atom's `targets` and `relocs`, adding each target once. Used by
 /// the encoder and by data lowering.
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the encoders
 pub const RelocList = struct {
     /// `targets.keys()` is the atom's `targets`, in first-use order.
     targets: std.array_hash_map.Custom(SymbolKey, void, KeyContext, false) = .empty,
@@ -400,6 +401,7 @@ pub const RelocList = struct {
 /// entry and a line-number program. Linkers take these apart from the
 /// atoms, as a slice sorted by `atom`, so that a link without debug info
 /// never reads them and one with it streams through them.
+// ast-grep-ignore: public-struct-field-default -- record: filled by the encoders
 pub const Debug = struct {
     /// Index of the function's atom in the link's atoms. Set by whoever
     /// assembles the link's input (`Emit.addFunction`), not by CodeGen.
@@ -478,6 +480,7 @@ pub const Debug = struct {
         patches_len: u32,
     };
 
+    // ast-grep-ignore: public-struct-field-default -- record: the parent's unit unless named
     pub const Inline = extern struct {
         /// The callee's simple name, in `inline_names`.
         name_off: u32,
@@ -708,6 +711,7 @@ pub const Debug = struct {
 };
 
 /// A function's unwind information (see `Atom.unwind`).
+// ast-grep-ignore: public-struct-field-default -- record: no probes and no epilogue
 pub const Unwind = extern struct {
     kind: Kind,
     /// With `frame_pointer` and an epilogue: the length of the out-of-line
@@ -774,6 +778,7 @@ pub const Unwind = extern struct {
 };
 
 /// Builds `Debug.lines` from rows in increasing code offset.
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the encoder
 pub const LineProgram = struct {
     bytes: std.ArrayList(u8) = .empty,
     /// `Debug.patches`.

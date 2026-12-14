@@ -38,6 +38,7 @@ const Inst = Ir.Inst;
 const Type = @import("../Type.zig");
 const Ssa = @import("Ssa.zig");
 
+// ast-grep-ignore: public-struct-field-default -- counters: the pass adds to zero
 pub const Stats = struct {
     /// Safety checks (Sema's branches with a failing side), and those
     /// whose condition was proven.
@@ -49,6 +50,7 @@ pub const Stats = struct {
 };
 
 /// Arrays kept from one function to the next on a worker.
+// ast-grep-ignore: public-struct-field-default -- scratch: filled by the pass
 pub const Scratch = struct {
     kind: std.ArrayList(Kind) = .empty,
     /// Per variable: its version, and the value its last store stored

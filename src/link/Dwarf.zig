@@ -40,22 +40,23 @@ const ref = @import("Elf.zig").ref;
 const Dwarf = @This();
 
 /// The output's units, in first-use order, with what `place` built.
-units: std.array_hash_map.String(Unit) = .empty,
+units: std.array_hash_map.String(Unit),
 /// Sizes of .debug_info, .debug_rnglists, .debug_line, and .debug_aranges.
-info_size: u64 = 0,
-ranges_size: u64 = 0,
-line_size: u64 = 0,
-aranges_size: u64 = 0,
+info_size: u64,
+ranges_size: u64,
+line_size: u64,
+aranges_size: u64,
 /// FDEs, one per entry with a frame, and their bytes.
-n_frames: u32 = 0,
-frame_bytes: u64 = 0,
+n_frames: u32,
+frame_bytes: u64,
 rnglists_header: [rnglists_header_len]u8 = undefined,
 /// Owns the units, their files, and their headers.
-arena: std.heap.ArenaAllocator.State = .{},
+arena: std.heap.ArenaAllocator.State,
 
 /// Where a unit goes, as offsets and lengths within the sections: its
 /// header, its entries, and the 0 ending them; its range list; its line
 /// program; and its aranges set.
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the writer
 pub const Unit = struct {
     /// DW_AT_name and DW_AT_comp_dir.
     name: []const u8 = "",
@@ -142,7 +143,7 @@ pub fn place(gpa: Allocator, chunks: []Chunk, comp_dir: []const u8, text_addr: u
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
-    var d: Dwarf = .{};
+    var d: Dwarf = .{ .units = .empty, .info_size = 0, .ranges_size = 0, .line_size = 0, .aranges_size = 0, .n_frames = 0, .frame_bytes = 0, .arena = .{} };
     const units = &d.units;
 
     // The units, their sizes, and each chunk's files' indices in its
@@ -716,6 +717,7 @@ pub const FileKey = struct {
 };
 
 /// A chunk's part of a unit.
+// ast-grep-ignore: public-struct-field-default -- counters: offsets filled when written
 pub const UnitPart = struct {
     // Filled in by `layOutChunk`.
     info_len: u64 = 0,
@@ -953,6 +955,7 @@ const ByAddr = struct {
 /// if `aranges` is not empty, each run of entries' tuple to its unit's
 /// part of it. A part is where the chunk's part of a unit goes, in
 /// the chunk's unit order; the writer advances them.
+// ast-grep-ignore: public-struct-field-default -- accumulator: starts at no run
 pub const ChunkWriter = struct {
     c: *const Chunk,
     info: [][]u8,

@@ -309,6 +309,7 @@ pub const Names = union(enum) {
 };
 
 /// Writes a `Template` (`printTypeIn` and friends with `.template`).
+// ast-grep-ignore: public-struct-field-default -- accumulator: holes appended as it prints
 pub const TemplateBuilder = struct {
     aw: Writer.Allocating,
     holes: std.ArrayList(InternPool.Template.Hole) = .empty,

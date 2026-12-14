@@ -610,7 +610,7 @@ test "a merged object has its inputs' sections, symbols and relocations" {
     };
 
     // bs's own linker takes it as it takes the inputs.
-    var in: MachOInput = .{ .arena = arena };
+    var in: MachOInput = .{ .arena = arena, .objects = .empty, .archives = .empty, .defs = .empty, .commons = .empty, .undefs = .empty, .errors = .empty };
     try in.addObject("merged.o", merged);
     const Ctx = struct {
         const Self = @This();

@@ -134,6 +134,7 @@ fn debugBytesLen(dh: DebugHeader) usize {
 
 /// Walks a link's debug slice, sorted by `Debug.atom`, alongside its atoms
 /// in index order.
+// ast-grep-ignore: public-struct-field-default -- cursor: starts at the first index
 pub const DebugCursor = struct {
     debug: []const Atom.Debug,
     next_index: usize = 0,
@@ -409,10 +410,11 @@ test "atoms round-trip through records" {
             .targets = &.{callee},
             .relocs = &.{.init(1, .x86_64_pc32, 0, -4)},
             .unwind = .{ .kind = .frame_pointer, .epilogue = 1, .saved = 0x13 },
+            .zero_fill = 0,
         },
         // More than 4 GiB of zero fill: the high half must survive.
-        .{ .key = .fromName("big"), .name = "test:big", .section = .bss, .alignment = .@"8", .zero_fill = (5 << 32) + 3 },
-        .{ .key = .fromName("g"), .name = "", .section = .text, .bytes = &.{0xc3} },
+        .{ .key = .fromName("big"), .name = "test:big", .section = .bss, .alignment = .@"8", .zero_fill = (5 << 32) + 3, .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("g"), .name = "", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     // Atoms 0 and 2 have debug info; the cursor must skip atom 1.
     const debug = [_]Atom.Debug{

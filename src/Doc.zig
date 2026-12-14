@@ -35,14 +35,14 @@ arena: Allocator,
 io: Io,
 lang: language.Language,
 /// Parsed files by absolute path, each where it stays while more load.
-files: std.array_hash_map.String(*const Ast) = .empty,
+files: std.array_hash_map.String(*const Ast),
 /// Module names to the absolute paths of their root files.
-modules: std.array_hash_map.String([]const u8) = .empty,
+modules: std.array_hash_map.String([]const u8),
 /// The names of build.zig's modules whose root files the build generates.
-generated: std.array_hash_map.String(void) = .empty,
+generated: std.array_hash_map.String(void),
 /// How deep `categorize` is in itself, which only a cycle of aliases
 /// through field accesses (`const a = a.b;`) takes past `max_hops`.
-depth: u32 = 0,
+depth: u32,
 
 /// A declaration: a container member (`node` a variable or function
 /// declaration) or a file's root (`node` `.root`).
@@ -147,7 +147,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const global = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, dirs.global });
     const lib = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, (try toolchain.libDir(arena, io, env, global, lib_flag, choice.language)).path });
 
-    var d: Doc = .{ .arena = arena, .io = io, .lang = choice.language };
+    var d: Doc = .{ .arena = arena, .io = io, .lang = choice.language, .files = .empty, .modules = .empty, .generated = .empty, .depth = 0 };
     try d.modules.put(arena, "std", try Io.Dir.path.join(arena, &.{ lib, "std", "std.zig" }));
     var parts = std.mem.splitScalar(u8, sym, '.');
     const module_name = parts.first();

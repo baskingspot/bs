@@ -42,11 +42,12 @@ len: u64,
 map: Io.File.MemoryMap,
 /// Mappings replaced by appends, kept until `close` so atoms read from
 /// them stay valid.
-retired: std.ArrayList(Io.File.MemoryMap) = .empty,
+retired: std.ArrayList(Io.File.MemoryMap),
 /// Base packs, mapped: pack index `i` is `bases.items[i - 1]`.
-bases: std.ArrayList(Io.File.MemoryMap) = .empty,
+bases: std.ArrayList(Io.File.MemoryMap),
 
 /// Where a record is: 12 bytes, since a manifest holds one per Atom.
+// ast-grep-ignore: public-struct-field-default -- record: the pack itself is pack zero
 pub const AtomRef = extern struct {
     /// Offset in 16-byte units, so a pack can grow to 64 GiB.
     offset16: u32,
@@ -95,7 +96,7 @@ pub fn open(io: Io, dir: Io.Dir) !Pack {
         file.close(io);
         return create(io, dir);
     }
-    return .{ .file = file, .id = header.id, .len = len, .map = try cache.mapOpenFile(io, file, len, false) };
+    return .{ .file = file, .id = header.id, .len = len, .map = try cache.mapOpenFile(io, file, len, false), .retired = .empty, .bases = .empty };
 }
 
 /// Replaces the pack in `dir` with an empty one with a new id.
@@ -105,7 +106,7 @@ pub fn create(io: Io, dir: Io.Dir) !Pack {
     try writeEmpty(io, dir, header.id);
     const file = try dir.openFile(io, sub_path, .{ .mode = .read_write });
     errdefer file.close(io);
-    return .{ .file = file, .id = header.id, .len = @sizeOf(Header), .map = try cache.mapOpenFile(io, file, @sizeOf(Header), false) };
+    return .{ .file = file, .id = header.id, .len = @sizeOf(Header), .map = try cache.mapOpenFile(io, file, @sizeOf(Header), false), .retired = .empty, .bases = .empty };
 }
 
 /// Replaces the pack in `dir` with an empty one with id `id`, which a
@@ -389,9 +390,9 @@ test "append, reopen, decode, and compact" {
     defer tmp.cleanup();
 
     const atoms = [_]Atom{
-        .{ .key = .fromName("a"), .name = "t:a", .section = .text, .bytes = &.{ 0x90, 0xc3 }, .unwind = .{ .kind = .frame_pointer, .saved = 0x5 } },
-        .{ .key = .fromName("b"), .name = "t:b", .section = .data, .alignment = .@"8", .bytes = "12345678" },
-        .{ .key = .fromName("c"), .name = "t:c", .section = .bss, .zero_fill = 64 },
+        .{ .key = .fromName("a"), .name = "t:a", .section = .text, .bytes = &.{ 0x90, 0xc3 }, .unwind = .{ .kind = .frame_pointer, .saved = 0x5 }, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{} },
+        .{ .key = .fromName("b"), .name = "t:b", .section = .data, .alignment = .@"8", .bytes = "12345678", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("c"), .name = "t:c", .section = .bss, .zero_fill = 64, .alignment = .@"1", .bytes = &.{}, .targets = &.{}, .relocs = &.{}, .unwind = .none },
     };
     const debug = [_]Atom.Debug{.{ .atom = 0, .file = "t.zig", .name = "a", .base_line = 9, .lines = &.{0x13} }};
     var refs: [3]AtomRef = undefined;
@@ -469,7 +470,7 @@ test "base packs are linked, decoded, and compacted away" {
     defer dir.close(io);
 
     // A store pack: 48 bytes of something else, then a record.
-    const atom: Atom = .{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{ 0x90, 0x90, 0x90, 0xc3 } };
+    const atom: Atom = .{ .key = .fromName("f"), .name = "t:f", .section = .text, .bytes = &.{ 0x90, 0x90, 0x90, 0xc3 }, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none };
     const debug: Atom.Debug = .{ .file = "t.zig", .name = "f", .base_line = 1, .lines = &.{1} };
     const len = atoms_codec.encodedLen(&atom, &debug);
     const bytes = try gpa.alloc(u8, 48 + len);

@@ -49,28 +49,28 @@ source: [:0]const u8,
 /// The file's path, for its base name (Z009, Z012, Z021).
 path: []const u8,
 tree: Ast,
-diagnostics: std.ArrayList(Diagnostic) = .empty,
-seen_imports: std.StringHashMapUnmanaged(Ast.TokenIndex) = .empty,
-allocated_contexts: std.ArrayList([]const u8) = .empty,
-public_types: std.StringHashMapUnmanaged(void) = .empty,
-imported_types: std.StringHashMapUnmanaged(void) = .empty,
-import_bindings: std.StringHashMapUnmanaged(ImportInfo) = .empty,
-used_identifiers: std.StringHashMapUnmanaged(void) = .empty,
-current_fn_return_type: Ast.Node.OptionalIndex = .none,
-parent_map: []Ast.Node.OptionalIndex = &.{},
+diagnostics: std.ArrayList(Diagnostic),
+seen_imports: std.StringHashMapUnmanaged(Ast.TokenIndex),
+allocated_contexts: std.ArrayList([]const u8),
+public_types: std.StringHashMapUnmanaged(void),
+imported_types: std.StringHashMapUnmanaged(void),
+import_bindings: std.StringHashMapUnmanaged(ImportInfo),
+used_identifiers: std.StringHashMapUnmanaged(void),
+current_fn_return_type: Ast.Node.OptionalIndex,
+parent_map: []Ast.Node.OptionalIndex,
 /// Byte offset of each line's start, built on the first ignore check of a
 /// file that has an ignore comment; empty for one that has none.
-line_starts: std.ArrayList(u32) = .empty,
-has_ignores: bool = false,
+line_starts: std.ArrayList(u32),
+has_ignores: bool,
 /// The root declarations by name, the first of each (`rootDecl`); built
 /// on first use.
-root_decls: std.StringHashMapUnmanaged(Ast.Node.Index) = .empty,
-root_decls_built: bool = false,
+root_decls: std.StringHashMapUnmanaged(Ast.Node.Index),
+root_decls_built: bool,
 /// ziglint's simple mode in full, for the ported tests. bs's build
 /// (`run`) leaves the forms Sema answers with types to Sema: Z010 in
 /// returns and call arguments, Z029 in call arguments, and Z034
 /// (docs/slop/ziglint-in-bs.md, section 1).
-simple: bool = false,
+simple: bool,
 
 /// The rules' version, in the name of the frontend's cached findings
 /// (`Frontend.lintFindings`): bump it when a rule changes.
@@ -87,6 +87,7 @@ const ImportInfo = struct {
     is_discard: bool,
 };
 
+// ast-grep-ignore: public-struct-field-default -- diagnostic: the site fills what it has
 pub const Diagnostic = struct {
     /// 1-based, as ziglint's.
     line: u32,
@@ -105,7 +106,7 @@ pub fn run(arena: Allocator, source: [:0]const u8, tree: Ast, path: []const u8) 
 
 fn runIn(arena: Allocator, source: [:0]const u8, tree: Ast, path: []const u8, simple: bool) []const Diagnostic {
     assert(tree.errors.len == 0);
-    var self: Linter = .{ .allocator = arena, .source = source, .path = path, .tree = tree, .simple = simple };
+    var self: Linter = .{ .allocator = arena, .source = source, .path = path, .tree = tree, .simple = simple, .diagnostics = .empty, .seen_imports = .empty, .allocated_contexts = .empty, .public_types = .empty, .imported_types = .empty, .import_bindings = .empty, .used_identifiers = .empty, .current_fn_return_type = .none, .parent_map = &.{}, .line_starts = .empty, .has_ignores = false, .root_decls = .empty, .root_decls_built = false };
     self.has_ignores = std.mem.find(u8, source, "// ziglint-ignore:") != null;
     self.lint();
     return self.diagnostics.items;
@@ -3690,7 +3691,7 @@ fn checkLineLength(self: *Linter, max_len: u32) void {
 /// Z024 for a limit below `long_line_min`, which the facts do not cover:
 /// the lines of `source` longer than `max_len`, not ignored, as findings.
 pub fn longLines(arena: Allocator, source: [:0]const u8, max_len: u32) []const Diagnostic {
-    var self: Linter = .{ .allocator = arena, .source = source, .path = "", .tree = undefined };
+    var self: Linter = .{ .allocator = arena, .source = source, .path = "", .tree = undefined, .diagnostics = .empty, .seen_imports = .empty, .allocated_contexts = .empty, .public_types = .empty, .imported_types = .empty, .import_bindings = .empty, .used_identifiers = .empty, .current_fn_return_type = .none, .parent_map = &.{}, .line_starts = .empty, .has_ignores = false, .root_decls = .empty, .root_decls_built = false, .simple = false };
     self.has_ignores = std.mem.find(u8, source, "// ziglint-ignore:") != null;
     self.checkLineLength(max_len);
     return self.diagnostics.items;

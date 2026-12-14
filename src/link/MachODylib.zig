@@ -16,12 +16,12 @@ install_name: []const u8,
 current_version: u32,
 compatibility_version: u32,
 /// Exported names without Darwin's leading underscore.
-exports: std.StringHashMapUnmanaged(Export) = .empty,
+exports: std.StringHashMapUnmanaged(Export),
 
 /// A public library that a linked one re-exports (CoreFoundation, which
 /// AppKit re-exports), linked in its own right as ld64 and upstream do:
 /// it gets an LC_LOAD_DYLIB only if an import binds to it.
-implicit: bool = false,
+implicit: bool,
 
 pub const Export = packed struct(u8) { weak: bool, tls: bool, _: u6 = 0 };
 
@@ -32,7 +32,7 @@ pub fn parse(arena: Allocator, path: []const u8, file: []const u8) Error!MachODy
     if (bytes.len < @sizeOf(macho.mach_header_64)) return error.InvalidDylib;
     const mh = std.mem.bytesToValue(macho.mach_header_64, bytes[0..@sizeOf(macho.mach_header_64)]);
     if (mh.magic != macho.MH_MAGIC_64 or mh.cputype != macho.CPU_TYPE_ARM64 or mh.filetype != macho.MH_DYLIB) return error.InvalidDylib;
-    var d: MachODylib = .{ .path = path, .install_name = "", .current_version = 0, .compatibility_version = 0 };
+    var d: MachODylib = .{ .path = path, .install_name = "", .current_version = 0, .compatibility_version = 0, .exports = .empty, .implicit = false };
     var trie: []const u8 = &.{};
     var at: usize = @sizeOf(macho.mach_header_64);
     for (0..mh.ncmds) |_| {

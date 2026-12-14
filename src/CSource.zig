@@ -42,7 +42,7 @@ extra_flags: []const []const u8,
 /// The owning module's C arguments (`-I`, `-D`, ...) and options.
 cc_argv: []const []const u8,
 flags: Flags,
-lang: Lang = .c,
+lang: Lang,
 
 /// The languages Clang compiles here, as upstream's `FileExt` classifies
 /// them; assembly only in libunwind.
@@ -197,6 +197,7 @@ pub const Recipe = struct {
 };
 
 /// The compilation-wide settings of the C compiles.
+// ast-grep-ignore: public-struct-field-default -- options bag: the C compile's knobs
 pub const Options = struct {
     /// The compilation's Zig language, whose upstream zig compiles the C
     /// (`toolchain.findZigFor`) with its recipe, and which keys the batch
@@ -266,6 +267,7 @@ pub const Options = struct {
 };
 
 /// The compiles of one build, running while it analyzes.
+// ast-grep-ignore: public-struct-field-default -- job state: filled as the batch runs
 pub const Batch = struct {
     gpa: Allocator,
     io: Io,
@@ -343,6 +345,7 @@ pub const Batch = struct {
         object: bool = false,
     };
 
+    // ast-grep-ignore: public-struct-field-default -- result record: empty for a cache miss
     pub const Result = struct {
         /// In command-line order.
         objects: []const Object,
@@ -1448,6 +1451,7 @@ fn runtimeJobs(arena: Allocator, out: *std.ArrayList(RuntimeJob), rl: RuntimeLib
 }
 
 /// libc's header directories: `-isystem` and `-iframework`, in order.
+// ast-grep-ignore: public-struct-field-default -- result record: no framework dir yet
 pub const LibcDirs = struct {
     includes: []const []const u8,
     frameworks: []const []const u8 = &.{},

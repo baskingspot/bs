@@ -15,13 +15,14 @@ path: []const u8,
 soname: []const u8,
 /// Its defined dynamic symbols, by name: the default version of each, as
 /// an unversioned reference binds to it.
-symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
+symbols: std.StringHashMapUnmanaged(Symbol),
 /// The symbols it references and does not define, whose definitions keep
 /// their libraries needed when it is (`Glibc.dynamicOptions`).
-undefs: []const Undef = &.{},
+undefs: []const Undef,
 
 pub const Undef = struct { name: []const u8, weak: bool };
 
+// ast-grep-ignore: public-struct-field-default -- record: what the input says
 pub const Symbol = struct {
     /// The version the symbol is defined in (`ZLIB_1.2.9`), which an
     /// import names in .gnu.version_r; null for the library's base
@@ -104,7 +105,7 @@ pub fn parse(arena: Allocator, path: []const u8, needed_name: []const u8, bytes:
         at += vd.next;
     }
 
-    var lib: ElfShared = .{ .path = path, .soname = needed_name };
+    var lib: ElfShared = .{ .path = path, .soname = needed_name, .symbols = .empty, .undefs = &.{} };
     for (dynamic) |d| if (d.d_tag == elf.DT_SONAME) {
         lib.soname = str(strtab, d.d_val);
     };

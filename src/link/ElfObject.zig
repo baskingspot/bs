@@ -60,6 +60,7 @@ pub const Export = ElfDynamic.Export;
 /// name it by `key`, which no atom may have.
 pub const Import = ElfDynamic.Import;
 
+// ast-grep-ignore: public-struct-field-default -- accumulator: appended by the reader
 pub const Symbols = struct {
     exports: []const Export = &.{},
     imports: []const Import = &.{},
@@ -591,9 +592,9 @@ test "an object's symbols and relocations" {
     const atoms = [_]Atom{
         .{ .key = start, .name = "_start", .section = .text, .bytes = &.{ 0xe8, 0, 0, 0, 0, 0xb8, 0, 0, 0, 0 }, .targets = &.{ helper, code }, .relocs = &.{
             .init(1, .x86_64_pc32, 0, -4), .init(6, .value32, 1, 0),
-        } },
-        .{ .key = helper, .name = "helper", .section = .text, .bytes = &.{0xc3} },
-        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{ext}, .relocs = &.{.init(0, .x86_64_abs64, 0, 8)} },
+        }, .alignment = .@"1", .zero_fill = 0, .unwind = .none },
+        .{ .key = helper, .name = "helper", .section = .text, .bytes = &.{0xc3}, .alignment = .@"1", .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = ptr, .name = "ptr", .section = .data, .alignment = .@"8", .bytes = &@as([8]u8, @splat(0)), .targets = &.{ext}, .relocs = &.{.init(0, .x86_64_abs64, 0, 8)}, .zero_fill = 0, .unwind = .none },
     };
     const bytes = try emit(gpa, io, &atoms, .{ .entry = null, .values = &.{.{ .key = code, .value = 7 }} }, .{
         .exports = &.{ .{ .key = start, .name = "_start" }, .{ .key = helper, .name = "helper_alias" } },
@@ -668,8 +669,8 @@ test "an object larger than a huge page" {
     const key: SymbolKey = .fromName("big");
     const ext: SymbolKey = .fromName("import.ext");
     const atoms = [_]Atom{
-        .{ .key = key, .name = "big", .section = .rodata, .alignment = .@"16", .bytes = big },
-        .{ .key = .fromName("slots"), .name = "slots", .section = .data, .alignment = .@"8", .bytes = slots, .targets = &.{ext}, .relocs = relocs },
+        .{ .key = key, .name = "big", .section = .rodata, .alignment = .@"16", .bytes = big, .zero_fill = 0, .targets = &.{}, .relocs = &.{}, .unwind = .none },
+        .{ .key = .fromName("slots"), .name = "slots", .section = .data, .alignment = .@"8", .bytes = slots, .targets = &.{ext}, .relocs = relocs, .zero_fill = 0, .unwind = .none },
     };
     const bytes = try emit(gpa, testing.io, &atoms, .{ .entry = null }, .{
         .exports = &.{.{ .key = key, .name = "big" }},

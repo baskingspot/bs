@@ -395,6 +395,7 @@ fn trimTemporary(io: Io, local_cache: Io.Dir, now: Io.Timestamp) void {
     }
 }
 
+// ast-grep-ignore: public-struct-field-default -- counters: maintenance adds to zero
 pub const MaintainResult = struct { scanned: u32, deleted: u32 = 0, bytes: u64, bytes_after: u64 = 0 };
 
 /// Maps `sub_path` read-only, or returns null if it does not exist.
