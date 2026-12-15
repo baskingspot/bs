@@ -12,6 +12,6 @@ jobs:
   ci:
     permissions:
       contents: read
-    uses: baskingspot/gh-actions/.github/workflows/ci.yml@a8c8fd0d7e28ac1ceffd1c0eb4dc642f09756c60 # v0.13.3
+    uses: baskingspot/gh-actions/.github/workflows/ci.yml@1e19a2240c7aa3c466db610fd3b346755fb124d0 # v0.15.0
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
