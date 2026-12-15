@@ -95,3 +95,7 @@ fmt:
 [doc("What CI blocks on: the tests, lint, ziglint, and conformance (behavior and std)")]
 [group("ci")]
 ci: test lint ziglint conformance (conformance "--std")
+
+[doc("What the macOS CI job runs: every test step and both conformance measures, in one job")]
+[group("ci")]
+macos: (test-steps "test-link" "test-run-1" "test-run-2" "test-edit" "test-unit" "test-cache" "test-diag") conformance (conformance "--std")
