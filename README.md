@@ -64,7 +64,7 @@ bs build            # in a project with a build.zig
 
 ## Work on it
 
-`nix develop` provides the toolchain, and `just ci` runs what CI runs. `just` lists the recipes, including `just conformance`, which measures the share of upstream's `test/behavior` that bs passes. In an Amp orb, `.agents/setup` installs the same toolchain without Nix. [`AGENTS.md`](AGENTS.md) has the scope, the architecture decisions, and the working conventions.
+Direnv loads the dev shell, and `just ci` runs what CI runs. `just` lists the recipes, including `just conformance`, which measures the share of upstream's `test/behavior` that bs passes. In an Amp orb, `.agents/setup` installs the same toolchain without Nix. [`AGENTS.md`](AGENTS.md) has the scope, the architecture decisions, and the working conventions.
 
 ## License
 

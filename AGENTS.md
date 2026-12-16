@@ -181,9 +181,11 @@ the oldest.
   satellite for this project), not by inspection alone.
 - The justfile is the command interface: `just test`, `just lint`,
   `just ziglint`, `just conformance`, and `just ci`, which runs what CI
-  blocks on. Outside an orb, `nix develop` provides the toolchain (the flake
-  fetches the same official Zig build as `.agents/setup`; keep the two in
-  step). Run `just fmt` before you commit.
+  blocks on. Outside an orb, direnv loads the dev shell from `.envrc`, which
+  provides the toolchain (the flake fetches the same official Zig build as
+  `.agents/setup`; keep the two in step). The shell is already in it, so run
+  commands directly. For another directory's dev shell, use
+  `direnv exec <dir> <command>`. Run `just fmt` before you commit.
 
 ## House conventions
 
