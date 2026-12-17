@@ -262,6 +262,31 @@ test "backend guards read the builtin namespace through aliases, never its spell
     try testing.expectEqualSlices(u8, initial, restored);
 }
 
+test "platform guards follow a redirected import even when a user namespace has the same field" {
+    const tests = @import("tests.zig");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const builtin = info;
+        \\export fn answer() u8 {
+        \\    if (builtin.link_libc) { return 17; }
+        \\    if (.x86_64 != builtin.target.cpu.arch or builtin.os.tag != .linux) return bad();
+        \\    if (!builtin.cpu.arch.isX86() or builtin.target.os.tag.isDarwin()) return bad();
+        \\    return if (@import("builtin").mode == .debug) 42 else bad();
+        \\}
+        \\fn bad() u8 { return 256; }
+    ;
+    const direct = "const info = @import(\"builtin\");\n" ++ body;
+    const redirected = "const info = other; const other = @import(\"builtin\");\n" ++ body;
+    const shadow = "const info = struct { pub const link_libc = true; };\n" ++ body;
+    for ([_][:0]const u8{ direct, redirected, shadow, direct }, [_]u8{ 42, 42, 17, 42 }, [_]usize{ 0, 1, 0, 0 }) |source, expected, reused| {
+        const image = try s.compile(source, "answer");
+        defer gpa.free(image);
+        try testing.expectEqual(reused, s.committed.?.reused);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+    }
+}
+
 test "reused nested calls track a sibling, a redirect and edits after the old files are released" {
     var s = Session.init(gpa);
     defer s.deinit();

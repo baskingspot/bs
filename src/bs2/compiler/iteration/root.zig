@@ -111,13 +111,14 @@ pub fn simpleIf(tree: Ast, node: Node, while_body: bool) bool {
     const branch = tree.ifSimple(node);
     if (branch.payload_token != null) return false;
     var buf: [2]Node = undefined;
-    if (tree.blockStatements(&buf, branch.ast.then_expr)) |stmts| {
-        return stmts.len == 1 and (assignment(tree, stmts[0]) or (while_body and loopControl(tree, stmts[0])));
-    }
-    return switch (tree.nodeTag(branch.ast.then_expr)) {
+    const action = if (tree.blockStatements(&buf, branch.ast.then_expr)) |stmts| blk: {
+        if (stmts.len != 1) return false;
+        break :blk stmts[0];
+    } else branch.ast.then_expr;
+    return switch (tree.nodeTag(action)) {
         .@"return", .unreachable_literal => true,
-        .@"break", .@"continue" => while_body and loopControl(tree, branch.ast.then_expr),
-        else => assignment(tree, branch.ast.then_expr),
+        .@"break", .@"continue" => while_body and loopControl(tree, action),
+        else => assignment(tree, action),
     };
 }
 

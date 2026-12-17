@@ -156,9 +156,13 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("elf_relocatable", relocatable);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
-    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "generic", "names", "local_namespace", "backend" }) |name| {
+    const names = domains.add("compiler/names");
+    names.addImport(frontend.name, frontend.module);
+    bs2.addImport("names", names);
+    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "generic", "local_namespace", "backend" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport(frontend.name, frontend.module);
+        if (comptime std.mem.eql(u8, name, "backend")) module.addImport("names", names);
         bs2.addImport(name, module);
     }
     const ir = domains.add("compiler/ir");

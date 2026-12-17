@@ -462,6 +462,7 @@ fn observe(s: *Sema, target: names.Path, order: u32, expr: ?Ast.Node.Index) !Obs
 }
 
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
+    if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
     var fields: [names.max_fields][]const u8 = undefined;
     var target = try names.read(&s.file.program.zir, i.toRef(), null, &fields);
     target.fields = try s.arena.dupe([]const u8, target.fields);
@@ -499,7 +500,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
     const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
         .decl_val => return s.rootLocal(i),
         .field_ptr_load => return s.fieldLocal(i, depth),
-        .call, .field_call => return s.lowerCall(i, depth),
+        .call, .field_call => {
+            if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
+            return s.lowerCall(i, depth);
+        },
         .elem_ptr_load, .slice_start, .slice_end => return s.lowerSubscript(i, depth),
         .struct_init, .array_init, .struct_init_empty => return s.aggregateInit(i, depth),
         .block => return s.conditionalValue(i, depth, arg_type),
@@ -977,6 +981,19 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     return s.merge(edge.runtime, yes, no, .byte);
 }
 
+fn platformCondition(s: *Sema, i: Inst.Index) !?bool {
+    const p = &s.file.program;
+    const comparison = backend.read(&p.zir, i) orelse return null;
+    switch (comparison.namespace) {
+        .import => |path| if (!std.mem.eql(u8, path, "builtin")) return null,
+        .decl => |name| {
+            if (!p.isBuiltin(name)) return null;
+            try s.reads.append(s.arena, .{ .owner = "", .name = name, .fact = .builtin });
+        },
+    }
+    return comparison.resolve(.builtin);
+}
+
 // Seal the current block. The false edge follows the entire true subtree.
 fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -1047,16 +1064,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
         .cmp_gte => .gte,
         else => return error.UnsupportedCondition,
     };
-    if (backend.read(&p.zir, cmp)) |comparison| {
-        const builtin = switch (comparison.namespace) {
-            .import_path => |path| std.mem.eql(u8, path, "builtin"),
-            .declaration => |name| p.isBuiltin(name),
-        };
-        if (try comparison.resolve(if (builtin) .builtin else .other)) |yes| {
-            if (comparison.namespace == .declaration) try s.reads.append(s.arena, .{ .owner = "", .name = comparison.namespace.declaration, .fact = .builtin });
-            return .{ .known = yes };
-        }
-    }
+    if (try s.platformCondition(cmp)) |yes| return .{ .known = yes };
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
     const left = try s.infer(bin.lhs, depth + 1, null);
     const right = try s.infer(bin.rhs, depth + 1, null);
