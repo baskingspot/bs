@@ -1504,12 +1504,14 @@ const Loader = struct {
         return true;
     }
 
-    /// Called with `mutex` held.
     const Step = enum { probe, lower };
 
+    /// Claim and release run under the mutex. The probe or lowering
+    /// between them can finish in any order, even after another job fails.
     fn take(l: *Loader, role: Role) ?struct { *Job, Step } {
         if (l.failure != null) return null;
         if ((role == .main or l.main_lowering) and l.probe_head < l.probe.items.len) {
+            l.active += 1;
             l.probe_head += 1;
             return .{ l.probe.items[l.probe_head - 1], .probe };
         }
@@ -1518,7 +1520,14 @@ const Loader = struct {
         for (l.lower.items, 0..) |job, i| {
             if (size(job) > size(l.lower.items[max])) max = i;
         }
+        l.active += 1;
+        if (role == .main) l.main_lowering = true;
         return .{ l.lower.swapRemove(max), .lower };
+    }
+
+    fn release(l: *Loader, role: Role) void {
+        l.active -= 1;
+        if (role == .main) l.main_lowering = false;
     }
 
     fn work(l: *Loader, role: Role) void {
@@ -1533,14 +1542,11 @@ const Loader = struct {
         while (true) {
             if (l.take(role)) |taken| {
                 const job, const step = taken;
-                l.active += 1;
-                if (role == .main and step == .lower) l.main_lowering = true;
                 l.mutex.unlock(io);
                 const result = l.run(job, step, &arena, &buf);
                 _ = arena.reset(.retain_capacity);
                 l.mutex.lockUncancelable(io);
-                l.active -= 1;
-                if (role == .main) l.main_lowering = false;
+                l.release(role);
                 l.finishJob(job, result) catch |err| {
                     if (l.failure == null) l.failure = err;
                 };
@@ -2242,6 +2248,47 @@ pub fn printStats(fe: *const Frontend) void {
         s.files,                   s.stat_hits,   s.content_hits, s.lowered,
         s.guessed,                 s.threads,
     });
+}
+
+test "loader: helpers probe only while main lowers, failure drains active jobs" {
+    // Two misses followed by speculative imports discovered while lowering.
+    // Try both completion orders, with and without a failed first completion.
+    for ([_]Loader.Role{ .main, .helper }) |first| for ([_]bool{ false, true }) |fail| {
+        var l: Loader = .{ .fe = undefined, .max_helpers = 1, .start_ns = 0 };
+        defer l.probe.deinit(testing.allocator);
+        defer l.lower.deinit(testing.allocator);
+        var jobs: [4]Job = @splat(.{ .file = undefined });
+        try l.probe.appendSlice(testing.allocator, &.{ &jobs[0], &jobs[1] });
+        for (jobs[0..2], 0..) |*job, i| {
+            try testing.expect(l.take(.helper) == null);
+            const probe, const step = l.take(.main).?;
+            try testing.expect(probe == job and step == .probe);
+            l.release(.main);
+            var stat: Io.File.Stat = undefined;
+            stat.size = i + 1;
+            job.stat = stat;
+        }
+        try l.lower.appendSlice(testing.allocator, &.{ &jobs[0], &jobs[1] });
+        const big, const step = l.take(.main).?;
+        try testing.expect(big == &jobs[1] and step == .lower);
+        try l.probe.appendSlice(testing.allocator, &.{ &jobs[2], &jobs[3] });
+        const import, const kind = l.take(.helper).?;
+        try testing.expect(import == &jobs[2] and kind == .probe);
+        l.release(first);
+        if (fail) l.failure = error.OutOfMemory;
+        try testing.expect(!l.done());
+        l.release(if (first == .main) .helper else .main);
+        try testing.expectEqual(fail, l.done());
+        if (!fail) {
+            try testing.expect(l.take(.helper).?[0] == &jobs[0]);
+            try testing.expect(l.take(.main).?[0] == &jobs[3]);
+            l.release(.helper);
+            try testing.expect(!l.done());
+            l.release(.main);
+        }
+        try testing.expect(l.done());
+        try testing.expect(l.take(.helper) == null and l.take(.main) == null);
+    };
 }
 
 test "loads a file and its imports" {

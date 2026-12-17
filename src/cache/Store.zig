@@ -43,6 +43,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -822,6 +823,51 @@ fn maintainIfDue(store: *const Store, gpa: Allocator, io: Io, new_bytes: u64) vo
 }
 
 const CandidateKind = union(enum) { pack, donor, zir: Language };
+const Candidate = struct { name: []const u8, size: u64, mtime: Io.Timestamp, order: i64, live: ?*const PackFile, kind: CandidateKind = .pack };
+
+const Eviction = struct {
+    expired: []Candidate,
+    kept: []Candidate,
+    excess: u64,
+    cursor: usize = 0,
+
+    /// Partition out expired files before testing the limit. Only under
+    /// pressure do we sort and aim for three quarters of the budget.
+    fn init(files: []Candidate, options: MaintainOptions) Eviction {
+        var expired: usize = 0;
+        var total: u64 = 0;
+        for (files) |*c| {
+            if (options.trim and c.mtime.durationTo(options.now).toNanoseconds() > max_unused_ns) {
+                std.mem.swap(Candidate, c, &files[expired]);
+                expired += 1;
+            } else total += c.size;
+        }
+        const kept = files[expired..];
+        var excess: u64 = 0;
+        if (total > options.max_bytes) {
+            std.mem.sortUnstable(Candidate, kept, {}, older);
+            excess = total - (options.max_bytes - options.max_bytes / 4);
+        }
+        return .{ .expired = files[0..expired], .kept = kept, .excess = excess };
+    }
+
+    fn older(_: void, a: Candidate, b: Candidate) bool {
+        return a.mtime.compare(.lt, b.mtime) or (a.mtime.compare(.eq, b.mtime) and a.order < b.order);
+    }
+
+    fn next(e: *Eviction) ?*Candidate {
+        if (e.excess == 0 or e.cursor == e.kept.len) return null;
+        defer e.cursor += 1;
+        return &e.kept[e.cursor];
+    }
+
+    /// Failed deletions still count against the limit and can be merged.
+    fn removed(e: *Eviction, c: *Candidate) void {
+        e.excess -|= c.size;
+        c.live = null;
+    }
+};
+
 /// The global cache's ZIR directories, one per language (`cache.zirDir`).
 const ZirDirs = [@typeInfo(Language).@"enum".field_names.len]?Io.Dir;
 
@@ -875,7 +921,6 @@ pub fn maintain(gpa: Allocator, io: Io, dir: Io.Dir, options: MaintainOptions) !
     }
     // Every pack, readable (`live`) or not (`OtherPack`), as candidates
     // for deletion.
-    const Candidate = struct { name: []const u8, size: u64, mtime: Io.Timestamp, order: i64, live: ?*const PackFile, kind: CandidateKind = .pack };
     var candidates: std.ArrayList(Candidate) = .empty;
     defer candidates.deinit(gpa);
     var live: std.ArrayList(*const PackFile) = .empty;
@@ -941,104 +986,191 @@ pub fn maintain(gpa: Allocator, io: Io, dir: Io.Dir, options: MaintainOptions) !
             });
         }
     }
-    var total: u64 = 0;
-    var n_kept: usize = 0;
-    for (candidates.items) |c| {
-        if (options.trim and c.mtime.durationTo(options.now).toNanoseconds() > max_unused_ns) {
-            deleteCandidate(io, dir, donors, &zirs, c.kind, c.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
-            result.deleted += 1;
-            continue;
-        }
-        candidates.items[n_kept] = c;
-        n_kept += 1;
-        total += c.size;
+    var eviction: Eviction = .init(candidates.items, options);
+    for (eviction.expired) |c| {
+        deleteCandidate(io, dir, donors, &zirs, c.kind, c.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+        result.deleted += 1;
     }
-    candidates.shrinkRetainingCapacity(n_kept);
     if (options.trim) try dir.writeFile(io, .{ .sub_path = "trim", .data = "" });
 
-    if (total > options.max_bytes) {
-        // Least recently used first. The space of a pack that a
-        // compilation directory links stays in use until that directory
-        // drops it (`cache.maintainCompilations`).
-        std.mem.sortUnstable(Candidate, candidates.items, {}, struct {
-            fn older(_: void, a: Candidate, b: Candidate) bool {
-                return a.mtime.compare(.lt, b.mtime) or (a.mtime.compare(.eq, b.mtime) and a.order < b.order);
-            }
-        }.older);
-        const target = options.max_bytes - options.max_bytes / 4;
-        for (candidates.items) |*c| {
-            if (total <= target) break;
-            deleteCandidate(io, dir, donors, &zirs, c.kind, c.name) catch continue;
-            total -= c.size;
-            result.evicted += 1;
-            c.live = null;
-        }
+    // A compilation directory's links keep occupying space until that
+    // directory drops them (`cache.maintainCompilations`).
+    while (eviction.next()) |c| {
+        deleteCandidate(io, dir, donors, &zirs, c.kind, c.name) catch continue;
+        eviction.removed(c);
+        result.evicted += 1;
     }
     // Newest first, as `packs` is.
     for (packs) |*p| {
-        for (candidates.items) |c| if (c.live == p) {
+        for (eviction.kept) |c| if (c.live == p) {
             try live.append(gpa, p);
             break;
         };
     }
-    if (live.items.len <= max_packs) return result;
-
-    // Merge the smallest packs, down to half the limit, so that large
-    // packs are rarely rewritten: a rewrite costs their size again, and
-    // while a compilation directory still links the old pack, as much
-    // disk. The merged pack takes the place in lookup order of the newest
-    // of them, so an entry is dropped where a pack left out of the merge
-    // and newer than the entry's own holds the same key: lookups still
-    // find the newest copy of every key.
-    const n_merge = live.items.len - max_packs / 2 + 1;
-    const merge = try gpa.alloc(bool, live.items.len);
-    defer gpa.free(merge);
-    @memset(merge, false);
-    {
-        const by_size = try gpa.alloc(u32, live.items.len);
-        defer gpa.free(by_size);
-        for (by_size, 0..) |*s, i| s.* = @intCast(i);
-        std.mem.sortUnstable(u32, by_size, live.items, struct {
-            fn smaller(ps: []const *const PackFile, a: u32, b: u32) bool {
-                return ps[a].size < ps[b].size or (ps[a].size == ps[b].size and a < b);
-            }
-        }.smaller);
-        for (by_size[0..n_merge]) |i| merge[i] = true;
-    }
-    var size: u64 = 0;
-    var count: usize = 0;
-    var created: i64 = std.math.maxInt(i64);
-    var order: i64 = std.math.minInt(i64);
-    var mtime: Io.Timestamp = .zero;
-    for (live.items, merge) |p, m| if (m) {
-        size += p.size;
-        count += p.keys.len;
-        created = @min(created, p.created);
-        order = @max(order, p.order);
-        if (p.mtime.compare(.gt, mtime)) mtime = p.mtime;
-    };
-    var merged: Batch = .{
-        .bytes = try .initCapacity(gpa, @intCast(size)),
-        .index = try .initCapacity(gpa, count),
-    };
+    const plan = try planMerge(gpa, live.items) orelse return result;
+    defer gpa.free(plan.selected);
+    var merged: Batch = .{};
     defer merged.deinit(gpa);
-    // Newest first, as `live` is.
-    for (live.items, merge, 0..) |p, m, pi| if (m) {
-        keys: for (p.keys, 0..) |k, i| {
-            for (live.items[0..pi], merge[0..pi]) |q, qm| {
-                if (!qm and q.find(k) != null) continue :keys;
-            }
-            try merged.putRaw(gpa, k, p.entryBytes(i));
+    merged.bytes = try .initCapacity(gpa, @intCast(plan.size));
+    merged.index = try .initCapacity(gpa, plan.entries);
+    // `writePack` keeps the first copy of a key: the newest pack's.
+    for (live.items, plan.selected, 0..) |p, selected, pi| if (selected) {
+        for (p.keys, 0..) |k, i| {
+            if (!plan.shadowed(live.items, pi, k)) try merged.putRaw(gpa, k, p.entryBytes(i));
         }
     };
-    // `writePack` keeps the first copy of a key: the newest pack's.
-    const name = try writePack(gpa, io, dir, &.{&merged}, created, order, null);
-    // The merged pack was last used when the most recently used of its
-    // parts was.
-    try dir.setTimestamps(io, &name, .{ .modify_timestamp = .{ .new = mtime } });
-    for (live.items, merge) |p, m| if (m) dir.deleteFile(io, &p.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
-    result.merged = @intCast(n_merge);
+    const name = try writePack(gpa, io, dir, &.{&merged}, plan.created, plan.order, null);
+    try dir.setTimestamps(io, &name, .{ .modify_timestamp = .{ .new = plan.mtime } });
+    for (live.items, plan.selected) |p, selected| if (selected) dir.deleteFile(io, &p.name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
+    result.merged = plan.count;
     return result;
+}
+
+const Merge = struct {
+    selected: []bool,
+    count: u32,
+    size: u64 = 0,
+    entries: usize = 0,
+    created: i64 = std.math.maxInt(i64),
+    order: i64 = std.math.minInt(i64),
+    mtime: Io.Timestamp = .zero,
+
+    /// The result takes the newest input's position. Don't promote an
+    /// older copy over a newer one in a pack left out of the merge.
+    fn shadowed(plan: Merge, live: []const *const PackFile, i: usize, key: Key) bool {
+        for (live[0..i], plan.selected[0..i]) |p, selected| {
+            if (!selected and p.find(key) != null) return true;
+        }
+        return false;
+    }
+};
+
+/// Merge the smallest packs down to half the limit so that large packs
+/// are rarely rewritten. `live` is in lookup order, newest first.
+fn planMerge(gpa: Allocator, live: []const *const PackFile) !?Merge {
+    if (live.len <= max_packs) return null;
+    const by_size = try gpa.alloc(u32, live.len);
+    defer gpa.free(by_size);
+    for (by_size, 0..) |*s, i| s.* = @intCast(i);
+    std.mem.sortUnstable(u32, by_size, live, struct {
+        fn smaller(ps: []const *const PackFile, a: u32, b: u32) bool {
+            return ps[a].size < ps[b].size or (ps[a].size == ps[b].size and a < b);
+        }
+    }.smaller);
+    var plan: Merge = .{ .selected = try gpa.alloc(bool, live.len), .count = @intCast(live.len - max_packs / 2 + 1) };
+    @memset(plan.selected, false);
+    for (by_size[0..plan.count]) |i| {
+        plan.selected[i] = true;
+        const p = live[i];
+        plan.size += p.size;
+        plan.entries += p.keys.len;
+        plan.created = @min(plan.created, p.created);
+        plan.order = @max(plan.order, p.order);
+        if (p.mtime.compare(.gt, plan.mtime)) plan.mtime = p.mtime;
+    }
+    return plan;
+}
+
+test "eviction matches repeatedly taking the oldest remaining file" {
+    var rng: std.Random.DefaultPrng = .init(0xe71c7);
+    const rand = rng.random();
+    for (0..512) |trial| {
+        errdefer print("eviction trial {d}\n", .{trial});
+        const trim = rand.boolean();
+        var files: [32]Candidate = undefined;
+        var packs: [files.len]PackFile = undefined;
+        var times: [files.len]i64 = undefined;
+        var pending: [files.len]bool = @splat(false);
+        var total: u64 = 0;
+        const n = trial % (files.len + 1);
+        for (0..n) |i| {
+            // The cutoff is 10; ties go to the lowest order (the index).
+            times[i] = rand.intRangeAtMost(i64, 8, 13);
+            files[i] = .{ .name = "", .size = rand.int(u4), .mtime = .fromNanoseconds(times[i]), .order = @intCast(i), .live = &packs[i] };
+            pending[i] = !trim or times[i] >= 10;
+            if (pending[i]) total += files[i].size;
+        }
+        const limit = if (trial % 4 == 0) total else rand.intRangeAtMost(u64, 0, total + 1);
+        const target = if (total > limit) (3 * limit + 3) / 4 else total;
+        var eviction: Eviction = .init(files[0..n], .{ .trim = trim, .now = .fromNanoseconds(max_unused_ns + 10), .max_bytes = limit });
+        try testing.expectEqual(std.mem.countScalar(bool, pending[0..n], false), eviction.expired.len);
+        for (eviction.expired) |c| try testing.expect(!pending[@intCast(c.order)]);
+        while (total > target) {
+            var oldest: ?usize = null;
+            for (0..n) |i| {
+                if (pending[i] and (oldest == null or times[i] < times[oldest.?])) oldest = i;
+            }
+            const i = oldest orelse break;
+            pending[i] = false;
+            const c = eviction.next() orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(@as(i64, @intCast(i)), c.order);
+            try testing.expect(c.live == &packs[i]);
+            if (rand.int(u2) == 0) continue; // deletion failed
+            total -= c.size;
+            eviction.removed(c);
+            try testing.expect(c.live == null);
+        }
+        try testing.expect(eviction.next() == null);
+    }
+}
+
+test "merging matches keeping the largest packs and the first writer in lookup order" {
+    var rng: std.Random.DefaultPrng = .init(0x51a11);
+    const rand = rng.random();
+    // One key per pack, all in fanout bucket zero.
+    var fanout: [fanout_len]u32 = @splat(1);
+    fanout[0] = 0;
+    for (0..256) |trial| {
+        errdefer print("merge trial {d}\n", .{trial});
+        var packs: [2 * max_packs]PackFile = undefined;
+        var keys: [packs.len]Key = undefined;
+        var live: [packs.len]*const PackFile = undefined;
+        const n = trial % (packs.len + 1);
+        for (0..n) |i| {
+            keys[i] = rand.int(u3);
+            packs[i].keys = keys[i..][0..1];
+            packs[i].fanout = &fanout;
+            packs[i].order = @intCast(n - i);
+            packs[i].size = 100 + @as(u64, rand.int(u3));
+            packs[i].created = rand.int(u6);
+            packs[i].mtime = .fromNanoseconds(rand.int(u6));
+            live[i] = &packs[i];
+        }
+        const result = try planMerge(testing.allocator, live[0..n]);
+        defer if (result) |plan| testing.allocator.free(plan.selected);
+        try testing.expectEqual(n > max_packs, result != null);
+        const plan = result orelse continue;
+        var keep: [packs.len]bool = @splat(false);
+        for (1..max_packs / 2) |_| {
+            var largest: ?usize = null;
+            for (0..n) |i| {
+                if (!keep[i] and (largest == null or packs[i].size >= packs[largest.?].size)) largest = i;
+            }
+            keep[largest.?] = true;
+        }
+        try testing.expectEqual(max_packs / 2, n - plan.count + 1);
+        var newest: [8]?usize = @splat(null);
+        var merged: [8]?usize = @splat(null);
+        var created: i64 = std.math.maxInt(i64);
+        var used: i96 = 0;
+        for (0..n) |i| {
+            try testing.expectEqual(!keep[i], plan.selected[i]);
+            const k: usize = @intCast(keys[i]);
+            if (newest[k] == null) newest[k] = i;
+            if (keep[i]) continue;
+            created = @min(created, packs[i].created);
+            used = @max(used, packs[i].mtime.toNanoseconds());
+            if (merged[k] == null and !plan.shadowed(live[0..n], i, k)) merged[k] = i;
+        }
+        // A key belongs in the result exactly when its newest copy was selected.
+        for (newest, merged) |owner, actual| {
+            try testing.expectEqual(if (owner != null and keep[owner.?]) null else owner, actual);
+        }
+        try testing.expectEqual(created, plan.created);
+        try testing.expectEqual(used, plan.mtime.toNanoseconds());
+        const first = std.mem.findScalar(bool, keep[0..n], false).?;
+        try testing.expectEqual(packs[first].order, plan.order);
+    }
 }
 
 fn countPacks(io: Io, dir: Io.Dir) !usize {
@@ -1167,6 +1299,7 @@ test "merges leave large packs alone, and the size limit evicts the least recent
     const big_payload = try gpa.alloc(u8, 64 << 10);
     defer gpa.free(big_payload);
     @memset(big_payload, 'b');
+    const start = Io.Clock.real.now(io);
     // Key 5 in the oldest pack, then again in a large one; then small packs
     // until a commit merges. The merge takes the smallest, which include
     // the oldest pack and are newer than the large one as a group, so the
@@ -1183,9 +1316,9 @@ test "merges leave large packs alone, and the size limit evicts the least recent
         }
         // The oldest pack is the smallest.
         _ = try batch.put(gpa, 100 + i, .{ .src_hash = 0, .result_hash = i, .payload = if (i == 0) "" else big_payload[0..256] });
+        // `write` takes the pack's lookup order from the open time.
+        store.opened = start.addDuration(.fromNanoseconds(@intCast(i)));
         _ = try store.commit(gpa, io, (&batch)[0..1], null);
-        // Distinct `order`s.
-        try io.sleep(.fromMilliseconds(2), .awake);
     }
     var store_dir = try tmp.dir.openDir(io, "bs/store", .{ .iterate = true });
     defer store_dir.close(io);

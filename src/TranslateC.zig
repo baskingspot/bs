@@ -236,36 +236,26 @@ fn serve(init: std.process.Init, req: *const Request) !void {
         .link_libunwind = false,
         .pie = false,
     } });
-    while (true) {
-        const hdr = server.receiveMessage() catch |err| switch (err) {
-            error.EndOfStream => std.process.exit(0),
-            else => |e| return e,
-        };
-        switch (hdr.tag) {
-            .exit => std.process.exit(0),
-            .update => {
-                try server.in.discardAll(hdr.bytes_len);
-                if (req.unsupported) |msg| {
-                    try main.serveUnsupported(&server, init.gpa, msg);
-                    continue;
-                }
-                const r = try translate(init, req);
-                const prefixed = try main.prefixInputs(arena, io, r.inputs, .{
-                    .zig_lib_dir = req.zig_lib.path,
-                    .trusted_lib = req.zig_lib.trusted,
-                    .cache_dirs = req.cache_dirs,
-                    .build_root = req.build_root,
-                });
-                if (prefixed.len != 0) try server.serveStringMessage(.file_system_inputs, prefixed);
-                if (r.errors) |body| {
-                    try server.serveStringMessage(.error_bundle, body);
-                } else {
-                    try server.serveEmitDigest(&r.digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
-                }
-            },
-            else => main.fatal("unrecognized message from client: 0x{x}", .{@backingInt(hdr.tag)}),
+    while (try main.nextUpdate(&server)) {
+        if (req.unsupported) |msg| {
+            try main.serveUnsupported(&server, init.gpa, msg);
+            continue;
+        }
+        const r = try translate(init, req);
+        const prefixed = try main.prefixInputs(arena, io, r.inputs, .{
+            .zig_lib_dir = req.zig_lib.path,
+            .trusted_lib = req.zig_lib.trusted,
+            .cache_dirs = req.cache_dirs,
+            .build_root = req.build_root,
+        });
+        if (prefixed.len != 0) try server.serveStringMessage(.file_system_inputs, prefixed);
+        if (r.errors) |body| {
+            try server.serveStringMessage(.error_bundle, body);
+        } else {
+            try server.serveEmitDigest(&r.digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
         }
     }
+    std.process.exit(0);
 }
 
 const Result = struct {
@@ -476,10 +466,8 @@ fn ensureBinary(init: std.process.Init, lib: []const u8, lang: language.Language
     const use = cache.useTool(io, dir) catch null;
     errdefer if (use) |f| f.close(io);
     if (trusted and BuildRunner.toolUnchanged(io, exe, stamp)) if (readHash(io, hash_path)) |h| return .{ exe, h, use };
-    // In ReleaseSafe, as the build runner: std's ReleaseSafe paths, so the
-    // allocator records no stack trace per allocation, which took more
-    // than half of a Debug build's time translating a header. `-O` sets
-    // the modules that follow it.
+    // Use the build runner's mode for both modules. `-O` applies to the
+    // module that follows it.
     const compile_args: []const []const u8 = &.{
         "bs",
         "build-exe",
@@ -491,11 +479,11 @@ fn ensureBinary(init: std.process.Init, lib: []const u8, lang: language.Language
         global,
         "--global-cache-dir",
         global,
-        "-OReleaseSafe",
+        BuildRunner.tool_mode,
         "--dep",
         "aro",
         try arena.print("-Mroot={s}/compiler/translate-c/main.zig", .{lib}),
-        "-OReleaseSafe",
+        BuildRunner.tool_mode,
         try arena.print("-Maro={s}/compiler/aro/aro.zig", .{lib}),
     };
     const root = try arena.print("{s}/compiler/translate-c/main.zig", .{lib});

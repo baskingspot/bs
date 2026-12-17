@@ -3708,6 +3708,17 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
     defer gpa.free(written_dsym);
     try testing.expectEqualSlices(u8, one.dsym, written_dsym);
 
+    // Index the executable once for the per-function checks. For repeated
+    // names like "helper", STABS records the first address only.
+    var addresses: std.StringHashMapUnmanaged(u64) = .empty;
+    const symtab = testMachOCommand(macho.symtab_command, one.exe, .SYMTAB).?;
+    for (std.mem.bytesAsSlice(macho.nlist_64, one.exe[symtab.symoff..][0 .. symtab.nsyms * @sizeOf(macho.nlist_64)])) |sym| {
+        const name = std.mem.sliceTo(one.exe[symtab.stroff + sym.n_strx ..], 0);
+        if (!std.mem.startsWith(u8, name, "_")) continue;
+        const gop = try addresses.getOrPut(arena, name[1..]);
+        if (!gop.found_existing) gop.value_ptr.* = sym.n_value;
+    }
+
     // With `stabs`, as Zig 0.16's std.debug reads them: N_SOs with the
     // directory and unit, an N_OSO naming the dSYM by absolute path, then
     // each function's N_BNSYM, N_FUN (name,
@@ -3753,6 +3764,8 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
             try testing.expectEqual(syms[at].n_value, fun.n_value);
             const name = std.mem.sliceTo(exe[st.stroff + fun.n_strx ..], 0);
             try testing.expectEqual(fun.n_value, in_dsym.get(name).?);
+            try testing.expectStringStartsWith(name, "_");
+            try testing.expectEqual(addresses.get(name[1..]).?, fun.n_value);
             try testing.expect(syms[at + 2].n_value > 0);
             try funcs.put(arena, name, fun.n_value);
         }
@@ -3760,8 +3773,8 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
         try testing.expectEqual(funcs.count(), in_dsym.count());
         // main, the f's (one of the duplicate's), and "helper".
         try testing.expectEqual(1 + n + 1, funcs.count());
-        try testing.expectEqual(testMachOSymbol(one.exe, "helper").?, funcs.get("_helper").?);
-        try testing.expectEqual(testMachOSymbol(one.exe, "f17").?, funcs.get("_f17").?);
+        try testing.expect(funcs.contains("_helper"));
+        try testing.expect(funcs.contains("_f17"));
     }
 
     const path = try arena.print(".zig-cache/tmp/{s}/prog", .{tmp.sub_path});
@@ -3778,9 +3791,10 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
     const di_gpa = std.debug.getDebugInfoAllocator();
     var mf = try std.debug.MachOFile.load(di_gpa, io, path, .aarch64);
     defer mf.deinit(di_gpa);
-    for ([_]usize{ 0, 9, 997, 2047, 2048, 3001, dup, n - 1 }) |index| {
+    const samples = [_]usize{ 0, 9, 997, Dwarf.chunk_len - 1, Dwarf.chunk_len, 3001, dup, n - 1 };
+    for (samples) |index| {
         const name = try arena.print("f{d}", .{index});
-        const addr = testMachOSymbol(one.exe, name).?;
+        const addr = addresses.get(name).?;
         const body = addr + if (naked(index)) 0 else @as(u64, 8);
         const dwarf, const vaddr = try mf.getDwarfForAddress(di_gpa, io, body);
         try testing.expectEqual(body, vaddr);
@@ -3802,9 +3816,9 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
     const info = testMachOSection(one.dsym, "__debug_info").?;
     const aranges_sect = testMachOSection(one.dsym, "__debug_aranges").?;
     const aranges = one.dsym[aranges_sect.offset..][0..aranges_sect.size];
-    for ([_]usize{ 0, 9, 997, 2047, 2048, 3001, dup, n - 1 }) |index| {
+    for (samples) |index| {
         const name = try arena.print("f{d}", .{index});
-        const addr = testMachOSymbol(one.exe, name).?;
+        const addr = addresses.get(name).?;
         var at: usize = 0;
         const unit_name = while (at < aranges.len) {
             const set = aranges[at..][0 .. std.mem.readInt(u32, aranges[at..][0..4], .little) + 4];
@@ -3825,26 +3839,26 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
     // Each function's code has its frame's encoding, and code without
     // debug info none, looked up as std.debug's unwinder does.
     const frame: u32 = 0x0400_0000;
-    const main_addr = testMachOSymbol(one.exe, "main").?;
-    const except_addr = testMachOSymbol(one.exe, "except").?;
+    const main_addr = addresses.get("main").?;
+    const except_addr = addresses.get("except").?;
     {
         // One personality: its pointer slot.
         const sect = testMachOSection(one.exe, "__unwind_info").?;
         const header = std.mem.bytesToValue(macho.unwind_info_section_header, one.exe[sect.offset..][0..@sizeOf(macho.unwind_info_section_header)]);
         try testing.expectEqual(1, header.personalityArrayCount);
         const slot = std.mem.readInt(u32, one.exe[sect.offset + header.personalityArraySectionOffset ..][0..4], .little);
-        try testing.expectEqual(testMachOSymbol(one.exe, "pers_slot").?, base_address + @as(u64, slot));
+        try testing.expectEqual(addresses.get("pers_slot").?, base_address + @as(u64, slot));
     }
     try testing.expectEqual(0, testUnwindEncoding(one.exe, main_addr + 4).?);
     for (0..n) |index| {
-        const name = try arena.print("f{d}", .{index});
-        const addr = testMachOSymbol(one.exe, name).?;
+        const atom = atoms.items[debug.items[index + @intFromBool(index > dup)].atom];
+        const addr = addresses.get(atom.name).?;
         const expected: u32 = if (naked(index)) 0 else frame;
         try testing.expectEqual(expected, testUnwindEncoding(one.exe, addr).?);
         try testing.expectEqual(expected, testUnwindEncoding(one.exe, addr + if (naked(index)) 4 else @as(u64, 8)).?);
         if (index % 7 == 0) {
             // The helper after it, which starts at the next 4-byte boundary.
-            const helper = addr + atoms.items[debug.items[index + @intFromBool(index > dup)].atom].bytes.len;
+            const helper = addr + atom.bytes.len;
             if (index % 14 == 0) {
                 const fde: u32 = @intCast(eh_lead + index / 14 * 16);
                 try testing.expectEqual(unwind_mode_dwarf | fde, testUnwindEncoding(one.exe, helper).?);
@@ -3921,34 +3935,10 @@ fn testMachOSymbol(bytes: []const u8, name: []const u8) ?u64 {
     return null;
 }
 
-/// The compact unwind encoding of the code at `addr`, found the way
-/// std.debug.SelfInfo's Mach-O unwinder finds it (0: no unwind info), or
-/// null if the index says there is none.
-fn testUnwindEncoding(bytes: []const u8, addr: u64) ?u32 {
-    const sect = testMachOSection(bytes, "__unwind_info").?;
-    const info = bytes[sect.offset..][0..sect.size];
-    const header = std.mem.bytesToValue(macho.unwind_info_section_header, info[0..@sizeOf(macho.unwind_info_section_header)]);
-    const indices = std.mem.bytesAsSlice(macho.unwind_info_section_header_index_entry, info[header.indexSectionOffset..][0 .. header.indexCount * @sizeOf(macho.unwind_info_section_header_index_entry)]);
-    const pc = addr - base_address;
+/// Both levels of the unwind index use the last entry starting at or before pc.
+fn testUnwindIndex(entries: anytype, pc: u64) usize {
     var left: usize = 0;
-    var len: usize = indices.len;
-    while (len > 1) {
-        const mid = left + len / 2;
-        if (pc < indices[mid].functionOffset) {
-            len /= 2;
-        } else {
-            left = mid;
-            len -= len / 2;
-        }
-    }
-    const start = indices[left].secondLevelPagesSectionOffset;
-    if (start == 0) return null;
-    const page = std.mem.bytesToValue(macho.unwind_info_regular_second_level_page_header, info[start..][0..@sizeOf(macho.unwind_info_regular_second_level_page_header)]);
-    assert(page.kind == .REGULAR);
-    assert(page.entryCount > 0);
-    const entries = std.mem.bytesAsSlice(macho.unwind_info_regular_second_level_entry, info[start + page.entryPageOffset ..][0 .. page.entryCount * @sizeOf(macho.unwind_info_regular_second_level_entry)]);
-    left = 0;
-    len = entries.len;
+    var len: usize = entries.len;
     while (len > 1) {
         const mid = left + len / 2;
         if (pc < entries[mid].functionOffset) {
@@ -3958,7 +3948,25 @@ fn testUnwindEncoding(bytes: []const u8, addr: u64) ?u32 {
             len -= len / 2;
         }
     }
-    return entries[left].encoding;
+    return left;
+}
+
+/// The compact unwind encoding of the code at `addr`, found the way
+/// std.debug.SelfInfo's Mach-O unwinder finds it (0: no unwind info), or
+/// null if the index says there is none.
+fn testUnwindEncoding(bytes: []const u8, addr: u64) ?u32 {
+    const sect = testMachOSection(bytes, "__unwind_info").?;
+    const info = bytes[sect.offset..][0..sect.size];
+    const header = std.mem.bytesToValue(macho.unwind_info_section_header, info[0..@sizeOf(macho.unwind_info_section_header)]);
+    const indices = std.mem.bytesAsSlice(macho.unwind_info_section_header_index_entry, info[header.indexSectionOffset..][0 .. header.indexCount * @sizeOf(macho.unwind_info_section_header_index_entry)]);
+    const pc = addr - base_address;
+    const start = indices[testUnwindIndex(indices, pc)].secondLevelPagesSectionOffset;
+    if (start == 0) return null;
+    const page = std.mem.bytesToValue(macho.unwind_info_regular_second_level_page_header, info[start..][0..@sizeOf(macho.unwind_info_regular_second_level_page_header)]);
+    assert(page.kind == .REGULAR);
+    assert(page.entryCount > 0);
+    const entries = std.mem.bytesAsSlice(macho.unwind_info_regular_second_level_entry, info[start + page.entryPageOffset ..][0 .. page.entryCount * @sizeOf(macho.unwind_info_regular_second_level_entry)]);
+    return entries[testUnwindIndex(entries, pc)].encoding;
 }
 
 /// The LSDA of the function at `addr`, found as libunwind finds it: in
@@ -3969,8 +3977,7 @@ fn testLsda(bytes: []const u8, addr: u64) ?u64 {
     const header = std.mem.bytesToValue(macho.unwind_info_section_header, info[0..@sizeOf(macho.unwind_info_section_header)]);
     const indices = std.mem.bytesAsSlice(macho.unwind_info_section_header_index_entry, info[header.indexSectionOffset..][0 .. header.indexCount * @sizeOf(macho.unwind_info_section_header_index_entry)]);
     const pc = addr - base_address;
-    var i: usize = 0;
-    while (i + 1 < indices.len and indices[i + 1].functionOffset <= pc) i += 1;
+    const i = testUnwindIndex(indices, pc);
     if (i + 1 >= indices.len) return null;
     const lo = indices[i].lsdaIndexArraySectionOffset;
     const hi = indices[i + 1].lsdaIndexArraySectionOffset;

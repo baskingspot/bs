@@ -64,6 +64,8 @@ bs build            # in a project with a build.zig
 
 ## Work on it
 
+Run `just unit` (or `zig build test-unit`) while editing. It runs the native Debug tests, including the deterministic simulations, without building bs or compiling the example programs. `just test` adds the integration suite. Both require Debug.
+
 Direnv loads the dev shell, and `just ci` runs what CI runs. `just` lists the recipes, including `just conformance`, which measures the share of upstream's `test/behavior` that bs passes. In an Amp orb, `.agents/setup` installs the same toolchain without Nix. [`AGENTS.md`](AGENTS.md) has the scope, the architecture decisions, and the working conventions.
 
 ## License

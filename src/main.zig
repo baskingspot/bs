@@ -481,8 +481,7 @@ pub fn main(init_std: std.process.Init) !void {
     } else fatal("unknown command: {s}", .{cmd});
 
     const opts = try parseOptions(arena, init.io, init.environ_map, command, args[2..]);
-    // The build runner's web client, a ReleaseFast wasm build, is bs's
-    // embedded copy.
+    // Answer the build runner's request with the embedded web client.
     if (opts.listen and BuildWeb.matches(&opts)) return BuildWeb.serve(init, &opts);
     if (opts.handOff()) |why| if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) try handToZig(init, args[1..], &opts, why);
     if (opts.link_error) |msg| fatal("{s}", .{msg});
@@ -961,7 +960,7 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
     const n_inputs = if (inputs) |list| list.items.len else 0;
     // A lazy edit build whose changes the cache cannot record builds again
     // eagerly (`Incremental.finishLazy`).
-    var replay_mode = init.environ_map.get("BS_CACHE_REPLAY") orelse "";
+    var replay_mode: Incremental.ReplayMode = .parse(init.environ_map.get("BS_CACHE_REPLAY") orelse "");
     // A build whose analysis read a type name that then changed builds
     // again with the first attempt's final names (`Zcu.finalizeNames`).
     var pins: ?*const Zcu.NamePins = null;
@@ -979,26 +978,31 @@ fn compileJob(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, o
         i.link_runtime_from = job.link_objects.len;
         i.link_archives_from = i.link_objects.len - b.archives.len;
     };
-    while (true) return compileReplaying(init, job, inc_opt, if (rec) |*r| r else null, out_path, alt_path, prog, inputs, replay_mode, &pins, &own_mem, c_batch, lint_cfg, &lint_state) catch |err| switch (err) {
-        error.LazyFallback => {
-            if (inputs) |list| list.shrinkRetainingCapacity(n_inputs);
-            replay_mode = "eager";
-            continue;
-        },
-        error.NamesRerun, error.OwnMemRerun => {
-            if (inputs) |list| list.shrinkRetainingCapacity(n_inputs);
-            continue;
-        },
-        // An edit build that kept a unit which read a type's name that
-        // changed (`Replay.contributeNames`).
-        error.NamesFullBuild => {
-            if (inputs) |list| list.shrinkRetainingCapacity(n_inputs);
-            if (inc_opt) |i| i.endReplay();
-            replay_mode = "off";
-            continue;
-        },
-        else => |e| return e,
+    while (true) return compileReplaying(init, job, inc_opt, if (rec) |*r| r else null, out_path, alt_path, prog, inputs, replay_mode, &pins, &own_mem, c_batch, lint_cfg, &lint_state) catch |err| {
+        replay_mode = replay_mode.retry(err) orelse return err;
+        if (inputs) |list| list.shrinkRetainingCapacity(n_inputs);
+        if (err == error.NamesFullBuild) if (inc_opt) |i| i.endReplay();
+        continue;
     };
+}
+
+test "edit retries preserve the strongest replay restriction so far" {
+    const ReplayMode = Incremental.ReplayMode;
+    const lazy = ReplayMode.parse("");
+    const eager = ReplayMode.parse("eager");
+    const off = ReplayMode.parse("off");
+    try testing.expectEqual(.lazy, lazy);
+    try testing.expectEqual(.eager, lazy.retry(error.LazyFallback).?);
+    try testing.expectEqual(.off, lazy.retry(error.NamesFullBuild).?);
+    try testing.expectEqual(.off, eager.retry(error.NamesFullBuild).?);
+    try testing.expectEqual(null, eager.retry(error.LazyFallback));
+    try testing.expectEqual(null, off.retry(error.LazyFallback));
+    try testing.expectEqual(null, off.retry(error.NamesFullBuild));
+    for ([_]ReplayMode{ lazy, eager, off }) |mode| {
+        try testing.expectEqual(mode, mode.retry(error.NamesRerun).?);
+        try testing.expectEqual(mode, mode.retry(error.OwnMemRerun).?);
+        try testing.expectEqual(null, mode.retry(error.OutOfMemory));
+    }
 }
 
 /// The no-change skip of a build the cache cannot take (`Job.cacheable`):
@@ -1387,7 +1391,7 @@ fn startC(init: std.process.Init, job: *const Job) !*CSource.Batch {
     });
 }
 
-fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, rec: ?*InputsRecord, out_path: ?[]const u8, alt_path: ?[]const u8, prog: std.Progress.Node, inputs: ?*std.ArrayList(u8), replay_mode_in: []const u8, pins: *?*const Zcu.NamePins, own_mem: *?Emit.OwnMem, c_batch: ?*CSource.Batch, lint_cfg: ?*const LintConfig, lint_state: *LintState) !Outcome {
+fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremental, rec: ?*InputsRecord, out_path: ?[]const u8, alt_path: ?[]const u8, prog: std.Progress.Node, inputs: ?*std.ArrayList(u8), replay_mode_in: Incremental.ReplayMode, pins: *?*const Zcu.NamePins, own_mem: *?Emit.OwnMem, c_batch: ?*CSource.Batch, lint_cfg: ?*const LintConfig, lint_state: *LintState) !Outcome {
     var replay_mode = replay_mode_in;
     const arena = init.arena.allocator();
     const opts = job.opts;
@@ -1526,12 +1530,12 @@ fn compileReplaying(init: std.process.Init, job: *const Job, inc_opt: ?*Incremen
     // takes a donor recorded so.
     if (inc_opt) |i| if (lint_state.sema_sig) |sig| {
         i.lint_sig = sig;
-        if (i.prev != null and !std.meta.eql(lint_state.prev_sema_sig, sig)) replay_mode = "off";
+        if (i.prev != null and !std.meta.eql(lint_state.prev_sema_sig, sig)) replay_mode = .off;
     };
     // Fixed before the cache picks what to replay, which depends on it.
     const own_mem_now = own_mem.* orelse (if (inc_opt) |i| i.prevOwnMem() else null) orelse Emit.predictOwnMem(&fe);
     if (inc_opt) |i| i.setOwnMem(own_mem_now);
-    if (inc_opt) |i| if (!std.mem.eql(u8, replay_mode, "off")) try i.useDonor(&fe);
+    if (inc_opt) |i| if (replay_mode != .off) try i.useDonor(&fe);
     if (inc_opt) |i| try i.seedErrors(&zcu);
     if (opts.dump_ir) {
         var stdout_buf: [4096]u8 = undefined;
@@ -2126,6 +2130,40 @@ fn appendInput(arena: Allocator, list: *std.ArrayList(u8), path: []const u8) !vo
 // ---------------------------------------------------------------------------
 // The compiler protocol (`--listen=-`)
 
+/// All four servers accept a sequence of updates terminated by exit or
+/// EOF. Consume the whole frame before handing control to the compiler.
+pub fn nextUpdate(server: *std.zig.Server) !bool {
+    const hdr = server.receiveMessage() catch |err| switch (err) {
+        error.EndOfStream => return false,
+        else => |e| return e,
+    };
+    switch (hdr.tag) {
+        .exit => return false,
+        .update => try server.in.discardAll(hdr.bytes_len),
+        else => fatal("unrecognized message from client: 0x{x}", .{@backingInt(hdr.tag)}),
+    }
+    return true;
+}
+
+test "listen: only complete updates run, and exit leaves later frames unread" {
+    const update = "\x01\x00\x00\x00\x03\x00\x00\x00abc";
+    const exit = "\x00\x00\x00\x00\x00\x00\x00\x00";
+    const stream = update ++ update ++ exit ++ update;
+    for (0..stream.len + 1) |cut| {
+        var in: Io.Reader = .fixed(stream[0..cut]);
+        var out: Io.Writer = .fixed(&.{});
+        var server: std.zig.Server = .{ .in = &in, .out = &out };
+        const complete = @min(cut / update.len, 2);
+        for (0..complete) |_| try testing.expect(try nextUpdate(&server));
+        if (complete < 2 and cut % update.len >= 8) {
+            try testing.expectError(error.EndOfStream, nextUpdate(&server));
+        } else {
+            try testing.expect(!try nextUpdate(&server));
+            if (cut >= 2 * update.len + exit.len) try testing.expectEqual(2 * update.len + exit.len, in.seek);
+        }
+    }
+}
+
 /// Serves std's compiler protocol (std/zig/Server.zig) on stdin and stdout,
 /// as upstream's `--listen=-`: `zig build`'s compile steps send `update`
 /// and then `exit`. Each update builds into `<local cache>/o/<digest>/`
@@ -2208,55 +2246,45 @@ fn serve(init: std.process.Init, args: []const []const u8, opts: Options) !void 
     const root_node = std.Progress.start(io, .{});
     defer root_node.end();
 
-    while (true) {
-        const hdr = server.receiveMessage() catch |err| switch (err) {
-            error.EndOfStream => return cleanExit(io),
-            else => |e| return e,
+    while (try nextUpdate(&server)) {
+        const j = if (job) |*j| j else {
+            try serveUnsupported(&server, init.gpa, opts.unsupported.?);
+            continue;
         };
-        switch (hdr.tag) {
-            .exit => return cleanExit(io),
-            .update => {
-                try server.in.discardAll(hdr.bytes_len);
-                const j = if (job) |*j| j else {
-                    try serveUnsupported(&server, init.gpa, opts.unsupported.?);
-                    continue;
-                };
-                // The last output is the newer one: a build that leaves it
-                // as it is does not touch it.
-                var current: u1 = 0;
-                var alt_path: ?[]const u8 = null;
-                if (opts.emit_bin != .path) if (outs[0].bin) |a| {
-                    const b = outs[1].bin.?;
-                    const ta = if (Io.Dir.cwd().statFile(io, a, .{})) |st| st.mtime.toNanoseconds() else |_| null;
-                    const tb = if (Io.Dir.cwd().statFile(io, b, .{})) |st| st.mtime.toNanoseconds() else |_| null;
-                    if (tb != null and (ta == null or tb.? > ta.?)) current = 1;
-                    if (ta != null or tb != null) alt_path = outs[1 - current].bin;
-                    try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(outs[current].bin.?).?);
-                    if (alt_path) |p| try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(p).?);
-                };
-                const out_path = outs[current].bin;
-                var inputs: std.ArrayList(u8) = .empty;
-                var inc = j.openCache(out_path);
-                defer if (inc) |*i| i.close();
-                const outcome = try compile(init, j, if (inc) |*i| i else null, out_path, alt_path, root_node, &inputs);
-                if (compiler_id) |p| try appendInput(arena, &inputs, p);
-                if (outcome == .ok and outcome.ok.at_alt) current = 1 - current;
-                const docs_path = outs[current].docs;
-                const prefixed = try prefixInputs(arena, io, inputs.items, .{ .zig_lib_dir = j.zig_lib_dir, .trusted_lib = j.trusted_lib, .cache_dirs = j.cache_dirs, .build_root = if (v0_16) null else j.opts.build_root });
-                if (prefixed.len != 0) try server.serveStringMessage(.file_system_inputs, prefixed);
-                switch (outcome) {
-                    .ok => |r| {
-                        if (docs_path) |p| try emitDocs(init, j, p, r.cache_hit);
-                        if (out_path != null or docs_path != null) try server.serveEmitDigest(&outs[current].digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
-                        try server.serveErrorBundle(.error_bundle, .empty);
-                    },
-                    .errors => |diags| try serveErrors(&server, init.gpa, diags, opts.reference_trace),
-                    .failed => try serveErrors(&server, init.gpa, &.{.{ .loc = null, .msg = "the link failed; its error is on bs's stderr" }}, null),
-                }
+        // The last output is the newer one: a build that leaves it
+        // as it is does not touch it.
+        var current: u1 = 0;
+        var alt_path: ?[]const u8 = null;
+        if (opts.emit_bin != .path) if (outs[0].bin) |a| {
+            const b = outs[1].bin.?;
+            const ta = if (Io.Dir.cwd().statFile(io, a, .{})) |st| st.mtime.toNanoseconds() else |_| null;
+            const tb = if (Io.Dir.cwd().statFile(io, b, .{})) |st| st.mtime.toNanoseconds() else |_| null;
+            if (tb != null and (ta == null or tb.? > ta.?)) current = 1;
+            if (ta != null or tb != null) alt_path = outs[1 - current].bin;
+            try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(outs[current].bin.?).?);
+            if (alt_path) |p| try Io.Dir.cwd().createDirPath(io, Io.Dir.path.dirname(p).?);
+        };
+        const out_path = outs[current].bin;
+        var inputs: std.ArrayList(u8) = .empty;
+        var inc = j.openCache(out_path);
+        defer if (inc) |*i| i.close();
+        const outcome = try compile(init, j, if (inc) |*i| i else null, out_path, alt_path, root_node, &inputs);
+        if (compiler_id) |p| try appendInput(arena, &inputs, p);
+        if (outcome == .ok and outcome.ok.at_alt) current = 1 - current;
+        const docs_path = outs[current].docs;
+        const prefixed = try prefixInputs(arena, io, inputs.items, .{ .zig_lib_dir = j.zig_lib_dir, .trusted_lib = j.trusted_lib, .cache_dirs = j.cache_dirs, .build_root = if (v0_16) null else j.opts.build_root });
+        if (prefixed.len != 0) try server.serveStringMessage(.file_system_inputs, prefixed);
+        switch (outcome) {
+            .ok => |r| {
+                if (docs_path) |p| try emitDocs(init, j, p, r.cache_hit);
+                if (out_path != null or docs_path != null) try server.serveEmitDigest(&outs[current].digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
+                try server.serveErrorBundle(.error_bundle, .empty);
             },
-            else => fatal("unrecognized message from client: 0x{x}", .{@backingInt(hdr.tag)}),
+            .errors => |diags| try serveErrors(&server, init.gpa, diags, opts.reference_trace),
+            .failed => try serveErrors(&server, init.gpa, &.{.{ .loc = null, .msg = "the link failed; its error is on bs's stderr" }}, null),
         }
     }
+    std.process.exit(0);
 }
 
 /// Answers every update with `diags`, for a command bs does not
@@ -2270,20 +2298,8 @@ fn serveFailure(init: std.process.Init, lang: language.Language, diags: []const 
     var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
     try server.serveStringMessage(.zig_version, lang.versionString());
     if (lang != .zig_0_16) try server.serveConfig(.{ .flags = .{ .output_mode = output_mode, .link_mode = .static, .link_libc = false, .link_libcpp = false, .link_libunwind = false, .pie = false } });
-    while (true) {
-        const hdr = server.receiveMessage() catch |err| switch (err) {
-            error.EndOfStream => return cleanExit(io),
-            else => |e| return e,
-        };
-        switch (hdr.tag) {
-            .exit => return cleanExit(io),
-            .update => {
-                try server.in.discardAll(hdr.bytes_len);
-                try serveErrors(&server, init.gpa, diags, null);
-            },
-            else => fatal("unrecognized message from client: 0x{x}", .{@backingInt(hdr.tag)}),
-        }
-    }
+    while (try nextUpdate(&server)) try serveErrors(&server, init.gpa, diags, null);
+    std.process.exit(0);
 }
 
 pub fn serveUnsupported(server: *std.zig.Server, gpa: Allocator, msg: []const u8) !void {
@@ -2368,11 +2384,6 @@ test prefixInputs {
     try testing.expectEqualStrings("", try prefixInputs(arena, io, inputs[0..std.mem.findScalar(u8, inputs, 0).?], .{ .zig_lib_dir = lib, .trusted_lib = true, .cache_dirs = dirs, .build_root = "/p" }));
     // Another lib directory: every file.
     try testing.expectEqualStrings("\x02std/std.zig\x00\x05build.zig", try prefixInputs(arena, io, "/l/std/std.zig\x00/p/build.zig", .{ .zig_lib_dir = "/l", .trusted_lib = false, .cache_dirs = dirs, .build_root = "/p" }));
-}
-
-fn cleanExit(io: Io) void {
-    _ = io;
-    std.process.exit(0);
 }
 
 /// The arguments a response file lists (`@file`, as upstream reads the
@@ -3671,6 +3682,7 @@ pub fn fatal(comptime format: []const u8, args: anytype) noreturn {
 test {
     _ = Frontend;
     _ = BlockCache;
+    _ = @import("ToolRecord.zig");
     _ = @import("cache.zig");
     _ = @import("language.zig");
     _ = @import("cpu.zig");
@@ -3703,6 +3715,22 @@ test {
     _ = Emit;
     _ = Linter;
     _ = @import("lint/rules.zig");
+}
+
+test "release requests hand off to upstream even when only a dependency requests release" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    const debug = try parseOptions(a, testing.io, &env, .build_exe, &.{"main.zig"});
+    try testing.expectEqual(null, debug.handOff());
+    for ([_][]const u8{ "-OReleaseSafe", "-OReleaseFast", "-OReleaseSmall" }) |flag| {
+        const root = try parseOptions(a, testing.io, &env, .build_exe, &.{ flag, "main.zig" });
+        try testing.expectEqualStrings(flag, root.handOff().?);
+        const dep = try parseOptions(a, testing.io, &env, .build_exe, &.{ "--dep", "dep", "-Mroot=main.zig", flag, "-Mdep=dep.zig" });
+        try testing.expectEqual(.debug, dep.optimize);
+        try testing.expectEqualStrings(flag, dep.handOff().?);
+    }
 }
 
 test "a stub's re-exports are found by name in -F and -L directories first" {

@@ -9,7 +9,7 @@ on:
   # metadata and reruns a zero-step cancelled job; it never checks out or
   # runs code from the triggering run.
   workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [ci, nightly]
+    workflows: [ci]
     types: [completed]
 
 permissions: {}

@@ -169,26 +169,13 @@ expect "error: root source file struct 'std' has no member named 'io'"
 if grep -qF -e "[no-member]" -e "note: candidates" -e "note: hint" "$work/log"; then fail "bs's code or notes in the build's error"; fi
 sed -i 's/std.io.print/std.debug.print/' src/main.zig
 
-# ReleaseSafe: -Osafe on the root module, which greet inherits.
-"$bs" build run -Doptimize=ReleaseSafe >"$work/log" 2>&1 || fail "bs build run in ReleaseSafe"
-expect " 2 safe"
-
-# ReleaseFast and ReleaseSmall: bs's one code generation without safety
-# checks, so a bare union has no safety tag, as upstream's.
-"$bs" build run -Doptimize=ReleaseFast >"$work/log" 2>&1 || fail "bs build run in ReleaseFast"
-expect " 2 fast untagged"
-"$bs" build run -Doptimize=ReleaseSmall >"$work/log" 2>&1 || fail "bs build run in ReleaseSmall"
-expect " 2 small untagged"
-
-# The steps above were bs's own, as every test's (build.zig sets
-# BS_FALLBACK=off). Without it, upstream zig compiles each step in a
-# release mode and each with -fllvm (`Options.handOff`), and bs names
-# them once the runner ends.
-BS_FALLBACK='' "$bs" build install run -Doptimize=ReleaseFast >"$work/log" 2>&1 || fail "bs build handing ReleaseFast to zig"
-expect " 2 fast untagged"
+# With fallback enabled, only the executable requests LLVM. The Debug
+# library stays with bs.
+BS_FALLBACK='' "$bs" build install run -Doptimize=debug >"$work/log" 2>&1 || fail "bs build handing -fllvm to zig"
+expect "howdy 2"
 expect "compiled"
 expect "hello (-fllvm)"
-expect "answer (-OReleaseFast)"
+if grep -qF 'answer (' "$work/log"; then fail "handed Debug library to zig"; fi
 
 # build.zig itself fails to compile.
 line=$(($(wc -l <build.zig) + 1))

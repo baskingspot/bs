@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const print = std.debug.print;
 const Io = std.Io;
 const BigIntConst = std.math.big.int.Const;
 const BigInt = std.math.big.int.Managed;
@@ -22,6 +23,7 @@ const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 
+const prove = @import("codegen/prove.zig");
 const vector = @import("codegen/vector.zig");
 const diag = @import("diag.zig");
 const OriginKind = @import("diag.zig").OriginKind;
@@ -24738,24 +24740,56 @@ const test_panic =
     \\
 ;
 
-fn testAnalyze(source: []const u8) ![]u8 {
+/// A single, import-free root. Keep the syntax alive for source locations
+/// so even an error never has to reopen the file.
+fn testRoot(language: frontend.Language, parts: []const []const u8) !Frontend {
+    const gpa = testing.allocator;
+    const path = "t.zig";
+    var fe: Frontend = try .init(gpa, testing.io, "/nonexistent", .{ .root_src_path = path, .builtin_dir = "/nonexistent", .load_std = false, .language = language });
+    errdefer fe.deinit();
+    try fe.files.ensureUnusedCapacity(gpa, 1);
+    const source = try std.mem.concatWithSentinel(gpa, u8, parts, 0);
+    errdefer gpa.free(source);
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig, .language = fe.syntax_language });
+    errdefer tree.deinit(gpa);
+    var zir = try frontend.AstGen.generate(gpa, tree);
+    errdefer zir.deinit(gpa);
+    try testing.expect(!zir.hasCompileErrors());
+    const sub_path = try gpa.dupe(u8, path);
+    errdefer gpa.free(sub_path);
+    const display_path = try gpa.dupe(u8, path);
+    errdefer gpa.free(display_path);
+    const key = try gpa.print("{d}:{s}", .{ @backingInt(Frontend.Module.Index.root), path });
+    errdefer gpa.free(key);
+    try fe.file_map.put(gpa, key, @fromBackingInt(0));
+    fe.files.appendAssumeCapacity(.{
+        .module = .root,
+        .sub_path = sub_path,
+        .display_path = display_path,
+        .zir = zir,
+        .content_hash = Frontend.hashSource(source),
+        .mapping = null,
+        .syntax = .{ .source = source, .tree = tree },
+    });
+    return fe;
+}
+
+fn testAnalyzeWithSink(source: []const u8, sink: anytype, out: *Io.Writer) !void {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const full = try std.mem.concat(gpa, u8, &.{ source, test_panic });
-    defer gpa.free(full);
-    try tmp.dir.writeFile(io, .{ .sub_path = "t.zig", .data = full });
-    const root = try gpa.print(".zig-cache/tmp/{s}/t.zig", .{tmp.sub_path});
-    defer gpa.free(root);
-    var fe: Frontend = try .init(gpa, io, "/nonexistent", .{ .root_src_path = root, .builtin_dir = "/nonexistent", .load_std = false });
+    var fe = try testRoot(.newest, &.{ source, test_panic });
     defer fe.deinit();
-    var fe_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
-    defer fe_errors.deinit();
-    try testing.expect(try fe.loadAll(&fe_errors));
-
     var zcu: Zcu = try .init(gpa, io, &fe);
     defer zcu.deinit();
+    try zcu.analyzeAll(sink);
+    for (zcu.errors.items) |e| {
+        const loc = std.zig.findLineColumn(source, e.span.main);
+        try out.print("error({d}:{d}): {s}\n", .{ loc.line + 1, loc.column + 1, e.msg });
+    }
+}
+
+fn testAnalyze(source: []const u8) ![]u8 {
+    const gpa = testing.allocator;
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const Sink = struct {
@@ -24766,12 +24800,199 @@ fn testAnalyze(source: []const u8) ![]u8 {
         }
     };
     var sink: Sink = .{ .w = &out.writer };
-    try zcu.analyzeAll(&sink);
-    for (zcu.errors.items) |e| {
-        const loc = std.zig.findLineColumn(source, e.span.main);
-        try out.writer.print("error({d}:{d}): {s}\n", .{ loc.line + 1, loc.column + 1, e.msg });
-    }
+    try testAnalyzeWithSink(source, &sink, &out.writer);
     return out.toOwnedSlice();
+}
+
+test "analysis queues emit exactly the reachable functions under shuffled schedules" {
+    const Sink = struct {
+        seen: u8 = 0,
+
+        const Self = @This();
+
+        pub fn function(self: *Self, z: *Zcu, ir: *const Ir) !void {
+            const nav = z.ip.getNav(z.ip.keyPayload(.func, ir.func).owner_nav);
+            const name = z.ip.stringSlice(nav.name);
+            const bit = @as(u8, 1) << try std.fmt.parseInt(u3, name[1..], 10);
+            try testing.expect(self.seen & bit == 0);
+            self.seen |= bit;
+        }
+    };
+    const gpa = testing.allocator;
+    for (0..32) |seed| {
+        errdefer print("analysis graph seed {d}\n", .{seed});
+        var rng = std.Random.DefaultPrng.init(seed);
+        var edges: [8]u8 = undefined;
+        var source: Io.Writer.Allocating = .init(gpa);
+        defer source.deinit();
+        const w = &source.writer;
+        for (&edges, 0..) |*row, i| {
+            row.* = rng.random().int(u8) & rng.random().int(u8);
+            if (i < 2) try w.writeAll("export ");
+            try w.print("fn f{d}() void {{", .{i});
+            for (0..edges.len) |j| {
+                if (row.* & (@as(u8, 1) << @intCast(j)) != 0) try w.print(" f{d}();", .{j});
+            }
+            try w.writeAll(" }\n");
+        }
+        // Transitive closure includes cycles, shared callees and disconnected islands.
+        var reachable: u8 = 0b11;
+        for (0..edges.len) |_| {
+            for (edges, 0..) |row, i| {
+                if (reachable & (@as(u8, 1) << @intCast(i)) != 0) reachable |= row;
+            }
+        }
+        for ([_]frontend.Language{ .newest, .zig_0_16 }) |language| {
+            var fe = try testRoot(language, &.{source.written()});
+            defer fe.deinit();
+            var zcu: Zcu = try .init(gpa, testing.io, &fe);
+            defer zcu.deinit();
+            zcu.sched_rng = rng;
+            var sink: Sink = .{};
+            try zcu.analyzeAll(&sink);
+            try testing.expectEqual(0, zcu.errors.items.len);
+            try testing.expectEqual(reachable, sink.seen);
+        }
+    }
+}
+
+test "prove: guarded checks agree with exhaustive byte inputs" {
+    const gpa = testing.allocator;
+    var source: Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    var errors: Io.Writer.Allocating = .init(gpa);
+    defer errors.deinit();
+
+    // Each function has one guard and one safety check. Evaluate the source
+    // directly with wider integers, including all inputs that wrap the guard.
+    const Op = enum { add, sub, mul, signed_add, index, wrap, ignored_bit };
+    const ops = [_]Op{ .add, .sub, .mul, .signed_add, .index, .wrap, .ignored_bit };
+    // (constant, guard limit) on either side of each operation's boundary.
+    const pairs = [_]struct { u16, u16 }{
+        .{ 2, 253 }, .{ 2, 254 }, // add
+        .{ 7, 6 }, .{ 7, 7 }, .{ 7, 8 }, // sub, index
+        .{ 16, 15 }, .{ 16, 16 }, .{ 3, 85 }, .{ 3, 86 }, // mul
+        .{ 1, 127 }, .{ 1, 128 }, .{ 1, 130 }, // widened signed guard
+    };
+    var safe: [ops.len * pairs.len]bool = undefined;
+    var n: usize = 0;
+    for (ops) |op| for (pairs) |pair| {
+        const k, const limit = pair;
+        safe[n] = true;
+        for (0..256) |i| {
+            const x: u16 = @intCast(i);
+            const s = @as(i16, @intCast(x)) - 128;
+            const fails = switch (op) {
+                .add => x <= limit and x + k > 255,
+                .sub => x >= limit and x < k,
+                .mul => x <= limit and x * k > 255,
+                .signed_add => s < limit and s + @as(i16, @intCast(k)) > 127,
+                .index => x < limit and x >= k,
+                .wrap, .ignored_bit => (x + k) % 256 < limit and x >= limit,
+            };
+            if (fails) safe[n] = false;
+        }
+        const w = &source.writer;
+        const ty: []const u8 = if (op == .signed_add) "i8" else "u8";
+        try w.print("export fn case{d}(x: {s}) {s} {{ ", .{ n, ty, ty });
+        switch (op) {
+            .add => try w.print("if (x <= {d}) return x + {d};", .{ limit, k }),
+            .sub => try w.print("if (x >= {d}) return x - {d};", .{ limit, k }),
+            .mul => try w.print("if (x <= {d}) return x * {d};", .{ limit, k }),
+            .signed_add => try w.print("if (@as(i16, x) < {d}) return x + {d};", .{ limit, k }),
+            .index, .wrap, .ignored_bit => {
+                try w.print("const a: [{d}]u8 = @splat(1); if (", .{if (op == .index) k else limit});
+                switch (op) {
+                    .index => try w.writeAll("x"),
+                    .wrap => try w.print("x +% {d}", .{k}),
+                    .ignored_bit => try w.print("@addWithOverflow(x, {d})[0]", .{k}),
+                    else => unreachable,
+                }
+                try w.print(" < {d}) return a[x];", .{limit});
+            },
+        }
+        try w.writeAll(" return 0; }\n");
+        n += 1;
+    };
+
+    const Sink = struct {
+        expected: []const bool,
+        scratch: prove.Scratch = .{},
+        count: usize = 0,
+
+        const Self = @This();
+
+        pub fn function(self: *Self, z: *Zcu, ir: *Ir) !void {
+            const nav = z.ip.getNav(z.ip.keyPayload(.func, ir.func).owner_nav);
+            const name = z.ip.stringSlice(nav.name);
+            if (!std.mem.startsWith(u8, name, "case")) return; // panic handlers
+            const index = try std.fmt.parseInt(usize, name[4..], 10);
+            const remove = self.expected[index];
+            errdefer print("{s} {any}: expected removal = {}\n", .{ @tagName(ops[index / pairs.len]), pairs[index % pairs.len], remove });
+            const tags = ir.instructions.items(.tag);
+            const data = ir.instructions.items(.data);
+            for (tags, 0..) |tag, i| {
+                if (tag != .cond_br) continue;
+                const branch = data[i].pl_op;
+                if (ir.extraData(Ir.CondBr, branch.payload).data.cover.then) continue;
+                try testing.expect(branch.operand.toIndex() != null);
+                const stats = try prove.run(gpa, &z.ip, ir, &self.scratch, false);
+                try testing.expectEqual(1, stats.checks);
+                try testing.expectEqual(@intFromBool(remove), stats.proven);
+                try testing.expectEqual(if (remove) Ref.fromInterned(.bool_true) else branch.operand, data[i].pl_op.operand);
+                self.count += 1;
+                return;
+            }
+            return error.MissingSafetyCheck;
+        }
+    };
+    var sink: Sink = .{ .expected = &safe };
+    defer sink.scratch.deinit(gpa);
+    try testAnalyzeWithSink(source.written(), &sink, &errors.writer);
+    try testing.expectEqualStrings("", errors.written());
+    try testing.expectEqual(safe.len, sink.count);
+}
+
+test "prove: empty ranges cannot supply a shift count or a widened multiplication bound" {
+    // An unsigned value under x < 0 has upper bound -1. Casting that
+    // bound to a shift count or to u64 crashed while visiting dead code.
+    const source =
+        \\var arr = [4]u8{ 1, 2, 3, 4 };
+        \\export fn shift(g: u64, k: u8) u8 {
+        \\    var n: u6 = 0;
+        \\    _ = &n;
+        \\    const s: u6 = @truncate(k);
+        \\    if (s < n) return arr[(g & 1) << s];
+        \\    return s;
+        \\}
+        \\export fn wide(x: u64, h: u128) u128 {
+        \\    var n: u64 = 0;
+        \\    _ = &n;
+        \\    if (x < n) return @as(u128, @as(u32, @truncate(x))) * h;
+        \\    return x;
+        \\}
+    ;
+    const Sink = struct {
+        seen: usize = 0,
+
+        const Self = @This();
+
+        pub fn function(self: *Self, z: *Zcu, ir: *Ir) !void {
+            var scratch: prove.Scratch = .{};
+            defer scratch.deinit(testing.allocator);
+            const stats = try prove.run(testing.allocator, &z.ip, ir, &scratch, false);
+            if (stats.checks == 0) return;
+            try testing.expectEqual(1, stats.checks);
+            try testing.expectEqual(0, stats.proven);
+            self.seen += 1;
+        }
+    };
+    var sink: Sink = .{};
+    var errors: Io.Writer.Allocating = .init(testing.allocator);
+    defer errors.deinit();
+    try testAnalyzeWithSink(source, &sink, &errors.writer);
+    try testing.expectEqualStrings("", errors.written());
+    try testing.expectEqual(2, sink.seen);
 }
 
 fn expectAnalysis(source: []const u8, expected: []const u8) !void {
@@ -25047,16 +25268,8 @@ test "errors: comptime-known values out of range" {
 fn testTypeHashes(source: []const u8, out: []InternPool.Hash) !void {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "t.zig", .data = source });
-    const root = try gpa.print(".zig-cache/tmp/{s}/t.zig", .{tmp.sub_path});
-    defer gpa.free(root);
-    var fe: Frontend = try .init(gpa, io, "/nonexistent", .{ .root_src_path = root, .builtin_dir = "/nonexistent", .load_std = false });
+    var fe = try testRoot(.newest, &.{source});
     defer fe.deinit();
-    var fe_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
-    defer fe_errors.deinit();
-    try testing.expect(try fe.loadAll(&fe_errors));
     var zcu: Zcu = try .init(gpa, io, &fe);
     defer zcu.deinit();
     const NoSink = struct {

@@ -1616,15 +1616,38 @@ fn noRelink(inc: *const Incremental, comptime fmt: []const u8, args: anytype) bo
     return false;
 }
 
+pub const ReplayMode = enum {
+    lazy,
+    eager,
+    off,
+
+    pub fn parse(value: []const u8) ReplayMode {
+        if (std.mem.eql(u8, value, "off")) return .off;
+        if (std.mem.eql(u8, value, "eager")) return .eager;
+        return .lazy;
+    }
+
+    /// A retry can require more analysis, never less. Pinning names or
+    /// changing memory functions retries at the current level.
+    pub fn retry(mode: ReplayMode, reason: anyerror) ?ReplayMode {
+        return switch (reason) {
+            error.LazyFallback => if (mode == .lazy) .eager else null,
+            error.NamesFullBuild => if (mode != .off) .off else null,
+            error.NamesRerun, error.OwnMemRerun => mode,
+            else => null,
+        };
+    }
+};
+
 /// Makes this an edit build: analysis loads the units the edits since the
 /// last build left green from it (see "Edit builds: replaying cached
 /// results" in docs/slop/architecture.md). Call after `seedErrors`, before
 /// analysis. `mode` is `BS_CACHE_REPLAY`: `off` turns it off, `eager`
 /// loads every green node it can before analysis instead of only those
 /// the build reaches.
-pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emit, mode: []const u8) !void {
+pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emit, mode: ReplayMode) !void {
     const m = if (inc.prev) |*m| m else return;
-    if (std.mem.eql(u8, mode, "off") or inc.verify == .full) return;
+    if (mode == .off or inc.verify == .full) return;
     if (m.own_mem != @as(u3, @bitCast(inc.own_mem))) {
         if (inc.timing) print("cache: not replaying: the last build called other memory functions of the program's\n", .{});
         return;
@@ -1643,7 +1666,7 @@ pub fn beginReplay(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *Emi
     // A lazy build does not run the exports it keeps, so it cannot tell
     // whether the program still defines the memory functions its code
     // calls (`Emit.ownMemDefined`); an eager one runs them all.
-    const lazy = !rebound and !std.mem.eql(u8, mode, "eager") and @as(u3, @bitCast(inc.own_mem)) == 0 and
+    const lazy = !rebound and mode == .lazy and @as(u3, @bitCast(inc.own_mem)) == 0 and
         (!has_inputs or (!inc.link_objects_pending and if (inc.donor == null) !try inc.linkInputsChanged(m) else try inc.donorSharesLinkInputs(m)));
     const r = Replay.create(inc.gpa, inc.io, m, inc.dir, inc.arch, fe, zcu, emit, lazy, inc.donor != null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

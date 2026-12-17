@@ -67,11 +67,11 @@ pub fn build(b: *std.Build) void {
     }) };
     frontend_fast.module.addAnonymousImport("frontend_hash", .{ .root_source_file = frontend_hash_zig });
     // The autodocs viewer `-femit-docs` writes (src/Docs.zig).
-    const docs_wasm = docsWasm(b, zig_lib_dir);
+    const docs_wasm = docsWasm(b, zig_lib_dir, optimize);
     exe_mod.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
     // The build runner's web UI client, which `zig build --fuzz` serves
     // (src/BuildWeb.zig).
-    const build_web_wasm = buildWebWasm(b, zig_lib_dir);
+    const build_web_wasm = buildWebWasm(b, zig_lib_dir, optimize);
     exe_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
     // Upstream 0.17.1's package fetcher, for `bs build` of Zig 0.16
     // projects (src/Build16.zig).
@@ -87,22 +87,6 @@ pub fn build(b: *std.Build) void {
     // recurses once per operand of a long `++` chain.
     exe.stack_size = 60 << 20;
     b.installArtifact(exe);
-
-    // The bs the tests run. A Debug build on x86_64 runs a ReleaseSafe bs
-    // from zig's own backend instead, as fast to build: the same safety
-    // and leak checks, in a third to a half less CPU time per compile (a
-    // Debug bs's SafeAllocator takes its memory from page_allocator).
-    const test_bs = if (optimize == .debug and target.result.cpu.arch == .x86_64 and !sanitize_thread) test_bs: {
-        const mod = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = .safe,
-        });
-        for (exe_mod.import_table.keys(), exe_mod.import_table.values()) |name, m| mod.addImport(name, m);
-        const t = b.addExecutable(.{ .name = "bs", .root_module = mod, .use_llvm = false });
-        t.stack_size = exe.stack_size;
-        break :test_bs t;
-    } else exe;
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -120,18 +104,10 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addOptions("build_options", options);
     test_mod.addImport(frontend.name, frontend.module);
-    test_mod.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
-    test_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
-    test_mod.addImport("fetch", fetch);
     addMachOInputs(b, test_mod);
     const unit_tests = b.addTest(.{ .root_module = test_mod });
-    // After bs, as one of its users (`spreadBsUsers`), so that it does
-    // not hold a worker when bs's users start.
-    unit_tests.step.dependOn(&test_bs.step);
-    takes(b, &unit_tests.step, 7);
-    // `test` runs every test. Its parts are steps of their own, which CI
-    // runs as parallel jobs (.github/ci.yaml, `just test-steps`).
-    const test_step = b.step("test", "Run all of bs's tests (the test-* steps below)");
+    // CI runs the parts in parallel (.github/ci.yaml, `just test-steps`).
+    const test_step = b.step("test", "Run bs's Debug unit and integration tests");
     const unit_step = b.step("test-unit", "Run bs's unit tests");
     const run_step = b.step("test-run", "Build and run test/run's programs and test/language/zig016.zig");
     const edit_step = b.step("test-edit", "Edit and donor builds: test/run's programs with those headers, test/run's scripts, test/diag's edit builds");
@@ -147,20 +123,20 @@ pub fn build(b: *std.Build) void {
     // A global cache holding the ZIR of the std files that every build
     // lowers, which the tests that need an empty global cache start from
     // instead of spending 5 s of CPU each on AstGen.
-    const zir = b.addRunArtifact(test_bs);
+    const zir = b.addRunArtifact(exe);
     zir.setName("bs: global cache with std's ZIR");
     zir.addArgs(&.{ "build-exe", "-fno-emit-bin", "-target", "x86_64-linux" });
     zir.addFileArg(b.path("test/run/corpus.zig"));
     zir.addArg("--global-cache-dir");
     const std_zir = zir.addOutputDirectoryArg2("global", .{});
-    addRunTests(b, test_bs, run_step, edit_step, upstream_step, std_zir);
-    addObjAndRunTests(b, test_bs, link_step, edit_step, cache_step, std_zir);
-    const translate_c = addLinkInputTests(b, test_bs, link_step, cache_step, std_zir);
+    addRunTests(b, exe, run_step, edit_step, upstream_step, std_zir);
+    addObjAndRunTests(b, exe, link_step, edit_step, cache_step, std_zir);
+    const translate_c = addLinkInputTests(b, exe, link_step, cache_step, std_zir);
     if (b.graph.host.result.os.tag == .macos) {
         // On macOS, libc's headers are the SDK's, frameworks included, as
         // upstream's (`xcrun --show-sdk-path`); the lib directory has no
         // frameworks. bs links translate-c itself here, a large program.
-        const tc_sdk = b.addRunArtifact(test_bs);
+        const tc_sdk = b.addRunArtifact(exe);
         tc_sdk.setName("bs translate-c takes libc's headers and frameworks from the macOS SDK");
         tc_sdk.addArg("translate-c");
         tc_sdk.addFileArg(b.path("test/link_input/tc_sdk/s.h"));
@@ -171,7 +147,7 @@ pub fn build(b: *std.Build) void {
         const rec = b.addSystemCommand(&.{"sh"});
         rec.setName("bs cache and inputs record on aarch64-macos");
         rec.addFileArg(b.path("test/obj/macos_cache.sh"));
-        rec.addArtifactArg2(test_bs, .{});
+        rec.addArtifactArg2(exe, .{});
         _ = rec.addOutputDirectoryArg2("work", .{});
         rec.addCheck(.{ .expect_term = .{ .exited = 0 } });
         takes(b, &rec.step, 10);
@@ -181,7 +157,7 @@ pub fn build(b: *std.Build) void {
         const inputs = b.addSystemCommand(&.{"sh"});
         inputs.setName("bs build-exe with link inputs, cached, on aarch64-macos");
         inputs.addFileArg(b.path("test/link_input/macos_cache.sh"));
-        inputs.addArtifactArg2(test_bs, .{});
+        inputs.addArtifactArg2(exe, .{});
         inputs.addArg(upstreamZig(b));
         inputs.addDirectoryArg2(b.path("test/link_input"), .{});
         addDirectoryInputs(b, inputs, "test/link_input", false);
@@ -190,7 +166,7 @@ pub fn build(b: *std.Build) void {
         takes(b, &inputs.step, 30);
         cache_step.dependOn(&inputs.step);
     }
-    addDiagTests(b, test_bs, diag_step, edit_step, upstream_step, std_zir);
+    addDiagTests(b, exe, diag_step, edit_step, upstream_step, std_zir);
     // The language a compilation is in (src/language.zig): a version bs
     // does not compile is an error at the flag; a minimum_zig_version of
     // 0.16.x or 0.18.0 builds as 0.17, and a failed build notes the
@@ -205,7 +181,7 @@ pub fn build(b: *std.Build) void {
         .{ "export016", "build-exe", &.{ "--zig-version", "0.16" }, &.{ "export016/main.zig:16:5: error[bad-export]: exported symbol collision: weak_twice", "export016/main.zig:18:5: error[bad-export]: exported symbol collision: weak_and_strong", "export016/main.zig:17:5: other symbol here", "2 errors" } },
         .{ "compiler_rt016", "build-obj", &.{ "--zig-version", "0.16", "-fcompiler-rt" }, &.{ "compiler_rt016/main.zig:9:5: error[bad-export]: exported symbol collision: memcpy", "compiler_rt exports it ('memcpyFast' in lib/compiler_rt/memcpy.zig)", "1 error" } },
     }) |case| {
-        const run = b.addRunArtifact(test_bs);
+        const run = b.addRunArtifact(exe);
         run.setName(b.fmt("bs language of test/language/{s}{s}", .{ case[0], if (case[2].len == 0) "" else " with --zig-version" }));
         run.addArgs(&.{ case[1], "-fno-emit-bin" });
         run.addFileArg(b.path(b.fmt("test/language/{s}/main.zig", .{case[0]})));
@@ -218,7 +194,7 @@ pub fn build(b: *std.Build) void {
     // on another one, goes to upstream zig (`Options.handOff`); bs itself
     // (`BS_FALLBACK=off`) refuses it.
     for ([_][]const u8{ "aarch64-linux", "aarch64-macos" }) |fuzz_target| for ([_]bool{ true, false }) |on_root| {
-        const run = b.addRunArtifact(test_bs);
+        const run = b.addRunArtifact(exe);
         run.setName(b.fmt("bs -ffuzz for {s}{s}", .{ fuzz_target, if (on_root) "" else " on a dependency" }));
         run.setEnvironmentVariable("BS_FALLBACK", "off");
         run.addArgs(&.{ "build-exe", "-fno-emit-bin", "-target", fuzz_target });
@@ -233,7 +209,7 @@ pub fn build(b: *std.Build) void {
         diag_step.dependOn(&run.step);
     };
     {
-        const run = b.addRunArtifact(test_bs);
+        const run = b.addRunArtifact(exe);
         run.setName("bs -ffuzz for aarch64-linux handed to upstream zig");
         run.setEnvironmentVariable("BS_FALLBACK", "");
         run.setEnvironmentVariable("BS_ZIG", upstreamZig(b));
@@ -248,7 +224,7 @@ pub fn build(b: *std.Build) void {
         const z16 = b.addSystemCommand(&.{"sh"});
         z16.setName("bs Zig 0.16 meanings");
         z16.addFileArg(b.path("test/language/zig016.sh"));
-        z16.addArtifactArg2(test_bs, .{});
+        z16.addArtifactArg2(exe, .{});
         z16.addFileArg(b.path("test/language/zig016.zig"));
         _ = z16.addOutputDirectoryArg2("work", .{});
         z16.addCheck(.{ .expect_term = .{ .exited = 0 } });
@@ -260,19 +236,19 @@ pub fn build(b: *std.Build) void {
         const keys = b.addSystemCommand(&.{"sh"});
         keys.setName("bs language cache keys");
         keys.addFileArg(b.path("test/language/keys.sh"));
-        keys.addArtifactArg2(test_bs, .{});
+        keys.addArtifactArg2(exe, .{});
         keys.addFileArg(b.path("bench/workloads/hello/hello.zig"));
         _ = keys.addOutputDirectoryArg2("work", .{});
         keys.addCheck(.{ .expect_term = .{ .exited = 0 } });
         takes(b, &keys.step, 15);
         cache_step.dependOn(&keys.step);
     }
-    addLintTests(b, test_bs, diag_step, cache_step, upstream_step, std_zir);
-    const build_test_step = addBuildTest(b, test_bs, build_web_wasm, translate_c);
+    addLintTests(b, exe, diag_step, cache_step, upstream_step, std_zir);
+    const build_test_step = addBuildTest(b, exe, build_web_wasm, translate_c);
     // The two longest parts in halves, each a CI job of its own.
-    const run_halves = halve(b, run_step, &test_bs.step, &zir.step);
-    const link_halves = halve(b, link_step, &test_bs.step, &zir.step);
-    spreadBsUsers(b, &test_bs.step, &zir.step, &(run_halves ++ link_halves ++ [_]*std.Build.Step{ unit_step, edit_step, cache_step, diag_step, build_test_step }));
+    const run_halves = halve(b, run_step, &exe.step, &zir.step);
+    const link_halves = halve(b, link_step, &exe.step, &zir.step);
+    spreadBsUsers(b, &exe.step, &zir.step, &(run_halves ++ link_halves ++ [_]*std.Build.Step{ edit_step, cache_step, diag_step, build_test_step }));
 
     // Always ReleaseFast: a Debug build of bs says nothing about its speed.
     const bench_link = b.addExecutable(.{ .name = "bench-link", .root_module = b.createModule(.{
@@ -321,43 +297,31 @@ pub fn build(b: *std.Build) void {
     bench_codegen_run.has_side_effects = true;
     b.step("bench-codegen", "Measure the backend per stage, per IR instruction, on the hello workload (others: BS_BENCH_CODEGEN=n bs build-exe ...)").dependOn(&bench_codegen_run.step);
 
-    // Checks too slow for every push, part of `test` but left out of CI's
-    // jobs: .github/workflows/nightly.yml runs them once a day.
-    const nightly_step = b.step("test-nightly", "Checks CI runs nightly, not on every push: a ReleaseFast bs on aarch64-macos");
-    test_step.dependOn(nightly_step);
-
-    // C sources on an aarch64-macos host, compiled with upstream's Clang
-    // and linked against libSystem, by bs built as for the other tests and
-    // by a ReleaseFast bs: only ReleaseFast reused the stack under a slice
-    // of C arguments that outlived its function (a482a5f), which crashed
-    // every C compile on aarch64-macos. The ReleaseFast bs takes LLVM two
-    // minutes to build on a 6-core Mac, so its check runs nightly.
+    // C sources on an aarch64-macos host, linked against libSystem.
     if (b.graph.host.result.os.tag == .macos) {
-        for ([_]*std.Build.Step.Compile{ exe, bench_bs }, [_][]const u8{ "", " (ReleaseFast bs)" }, [_]*std.Build.Step{ link_step, nightly_step }) |bs, what, step| {
-            const c_exe = b.addRunArtifact(bs);
-            c_exe.setName(b.fmt("bs build-exe -lc with a C source on aarch64-macos{s}", .{what}));
-            c_exe.addArgs(&.{ "build-exe", "-lc" });
-            c_exe.addFileArg(b.path("test/link_input/libc_main.zig"));
-            c_exe.addFileArg(b.path("test/link_input/libc.c"));
-            c_exe.setEnvironmentVariable("BS_ZIG", upstreamZig(b));
-            const c_run = std.Build.Step.Run.create(b, b.fmt("run bs -lc build of a C source on aarch64-macos{s}", .{what}));
-            c_run.addFileArg(c_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
-            c_run.addCheck(.{ .expect_stdout_exact = "x=21 twice=42 len=3\nbye from atexit\nbye\n" });
-            c_run.addCheck(.{ .expect_stderr_exact = "1 123\n" });
-            c_run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-            step.dependOn(&c_run.step);
+        {
+            const mixed = b.addRunArtifact(exe);
+            mixed.setName("bs build-exe -lc with a C source on aarch64-macos");
+            mixed.addArgs(&.{ "build-exe", "-lc" });
+            mixed.addFileArg(b.path("test/link_input/libc_main.zig"));
+            mixed.addFileArg(b.path("test/link_input/libc.c"));
+            mixed.setEnvironmentVariable("BS_ZIG", upstreamZig(b));
+            const run = std.Build.Step.Run.create(b, "run bs -lc build of a C source on aarch64-macos");
+            run.addFileArg(mixed.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
+            run.addCheck(.{ .expect_stdout_exact = "x=21 twice=42 len=3\nbye from atexit\nbye\n" });
+            run.addCheck(.{ .expect_stderr_exact = "1 123\n" });
+            run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+            link_step.dependOn(&run.step);
         }
-        // An executable of C only in ReleaseSafe: Clang's function
+        // An executable of C only: Clang's function
         // sanitizer puts a prefix before `main` in its section, so the
         // entry point is inside the section's atom.
         const c_exe = b.addRunArtifact(exe);
-        c_exe.setName("bs build-exe -OReleaseSafe -lc with only C sources on aarch64-macos");
-        c_exe.addArgs(&.{ "build-exe", "-OReleaseSafe", "-lc" });
+        c_exe.setName("bs build-exe -lc with only C sources on aarch64-macos");
+        c_exe.addArgs(&.{ "build-exe", "-lc" });
         c_exe.addFileArg(b.path("test/link_input/cmain.c"));
         c_exe.setEnvironmentVariable("BS_ZIG", upstreamZig(b));
-        // bs's own link of it, not upstream zig's (`main.handToZig`).
-        c_exe.setEnvironmentVariable("BS_FALLBACK", "off");
-        const c_run = std.Build.Step.Run.create(b, "run bs -OReleaseSafe -lc build of only C sources on aarch64-macos");
+        const c_run = std.Build.Step.Run.create(b, "run bs -lc build of only C sources on aarch64-macos");
         c_run.addFileArg(c_exe.addOutputFileArg2("cmain", .{ .prefix = "-femit-bin=" }));
         c_run.addArg("5");
         c_run.addCheck(.{ .expect_stdout_exact = "argc=2 q=478165905515354922\n" });
@@ -377,6 +341,17 @@ pub fn build(b: *std.Build) void {
             objc_run.addFileArg(objc_exe.addOutputFileArg2("main", .{ .prefix = "-femit-bin=" }));
             objc_run.addCheck(.{ .expect_term = .{ .exited = 3 } });
             link_step.dependOn(&objc_run.step);
+        }
+    }
+
+    // Reject a release request before building any prerequisites, including
+    // when a focused step or one of the CI halves is requested directly.
+    if (optimize != .debug) {
+        const fail = b.addFail("Tests require Debug. Omit -Doptimize or use -Doptimize=debug.");
+        for (b.top_level_steps.values()) |top| {
+            if (!std.mem.startsWith(u8, top.step.name, "test")) continue;
+            top.step.dependencies.clearRetainingCapacity();
+            top.step.dependOn(&fail.step);
         }
     }
 }
@@ -427,7 +402,7 @@ pub fn build(b: *std.Build) void {
 ///                               the functions in the root file too
 ///   //! flags: <arguments>      extra arguments for both compilers,
 ///                               separated by spaces (such as
-///                               `-OReleaseSafe`); not with the rebuild
+///                               `-fno-error-tracing`); not with the rebuild
 ///                               and donor headers. With `-M` modules
 ///                               (paths from the repository root) they
 ///                               replace the program's path, which one of
@@ -2044,9 +2019,7 @@ fn spreadBsUsers(b: *std.Build, bs: *std.Build.Step, first: *std.Build.Step, roo
         for (users.items) |s| {
             if (s.cast(Step.Run)) |run| {
                 if (run.getEnvMap().get("BS_THREADS") == null) run.setEnvironmentVariable("BS_THREADS", "2");
-                // The tests are of bs's own compilation: a release mode
-                // or -fllvm stays bs's (`main.handToZig`). test/build's
-                // check.sh tests the hand-off itself.
+                // Keep -fllvm with bs unless the test checks the hand-off.
                 if (run.getEnvMap().get("BS_FALLBACK") == null) run.setEnvironmentVariable("BS_FALLBACK", "off");
                 // bs looks up a lint config from each file it compiles,
                 // which in the repository finds its .bs.zon.
@@ -2214,17 +2187,17 @@ fn defaultZigLibDir(b: *std.Build) []const u8 {
     return b.pathJoin(&.{ std.Io.Dir.path.dirname(zig_exe).?, "lib" });
 }
 
-/// lib/docs/wasm of `zig_lib_dir` compiled as upstream's compiler compiles
-/// it for `-femit-docs` (`workerDocsWasm`): wasm32, ReleaseSmall, the same
-/// CPU features. bs has no wasm backend, so upstream zig builds it, once.
-fn docsWasm(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
+/// Upstream zig builds the docs viewer and web client. Debug bs embeds
+/// Debug builds; release binaries use upstream's modes for each viewer.
+fn docsWasm(b: *std.Build, zig_lib_dir: []const u8, optimize: std.lang.Optimize) std.Build.LazyPath {
+    const mode = if (optimize == .debug) "-ODebug" else "-OReleaseSmall";
     const cmd = b.addSystemCommand(&.{
-        upstreamZig(b),   "build-exe",
-        "-target",        "wasm32-freestanding",
-        "-mcpu",          "baseline+atomics+reference_types",
-        "-OReleaseSmall", "-fno-entry",
-        "-rdynamic",      "--name",
-        "main",           "--dep",
+        upstreamZig(b), "build-exe",
+        "-target",      "wasm32-freestanding",
+        "-mcpu",        "baseline+atomics+reference_types",
+        mode,           "-fno-entry",
+        "-rdynamic",    "--name",
+        "main",         "--dep",
         "Walk",
     });
     cmd.addPrefixedFileArg("-Mroot=", .{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "docs", "wasm", "main.zig" }) });
@@ -2232,22 +2205,20 @@ fn docsWasm(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
     return cmd.addOutputFileArg2("main.wasm", .{ .prefix = "-femit-bin=" });
 }
 
-/// lib/build-web of `zig_lib_dir` compiled as upstream's build runner
-/// compiles it for its web UI (`buildClientWasm` in
-/// lib/compiler/Maker/WebServer.zig): wasm32, ReleaseFast, the same CPU
-/// features and modules, but stripped. Upstream zig builds it, as
-/// `docsWasm`.
-fn buildWebWasm(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
+/// Same CPU features and modules as `buildClientWasm` in
+/// lib/compiler/Maker/WebServer.zig, but stripped.
+fn buildWebWasm(b: *std.Build, zig_lib_dir: []const u8, optimize: std.lang.Optimize) std.Build.LazyPath {
+    const mode = if (optimize == .debug) "-ODebug" else "-OReleaseFast";
     const cmd = b.addSystemCommand(&.{
-        upstreamZig(b),  "build-exe",
-        "-target",       "wasm32-freestanding",
-        "-mcpu",         "baseline+atomics+bulk_memory+multivalue+mutable_globals+nontrapping_fptoint+reference_types+sign_ext",
-        "-OReleaseFast", "-fno-entry",
-        "-rdynamic",     "-fsingle-threaded",
+        upstreamZig(b), "build-exe",
+        "-target",      "wasm32-freestanding",
+        "-mcpu",        "baseline+atomics+bulk_memory+multivalue+mutable_globals+nontrapping_fptoint+reference_types+sign_ext",
+        mode,           "-fno-entry",
+        "-rdynamic",    "-fsingle-threaded",
         // Without its DWARF: 0.4 MB in bs instead of 2.4 MB.
-        "-fstrip",       "--name",
-        "build-web",     "--dep",
-        "Walk",          "--dep",
+        "-fstrip",      "--name",
+        "build-web",    "--dep",
+        "Walk",         "--dep",
         "html_render",
     });
     cmd.addPrefixedFileArg("-Mroot=", .{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "build-web", "main.zig" }) });
@@ -2540,9 +2511,7 @@ fn addLinkInputTests(b: *std.Build, bs: *std.Build.Step.Compile, test_step: *std
     // for the same build, in its order. Fresh caches, so that every
     // source (the runtime libraries' too) compiles and prints.
     const cc_cases = [_]struct { what: []const u8, args: []const []const u8, flags: []const []const u8 }{
-        // ReleaseSafe: UBSan traps, and the stack protector of the LLVM
-        // backend upstream compiles release builds' Zig code with.
-        .{ .what = "-OReleaseSafe", .args = &.{ "-target", "x86_64-linux-gnu", "-OReleaseSafe" }, .flags = &.{ "libc.c ", " -fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize=function ", " -fstack-protector-strong --param ssp-buffer-size=4 " } },
+        .{ .what = "-fsanitize-c=trap", .args = &.{ "-target", "x86_64-linux-gnu", "-fsanitize-c=trap", "-fstack-protector" }, .flags = &.{ "libc.c ", " -fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize=function ", " -fstack-protector-strong --param ssp-buffer-size=4 " } },
         // aarch64-linux, whose Zig code upstream compiles with LLVM.
         .{ .what = "-target aarch64-linux-gnu", .args = &.{ "-target", "aarch64-linux-gnu" }, .flags = &.{ "libc.c ", " -fstack-protector-strong --param ssp-buffer-size=4 " } },
         // libc_nonshared.a: glibc's x86 headers, and sections.

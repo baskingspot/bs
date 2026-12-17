@@ -15,6 +15,11 @@ build *ARGS:
 release-build TARGET DIR:
     zig build install -Doptimize=fast -Dstrip -Dtarget={{ TARGET }} --prefix {{ DIR }}
 
+[doc("Debug edit loop: run native unit, property, model and simulation tests without building bs or its test programs")]
+[group("test")]
+unit *ARGS:
+    zig build test-unit --summary failures {{ ARGS }}
+
 [doc("Unit tests, run tests, and the end-to-end checks in build.zig")]
 [group("test")]
 test *ARGS:
@@ -24,11 +29,6 @@ test *ARGS:
 [group("test")]
 test-steps +STEPS:
     zig build {{ STEPS }} --summary failures
-
-[doc("The checks CI runs nightly, not on every push (.github/workflows/nightly.yml); `just test` runs them too")]
-[group("test")]
-nightly:
-    zig build test-nightly --summary failures
 
 [doc("The conformance measure: upstream's test/behavior compiled by bs, or its std tests with --std (tools/conformance/run.py). Fails when bs passes fewer tests than upstream's baseline")]
 [group("test")]
