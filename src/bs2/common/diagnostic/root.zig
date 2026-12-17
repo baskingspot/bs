@@ -13,16 +13,17 @@ pub const Reason = union(enum) {
     loop_limit: u8,
     narrowing: struct { from: u8, to: u8 },
     argument_count: struct { expected: u8, found: u8 },
-    syntax,
-    lowering,
+    syntax: []const u8,
+    lowering: []const u8,
     unsupported_test,
 };
 
-/// The caller keeps the file path alive and unchanged through write.
+/// The caller keeps the file path and frontend message alive through write.
 pub const Diagnostic = struct {
     file: []const u8,
     location: Location,
     reason: Reason,
+    span: struct { start: u32, main: u32, end: u32 } = .{ .start = 0, .main = 0, .end = 0 },
 
     /// Use Zig string escapes, also escaping the field separator. A failed
     /// write may leave a prefix in the caller's writer. No allocation or flush.
@@ -47,8 +48,7 @@ pub const Diagnostic = struct {
             .loop_limit => |limit| try w.print("bs2 supports updating at most {d} distinct variables per loop\n", .{limit}),
             .narrowing => |r| try w.print("u{d} cannot represent all values of u{d}\n", .{ r.to, r.from }),
             .argument_count => |n| try w.print("expected {d} argument{s}, found {d}\n", .{ n.expected, if (n.expected == 1) "" else "s", n.found }),
-            .syntax => try w.writeAll("syntax error\n"),
-            .lowering => try w.writeAll("failed to lower source to ZIR\n"),
+            .syntax, .lowering => |message| try w.print("{s}\n", .{message}),
             .unsupported_test => try w.writeAll("unsupported test body: expected an empty body, a return, or a comparison guarding an error return\n"),
         }
     }
@@ -58,9 +58,9 @@ test "reasons preserve unsigned values, widths and one-based byte locations" {
     const cases = [_]struct { Reason, []const u8 }{
         .{ .{ .out_of_range = .{ .value = std.math.maxInt(u64), .bits = 32 } }, "value 18446744073709551615 does not fit in u32" },
         .{ .{ .narrowing = .{ .from = 32, .to = 8 } }, "u8 cannot represent all values of u32" },
-        .{ .syntax, "syntax error" },
+        .{ .{ .syntax = "expected expression" }, "expected expression" },
         .{ .{ .loop_limit = 16 }, "bs2 supports updating at most 16 distinct variables per loop" },
-        .{ .lowering, "failed to lower source to ZIR" },
+        .{ .{ .lowering = "unused local variable" }, "unused local variable" },
     };
     for (cases) |case| {
         const d: Diagnostic = .{ .file = "src/a.zig", .location = .{ .line = 2, .column = 23 }, .reason = case[0] };
@@ -75,7 +75,7 @@ test "escaped path stays in one field and every short writer fails" {
     const d: Diagnostic = .{
         .file = "é:\\n\n\r\t\x1b\xff:",
         .location = .{ .line = 1, .column = 7 },
-        .reason = .syntax,
+        .reason = .{ .syntax = "syntax error" },
     };
     const expected = "é\\x3a\\\\n\\n\\r\\t\\x1b\\xff\\x3a:1:7: error: syntax error\n";
     var buf: [expected.len]u8 = undefined;

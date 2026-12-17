@@ -167,7 +167,8 @@ const Revision = struct {
             .build_exe, .run => |b| try session.request(basename, b.entry),
             else => unreachable,
         };
-        errdefer session.cancel();
+        // supply rolls back its own failures and leaves the diagnostic for us.
+        errdefer if (session.state != .idle) session.cancel();
         const listen = command == .build_exe and command.build_exe.listen != null;
         while (requested) |name| {
             const input = try r.path(name);
@@ -213,9 +214,9 @@ const Revision = struct {
                     .src_path = try wip.addString(try r.path(d.file)),
                     .line = d.location.line - 1,
                     .column = d.location.column - 1,
-                    .span_start = 0,
-                    .span_main = 0,
-                    .span_end = 0,
+                    .span_start = d.span.start,
+                    .span_main = d.span.main,
+                    .span_end = d.span.end,
                 }),
             });
         } else {

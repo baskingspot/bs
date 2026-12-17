@@ -608,12 +608,61 @@ test "frontend diagnostics outlive failed discovery until the next request" {
     try testing.expect(s.diagnostic.?.reason == .syntax);
     try testing.expectEqual(2, s.diagnostic.?.location.line);
     try testing.expectEqual(13, s.diagnostic.?.location.column);
+    try testing.expectEqual(13, s.diagnostic.?.span.main);
+    var buf: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try s.diagnostic.?.write(&w);
+    try testing.expectEqualStrings("lib.zig:2:13: error: expected type expression, found 'EOF'\n", w.buffered());
     _ = try s.request("app.zig", "answer");
     try testing.expectEqual(null, s.diagnostic);
     try testing.expectError(error.Lowering, s.supply("pub fn leaf() u8 { var a = 1; return 1; }"));
     try testing.expectEqualStrings("app.zig", s.diagnostic.?.file);
     try testing.expect(s.diagnostic.?.reason == .lowering);
     try testing.expectEqual(24, s.diagnostic.?.location.column);
+    w = Io.Writer.fixed(&buf);
+    try s.diagnostic.?.writeMessage(&w);
+    try testing.expectEqualStrings("unused local variable\n", w.buffered());
+    s.cancel();
+    try testing.expectEqual(null, s.diagnostic);
+}
+
+test "frontend primary errors match Zig Debug even after releasing the input" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, anyerror, []const u8 }{
+        .{ "const a = 1;\nconst a = 2;", error.Lowering, "app.zig:1:7: error: duplicate struct member name 'a'\n" },
+        .{ "test missing {}", error.Lowering, "app.zig:1:6: error: use of undeclared identifier 'missing'\n" },
+        .{ "const name = \"abc", error.Syntax, "app.zig:1:18: error: string literal contains invalid byte: '\\x00'\n" },
+    }) |case| {
+        _ = try s.requestTests("app.zig", &.{});
+        {
+            const bytes = try gpa.dupeSentinel(u8, case[0], 0);
+            defer gpa.free(bytes);
+            try testing.expectError(case[1], s.supply(bytes));
+        }
+        var buf: [128]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try s.diagnostic.?.write(&w);
+        try testing.expectEqualStrings(case[2], w.buffered());
+    }
+}
+
+test "allocation failure cannot publish a partial frontend diagnostic" {
+    const Scenario = struct {
+        fn run(a: Allocator, source: [:0]const u8, expected: anyerror) !void {
+            var s = Session.init(a);
+            defer s.deinit();
+            s.begin(source, "leaf") catch |err| {
+                if (err == expected) return testing.expect(s.diagnostic != null);
+                try testing.expectEqual(null, s.diagnostic);
+                return err;
+            };
+            return error.ExpectedDiagnostic;
+        }
+    };
+    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "pub fn leaf(", error.Syntax });
+    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "test missing {}", error.Lowering });
+    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "export fn leaf() u8 { return 256; }", error.OutOfRange });
 }
 
 test "an import edit reparses one file and validates the cached caller" {

@@ -14,7 +14,6 @@ const elf_relocatable = @import("elf_relocatable");
 const ir = @import("ir");
 const objects = @import("objects");
 const scheduler = @import("scheduler");
-const Location = @import("source").Location;
 const runner = @import("test_runner");
 
 const Files = @import("Files.zig");
@@ -37,6 +36,7 @@ state: union(enum) {
     relink,
     building: Snapshot,
 },
+/// Owned until the next request, explicit cancel or deinit.
 diagnostic: ?Diagnostic,
 
 pub fn init(gpa: Allocator) Session {
@@ -128,11 +128,10 @@ const Snapshot = struct {
                     .test_root => sema.analyzeTest(decl),
                 }) catch |err| {
                     if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
-                    if (sema.reason) |reason| session.diagnostic = .{
-                        .file = try session.gpa.dupe(u8, file.path),
-                        .location = sema.location,
-                        .reason = reason,
-                    };
+                    if (sema.reason) |reason| {
+                        const path = try session.gpa.dupe(u8, file.path);
+                        session.diagnostic = .{ .file = path, .location = sema.location, .reason = reason };
+                    }
                     return err;
                 };
                 input.* = try copyInput(s.pending.allocator(), input.*);
@@ -184,7 +183,6 @@ pub const Job = struct {
 
 pub fn deinit(s: *Session) void {
     s.cancel();
-    if (s.diagnostic) |d| s.gpa.free(d.file);
     if (s.committed) |*prev| prev.release(&.empty);
     s.* = undefined;
 }
@@ -195,7 +193,7 @@ pub fn begin(s: *Session, source: [:0]const u8, entry: []const u8) !void {
 
 pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void {
     var requested: ?[]const u8 = try s.request(Files.root, entry);
-    errdefer s.cancel();
+    errdefer s.rollback();
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
     var inputs: Files.Inputs = .empty;
@@ -214,8 +212,7 @@ pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void
 /// A null entry requests a relocatable object rooted at all exports.
 pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     if (s.state != .idle) return error.Busy;
-    if (s.diagnostic) |d| s.gpa.free(d.file);
-    s.diagnostic = null;
+    s.clearDiagnostic();
     try Files.checkPath(root);
     s.state = .{ .discovering = .{ .snapshot = .{ .arena = .init(s.gpa), .pending = .init(s.gpa), .entry = entry }, .paths = .empty } };
     errdefer s.cancel();
@@ -241,21 +238,13 @@ pub fn requestTests(s: *Session, root: []const u8, filters: []const []const u8) 
 /// Null means discovery is complete and lowering can start.
 pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     if (s.state != .discovering) return error.NotRequested;
-    errdefer s.cancel();
+    errdefer s.rollback();
     const d = &s.state.discovering;
     const arena = d.snapshot.arena.allocator();
     const files = &d.snapshot.files;
     const path = d.paths.keys()[files.by_path.count()];
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
-    var failure: Location = undefined;
-    const imports = files.observe(s.gpa, arena, path, bytes, previous, &failure) catch |err| {
-        if (err == error.Syntax or err == error.Lowering) s.diagnostic = .{
-            .file = try s.gpa.dupe(u8, path),
-            .location = failure,
-            .reason = if (err == error.Syntax) .syntax else .lowering,
-        };
-        return err;
-    };
+    const imports = try files.observe(s.gpa, arena, path, bytes, previous, &s.diagnostic);
     for (imports) |dep| try d.paths.put(arena, dep, {});
     if (files.by_path.count() < d.paths.count()) return d.paths.keys()[files.by_path.count()];
     if (d.filters) |filters| {
@@ -282,6 +271,21 @@ fn sameEntry(a: ?[]const u8, b: ?[]const u8) bool {
 }
 
 pub fn cancel(s: *Session) void {
+    s.clearDiagnostic();
+    s.rollback();
+}
+
+fn clearDiagnostic(s: *Session) void {
+    const d = s.diagnostic orelse return;
+    s.gpa.free(d.file);
+    switch (d.reason) {
+        .syntax, .lowering => |message| s.gpa.free(message),
+        else => {},
+    }
+    s.diagnostic = null;
+}
+
+fn rollback(s: *Session) void {
     s.jobs.cancel();
     const keep = if (s.committed) |*prev| &prev.files else &Files.empty;
     switch (s.state) {

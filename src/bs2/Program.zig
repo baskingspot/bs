@@ -5,13 +5,13 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
+const Diagnostic = @import("diagnostic").Diagnostic;
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 const ir = @import("ir");
 const LineIndex = @import("source").LineIndex;
-const Location = @import("source").Location;
 const Layout = @import("types").Layout;
 
 const Program = @This();
@@ -25,23 +25,36 @@ imports: []const []const u8,
 
 /// Let the frontend free temporary buffers as it goes. Only the declaration
 /// and import indexes live in the same arena as the source.
-pub fn parse(gpa: Allocator, arena: Allocator, source: [:0]const u8, failure: *Location) !Program {
+/// On Syntax or Lowering the caller owns failure's path and message via gpa.
+pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:0]const u8, failure: *?Diagnostic) !Program {
     const lines = try LineIndex.init(arena, source);
     var tree = try Ast.parse(gpa, source, .{ .language = .newest });
     errdefer tree.deinit(gpa);
-    if (tree.errors.len != 0) {
-        const first = tree.errors[0];
-        failure.* = lines.location(tree.tokenStart(first.token) + tree.errorOffset(first)).?;
-        return error.Syntax;
-    }
+    // AstGen also renders parser errors, including invalid bytes inside tokens.
     var zir = try frontend.AstGen.generate(gpa, tree);
     errdefer zir.deinit(gpa);
     if (zir.hasCompileErrors()) {
         const errors = zir.extraData(Inst.CompileErrors, zir.extra[@backingInt(Zir.ExtraIndex.compile_errors)]);
         const first = zir.extraData(Inst.CompileErrors.Item, errors.end).data;
-        const token = if (first.node.unwrap()) |node| tree.nodeMainToken(node) else first.token.unwrap().?;
-        failure.* = lines.location(tree.tokenStart(token) + first.byte_offset).?;
-        return error.Lowering;
+        const span = if (first.node.unwrap()) |node| tree.nodeToSpan(node) else token: {
+            var span = tree.tokenToSpan(first.token.unwrap().?);
+            span.start += first.byte_offset;
+            span.main = span.start;
+            break :token span;
+        };
+        const syntax = tree.errors.len != 0;
+        const message = try gpa.dupe(u8, zir.nullTerminatedString(first.msg));
+        const file = gpa.dupe(u8, file_path) catch |err| {
+            gpa.free(message);
+            return err;
+        };
+        failure.* = .{
+            .file = file,
+            .location = lines.location(span.main).?,
+            .span = .{ .start = span.start, .main = span.main, .end = span.end },
+            .reason = if (syntax) .{ .syntax = message } else .{ .lowering = message },
+        };
+        return if (syntax) error.Syntax else error.Lowering;
     }
     var p: Program = .{ .tree = tree, .lines = lines, .zir = zir, .decls = .empty, .records = .empty, .imports = &.{} };
     const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];

@@ -4,8 +4,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const Diagnostic = @import("diagnostic").Diagnostic;
 const import_path = @import("import_path");
-const Location = @import("source").Location;
 
 const Program = @import("Program.zig");
 
@@ -28,13 +28,13 @@ pub const File = struct {
     imports: std.array_hash_map.String([]const u8),
     symbols: []const []const u8,
 
-    fn parse(gpa: Allocator, path: []const u8, source: [:0]const u8, failure: *Location) !*File {
+    fn parse(gpa: Allocator, path: []const u8, source: [:0]const u8, failure: *?Diagnostic) !*File {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
         const file = try a.create(File);
         file.path = try a.dupe(u8, path);
-        file.program = try Program.parse(gpa, a, try a.dupeSentinel(u8, source, 0), failure);
+        file.program = try Program.parse(gpa, a, path, try a.dupeSentinel(u8, source, 0), failure);
         errdefer file.program.deinit(gpa);
         file.imports = .empty;
         try file.imports.ensureTotalCapacity(a, file.program.imports.len);
@@ -92,7 +92,7 @@ pub fn checkPath(path: []const u8) !void {
     if (std.mem.findAny(u8, path, "/\\:\x00") != null or !std.mem.endsWith(u8, path, ".zig")) return error.UnsupportedImport;
 }
 
-pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, bytes: [:0]const u8, previous: *const Files, failure: *Location) ![]const []const u8 {
+pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, bytes: [:0]const u8, previous: *const Files, failure: *?Diagnostic) ![]const []const u8 {
     try files.by_path.ensureUnusedCapacity(arena, 1);
     const file = reuse: {
         if (previous.by_path.get(path)) |prev| {
