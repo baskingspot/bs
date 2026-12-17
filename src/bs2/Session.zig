@@ -94,7 +94,8 @@ const Snapshot = struct {
             s.test_symbols = symbols;
         } else {
             const entry = queue.get(s.entry) orelse return error.MissingEntry;
-            if ((try entry.function.file.program.function(s.entry)).signature.count != 0) return error.UnsupportedEntry;
+            const signature = (try entry.function.file.program.function(s.entry)).signature;
+            if (signature.count != 0 or signature.result == .boolean) return error.UnsupportedEntry;
         }
         try s.units.ensureTotalCapacity(a, queue.count());
         var i: usize = 0;

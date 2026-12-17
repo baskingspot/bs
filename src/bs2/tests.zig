@@ -155,6 +155,29 @@ test "saturation clamps before widening and does not borrow the return width" {
     try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return 16 *| 16; }", "start"));
 }
 
+test "boolean and byte signatures invalidate callers despite identical storage" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return lib.take(lib.pred(21)); }
+    };
+    const pred = "pub fn pred(x: u8) bool { if (x == 0) return false; return 100 / x > 2; } ";
+    const take = "pub fn take(ok: bool) u8 { return if (ok) 42 else 1; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compileFiles(&.{ root, library(pred ++ take) }, "start");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedCondition, s.compileFiles(&.{ root, library("pub fn pred(x: u8) u8 { return x; } " ++ take) }, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.compileFiles(&.{ root, library(pred ++ "pub fn take(ok: u8) u8 { return ok; }") }, "start"));
+    const recovered = try s.compileFiles(&.{ root, library(pred ++ take) }, "start");
+    defer gpa.free(recovered);
+    try testing.expectEqualSlices(u8, image, recovered);
+    const bytes = "pub fn pred(x: u8) u8 { return x; } ";
+    const integers = try s.compileFiles(&.{ root, library(bytes ++ "pub fn take(ok: u8) u8 { return ok; }") }, "start");
+    defer gpa.free(integers);
+    try testing.expectError(error.UnsupportedCondition, s.compileFiles(&.{ root, library(bytes ++ take) }, "start"));
+}
+
 test "a narrowing argument follows its imported parameter across revisions" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");

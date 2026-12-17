@@ -16,7 +16,14 @@ const Program = @import("Program.zig");
 
 const Sema = @This();
 const Operand = union(enum) { literal: u64, value: ir.Ref };
-const Local = union(enum) { integer: Operand, boolean: ir.Ref };
+const Local = union(enum) {
+    integer: Operand,
+    boolean: ir.Ref,
+
+    fn typed(ty: Program.Scalar, ref: ir.Ref) Local {
+        return if (ty == .boolean) .{ .boolean = ref } else .{ .integer = .{ .value = ref } };
+    }
+};
 pub const Dependency = struct { target: Program.Target, signature: Program.Signature };
 const Binding = struct { dependency: Dependency, decl: Files.Decl };
 
@@ -70,21 +77,22 @@ pub fn analyze(s: *Sema, name: []const u8) !ir.Function {
     const last = info.body[info.body.len - 1];
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     for (info.params, 0..) |param, index| {
-        const ref = try s.add(.{ .width = info.signature.parameters[index], .kind = .{ .parameter = @intCast(index) } });
-        try s.locals.put(s.arena, param.toRef(), .{ .integer = .{ .value = ref } });
+        const ty = info.signature.parameters[index];
+        const ref = try s.add(.{ .width = ty.storage(), .kind = .{ .parameter = @intCast(index) } });
+        try s.locals.put(s.arena, param.toRef(), Local.typed(ty, ref));
     }
 
-    if (try s.statementsBeforeReturn(statements[0 .. statements.len - 1], info.body, info.signature.result)) return s.finish(info.signature.result);
+    if (try s.statementsBeforeReturn(statements[0 .. statements.len - 1], info.body, info.signature.result)) return s.finish(info.signature.result.storage());
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(operand))).?;
     try s.returnExpr(p.data(last).un_node.operand, info.signature.result, 0);
-    return s.finish(info.signature.result);
+    return s.finish(info.signature.result.storage());
 }
 
 // Pair each source statement with its ZIR result. A comptime-true guard
 // terminates the body; a runtime guard leaves the false arm open.
-fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, width: ?ir.Width) !bool {
+fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: ?Program.Scalar) !bool {
     const p = &s.file.program;
-    const unsupported = if (width == null) error.UnsupportedTest else error.UnsupportedBody;
+    const unsupported = if (result == null) error.UnsupportedTest else error.UnsupportedBody;
     var count: usize = 0;
     var store: ?Inst.Bin = null;
     if (statements.len != 0) for (body) |inst| {
@@ -109,11 +117,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
             if (p.tag(block) == .loop) {
-                try s.lowerLoop(stmt, block, width);
+                try s.lowerLoop(stmt, block, result);
                 continue;
             }
             if (!p.returnGuard(stmt)) return unsupported;
-            if (try s.guard(block, width)) return true;
+            if (try s.guard(block, result)) return true;
             continue;
         }
         if (p.tree.nodeTag(stmt) != .simple_var_decl) return unsupported;
@@ -147,6 +155,7 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
     if (s.locals.contains(ref)) return;
     const p = &s.file.program;
     const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .call, .field_call => return s.locals.put(s.arena, ref, try s.lowerCall(i, 0)),
         .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => true,
         .as_node => p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type == .bool_type,
         else => false,
@@ -161,18 +170,18 @@ fn assign(s: *Sema, store: Inst.Bin) !void {
     current.* = try s.coerce(try s.expression(store.rhs, 0, null), width);
 }
 
-fn guard(s: *Sema, block: Inst.Index, width: ?ir.Width) !bool {
+fn guard(s: *Sema, block: Inst.Index, result: ?Program.Scalar) !bool {
     const p = &s.file.program;
-    const unsupported = if (width == null) error.UnsupportedTest else error.UnsupportedBody;
+    const unsupported = if (result == null) error.UnsupportedTest else error.UnsupportedBody;
     if (p.tag(block) != .block) return unsupported;
     const cond = try p.conditional(block);
     if (cond.no.len != 1 or try p.result(cond.no) != .void_value or cond.yes.len == 0) return unsupported;
     const last = cond.yes[cond.yes.len - 1];
     const edge = try s.branch(cond.condition, 0);
     if (edge == .known and !edge.known) return false;
-    if (width) |w| {
+    if (result) |ty| {
         if (p.tag(last) != .ret_node) return unsupported;
-        try s.returnExpr(p.data(last).un_node.operand, w, 0);
+        try s.returnExpr(p.data(last).un_node.operand, ty, 0);
     } else {
         if (p.tag(last) != .ret_err_value) return unsupported;
         try s.endReturn(try s.testError(last));
@@ -182,7 +191,7 @@ fn guard(s: *Sema, block: Inst.Index, width: ?ir.Width) !bool {
     return false;
 }
 
-fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?ir.Width) !void {
+fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program.Scalar) !void {
     const p = &s.file.program;
     const loop = try p.loopUpdates(block, stmt);
     // Only assignments can change the environment in this body. No new
@@ -288,7 +297,7 @@ fn commonWidth(s: *const Sema, lhs: Operand, rhs: Operand) ?ir.Width {
     return if (left == 0 and right == 0) null else @fromBackingInt(@max(left, right));
 }
 
-fn returnExpr(s: *Sema, ref: Inst.Ref, result: ir.Width, depth: u32) anyerror!void {
+fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Scalar, depth: u32) anyerror!void {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     if (ref.toIndex()) |i| {
@@ -304,7 +313,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: ir.Width, depth: u32) anyerror!vo
             }
         }
     }
-    try s.endReturn(try s.coerce(try s.expression(ref, depth, null), result));
+    try s.endReturn(if (result == .boolean) try s.boolValue(ref, depth) else try s.coerce(try s.expression(ref, depth, null), result.integer));
 }
 
 fn beginElse(s: *Sema, index: ir.Ref) !void {
@@ -314,6 +323,15 @@ fn beginElse(s: *Sema, index: ir.Ref) !void {
 const Edge = union(enum) { known: bool, runtime: ir.Ref };
 
 fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    if (s.locals.get(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
+    if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
+        .call, .field_call => {
+            const local = try s.lowerCall(i, depth);
+            return if (local == .boolean) local.boolean else error.UnsupportedCondition;
+        },
+        else => {},
+    };
     const edge = try s.branch(condition, depth);
     if (edge == .known) return s.coerce(.{ .literal = @intFromBool(edge.known) }, .byte);
     const yes = try s.endArm(try s.coerce(.{ .literal = 1 }, .byte));
@@ -333,6 +351,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
+        .call, .field_call => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, .byte)),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             if (cast.dest_type != .bool_type) return error.UnsupportedCondition;
@@ -486,6 +505,47 @@ fn castWidth(s: *const Sema, ref: Inst.Ref, arg_width: ?ir.Width) !ir.Width {
     return Program.width(ref);
 }
 
+fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
+    const p = &s.file.program;
+    const d = p.data(i);
+    var target: Program.Target = undefined;
+    var buf: [ir.max_arguments]Inst.Ref = undefined;
+    const args = if (p.tag(i) == .call) direct: {
+        const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index);
+        target = .{ .owner = null, .name = try p.declName(call.data.callee) };
+        break :direct try p.arguments(call.end, call.data.flags.args_len, &buf);
+    } else field: {
+        const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
+        target = .{ .owner = try p.declName(call.data.obj_ptr), .name = p.zir.nullTerminatedString(call.data.field_name_start) };
+        break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
+    };
+    const binding = try s.bind(target);
+    const sig = binding.dependency.signature;
+    if (args.len != sig.count) {
+        s.reason = .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len) } };
+        return error.ArgumentCount;
+    }
+    // Resolve parameter types first, but emit the outer call last.
+    var inputs: [ir.max_arguments]ir.Ref = undefined;
+    for (args, 0..) |arg, index| {
+        const ty = sig.parameters[index];
+        if (ty == .boolean) {
+            inputs[index] = try s.boolValue(arg, depth + 1);
+            continue;
+        }
+        const v = try s.expression(arg, depth + 1, ty.integer);
+        inputs[index] = s.coerce(v, ty.integer) catch |err| {
+            if (err == error.OutOfRange) return error.ArgumentOutOfRange;
+            return err;
+        };
+    }
+    try s.bindings.append(s.arena, binding);
+    const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+    try s.arguments.appendSlice(s.arena, inputs[0..sig.count]);
+    const value = try s.add(.{ .width = sig.result.storage(), .kind = .{ .call = .{ .start = start, .len = sig.count } } });
+    return Local.typed(sig.result, value);
+}
+
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (s.locals.get(ref)) |local| return if (local == .integer) local.integer else error.UnsupportedExpression;
@@ -498,36 +558,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
         .int => return .{ .literal = d.int },
         .load => return .{ .value = s.variables.get(d.un_node.operand) orelse return error.UnsupportedExpression },
         .call, .field_call => {
-            var target: Program.Target = undefined;
-            var buf: [ir.max_arguments]Inst.Ref = undefined;
-            const args = if (p.tag(i) == .call) direct: {
-                const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index);
-                target = .{ .owner = null, .name = try p.declName(call.data.callee) };
-                break :direct try p.arguments(call.end, call.data.flags.args_len, &buf);
-            } else field: {
-                const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
-                target = .{ .owner = try p.declName(call.data.obj_ptr), .name = p.zir.nullTerminatedString(call.data.field_name_start) };
-                break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
-            };
-            const binding = try s.bind(target);
-            const sig = binding.dependency.signature;
-            if (args.len != sig.count) {
-                s.reason = .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len) } };
-                return error.ArgumentCount;
-            }
-            // Resolve parameter types first, but emit the outer call last.
-            var inputs: [ir.max_arguments]ir.Ref = undefined;
-            for (args, 0..) |arg, index| {
-                const v = try s.expression(arg, depth + 1, sig.parameters[index]);
-                inputs[index] = s.coerce(v, sig.parameters[index]) catch |err| {
-                    if (err == error.OutOfRange) return error.ArgumentOutOfRange;
-                    return err;
-                };
-            }
-            try s.bindings.append(s.arena, binding);
-            const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
-            try s.arguments.appendSlice(s.arena, inputs[0..sig.count]);
-            return .{ .value = try s.add(.{ .width = sig.result, .kind = .{ .call = .{ .start = start, .len = sig.count } } }) };
+            const local = try s.lowerCall(i, depth);
+            return if (local == .integer) local.integer else error.UnsupportedExpression;
         },
         .bit_not, .byte_swap, .bit_reverse => |tag| {
             const operand = try s.expression(d.un_node.operand, depth + 1, null);

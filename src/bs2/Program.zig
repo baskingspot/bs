@@ -110,10 +110,23 @@ pub fn width(ref: Inst.Ref) !ir.Width {
     };
 }
 
+pub const Scalar = union(enum) {
+    boolean,
+    integer: ir.Width,
+
+    fn fromRef(ref: Inst.Ref) !Scalar {
+        return if (ref == .bool_type) .boolean else .{ .integer = try width(ref) };
+    }
+
+    pub fn storage(ty: Scalar) ir.Width {
+        return if (ty == .boolean) .byte else ty.integer;
+    }
+};
+
 pub const Signature = struct {
-    parameters: [ir.max_arguments]ir.Width,
+    parameters: [ir.max_arguments]Scalar,
     count: u8,
-    result: ir.Width,
+    result: Scalar,
 };
 
 pub fn function(p: *const Program, name: []const u8) !struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index } {
@@ -124,11 +137,11 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
     const info = p.zir.getFnInfo(i);
     if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
-    var sig: Signature = .{ .parameters = @splat(.byte), .count = @intCast(info.total_params_len), .result = try width(info.ret_ty_ref) };
+    var sig: Signature = .{ .parameters = @splat(.boolean), .count = @intCast(info.total_params_len), .result = try Scalar.fromRef(info.ret_ty_ref) };
     for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
-        sig.parameters[index] = try width(try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)));
+        sig.parameters[index] = try Scalar.fromRef(try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)));
     }
     return .{ .body = info.body, .params = params, .signature = sig };
 }
