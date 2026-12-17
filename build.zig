@@ -135,14 +135,29 @@ pub fn build(b: *std.Build) void {
     elf.addImport("atom", atom);
     bs2.addImport("atom", atom);
     bs2.addImport("elf", elf);
+    const types = domains.add("compiler/types");
+    bs2.addImport("types", types);
+    inline for (.{ "aggregate", "iteration" }) |name| {
+        const module = domains.add("compiler/" ++ name);
+        module.addImport(frontend.name, frontend.module);
+        bs2.addImport(name, module);
+    }
     const ir = domains.add("compiler/ir");
-    ir.addImport("types", domains.add("compiler/types"));
+    ir.addImport("types", types);
+    ir.addImport("memory", domains.add("compiler/memory"));
     bs2.addImport("ir", ir);
     _ = domains.add("codegen/aarch64");
     bs2.addImport("x86_64", domains.add("codegen/x86_64"));
     bs2.addImport("scheduler", domains.add("session/scheduler"));
     bs2_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bs2 })).step);
     unit_step.dependOn(bs2_step);
+    const coverage = domains.add("tooling/coverage");
+    coverage.addImport("session", bs2);
+    coverage.addImport("test_runner", runner);
+    coverage.addImport(frontend.name, frontend.module);
+    const measure = b.addRunArtifact(b.addExecutable(.{ .name = "coverage-bs2", .root_module = coverage }));
+    measure.addPassthruArgs();
+    b.step("coverage-bs2", "Count behavior test roots bs2 can compile and link in Debug").dependOn(&measure.step);
     const driver = b.createModule(.{
         .root_source_file = b.path("src/bs2/driver/main/root.zig"),
         .target = target,

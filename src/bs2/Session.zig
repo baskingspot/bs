@@ -142,7 +142,7 @@ const Snapshot = struct {
             for (sema.bindings.items, relocations, 0..) |binding, *relocation, index| {
                 bindings[index] = binding.dependency;
                 const symbol = binding.decl.symbol();
-                relocation.* = .{ .target = symbol, .offset = if (reuse) old.?.relocations[index].offset else undefined };
+                relocation.* = .{ .target = symbol, .kind = .call, .offset = if (reuse) old.?.relocations[index].offset else undefined };
                 try queue.put(scratch, symbol, .{ .function = binding.decl });
             }
             const reads = try a.dupe(Program.Read, if (reuse) old.?.reads else sema.reads.items);

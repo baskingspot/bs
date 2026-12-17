@@ -10,7 +10,9 @@ pub const usage =
     \\Usage: bs2 build-exe <root.zig> [options] [-femit-bin=<path>]
     \\       bs2 run <root.zig> [options]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
+    \\                [-fno-emit-bin | -femit-bin[=<path>]] [--test-no-exec]
     \\       bs2 help | version
+    \\Tests run by default. -fno-emit-bin checks only. --test-no-exec builds without running.
     \\Build and run options: -fentry=<name> (default main), -target <triple> (default native), -O Debug
     \\Currently supports static x86_64-linux Debug executables with an
     \\export fn main() u8 entry point and imports of sibling Zig files.
@@ -26,9 +28,13 @@ pub const Command = union(enum) {
 };
 
 pub const Test = struct {
+    const Emit = union(enum) { none, temporary, path: []const u8 };
+
     root: []const u8,
     target: []const u8,
     filters: []const []const u8,
+    emit: Emit,
+    no_exec: bool,
 };
 
 pub const Build = struct {
@@ -59,6 +65,8 @@ pub fn parse(arena: Allocator, args: []const []const u8) !Command {
     var root: ?[]const u8 = null;
     var entry: ?[]const u8 = null;
     var output: ?[]const u8 = null;
+    var emit: Test.Emit = .temporary;
+    var no_exec = false;
     var target: ?[]const u8 = null;
     var debug = false;
     var i: usize = 1;
@@ -70,10 +78,20 @@ pub fn parse(arena: Allocator, args: []const []const u8) !Command {
             if (!std.zig.isValidId(name)) return error.InvalidEntry;
             entry = name;
         } else if (std.mem.cutPrefix(u8, arg, "-femit-bin=")) |path| {
-            if (run or is_test) return error.UnsupportedOption;
-            if (output != null) return error.DuplicateOption;
-            if (path.len == 0) return error.InvalidOutput;
-            output = path;
+            if (run) return error.UnsupportedOption;
+            if (is_test) {
+                emit = .{ .path = path };
+            } else {
+                if (output != null) return error.DuplicateOption;
+                if (path.len == 0) return error.InvalidOutput;
+                output = path;
+            }
+        } else if (is_test and std.mem.eql(u8, arg, "-femit-bin")) {
+            emit = .temporary;
+        } else if (is_test and std.mem.eql(u8, arg, "-fno-emit-bin")) {
+            emit = .none;
+        } else if (is_test and std.mem.eql(u8, arg, "--test-no-exec")) {
+            no_exec = true;
         } else if (is_test and std.mem.eql(u8, arg, "--test-filter")) {
             i += 1;
             if (i == args.len) return error.MissingTestFilter;
@@ -97,7 +115,14 @@ pub fn parse(arena: Allocator, args: []const []const u8) !Command {
     }
     const file = root orelse return error.MissingRoot;
     const triple = target orelse "native";
-    if (is_test) return .{ .@"test" = .{ .root = file, .target = triple, .filters = filters.items } };
+    if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
+    if (is_test) return .{ .@"test" = .{
+        .root = file,
+        .target = triple,
+        .filters = filters.items,
+        .emit = emit,
+        .no_exec = no_exec,
+    } };
     const build: Build = .{
         .root = file,
         .output = output,
@@ -141,12 +166,24 @@ test "test shares build validation but has its own options" {
     try testing.expectError(error.MissingTestFilter, parse(a, &.{ "test", "a.zig", "--test-filter" }));
     try testing.expectError(error.ExpectedDebug, parse(a, &.{ "test", "a.zig", "-O", "ReleaseFast" }));
     try testing.expectError(error.DuplicateOption, parse(a, &.{ "test", "-target", "native", "a.zig", "-target", "native" }));
-    for ([_][]const u8{ "-fentry=start", "-femit-bin=out" }) |arg| {
-        try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "a.zig", arg }));
-    }
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "a.zig", "-fentry=start" }));
+    try testing.expectError(error.InvalidOutput, parse(a, &.{ "test", "a.zig", "-femit-bin=" }));
     for ([_][]const u8{ "run", "build-exe" }) |cmd| {
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "--test-filter", "x" }));
+        try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "-fno-emit-bin" }));
+        try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "--test-no-exec" }));
     }
+}
+
+test "last test emission option wins independently of --test-no-exec" {
+    const a = testing.allocator;
+    const check = (try parse(a, &.{ "test", "-femit-bin=x", "a.zig", "-fno-emit-bin" })).@"test";
+    try testing.expect(check.emit == .none);
+    const run = (try parse(a, &.{ "test", "a.zig", "-femit-bin=x", "-femit-bin" })).@"test";
+    try testing.expect(run.emit == .temporary and !run.no_exec);
+    const build = (try parse(a, &.{ "test", "--test-no-exec", "-fno-emit-bin", "a.zig", "-femit-bin=x=y" })).@"test";
+    try testing.expectEqualStrings("x=y", build.emit.path);
+    try testing.expect(build.no_exec);
 }
 
 test "generated option subsets and orderings preserve values and reject repeats" {

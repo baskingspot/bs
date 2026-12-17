@@ -82,8 +82,21 @@ pub fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8) !bool 
         };
         try out.print("{d}/{d} {s}...{s}\n", .{ i, tests.len, t.name, label });
     }
-    try out.print("{d} passed; {d} skipped; {d} failed.\n", .{ tests.len - failed - skipped, skipped, failed });
+    if (failed == 0 and skipped == 0) {
+        try out.print("All {d} tests passed.\n", .{tests.len});
+    } else {
+        try out.print("{d} passed; {d} skipped; {d} failed.\n", .{ tests.len - failed - skipped, skipped, failed });
+    }
     return failed == 0;
+}
+
+test "all passing includes an empty selection" {
+    const tests = [_]Test{.{ .name = "t", .decl = .main_struct_inst }};
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try testing.expect(try report(&out, &.{}, ""));
+    try testing.expect(try report(&out, &tests, "\x00"));
+    try testing.expectEqualStrings("All 0 tests passed.\n1/1 t...OK\nAll 1 tests passed.\n", out.buffered());
 }
 
 test "only a complete report without failures succeeds" {

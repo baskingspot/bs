@@ -1,0 +1,253 @@
+//! Recover a runtime for statement from AstGen's counter loop. Sema
+//! resolves the iterable's type and evaluates the expressions in the body.
+
+const std = @import("std");
+const print = std.debug.print;
+const testing = std.testing;
+
+const frontend = @import("frontend");
+const Ast = frontend.Ast;
+const Node = Ast.Node.Index;
+const Zir = frontend.Zir;
+const Inst = Zir.Inst;
+
+pub const Loop = struct {
+    iterable: Inst.Ref,
+    element: Inst.Ref,
+    index: ?Inst.Ref,
+    body: []const Inst.Index,
+    statements: []const Node,
+};
+
+/// Pass the statement and its corresponding ZIR instruction. The slices
+/// borrow the frontend data and, for short bodies, the caller's buffer.
+pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) error{UnsupportedBody}!Loop {
+    const syntax = tree.fullFor(stmt) orelse return error.UnsupportedBody;
+    if (tree.language != .zig_0_17 or syntax.inline_token != null or syntax.label_token != null or syntax.ast.else_expr != .none) return error.UnsupportedBody;
+    const inputs = syntax.ast.inputs;
+    if (inputs.len > 2 or tree.nodeTag(inputs[0]) == .for_range) return error.UnsupportedBody;
+    const indexed = inputs.len == 2;
+    if (indexed and tree.nodeTag(inputs[1]) != .for_range) return error.UnsupportedBody;
+
+    const z: Reader = .{ .zir = zir };
+    if (z.tag(loop) != .loop) return error.UnsupportedBody;
+    const steps = z.block(loop);
+    if (steps.len != 5 or z.tag(steps[0]) != .load or z.tag(steps[1]) != .block or z.tag(steps[2]) != .add_unsafe or z.tag(steps[3]) != .store_node or z.tag(steps[4]) != .repeat) return error.UnsupportedBody;
+    const index = steps[0].toRef();
+    const inc = z.bin(steps[2]);
+    const store = z.bin(steps[3]);
+    if (inc.lhs != index or inc.rhs != .one_usize or store.lhs != z.data(steps[0]).un_node.operand or store.rhs != steps[2].toRef()) return error.UnsupportedBody;
+
+    const check = z.block(steps[1]);
+    if (check.len != 2 or z.tag(check[0]) != .cmp_lt or z.tag(check[1]) != .condbr) return error.UnsupportedBody;
+    const cmp = z.bin(check[0]);
+    const len = cmp.rhs.toIndex() orelse return error.UnsupportedBody;
+    if (cmp.lhs != index or z.tag(len) != .for_len) return error.UnsupportedBody;
+    const lengths = zir.extraData(Inst.MultiOp, z.data(len).pl_node.payload_index);
+    if (lengths.data.operands_len != 2 * inputs.len) return error.UnsupportedBody;
+    const refs = zir.refSlice(lengths.end, lengths.data.operands_len);
+    // Each input contributes a pair. Only the iterable may constrain length.
+    for (refs[1..]) |ref| if (ref != .none) return error.UnsupportedBody;
+
+    const branch = zir.extraData(Inst.CondBr, z.data(check[1]).pl_node.payload_index);
+    if (branch.data.condition != check[0].toRef() or branch.data.else_body_len != 1) return error.UnsupportedBody;
+    const yes = zir.bodySlice(branch.end, branch.data.then_body_len);
+    const no = zir.bodySlice(branch.end + yes.len, 1);
+    if (yes.len < 4 or !z.voidBreak(no[0], loop) or !z.voidBreak(yes[yes.len - 1], steps[1]) or z.tag(yes[yes.len - 2]) != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
+    if (z.tag(yes[0]) != .elem_val) return error.UnsupportedBody;
+    // AstGen inserts a reference next to the value when a field or method
+    // takes its address. The capture still binds the value itself.
+    const binding: usize = if (z.tag(yes[1]) == .ref and z.data(yes[1]).un_tok.operand == yes[0].toRef()) 2 else 1;
+    const prefix = binding + 1 + @as(usize, @intFromBool(indexed));
+    if (yes.len < prefix + 2 or !z.capture(yes[binding], yes[0].toRef())) return error.UnsupportedBody;
+    const elem = z.bin(yes[0]);
+    if (elem.lhs != refs[0] or elem.rhs != index) return error.UnsupportedBody;
+    // Only a zero-based counter binds the load directly. Other starts
+    // introduce an addition, even when the range has no upper bound.
+    if (indexed and !z.capture(yes[binding + 1], index)) return error.UnsupportedBody;
+
+    const body = yes[prefix .. yes.len - 2];
+    const expr = syntax.ast.then_expr;
+    const statements = tree.blockStatements(buf, expr) orelse blk: {
+        buf[0] = expr;
+        break :blk buf[0..1];
+    };
+    var n: usize = 0;
+    for (body) |inst| {
+        const tag = z.tag(inst);
+        switch (tag) {
+            .store_node, .dbg_var_val, .ensure_result_used => {},
+            .store_to_inferred_ptr, .dbg_var_ptr => return error.UnsupportedBody,
+            else => continue,
+        }
+        if (n == statements.len or !matches(tree, statements[n], tag)) return error.UnsupportedBody;
+        n += 1;
+    }
+    if (n != statements.len) return error.UnsupportedBody;
+    return .{ .iterable = elem.lhs, .element = yes[0].toRef(), .index = if (indexed) index else null, .body = body, .statements = statements };
+}
+
+fn matches(tree: Ast, node: Node, tag: Inst.Tag) bool {
+    switch (tree.nodeTag(node)) {
+        .assign, .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_div, .assign_mod, .assign_bit_and, .assign_bit_or, .assign_bit_xor => return tag == .store_node,
+        .simple_var_decl => {
+            const local = tree.simpleVarDecl(node);
+            return tag == .dbg_var_val and local.comptime_token == null and tree.tokenTag(local.ast.mut_token) == .keyword_const;
+        },
+        .if_simple => {
+            const guard = tree.ifSimple(node);
+            return tag == .ensure_result_used and guard.payload_token == null and tree.nodeTag(guard.ast.then_expr) == .@"return";
+        },
+        else => return false,
+    }
+}
+
+const Reader = struct {
+    zir: Zir,
+
+    fn tag(z: Reader, i: Inst.Index) Inst.Tag {
+        return z.zir.instructions.items(.tag)[@backingInt(i)];
+    }
+
+    fn data(z: Reader, i: Inst.Index) Inst.Data {
+        return z.zir.instructions.items(.data)[@backingInt(i)];
+    }
+
+    fn block(z: Reader, i: Inst.Index) []const Inst.Index {
+        const b = z.zir.extraData(Inst.Block, z.data(i).pl_node.payload_index);
+        return z.zir.bodySlice(b.end, b.data.body_len);
+    }
+
+    fn bin(z: Reader, i: Inst.Index) Inst.Bin {
+        return z.zir.extraData(Inst.Bin, z.data(i).pl_node.payload_index).data;
+    }
+
+    fn capture(z: Reader, i: Inst.Index, ref: Inst.Ref) bool {
+        return z.tag(i) == .dbg_var_val and z.data(i).str_op.operand == ref;
+    }
+
+    fn voidBreak(z: Reader, i: Inst.Index, target: Inst.Index) bool {
+        if (z.tag(i) != .@"break") return false;
+        const br = z.data(i).@"break";
+        return br.operand == .void_value and z.zir.extraData(Inst.Break, br.payload_index).data.block_inst == target;
+    }
+};
+
+const Fixture = struct {
+    tree: Ast,
+    zir: Zir,
+    buf: [2]Node = undefined,
+
+    fn init(source: [:0]const u8) !Fixture {
+        var tree = try Ast.parse(testing.allocator, source, .{ .language = .zig_0_17 });
+        errdefer tree.deinit(testing.allocator);
+        var zir = try frontend.AstGen.generate(testing.allocator, tree);
+        errdefer zir.deinit(testing.allocator);
+        try testing.expect(!zir.hasCompileErrors());
+        return .{ .tree = tree, .zir = zir };
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.zir.deinit(testing.allocator);
+        f.tree.deinit(testing.allocator);
+        f.* = undefined;
+    }
+
+    fn read(f: *Fixture) !Loop {
+        for (f.tree.nodes.items(.tag), 0..) |tag, n| {
+            if (tag != .for_simple and tag != .@"for") continue;
+            for (f.zir.instructions.items(.tag), 0..) |op, i| {
+                if (op == .loop or op == .block_inline) return decode(f.tree, f.zir, @fromBackingInt(@intCast(n)), @fromBackingInt(@intCast(i)), &f.buf);
+            }
+        }
+        return error.MissingLoop;
+    }
+};
+
+test "single assignment uses the captured array element" {
+    var f = try Fixture.init("fn sum(xs: [3]u8) u8 { var s: u8 = 0; for (xs) |x| s = x; return s; }");
+    defer f.deinit();
+    const loop = try f.read();
+    const z: Reader = .{ .zir = f.zir };
+    try testing.expect(loop.index == null);
+    try testing.expectEqual(.param, z.tag(loop.iterable.toIndex().?));
+    try testing.expectEqual(1, loop.statements.len);
+    try testing.expectEqual(.assign, f.tree.nodeTag(loop.statements[0]));
+    for (loop.body) |i| if (z.tag(i) == .store_node) {
+        try testing.expectEqual(loop.element, z.bin(i).rhs);
+        return;
+    };
+    return error.MissingStore;
+}
+
+test "indexed slice keeps binding, guard and update in execution order" {
+    var f = try Fixture.init(
+        \\fn sum(xs: []const u8) u8 {
+        \\    var s: u8 = 0;
+        \\    for (xs, 0..) |x, i| {
+        \\        const t = x + 1;
+        \\        if (i == 2) return t;
+        \\        s += t;
+        \\    }
+        \\    return s;
+        \\}
+    );
+    defer f.deinit();
+    const loop = try f.read();
+    const z: Reader = .{ .zir = f.zir };
+    try testing.expectEqual(loop.index.?, z.bin(loop.element.toIndex().?).rhs);
+    const nodes = [_]Ast.Node.Tag{ .simple_var_decl, .if_simple, .assign_add };
+    for (nodes, loop.statements) |tag, node| try testing.expectEqual(tag, f.tree.nodeTag(node));
+    const markers = [_]Inst.Tag{ .dbg_var_val, .ensure_result_used, .store_node };
+    var n: usize = 0;
+    for (loop.body) |i| switch (z.tag(i)) {
+        .dbg_var_val, .ensure_result_used, .store_node => {
+            try testing.expectEqual(markers[n], z.tag(i));
+            n += 1;
+        },
+        else => {},
+    };
+    try testing.expectEqual(markers.len, n);
+}
+
+test "a method call takes a reference to the element before the debug binding" {
+    var f = try Fixture.init(
+        \\const Point = struct { x: u32, y: u32, fn sum(p: Point) u32 { return p.x + p.y; } };
+        \\fn total(xs: []const Point) u32 { var n: u32 = 0; for (xs) |x| n += x.sum(); return n; }
+    );
+    defer f.deinit();
+    const loop = try f.read();
+    try testing.expectEqual(1, loop.statements.len);
+    try testing.expectEqual(.assign_add, f.tree.nodeTag(loop.statements[0]));
+}
+
+test "guarded return without braces" {
+    var f = try Fixture.init("fn first(xs: []u8) u8 { for (xs) |x| if (x > 0) return x; return 0; }");
+    defer f.deinit();
+    const loop = try f.read();
+    try testing.expectEqual(1, loop.statements.len);
+    try testing.expectEqual(.if_simple, f.tree.nodeTag(loop.statements[0]));
+}
+
+test "reject extra inputs, unsupported captures and unaccounted statements" {
+    inline for (.{
+        "inline for (xs) |x| s += x;",
+        "for (xs) |x| { s += x; } else { s += 1; }",
+        "for (xs) |*x| s += x.*;",
+        "for (0..3) |i| s += i;",
+        "for (xs, xs) |x, y| s += x + y;",
+        "for (xs, 1..) |x, i| s += x + i;",
+        "for (xs, 0..3) |x, i| s += x + i;",
+        "for (xs, 0..) |_, i| s += i;",
+        "for (xs) |x| { s += x; break; }",
+        "for (xs) |x| { defer touch(x); s += x; }",
+        "for (xs) |x| { touch(x); s += x; }",
+        "for (xs) |x| { if (x > 0) continue; s += x; }",
+        "for (xs) |x| { var t = x; t += 1; s += t; }",
+    }) |stmt| {
+        errdefer print("failed fixture: {s}\n", .{stmt});
+        var f = try Fixture.init("fn sum(xs: [3]usize) usize { var s: usize = xs[0]; " ++ stmt ++ " return s; } fn touch(_: usize) void {}");
+        defer f.deinit();
+        try testing.expectError(error.UnsupportedBody, f.read());
+    }
+}
