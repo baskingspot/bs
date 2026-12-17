@@ -35,22 +35,22 @@ pub fn init(arena: Allocator, files: *const Files, file: *const Files.File) Sema
     return .{ .arena = arena, .files = files, .file = file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .location = undefined, .reason = null };
 }
 
-fn bind(s: *Sema, name: Program.Target) !Program.Signature {
+fn bind(s: *Sema, name: Program.Target) !Binding {
     var target = name;
     const decl = try s.files.bind(s.file, &target);
     const sig = (try decl.file.program.function(target.name)).signature;
-    try s.bindings.append(s.arena, .{ .dependency = .{ .target = target, .signature = sig }, .decl = decl });
-    return sig;
+    return .{ .dependency = .{ .target = target, .signature = sig }, .decl = decl };
 }
 
 pub fn replay(s: *Sema, previous: []const Dependency) !bool {
     try s.bindings.ensureTotalCapacityPrecise(s.arena, previous.len);
     for (previous) |old| {
-        const signature = try s.bind(old.target);
-        if (!std.meta.eql(old.signature, signature)) {
+        const binding = try s.bind(old.target);
+        if (!std.meta.eql(old.signature, binding.dependency.signature)) {
             s.bindings.clearRetainingCapacity();
             return false;
         }
+        s.bindings.appendAssumeCapacity(binding);
     }
     return true;
 }
@@ -115,7 +115,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const or local.comptime_token != null) return unsupported;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(local.ast.init_node.unwrap().?))).?;
         const ref = p.data(inst).str_op.operand;
-        const initializer = try s.expression(ref, 0);
+        const initializer = try s.expression(ref, 0, null);
         try s.locals.put(s.arena, ref, initializer);
     };
     if (count != statements.len) return unsupported;
@@ -188,7 +188,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: ir.Width, depth: u32) anyerror!vo
             }
         }
     }
-    try s.endReturn(try s.coerce(try s.expression(ref, depth), result));
+    try s.endReturn(try s.coerce(try s.expression(ref, depth, null), result));
 }
 
 fn beginElse(s: *Sema, index: ir.Ref) !void {
@@ -210,8 +210,8 @@ fn branch(s: *Sema, condition: Inst.Ref) !union(enum) { known: bool, runtime: ir
         else => return error.UnsupportedCondition,
     };
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
-    const lhs = try s.expression(bin.lhs, 1);
-    const rhs = try s.expression(bin.rhs, 1);
+    const lhs = try s.expression(bin.lhs, 1, null);
+    const rhs = try s.expression(bin.rhs, 1, null);
     const width = s.commonWidth(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
     const left = try s.coerce(lhs, width);
     const right = try s.coerce(rhs, width);
@@ -268,7 +268,23 @@ fn binary(s: *Sema, op: ir.Op, width: ir.Width, lhs: Operand, rhs: Operand) !Ope
     return .{ .value = try s.add(.{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = l, .rhs = r } } }) };
 }
 
-fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
+fn knownInt(s: *const Sema, input: Operand) ?u64 {
+    return switch (input) {
+        .literal => |n| n,
+        .value => |v| switch (s.values.items[v].kind) {
+            .constant => |n| n,
+            else => null,
+        },
+    };
+}
+
+fn intCast(s: *Sema, input: Operand, to: ir.Width, checked: bool) !ir.Ref {
+    if (s.knownInt(input)) |n| return s.coerce(.{ .literal = if (checked) n else n & to.mask() }, to);
+    if (s.values.items[input.value].width.integer().canCoerceTo(to.integer())) return s.coerce(input, to);
+    return s.add(.{ .width = to, .kind = .{ .narrow = .{ .operand = input.value, .checked = checked } } });
+}
+
+fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (s.locals.get(ref)) |local| return local;
     if (ref == .zero or ref == .one) return .{ .literal = @intFromBool(ref == .one) };
@@ -290,38 +306,39 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
                 target = .{ .owner = try p.declName(call.data.obj_ptr), .name = p.zir.nullTerminatedString(call.data.field_name_start) };
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
             };
-            // Inner calls append their own bindings and arguments first.
-            var inputs: [ir.max_arguments]Operand = undefined;
-            for (args, 0..) |arg, index| inputs[index] = try s.expression(arg, depth + 1);
-            const sig = try s.bind(target);
+            const binding = try s.bind(target);
+            const sig = binding.dependency.signature;
             if (args.len != sig.count) {
                 s.reason = .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len) } };
                 return error.ArgumentCount;
             }
-            const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
-            for (inputs[0..sig.count], 0..) |v, index| {
-                const argument = s.coerce(v, sig.parameters[index]) catch |err| {
+            // Resolve parameter types first, but emit the outer call last.
+            var inputs: [ir.max_arguments]ir.Ref = undefined;
+            for (args, 0..) |arg, index| {
+                const v = try s.expression(arg, depth + 1, sig.parameters[index]);
+                inputs[index] = s.coerce(v, sig.parameters[index]) catch |err| {
                     if (err == error.OutOfRange) return error.ArgumentOutOfRange;
                     return err;
                 };
-                try s.arguments.append(s.arena, argument);
             }
+            try s.bindings.append(s.arena, binding);
+            const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+            try s.arguments.appendSlice(s.arena, inputs[0..sig.count]);
             return .{ .value = try s.add(.{ .width = sig.result, .kind = .{ .call = .{ .start = start, .len = sig.count } } }) };
         },
         .bit_not => {
-            const operand = try s.expression(d.un_node.operand, depth + 1);
+            const operand = try s.expression(d.un_node.operand, depth + 1, null);
             if (operand == .literal) {
                 s.reason = .untyped_bit_not;
                 return error.UntypedBitNot;
             }
             const width = s.values.items[operand.value].width;
-            const mask = (@as(u64, 1) << @intCast(@backingInt(width))) - 1;
-            return s.binary(.xor, width, operand, .{ .literal = mask });
+            return s.binary(.xor, width, operand, .{ .literal = width.mask() });
         },
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .bit_and, .bit_or, .xor, .div, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
-            const lhs = try s.expression(bin.lhs, depth + 1);
-            const rhs = try s.expression(bin.rhs, depth + 1);
+            const lhs = try s.expression(bin.lhs, depth + 1, null);
+            const rhs = try s.expression(bin.rhs, depth + 1, null);
             const op: ir.Op = switch (p.tag(i)) {
                 .add => .add,
                 .sub => .sub,
@@ -336,18 +353,9 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
                 .mod_rem, .mod, .rem => .mod,
                 else => unreachable,
             };
-            if (op == .div or op == .mod) {
-                const zero = switch (rhs) {
-                    .literal => |n| n == 0,
-                    .value => |v| switch (s.values.items[v].kind) {
-                        .constant => |n| n == 0,
-                        else => false,
-                    },
-                };
-                if (zero) {
-                    s.reason = .division_by_zero;
-                    return error.DivisionByZero;
-                }
+            if ((op == .div or op == .mod) and s.knownInt(rhs) == 0) {
+                s.reason = .division_by_zero;
+                return error.DivisionByZero;
             }
             const width = s.commonWidth(lhs, rhs) orelse {
                 // Two comptime integers have no width at which to wrap.
@@ -374,15 +382,24 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
             if (n.ty) |ty| return .{ .value = try s.coerce(.{ .literal = n.number }, ty) };
             return .{ .literal = n.number };
         },
+        .int_cast, .truncate => {
+            const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
+            const to = if (cast.lhs.toIndex()) |dest| switch (p.tag(dest)) {
+                .call, .field_call => arg_width orelse return error.UnsupportedExpression,
+                else => return error.UnsupportedExpression,
+            } else try Program.width(cast.lhs);
+            const value = try s.expression(cast.rhs, depth + 1, null);
+            return .{ .value = try s.intCast(value, to, p.tag(i) == .int_cast) };
+        },
         .as_node => {
             const cast = p.zir.extraData(Inst.As, d.pl_node.payload_index).data;
-            const value = try s.expression(cast.operand, depth + 1);
+            const value = try s.expression(cast.operand, depth + 1, null);
             return .{ .value = try s.coerce(value, try Program.width(cast.dest_type)) };
         },
         .block => {
             const cond = try p.conditional(i);
             const body = if (try p.condition(s.arena, cond.condition, &s.reads)) cond.yes else cond.no;
-            return s.expression(try p.result(body), depth + 1);
+            return s.expression(try p.result(body), depth + 1, arg_width);
         },
         else => return error.UnsupportedExpression,
     }

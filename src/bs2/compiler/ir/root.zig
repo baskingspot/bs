@@ -14,6 +14,10 @@ pub const Width = enum(u8) {
     pub fn integer(w: Width) Int {
         return Int.init(.unsigned, @backingInt(w)) catch unreachable;
     }
+
+    pub fn mask(w: Width) u32 {
+        return @intCast((@as(u64, 1) << @intCast(@backingInt(w))) - 1);
+    }
 };
 
 pub const Op = enum {
@@ -43,7 +47,7 @@ pub const Op = enum {
             .bit_or => lhs | rhs,
             .xor => lhs ^ rhs,
         };
-        const mask = (@as(i128, 1) << @intCast(@backingInt(width))) - 1;
+        const mask: i128 = width.mask();
         switch (op) {
             .add, .sub, .mul => if (result < 0 or result > mask) return error.Overflow,
             .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
@@ -63,6 +67,7 @@ pub const Value = struct {
         call: struct { start: Ref, len: u8 },
         binary: struct { op: Op, lhs: Ref, rhs: Ref },
         widen: Ref,
+        narrow: struct { operand: Ref, checked: bool },
     },
 };
 
@@ -164,6 +169,10 @@ pub const Function = struct {
                     const from = try f.widthOf(index, i, ref);
                     if (@backingInt(from) >= @backingInt(v.width)) return error.InvalidWiden;
                 },
+                .narrow => |n| {
+                    const from = try f.widthOf(index, i, n.operand);
+                    if (@backingInt(from) <= @backingInt(v.width)) return error.InvalidNarrow;
+                },
             }
         }
     }
@@ -198,6 +207,11 @@ pub const Function = struct {
                     },
                     .binary => |b| try b.op.eval(v.width, scratch[b.lhs], scratch[b.rhs]),
                     .widen => |ref| scratch[ref],
+                    .narrow => |n| blk: {
+                        const operand = scratch[n.operand];
+                        if (n.checked) break :blk operand;
+                        break :blk operand & v.width.mask();
+                    },
                 };
                 if (!v.width.integer().fits(value)) return error.OutOfRange;
                 scratch[i] = value;
@@ -369,6 +383,57 @@ test "constants, widening, both binary operands and return obey unsigned interva
                 if (max_a == max_c and max_b == max_c) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
             }
         }
+    }
+}
+
+test "narrowing matches native unsigned casts and truncation at width boundaries" {
+    inline for (.{ u8, u16, u32 }, widths) |From, from| {
+        inline for (.{ u8, u16, u32 }, widths) |To, to| {
+            var values = [_]Value{
+                .{ .width = from, .kind = .{ .parameter = 0 } },
+                .{ .width = to, .kind = .{ .narrow = .{ .operand = 0, .checked = true } } },
+            };
+            const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(2, 1)}, .result = to };
+            if (@bitSizeOf(From) <= @bitSizeOf(To)) {
+                try testing.expectError(error.InvalidNarrow, f.validate());
+                values[1].kind.narrow.checked = false;
+                try testing.expectError(error.InvalidNarrow, f.validate());
+                continue;
+            }
+            const max = std.math.maxInt(To);
+            var scratch: [2]u32 = undefined;
+            for ([_]From{ 0, 1, max - 1, max, max + 1, max + 2, std.math.maxInt(From) }) |input| {
+                values[1].kind.narrow.checked = true;
+                const actual = f.execute(&.{input}, &.{}, &scratch);
+                if (std.math.cast(To, input)) |expected| {
+                    try testing.expectEqual(expected, try actual);
+                } else try testing.expectError(error.OutOfRange, actual);
+                values[1].kind.narrow.checked = false;
+                try testing.expectEqual(@as(To, @truncate(input)), try f.execute(&.{input}, &.{}, &scratch));
+            }
+        }
+    }
+}
+
+test "only reached narrowings trap and their operands must dominate them" {
+    var values = [_]Value{
+        .{ .width = .word, .kind = .{ .parameter = 0 } },
+        .{ .width = .word, .kind = .{ .constant = 256 } },
+        .{ .width = .word, .kind = .{ .constant = 42 } },
+        .{ .width = .byte, .kind = .{ .narrow = .{ .operand = 0, .checked = true } } },
+    };
+    const blocks = [_]Block{
+        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 1, .op = .eq, .yes = 1, .no = 2 } } },
+        returns(3, 2),
+        returns(4, 0),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &blocks, .result = .word };
+    var scratch: [4]u32 = undefined;
+    try testing.expectEqual(42, try f.execute(&.{256}, &.{}, &scratch));
+    try testing.expectError(error.OutOfRange, f.execute(&.{257}, &.{}, &scratch));
+    for ([_]Ref{ 2, 3, 4 }) |ref| {
+        values[3].kind.narrow.operand = ref;
+        try testing.expectError(error.InvalidRef, f.validate());
     }
 }
 

@@ -62,6 +62,7 @@ const Frame = struct {
                         }
                     },
                     .widen => |ref| try f.use(ref, false),
+                    .narrow => |n| try f.use(n.operand, false),
                 }
                 f.eax = @intCast(i);
             }
@@ -251,6 +252,15 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .widen => |ref| {
                     try e.load(ref);
                     try e.put(if (input.values[ref].width == .byte) .movzx_eax_al else .movzx_eax_ax);
+                },
+                .narrow => |n| {
+                    try e.load(n.operand);
+                    if (n.checked) {
+                        if (input.values[n.operand].width == .word) try e.put(.movzx_eax_ax);
+                        try e.put(.{ .cmp_eax = v.width.mask() });
+                        try e.put(.{ .jbe_rel8 = 2 });
+                        try e.put(.ud2);
+                    }
                 },
             }
             if (slot != 0) try e.put(.{ .store_eax_rbp = slot });

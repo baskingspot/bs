@@ -137,6 +137,29 @@ test "multiplication checks or wraps at operand width before widening" {
     try testing.expectEqual(1, s.committed.?.units.count());
 }
 
+test "a narrowing argument follows its imported parameter across revisions" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn number() u32 { return 298; }
+        \\export fn start() u8 {
+        \\    const n = lib.take(@intCast(number()));
+        \\    return @truncate(n);
+        \\}
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const wide = try s.compileFiles(&.{ root, library("pub fn take(n: u16) u32 { return n; }") }, "start");
+    defer gpa.free(wide);
+    const narrow = try s.compileFiles(&.{ root, library("pub fn take(n: u8) u32 { return n; }") }, "start");
+    defer gpa.free(narrow);
+    try testing.expectEqual(1, s.committed.?.reused);
+    if (native) {
+        try execute(wide, .{ .exited = 42 });
+        try execute(narrow, .{ .signal = .ILL });
+    }
+    try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return @intCast(256); }", "start"));
+}
+
 test "division clears high product bits and checks zero at the first known stage" {
     var s = Session.init(gpa);
     defer s.deinit();
