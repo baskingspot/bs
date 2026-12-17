@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const Reason = @import("diagnostic").Reason;
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
@@ -186,10 +187,22 @@ pub fn importPath(p: *const Program, owner: []const u8) ![]const u8 {
     return p.zir.nullTerminatedString(imp.path);
 }
 
+pub const Call = struct { target: Target, argument: ?u64 };
+pub const Binding = struct { target: Target, signature: Signature };
+
 pub const Expr = union(enum) {
     literal: u64,
     parameter: ?ir.Arithmetic,
-    call: struct { target: Target, argument: ?u64, arithmetic: ?ir.Arithmetic = null },
+    call: struct { input: Call, arithmetic: ?ir.Arithmetic = null },
+    pair: struct { inputs: [2]Call, op: ir.Op },
+
+    pub fn calls(expr: *const Expr) []const Call {
+        return switch (expr.*) {
+            .call => |*c| (&c.input)[0..1],
+            .pair => |*pair| &pair.inputs,
+            else => &.{},
+        };
+    }
 };
 
 pub const Analysis = struct {
@@ -198,22 +211,43 @@ pub const Analysis = struct {
     signature: Signature,
     location: Location,
 
-    pub fn lower(a: Analysis, callee: ?Signature) !ir.Function {
+    pub fn lower(a: *const Analysis, bindings: []const Binding, reason: *Reason) !ir.Function {
+        var args: [2]?u32 = .{ null, null };
+        for (a.expr.calls(), bindings, 0..) |call, binding, i| {
+            const param = binding.signature.parameter;
+            if ((call.argument == null) != (param == null)) {
+                reason.* = .{ .argument_count = param != null };
+                return error.ArgumentCount;
+            }
+            if (call.argument) |n| {
+                if (!param.?.integer().fits(n)) {
+                    reason.* = .{ .out_of_range = .{ .value = n, .bits = @backingInt(param.?) } };
+                    return error.ArgumentOutOfRange;
+                }
+                args[i] = @intCast(n);
+            }
+        }
         const f: ir.Function = .{ .result = a.signature.result, .body = switch (a.expr) {
-            .literal => |n| .{ .literal = std.math.cast(u32, n) orelse return error.OutOfRange },
+            .literal => |n| .{ .literal = std.math.cast(u32, n) orelse {
+                reason.* = .{ .out_of_range = .{ .value = n, .bits = @backingInt(a.signature.result) } };
+                return error.OutOfRange;
+            } },
             .parameter => |op| .{ .runtime = .{ .source = .parameter, .operand = a.signature.parameter.?, .arithmetic = op } },
-            .call => |c| call: {
-                const param = callee.?.parameter;
-                if ((c.argument == null) != (param == null)) return error.ArgumentCount;
-                if (c.argument) |n| if (!param.?.integer().fits(n)) return error.ArgumentOutOfRange;
-                break :call .{ .runtime = .{
-                    .source = .{ .call = if (c.argument) |n| @intCast(n) else null },
-                    .operand = callee.?.result,
-                    .arithmetic = c.arithmetic,
-                } };
-            },
+            .call => |c| .{ .runtime = .{ .source = .{ .call = args[0] }, .operand = bindings[0].signature.result, .arithmetic = c.arithmetic } },
+            .pair => |pair| .{ .pair = .{ .args = args, .widths = .{ bindings[0].signature.result, bindings[1].signature.result }, .op = pair.op } },
         } };
-        try f.validate();
+        f.validate() catch |err| {
+            const width_of_value = switch (f.body) {
+                .literal => f.result,
+                .runtime => |r| r.operand,
+                .pair => |pair| pair.peer(),
+            };
+            reason.* = switch (err) {
+                error.NarrowingReturn => .{ .narrowing = .{ .from = @backingInt(width_of_value), .to = @backingInt(f.result) } },
+                error.OutOfRange => .{ .out_of_range = .{ .value = if (f.body == .literal) f.body.literal else f.body.runtime.arithmetic.?.rhs, .bits = @backingInt(width_of_value) } },
+            };
+            return err;
+        };
         return f;
     }
 };
@@ -224,13 +258,38 @@ pub fn analyze(p: *const Program, arena: Allocator, name: []const u8) !Analysis 
     const node = decl.src_node;
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
-    if (statements.len != 1 or p.tree.nodeTag(statements[0]) != .@"return") return error.UnsupportedBody;
-    const operand = p.tree.nodeData(statements[0]).opt_node.unwrap() orelse return error.UnsupportedBody;
+    if (statements.len == 0) return error.UnsupportedBody;
+    const ret = statements[statements.len - 1];
+    if (p.tree.nodeTag(ret) != .@"return") return error.UnsupportedBody;
+    const operand = p.tree.nodeData(ret).opt_node.unwrap() orelse return error.UnsupportedBody;
     const location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(operand))).?;
     const last = info.body[info.body.len - 1];
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
+    const ref = p.data(last).un_node.operand;
+    if (statements.len > 1) {
+        for (statements[0 .. statements.len - 1]) |stmt| {
+            if (p.tree.nodeTag(stmt) != .simple_var_decl) return error.UnsupportedBody;
+            const local = p.tree.simpleVarDecl(stmt);
+            if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const or local.ast.type_node != .none or
+                local.comptime_token != null) return error.UnsupportedBody;
+        }
+        // AstGen already substitutes immutable locals. Never discard an
+        // eager initializer hidden behind an unselected comptime branch.
+        const bin = if (ref.toIndex()) |i| switch (p.tag(i)) {
+            .add, .sub => p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data,
+            else => null,
+        } else null;
+        var locals: usize = 0;
+        for (info.body) |inst| {
+            if (p.tag(inst) != .dbg_var_val) continue;
+            const init = p.data(inst).str_op.operand;
+            if (init != ref and (bin == null or (init != bin.?.lhs and init != bin.?.rhs))) return error.UnsupportedBody;
+            locals += 1;
+        }
+        if (locals != statements.len - 1) return error.UnsupportedBody;
+    }
     var reads: std.ArrayList(Read) = .empty;
-    const expr = try p.expression(arena, p.data(last).un_node.operand, &reads, 0, info.signature.result);
+    const expr = try p.expression(arena, ref, &reads, 0, info.signature.result);
     return .{ .reads = reads, .expr = expr, .signature = info.signature, .location = location };
 }
 
@@ -277,28 +336,36 @@ fn expression(p: *const Program, arena: Allocator, ref: Inst.Ref, reads: *std.Ar
         .param => return .{ .parameter = null },
         .call => {
             const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index);
-            return .{ .call = .{
+            return .{ .call = .{ .input = .{
                 .target = .{ .owner = null, .name = try p.declName(call.data.callee) },
                 .argument = try p.argument(call.end, call.data.flags.args_len),
-            } };
+            } } };
         },
         .field_call => {
             const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
-            return .{ .call = .{
+            return .{ .call = .{ .input = .{
                 .target = .{
                     .owner = try p.declName(call.data.obj_ptr),
                     .name = p.zir.nullTerminatedString(call.data.field_name_start),
                 },
                 .argument = try p.argument(call.end, call.data.flags.args_len),
-            } };
+            } } };
         },
         .add, .sub => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const left = bin.lhs.toIndex() orelse return error.UnsupportedExpression;
             if (p.tag(left) != .call and p.tag(left) != .field_call and p.tag(left) != .param) return error.UnsupportedExpression;
             var lhs = try p.expression(arena, bin.lhs, reads, depth + 1, expected);
+            const op: ir.Op = if (p.tag(i) == .add) .add else .sub;
+            if (bin.rhs.toIndex()) |right| {
+                if (p.tag(right) == .call or p.tag(right) == .field_call) {
+                    if (lhs != .call or @backingInt(left) >= @backingInt(right)) return error.UnsupportedExpression;
+                    const rhs = try p.expression(arena, bin.rhs, reads, depth + 1, expected);
+                    return .{ .pair = .{ .inputs = .{ lhs.call.input, rhs.call.input }, .op = op } };
+                }
+            }
             const arithmetic: ir.Arithmetic = .{
-                .op = if (p.tag(i) == .add) .add else .sub,
+                .op = op,
                 .rhs = std.math.cast(u32, try p.integer(bin.rhs)) orelse return error.OutOfRange,
             };
             if (lhs == .parameter) lhs.parameter = arithmetic else lhs.call.arithmetic = arithmetic;

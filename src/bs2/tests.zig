@@ -443,6 +443,40 @@ test "every allocation failure releases the attempt" {
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &before, &after });
 }
 
+test "ordered calls preserve locals and check both signatures across edits" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn left(x: u16) u16 { return x; }
+        \\export fn answer() u32 {
+        \\    const a = left(270);
+        \\    const b = lib.right(228);
+        \\    return a - b;
+        \\}
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const cases = [_]struct { [:0]const u8, usize, std.process.Child.Term }{
+        .{ "pub fn right(x: u8) u8 { return x; }", 0, .{ .exited = 42 } },
+        .{ "pub fn right(x: u8) u8 { return x - 3; }", 2, .{ .exited = 45 } },
+        .{ "pub fn right(x: u32) u32 { return x + 43; }", 1, .{ .signal = .ILL } },
+    };
+    for (cases) |case| {
+        const files = [_]Session.Source{ root, library(case[0]) };
+        const image = try s.compileFiles(&files, "answer");
+        defer gpa.free(image);
+        try testing.expectEqual(case[1], s.committed.?.reused);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        const clean = try fresh.compileFiles(&files, "answer");
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        if (native) try execute(image, case[2]);
+    }
+    const sum = try s.compile("fn f(x: u8) u8 { return x; } export fn answer() u16 { return f(201) + f(55); }", "answer");
+    defer gpa.free(sum);
+    if (native) try execute(sum, .{ .signal = .ILL });
+}
+
 test "two exports, shared callees and cycles under reordered completions" {
     const seed = 0xb52;
     var rng: std.Random.DefaultPrng = .init(seed);
@@ -451,32 +485,41 @@ test "two exports, shared callees and cycles under reordered completions" {
     defer assert(heap.deinit() == 0);
     var s = Session.init(heap.allocator());
     defer s.deinit();
-    // 0..7 call another function, 8..15 return a literal. Both roots
-    // initially reach the same cycle. Never execute a generated cycle.
-    var bodies = [8]u4{ 2, 2, 3, 2, 9, 10, 11, 12 };
+    // Never execute a generated cycle. Both roots initially reach f2.
+    const Body = struct { first: u4, second: ?u3 = null };
+    var bodies = [_]Body{
+        .{ .first = 2, .second = 4 }, .{ .first = 2, .second = 2 }, .{ .first = 3 },  .{ .first = 2 },
+        .{ .first = 9 },              .{ .first = 10 },             .{ .first = 11 }, .{ .first = 12 },
+    };
     var previous: u8 = 0;
     for (0..128) |step| {
         const old = bodies;
-        if (step != 0) bodies[random.int(u3)] = random.int(u4);
+        if (step != 0) {
+            const first = random.int(u4);
+            bodies[random.int(u3)] = .{ .first = first, .second = if (first < 8 and random.boolean()) random.int(u3) else null };
+        }
         errdefer print("seed {x}, step {d}, bodies {any}\n", .{ seed, step, bodies });
-        var live: u8 = 0;
-        for (0..2) |root| {
-            var id: u4 = @intCast(root);
-            while (id < 8) {
-                const bit = @as(u8, 1) << @as(u3, @intCast(id));
-                if (live & bit != 0) break;
-                live |= bit;
-                id = bodies[id];
+        var live: u8 = 3;
+        while (true) {
+            const before = live;
+            for (bodies, 0..) |body, i| {
+                if (live & (@as(u8, 1) << @intCast(i)) == 0 or body.first >= 8) continue;
+                live |= @as(u8, 1) << @intCast(body.first);
+                if (body.second) |second| live |= @as(u8, 1) << second;
             }
+            if (live == before) break;
         }
         var buf: [512]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
         var expected: u8 = live & ~previous;
         for (bodies, 0..) |body, i| {
-            if (body != old[i]) expected |= live & (@as(u8, 1) << @intCast(i));
+            if (!std.meta.eql(body, old[i])) expected |= live & (@as(u8, 1) << @intCast(i));
             if (i < 2) try w.writeAll("export ");
             try w.print("fn f{d}() u8 {{ return ", .{i});
-            if (body < 8) try w.print("f{d}()", .{body}) else try w.print("{d}", .{body});
+            if (body.first < 8) {
+                try w.print("f{d}()", .{body.first});
+                if (body.second) |second| try w.print(" + f{d}()", .{second});
+            } else try w.print("{d}", .{body.first});
             try w.writeAll("; }\n");
         }
         buf[w.end] = 0;

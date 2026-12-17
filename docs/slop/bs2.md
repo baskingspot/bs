@@ -170,7 +170,11 @@ Computing each return location from the start of the file scanned the same lines
 
 ## An edit in an imported file skips unchanged files
 
-`compileFiles` accepts a complete set of logical basenames and source bytes. The current subset supports sibling `.zig` imports through top-level constant aliases and zero-argument public function calls. The frontend discovers imports even in unused code. Unimported inputs supply no exports or diagnostics. A visited set terminates import cycles. File discovery order determines export order, independent of how the driver orders the inputs.
+`compileFiles` accepts a complete set of logical basenames and source bytes. The current subset supports sibling `.zig` imports through top-level constant aliases. The frontend discovers imports even in unused code. Unimported inputs supply no exports or diagnostics. A visited set terminates import cycles. File discovery order determines export order, independent of how the driver orders the inputs.
+
+A call can pass one unsigned integer literal. The entry still takes no arguments. A return can combine two calls with checked addition or subtraction, including through inferred immutable locals used in evaluation order. Arithmetic uses the wider operand type before widening to the declared return type. The first result lives in a frame slot across the second call. Each call site gets its own signature dependency and relocation, even when both call the same function. The work queue demands that function once.
+
+The model now explores two outgoing calls per function. A mutation that validated only the first signature incorrectly reused two units instead of one after an edit to the second. The ELF test separately decodes call destinations in 64 shuffled layouts (seed `0xe1f`). The two-call IR is a limit of the initial slice. Replace it with ordered value definitions and uses before growing more expression shapes.
 
 Each file owns its source, syntax, ZIR and declaration index. The active and committed snapshots can share the same immutable file. On cancellation, discard only files absent from the committed snapshot; on commit, do the reverse. A cached call still resolves the current alias and checks visibility and signature. Non-exported symbols include their file name so two files can both define `pick`. The linker records the file for each line entry.
 

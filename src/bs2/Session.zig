@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Atom = @import("atom").Atom;
 const Rel32 = @import("atom").Rel32;
 const Diagnostic = @import("diagnostic").Diagnostic;
+const Reason = @import("diagnostic").Reason;
 const elf = @import("elf");
 const ir = @import("ir");
 const scheduler = @import("scheduler");
@@ -43,8 +44,8 @@ const Unit = struct {
     reads: []const Program.Read,
     line: u32,
     decl_line: u32,
-    call: ?struct { target: Program.Target, signature: Program.Signature },
-    relocation: ?Rel32,
+    bindings: []const Program.Binding,
+    relocations: []Rel32,
     state: Scheduler.State,
 
     fn valid(u: Unit, p: *const Program, source: []const u8) bool {
@@ -90,23 +91,18 @@ const Snapshot = struct {
             const old = if (session.committed) |prev| prev.units.get(key) else null;
             var reuse = old != null and std.mem.eql(u8, old.?.file, work.file.path) and old.?.valid(p, source);
             var analysis: Program.Analysis = undefined;
-            var target: ?Program.Target = null;
-            if (reuse) {
-                if (old.?.call) |call| target = call.target;
-            } else {
-                analysis = try p.analyze(scratch, name);
-                if (analysis.expr == .call) target = analysis.expr.call.target;
-            }
-            var signature: ?Program.Signature = null;
-            var relocation: ?Rel32 = null;
-            if (target) |*call| {
-                const callee = try s.files.bind(work.file, call);
-                signature = (try callee.file.program.function(call.name)).signature;
-                if (reuse and !std.meta.eql(old.?.call.?.signature, signature.?)) {
-                    analysis = try p.analyze(scratch, name);
-                    reuse = false;
-                }
-                relocation = .{ .target = callee.symbol(), .offset = if (reuse) old.?.relocation.?.offset else undefined };
+            const replay = reuse;
+            if (!replay) analysis = try p.analyze(scratch, name);
+            const count = if (replay) old.?.bindings.len else analysis.expr.calls().len;
+            const bindings = try a.alloc(Program.Binding, count);
+            const relocations = try a.alloc(Rel32, count);
+            for (bindings, relocations, 0..) |*binding, *relocation, index| {
+                var target = if (replay) old.?.bindings[index].target else analysis.expr.calls()[index].target;
+                const callee = try s.files.bind(work.file, &target);
+                const signature = (try callee.file.program.function(target.name)).signature;
+                binding.* = .{ .target = target, .signature = signature };
+                if (replay and !std.meta.eql(old.?.bindings[index].signature, signature)) reuse = false;
+                relocation.* = .{ .target = callee.symbol(), .offset = if (replay) old.?.relocations[index].offset else undefined };
                 try queue.put(scratch, callee.symbol(), callee);
             }
             var unit: Unit = undefined;
@@ -114,29 +110,20 @@ const Snapshot = struct {
                 unit = old.?;
                 unit.source = source;
                 unit.file = work.file.path;
+                unit.bindings = bindings;
+                unit.relocations = relocations;
                 // Lines are metadata, not part of the machine code.
                 unit.line = decl.src_line + (unit.line - unit.decl_line);
                 unit.decl_line = decl.src_line;
                 s.reused += 1;
             } else {
-                const input = analysis.lower(signature) catch |err| {
-                    const operand = if (signature) |sig| sig.result else analysis.signature.parameter;
+                if (replay) analysis = try p.analyze(scratch, name);
+                var reason: Reason = undefined;
+                const input = analysis.lower(bindings, &reason) catch |err| {
                     session.diagnostic = .{
                         .file = try session.gpa.dupe(u8, work.file.path),
                         .location = analysis.location,
-                        .reason = switch (err) {
-                            error.ArgumentCount => .{ .argument_count = signature.?.parameter != null },
-                            error.ArgumentOutOfRange => .{ .out_of_range = .{ .value = analysis.expr.call.argument.?, .bits = @backingInt(signature.?.parameter.?) } },
-                            error.NarrowingReturn => .{ .narrowing = .{ .from = @backingInt(operand.?), .to = @backingInt(analysis.signature.result) } },
-                            error.OutOfRange => .{ .out_of_range = .{
-                                .value = switch (analysis.expr) {
-                                    .literal => |n| n,
-                                    .parameter => |op| op.?.rhs,
-                                    .call => |c| c.arithmetic.?.rhs,
-                                },
-                                .bits = @backingInt(if (analysis.expr == .literal) analysis.signature.result else operand.?),
-                            } },
-                        },
+                        .reason = reason,
                     };
                     return err;
                 };
@@ -146,8 +133,8 @@ const Snapshot = struct {
                     .line = analysis.location.line,
                     .decl_line = decl.src_line,
                     .reads = analysis.reads.items,
-                    .call = null,
-                    .relocation = null,
+                    .bindings = bindings,
+                    .relocations = relocations,
                     .state = .{ .ready = input },
                 };
             }
@@ -157,8 +144,6 @@ const Snapshot = struct {
                 read.name = try a.dupe(u8, read.name);
             }
             unit.reads = reads;
-            unit.call = if (target) |t| .{ .target = t, .signature = signature.? } else null;
-            unit.relocation = relocation;
             try s.units.put(a, key, unit);
         }
     }
@@ -279,7 +264,7 @@ pub fn accept(s: *Session, result: Completion) bool {
     if (s.state != .building) return false;
     const units = s.state.building.units.values();
     if (!s.jobs.accept(units, result.ticket, result.code)) return false;
-    if (units[result.ticket.index].relocation) |*r| r.offset = result.code.rel32.?;
+    for (units[result.ticket.index].relocations, 0..) |*r, i| r.offset = result.code.rel32[i];
     return true;
 }
 
@@ -300,7 +285,7 @@ pub fn finish(s: *Session) ![]u8 {
         atom.* = .{
             .name = name,
             .file = u.file,
-            .calls = if (u.relocation) |*r| r[0..1] else &.{},
+            .calls = u.relocations,
             .line = u.line,
             .code = code.bytes[0..code.len],
         };

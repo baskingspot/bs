@@ -16,12 +16,23 @@ pub const Width = enum(u8) {
     }
 };
 
-pub const Arithmetic = struct { op: enum { add, sub }, rhs: u32 };
+pub const Op = enum { add, sub };
+pub const Arithmetic = struct { op: Op, rhs: u32 };
+pub const Pair = struct {
+    args: [2]?u32,
+    widths: [2]Width,
+    op: Op,
+
+    pub fn peer(pair: Pair) Width {
+        return @fromBackingInt(@max(@backingInt(pair.widths[0]), @backingInt(pair.widths[1])));
+    }
+};
 
 pub const Function = struct {
     result: Width,
     body: union(enum) {
         literal: u32,
+        pair: Pair,
         runtime: struct {
             source: union(enum) { parameter, call: ?u32 },
             operand: Width,
@@ -33,6 +44,7 @@ pub const Function = struct {
     pub fn validate(f: Function) !void {
         switch (f.body) {
             .literal => |n| if (!f.result.integer().fits(n)) return error.OutOfRange,
+            .pair => |pair| if (!pair.peer().integer().canCoerceTo(f.result.integer())) return error.NarrowingReturn,
             .runtime => |c| {
                 if (c.arithmetic) |a| if (!c.operand.integer().fits(a.rhs)) return error.OutOfRange;
                 if (!c.operand.integer().canCoerceTo(f.result.integer())) return error.NarrowingReturn;

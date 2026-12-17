@@ -7,6 +7,8 @@ const testing = std.testing;
 pub const Instruction = union(enum) {
     push_rbp,
     mov_rbp_rsp,
+    sub_rsp_16,
+    add_rsp_16,
     pop_rbp,
     ret,
     call_rel32: i32,
@@ -17,6 +19,9 @@ pub const Instruction = union(enum) {
     mov_eax: u32,
     mov_edi: u32,
     mov_eax_edi,
+    mov_eax_ecx,
+    store_eax_rbp_minus_4,
+    load_ecx_rbp_minus_4,
     movzx_eax_dil,
     movzx_eax_di,
     movzx_ax_al,
@@ -28,6 +33,12 @@ pub const Instruction = union(enum) {
     sub_al: u8,
     sub_ax: u16,
     sub_eax: u32,
+    add_al_cl,
+    add_ax_cx,
+    add_eax_ecx,
+    sub_cl_al,
+    sub_cx_ax,
+    sub_ecx_eax,
 };
 
 /// Writes exactly one instruction to the caller's buffer and returns its
@@ -36,6 +47,8 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
     return switch (inst) {
         .push_rbp => put(out, "\x55"),
         .mov_rbp_rsp => put(out, "\x48\x89\xe5"),
+        .sub_rsp_16 => put(out, "\x48\x83\xec\x10"),
+        .add_rsp_16 => put(out, "\x48\x83\xc4\x10"),
         .pop_rbp => put(out, "\x5d"),
         .ret => put(out, "\xc3"),
         .call_rel32 => |d| immediate(out, "\xe8", d),
@@ -46,6 +59,9 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
         .mov_eax => |n| immediate(out, "\xb8", n),
         .mov_edi => |n| immediate(out, "\xbf", n),
         .mov_eax_edi => put(out, "\x89\xf8"),
+        .mov_eax_ecx => put(out, "\x89\xc8"),
+        .store_eax_rbp_minus_4 => put(out, "\x89\x45\xfc"),
+        .load_ecx_rbp_minus_4 => put(out, "\x8b\x4d\xfc"),
         .movzx_eax_dil => put(out, "\x40\x0f\xb6\xc7"),
         .movzx_eax_di => put(out, "\x0f\xb7\xc7"),
         .movzx_ax_al => put(out, "\x66\x0f\xb6\xc0"),
@@ -58,6 +74,12 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
         .sub_al => |n| immediate(out, "\x2c", n),
         .sub_ax => |n| immediate(out, "\x66\x2d", n),
         .sub_eax => |n| immediate(out, "\x2d", n),
+        .add_al_cl => put(out, "\x00\xc8"),
+        .add_ax_cx => put(out, "\x66\x01\xc8"),
+        .add_eax_ecx => put(out, "\x01\xc8"),
+        .sub_cl_al => put(out, "\x28\xc1"),
+        .sub_cx_ax => put(out, "\x66\x29\xc1"),
+        .sub_ecx_eax => put(out, "\x29\xc1"),
     };
 }
 
@@ -97,6 +119,17 @@ test "GNU as --64 encodings and exact buffer bounds" {
         .{ .movzx_ax_al, "\x66\x0f\xb6\xc0" },
         .{ .movzx_eax_al, "\x0f\xb6\xc0" },
         .{ .movzx_eax_ax, "\x0f\xb7\xc0" },
+        .{ .sub_rsp_16, "\x48\x83\xec\x10" },
+        .{ .add_rsp_16, "\x48\x83\xc4\x10" },
+        .{ .store_eax_rbp_minus_4, "\x89\x45\xfc" },
+        .{ .load_ecx_rbp_minus_4, "\x8b\x4d\xfc" },
+        .{ .add_al_cl, "\x00\xc8" },
+        .{ .add_ax_cx, "\x66\x01\xc8" },
+        .{ .add_eax_ecx, "\x01\xc8" },
+        .{ .sub_cl_al, "\x28\xc1" },
+        .{ .sub_cx_ax, "\x66\x29\xc1" },
+        .{ .sub_ecx_eax, "\x29\xc1" },
+        .{ .mov_eax_ecx, "\x89\xc8" },
         // jnc .-126 / .+129 and call .-2147483643 / .+2147483652 / .-5
         .{ .{ .jnc_rel8 = -128 }, "\x73\x80" },
         .{ .{ .jnc_rel8 = 127 }, "\x73\x7f" },

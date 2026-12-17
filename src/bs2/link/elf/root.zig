@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const print = std.debug.print;
 const Elf = std.elf.Elf64;
 const Io = std.Io;
 const Writer = Io.Writer;
@@ -9,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const Atom = @import("atom").Atom;
+const Rel32 = @import("atom").Rel32;
 
 const start = "\xe8\x00\x00\x00\x00" ++ // call entry
     "\x0f\xb6\xf8" ++ // movzbl %al, %edi
@@ -236,4 +238,76 @@ test "forward and backward calls use the end of each displacement" {
     try testing.expect(std.mem.find(u8, image, "\x90\xc3\xe8\x06\x00\x00\x00\xe8\xf4\xff\xff\xff\xc3\xc3") != null);
     try testing.expectError(error.MissingSymbol, link(gpa, atoms[0..2], "main"));
     try testing.expectError(error.DuplicateSymbol, link(gpa, &.{ atoms[0], atoms[0] }, "before"));
+}
+
+test "generated calls reach the named function in shuffled ELF layouts" {
+    const seed = 0xe1f;
+    var rng: std.Random.DefaultPrng = .init(seed);
+    const random = rng.random();
+    const labels = [_][]const u8{ "a", "ab", "abc", "b", "c", "d", "e", "f" };
+    for (0..64) |layout| {
+        errdefer print("seed {x}, layout {d}\n", .{ seed, layout });
+        var atoms: [labels.len]Atom = undefined;
+        var code: [labels.len][128]u8 = undefined;
+        var calls: [labels.len][8]Rel32 = undefined;
+        for (&atoms, 0..) |*atom, i| {
+            var w = Writer.fixed(&code[i]);
+            // Mark each function start with mov al, id, independently of its name.
+            try w.writeAll(&.{ 0xb0, @intCast(i) });
+            const edges = calls[i][0..random.intRangeAtMost(usize, 3, calls[i].len)];
+            for (edges, 0..) |*edge, j| {
+                // A ring guarantees both directions in every order. Repeat its
+                // edge after a self-call, then vary the remaining targets.
+                const target = switch (j) {
+                    0, 2 => (i + 1) % labels.len,
+                    1 => i,
+                    else => random.uintLessThan(usize, labels.len),
+                };
+                try w.splatByteAll(0x90, random.int(u3));
+                try w.writeByte(0xe8);
+                edge.* = .{ .offset = w.end, .target = labels[target] };
+                try w.splatByteAll(0xcc, 4);
+            }
+            try w.writeByte(0xc3);
+            atom.* = .{ .name = labels[i], .file = "a.zig", .line = 1, .code = w.buffered(), .calls = edges };
+        }
+        var shuffled = atoms;
+        random.shuffle(Atom, &shuffled);
+        const image = try link(testing.allocator, &shuffled, labels[0]);
+        defer testing.allocator.free(image);
+
+        // Walk the loaded instructions, without using linker offsets or call.offset.
+        const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+        const load = std.mem.bytesAsValue(Elf.Phdr, image[h.phoff..][0..@sizeOf(Elf.Phdr)]);
+        const bytes = image[load.offset..][0..load.filesz];
+        var pc = h.entry - load.vaddr + start.len;
+        var addresses: [labels.len]i64 = undefined;
+        for (shuffled) |atom| {
+            try testing.expectEqual(0xb0, bytes[pc]);
+            const id = bytes[pc + 1];
+            try testing.expectEqualStrings(atom.name, labels[id]);
+            addresses[id] = @intCast(pc);
+            pc += atom.code.len;
+        }
+        try testing.expectEqual(bytes.len, pc);
+        try testing.expectEqual(addresses[0], try callDestination(bytes, h.entry - load.vaddr));
+        for (addresses, atoms) |address, atom| {
+            pc = @intCast(address + 2);
+            for (atom.calls, 0..) |edge, j| {
+                errdefer print("caller {s}, call {d}\n", .{ atom.name, j });
+                while (bytes[pc] == 0x90) pc += 1;
+                const dest = try callDestination(bytes, pc);
+                const target = std.mem.findScalar(i64, &addresses, dest) orelse return error.NotFunctionStart;
+                try testing.expectEqualStrings(edge.target, labels[target]);
+                pc += 5;
+            }
+            try testing.expectEqual(0xc3, bytes[pc]);
+        }
+    }
+}
+
+fn callDestination(bytes: []const u8, pc: usize) !i64 {
+    try testing.expectEqual(0xe8, bytes[pc]);
+    const displacement = std.mem.readInt(i32, bytes[pc + 1 ..][0..4], .little);
+    return @as(i64, @intCast(pc + 5)) + displacement;
 }
