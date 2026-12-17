@@ -2292,16 +2292,19 @@ pub fn r11(cg: *CodeGen) Reg {
     return .r11;
 }
 
-/// The home value `x` is read from: a forwarded load takes the stored
-/// value's when it is emitted (`Live.fwd`), such as a slice in the
-/// function's result (`Home.result`).
-fn readHome(cg: *CodeGen, x: Inst.Index) Home {
+/// A forwarded load takes the stored value's home at emission (`Live.fwd`).
+/// Plan scratch for that value, even when its address is folded.
+fn readIndex(cg: *CodeGen, x: Inst.Index) Inst.Index {
     const i = @backingInt(x);
     if (cg.live and cg.ir.instructions.items(.tag)[i] == .load) {
         const w = cg.ssa.live.items(.fwd)[i];
-        if (w != Ssa.no_tie) return cg.homes[w];
+        if (w != Ssa.no_tie) return @fromBackingInt(w);
     }
-    return cg.homes[i];
+    return x;
+}
+
+fn readHome(cg: *CodeGen, x: Inst.Index) Home {
+    return cg.homes[@backingInt(cg.readIndex(x))];
 }
 
 /// Whether value `inst`'s lowering may write r11 as scratch, decided
@@ -2529,8 +2532,8 @@ fn srcScratch(cg: *CodeGen, ref: Ref) bool {
         .simple_value => |sv| sv != .true and sv != .false,
         else => true,
     };
-    const x = ref.toIndex().?;
-    return cg.ir.instructions.items(.tag)[@backingInt(x)] == .alloc or cg.addr_base[@backingInt(x)] != no_base or cg.frameFoldable(ref);
+    const x = cg.readIndex(ref.toIndex().?);
+    return cg.ir.instructions.items(.tag)[@backingInt(x)] == .alloc or cg.addr_base[@backingInt(x)] != no_base or cg.frameFoldable(x.toRef());
 }
 
 /// `scalarScratch` for a condition `condFlags` computes, as a bool or in

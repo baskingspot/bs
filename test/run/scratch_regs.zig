@@ -233,6 +233,14 @@ noinline fn elems(xs: []S12, ys: []S24, ps: []*u64) u64 {
     return acc;
 }
 
+// Revo: the load of field forwards a folded address. Comparing it needs
+// rcx to materialize the address even though a plain load would not.
+noinline fn isSecond(p: *S24, q: *u64) bool {
+    var field = &p.b;
+    _ = &field;
+    return q == field;
+}
+
 pub fn main() void {
     for (&src, 0..) |*p, i| p.* = (i *% 0x9E3779B97F4A7C15) ^ (i << 7) ^ 0x1234567;
     var big_s: Big = undefined;
@@ -242,6 +250,8 @@ pub fn main() void {
     for (&xs, 0..) |*p, i| p.* = .{ .a = @truncate(i * 3), .b = @truncate(i * 5), .c = 1 };
     var ys: [5]S24 = undefined;
     for (&ys, 0..) |*p, i| p.* = .{ .a = i, .b = i * 9, .c = 2 };
+    std.debug.assert(isSecond(&ys[0], &ys[0].b));
+    std.debug.assert(!isSecond(&ys[0], &ys[0].a));
     var cells: [3]u64 = .{ 1, 2, 3 };
     var ps = [_]*u64{ &cells[0], &cells[1], &cells[2], &cells[1] };
     const results = [_]u64{ alu(), shifts(), divs(), mem(&big_d, &big_s), atomics(), calls(), elems(&xs, &ys, &ps) };
