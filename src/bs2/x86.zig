@@ -85,8 +85,12 @@ const Frame = struct {
                         f.args_intact = false;
                     },
                     .unary => |u| try f.use(u.operand, false),
+                    .shift => |s| {
+                        try f.use(s.operand, false);
+                        if (f.values[s.count].kind != .constant) try f.reserve(s.count);
+                    },
                     .binary => |b| {
-                        if (b.op == .mul or b.op == .mul_wrap or b.op == .mul_sat or b.op == .div or b.op == .mod) {
+                        if (b.op == .mul or b.op == .mul_signed or b.op == .mul_wrap or b.op == .mul_sat or b.op == .div or b.op == .mod) {
                             try f.use(b.lhs, false);
                             try f.reserve(b.rhs);
                         } else if (f.values[b.rhs].kind == .constant) {
@@ -97,7 +101,7 @@ const Frame = struct {
                             try f.use(b.rhs, false);
                         }
                     },
-                    .copy, .widen => |ref| try f.use(ref, false),
+                    .copy, .widen, .widen_signed, .narrow_signed, .nonnegative => |ref| try f.use(ref, false),
                     .narrow => |n| try f.use(n.operand, false),
                 }
                 f.rax = @intCast(i);
@@ -147,13 +151,21 @@ const Emitter = struct {
             .qword => .cmp_rax_rcx,
         });
         const invert = b.yes == next;
-        const condition: x86.Condition = switch (b.op) {
-            .eq => if (invert) .ne else .eq,
-            .neq => if (invert) .eq else .ne,
-            .gt => if (invert) .below_equal else .above,
-            .gte => if (invert) .below else .above_equal,
-            .lt => if (invert) .above_equal else .below,
-            .lte => if (invert) .above else .below_equal,
+        const op: std.math.CompareOperator = if (!invert) b.op else switch (b.op) {
+            .eq => .neq,
+            .neq => .eq,
+            .gt => .lte,
+            .gte => .lt,
+            .lt => .gte,
+            .lte => .gt,
+        };
+        const condition: x86.Condition = switch (op) {
+            .eq => .eq,
+            .neq => .ne,
+            .gt => if (b.signed) .greater else .above,
+            .gte => if (b.signed) .greater_equal else .above_equal,
+            .lt => if (b.signed) .less else .below,
+            .lte => if (b.signed) .less_equal else .below_equal,
         };
         try e.put(.{ .jcc_rel32 = .{ .condition = condition, .displacement = 0 } });
         patches[if (invert) b.no else b.yes] = e.bytes.items.len;
@@ -201,6 +213,15 @@ const Emitter = struct {
             .parameter => |index| try e.put(if (v.width == .qword) .{ .mov_rax_arg = index } else .{ .mov_eax_arg = index }),
             else => {}, // Still in RAX.
         }
+    }
+
+    fn signExtend(e: *Emitter, from: ir.Width) !void {
+        try e.put(switch (from) {
+            .byte => .movsx_rax_al,
+            .word => .movsx_rax_ax,
+            .dword => .movsxd_rax_eax,
+            .qword => unreachable,
+        });
     }
 
     fn widen(e: *Emitter, from: ir.Width) !void {
@@ -285,9 +306,34 @@ const Emitter = struct {
         }
     }
 
+    fn emitShift(e: *Emitter, width: ir.Width, op: ir.Shift, operand: ir.Ref, count: ir.Ref) !void {
+        try e.load(operand);
+        const wide = width == .qword;
+        // Bits above a narrow value are unspecified and must not shift into it.
+        if (op == .right and (width == .byte or width == .word)) try e.widen(width);
+        const rhs = e.frame.values[count].kind;
+        if (rhs == .constant) {
+            const n: u8 = @intCast(rhs.constant);
+            if (n == 0) return;
+            return e.put(switch (op) {
+                .left => if (wide) .{ .shl_rax = n } else .{ .shl_eax = n },
+                .right => if (wide) .{ .shr_rax = n } else .{ .shr_eax = n },
+            });
+        }
+        try e.loadRcx(count);
+        // x86 masks CL. Debug must trap on an out-of-range @intCast first.
+        try e.put(.{ .cmp_cl = @backingInt(width) - 1 });
+        try e.put(.{ .jbe_rel8 = 2 });
+        try e.put(.ud2);
+        try e.put(switch (op) {
+            .left => if (wide) .shl_rax_cl else .shl_eax_cl,
+            .right => if (wide) .shr_rax_cl else .shr_eax_cl,
+        });
+    }
+
     fn binary(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
         const wide = width == .qword;
-        const add = op == .add or op == .add_wrap or op == .add_sat;
+        const add = op == .add or op == .add_signed or op == .add_wrap or op == .add_sat;
         const operand = e.frame.values[rhs].kind;
         if (op == .div or op == .mod) {
             try e.load(lhs);
@@ -305,14 +351,14 @@ const Emitter = struct {
             try e.put(.xor_edx_edx);
             try e.put(if (wide) .div_rcx else .div_ecx);
             if (op == .mod) try e.put(if (wide) .mov_rax_rdx else .mov_eax_edx);
-        } else if (op == .mul or op == .mul_wrap or op == .mul_sat) {
+        } else if (op == .mul or op == .mul_signed or op == .mul_wrap or op == .mul_sat) {
             try e.load(lhs);
             try e.loadRcx(rhs);
             try e.put(switch (width) {
-                .byte => .mul_cl,
-                .word => .mul_cx,
-                .dword => .mul_ecx,
-                .qword => .mul_rcx,
+                .byte => if (op == .mul_signed) .imul_cl else .mul_cl,
+                .word => if (op == .mul_signed) .imul_cx else .mul_cx,
+                .dword => if (op == .mul_signed) .imul_ecx else .mul_ecx,
+                .qword => if (op == .mul_signed) .imul_rcx else .mul_rcx,
             });
         } else if (!wide and operand == .constant) {
             try e.load(lhs);
@@ -349,10 +395,14 @@ const Emitter = struct {
                     .qword => if (add) .add_rax_rcx else .sub_rcx_rax,
                 },
             });
-            // MOV preserves the borrow flag for checked and saturating subtraction.
-            if (op == .sub or op == .sub_wrap or op == .sub_sat) try e.put(if (wide) .mov_rax_rcx else .mov_eax_ecx);
+            // MOV preserves both borrow and signed overflow.
+            if (op == .sub or op == .sub_signed or op == .sub_wrap or op == .sub_sat) try e.put(if (wide) .mov_rax_rcx else .mov_eax_ecx);
         }
         switch (op) {
+            .add_signed, .sub_signed, .mul_signed => {
+                try e.put(.{ .jno_rel8 = 2 });
+                try e.put(.ud2);
+            },
             .add, .sub, .mul => {
                 try e.put(.{ .jnc_rel8 = 2 });
                 try e.put(.ud2);
@@ -477,11 +527,38 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     relocation += 1;
                 },
                 .unary => |u| try e.unary(v.width, u.op, u.operand),
+                .shift => |s| try e.emitShift(v.width, s.op, s.operand, s.count),
                 .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
                 .copy => |ref| try e.load(ref),
                 .widen => |ref| {
                     try e.load(ref);
                     try e.widen(input.values[ref].width);
+                },
+                .widen_signed => |ref| {
+                    try e.load(ref);
+                    try e.signExtend(input.values[ref].width);
+                },
+                .nonnegative => |ref| {
+                    try e.load(ref);
+                    if (v.width != .qword) try e.signExtend(v.width);
+                    try e.put(.mov_rcx_rax);
+                    try e.put(.test_rcx_rcx);
+                    try e.put(.{ .jcc_rel32 = .{ .condition = .greater_equal, .displacement = 2 } });
+                    try e.put(.ud2);
+                },
+                .narrow_signed => |ref| {
+                    // The truncated result must sign-extend back to the source bits.
+                    try e.load(ref);
+                    try e.put(.mov_rcx_rax);
+                    try e.signExtend(v.width);
+                    try e.put(switch (input.values[ref].width) {
+                        .byte => unreachable,
+                        .word => .cmp_ax_cx,
+                        .dword => .cmp_eax_ecx,
+                        .qword => .cmp_rax_rcx,
+                    });
+                    try e.put(.{ .je_rel8 = 2 });
+                    try e.put(.ud2);
                 },
                 .narrow => |n| {
                     try e.load(n.operand);
@@ -490,15 +567,15 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         if (from == .qword) {
                             // TEST clears carry, so JBE accepts exactly zero discarded bits.
                             try e.put(.mov_rcx_rax);
-                            try e.put(.{ .shr_rcx = @backingInt(v.width) });
+                            try e.put(.{ .shr_rcx = n.bits });
                             try e.put(.test_rcx_rcx);
                         } else {
-                            if (from == .word) try e.put(.movzx_eax_ax);
-                            try e.put(.{ .cmp_eax = @intCast(v.width.mask()) });
+                            if (from != .dword) try e.widen(from);
+                            try e.put(.{ .cmp_eax = @intCast(ir.lowMask(n.bits)) });
                         }
                         try e.put(.{ .jbe_rel8 = 2 });
                         try e.put(.ud2);
-                    }
+                    } else if (n.bits < 8) try e.put(.{ .and_eax = @intCast(ir.lowMask(n.bits)) });
                 },
             }
             if (slot != 0) try e.store(i);
@@ -511,7 +588,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 try e.load(j.value);
                 const from = input.values[j.value].width;
                 const to = input.values[input.blocks[j.target - 1].end].width;
-                if (from != to) try e.widen(from);
+                if (j.sign_extend) try e.signExtend(from) else if (from != to) try e.widen(from);
                 patches[index] = try e.jump(j.target, index + 1);
             },
             .enter, .repeat => |t| {

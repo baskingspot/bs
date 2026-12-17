@@ -1,0 +1,143 @@
+const std = @import("std");
+const testing = std.testing;
+
+const Session = @import("Session.zig");
+const execute = @import("tests.zig").execute;
+const native = @import("tests.zig").native;
+
+test "checked signed counts and unsigned shifts preserve the left operand's range" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn mix(x: u8, n: i8) u8 {
+        \\    return (x << @intCast(n)) | (x >> @intCast(7 - n));
+        \\}
+        \\export fn start() u8 { return mix(129,
+    ;
+    try s.begin(prefix ++ " 2); }", "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    for (0..256) |x| for (0..256) |n| {
+        const result = job.input.execute(&.{ x, n }, &.{}, scratch, 1);
+        if (n < 8) {
+            const expected = ((x << @intCast(n)) & 255) | (x >> @intCast(7 - n));
+            try testing.expectEqual(expected, try result);
+        } else try testing.expectError(error.OutOfRange, result);
+    };
+    try testing.expect(try s.accept(try job.run()));
+    try s.generate();
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    if (native) try execute(image, .{ .exited = 4 });
+    inline for (.{ "-1", "8" }) |n| {
+        const bad = try s.compile(prefix ++ n ++ "); }", "start");
+        defer testing.allocator.free(bad);
+        if (native) try execute(bad, .{ .signal = .ILL });
+    }
+}
+
+test "signed fields survive slicing, indexed iteration and conditional updates" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Row = struct { delta: i8, bits: u8 };
+        \\fn sum(rows: []const Row, first: usize) i16 {
+        \\    const part = rows[first..];
+        \\    var total: i16 = part[0].delta;
+        \\    var mask: u8 = 1;
+        \\    for (part, 0..) |row, i| {
+        \\        if (row.delta < 0) total += row.delta;
+        \\        if (i != 0) mask <<= 1;
+        \\        total += row.bits >> @intCast(i);
+        \\    }
+        \\    return total + mask;
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_]Row{ .{ .delta = 9, .bits = 0 }, .{ .delta = -70, .bits = 1 }, .{ .delta = 3, .bits = 128 }, .{ .delta = -4, .bits = 12 } };
+        \\    return if (sum(&rows, 1) == -72) 42 else 1;
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+}
+
+test "indices and counts need an explicit checked conversion from signed runtime values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn f(n: isize) u8 { const a = [_]i8{ -2, 3 }; return ";
+    const suffix = "; } export fn start() u8 { return f(1); }";
+    try testing.expectError(error.NarrowingReturn, s.compile(prefix ++ "@intCast(a[n])" ++ suffix, "start"));
+    try testing.expectError(error.NarrowingReturn, s.compile(prefix ++ "@as(u8, @intCast(a[1])) << n" ++ suffix, "start"));
+    try testing.expect(s.diagnostic.?.reason.narrowing.from_signed);
+    try testing.expectEqual(3, s.diagnostic.?.reason.narrowing.to);
+    try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return @as(u8, 1) >> -1; }", "start"));
+    try testing.expectEqual(-1, s.diagnostic.?.reason.out_of_range.value);
+    const image = try s.compile(prefix ++ "@as(u8, @intCast(a[@intCast(n)])) << @intCast(n)" ++ suffix, "start");
+    defer testing.allocator.free(image);
+    if (native) try execute(image, .{ .exited = 6 });
+}
+
+test "unsigned shifts use the left width for the count, truncation and result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ u8, u16, u32, u64 }, .{ u3, u4, u5, u6 }) |T, Count| {
+        const bits = @bitSizeOf(T);
+        const max = std.math.maxInt(T);
+        const high = max / 2 + 1;
+        const source = comptime std.fmt.comptimePrint(
+            \\fn check(x: {0s}, n: {1s}) u8 {{
+            \\    if (@as(u64, x << n) != {2d}) return 1;
+            \\    if (x >> n != 1) return 2;
+            \\    if ((x << 1) >> 1 != {3d}) return 3;
+            \\    if (x >> {4d} != 1) return 4;
+            \\    if (x << 0 != x) return 5;
+            \\    if (@as({0s}, {5d}) << {4d} != {2d}) return 6;
+            \\    var y = x;
+            \\    y <<= n;
+            \\    y >>= n;
+            \\    return if (y == 1) 42 else 7;
+            \\}}
+            \\export fn start() u8 {{ return check({5d}, {4d}); }}
+        , .{ @typeName(T), @typeName(Count), high, max / 2, bits - 1, max });
+        const image = try s.compile(source, "start");
+        defer testing.allocator.free(image);
+        if (native) try execute(image, .{ .exited = 42 });
+        const bad = comptime std.fmt.comptimePrint("export fn start() {s} {{ return @as({s}, 0) >> {d}; }}", .{ @typeName(T), @typeName(T), bits });
+        try testing.expectError(error.OutOfRange, s.compile(bad, "start"));
+        try testing.expectEqual(@bitSizeOf(Count), s.diagnostic.?.reason.out_of_range.bits);
+    }
+}
+
+test "counts widen only when all runtime values fit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn small(x: u8, n: u3) u8 { return x << n; }
+        \\fn pass(x: u8, n: u2) u8 { return small(x, n) >> n; }
+        \\export fn start() u8 { const n: u4 = 2; return pass(234, n); }
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.NarrowingReturn, s.compile("fn f(x: u8, n: u8) u8 { return x << n; } export fn start() u8 { return f(1, 1); }", "start"));
+    try testing.expectError(error.NarrowingReturn, s.compile("export fn start() u8 { var n: u8 = 1; n += 1; return @as(u8, 9) >> n; }", "start"));
+    try testing.expectError(error.NarrowingReturn, s.compile("fn f(x: u8, n: u4) u8 { return x >> n; } export fn start() u8 { return f(1, 1); }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile("export fn start(x: u8, n: u3) u8 { return x >> n; }", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.compile("fn f(n: u3) u8 { return 1 << n; } export fn start() u8 { return f(1); }", "start"));
+}
+
+test "checked counts trap before hardware masking; explicit truncation keeps low bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn f(x: u32, n: u64) u32 { return (x << @intCast(n)) >> @truncate(n + 32); } export fn start() u32 { return f(3, ";
+    for ([_][]const u8{ "31", "32", "256", "4294967296" }, 0..) |count, i| {
+        const source = try testing.allocator.printSentinel("{s}{s}); }}", .{ prefix, count }, 0);
+        defer testing.allocator.free(source);
+        const image = try s.compile(source, "start");
+        defer testing.allocator.free(image);
+        if (native) try execute(image, if (i == 0) .{ .exited = 1 } else .{ .signal = .ILL });
+    }
+}

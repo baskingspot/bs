@@ -14,15 +14,26 @@ const ir = @import("ir");
 const iteration = @import("iteration");
 const Location = @import("source").Location;
 const subscript = @import("subscript");
+const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 
 const Sema = @This();
-const Operand = union(enum) { literal: u64, value: ir.Ref };
 const RecordValue = struct { ty: *const Program.Record, ptr: ir.Ref };
 const Sequence = struct { elem: Program.Element, ptr: ir.Ref, len: ir.Ref, array: bool };
+const byte = ir.Width.byte.integer();
+const usize_type = ir.Width.qword.integer();
+const Typed = struct { ref: ir.Ref, ty: Int };
+const Operand = union(enum) {
+    literal: i128,
+    value: Typed,
+
+    fn typed(ty: Int, ref: ir.Ref) Operand {
+        return .{ .value = .{ .ty = ty, .ref = ref } };
+    }
+};
 const Local = union(enum) {
     integer: Operand,
     boolean: ir.Ref,
@@ -30,7 +41,7 @@ const Local = union(enum) {
     sequence: Sequence,
 
     fn typed(ty: Program.Scalar, ref: ir.Ref) Local {
-        return if (ty == .boolean) .{ .boolean = ref } else .{ .integer = .{ .value = ref } };
+        return if (ty == .boolean) .{ .boolean = ref } else .{ .integer = Operand.typed(ty.integer, ref) };
     }
 };
 pub const Dependency = struct { target: Program.Target, signature: Program.Signature, order: u32 };
@@ -46,7 +57,7 @@ bindings: std.ArrayList(Binding),
 next_order: u32 = 0,
 reads: std.ArrayList(Program.Read),
 locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
-variables: std.AutoHashMapUnmanaged(Inst.Ref, ir.Ref),
+variables: std.AutoHashMapUnmanaged(Inst.Ref, Typed),
 location: Location,
 reason: ?Reason,
 
@@ -154,7 +165,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 const call = try error_flow.tryCall(p.tree, p.zir, stmt, block);
                 const status = try s.emitCall(call, 0);
                 if (status.ty != null) return error.TypeMismatch;
-                const edge = try s.compare(.neq, status.value, try s.coerce(.{ .literal = 0 }, .byte));
+                const edge = try s.compare(.neq, status.value, try s.coerce(.{ .literal = 0 }, byte), byte);
                 try s.endReturn(status.value);
                 try s.beginElse(edge.runtime);
                 continue;
@@ -183,8 +194,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             store = null;
             const ptr = ref.toIndex() orelse return unsupported;
             const value = try s.expression(init_store.rhs, 0, null);
-            const initial = switch (p.tag(ptr)) {
-                .alloc_mut => if (init_store.lhs == ref) try s.coerce(value, try Program.width(p.data(ptr).un_node.operand)) else return unsupported,
+            const initial: Typed = switch (p.tag(ptr)) {
+                .alloc_mut => blk: {
+                    if (init_store.lhs != ref) return unsupported;
+                    const ty = try Program.intType(p.data(ptr).un_node.operand);
+                    break :blk .{ .ty = ty, .ref = try s.coerce(value, ty) };
+                },
                 .resolve_inferred_alloc => if (init_store.lhs == p.data(ptr).un_node.operand and value == .value) value.value else return unsupported,
                 else => return unsupported,
             };
@@ -277,7 +292,7 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             .scalar => |scalar| try s.storeScalar(ptr, offset, scalar, operand, depth),
         }
     }
-    const len = try s.coerce(.{ .literal = array.operands.len }, .qword);
+    const len = try s.coerce(.{ .literal = array.operands.len }, usize_type);
     return .{ .sequence = .{ .ptr = ptr, .len = len, .elem = elem, .array = true } };
 }
 
@@ -296,8 +311,8 @@ fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: 
 }
 
 fn elementPtr(s: *Sema, seq: Sequence, index: ir.Ref) !ir.Ref {
-    const offset = try s.binary(.mul, .qword, .{ .value = index }, .{ .literal = seq.elem.layout().size });
-    return (try s.binary(.add, .qword, .{ .value = seq.ptr }, offset)).value;
+    const offset = try s.binary(.mul, usize_type, Operand.typed(usize_type, index), .{ .literal = seq.elem.layout().size });
+    return (try s.binary(.add, usize_type, Operand.typed(usize_type, seq.ptr), offset)).value.ref;
 }
 
 fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref) !Local {
@@ -334,28 +349,27 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const base = try s.localAt(lhs, depth + 1) orelse return error.UnsupportedExpression;
     if (base != .sequence) return error.TypeMismatch;
     const seq = base.sequence;
-    const start = try s.coerce(try s.expression(start_ref, depth + 1, .qword), .qword);
+    const start = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
     if (op == .elem_ptr_load or op == .elem_ptr_node) {
         try s.checkBound(start, .lt, seq.len);
         return s.elementValue(seq, start);
     }
-    const end = if (op == .slice_start) seq.len else try s.coerce(try s.expression(op.slice_end.end, depth + 1, .qword), .qword);
+    const end = if (op == .slice_start) seq.len else try s.coerce(try s.expression(op.slice_end.end, depth + 1, usize_type), usize_type);
     try s.checkBound(end, .lte, seq.len);
     try s.checkBound(start, .lte, end);
-    const len = try s.binary(.sub, .qword, .{ .value = end }, .{ .value = start });
-    return .{ .sequence = .{ .elem = seq.elem, .ptr = try s.elementPtr(seq, start), .len = len.value, .array = false } };
+    const len = try s.binary(.sub, usize_type, Operand.typed(usize_type, end), Operand.typed(usize_type, start));
+    return .{ .sequence = .{ .elem = seq.elem, .ptr = try s.elementPtr(seq, start), .len = len.value.ref, .array = false } };
 }
 
 fn assign(s: *Sema, store: Inst.Bin, split: ?ir.Ref) !void {
     const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
-    const width = s.values.items[current.*].width;
-    const updated = try s.coerce(try s.expression(store.rhs, 0, null), width);
+    const updated = try s.coerce(try s.expression(store.rhs, 0, null), current.ty);
     if (split) |branch_ref| {
         const yes = try s.endArm(updated);
         try s.beginElse(branch_ref);
-        const no = try s.endArm(current.*);
-        current.* = try s.merge(branch_ref, yes, no, width);
-    } else current.* = updated;
+        const no = try s.endArm(current.ref);
+        current.ref = try s.merge(branch_ref, yes, no, Program.storageWidth(current.ty));
+    } else current.ref = updated;
 }
 
 fn lowerIf(s: *Sema, inst: Inst.Index, result: ?Program.Scalar) !bool {
@@ -399,7 +413,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program
         const iterable = try s.localAt(e.iterable, 0) orelse return error.UnsupportedExpression;
         if (iterable != .sequence) return error.UnsupportedExpression;
         seq = iterable.sequence;
-        index = try s.coerce(.{ .literal = 0 }, .qword);
+        index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
         parts = .{ e.body, &.{} };
@@ -412,7 +426,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program
         const action = if (p.tag(inst) == .ensure_result_used) (try p.ifStatement(inst)).action else inst;
         if (p.tag(action) != .store_node) continue;
         const store = p.storeOperands(action);
-        const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
+        const current = &(s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody).ref;
         if (std.mem.findScalar(*ir.Ref, carried[0..len], current) != null) continue;
         if (len == carried.len) {
             s.reason = .{ .loop_limit = carried.len };
@@ -431,11 +445,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program
         current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
     }
     try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .{ .target = header, .start = initial, .len = len } } });
-    const edge = if (each != null) try s.compare(.lt, index, seq.len) else try s.branch(condition_ref, 0);
+    const edge = if (each != null) try s.compare(.lt, index, seq.len, usize_type) else try s.branch(condition_ref, 0);
     if (edge != .runtime) return error.UnsupportedCondition;
     if (each) |e| {
         try s.locals.put(s.arena, e.element, try s.elementValue(seq, index));
-        if (e.index) |capture| try s.locals.put(s.arena, capture, .{ .integer = .{ .value = index } });
+        if (e.index) |capture| try s.locals.put(s.arena, capture, .{ .integer = Operand.typed(usize_type, index) });
     }
     for (parts) |part| for (part) |inst| {
         switch (p.tag(inst)) {
@@ -445,7 +459,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program
             else => {},
         }
     };
-    if (each != null) index = (try s.binary(.add, .qword, .{ .value = index }, .{ .literal = 1 })).value;
+    if (each != null) index = (try s.binary(.add, usize_type, Operand.typed(usize_type, index), .{ .literal = 1 })).value.ref;
     // Statements see preceding assignments. Only the back edge transfers
     // all final values together. The exit sees the guard's definitions.
     const next = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
@@ -495,7 +509,7 @@ fn errorVoidBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst
         if (body.len == 0) return error.UnsupportedTest;
         try s.statusReturn(body[body.len - 1]);
     } else {
-        try s.endReturn(try s.coerce(.{ .literal = 0 }, .byte));
+        try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
     }
     return s.finish(.byte);
 }
@@ -507,13 +521,15 @@ fn statusReturn(s: *Sema, inst: Inst.Index) !void {
         .ret_node => if (p.data(inst).un_node.operand == .void_value) 0 else return error.UnsupportedTest,
         else => return error.UnsupportedTest,
     };
-    try s.endReturn(try s.coerce(.{ .literal = status }, .byte));
+    try s.endReturn(try s.coerce(.{ .literal = status }, byte));
 }
 
-fn commonWidth(s: *const Sema, lhs: Operand, rhs: Operand) ?ir.Width {
-    const left = if (lhs == .value) @backingInt(s.values.items[lhs.value].width) else 0;
-    const right = if (rhs == .value) @backingInt(s.values.items[rhs.value].width) else 0;
-    return if (left == 0 and right == 0) null else @fromBackingInt(@max(left, right));
+fn commonType(lhs: Operand, rhs: Operand) !?Int {
+    if (lhs == .literal) return if (rhs == .literal) null else rhs.value.ty;
+    if (rhs == .literal) return lhs.value.ty;
+    if (lhs.value.ty.canCoerceTo(rhs.value.ty)) return rhs.value.ty;
+    if (rhs.value.ty.canCoerceTo(lhs.value.ty)) return lhs.value.ty;
+    return error.UnsupportedMixedSign;
 }
 
 fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Scalar, depth: u32) anyerror!void {
@@ -552,10 +568,10 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
         else => {},
     };
     const edge = try s.branch(condition, depth);
-    if (edge == .known) return s.coerce(.{ .literal = @intFromBool(edge.known) }, .byte);
-    const yes = try s.endArm(try s.coerce(.{ .literal = 1 }, .byte));
+    if (edge == .known) return s.coerce(.{ .literal = @intFromBool(edge.known) }, byte);
+    const yes = try s.endArm(try s.coerce(.{ .literal = 1 }, byte));
     try s.beginElse(edge.runtime);
-    const no = try s.endArm(try s.coerce(.{ .literal = 0 }, .byte));
+    const no = try s.endArm(try s.coerce(.{ .literal = 0 }, byte));
     return s.merge(edge.runtime, yes, no, .byte);
 }
 
@@ -565,12 +581,12 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     if (condition == .bool_true or condition == .bool_false) return .{ .known = condition == .bool_true };
     if (s.locals.get(condition)) |local| {
         if (local != .boolean) return error.UnsupportedCondition;
-        return s.compare(.neq, local.boolean, try s.coerce(.{ .literal = 0 }, .byte));
+        return s.compare(.neq, local.boolean, try s.coerce(.{ .literal = 0 }, byte), byte);
     }
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
-        .call, .field_call, .elem_ptr_load => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, .byte)),
+        .call, .field_call, .elem_ptr_load => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             if (cast.dest_type != .bool_type) return error.UnsupportedCondition;
@@ -598,11 +614,11 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             const rhs = try p.result(p.zir.bodySlice(b.end, b.data.body_len));
             if (lhs == .known) return s.branch(rhs, depth + 1);
             // Only one arm evaluates the right operand, including its calls.
-            const yes = try s.endArm(if (is_and) try s.boolValue(rhs, depth + 1) else try s.coerce(.{ .literal = 1 }, .byte));
+            const yes = try s.endArm(if (is_and) try s.boolValue(rhs, depth + 1) else try s.coerce(.{ .literal = 1 }, byte));
             try s.beginElse(lhs.runtime);
-            const no = try s.endArm(if (is_and) try s.coerce(.{ .literal = 0 }, .byte) else try s.boolValue(rhs, depth + 1));
+            const no = try s.endArm(if (is_and) try s.coerce(.{ .literal = 0 }, byte) else try s.boolValue(rhs, depth + 1));
             const value = try s.merge(lhs.runtime, yes, no, .byte);
-            return s.compare(.neq, value, try s.coerce(.{ .literal = 0 }, .byte));
+            return s.compare(.neq, value, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
         .has_decl => return .{ .known = try p.condition(s.arena, condition, &s.reads) },
         .cmp_eq => .eq,
@@ -616,19 +632,17 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
     const lhs = try s.expression(bin.lhs, depth + 1, null);
     const rhs = try s.expression(bin.rhs, depth + 1, null);
-    const width = s.commonWidth(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
-    const left = try s.coerce(lhs, width);
-    const right = try s.coerce(rhs, width);
-    return s.compare(op, left, right);
+    const ty = try commonType(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
+    return s.compare(op, try s.coerce(lhs, ty), try s.coerce(rhs, ty), ty);
 }
 
-fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref) !Edge {
+fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, ty: Int) !Edge {
     const l = s.values.items[left].kind;
     const r = s.values.items[right].kind;
-    if (l == .constant and r == .constant) return .{ .known = std.math.compare(l.constant, op, r.constant) };
+    if (l == .constant and r == .constant) return .{ .known = std.math.compare(decode(ty, l.constant), op, decode(ty, r.constant)) };
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     const first = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .branch = .{ .op = op, .lhs = left, .rhs = right, .yes = first, .no = undefined } } });
+    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .branch = .{ .op = op, .signed = ty.signedness() == .signed, .lhs = left, .rhs = right, .yes = first, .no = undefined } } });
     return .{ .runtime = first - 1 };
 }
 
@@ -638,60 +652,86 @@ fn add(s: *Sema, value: ir.Value) !ir.Ref {
     return ref;
 }
 
-fn constant(s: *Sema, n: u64, to: ir.Width) !ir.Value {
-    if (!to.integer().fits(n)) {
-        s.reason = .{ .out_of_range = .{ .value = n, .bits = @backingInt(to) } };
+fn decode(ty: Int, n: u64) i128 {
+    return if (ty.signedness() == .signed) Program.storageWidth(ty).signedValue(n) else n;
+}
+
+fn constant(s: *Sema, n: i128, to: Int) !ir.Value {
+    const width = Program.storageWidth(to);
+    if (!to.fits(n)) {
+        s.reason = .{ .out_of_range = .{ .value = n, .bits = @intCast(to.bits()), .signed = to.signedness() == .signed } };
         return error.OutOfRange;
     }
-    return .{ .width = to, .kind = .{ .constant = @intCast(n) } };
+    return .{ .width = width, .kind = .{ .constant = @intCast(n & width.mask()) } };
 }
 
-fn coerce(s: *Sema, operand: Operand, to: ir.Width) !ir.Ref {
-    switch (operand) {
-        .literal => |n| return s.add(try s.constant(n, to)),
-        .value => |ref| {
-            const from = s.values.items[ref].width;
-            if (from == to) return ref;
-            const kind = s.values.items[ref].kind;
-            if (kind == .constant) return s.coerce(.{ .literal = kind.constant }, to);
-            if (!from.integer().canCoerceTo(to.integer())) {
-                s.reason = .{ .narrowing = .{ .from = @backingInt(from), .to = @backingInt(to) } };
-                return error.NarrowingReturn;
-            }
-            return s.add(.{ .width = to, .kind = .{ .widen = ref } });
-        },
+fn coerce(s: *Sema, operand: Operand, to: Int) !ir.Ref {
+    if (operand == .value and operand.value.ty == to) return operand.value.ref;
+    if (s.knownInt(operand)) |n| return s.add(try s.constant(n, to));
+    const from = operand.value.ty;
+    if (!from.canCoerceTo(to)) {
+        s.reason = .{ .narrowing = .{ .from = from.bits(), .to = to.bits(), .from_signed = from.signedness() == .signed, .to_signed = to.signedness() == .signed } };
+        return error.NarrowingReturn;
     }
+    const ref = operand.value.ref;
+    if (Program.storageWidth(from) == Program.storageWidth(to)) return ref;
+    return s.add(.{ .width = Program.storageWidth(to), .kind = if (from.signedness() == .signed) .{ .widen_signed = ref } else .{ .widen = ref } });
 }
 
-fn binary(s: *Sema, op: ir.Op, width: ir.Width, lhs: Operand, rhs: Operand) !Operand {
-    const l = try s.coerce(lhs, width);
-    const r = try s.coerce(rhs, width);
+fn binary(s: *Sema, operation: ir.Op, ty: Int, lhs: Operand, rhs: Operand) !Operand {
+    if (ty.bits() < 8) return error.UnsupportedExpression;
+    const width = Program.storageWidth(ty);
+    const op: ir.Op = if (ty.signedness() == .unsigned) operation else switch (operation) {
+        .add => .add_signed,
+        .sub => .sub_signed,
+        .mul => .mul_signed,
+        .div, .mod => return error.UnsupportedSignedDivision,
+        .add_sat, .sub_sat, .mul_sat => return error.UnsupportedSignedSaturation,
+        else => operation,
+    };
+    const l = try s.coerce(lhs, ty);
+    const r = try s.coerce(rhs, ty);
     const left = s.values.items[l].kind;
     const right = s.values.items[r].kind;
     if (left == .constant and right == .constant) {
         const n = op.eval(width, left.constant, right.constant) catch |err| {
-            s.reason = .{ .overflow = @backingInt(width) };
+            s.reason = .{ .overflow = .{ .bits = ty.bits(), .signed = ty.signedness() == .signed } };
             return err;
         };
-        return .{ .value = try s.add(.{ .width = width, .kind = .{ .constant = n } }) };
+        return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .constant = n } }));
     }
-    return .{ .value = try s.add(.{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = l, .rhs = r } } }) };
+    return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = l, .rhs = r } } }));
 }
 
-fn knownInt(s: *const Sema, input: Operand) ?u64 {
+fn knownInt(s: *const Sema, input: Operand) ?i128 {
     return switch (input) {
         .literal => |n| n,
-        .value => |v| switch (s.values.items[v].kind) {
-            .constant => |n| n,
+        .value => |v| switch (s.values.items[v.ref].kind) {
+            .constant => |n| decode(v.ty, n),
             else => null,
         },
     };
 }
 
-fn intCast(s: *Sema, input: Operand, to: ir.Width, checked: bool) !ir.Ref {
-    if (s.knownInt(input)) |n| return s.coerce(.{ .literal = if (checked) n else n & to.mask() }, to);
-    if (s.values.items[input.value].width.integer().canCoerceTo(to.integer())) return s.coerce(input, to);
-    return s.add(.{ .width = to, .kind = .{ .narrow = .{ .operand = input.value, .checked = checked } } });
+fn intCast(s: *Sema, input: Operand, to: Int, checked: bool) !ir.Ref {
+    const width = Program.storageWidth(to);
+    if (!checked and input == .value and (input.value.ty.signedness() != to.signedness() or input.value.ty.bits() < to.bits())) return error.UnsupportedTruncate;
+    const bits: u8 = @intCast(to.bits());
+    if (s.knownInt(input)) |n| return s.add(try s.constant(if (checked) n else decode(to, @intCast(n & ir.lowMask(bits))), to));
+    const from = input.value.ty;
+    if (from.canCoerceTo(to)) return s.coerce(input, to);
+    const ref = input.value.ref;
+    if (from.bits() <= to.bits()) {
+        const positive = try s.add(.{ .width = Program.storageWidth(from), .kind = .{ .nonnegative = ref } });
+        if (from.bits() == to.bits()) return positive;
+        return s.add(.{ .width = width, .kind = .{ .widen = positive } });
+    }
+    if (checked and from.signedness() == .signed and to.signedness() == .signed) return s.add(.{ .width = width, .kind = .{ .narrow_signed = ref } });
+    // Unsigned narrowing already rejects every negative source. For an
+    // unsigned source and signed destination also check the retained sign bit.
+    const low = try s.add(.{ .width = width, .kind = .{ .narrow = .{ .operand = ref, .bits = bits, .checked = checked } } });
+    if (checked and to.signedness() == .signed) return s.add(.{ .width = width, .kind = .{ .nonnegative = low } });
+    return low;
 }
 
 fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {
@@ -708,20 +748,21 @@ fn merge(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, width: ir.Width) !ir.
     return s.add(.{ .width = width, .kind = .{ .merge = .{ .branch = split, .yes = yes, .no = no } } });
 }
 
-fn castWidth(s: *const Sema, ref: Inst.Ref, arg_width: ?ir.Width) !ir.Width {
+fn castType(s: *const Sema, ref: Inst.Ref, arg_type: ?Int) !Int {
+    if (s.file.program.countType(ref)) |ty| return ty;
     if (ref.toIndex()) |dest| switch (s.file.program.tag(dest)) {
-        .call, .field_call => return arg_width orelse error.UnsupportedExpression,
+        .call, .field_call, .typeof_log2_int_type => return arg_type orelse error.UnsupportedExpression,
         .extended => {
             const ext = s.file.program.data(dest).extended;
             if (ext.opcode != .inplace_arith_result_ty) return error.UnsupportedExpression;
             const load = @as(Inst.Ref, @fromBackingInt(ext.operand)).toIndex() orelse return error.UnsupportedExpression;
             if (s.file.program.tag(load) != .load) return error.UnsupportedExpression;
             const value = s.variables.get(s.file.program.data(load).un_node.operand) orelse return error.UnsupportedExpression;
-            return s.values.items[value].width;
+            return value.ty;
         },
         else => return error.UnsupportedExpression,
     };
-    return Program.width(ref);
+    return Program.intType(ref);
 }
 
 fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
@@ -811,12 +852,13 @@ fn sliceArgument(s: *Sema, arg: Inst.Ref, depth: u32) !Sequence {
     return value.sequence;
 }
 
-fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerror!Operand {
+fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (s.locals.get(ref)) |local| return if (local == .integer) local.integer else error.UnsupportedExpression;
     if (ref == .zero or ref == .one) return .{ .literal = @intFromBool(ref == .one) };
-    if (ref == .zero_u8 or ref == .one_u8) return .{ .value = try s.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(ref == .one_u8) } }) };
-    if (ref == .zero_usize or ref == .one_usize) return .{ .value = try s.add(.{ .width = .qword, .kind = .{ .constant = @intFromBool(ref == .one_usize) } }) };
+    if (ref == .negative_one) return .{ .literal = -1 };
+    if (ref == .zero_u8 or ref == .one_u8) return Operand.typed(byte, try s.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(ref == .one_u8) } }));
+    if (ref == .zero_usize or ref == .one_usize) return Operand.typed(ir.Width.qword.integer(), try s.add(.{ .width = .qword, .kind = .{ .constant = @intFromBool(ref == .one_usize) } }));
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     const d = p.data(i);
@@ -824,14 +866,35 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
         .int => return .{ .literal = d.int },
         .load => {
             const current = s.variables.get(d.un_node.operand) orelse return error.UnsupportedExpression;
-            const value = s.values.items[current];
+            const value = s.values.items[current.ref];
             // A mutable local is runtime even when its last store was a literal.
             if (value.kind != .constant) return .{ .value = current };
-            return .{ .value = try s.add(.{ .width = value.width, .kind = .{ .copy = current } }) };
+            return Operand.typed(current.ty, try s.add(.{ .width = value.width, .kind = .{ .copy = current.ref } }));
         },
         .call, .field_call, .elem_ptr_load => {
             const local = if (p.tag(i) == .elem_ptr_load) try s.lowerSubscript(i, depth) else try s.lowerCall(i, depth);
             return if (local == .integer) local.integer else error.UnsupportedExpression;
+        },
+        .shl, .shr => |tag| {
+            const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
+            const lhs = try s.expression(bin.lhs, depth + 1, null);
+            if (lhs == .literal) return error.UnsupportedExpression;
+            const ty = lhs.value.ty;
+            if (ty.signedness() == .signed or ty.bits() < 8) return error.UnsupportedExpression;
+            const width = Program.storageWidth(ty);
+            const count_ty = ty.shiftCount();
+            const count = try s.coerce(try s.expression(bin.rhs, depth + 1, count_ty), count_ty);
+            const op: ir.Shift = if (tag == .shl) .left else .right;
+            const left = s.values.items[lhs.value.ref].kind;
+            const right = s.values.items[count].kind;
+            if (left == .constant and right == .constant) return Operand.typed(ty, try s.coerce(.{ .literal = try op.eval(width, left.constant, right.constant) }, ty));
+            return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = op, .operand = lhs.value.ref, .count = count } } }));
+        },
+        .negate, .negate_wrap => |tag| {
+            const operand = try s.expression(d.un_node.operand, depth + 1, null);
+            if (operand == .literal) return .{ .literal = try std.math.sub(i128, 0, operand.literal) };
+            if (tag == .negate and operand.value.ty.signedness() == .unsigned) return error.UnsupportedExpression;
+            return s.binary(if (tag == .negate) .sub else .sub_wrap, operand.value.ty, .{ .literal = 0 }, operand);
         },
         .bit_not, .byte_swap, .bit_reverse => |tag| {
             const operand = try s.expression(d.un_node.operand, depth + 1, null);
@@ -843,12 +906,14 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
                 s.reason = .untyped_bit_not;
                 return error.UntypedBitNot;
             }
-            const input = s.values.items[operand.value];
+            const ty = operand.value.ty;
+            if (ty.bits() < 8) return error.UnsupportedExpression;
+            const input = s.values.items[operand.value.ref];
             const width = input.width;
-            if (tag == .bit_not) return s.binary(.xor, width, operand, .{ .literal = width.mask() });
+            if (tag == .bit_not) return s.binary(.xor, ty, operand, .{ .literal = decode(ty, width.mask()) });
             const op: ir.Unary = if (tag == .byte_swap) .byte_swap else .bit_reverse;
-            if (input.kind == .constant) return .{ .value = try s.add(.{ .width = width, .kind = .{ .constant = op.eval(width, input.kind.constant) } }) };
-            return .{ .value = try s.add(.{ .width = width, .kind = .{ .unary = .{ .op = op, .operand = operand.value } } }) };
+            if (input.kind == .constant) return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .constant = op.eval(width, input.kind.constant) } }));
+            return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .unary = .{ .op = op, .operand = operand.value.ref } } }));
         },
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
@@ -875,67 +940,73 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
                 s.reason = .division_by_zero;
                 return error.DivisionByZero;
             }
-            const width = s.commonWidth(lhs, rhs) orelse {
+            const ty = try commonType(lhs, rhs) orelse {
                 // Two comptime integers have no width at which to wrap or saturate.
+                if ((op == .div or op == .mod) and (lhs.literal < 0 or rhs.literal < 0)) return error.UnsupportedSignedDivision;
                 const n = switch (op) {
-                    .add, .add_wrap, .add_sat => try std.math.add(u64, lhs.literal, rhs.literal),
-                    .sub, .sub_wrap, .sub_sat => try std.math.sub(u64, lhs.literal, rhs.literal),
-                    .mul, .mul_wrap, .mul_sat => try std.math.mul(u64, lhs.literal, rhs.literal),
-                    .div => lhs.literal / rhs.literal,
-                    .mod => lhs.literal % rhs.literal,
+                    .add, .add_wrap, .add_sat => try std.math.add(i128, lhs.literal, rhs.literal),
+                    .sub, .sub_wrap, .sub_sat => try std.math.sub(i128, lhs.literal, rhs.literal),
+                    .mul, .mul_wrap, .mul_sat => try std.math.mul(i128, lhs.literal, rhs.literal),
+                    .div => @divTrunc(lhs.literal, rhs.literal),
+                    .mod => @rem(lhs.literal, rhs.literal),
+                    .add_signed, .sub_signed, .mul_signed => unreachable,
                     .bit_and => lhs.literal & rhs.literal,
                     .bit_or => lhs.literal | rhs.literal,
                     .xor => lhs.literal ^ rhs.literal,
                 };
                 return .{ .literal = n };
             };
-            return s.binary(op, width, lhs, rhs);
+            return s.binary(op, ty, lhs, rhs);
         },
         .field_ptr_load => {
             const field = p.zir.extraData(Inst.Field, d.pl_node.payload_index).data;
             const name = p.zir.nullTerminatedString(field.field_name_start);
             if (try s.localAt(field.lhs, depth + 1)) |obj| {
-                if (obj == .sequence and std.mem.eql(u8, name, "len")) return .{ .value = obj.sequence.len };
+                if (obj == .sequence and std.mem.eql(u8, name, "len")) return Operand.typed(usize_type, obj.sequence.len);
                 if (obj != .record) return error.UnsupportedExpression;
                 const record = obj.record;
                 const f = record.ty.fields[try record.ty.fieldIndex(name)];
                 if (f.ty != .integer) return error.TypeMismatch;
-                return .{ .value = try s.add(.{ .width = f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }) };
+                return Operand.typed(f.ty.integer, try s.add(.{ .width = f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }));
             }
             const owner = try p.declName(field.lhs);
             const n = try p.constantValue(try p.member(owner, name) orelse return error.MissingMember);
             try s.reads.append(s.arena, .{ .owner = owner, .name = name, .fact = .{ .value = n } });
-            if (n.ty) |ty| return .{ .value = try s.coerce(.{ .literal = n.number }, ty) };
+            if (n.ty) |ty| return Operand.typed(ty, try s.coerce(.{ .literal = n.number }, ty));
             return .{ .literal = n.number };
         },
         .int_cast, .truncate => {
             const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
-            const to = try s.castWidth(cast.lhs, arg_width);
+            const to = try s.castType(cast.lhs, arg_type);
             const value = try s.expression(cast.rhs, depth + 1, null);
-            return .{ .value = try s.intCast(value, to, p.tag(i) == .int_cast) };
+            return Operand.typed(to, try s.intCast(value, to, p.tag(i) == .int_cast));
         },
-        .as_node => {
+        .as_node, .as_shift_operand => {
             const cast = p.zir.extraData(Inst.As, d.pl_node.payload_index).data;
-            const value = try s.expression(cast.operand, depth + 1, null);
-            return .{ .value = try s.coerce(value, try s.castWidth(cast.dest_type, arg_width)) };
+            const to = try s.castType(cast.dest_type, arg_type);
+            const value = try s.expression(cast.operand, depth + 1, to);
+            return Operand.typed(to, try s.coerce(value, to));
         },
         .block => {
             const cond = try p.conditional(i);
             const split = switch (try s.branch(cond.condition, depth)) {
-                .known => |yes| return s.expression(try p.result(if (yes) cond.yes else cond.no), depth + 1, arg_width),
+                .known => |yes| return s.expression(try p.result(if (yes) cond.yes else cond.no), depth + 1, arg_type),
                 .runtime => |index| index,
             };
-            const left = try s.expression(try p.result(cond.yes), depth + 1, arg_width);
+            const left = try s.expression(try p.result(cond.yes), depth + 1, arg_type);
             // An untyped true arm gets its width from the false arm. Reserve
             // its definition here so it stays inside the correct block.
-            const first = if (left == .value) left.value else try s.add(undefined);
+            const first = if (left == .value) left.value.ref else try s.add(undefined);
             const yes = try s.endArm(first);
             try s.beginElse(split);
-            const right = try s.expression(try p.result(cond.no), depth + 1, arg_width);
-            const width = s.commonWidth(left, right) orelse return error.UnsupportedExpression;
-            if (left == .literal) s.values.items[first] = try s.constant(left.literal, width);
-            const no = try s.endArm(if (right == .value) right.value else try s.coerce(right, width));
-            return .{ .value = try s.merge(split, yes, no, width) };
+            const right = try s.expression(try p.result(cond.no), depth + 1, arg_type);
+            const ty = try commonType(left, right) orelse return error.UnsupportedExpression;
+            if (left == .literal) s.values.items[first] = try s.constant(left.literal, ty);
+            const no = try s.endArm(if (right == .value) right.value.ref else try s.coerce(right, ty));
+            for ([_]Operand{ left, right }, [_]ir.Ref{ yes, no }) |arm, block| {
+                if (arm == .value and arm.value.ty != ty and arm.value.ty.signedness() == .signed) s.blocks.items[block].exit.jump.sign_extend = true;
+            }
+            return Operand.typed(ty, try s.merge(split, yes, no, Program.storageWidth(ty)));
         },
         else => return error.UnsupportedExpression,
     }

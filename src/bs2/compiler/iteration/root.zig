@@ -94,6 +94,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
 
 pub fn assignment(tree: Ast, node: Node) bool {
     return switch (tree.nodeTag(node)) {
+        .assign_shl, .assign_shr => true,
         .assign, .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_div, .assign_mod, .assign_bit_and, .assign_bit_or, .assign_bit_xor => true,
         else => false,
     };

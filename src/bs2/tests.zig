@@ -288,6 +288,96 @@ test "Debug byte addition traps on overflow only" {
     try execute(overflow, .{ .signal = .ILL });
 }
 
+test "signed locals retain their sign on both incoming edges and loop iterations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn choose(x: i8, y: i16) i64 {
+        \\    const a = if (x < 0) x else y;
+        \\    const b = if (x >= 0) y else x;
+        \\    var total: i32 = a + b;
+        \\    while (total < -200) { total += 5; }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(-128, 3) != -196) unreachable;
+        \\    if (choose(1, -8) != -16) unreachable;
+        \\    return 42;
+        \\}
+    ;
+    try s.begin(source, "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    var scratch: [32]u64 = undefined;
+    for (0..256) |bits| {
+        const x: i8 = @bitCast(@as(u8, @intCast(bits)));
+        var expected: i64 = if (x < 0) x else -8;
+        expected *= 2;
+        while (expected < -200) expected += 5;
+        try testing.expectEqual(@as(u64, @bitCast(expected)), try job.input.execute(&.{ bits, 0xfff8 }, &.{}, &scratch, 64));
+    }
+    try testing.expect(try s.accept(try job.run()));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+}
+
+test "Debug signed arithmetic and casts trap at the operand boundaries" {
+    if (!native) return error.SkipZigTest;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn calc(x: i8, y: i8) i64 { return x * y - 1; }
+        \\fn neg(x: i64) i64 { return -x; }
+        \\fn small(x: i64) i8 { return @intCast(x); }
+        \\fn unsigned(x: i16) u32 { return @intCast(x); }
+        \\fn signed(x: u32) i16 { return @intCast(x); }
+        \\export fn start() u8 { return if (
+    ;
+    const suffix = ") 42 else 1; }";
+    const ok = try s.compile(prefix ++ "calc(-63, 2) == -127 and small(-128) < 0 and small(127) > 0 and signed(unsigned(32767)) == 32767" ++ suffix, "start");
+    defer gpa.free(ok);
+    try execute(ok, .{ .exited = 42 });
+    inline for (.{ "calc(-64, 2)", "calc(-128, -1)", "neg(-9223372036854775808)", "small(-129)", "small(128)", "unsigned(-1)", "signed(32768)" }) |expr| {
+        const bad = try s.compile(prefix ++ expr ++ " == 0" ++ suffix, "start");
+        defer gpa.free(bad);
+        try execute(bad, .{ .signal = .ILL });
+    }
+}
+
+test "signedness invalidates equal-width signatures and constants keep mathematical values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root = "export fn start() u8 { return if (take(-1) < 0) 42 else 0; } ";
+    const image = try s.compile(root ++ "fn take(x: i8) i8 { return x; }", "start");
+    defer gpa.free(image);
+    try testing.expectError(error.ArgumentOutOfRange, s.compile(root ++ "fn take(x: u8) i8 { return @intCast(x); }", "start"));
+    const changed = try s.compile(root ++ "fn take(x: i8) u8 { return if (x < 0) 255 else 0; }", "start");
+    defer gpa.free(changed);
+    try testing.expectEqual(0, s.committed.?.reused);
+    const folded = try s.compile(
+        \\const C = struct { pub const low: i8 = -128; };
+        \\export fn start() u8 {
+        \\    const n: i64 = C.low + 1;
+        \\    return if (n < -126) 42 else 0;
+        \\}
+    , "start");
+    defer gpa.free(folded);
+    if (native) {
+        try execute(image, .{ .exited = 42 });
+        try execute(changed, .{ .exited = 0 });
+        try execute(folded, .{ .exited = 42 });
+    }
+    try testing.expectError(error.OutOfRange, s.compile("export fn start() i8 { return -129; }", "start"));
+    try testing.expectEqual(-129, s.diagnostic.?.reason.out_of_range.value);
+    try testing.expect(s.diagnostic.?.reason.out_of_range.signed);
+    try testing.expectError(error.Overflow, s.compile("export fn start() i16 { return @as(i8, -128) - 1; }", "start"));
+    try testing.expectError(error.UnsupportedSignedDivision, s.compile(root ++ "fn take(x: i8) i8 { return @divTrunc(x, 2); }", "start"));
+    try testing.expectError(error.UnsupportedSignedSaturation, s.compile(root ++ "fn take(x: i8) i8 { return x +| 1; }", "start"));
+}
+
 test "multiplication checks or wraps at operand width before widening" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -470,7 +560,7 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     const original = try s.compile(base, "start");
     defer gpa.free(original);
     try testing.expectError(error.NarrowingReturn, s.compile(root ++ "fn other() u16 { return 5; }", "start"));
-    try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() i16 { return 5; }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() i17 { return 5; }", "start"));
     try testing.expectError(error.Syntax, s.compile(base ++ "fn unused() u8 { return (; }", "start"));
     try s.begin("export fn start() u8 { return other(5, 3); } fn other(a: u8, b: u8) u8 { return a - b; }", "start");
     var worker = std.heap.ArenaAllocator.init(gpa);

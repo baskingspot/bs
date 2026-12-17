@@ -14,6 +14,7 @@ const Inst = Zir.Inst;
 const ir = @import("ir");
 const iteration = @import("iteration");
 const LineIndex = @import("source").LineIndex;
+const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
 const Program = @This();
@@ -152,26 +153,49 @@ pub fn result(p: *const Program, body: []const Inst.Index) !Inst.Ref {
     };
 }
 
-pub fn width(ref: Inst.Ref) !ir.Width {
+pub fn intType(ref: Inst.Ref) !Int {
     return switch (ref) {
-        .u8_type => .byte,
-        .u16_type => .word,
-        .u32_type => .dword,
-        .u64_type, .usize_type => .qword,
+        .u8_type => ir.Width.byte.integer(),
+        .u16_type => ir.Width.word.integer(),
+        .u32_type => ir.Width.dword.integer(),
+        .u64_type, .usize_type => ir.Width.qword.integer(),
+        .i8_type => ir.Width.byte.signedInteger(),
+        .i16_type => ir.Width.word.signedInteger(),
+        .i32_type => ir.Width.dword.signedInteger(),
+        .i64_type, .isize_type => ir.Width.qword.signedInteger(),
         else => error.UnsupportedSignature,
     };
 }
 
+pub fn countType(p: *const Program, ref: Inst.Ref) ?Int {
+    if (ref == .u1_type) return Int.init(.unsigned, 1) catch unreachable;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .int_type) return null;
+    const t = p.data(i).int_type;
+    if (t.signedness != .unsigned or t.bit_count < 2 or t.bit_count > 6) return null;
+    return Int.init(.unsigned, t.bit_count) catch unreachable;
+}
+
+pub fn storageWidth(ty: Int) ir.Width {
+    if (ty.bits() < 8) return .byte;
+    return @fromBackingInt(@as(u8, @intCast(ty.bits())));
+}
+
 pub const Scalar = union(enum) {
     boolean,
-    integer: ir.Width,
+    integer: Int,
 
     fn fromRef(ref: Inst.Ref) !Scalar {
-        return if (ref == .bool_type) .boolean else .{ .integer = try width(ref) };
+        return if (ref == .bool_type) .boolean else .{ .integer = try intType(ref) };
     }
 
     pub fn storage(ty: Scalar) ir.Width {
-        return if (ty == .boolean) .byte else ty.integer;
+        return if (ty == .boolean) .byte else storageWidth(ty.integer);
+    }
+
+    // The current extern call convention zero-extends narrow arguments.
+    fn supportsExtern(ty: Scalar) bool {
+        return ty == .integer and ty.integer.signedness() == .unsigned;
     }
 
     fn layout(ty: Scalar) Layout {
@@ -276,7 +300,7 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
         break :blk null;
     } else try Scalar.fromRef(info.ret_ty_ref);
     var sig: Signature = .{ .parameters = undefined, .count = @intCast(info.total_params_len), .result = result_type };
-    if (external and sig.result.? == .boolean) return error.UnsupportedSignature;
+    if (external and !sig.result.?.supportsExtern()) return error.UnsupportedSignature;
     var slots = info.total_params_len;
     for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;
@@ -291,10 +315,13 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
             ref = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
             slice = true;
         };
-        const elem = try p.element(ref);
+        const elem: Element = if (p.countType(ref)) |count| blk: {
+            if (slice or decl.linkage != .normal) return error.UnsupportedSignature;
+            break :blk .{ .scalar = .{ .integer = count } };
+        } else try p.element(ref);
         // Record addresses and pointer/length pairs are private to bs2.
         if (decl.linkage != .normal and (slice or elem == .record)) return error.UnsupportedSignature;
-        if (external and elem.scalar == .boolean) return error.UnsupportedSignature;
+        if (external and !elem.scalar.supportsExtern()) return error.UnsupportedSignature;
         sig.parameters[index] = .{ .elem = elem, .slice = slice };
     }
     return .{ .body = info.body, .params = params, .signature = sig };
@@ -317,18 +344,24 @@ pub fn member(p: *const Program, owner: []const u8, name: []const u8) !?Inst.Dec
     return found;
 }
 
-pub fn integer(p: *const Program, ref: Inst.Ref) !u64 {
+pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {
     switch (ref) {
         .zero, .zero_usize, .zero_u8 => return 0,
         .one, .one_usize, .one_u8 => return 1,
+        .negative_one => return -1,
         else => {},
     }
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(i) == .negate) {
+        const magnitude = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
+        if (p.tag(magnitude) != .int) return error.UnsupportedExpression;
+        return -@as(i128, p.data(magnitude).int);
+    }
     if (p.tag(i) != .int) return error.UnsupportedExpression;
     return p.data(i).int;
 }
 
-pub const Constant = struct { number: u64, ty: ?ir.Width };
+pub const Constant = struct { number: i128, ty: ?Int };
 
 pub const Read = struct {
     owner: []const u8,
@@ -352,8 +385,8 @@ pub const Read = struct {
 
 pub fn constantValue(p: *const Program, decl: Inst.Declaration.Unwrapped) !Constant {
     const n = try p.integer(try p.result(decl.value_body orelse return error.UnsupportedExpression));
-    const ty = if (decl.type_body) |body| try width(try p.result(body)) else null;
-    if (ty) |w| if (!w.integer().fits(n)) return error.OutOfRange;
+    const ty = if (decl.type_body) |body| try intType(try p.result(body)) else null;
+    if (ty) |t| if (!t.fits(n)) return error.OutOfRange;
     return .{ .number = n, .ty = ty };
 }
 

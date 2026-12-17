@@ -169,6 +169,10 @@ pub const Int = enum(i17) {
         return @intCast(@abs(@backingInt(t)));
     }
 
+    pub fn shiftCount(t: Int) Int {
+        return Int.init(.unsigned, std.math.log2_int_ceil(u16, @max(1, t.bits()))) catch unreachable;
+    }
+
     pub fn fits(t: Int, value: i128) bool {
         if (value < 0 and t.signedness() == .unsigned) return false;
         // Complement negatives to count only the bits below the sign extension.

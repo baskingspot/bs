@@ -17,10 +17,23 @@ pub const Width = enum(u8) {
         return Int.init(.unsigned, @backingInt(w)) catch unreachable;
     }
 
+    pub fn signedInteger(w: Width) Int {
+        return Int.init(.signed, @backingInt(w)) catch unreachable;
+    }
+
+    pub fn signedValue(w: Width, bits: u64) i64 {
+        const shift: u6 = @intCast(64 - @backingInt(w));
+        return @as(i64, @bitCast(bits << shift)) >> shift;
+    }
+
     pub fn mask(w: Width) u64 {
-        return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - @backingInt(w));
+        return lowMask(@backingInt(w));
     }
 };
+
+pub fn lowMask(bits: u8) u64 {
+    return ~@as(u64, 0) >> @intCast(64 - bits);
+}
 
 pub const Unary = enum {
     byte_swap,
@@ -32,6 +45,19 @@ pub const Unary = enum {
             .bit_reverse => @bitReverse(input),
         };
         return reversed >> @intCast(64 - @backingInt(width));
+    }
+};
+
+pub const Shift = enum {
+    left,
+    right,
+
+    pub fn eval(op: Shift, width: Width, value: u64, count: u64) error{InvalidShiftCount}!u64 {
+        if (count >= @backingInt(width)) return error.InvalidShiftCount;
+        return switch (op) {
+            .left => (value << @intCast(count)) & width.mask(),
+            .right => value >> @intCast(count),
+        };
     }
 };
 
@@ -50,6 +76,9 @@ pub const Op = enum {
     bit_and,
     bit_or,
     xor,
+    add_signed,
+    sub_signed,
+    mul_signed,
 
     pub fn eval(op: Op, width: Width, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
         // The full product fits in u128. A wrapped difference on underflow
@@ -66,11 +95,24 @@ pub const Op = enum {
             .bit_and => lhs & rhs,
             .bit_or => lhs | rhs,
             .xor => lhs ^ rhs,
+            .add_signed, .sub_signed, .mul_signed => blk: {
+                const a: i128 = width.signedValue(left);
+                const b: i128 = width.signedValue(right);
+                const n = switch (op) {
+                    .add_signed => a + b,
+                    .sub_signed => a - b,
+                    .mul_signed => a * b,
+                    else => unreachable,
+                };
+                if (!width.signedInteger().fits(n)) return error.Overflow;
+                break :blk @as(u128, @bitCast(n));
+            },
         };
         const mask = width.mask();
         switch (op) {
             .add, .sub, .mul => if (result > mask) return error.Overflow,
             .add_sat, .sub_sat, .mul_sat => return @intCast(@min(result, mask)),
+            .add_signed, .sub_signed, .mul_signed => {},
             .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         return @intCast(result & mask);
@@ -99,9 +141,15 @@ pub const Value = struct {
         bounds: struct { index: Ref, len: Ref, inclusive: bool = false },
         copy: Ref,
         unary: struct { op: Unary, operand: Ref },
+        shift: struct { op: Shift, operand: Ref, count: Ref },
         binary: struct { op: Op, lhs: Ref, rhs: Ref },
         widen: Ref,
-        narrow: struct { operand: Ref, checked: bool },
+        widen_signed: Ref,
+        /// Changing signedness at equal width requires a clear sign bit.
+        nonnegative: Ref,
+        narrow_signed: Ref,
+        /// A shift count can occupy fewer bits than its byte storage.
+        narrow: struct { operand: Ref, bits: u8, checked: bool },
     },
 };
 
@@ -111,6 +159,7 @@ pub const Call = struct { arguments: []const u64, result: u64 };
 /// Both successors are forward indices in Function.blocks.
 pub const Branch = struct {
     op: std.math.CompareOperator,
+    signed: bool = false,
     lhs: Ref,
     rhs: Ref,
     yes: Ref,
@@ -122,7 +171,7 @@ pub const LoopTransfer = struct { target: Ref, start: Ref, len: u8 };
 
 /// Definitions run from the previous end (or zero) up to but excluding end.
 pub const Block = struct {
-    const Transfer = struct { target: Ref, value: Ref };
+    const Transfer = struct { target: Ref, value: Ref, sign_extend: bool = false };
 
     end: Ref,
     exit: union(enum) {
@@ -198,8 +247,8 @@ pub const Function = struct {
         return f.values[ref].width;
     }
 
-    /// The binding owner checks call signatures. A merge may zero-extend
-    /// incoming values to its declared width. Other coercions are explicit.
+    /// The binding owner checks call signatures. Each incoming edge of a
+    /// merge selects how to extend its value to the declared width.
     pub fn validate(f: Function) !void {
         // Ordinary blocks prove one branch edge, joins and headers two transfers.
         // Matching the total rules out extra edges without a predecessor table.
@@ -283,6 +332,7 @@ pub const Function = struct {
         if (block.exit != .jump or block.exit.jump.target != join) return error.InvalidRef;
         try f.validatePath(first, last);
         const from = try f.widthOf(chain, last, block.end, block.exit.jump.value);
+        if (block.exit.jump.sign_extend and from == width) return error.InvalidWiden;
         if (!from.integer().canCoerceTo(width.integer())) return error.WidthMismatch;
     }
 
@@ -333,17 +383,29 @@ pub const Function = struct {
                 },
                 .copy => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
                 .unary => |u| if (try f.widthOf(chain, index, i, u.operand) != v.width) return error.WidthMismatch,
+                .nonnegative => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
+
+                .shift => |s| {
+                    if (try f.widthOf(chain, index, i, s.operand) != v.width) return error.WidthMismatch;
+                    if (try f.widthOf(chain, index, i, s.count) != .byte) return error.WidthMismatch;
+                    const count = f.values[s.count].kind;
+                    if (count == .constant and count.constant >= @backingInt(v.width)) return error.InvalidShiftCount;
+                },
                 .binary => |b| {
                     const lhs = try f.widthOf(chain, index, i, b.lhs);
                     const rhs = try f.widthOf(chain, index, i, b.rhs);
                     if (lhs != v.width or rhs != v.width) return error.WidthMismatch;
                 },
-                .widen => |ref| {
+                .widen, .widen_signed => |ref| {
                     const from = try f.widthOf(chain, index, i, ref);
                     if (@backingInt(from) >= @backingInt(v.width)) return error.InvalidWiden;
                 },
                 .narrow => |n| {
                     const from = try f.widthOf(chain, index, i, n.operand);
+                    if (n.bits == 0 or n.bits >= @backingInt(from) or @max(8, n.bits) != @backingInt(v.width)) return error.InvalidNarrow;
+                },
+                .narrow_signed => |ref| {
+                    const from = try f.widthOf(chain, index, i, ref);
                     if (@backingInt(from) <= @backingInt(v.width)) return error.InvalidNarrow;
                 },
             }
@@ -406,12 +468,20 @@ pub const Function = struct {
                         break :blk result;
                     },
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
+                    .shift => |s| try s.op.eval(v.width, scratch[s.operand], scratch[s.count]),
                     .binary => |b| try b.op.eval(v.width, scratch[b.lhs], scratch[b.rhs]),
                     .copy, .widen => |ref| scratch[ref],
+                    .nonnegative => |ref| if (v.width.signedValue(scratch[ref]) < 0) return error.OutOfRange else scratch[ref],
+                    .widen_signed, .narrow_signed => |ref| blk: {
+                        const n = f.values[ref].width.signedValue(scratch[ref]);
+                        if (v.kind == .narrow_signed and !v.width.signedInteger().fits(n)) return error.OutOfRange;
+                        break :blk @as(u64, @bitCast(n)) & v.width.mask();
+                    },
                     .narrow => |n| blk: {
                         const operand = scratch[n.operand];
-                        if (n.checked) break :blk operand;
-                        break :blk operand & v.width.mask();
+                        const mask = lowMask(n.bits);
+                        if (n.checked and operand > mask) return error.OutOfRange;
+                        break :blk operand & mask;
                     },
                 };
                 if (!v.width.integer().fits(value)) return error.OutOfRange;
@@ -423,9 +493,18 @@ pub const Function = struct {
                     if (remaining.len != 0) return error.CallMismatch;
                     return scratch[ref];
                 },
-                .branch => |b| index = if (std.math.compare(scratch[b.lhs], b.op, scratch[b.rhs])) b.yes else b.no,
+                .branch => |b| {
+                    const width = f.values[b.lhs].width;
+                    const take = if (b.signed)
+                        std.math.compare(width.signedValue(scratch[b.lhs]), b.op, width.signedValue(scratch[b.rhs]))
+                    else
+                        std.math.compare(scratch[b.lhs], b.op, scratch[b.rhs]);
+                    index = if (take) b.yes else b.no;
+                },
                 .jump => |j| {
-                    incoming[0] = scratch[j.value];
+                    const n = scratch[j.value];
+                    const to = f.values[f.start(j.target)].width;
+                    incoming[0] = if (j.sign_extend) @as(u64, @bitCast(f.values[j.value].width.signedValue(n))) & to.mask() else n;
                     index = j.target;
                 },
                 .enter, .repeat => |j| {
@@ -1079,12 +1158,72 @@ test "constants, widening, both binary operands and return obey unsigned interva
     }
 }
 
+test "signed casts preserve low bits and reject both sides of the destination interval" {
+    inline for (.{ i8, i16, i32, i64 }, widths) |From, from| {
+        inline for (.{ i8, i16, i32, i64 }, widths) |To, to| {
+            var values = [_]Value{
+                .{ .width = from, .kind = .{ .parameter = 0 } },
+                .{ .width = to, .kind = .{ .narrow_signed = 0 } },
+            };
+            const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(2, 1)}, .result = to };
+            if (@bitSizeOf(From) <= @bitSizeOf(To)) try testing.expectError(error.InvalidNarrow, f.validate());
+            values[1].kind = .{ .widen_signed = 0 };
+            if (@bitSizeOf(From) >= @bitSizeOf(To)) try testing.expectError(error.InvalidWiden, f.validate());
+            if (From == To) continue;
+            const lo = std.math.minInt(To);
+            const hi = std.math.maxInt(To);
+            const narrow = @bitSizeOf(From) > @bitSizeOf(To);
+            if (narrow) values[1].kind = .{ .narrow_signed = 0 };
+            var scratch: [2]u64 = undefined;
+            const inputs = if (narrow) [_]From{ lo - 1, lo, -1, 0, hi, hi + 1 } else [_]From{ std.math.minInt(From), -1, 0, std.math.maxInt(From) };
+            for (inputs) |input| {
+                const bits: @Int(.unsigned, @bitSizeOf(From)) = @bitCast(input);
+                const actual = f.execute(&.{bits}, &.{}, &scratch, 1);
+                if (std.math.cast(To, input)) |expected| {
+                    try testing.expectEqual(@as(@Int(.unsigned, @bitSizeOf(To)), @bitCast(expected)), try actual);
+                } else try testing.expectError(error.OutOfRange, actual);
+            }
+        }
+    }
+}
+
+test "signed branches compare the declared width even across the sign boundary" {
+    inline for (.{ i8, i16, i32, i64 }, widths) |T, width| {
+        const U = @Int(.unsigned, @bitSizeOf(T));
+        const inputs = [_]T{ std.math.minInt(T), -1, 0, std.math.maxInt(T) };
+        for (std.enums.values(std.math.CompareOperator)) |op| {
+            const f: Function = .{
+                .values = &.{
+                    .{ .width = width, .kind = .{ .parameter = 0 } },
+                    .{ .width = width, .kind = .{ .parameter = 1 } },
+                    .{ .width = .byte, .kind = .{ .constant = 1 } },
+                    .{ .width = .byte, .kind = .{ .constant = 0 } },
+                },
+                .arguments = &.{},
+                .blocks = &.{
+                    .{ .end = 4, .exit = .{ .branch = .{ .signed = true, .op = op, .lhs = 0, .rhs = 1, .yes = 1, .no = 2 } } },
+                    returns(4, 2),
+                    returns(4, 3),
+                },
+                .result = .byte,
+            };
+            var scratch: [4]u64 = undefined;
+            for (inputs) |a| {
+                for (inputs) |b| {
+                    const actual = try f.execute(&.{ @as(U, @bitCast(a)), @as(U, @bitCast(b)) }, &.{}, &scratch, 2);
+                    try testing.expectEqual(@intFromBool(std.math.compare(a, op, b)), actual);
+                }
+            }
+        }
+    }
+}
+
 test "narrowing matches native unsigned casts and truncation at width boundaries" {
     inline for (.{ u8, u16, u32, u64 }, widths) |From, from| {
         inline for (.{ u8, u16, u32, u64 }, widths) |To, to| {
             var values = [_]Value{
                 .{ .width = from, .kind = .{ .parameter = 0 } },
-                .{ .width = to, .kind = .{ .narrow = .{ .operand = 0, .checked = true } } },
+                .{ .width = to, .kind = .{ .narrow = .{ .operand = 0, .bits = @bitSizeOf(To), .checked = true } } },
             };
             const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(2, 1)}, .result = to };
             if (@bitSizeOf(From) <= @bitSizeOf(To)) {
@@ -1113,7 +1252,7 @@ test "only reached narrowings trap and their operands must dominate them" {
         .{ .width = .word, .kind = .{ .parameter = 0 } },
         .{ .width = .word, .kind = .{ .constant = 256 } },
         .{ .width = .word, .kind = .{ .constant = 42 } },
-        .{ .width = .byte, .kind = .{ .narrow = .{ .operand = 0, .checked = true } } },
+        .{ .width = .byte, .kind = .{ .narrow = .{ .operand = 0, .bits = 8, .checked = true } } },
     };
     const blocks = [_]Block{
         .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 1, .op = .eq, .yes = 1, .no = 2 } } },
@@ -1158,7 +1297,7 @@ test "unary operations move each bit within the operand width" {
     }
 }
 
-test "binary operations match native unsigned results and traps before widening" {
+test "binary operations match native results and traps before zero extension" {
     inline for (.{ u8, u16, u32, u64 }, widths) |T, width| {
         const max = std.math.maxInt(T);
         const half = 1 << (@bitSizeOf(T) / 2);
@@ -1181,7 +1320,19 @@ test "binary operations match native unsigned results and traps before widening"
                         try testing.expectError(error.DivisionByZero, actual);
                         continue;
                     }
+                    const S = @Int(.signed, @bitSizeOf(T));
+                    const a: S = @bitCast(lhs);
+                    const b: S = @bitCast(rhs);
                     const expected: struct { T, u1 } = switch (op) {
+                        .add_signed, .sub_signed, .mul_signed => blk: {
+                            const n, const overflow = switch (op) {
+                                .add_signed => @addWithOverflow(a, b),
+                                .sub_signed => @subWithOverflow(a, b),
+                                .mul_signed => @mulWithOverflow(a, b),
+                                else => unreachable,
+                            };
+                            break :blk .{ @bitCast(n), overflow };
+                        },
                         .add => @addWithOverflow(lhs, rhs),
                         .sub => @subWithOverflow(lhs, rhs),
                         .mul => @mulWithOverflow(lhs, rhs),
@@ -1201,6 +1352,37 @@ test "binary operations match native unsigned results and traps before widening"
                 }
             }
         }
+    }
+}
+
+test "shift counts fail at validation when constant and at execution otherwise" {
+    var values = [_]Value{
+        .{ .width = .word, .kind = .{ .parameter = 0 } },
+        .{ .width = .byte, .kind = .{ .parameter = 1 } },
+        .{ .width = .word, .kind = .{ .shift = .{ .op = .right, .operand = 0, .count = 1 } } },
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(3, 2)}, .result = .word };
+    var scratch: [3]u64 = undefined;
+    try testing.expectEqual(1, try f.execute(&.{ 0x8000, 15 }, &.{}, &scratch, 1));
+    try testing.expectError(error.InvalidShiftCount, f.execute(&.{ 0x8000, 16 }, &.{}, &scratch, 1));
+    values[1].kind = .{ .constant = 16 };
+    try testing.expectError(error.InvalidShiftCount, f.validate());
+    values[1].width = .word;
+    try testing.expectError(error.WidthMismatch, f.validate());
+}
+
+test "shifts agree with modular multiplication and integer division by powers of two" {
+    for (widths, limits) |width, max| {
+        var factor: u128 = 1;
+        for (0..@backingInt(width)) |count| {
+            for (0..256) |i| {
+                const x = i * (max / 255);
+                try testing.expectEqual((x * factor) % (@as(u128, max) + 1), try Shift.left.eval(width, x, count));
+                try testing.expectEqual(x / factor, try Shift.right.eval(width, x, count));
+            }
+            factor *= 2;
+        }
+        for (std.enums.values(Shift)) |op| try testing.expectError(error.InvalidShiftCount, op.eval(width, 0, @backingInt(width)));
     }
 }
 

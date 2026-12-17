@@ -5,15 +5,15 @@ const testing = std.testing;
 const Location = @import("source").Location;
 
 pub const Reason = union(enum) {
-    out_of_range: struct { value: u64, bits: u8 },
-    overflow: u8,
+    out_of_range: struct { value: i128, bits: u8, signed: bool = false },
+    overflow: struct { bits: u16, signed: bool },
     untyped_bit_not,
     untyped_reversal,
     division_by_zero,
     empty_index,
     bounds: struct { left: u64, right: u64, strict: bool },
     loop_limit: u8,
-    narrowing: struct { from: u8, to: u8 },
+    narrowing: struct { from: u16, to: u16, from_signed: bool = false, to_signed: bool = false },
     argument_count: struct { expected: u8, found: u8 },
     syntax: []const u8,
     lowering: []const u8,
@@ -42,15 +42,15 @@ pub const Diagnostic = struct {
 
     pub fn writeMessage(d: Diagnostic, w: *Io.Writer) !void {
         switch (d.reason) {
-            .out_of_range => |r| try w.print("value {d} does not fit in u{d}\n", .{ r.value, r.bits }),
-            .overflow => |bits| try w.print("overflow of integer type 'u{d}'\n", .{bits}),
+            .out_of_range => |r| try w.print("value {d} does not fit in {s}{d}\n", .{ r.value, if (r.signed) "i" else "u", r.bits }),
+            .overflow => |r| try w.print("overflow of integer type '{s}{d}'\n", .{ if (r.signed) "i" else "u", r.bits }),
             .untyped_bit_not => try w.writeAll("bitwise not operation on type 'comptime_int'\n"),
             .untyped_reversal => try w.writeAll("expected integer or vector, found 'comptime_int'\n"),
             .division_by_zero => try w.writeAll("division by zero here causes illegal behavior\n"),
             .empty_index => try w.writeAll("cannot index into empty array\n"),
             .bounds => |r| try w.print("{s} {d} {s} {d}\n", .{ if (r.strict) "index" else "slice bound", r.left, if (r.strict) "outside array of length" else "exceeds limit", r.right }),
             .loop_limit => |limit| try w.print("bs2 supports updating at most {d} distinct variables per loop\n", .{limit}),
-            .narrowing => |r| try w.print("u{d} cannot represent all values of u{d}\n", .{ r.to, r.from }),
+            .narrowing => |r| try w.print("{s}{d} cannot represent all values of {s}{d}\n", .{ if (r.to_signed) "i" else "u", r.to, if (r.from_signed) "i" else "u", r.from }),
             .argument_count => |n| try w.print("expected {d} argument{s}, found {d}\n", .{ n.expected, if (n.expected == 1) "" else "s", n.found }),
             .syntax, .lowering => |message| try w.print("{s}\n", .{message}),
             .unsupported_test => try w.writeAll("unsupported test body: expected an empty body, a return, or a comparison guarding an error return\n"),
