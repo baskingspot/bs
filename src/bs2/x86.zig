@@ -9,21 +9,21 @@ pub const Code = struct {
     rel32: []const usize,
 };
 
-// Calls, arithmetic and widening replace EAX. Constants can be rematerialized
+// Calls, arithmetic and widening replace RAX. Constants can be rematerialized
 // and incoming parameters stay in their registers until the first call,
-// except EDX and ECX which arithmetic and comparisons can overwrite.
+// except RDX and RCX which arithmetic and comparisons can overwrite.
 const Frame = struct {
     values: []const ir.Value,
     slots: []i32,
     size: u32 = 0,
     calls: usize = 0,
     args_intact: bool = true,
-    eax: ?ir.Ref = null,
+    rax: ?ir.Ref = null,
 
     fn reserve(f: *Frame, ref: ir.Ref) !void {
         if (f.slots[ref] != 0) return;
-        if (f.size >= 0x7fff_fff0) return error.FrameTooLarge;
-        f.size += 4;
+        f.size += if (f.values[ref].width == .qword) @as(u32, 8) else 4;
+        if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
         f.slots[ref] = -@as(i32, @intCast(f.size));
     }
 
@@ -31,7 +31,7 @@ const Frame = struct {
         switch (f.values[ref].kind) {
             .constant => return,
             .parameter => |index| if (!arg and f.args_intact and index != 2 and index != 3) return,
-            else => if (!arg and f.eax == ref) return,
+            else => if (!arg and f.rax == ref) return,
         }
         try f.reserve(ref);
     }
@@ -40,13 +40,13 @@ const Frame = struct {
         @memset(f.slots, 0);
         var start: usize = 0;
         for (input.blocks) |block| {
-            // Only trust EAX within a block. A use in a successor will
+            // Only trust RAX within a block. A use in a successor will
             // reserve a slot at the dominating definition.
-            f.eax = null;
+            f.rax = null;
             for (f.values[start..block.end], start..) |v, i| {
                 switch (v.kind) {
                     .constant, .parameter => continue,
-                    .merge => {}, // Both predecessors supply EAX.
+                    .merge => {}, // Both predecessors supply RAX.
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
@@ -73,7 +73,7 @@ const Frame = struct {
                         } else if (f.values[b.rhs].kind == .constant) {
                             try f.use(b.lhs, false);
                         } else {
-                            // Register subtraction computes ECX - EAX.
+                            // Register subtraction computes RCX - RAX.
                             try f.reserve(b.lhs);
                             try f.use(b.rhs, false);
                         }
@@ -81,7 +81,7 @@ const Frame = struct {
                     .widen => |ref| try f.use(ref, false),
                     .narrow => |n| try f.use(n.operand, false),
                 }
-                f.eax = @intCast(i);
+                f.rax = @intCast(i);
             }
             start = block.end;
             switch (block.exit) {
@@ -89,7 +89,7 @@ const Frame = struct {
                 .jump => |j| try f.use(j.value, false),
                 .enter, .repeat => |t| {
                     // Parallel copies can load their sources in any order.
-                    if (t.len > 1) f.eax = null;
+                    if (t.len > 1) f.rax = null;
                     for (input.arguments[t.start..][0..t.len]) |ref| try f.use(ref, false);
                 },
                 .branch => |b| {
@@ -114,11 +114,12 @@ const Emitter = struct {
 
     fn branch(e: *Emitter, b: ir.Branch, next: usize, patches: []usize) !void {
         try e.load(b.lhs);
-        try e.put(.{ .load_ecx_rbp = e.frame.slots[b.rhs] });
+        try e.loadRcx(b.rhs);
         try e.put(switch (e.frame.values[b.lhs].width) {
             .byte => .cmp_al_cl,
             .word => .cmp_ax_cx,
             .dword => .cmp_eax_ecx,
+            .qword => .cmp_rax_rcx,
         });
         const invert = b.yes == next;
         const condition: x86.Condition = switch (b.op) {
@@ -147,24 +148,47 @@ const Emitter = struct {
         std.mem.writeInt(i32, e.bytes.items[after - 4 ..][0..4], distance, .little);
     }
 
+    fn loadRcx(e: *Emitter, ref: usize) !void {
+        const slot = e.frame.slots[ref];
+        try e.put(if (e.frame.values[ref].width == .qword) .{ .load_rcx_rbp = slot } else .{ .load_ecx_rbp = slot });
+    }
+
+    fn store(e: *Emitter, ref: usize) !void {
+        const slot = e.frame.slots[ref];
+        try e.put(if (e.frame.values[ref].width == .qword) .{ .store_rax_rbp = slot } else .{ .store_eax_rbp = slot });
+    }
+
     fn load(e: *Emitter, ref: ir.Ref) !void {
         const v = e.frame.values[ref];
         const slot = e.frame.slots[ref];
-        if (slot != 0) return e.put(.{ .load_eax_rbp = slot });
+        if (slot != 0) return e.put(if (v.width == .qword) .{ .load_rax_rbp = slot } else .{ .load_eax_rbp = slot });
+        try e.materialize(v);
+    }
+
+    fn materialize(e: *Emitter, v: ir.Value) !void {
         switch (v.kind) {
             .constant => |n| try e.put(switch (v.width) {
                 .byte => .{ .mov_al = @intCast(n) },
                 .word => .{ .mov_ax = @intCast(n) },
-                .dword => .{ .mov_eax = n },
+                .dword => .{ .mov_eax = @intCast(n) },
+                .qword => .{ .mov_rax = n },
             }),
-            .parameter => |index| try e.put(.{ .mov_eax_arg = index }),
-            else => {}, // Still in EAX.
+            .parameter => |index| try e.put(if (v.width == .qword) .{ .mov_rax_arg = index } else .{ .mov_eax_arg = index }),
+            else => {}, // Still in RAX.
         }
+    }
+
+    fn widen(e: *Emitter, from: ir.Width) !void {
+        try e.put(switch (from) {
+            .byte => .movzx_eax_al,
+            .word => .movzx_eax_ax,
+            .dword => .mov_eax_eax,
+            .qword => unreachable,
+        });
     }
 
     fn loopTransfer(e: *Emitter, first: ir.Ref, refs: []const ir.Ref) !void {
         if (refs.len == 1) return e.load(refs[0]);
-        const slots = e.frame.slots[first..][0..refs.len];
         var readers: [ir.max_loop_values]u8 = @splat(0);
         for (refs) |ref| {
             const src = ref -% first;
@@ -179,28 +203,28 @@ const Emitter = struct {
             while (readers[dst] == 0) {
                 readers[dst] = done;
                 try e.load(refs[dst]);
-                try e.put(.{ .store_eax_rbp = slots[dst] });
+                try e.store(first + dst);
                 dst = refs[dst] -% first;
                 if (dst >= refs.len) break;
                 readers[dst] -= 1;
             }
         }
 
-        // Only disjoint cycles remain. Save one value in ECX per cycle.
+        // Each remaining cycle has one width. Save one value in RCX per cycle.
         for (refs, 0..) |ref, i| {
             if (readers[i] == done or ref == first + i) continue;
-            try e.put(.{ .load_ecx_rbp = slots[i] });
+            try e.loadRcx(first + i);
             var dst = i;
             while (true) {
                 readers[dst] = done;
                 const src = refs[dst] - first;
                 if (src == i) break;
-                try e.put(.{ .load_eax_rbp = slots[src] });
-                try e.put(.{ .store_eax_rbp = slots[dst] });
+                try e.load(refs[dst]);
+                try e.store(first + dst);
                 dst = src;
             }
-            try e.put(.mov_eax_ecx);
-            try e.put(.{ .store_eax_rbp = slots[dst] });
+            try e.put(if (e.frame.values[ref].width == .qword) .mov_rax_rcx else .mov_eax_ecx);
+            try e.store(first + dst);
         }
     }
 
@@ -210,12 +234,23 @@ const Emitter = struct {
             .byte => {},
             .word => try e.put(.rol_ax_8),
             .dword => try e.put(.bswap_eax),
+            .qword => try e.put(.bswap_rax),
         }
         if (op == .byte_swap) return;
 
         // Swap adjacent groups within each byte. Mask after shifting right
         // so bits from above a narrow value never enter its top byte.
         for ([_]u8{ 1, 2, 4 }, [_]u32{ 0x55555555, 0x33333333, 0x0f0f0f0f }) |shift, mask| {
+            if (width == .qword) {
+                try e.put(.mov_rcx_rax);
+                try e.put(.{ .shr_rcx = shift });
+                try e.put(.{ .mov_rdx = @as(u64, mask) << 32 | mask });
+                try e.put(.and_rcx_rdx);
+                try e.put(.and_rax_rdx);
+                try e.put(.{ .shl_rax = shift });
+                try e.put(.or_rax_rcx);
+                continue;
+            }
             try e.put(.mov_ecx_eax);
             try e.put(.{ .shr_ecx = shift });
             try e.put(.{ .and_ecx = mask });
@@ -226,35 +261,37 @@ const Emitter = struct {
     }
 
     fn binary(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
+        const wide = width == .qword;
         const add = op == .add or op == .add_wrap or op == .add_sat;
         const operand = e.frame.values[rhs].kind;
         if (op == .div or op == .mod) {
             try e.load(lhs);
-            try e.put(.{ .load_ecx_rbp = e.frame.slots[rhs] });
+            try e.loadRcx(rhs);
             // DIV reads all of EDX:EAX and ECX, even for a narrow Zig value.
-            if (width != .dword) {
+            if (width == .byte or width == .word) {
                 try e.put(if (width == .byte) .movzx_eax_al else .movzx_eax_ax);
                 try e.put(if (width == .byte) .movzx_ecx_cl else .movzx_ecx_cx);
             }
             if (operand != .constant) {
-                try e.put(.test_ecx_ecx);
+                try e.put(if (wide) .test_rcx_rcx else .test_ecx_ecx);
                 try e.put(.{ .jnz_rel8 = 2 });
                 try e.put(.ud2);
             }
             try e.put(.xor_edx_edx);
-            try e.put(.div_ecx);
-            if (op == .mod) try e.put(.mov_eax_edx);
+            try e.put(if (wide) .div_rcx else .div_ecx);
+            if (op == .mod) try e.put(if (wide) .mov_rax_rdx else .mov_eax_edx);
         } else if (op == .mul or op == .mul_wrap or op == .mul_sat) {
             try e.load(lhs);
-            try e.put(.{ .load_ecx_rbp = e.frame.slots[rhs] });
+            try e.loadRcx(rhs);
             try e.put(switch (width) {
                 .byte => .mul_cl,
                 .word => .mul_cx,
                 .dword => .mul_ecx,
+                .qword => .mul_rcx,
             });
-        } else if (operand == .constant) {
+        } else if (!wide and operand == .constant) {
             try e.load(lhs);
-            const n = operand.constant;
+            const n: u32 = @intCast(operand.constant);
             try e.put(switch (op) {
                 .bit_and => .{ .and_eax = n },
                 .bit_or => .{ .or_eax = n },
@@ -263,24 +300,33 @@ const Emitter = struct {
                     .byte => if (add) .{ .add_al = @intCast(n) } else .{ .sub_al = @intCast(n) },
                     .word => if (add) .{ .add_ax = @intCast(n) } else .{ .sub_ax = @intCast(n) },
                     .dword => if (add) .{ .add_eax = n } else .{ .sub_eax = n },
+                    .qword => unreachable,
                 },
             });
         } else {
-            try e.load(rhs);
-            try e.put(.{ .load_ecx_rbp = e.frame.slots[lhs] });
+            if (operand == .constant) {
+                // Qword immediates sign-extend from 32 bits. Keep the full rhs.
+                try e.load(lhs);
+                try e.put(.mov_rcx_rax);
+                try e.put(.{ .mov_rax = operand.constant });
+            } else {
+                try e.load(rhs);
+                try e.loadRcx(lhs);
+            }
             try e.put(switch (op) {
-                .bit_and => .and_eax_ecx,
-                .bit_or => .or_eax_ecx,
-                .xor => .xor_eax_ecx,
+                .bit_and => if (wide) .and_rax_rcx else .and_eax_ecx,
+                .bit_or => if (wide) .or_rax_rcx else .or_eax_ecx,
+                .xor => if (wide) .xor_rax_rcx else .xor_eax_ecx,
                 else => switch (width) {
                     .byte => if (add) .add_al_cl else .sub_cl_al,
                     .word => if (add) .add_ax_cx else .sub_cx_ax,
                     .dword => if (add) .add_eax_ecx else .sub_ecx_eax,
+                    .qword => if (add) .add_rax_rcx else .sub_rcx_rax,
                 },
             });
+            // MOV preserves the borrow flag for checked and saturating subtraction.
+            if (op == .sub or op == .sub_wrap or op == .sub_sat) try e.put(if (wide) .mov_rax_rcx else .mov_eax_ecx);
         }
-        // MOV preserves the borrow flag and puts the result in EAX before saturation.
-        if ((op == .sub or op == .sub_wrap or op == .sub_sat) and operand != .constant) try e.put(.mov_eax_ecx);
         switch (op) {
             .add, .sub, .mul => {
                 try e.put(.{ .jnc_rel8 = 2 });
@@ -288,8 +334,14 @@ const Emitter = struct {
             },
             .add_sat, .sub_sat, .mul_sat => {
                 // MUL sets carry when the high half of the product is nonzero.
-                try e.put(.{ .jnc_rel8 = 5 });
-                try e.put(.{ .mov_eax = if (op == .sub_sat) 0 else width.mask() });
+                const limit = if (op == .sub_sat) 0 else width.mask();
+                if (limit > std.math.maxInt(u32)) {
+                    try e.put(.{ .jnc_rel8 = 10 });
+                    try e.put(.{ .mov_rax = limit });
+                } else {
+                    try e.put(.{ .jnc_rel8 = 5 });
+                    try e.put(.{ .mov_eax = @intCast(limit) });
+                }
             },
             .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
@@ -308,14 +360,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     if (e.frame.size != 0) {
         try e.put(.{ .sub_rsp = e.frame.size });
         // Save incoming arguments before any register shuffles or arithmetic.
-        for (input.values, e.frame.slots) |v, slot| {
-            if (slot == 0) continue;
-            switch (v.kind) {
-                .parameter => |index| try e.put(.{ .mov_eax_arg = index }),
-                .constant => |n| try e.put(.{ .mov_eax = n }),
-                else => continue,
-            }
-            try e.put(.{ .store_eax_rbp = slot });
+        for (input.values, e.frame.slots, 0..) |v, slot, i| {
+            if (slot == 0 or (v.kind != .parameter and v.kind != .constant)) continue;
+            try e.materialize(v);
+            try e.store(i);
         }
     }
 
@@ -343,9 +391,19 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .call => |args| {
                     for (input.arguments[args.start..][0..args.len], 0..) |ref, arg| {
                         const reg: u8 = @intCast(arg);
-                        switch (input.values[ref].kind) {
-                            .constant => |n| try e.put(.{ .mov_arg = .{ .index = reg, .value = n } }),
-                            else => try e.put(.{ .load_arg_rbp = .{ .index = reg, .displacement = e.frame.slots[ref] } }),
+                        const value = input.values[ref];
+                        const displacement = e.frame.slots[ref];
+                        switch (value.kind) {
+                            .constant => |n| if (n <= std.math.maxInt(u32)) {
+                                try e.put(.{ .mov_arg = .{ .index = reg, .value = @intCast(n) } });
+                            } else {
+                                try e.put(.{ .mov_rax = n });
+                                try e.put(.{ .mov_arg_rax = reg });
+                            },
+                            else => try e.put(if (value.width == .qword)
+                                .{ .load_arg64_rbp = .{ .index = reg, .displacement = displacement } }
+                            else
+                                .{ .load_arg_rbp = .{ .index = reg, .displacement = displacement } }),
                         }
                     }
                     try e.put(.{ .call_rel32 = 0 });
@@ -356,19 +414,27 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
                 .widen => |ref| {
                     try e.load(ref);
-                    try e.put(if (input.values[ref].width == .byte) .movzx_eax_al else .movzx_eax_ax);
+                    try e.widen(input.values[ref].width);
                 },
                 .narrow => |n| {
                     try e.load(n.operand);
                     if (n.checked) {
-                        if (input.values[n.operand].width == .word) try e.put(.movzx_eax_ax);
-                        try e.put(.{ .cmp_eax = v.width.mask() });
+                        const from = input.values[n.operand].width;
+                        if (from == .qword) {
+                            // TEST clears carry, so JBE accepts exactly zero discarded bits.
+                            try e.put(.mov_rcx_rax);
+                            try e.put(.{ .shr_rcx = @backingInt(v.width) });
+                            try e.put(.test_rcx_rcx);
+                        } else {
+                            if (from == .word) try e.put(.movzx_eax_ax);
+                            try e.put(.{ .cmp_eax = @intCast(v.width.mask()) });
+                        }
                         try e.put(.{ .jbe_rel8 = 2 });
                         try e.put(.ud2);
                     }
                 },
             }
-            if (slot != 0) try e.put(.{ .store_eax_rbp = slot });
+            if (slot != 0) try e.store(i);
         }
         start = block.end;
         switch (block.exit) {
@@ -377,7 +443,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 try e.load(j.value);
                 const from = input.values[j.value].width;
                 const to = input.values[input.blocks[j.target - 1].end].width;
-                if (from != to) try e.put(if (from == .byte) .movzx_eax_al else .movzx_eax_ax);
+                if (from != to) try e.widen(from);
                 patches[index] = try e.jump(j.target, index + 1);
             },
             .enter, .repeat => |t| {

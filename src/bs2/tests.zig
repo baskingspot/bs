@@ -247,6 +247,39 @@ test "bitwise masks preserve narrow results through widening" {
     try testing.expectError(error.Overflow, s.compile("export fn start() u8 { return @bitReverse(@as(u8, 1)) + 128; }", "start"));
 }
 
+test "pointer-sized words preserve their high bits through swaps, calls and casts" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn id(x: usize) usize { return x; }
+        \\fn mix(a: u64, b: u64, turns: u8) u64 {
+        \\    var left = a;
+        \\    var right = b;
+        \\    var n = turns;
+        \\    while (n > 0) : (n -= 1) {
+        \\        const old = left;
+        \\        left = right;
+        \\        right = old;
+        \\    }
+        \\    return id(left) - right;
+        \\}
+        \\export fn start() u8 {
+        \\    const difference = mix(0x7ffffffffffffff0, 0x800000000000001a, 3);
+        \\    if (id(0x8000000000000000) *| 2 != 0xffffffffffffffff) return 9;
+        \\    if (@bitReverse(id(1)) != 0x8000000000000000) return 8;
+        \\    if (id(0xffffffffffffffff) / 0x100000000 != 0xffffffff) return 7;
+        \\    return @intCast(difference);
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.Overflow, s.compile("export fn start() u64 { return @as(u64, 0x8000000000000000) * 2; }", "start"));
+    const narrow = try s.compile("fn id(x: usize) usize { return x; } export fn start() u8 { return @intCast(id(0x10000002a)); }", "start");
+    defer gpa.free(narrow);
+    if (native) try execute(narrow, .{ .signal = .ILL });
+}
+
 test "a typed local coerces once before arithmetic" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -697,7 +730,7 @@ test "loop guards see the updated value and retain parameters across calls" {
     var checked = false;
     while (try s.next(worker.allocator())) |job| {
         if (std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "down")) {
-            var scratch: [16]u32 = undefined;
+            var scratch: [16]u64 = undefined;
             for (0..256) |i| {
                 const x: u32 = @intCast(i);
                 try testing.expectEqual(@min(x, 17), try job.input.execute(&.{x}, &.{}, &scratch, 512));
@@ -737,7 +770,7 @@ test "short-circuit conditions call the right operand only on its live path" {
     var worker = std.heap.ArenaAllocator.init(gpa);
     defer worker.deinit();
     const job = (try s.next(worker.allocator())).?;
-    var scratch: [32]u32 = undefined;
+    var scratch: [32]u64 = undefined;
     for (0..256) |i| {
         const x: u32 = @intCast(i);
         const calls: []const ir.Call = switch (x) {
@@ -764,7 +797,7 @@ test "a repeat rechecks the entire short-circuit guard" {
     var worker = std.heap.ArenaAllocator.init(gpa);
     defer worker.deinit();
     const job = (try s.next(worker.allocator())).?;
-    var scratch: [32]u32 = undefined;
+    var scratch: [32]u64 = undefined;
     try testing.expectEqual(0, try job.input.execute(&.{0}, &.{}, &scratch, 16));
     try testing.expectEqual(0, try job.input.execute(&.{2}, &.{
         .{ .arguments = &.{2}, .result = 50 },
@@ -797,7 +830,7 @@ test "a loop guard returns the updated local before the continue expression" {
         .{ .arguments = &.{1}, .result = 2 },
         .{ .arguments = &.{2}, .result = 3 },
     };
-    var scratch: [16]u32 = undefined;
+    var scratch: [16]u64 = undefined;
     for ([_]u32{ 0, 1, 2, 3, 4, 255 }, [_]u32{ 0, 0, 1, 3, 16, 16 }) |limit, expected| {
         try testing.expectEqual(expected, try job.input.execute(&.{limit}, calls[0..@min(limit, 3)], &scratch, 16));
     }
@@ -835,7 +868,7 @@ test "loop assignments see earlier writes and transfer the final values together
     var worker = std.heap.ArenaAllocator.init(gpa);
     defer worker.deinit();
     const job = (try s.next(worker.allocator())).?;
-    var scratch: [32]u32 = undefined;
+    var scratch: [32]u64 = undefined;
     for (0..256) |n| {
         const expected = n * (n + 1) / 2 + 2 * n;
         try testing.expectEqual(expected, try job.input.execute(&.{@intCast(n)}, &.{}, &scratch, 514));
@@ -862,7 +895,7 @@ test "joined locals keep the selected value across calls and skip untaken traps"
     var worker = std.heap.ArenaAllocator.init(gpa);
     defer worker.deinit();
     const job = (try s.next(worker.allocator())).?;
-    var scratch: [32]u32 = undefined;
+    var scratch: [32]u64 = undefined;
     for (0..256) |i| {
         const x: u8 = @intCast(i);
         const expected: u8 = switch (x) {
@@ -895,7 +928,7 @@ test "early returns and nested arms preserve shared values across the full byte 
     var worker = std.heap.ArenaAllocator.init(gpa);
     defer worker.deinit();
     const job = (try s.next(worker.allocator())).?;
-    var scratch: [32]u32 = undefined;
+    var scratch: [32]u64 = undefined;
     for (0..256) |x| {
         const expected: u32 = switch (x) {
             0 => 42,
@@ -972,7 +1005,7 @@ test "nested arguments and repeated local uses evaluate each initializer once" {
     var checked: usize = 0;
     while (try s.next(worker.allocator())) |job| {
         const name = s.state.building.units.keys()[job.ticket.index];
-        var scratch: [16]u32 = undefined;
+        var scratch: [16]u64 = undefined;
         if (std.mem.eql(u8, name, "pick")) {
             try testing.expectEqual(41, try job.input.execute(&.{19}, &.{
                 .{ .arguments = &.{19}, .result = 20 },

@@ -1,8 +1,155 @@
-//! Fixed-width Zig integers. Identity is by value, independent of the target.
+//! Fixed-width Zig integers and resolved ABI layouts.
 
 const std = @import("std");
 const testing = std.testing;
 const builtin = @import("builtin");
+
+pub const Layout = struct {
+    size: u32,
+    alignment: u32,
+
+    /// Count includes the sentinel, if any. Element size already includes tail padding.
+    pub fn array(element: Layout, count: u64) error{ Overflow, InvalidAlignment }!Layout {
+        if (@popCount(element.alignment) != 1) return error.InvalidAlignment;
+        const size = std.math.cast(u32, @as(u96, element.size) * count) orelse return error.Overflow;
+        return .{ .size = size, .alignment = element.alignment };
+    }
+
+    pub fn slice(target: *const std.Target) Layout {
+        const bits = target.ptrBitWidth();
+        return .{ .size = @divExact(bits, 8) * 2, .alignment = std.zig.target.intAlignment(target, bits) };
+    }
+
+    pub const Order = enum { auto, @"extern" };
+    const local_capacity = 32;
+
+    /// Number of u32 slots, including scratch for large auto structs.
+    pub fn storageLen(order: Order, count: u32) usize {
+        return if (order == .auto and count > local_capacity) 2 * @as(usize, count) else count;
+    }
+
+    /// Pass non-comptime fields with resolved field alignments in declaration order.
+    /// On success storage[0..fields.len] contains byte offsets in that same order.
+    pub fn structure(order: Order, fields: []const Layout, storage: []u32) error{ Overflow, NoSpaceLeft, InvalidAlignment }!Layout {
+        const count = std.math.cast(u32, fields.len) orelse return error.Overflow;
+        if (storage.len < storageLen(order, count)) return error.NoSpaceLeft;
+        var local: [local_capacity]u32 = undefined;
+        const indices = if (order == .auto) blk: {
+            const indices = if (count <= local.len) local[0..count] else storage[count..][0..count];
+            for (indices, 0..) |*index, i| index.* = @intCast(i);
+            // Zig 0.17.1 uses this unstable sort. Declaration order is not a tie-breaker.
+            std.mem.sortUnstable(u32, indices, fields, greaterAlignment);
+            break :blk indices;
+        } else null;
+
+        var alignment: u32 = 1;
+        var end: u64 = 0;
+        for (0..count) |i| {
+            const index = if (indices) |sorted| sorted[i] else i;
+            const field = fields[index];
+            if (@popCount(field.alignment) != 1) return error.InvalidAlignment;
+            alignment = @max(alignment, field.alignment);
+            const offset = std.mem.alignForward(u64, end, field.alignment);
+            storage[index] = std.math.cast(u32, offset) orelse return error.Overflow;
+            end = offset + field.size;
+        }
+        const size = std.math.cast(u32, std.mem.alignForward(u64, end, alignment)) orelse return error.Overflow;
+        return .{ .size = size, .alignment = alignment };
+    }
+
+    fn greaterAlignment(fields: []const Layout, a: u32, b: u32) bool {
+        return fields[a].alignment > fields[b].alignment;
+    }
+};
+
+fn native(comptime T: type) Layout {
+    return .{ .size = @sizeOf(T), .alignment = @alignOf(T) };
+}
+
+fn checkStructure(comptime T: type) !void {
+    const info = @typeInfo(T).@"struct";
+    const order: Layout.Order = if (info.layout == .auto) .auto else .@"extern";
+    var fields: [info.field_names.len]Layout = undefined;
+    inline for (&fields, info.field_types, info.field_attrs) |*field, F, attrs| {
+        field.* = .{ .size = @sizeOf(F), .alignment = attrs.@"align" orelse @alignOf(F) };
+    }
+    var storage: [Layout.storageLen(order, fields.len)]u32 = undefined;
+    if (storage.len != 0) try testing.expectError(error.NoSpaceLeft, Layout.structure(order, &fields, storage[0 .. storage.len - 1]));
+    try testing.expectEqual(native(T), try Layout.structure(order, &fields, &storage));
+    inline for (info.field_names, 0..) |name, i| try testing.expectEqual(@offsetOf(T, name), storage[i]);
+}
+
+test "struct sizes, alignments and declaration offsets match native Zig" {
+    try checkStructure(struct {});
+    try checkStructure(struct { a: void, b: [0]u64, c: u0 });
+    try checkStructure(struct { a: u8, b: u64, c: [3]u8, d: u16, e: void, f: []u8 });
+    try checkStructure(struct { a: u8 align(8), b: u32, c: [0]u16, d: u8 });
+    try checkStructure(extern struct { a: u8, b: u64, c: [3]u8, d: u16, e: u8 });
+    try checkStructure(extern struct { a: u8, b: [0]u64, c: u8 });
+    // Cross PDQ's insertion-sort threshold with many equal alignments.
+    try checkStructure(struct {
+        a: u8,
+        b: u64,
+        c: u32,
+        d: u16,
+        e: u8,
+        f: u64,
+        g: u32,
+        h: u16,
+        i: u8,
+        j: u64,
+        k: u32,
+        l: u16,
+        m: u8,
+        n: u64,
+        o: u32,
+        p: u16,
+        q: u8,
+        r: u64,
+        s: u32,
+        t: u16,
+        u: u8,
+        v: u64,
+        w: u32,
+        x: u16,
+        y: u8,
+        z: u64,
+        aa: u32,
+        ab: u16,
+        ac: u8,
+        ad: u64,
+        ae: u32,
+        af: u16,
+        ag: [0]u64,
+    });
+}
+
+test "arrays preserve stride and slices use the target pointer ABI" {
+    inline for (.{ u0, u24, u64, extern struct { a: u32, b: u8 } }) |T| {
+        try testing.expectEqual(native([0]T), try native(T).array(0));
+        try testing.expectEqual(native([7]T), try native(T).array(7));
+        try testing.expectEqual(native([]T), Layout.slice(&builtin.target));
+    }
+}
+
+test "checked layout rejects invalid alignments and exhausted byte offsets" {
+    const max = std.math.maxInt(u32);
+    const full = try native(u8).array(max);
+    try testing.expectEqual(max, full.size);
+    try testing.expectEqual(0, (try native(void).array(std.math.maxInt(u64))).size);
+    try testing.expectError(error.Overflow, native(u64).array(1 << 61));
+    var offsets: [2]u32 = undefined;
+    try testing.expectEqual(full, try Layout.structure(.auto, &.{ full, native(void) }, &offsets));
+    try testing.expectEqual(max, offsets[1]);
+    try testing.expectError(error.Overflow, Layout.structure(.auto, &.{ full, native(u8) }, &offsets));
+    try testing.expectError(error.Overflow, Layout.structure(.@"extern", &.{ full, native([0]u16) }, &offsets));
+    try testing.expectError(error.Overflow, Layout.structure(.auto, &.{ native([0]u16), full }, &offsets));
+    for ([_]u32{ 0, 3 }) |alignment| {
+        const bad: Layout = .{ .size = 0, .alignment = alignment };
+        try testing.expectError(error.InvalidAlignment, bad.array(0));
+        try testing.expectError(error.InvalidAlignment, Layout.structure(.auto, &.{bad}, &offsets));
+    }
+}
 
 /// Negative widths denote signed types. Zero denotes only u0.
 pub const Int = enum(i17) {

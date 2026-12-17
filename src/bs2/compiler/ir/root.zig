@@ -10,13 +10,14 @@ pub const Width = enum(u8) {
     byte = 8,
     word = 16,
     dword = 32,
+    qword = 64,
 
     pub fn integer(w: Width) Int {
         return Int.init(.unsigned, @backingInt(w)) catch unreachable;
     }
 
-    pub fn mask(w: Width) u32 {
-        return @intCast((@as(u64, 1) << @intCast(@backingInt(w))) - 1);
+    pub fn mask(w: Width) u64 {
+        return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - @backingInt(w));
     }
 };
 
@@ -24,12 +25,12 @@ pub const Unary = enum {
     byte_swap,
     bit_reverse,
 
-    pub fn eval(op: Unary, width: Width, input: u32) u32 {
+    pub fn eval(op: Unary, width: Width, input: u64) u64 {
         const reversed = switch (op) {
             .byte_swap => @byteSwap(input),
             .bit_reverse => @bitReverse(input),
         };
-        return reversed >> @intCast(32 - @backingInt(width));
+        return reversed >> @intCast(64 - @backingInt(width));
     }
 };
 
@@ -49,13 +50,15 @@ pub const Op = enum {
     bit_or,
     xor,
 
-    pub fn eval(op: Op, width: Width, left: u32, right: u32) error{ Overflow, DivisionByZero }!u32 {
-        // Preserve both the full u32 product and negative differences.
-        const lhs: i128 = left;
-        const rhs: i128 = right;
+    pub fn eval(op: Op, width: Width, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
+        // The full product fits in u128. A wrapped difference on underflow
+        // exceeds every width's mask and retains the correct low bits.
+        const lhs: u128 = left;
+        const rhs: u128 = right;
         const result = switch (op) {
             .add, .add_wrap, .add_sat => lhs + rhs,
-            .sub, .sub_wrap, .sub_sat => lhs - rhs,
+            .sub, .sub_wrap => lhs -% rhs,
+            .sub_sat => lhs -| rhs,
             .mul, .mul_wrap, .mul_sat => lhs * rhs,
             .div => if (right == 0) return error.DivisionByZero else left / right,
             .mod => if (right == 0) return error.DivisionByZero else left % right,
@@ -63,10 +66,10 @@ pub const Op = enum {
             .bit_or => lhs | rhs,
             .xor => lhs ^ rhs,
         };
-        const mask: i128 = width.mask();
+        const mask = width.mask();
         switch (op) {
-            .add, .sub, .mul => if (result < 0 or result > mask) return error.Overflow,
-            .add_sat, .sub_sat, .mul_sat => return @intCast(std.math.clamp(result, 0, mask)),
+            .add, .sub, .mul => if (result > mask) return error.Overflow,
+            .add_sat, .sub_sat, .mul_sat => return @intCast(@min(result, mask)),
             .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         return @intCast(result & mask);
@@ -81,7 +84,7 @@ pub const Value = struct {
     width: Width,
     kind: union(enum) {
         parameter: u8,
-        constant: u32,
+        constant: u64,
         /// Block indices of the split and each arm's final jump, in branch order.
         merge: struct { branch: Ref, yes: Ref, no: Ref },
         /// Entry and back supply the initial and next iteration values. Guard
@@ -96,7 +99,7 @@ pub const Value = struct {
 };
 
 /// One observed call for execution without a symbol table.
-pub const Call = struct { arguments: []const u32, result: u32 };
+pub const Call = struct { arguments: []const u64, result: u64 };
 
 /// Both successors are forward indices in Function.blocks.
 pub const Branch = struct {
@@ -325,7 +328,7 @@ pub const Function = struct {
     /// Supply one scratch slot per definition, disjoint from the inputs.
     /// Only reached definitions write scratch, including on failure.
     /// Charge one unit of fuel before running each reached block.
-    pub fn execute(f: Function, parameters: []const u32, calls: []const Call, scratch: []u32, fuel: usize) !u32 {
+    pub fn execute(f: Function, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize) !u64 {
         try f.validate();
         if (scratch.len < f.values.len) return error.NoSpaceLeft;
         var count: usize = 0;
@@ -334,13 +337,13 @@ pub const Function = struct {
         if (parameters.len > count) return error.ExtraParameter;
         var remaining = calls;
         var index: Ref = 0;
-        var incoming: [max_loop_values]u32 = undefined;
+        var incoming: [max_loop_values]u64 = undefined;
         var budget = fuel;
         while (budget > 0) : (budget -= 1) {
             const block = f.blocks[index];
             for (f.start(index)..block.end) |i| {
                 const v = f.values[i];
-                const value: u32 = switch (v.kind) {
+                const value: u64 = switch (v.kind) {
                     .parameter => |slot| parameters[slot],
                     .constant => |n| n,
                     .merge, .loop_param => incoming[i - f.start(index)],
@@ -386,8 +389,8 @@ pub const Function = struct {
     }
 };
 
-const widths = [_]Width{ .byte, .word, .dword };
-const limits = [_]u32{ 255, 65535, 4294967295 };
+const widths = [_]Width{ .byte, .word, .dword, .qword };
+const limits = [_]u64{ 255, 65535, 4294967295, 0xffff_ffff_ffff_ffff };
 
 fn returns(end: Ref, ref: Ref) Block {
     return .{ .end = end, .exit = .{ .ret = ref } };
@@ -414,11 +417,11 @@ test "loop charges entry, every guard and body, and the exit before writing scra
         };
         var arguments = [_]Ref{ 0, 3 };
         const f: Function = .{ .values = &values, .arguments = &arguments, .blocks = &blocks, .result = width };
-        var scratch: [values.len]u32 = @splat(999);
+        var scratch: [values.len]u64 = @splat(999);
         try testing.expectError(error.BudgetExceeded, f.execute(&.{1}, &.{}, &scratch, 0));
         try testing.expectEqual(999, scratch[0]);
         for (0..256) |n| {
-            const inputs = [_]u32{@intCast(n)};
+            const inputs = [_]u64{@intCast(n)};
             const fuel = 3 + 2 * n;
             scratch[4] = 999;
             try testing.expectError(error.BudgetExceeded, f.execute(&inputs, &.{}, &scratch, fuel - 1));
@@ -430,11 +433,12 @@ test "loop charges entry, every guard and body, and the exit before writing scra
     }
 }
 
-test "loop rotates one to fifteen words alongside a byte countdown" {
+test "loop rotates one to fifteen qwords alongside a byte countdown" {
+    const base: u64 = 0x8000_0000_0000_0000;
     var values: [36]Value = undefined;
     values[0] = .{ .width = .byte, .kind = .{ .parameter = 0 } };
     values[1] = .{ .width = .byte, .kind = .{ .constant = 1 } };
-    for (values[2..18], 0..) |*v, i| v.* = .{ .width = .word, .kind = .{ .constant = @intCast(1000 + i) } };
+    for (values[2..18], 0..) |*v, i| v.* = .{ .width = .qword, .kind = .{ .constant = base + i } };
     values[18] = .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } };
     for (1..17) |size| {
         const len: u8 = @intCast(size + 1);
@@ -443,7 +447,7 @@ test "loop rotates one to fifteen words alongside a byte countdown" {
         arguments[0] = 0;
         arguments[len] = next;
         for (values[19..next], 0..) |*v, i| {
-            v.* = .{ .width = .word, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } };
+            v.* = .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } };
             arguments[1 + i] = @intCast(2 + i);
             arguments[len + 1 + i] = if (i + 1 == size) 19 else @intCast(20 + i);
         }
@@ -454,21 +458,21 @@ test "loop rotates one to fifteen words alongside a byte countdown" {
             .{ .end = next + 1, .exit = .{ .repeat = .{ .target = 1, .start = len, .len = len } } },
             returns(next + 1, 19),
         };
-        const f: Function = .{ .values = values[0 .. next + 1], .arguments = arguments[0 .. 2 * len], .blocks = &blocks, .result = .word };
+        const f: Function = .{ .values = values[0 .. next + 1], .arguments = arguments[0 .. 2 * len], .blocks = &blocks, .result = .qword };
         if (len == 17) {
             try testing.expectError(error.InvalidRef, f.validate());
             continue;
         }
-        var scratch: [values.len]u32 = undefined;
+        var scratch: [values.len]u64 = undefined;
         for (0..2 * size + 1) |n| {
-            const inputs = [_]u32{@intCast(n)};
+            const inputs = [_]u64{@intCast(n)};
             const result = try f.execute(&inputs, &.{}, &scratch, 3 + 2 * n);
-            try testing.expectEqual(1000 + n % size, result);
-            for (scratch[19..next], 0..) |word, i| try testing.expectEqual(1000 + (i + n) % size, word);
+            try testing.expectEqual(base + n % size, result);
+            for (scratch[19..next], 0..) |word, i| try testing.expectEqual(base + (i + n) % size, word);
         }
         try testing.expectError(error.BudgetExceeded, f.execute(&.{1}, &.{}, &scratch, 3));
         try testing.expectEqual(1, scratch[18]);
-        try testing.expectEqual(1000, scratch[19]);
+        try testing.expectEqual(base, scratch[19]);
     }
 }
 
@@ -562,7 +566,7 @@ test "loop guard rejoins both short circuits and skips calls and division at zer
     };
     const f: Function = .{ .values = &values, .arguments = &.{ 0, 8, 3 }, .blocks = &blocks, .result = .byte };
     const calls = [_]Call{ .{ .arguments = &.{2}, .result = 1 }, .{ .arguments = &.{1}, .result = 1 } };
-    var scratch: [values.len]u32 = undefined;
+    var scratch: [values.len]u64 = undefined;
     try testing.expectEqual(0, try f.execute(&.{}, &calls, &scratch, 19));
     try testing.expectError(error.BudgetExceeded, f.execute(&.{}, &calls, &scratch, 18));
     for ([_]Ref{ 0, 1, 2, 4, 6, 8, 9, 0xffffffff }) |bad| {
@@ -616,7 +620,7 @@ test "loop closes nested diamonds and carries only values visible at repeat" {
     };
     var arguments = [_]Ref{ 3, 0, 6 };
     const f: Function = .{ .values = &values, .arguments = &arguments, .blocks = &blocks, .result = .byte };
-    var scratch: [values.len]u32 = undefined;
+    var scratch: [values.len]u64 = undefined;
     const calls = [_]Call{.{ .arguments = &.{3}, .result = 2 }};
     try testing.expectEqual(0, try f.execute(&.{}, &calls, &scratch, 19));
     try testing.expectError(error.BudgetExceeded, f.execute(&.{}, &calls, &scratch, 18));
@@ -673,9 +677,9 @@ test "nested merges carry only the chosen value and skip calls and traps" {
         returns(9, 8),
     };
     const f: Function = .{ .values = &values, .arguments = &.{0}, .blocks = &blocks, .result = .word };
-    var scratch: [values.len]u32 = @splat(999);
+    var scratch: [values.len]u64 = @splat(999);
     try testing.expectEqual(200, try f.execute(&.{200}, &.{}, &scratch, f.blocks.len));
-    try testing.expectEqualSlices(u32, &.{ 999, 999, 999, 999, 999 }, scratch[2..7]);
+    try testing.expectEqualSlices(u64, &.{ 999, 999, 999, 999, 999 }, scratch[2..7]);
     try testing.expectEqual(42, try f.execute(&.{1}, &.{.{ .arguments = &.{1}, .result = 41 }}, &scratch, f.blocks.len));
     try testing.expectEqual(6, try f.execute(&.{2}, &.{}, &scratch, f.blocks.len));
     try testing.expectError(error.DivisionByZero, f.execute(&.{0}, &.{}, &scratch, f.blocks.len));
@@ -749,7 +753,7 @@ test "a branch can return prefix values but cannot read the opposite arm" {
         returns(4, 3),
     };
     var f: Function = .{ .values = &values, .arguments = &.{0}, .blocks = &blocks, .result = .byte };
-    var scratch: [4]u32 = undefined;
+    var scratch: [4]u64 = undefined;
     for (0..256) |i| {
         const n: u32 = @intCast(i);
         const calls: []const Call = if (n < 128) &.{.{ .arguments = &.{n}, .result = n }} else &.{};
@@ -783,7 +787,7 @@ test "nested exits see ancestors across intervening siblings and replay only rea
     };
     var arguments = [_]Ref{ 0, 1, 0, 2 };
     const f: Function = .{ .values = &values, .arguments = &arguments, .blocks = &blocks, .result = .byte };
-    var scratch: [values.len]u32 = undefined;
+    var scratch: [values.len]u64 = undefined;
     try testing.expectEqual(31, try f.execute(&.{10}, &.{.{ .arguments = &.{10}, .result = 31 }}, &scratch, f.blocks.len));
     try testing.expectEqual(8, try f.execute(&.{7}, &.{.{ .arguments = &.{7}, .result = 8 }}, &scratch, f.blocks.len));
     try testing.expectEqual(42, try f.execute(&.{7}, &.{ .{ .arguments = &.{7}, .result = 11 }, .{ .arguments = &.{ 7, 11 }, .result = 42 } }, &scratch, f.blocks.len));
@@ -810,7 +814,7 @@ test "empty branches still check scope, forward edges, unique parents and comple
         returns(2, 0),
     };
     var f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &blocks, .result = .byte };
-    var scratch: [2]u32 = undefined;
+    var scratch: [2]u64 = undefined;
     try testing.expectEqual(9, try f.execute(&.{9}, &.{}, &scratch, f.blocks.len));
     blocks[2].exit.branch.rhs = 1;
     try testing.expectError(error.InvalidRef, f.validate());
@@ -870,7 +874,8 @@ test "constants, widening, both binary operands and return obey unsigned interva
         };
         var f: Function = .{ .values = values[0..1], .arguments = &.{}, .blocks = &.{returns(1, 0)}, .result = a };
         try f.validate();
-        if (max_a < 0xffffffff) {
+        try testing.expectEqual(max_a, a.mask());
+        if (max_a < std.math.maxInt(u64)) {
             values[0].kind.constant += 1;
             try testing.expectError(error.OutOfRange, f.validate());
             values[0].kind.constant = max_a;
@@ -892,8 +897,8 @@ test "constants, widening, both binary operands and return obey unsigned interva
 }
 
 test "narrowing matches native unsigned casts and truncation at width boundaries" {
-    inline for (.{ u8, u16, u32 }, widths) |From, from| {
-        inline for (.{ u8, u16, u32 }, widths) |To, to| {
+    inline for (.{ u8, u16, u32, u64 }, widths) |From, from| {
+        inline for (.{ u8, u16, u32, u64 }, widths) |To, to| {
             var values = [_]Value{
                 .{ .width = from, .kind = .{ .parameter = 0 } },
                 .{ .width = to, .kind = .{ .narrow = .{ .operand = 0, .checked = true } } },
@@ -906,7 +911,7 @@ test "narrowing matches native unsigned casts and truncation at width boundaries
                 continue;
             }
             const max = std.math.maxInt(To);
-            var scratch: [2]u32 = undefined;
+            var scratch: [2]u64 = undefined;
             for ([_]From{ 0, 1, max - 1, max, max + 1, max + 2, std.math.maxInt(From) }) |input| {
                 values[1].kind.narrow.checked = true;
                 const actual = f.execute(&.{input}, &.{}, &scratch, f.blocks.len);
@@ -933,7 +938,7 @@ test "only reached narrowings trap and their operands must dominate them" {
         returns(4, 0),
     };
     const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &blocks, .result = .word };
-    var scratch: [4]u32 = undefined;
+    var scratch: [4]u64 = undefined;
     try testing.expectEqual(42, try f.execute(&.{256}, &.{}, &scratch, f.blocks.len));
     try testing.expectError(error.OutOfRange, f.execute(&.{257}, &.{}, &scratch, f.blocks.len));
     for ([_]Ref{ 2, 3, 4 }) |ref| {
@@ -951,14 +956,14 @@ test "unary operations move each bit within the operand width" {
                 .{ .width = width, .kind = .{ .unary = .{ .op = op, .operand = 0 } } },
             };
             const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(2, 1)}, .result = width };
-            var scratch: [2]u32 = undefined;
+            var scratch: [2]u64 = undefined;
             for (0..bits) |i| {
                 const dest = switch (op) {
                     .byte_swap => (bits / 8 - 1 - i / 8) * 8 + i % 8,
                     .bit_reverse => bits - 1 - i,
                 };
-                const input = @as(u32, 1) << @intCast(i);
-                const expected = @as(u32, 1) << @intCast(dest);
+                const input = @as(u64, 1) << @intCast(i);
+                const expected = @as(u64, 1) << @intCast(dest);
                 try testing.expectEqual(expected, try f.execute(&.{input}, &.{}, &scratch, 1));
             }
             for (widths) |other| {
@@ -971,7 +976,7 @@ test "unary operations move each bit within the operand width" {
 }
 
 test "binary operations match native unsigned results and traps before widening" {
-    inline for (.{ u8, u16, u32 }, widths) |T, width| {
+    inline for (.{ u8, u16, u32, u64 }, widths) |T, width| {
         const max = std.math.maxInt(T);
         const half = 1 << (@bitSizeOf(T) / 2);
         const alternating = max / 3;
@@ -981,11 +986,11 @@ test "binary operations match native unsigned results and traps before widening"
                 .{ .width = width, .kind = .{ .parameter = 0 } },
                 .{ .width = width, .kind = .{ .call = .{ .start = 0, .len = 0 } } },
                 .{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = 0, .rhs = 1 } } },
-                .{ .width = .dword, .kind = .{ .widen = 2 } },
+                .{ .width = .qword, .kind = .{ .widen = 2 } },
             };
-            const ret = if (T == u32) 2 else 3;
-            const f: Function = .{ .values = values[0 .. ret + 1], .arguments = &.{}, .blocks = &.{returns(ret + 1, ret)}, .result = .dword };
-            var scratch: [4]u32 = undefined;
+            const ret = if (T == u64) 2 else 3;
+            const f: Function = .{ .values = values[0 .. ret + 1], .arguments = &.{}, .blocks = &.{returns(ret + 1, ret)}, .result = .qword };
+            var scratch: [4]u64 = undefined;
             for (inputs) |lhs| {
                 for (inputs) |rhs| {
                     const actual = f.execute(&.{lhs}, &.{.{ .arguments = &.{}, .result = rhs }}, &scratch, f.blocks.len);
@@ -1020,13 +1025,13 @@ test "unsigned quotient and bounded remainder reconstruct the dividend" {
     for (widths, limits) |width, max| {
         const stride = max / 255;
         for (0..256) |i| {
-            const dividend = @as(u32, @intCast(i)) * stride;
+            const dividend = @as(u64, @intCast(i)) * stride;
             for (1..256) |j| {
-                const divisor = @as(u32, @intCast(j)) * stride;
+                const divisor = @as(u64, @intCast(j)) * stride;
                 const quotient = try Op.div.eval(width, dividend, divisor);
                 const remainder = try Op.mod.eval(width, dividend, divisor);
                 try testing.expect(remainder < divisor);
-                try testing.expectEqual(dividend, @as(u64, quotient) * divisor + remainder);
+                try testing.expectEqual(dividend, @as(u128, quotient) * divisor + remainder);
             }
         }
     }
@@ -1037,15 +1042,16 @@ test "six mixed-width parameters replay in operand order at a nonzero offset" {
         .{ .width = .byte, .kind = .{ .parameter = 0 } },
         .{ .width = .word, .kind = .{ .parameter = 1 } },
         .{ .width = .dword, .kind = .{ .parameter = 2 } },
-        .{ .width = .byte, .kind = .{ .parameter = 3 } },
+        .{ .width = .qword, .kind = .{ .parameter = 3 } },
         .{ .width = .word, .kind = .{ .parameter = 4 } },
         .{ .width = .byte, .kind = .{ .parameter = 5 } },
         .{ .width = .byte, .kind = .{ .call = .{ .start = 1, .len = 6 } } },
     };
     const f: Function = .{ .values = &values, .arguments = &.{ 0, 5, 2, 0, 4, 1, 3 }, .blocks = &.{returns(7, 6)}, .result = .byte };
-    var scratch: [7]u32 = undefined;
-    const inputs = [_]u32{ 1, 300, 0xffffffff, 4, 65535, 6 };
-    const expected = [_]u32{ 6, 0xffffffff, 1, 65535, 300, 4 };
+    var scratch: [7]u64 = undefined;
+    const high = 0x8000_0000_0000_0004;
+    const inputs = [_]u64{ 1, 300, 0xffffffff, high, 65535, 6 };
+    const expected = [_]u64{ 6, 0xffffffff, 1, 65535, 300, high };
     var calls = [_]Call{.{ .arguments = &expected, .result = 42 }};
     try testing.expectEqual(42, try f.execute(&inputs, &calls, &scratch, f.blocks.len));
     try testing.expectError(error.MissingParameter, f.execute(inputs[0..5], &calls, &scratch, f.blocks.len));
@@ -1053,7 +1059,9 @@ test "six mixed-width parameters replay in operand order at a nonzero offset" {
     try testing.expectError(error.OutOfRange, f.execute(&.{ 1, 300, 0xffffffff, 4, 65535, 256 }, &calls, &scratch, f.blocks.len));
     calls[0].arguments = expected[0..5];
     try testing.expectError(error.CallMismatch, f.execute(&inputs, &calls, &scratch, f.blocks.len));
-    calls[0].arguments = &.{ 6, 0xffffffff, 1, 65535, 4, 300 };
+    calls[0].arguments = &.{ 6, 0xffffffff, 1, 65535, high, 300 };
+    try testing.expectError(error.CallMismatch, f.execute(&inputs, &calls, &scratch, f.blocks.len));
+    calls[0].arguments = &.{ 6, 0xffffffff, 1, 65535, 300, 4 };
     try testing.expectError(error.CallMismatch, f.execute(&inputs, &calls, &scratch, f.blocks.len));
 
     for ([_]Ref{ 2, 7, 0xffffffff }) |start| {
@@ -1081,7 +1089,7 @@ test "ordered call trace, reused values, bounded scratch and unused traps" {
     };
     const f: Function = .{ .values = &values, .arguments = &.{ 2, 5 }, .blocks = &.{returns(values.len, 3)}, .result = .word };
     var calls = [_]Call{ .{ .arguments = &.{}, .result = 42 }, .{ .arguments = &.{39}, .result = 60000 }, .{ .arguments = &.{43}, .result = 0 } };
-    var scratch: [values.len]u32 = undefined;
+    var scratch: [values.len]u64 = undefined;
     for (0..values.len) |n| try testing.expectError(error.NoSpaceLeft, f.execute(&.{3}, &calls, scratch[0..n], f.blocks.len));
     try testing.expectEqual(60000, try f.execute(&.{3}, &calls, &scratch, f.blocks.len));
     try testing.expectError(error.MissingParameter, f.execute(&.{}, &calls, &scratch, f.blocks.len));

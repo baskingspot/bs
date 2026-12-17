@@ -106,6 +106,7 @@ pub fn width(ref: Inst.Ref) !ir.Width {
         .u8_type => .byte,
         .u16_type => .word,
         .u32_type => .dword,
+        .u64_type, .usize_type => .qword,
         else => error.UnsupportedSignature,
     };
 }

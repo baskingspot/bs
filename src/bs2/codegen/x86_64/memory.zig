@@ -1,0 +1,77 @@
+//! Signed byte displacements. RIP is relative to the end of the instruction.
+
+const std = @import("std");
+const testing = std.testing;
+
+pub const Instruction = union(enum) {
+    lea_rax_rbp: i32,
+    lea_rax_rip: i32,
+    movzx_eax_byte_rax: i32,
+    movzx_eax_word_rax: i32,
+    load_eax_rax: i32,
+    load_rax_rax: i32,
+    store_al_rcx: i32,
+    store_ax_rcx: i32,
+    store_eax_rcx: i32,
+    store_rax_rcx: i32,
+};
+
+/// Writes one instruction, leaving a short buffer unchanged. The RIP-relative
+/// displacement always occupies the final four bytes.
+pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
+    return switch (inst) {
+        .lea_rax_rbp => |d| based(out, "\x48\x8d", 5, d),
+        .lea_rax_rip => |d| put(out, "\x48\x8d\x05" ++ std.mem.toBytes(std.mem.nativeToLittle(i32, d))),
+        .movzx_eax_byte_rax => |d| based(out, "\x0f\xb6", 0, d),
+        .movzx_eax_word_rax => |d| based(out, "\x0f\xb7", 0, d),
+        .load_eax_rax => |d| based(out, "\x8b", 0, d),
+        .load_rax_rax => |d| based(out, "\x48\x8b", 0, d),
+        .store_al_rcx => |d| based(out, "\x88", 1, d),
+        .store_ax_rcx => |d| based(out, "\x66\x89", 1, d),
+        .store_eax_rcx => |d| based(out, "\x89", 1, d),
+        .store_rax_rcx => |d| based(out, "\x48\x89", 1, d),
+    };
+}
+
+fn based(out: []u8, comptime opcode: []const u8, comptime base: u8, d: i32) !usize {
+    // ModR/M with no displacement and base 5 selects RIP instead of RBP.
+    if (base != 5 and d == 0) return put(out, opcode ++ [_]u8{base});
+    if (std.math.cast(i8, d)) |byte| return put(out, opcode ++ [_]u8{ 0x40 | base, @bitCast(byte) });
+    return put(out, opcode ++ [_]u8{0x80 | base} ++ std.mem.toBytes(std.mem.nativeToLittle(i32, d)));
+}
+
+fn put(out: []u8, bytes: []const u8) !usize {
+    if (out.len < bytes.len) return error.NoSpace;
+    @memcpy(out[0..bytes.len], bytes);
+    return bytes.len;
+}
+
+test "GNU as --64 memory encodings and exact buffer bounds" {
+    const cases = [_]struct { Instruction, []const u8 }{
+        .{ .{ .lea_rax_rbp = 0 }, "\x48\x8d\x45\x00" },
+        .{ .{ .lea_rax_rbp = -128 }, "\x48\x8d\x45\x80" },
+        .{ .{ .lea_rax_rbp = -129 }, "\x48\x8d\x85\x7f\xff\xff\xff" },
+        .{ .{ .lea_rax_rip = 0 }, "\x48\x8d\x05\x00\x00\x00\x00" },
+        .{ .{ .lea_rax_rip = -7 }, "\x48\x8d\x05\xf9\xff\xff\xff" },
+        .{ .{ .lea_rax_rip = 0x12345678 }, "\x48\x8d\x05\x78\x56\x34\x12" },
+        .{ .{ .movzx_eax_byte_rax = 0 }, "\x0f\xb6\x00" },
+        .{ .{ .movzx_eax_word_rax = 127 }, "\x0f\xb7\x40\x7f" },
+        .{ .{ .load_eax_rax = 128 }, "\x8b\x80\x80\x00\x00\x00" },
+        .{ .{ .load_rax_rax = -2147483648 }, "\x48\x8b\x80\x00\x00\x00\x80" },
+        .{ .{ .store_al_rcx = 0 }, "\x88\x01" },
+        .{ .{ .store_ax_rcx = -128 }, "\x66\x89\x41\x80" },
+        .{ .{ .store_eax_rcx = -129 }, "\x89\x81\x7f\xff\xff\xff" },
+        .{ .{ .store_rax_rcx = 2147483647 }, "\x48\x89\x81\xff\xff\xff\x7f" },
+    };
+    for (cases) |case| {
+        const inst, const expected = case;
+        var buf: [7]u8 = @splat(0xcc);
+        const before = buf;
+        for (0..expected.len) |size| {
+            try testing.expectError(error.NoSpace, encode(buf[0..size], inst));
+            try testing.expectEqualSlices(u8, &before, &buf);
+        }
+        const len = try encode(buf[0..expected.len], inst);
+        try testing.expectEqualSlices(u8, expected, buf[0..len]);
+    }
+}

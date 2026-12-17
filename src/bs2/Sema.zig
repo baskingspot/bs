@@ -551,6 +551,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
     if (s.locals.get(ref)) |local| return if (local == .integer) local.integer else error.UnsupportedExpression;
     if (ref == .zero or ref == .one) return .{ .literal = @intFromBool(ref == .one) };
     if (ref == .zero_u8 or ref == .one_u8) return .{ .value = try s.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(ref == .one_u8) } }) };
+    if (ref == .zero_usize or ref == .one_usize) return .{ .value = try s.add(.{ .width = .qword, .kind = .{ .constant = @intFromBool(ref == .one_usize) } }) };
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     const d = p.data(i);
