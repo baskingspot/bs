@@ -28,7 +28,7 @@ const Program = @import("Program.zig");
 
 const Sema = @This();
 const RecordValue = struct { ty: *const Program.Record, ptr: ir.Ref };
-const Sequence = struct { elem: Program.Element, ptr: ir.Ref, len: ir.Ref, array: bool, writer: Inst.Ref = .none };
+const Sequence = struct { elem: Program.Element, ptr: ir.Ref, len: ir.Ref, array: bool, sentinel: bool = false, writer: Inst.Ref = .none };
 const byte = ir.Width.byte.integer();
 const usize_type = ir.Width.qword.integer();
 const Typed = struct { ref: ir.Ref, ty: Int };
@@ -59,10 +59,11 @@ const Local = union(enum) {
     }
 };
 pub const Dependency = struct {
-    target: names.Path,
+    // Inline strings belong to the caller and have no lookup path.
+    target: ?names.Path,
     local: ?usize = null,
     order: u32,
-    kind: union(enum) { call: Program.Signature, data: Program.Array },
+    kind: union(enum) { call: Program.Signature, data: Program.Array, string: []const u8 },
 };
 const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: []const usize = &.{} };
 
@@ -135,16 +136,16 @@ fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(
     return s.files.bind(.call, s.arena, s.file, target, reached, origin);
 }
 
-fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
+fn bindData(s: *Sema, name: []const u8, order: u32) !?Binding {
     const p = &s.file.program;
     const index = p.decls.getIndex(name) orelse return null;
-    const array = try p.constantArray(p.decls.values()[index]) orelse return null;
+    const decl = p.decls.values()[index];
     return .{
         .decl = s.file.declaration(index),
         .dependency = .{
             .target = .{ .start = .{ .decl = p.decls.keys()[index] } },
             .order = order,
-            .kind = .{ .data = array },
+            .kind = if (try p.constantString(decl)) |bytes| .{ .string = bytes } else .{ .data = try p.constantArray(decl) orelse return null },
         },
     };
 }
@@ -189,7 +190,7 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
             .call => |sig| blk: {
                 var origin: Files.Origin = .{};
                 var reached: std.ArrayList(usize) = .empty;
-                var decl = s.resolve(old.target, old.local, &reached, &origin) catch |err| switch (err) {
+                var decl = s.resolve(old.target.?, old.local, &reached, &origin) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => break,
                 };
@@ -201,10 +202,16 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
                 dep.kind = .{ .call = current.signature };
                 break :blk Binding{ .dependency = dep, .decl = decl, .reached = reached.items };
             },
-            .data => |array| blk: {
-                const current = (s.bindArray(old.target.start.decl, old.order) catch break) orelse break;
-                const next = current.dependency.kind.data;
-                if (array.operands.len != next.operands.len or !array.elem.same(next.elem)) break;
+            .data, .string => blk: {
+                // Unchanged enclosing source guarantees unchanged inline bytes.
+                const target = old.target orelse break :blk Binding{ .dependency = old, .decl = s.caller };
+                const current = (s.bindData(target.start.decl, old.order) catch break) orelse break;
+                const next = current.dependency.kind;
+                switch (old.kind) {
+                    .data => |array| if (next != .data or array.operands.len != next.data.operands.len or !array.elem.same(next.data.elem)) break,
+                    .string => |bytes| if (next != .string or bytes.len != next.string.len) break,
+                    .call => unreachable,
+                }
                 break :blk current;
             },
         };
@@ -506,7 +513,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
     if (s.locals.get(ref)) |local| return local;
     const p = &s.file.program;
     const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
-        .decl_val => return s.rootLocal(i),
+        .str => return s.dataLocal(s.inlineString(i)),
+        .decl_val => {
+            if (try s.bindData(try p.declName(ref), s.next_order)) |binding| {
+                if (binding.dependency.kind == .string) return s.dataLocal(binding);
+            }
+            return s.rootLocal(i);
+        },
         .field_ptr_load => return s.fieldLocal(i, depth),
         .call, .field_call => {
             if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
@@ -522,6 +535,26 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
     return if (boolean) .{ .boolean = try s.boolValue(ref, depth) } else .{ .integer = try s.expression(ref, depth, arg_type) };
 }
 
+fn inlineString(s: *Sema, i: Inst.Index) Binding {
+    const p = &s.file.program;
+    return .{ .decl = s.caller, .dependency = .{ .target = null, .order = s.next_order, .kind = .{ .string = p.data(i).str.get(p.zir) } } };
+}
+
+fn dataLocal(s: *Sema, binding: Binding) !Local {
+    s.next_order += 1;
+    const ptr = try s.add(.{ .width = .qword, .kind = .{ .data = @intCast(s.bindings.items.len) } });
+    try s.bindings.append(s.arena, binding);
+    const kind = binding.dependency.kind;
+    const len = try s.coerce(.{ .literal = if (kind == .string) kind.string.len else kind.data.operands.len }, usize_type);
+    return .{ .sequence = .{
+        .elem = if (kind == .string) .{ .scalar = .{ .integer = byte } } else kind.data.elem,
+        .ptr = ptr,
+        .len = len,
+        .array = kind == .data,
+        .sentinel = kind == .string,
+    } };
+}
+
 fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (s.locals.get(ref)) |local| return local;
     const i = ref.toIndex() orelse return null;
@@ -530,15 +563,8 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (s.locals.get(base)) |local| return local;
     const inst = base.toIndex() orelse return null;
     return switch (p.tag(inst)) {
-        .decl_val, .decl_ref => blk: {
-            const binding = try s.bindArray(try p.declName(base), s.next_order) orelse return null;
-            s.next_order += 1;
-            const array = binding.dependency.kind.data;
-            const ptr = try s.add(.{ .width = .qword, .kind = .{ .data = @intCast(s.bindings.items.len) } });
-            try s.bindings.append(s.arena, binding);
-            const len = try s.coerce(.{ .literal = array.operands.len }, usize_type);
-            break :blk .{ .sequence = .{ .elem = array.elem, .ptr = ptr, .len = len, .array = true } };
-        },
+        .str => try s.dataLocal(s.inlineString(inst)),
+        .decl_val, .decl_ref => try s.dataLocal(try s.bindData(try p.declName(base), s.next_order) orelse return null),
         .elem_ptr_node, .slice_start, .slice_end => try s.lowerSubscript(inst, depth),
         .array_init, .array_init_ref, .struct_init_empty => try s.aggregateInit(inst, depth),
         else => null,
@@ -639,14 +665,23 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const seq = base.sequence;
     const start = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
     if (op == .elem_ptr_load or op == .elem_ptr_node) {
-        try s.checkBound(start, .lt, seq.len);
+        try s.checkBound(start, if (seq.sentinel) .lte else .lt, seq.len);
         return s.elementValue(seq, start);
     }
     const end = if (op == .slice_start) seq.len else try s.coerce(try s.expression(op.slice_end.end, depth + 1, usize_type), usize_type);
-    try s.checkBound(end, .lte, seq.len);
+    var sentinel = seq.sentinel;
+    if (op == .slice_end) {
+        // A slice ending at the logical length inherits the sentinel. A
+        // slice including the terminator counts it as an ordinary element.
+        const logical: Operand = .typed(usize_type, seq.len);
+        const limit = if (sentinel) (try s.binary(.add, usize_type, logical, .{ .literal = 1 })).value.ref else seq.len;
+        try s.checkBound(end, .lte, limit);
+        const bound = s.knownInt(Operand.typed(usize_type, end));
+        sentinel = sentinel and bound != null and bound == s.knownInt(logical);
+    }
     try s.checkBound(start, .lte, end);
     const len = try s.binary(.sub, usize_type, Operand.typed(usize_type, end), Operand.typed(usize_type, start));
-    return .{ .sequence = .{ .elem = seq.elem, .ptr = try s.elementPtr(seq, start), .len = len.value.ref, .array = false } };
+    return .{ .sequence = .{ .elem = seq.elem, .ptr = try s.elementPtr(seq, start), .len = len.value.ref, .array = false, .sentinel = sentinel } };
 }
 
 fn elementTarget(s: *Sema, lhs: Inst.Ref) ?Inst.Bin {

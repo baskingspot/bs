@@ -325,6 +325,13 @@ pub const Array = struct {
     operands: []const Inst.Ref,
 };
 
+pub fn constantString(p: *const Program, decl: Decl) !?[]const u8 {
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .str or try p.result(body) != body[0].toRef()) return null;
+    return p.data(body[0]).str.get(p.zir);
+}
+
 pub fn constantArray(p: *const Program, decl: Decl) !?Array {
     if (decl.kind != .@"const") return null;
     const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;

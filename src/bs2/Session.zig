@@ -257,8 +257,10 @@ const Snapshot = struct {
             const relocations = try a.alloc(Rel32, bindings.len);
             for (sema.bindings.items, relocations, 0..) |binding, *relocation, index| {
                 bindings[index] = binding.dependency;
-                bindings[index].target = try binding.dependency.target.clone(a);
-                const symbol = binding.decl.symbol;
+                const symbol = if (binding.dependency.target) |target| blk: {
+                    bindings[index].target = try target.clone(a);
+                    break :blk binding.decl.symbol;
+                } else try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
                 relocation.* = .{
                     .target = symbol,
                     .kind = if (binding.dependency.kind == .call) .call else .data,
@@ -272,6 +274,16 @@ const Snapshot = struct {
                             slot.value_ptr.* = .{ .function = binding.decl };
                             if (selection != null) try queue.functions.append(queue.scratch, slot.index);
                         }
+                    },
+                    .string => |bytes| {
+                        // Inline replay borrows the previous snapshot only until
+                        // publication. Keep the new dependency on our own bytes.
+                        const slot = try s.data.getOrPut(a, symbol);
+                        if (!slot.found_existing) {
+                            const storage = try a.dupeSentinel(u8, bytes, 0);
+                            slot.value_ptr.* = .{ .name = symbol, .bytes = storage[0 .. bytes.len + 1], .alignment = 1 };
+                        }
+                        bindings[index].kind = .{ .string = slot.value_ptr.bytes[0..bytes.len] };
                     },
                     .data => |array| {
                         // Code depends on shape alone. Always link this revision's bytes.
