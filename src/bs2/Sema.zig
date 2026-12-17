@@ -403,7 +403,7 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
     return false;
 }
 
-pub fn analyze(s: *Sema) !ir.Function {
+pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     const p = &s.file.program;
     const decl = s.caller.decl;
     const info = try p.function(decl, s.caller.instance);
@@ -430,6 +430,15 @@ pub fn analyze(s: *Sema) !ir.Function {
     }
     // IR numbers parameters by value index. Emit constants only after
     // all runtime parameters, even when the source interleaves them.
+    if (known) |words| {
+        if (words.len != s.values.items.len) return error.ArgumentCount;
+        for (info.params) |param| {
+            const local = s.locals.getPtr(param.toRef()) orelse continue;
+            const ty, const slot = local.scalarArgument() catch continue;
+            const ref = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = words[slot] } });
+            local.* = .typed(ty, ref);
+        }
+    }
     for (s.caller.instance, 0..) |arg, index| {
         if (arg != .value_arg) continue;
         const v = arg.value_arg;

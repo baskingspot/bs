@@ -46,23 +46,22 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
     const a = arena.allocator();
     var graph: Graph = .{ .arena = a };
     var ty: Program.Result = undefined;
-    const wrapper = try graph.lower(parent, parent.caller, .{ .root = root, .ty = &ty });
+    const wrapper = try graph.lower(parent, parent.caller, .{ .wrapper = .{ .root = root, .ty = &ty } });
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(65536, @max(64, wrapper.body.values.len + ir.max_arguments)));
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);
     const bits = while (true) switch (try machine.step()) {
         .done => |value| break value,
         .call => |call| {
-            const caller = if (call.caller == 0) wrapper else graph.work.values()[call.caller - 1].definition.?;
-            const id = try caller.target(call.site);
-            const entry = graph.work.values()[id - 1];
-            const def = entry.definition orelse blk: {
-                if (entry.decl.decl.linkage == .@"extern") return error.ComptimeExtern;
-                const lowered = try graph.lower(parent, entry.decl, null);
-                // Lowering may have interned more callees and moved the table.
-                graph.work.values()[id - 1].definition = lowered;
-                break :blk lowered;
-            };
+            const caller = if (call.caller == 0) wrapper else graph.instances.values()[call.caller - 1];
+            const target = try caller.target(call.site);
+            const decl = graph.decls.values()[target];
+            if (decl.decl.linkage == .@"extern") return error.ComptimeExtern;
+            var key: Graph.Key = .{ .target = target, .words = @splat(0) };
+            @memcpy(key.words[0..call.arguments.len], call.arguments);
+            const slot = try graph.instances.getOrPut(a, key);
+            if (!slot.found_existing) slot.value_ptr.* = try graph.lower(parent, decl, .{ .arguments = call.arguments });
+            const def = slot.value_ptr.*;
             // Keep room for the next suspension's staged arguments. No
             // frame holds a pointer into either workspace across a call.
             if (machine.depth + 1 == machine.frames.len and machine.frames.len < 1024)
@@ -70,7 +69,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
             const needed = @min(65536, machine.used + def.body.values.len + ir.max_arguments);
             if (needed > machine.scratch.len)
                 machine.scratch = try a.realloc(machine.scratch, @min(65536, @max(needed, machine.scratch.len * 2)));
-            try machine.enter(id, def.body, def.data);
+            try machine.enter(@intCast(slot.index + 1), def.body, def.data);
         },
     };
     try parent.evaluations.append(parent.arena, .{
@@ -82,20 +81,31 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
 }
 
 const Graph = struct {
+    // Each interned signature fixes the number and widths of the words.
+    // Cache only IR. The machine executes every call with fresh locals.
+    const Key = struct { target: ir.Ref, words: [ir.max_arguments]u64 };
+    const Input = union(enum) {
+        wrapper: struct { root: Inst.Index, ty: *Program.Result },
+        arguments: []const u64,
+    };
+
     arena: Allocator,
-    // Zero is the wrapper. Bind signatures now, demand bodies on entry.
-    work: std.array_hash_map.String(struct { decl: Files.Decl, definition: ?ir.Program.Definition }) = .empty,
+    decls: std.array_hash_map.String(Files.Decl) = .empty,
+    instances: std.array_hash_map.Auto(Key, ir.Program.Definition) = .empty,
     mem: memory.Memory = .init(&.{}),
     targets: std.ArrayList([]const usize) = .empty,
     reached: std.ArrayList(usize) = .empty,
 
-    fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, wrapper: ?struct { root: Inst.Index, ty: *Program.Result }) !ir.Program.Definition {
+    fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
         const ctx = parent.evaluation;
         if (ctx.remaining == 0) return error.BudgetExceeded;
         ctx.remaining -= 1;
         var sema = Sema.init(a, a, parent.files, owner, ctx);
-        const body = (if (wrapper) |w| sema.wrapComptime(parent, w.root, w.ty) else sema.analyze()) catch |err| {
+        const body = (switch (request) {
+            .wrapper => |w| sema.wrapComptime(parent, w.root, w.ty),
+            .arguments => |words| sema.analyze(words),
+        }) catch |err| {
             // Locations and diagnostic names borrow the revision's source.
             parent.diagnostic = sema.diagnostic;
             if (sema.reason) |reason| {
@@ -119,9 +129,9 @@ const Graph = struct {
             const kind = binding.dependency.kind;
             if (v.kind == .call) {
                 assert(kind == .call);
-                const slot = try g.work.getOrPut(a, decl.symbol);
-                if (!slot.found_existing) slot.value_ptr.* = .{ .decl = decl, .definition = null };
-                try calls.append(a, .{ .site = @intCast(i), .function = @intCast(slot.index + 1) });
+                const slot = try g.decls.getOrPut(a, decl.symbol);
+                if (!slot.found_existing) slot.value_ptr.* = decl;
+                try calls.append(a, .{ .site = @intCast(i), .function = @intCast(slot.index) });
             } else {
                 assert(v.kind.data == cursor);
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);

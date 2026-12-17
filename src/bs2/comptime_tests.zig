@@ -43,6 +43,26 @@ test "an extern reached through a computed branch fails only when executed" {
     try testing.expectEqual(0, s.state.building.units.get("main").?.relocations.len);
 }
 
+test "comptime scalar operands prune an invalid expression without sharing the first call's values" {
+    const prefix =
+        \\fn guarded(x: u8, valid: bool) u8 {
+        \\    return if (valid) x + 1 else @import("root").missing();
+        \\}
+        \\fn twice() u8 { return guarded(17, true) + guarded(23, true); }
+        \\
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnknownFunction, s.begin(prefix ++ "export fn main() u8 { return comptime guarded(6, false); }", "main"));
+    try testing.expectError(error.UnknownFunction, s.begin(prefix ++ "export fn main() u8 { return twice(); }", "main"));
+    try s.begin(prefix ++ "export fn main() u8 { return comptime twice(); }", "main");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var slots: [8]u64 = undefined;
+    try testing.expectEqual(42, try job.input.execute(&.{}, &.{}, &slots, 1));
+}
+
 test "comptime calls fold the transitive body without emitting its code" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const math = @import("math.zig");

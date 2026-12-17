@@ -67,6 +67,8 @@ An explicit `comptime f(args)` or local `comptime { ... }` runs the same typed I
 
 The interpreter suspends at each executed call with its caller, site and argument words. Sema supplies a body only on entry. A broken function or an extern behind an untaken edge therefore cannot fail evaluation just because its signature was bound. In a three-file regression, changing the selected leaf to call a missing function failed compilation. Changing only the argument to skip that leaf then produced 17. The eager graph builder reported the missing function again.
 
+Scalar parameters are known during comptime analysis. Cache each lowered body by declaration instance and argument words, then execute it on every call. Reusing the first body for a second argument returned 36 instead of 42. Runtime analysis never sees those words and must still check both arms.
+
 Grow frames and scratch at suspension rather than reserving the maximum on every invocation. Building an object with 1,024 exports folding one call each took 200 ms instead of 410 ms with the full reservation (nine interleaved Debug runs, medians, byte-identical output).
 
 Runtime signature checks cannot validate a folded result after an imported helper's body changes. Reanalyze the unit containing the evaluation on edits and retain unrelated units. Removing this check incorrectly reused both functions in a three-file edit instead of just the runtime helper. An identical executable request still takes the relink path.

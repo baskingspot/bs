@@ -226,7 +226,7 @@ const Snapshot = struct {
             } else {
                 sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 const lowered = (switch (work) {
-                    .function => sema.analyze(),
+                    .function => sema.analyze(null),
                     .test_root => sema.analyzeTest(decl),
                 }) catch |err| {
                     if (err == error.MissingFile) {
