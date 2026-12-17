@@ -141,10 +141,12 @@ pub const Origin = struct {
 const ScalarDecl = struct { file: *const File, decl: Program.Decl };
 
 /// A scalar stops at its declaration so Sema checks each alias initializer.
-pub fn bind(files: *Files, comptime kind: enum { call, scalar, namespace }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(usize), origin: *Origin) !(switch (kind) {
+/// A local alias needs only the files reached by a namespace or function.
+/// Its calls resolve the same path separately and record the callee.
+pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(usize), origin: *Origin) !(switch (kind) {
     .call => Decl,
     .scalar => ScalarDecl,
-    .namespace => void,
+    .alias => void,
 }) {
     var file = caller;
     var start = target.start;
@@ -170,7 +172,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, namespace }, scra
             public = imported != file;
             if (public) try reached.append(scratch, index);
             file = imported;
-            if (kind == .namespace and rest == fields.len) return;
+            if (kind == .alias and rest == fields.len) return;
             if (rest == fields.len) return error.ExpectedFunction;
             start = .{ .decl = fields[rest] };
             origin.* = origins[rest];
@@ -185,12 +187,15 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, namespace }, scra
             public = false;
             if (rest == fields.len) {
                 if (kind == .scalar) return .{ .file = file, .decl = decl };
-                if (kind == .call and (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl)) return file.declaration(index);
+                if (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl) {
+                    if (kind == .alias) return;
+                    return file.declaration(index);
+                }
             }
             if (decl.kind != .@"const" or decl.type_body != null) return error.ExpectedNamespace;
             const body = decl.value_body orelse return error.ExpectedNamespace;
             const ref = try p.result(body);
-            if (kind == .namespace) {
+            if (kind == .alias) {
                 // Only follow plain aliases. A final name alone cannot prove
                 // that discarding the initializer preserves its effects.
                 if (decl.linkage != .normal) return error.ExpectedNamespace;

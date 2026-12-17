@@ -1031,7 +1031,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
 fn observeImport(s: *Sema, read: ImportRead) !void {
     var reached: std.ArrayList(usize) = .empty;
     var origin: Files.Origin = .empty;
-    try s.files.bind(.namespace, s.arena, s.file, read.target, &reached, &origin);
+    try s.files.bind(.alias, s.arena, s.file, read.target, &reached, &origin);
     try s.imports.append(s.arena, .{ .read = read, .reached = reached.items });
 }
 

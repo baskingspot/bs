@@ -1432,6 +1432,32 @@ test "widened results preserve high bits and subtraction checks borrow" {
     try testing.expectError(error.OutOfRange, s.compile("export fn answer() u32 { return 4294967296; }", "answer"));
 }
 
+test "a local function alias rebinds a reused call through a public name" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn answer() u8 { const f = lib.f; return f(); }
+    };
+    const functions = "fn left() u8 { return 7; } fn right() u8 { return 23; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const first = try s.compileFiles(&.{ root, library(functions ++ "pub const f = left;") }, "answer");
+    defer gpa.free(first);
+    try testing.expect(s.committed.?.units.contains("lib.zig:left"));
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&.{ root, library("fn f() u8 { return 0; }") }, "answer"));
+    const files = [_]Session.Source{ root, library(functions ++ "pub const f = right;") };
+    const edited = try s.compileFiles(&files, "answer");
+    defer gpa.free(edited);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expect(s.committed.?.units.contains("lib.zig:right"));
+    try testing.expect(!s.committed.?.units.contains("lib.zig:left"));
+    var clean = Session.init(gpa);
+    defer clean.deinit();
+    const expected = try clean.compileFiles(&files, "answer");
+    defer gpa.free(expected);
+    try testing.expectEqualSlices(u8, expected, edited);
+    if (native) try execute(edited, .{ .exited = 23 });
+}
+
 test "changing an import alias rebinds a reused call and drops the old file" {
     var s = Session.init(gpa);
     defer s.deinit();
