@@ -1015,8 +1015,8 @@ test argsInRegs {
 }
 
 /// Where a by-reference argument's pointer comes from: a register
-/// holding it, or an address.
-const ArgRef = union(enum) { reg: Reg, addr: Mem };
+/// or spill slot holding it, or an address.
+const ArgRef = union(enum) { reg: Reg, spill: Mem, addr: Mem };
 
 /// The memory a by-reference argument `ref` may be passed in without a
 /// copy, which nothing writes during the call: a constant's, a
@@ -1051,13 +1051,22 @@ fn sealedRef(cg: *CodeGen, ref: Ref) Error!?ArgRef {
     const tags = ir.instructions.items(.tag);
     const datas = ir.instructions.items(.data);
     const a = datas[@backingInt(l)].ty_op.operand.toIndex() orelse return null;
-    // A copy of a by-reference argument is the argument's memory, which
-    // nothing writes during this function's call, so nothing writes it
-    // during this one either.
-    if (cg.ref_alias.count() != 0 and cg.ref_alias.contains(@backingInt(a))) return .{ .addr = try cg.deferredMem(a.toRef()) };
     if (tags[@backingInt(a)] != .alloc or datas[@backingInt(a)].ty == .none) return null;
     const info = Type.ptrInfo(cg.ip, datas[@backingInt(a)].ty);
     if (!info.flags.is_const or info.flags.is_volatile or info.child != datas[@backingInt(l)].ty_op.ty) return null;
+    if (try cg.allocEscapes(@backingInt(a))) return null;
+    // Keep a spilled pointer in its slot until the argument move. A
+    // later argument's copy can reuse deferredMem's scratch register.
+    return switch (cg.homes[@backingInt(a)]) {
+        .slot => |off| .{ .spill = Mem.at(.rbp, off) },
+        .reg_addr => |ra| if (ra.off == 0) .{ .reg = ra.base } else null,
+        .frame_addr => |off| .{ .addr = Mem.at(.rbp, off) },
+        else => null,
+    };
+}
+
+fn allocEscapes(cg: *CodeGen, alloc: u32) Error!bool {
+    const ir = cg.ir;
     if (cg.escaped.bit_length == 0) {
         cg.escaped = try .initEmpty(cg.gpa, ir.instructions.len + 1);
         // The last bit says the set is computed.
@@ -1096,8 +1105,7 @@ fn sealedRef(cg: *CodeGen, ref: Ref) Error!?ArgRef {
         };
         for (0..ir.instructions.len) |i| Ssa.forEachOperand(ir, @fromBackingInt(@intCast(i)), Escapes{ .ir = ir, .escaped = &cg.escaped, .user = @intCast(i) });
     }
-    if (cg.escaped.isSet(@backingInt(a))) return null;
-    return .{ .addr = try cg.deferredMem(a.toRef()) };
+    return cg.escaped.isSet(alloc);
 }
 
 /// Buffers for `n` argument types and locations, reused by every call.
@@ -3228,6 +3236,7 @@ fn loadArgRegs(cg: *CodeGen, args: []const Ref, tys: []const Index, locs: []cons
         .ref => |r| {
             moves[n] = switch (ref) {
                 .reg => |x| .{ .arg = arg, .ty = ty, .lo = c_arg_regs[r], .hi = null, .src = x },
+                .spill => |m| .{ .arg = arg, .ty = ty, .lo = c_arg_regs[r], .hi = null, .src = null, .saved = m },
                 .addr => |m| .{ .arg = arg, .ty = ty, .lo = c_arg_regs[r], .hi = null, .src = null, .addr = m },
             };
             n += 1;
@@ -3577,6 +3586,12 @@ fn planCopies(cg: *CodeGen) Error!void {
         while (it.next()) |e| {
             const v = e.value_ptr.*;
             if (v == no_copy or tags[v] != .arg or cg.autoClass(datas[v].arg.ty) != .memory) continue;
+            // An escaping parameter address may be used to wipe the local
+            // copy through @constCast. Never wipe the caller's storage.
+            if (try cg.allocEscapes(e.key_ptr.*)) {
+                e.value_ptr.* = no_copy;
+                continue;
+            }
             try cg.ref_alias.put(gpa, e.key_ptr.*, {});
         }
     }
@@ -7820,6 +7835,10 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
                     const slot: Mem = .at(.rsp, @intCast(l.ref_stack));
                     switch (ref.*) {
                         .reg => |r| try cg.e.mov(.qword, .{ .mem = slot }, .{ .reg = r }),
+                        .spill => |m| {
+                            try cg.e.mov(.qword, .{ .reg = .rax }, .{ .mem = m });
+                            try cg.e.mov(.qword, .{ .mem = slot }, .{ .reg = .rax });
+                        },
                         .addr => |m| {
                             try cg.e.lea(.qword, .rax, m);
                             try cg.e.mov(.qword, .{ .mem = slot }, .{ .reg = .rax });
