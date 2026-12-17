@@ -24,6 +24,7 @@ test "mixed extrema agree with ordered integers and native Zig on every byte pai
     const page = try mapLeaf(job);
     defer std.posix.munmap(page);
     const run: *const fn (i8, u8) callconv(.c) i32 = @ptrCast(page.ptr);
+    const replay = try job.input.prepareReplay();
     for (0..256) |a| for (0..256) |b| {
         const x: i8 = @bitCast(@as(u8, @intCast(a)));
         const y: u8 = @intCast(b);
@@ -32,7 +33,7 @@ test "mixed extrema agree with ordered integers and native Zig on every byte pai
         const expected = lower * 65536 + upper * 256 + if (y < 7) y else @as(i32, 7);
         const native = @as(i32, @min(x, y)) * 65536 + @as(i32, @max(y, x)) * 256 + @min(@max(y, x), @as(u32, 7), y);
         try testing.expectEqual(expected, native);
-        try testing.expectEqual(@as(u32, @bitCast(expected)), try job.input.execute(&.{ a, b }, &.{}, scratch, 32));
+        try testing.expectEqual(@as(u32, @bitCast(expected)), try replay.execute(&.{ a, b }, &.{}, scratch, 32));
         try testing.expectEqual(expected, run(x, y));
     };
 }

@@ -57,8 +57,9 @@ test "checked signed counts and unsigned shifts preserve the left operand's rang
     defer arena.deinit();
     const job = (try s.next(arena.allocator())).?;
     const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const replay = try job.input.prepareReplay();
     for (0..256) |x| for (0..256) |n| {
-        const result = job.input.execute(&.{ x, n }, &.{}, scratch, 1);
+        const result = replay.execute(&.{ x, n }, &.{}, scratch, 1);
         if (n < 8) {
             const expected = ((x << @intCast(n)) & 255) | (x >> @intCast(7 - n));
             try testing.expectEqual(expected, try result);

@@ -519,9 +519,23 @@ pub const Function = struct {
 
     /// Scalar replay has no storage or data bindings.
     pub fn execute(f: Function, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize) !u64 {
-        var mem = memory.Memory.init(&.{});
-        return f.executeMemory(parameters, calls, scratch, fuel, &mem, &.{});
+        return (try f.prepareReplay()).execute(parameters, calls, scratch, fuel);
     }
+
+    /// Borrows the function and its slices. Keep them unchanged until the last replay.
+    pub fn prepareReplay(f: Function) !Replay {
+        try f.validate();
+        return .{ .body = f };
+    }
+
+    pub const Replay = struct {
+        body: Function,
+
+        pub fn execute(r: Replay, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize) !u64 {
+            var mem = memory.Memory.init(&.{});
+            return r.body.replay(parameters, calls, scratch, fuel, &mem, &.{});
+        }
+    };
 
     /// Replay every reached definition, even unused ones, until a trap or return.
     /// Supply one scratch slot per definition, disjoint from the inputs.
@@ -529,6 +543,10 @@ pub const Function = struct {
     /// Charge one unit of fuel before running each reached block.
     pub fn executeMemory(f: Function, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize, mem: *memory.Memory, data: []const u64) !u64 {
         try f.validate();
+        return f.replay(parameters, calls, scratch, fuel, mem, data);
+    }
+
+    fn replay(f: Function, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize, mem: *memory.Memory, data: []const u64) !u64 {
         if (scratch.len < f.values.len) return error.NoSpaceLeft;
         try f.checkArity(parameters.len);
         f.clearAllocations(scratch);
