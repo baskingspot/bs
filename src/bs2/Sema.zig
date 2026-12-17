@@ -342,6 +342,16 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 count += 1;
                 continue;
             },
+            .set_eval_branch_quota => {
+                // A directive inside an interpreted function must execute
+                // at the call, never while constructing its graph.
+                if (s.evaluation.depth != 0 or store != null or count >= statements.len) return unsupported;
+                const data = p.data(inst).un_node;
+                if (data.src_node.toAbsolute(s.baseline) != statements[count]) return unsupported;
+                s.evaluation.raiseQuota(std.math.cast(u32, try p.integer(data.operand)) orelse return error.OutOfRange);
+                count += 1;
+                continue;
+            },
             .store_node, .store_to_inferred_ptr => {
                 if (store != null or count >= statements.len) return unsupported;
                 const stmt = statements[count];
@@ -569,6 +579,7 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
 fn evaluate(s: *Sema, call: Inst.Index, node: Ast.Node.Index) !Comptime.Value {
     return s.evaluation.evaluate(s, call) catch |err| {
         if (s.diagnostic == null and s.reason == null) switch (err) {
+            error.BranchQuotaExceeded => s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.quota }),
             error.RuntimeArgument, error.ComptimeExtern, error.Overflow, error.DivisionByZero, error.ReachedUnreachable, error.OutOfBounds, error.OutOfRange, error.DepthExceeded, error.BudgetExceeded, error.Exhausted, error.NoSpaceLeft => s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .comptime_failure = err }),
             else => {},
         };
@@ -951,7 +962,7 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
     const back = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
     for (carried) |current| try s.arguments.append(s.arena, current.*);
     const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = @intCast(carried.len) } } });
+    try s.blocks.append(s.arena, .{ .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = @intCast(carried.len), .exits = exits } } });
     return back;
 }
 

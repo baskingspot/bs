@@ -20,6 +20,14 @@ pub const Value = struct { ty: Program.Result, bits: u64 };
 gpa: Allocator,
 depth: usize = 0,
 remaining: usize = 1024,
+quota: u32 = 1000,
+branches_left: u32 = 1000,
+
+pub fn raiseQuota(ctx: *Comptime, requested: u32) void {
+    if (requested <= ctx.quota) return;
+    ctx.branches_left += requested - ctx.quota;
+    ctx.quota = requested;
+}
 
 pub fn evaluate(ctx: *Comptime, parent: *Sema, call: Inst.Index) anyerror!Value {
     // Nested explicit expressions recurse through Sema. Ordinary recursion
@@ -51,9 +59,10 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, call: Inst.Index) anyerror!Value 
         try graph.add(&sema, body);
     }
     const program: ir.Program = .{ .functions = graph.defs.items };
-    var frames: [128]ir.Frame = undefined;
+    // Forward-only call edges cannot nest deeper than the definition count.
+    const frames = try a.alloc(ir.Frame, if (graph.has_back_edge) 1024 else graph.defs.items.len);
     const scratch = try a.alloc(u64, @min(65536, frames.len * graph.largest));
-    const bits = try program.execute(0, &.{}, &frames, scratch, 8192, &graph.mem);
+    const bits = try program.execute(0, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);
     try parent.evaluations.append(parent.arena, .{
         .order = parent.next_order,
         .reached = try parent.arena.dupe(usize, graph.reached.items),
@@ -69,6 +78,7 @@ const Graph = struct {
     work: std.array_hash_map.String(Files.Decl) = .empty,
     defs: std.ArrayList(ir.Program.Definition) = .empty,
     largest: usize = 0,
+    has_back_edge: bool = false,
     mem: memory.Memory = .init(&.{}),
     targets: std.ArrayList([]const usize) = .empty,
     reached: std.ArrayList(usize) = .empty,
@@ -92,6 +102,7 @@ const Graph = struct {
                 if (decl.decl.linkage == .@"extern") return error.ComptimeExtern;
                 const slot = try g.work.getOrPut(a, decl.symbol);
                 if (!slot.found_existing) slot.value_ptr.* = decl;
+                if (slot.index + 1 <= g.defs.items.len) g.has_back_edge = true;
                 try calls.append(a, .{ .site = @intCast(i), .function = @intCast(slot.index + 1) });
             } else {
                 std.debug.assert(v.kind.data == cursor);

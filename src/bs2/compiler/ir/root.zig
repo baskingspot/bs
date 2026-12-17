@@ -250,7 +250,13 @@ pub const Branch = struct {
 };
 
 /// Supply the header's leading loop parameters in parallel, in definition order.
-pub const LoopTransfer = struct { target: Ref, start: Ref, len: u8 };
+pub const LoopTransfer = struct {
+    target: Ref,
+    start: Ref,
+    len: u8,
+    /// A break returns through the header without executing a Zig repeat.
+    exits: bool = false,
+};
 
 /// Definitions run from the previous end (or zero) up to but excluding end.
 pub const Block = struct {
@@ -523,7 +529,7 @@ pub const Function = struct {
         try f.checkArity(parameters.len);
         f.clearAllocations(scratch);
         var frame: Frame = .{ .function = 0 };
-        var budget = fuel;
+        var budget: Budget = .{ .blocks = fuel };
         var remaining = calls;
         while (true) {
             if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data)) |result| {
@@ -558,15 +564,15 @@ pub const Function = struct {
     }
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
-    fn runUntilCall(f: Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *usize, mem: *memory.Memory, data: []const u64) !?u64 {
+    fn runUntilCall(f: Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64) !?u64 {
         var index = frame.block;
         // Merges and loop parameters always precede the first possible call.
         var incoming: [max_loop_values]u64 = undefined;
         while (true) {
             const block = f.blocks[index];
             const first = frame.next orelse blk: {
-                if (budget.* == 0) return error.BudgetExceeded;
-                budget.* -= 1;
+                if (budget.blocks == 0) return error.BudgetExceeded;
+                budget.blocks -= 1;
                 break :blk f.start(index);
             };
             frame.next = null;
@@ -589,6 +595,7 @@ pub const Function = struct {
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .call => {
+                        try budget.chargeBranch();
                         frame.* = .{ .function = frame.function, .block = index, .next = @intCast(i + 1) };
                         return null;
                     },
@@ -631,12 +638,26 @@ pub const Function = struct {
                     index = j.target;
                 },
                 .enter, .repeat => |j| {
+                    if (block.exit == .repeat and !j.exits) try budget.chargeBranch();
                     // Snapshot all sources before the header overwrites any of them.
                     for (f.arguments[j.start..][0..j.len], 0..) |ref, slot| incoming[slot] = scratch[ref];
                     index = j.target;
                 },
             }
         }
+    }
+};
+
+pub const Budget = struct {
+    blocks: usize,
+    /// Entry is free. Only executed calls and source repeats count against
+    /// this quota, shared across frames and evaluations in one declaration.
+    branches_left: ?*u32 = null,
+
+    fn chargeBranch(b: Budget) !void {
+        const left = b.branches_left orelse return;
+        if (left.* == 0) return error.BranchQuotaExceeded;
+        left.* -= 1;
     }
 };
 
@@ -693,7 +714,7 @@ pub const Program = struct {
     /// including entry needs one frame and one scratch word per definition.
     /// Charge each block entry once across all calls. Validate before effects;
     /// thereafter stores and allocations survive return or failure until reset.
-    pub fn execute(p: Program, entry: Ref, parameters: []const u64, frames: []Frame, scratch: []u64, fuel: usize, mem: *memory.Memory) !u64 {
+    pub fn execute(p: Program, entry: Ref, parameters: []const u64, frames: []Frame, scratch: []u64, limit: Budget, mem: *memory.Memory) !u64 {
         if (entry >= p.functions.len) return error.InvalidRef;
         try p.validate();
         const root = p.functions[entry].body;
@@ -704,7 +725,7 @@ pub const Program = struct {
         root.clearAllocations(scratch);
         var depth: usize = 1;
         var base: usize = 0;
-        var budget = fuel;
+        var budget = limit;
         while (true) {
             const frame = &frames[depth - 1];
             const def = p.functions[frame.function];
@@ -789,11 +810,62 @@ test "direct calls match a triangular sum at exact stack and block limits" {
         const scratch = words[0 .. 6 * (n + 1)];
         const fuel = 3 * n + 2;
         const expected = 0 -% @as(u8, @truncate(n * (n + 1) / 2));
-        try testing.expectEqual(expected, try p.execute(1, &args, frames, scratch, fuel, &mem));
-        try testing.expectError(error.BudgetExceeded, p.execute(1, &args, frames, scratch, fuel - 1, &mem));
-        try testing.expectError(error.DepthExceeded, p.execute(1, &args, frames[0..n], scratch, fuel, &mem));
-        try testing.expectError(error.NoSpaceLeft, p.execute(1, &args, frames, scratch[0 .. scratch.len - 1], fuel, &mem));
+        // One recursive call and one subtraction call per nonzero argument.
+        var left: u32 = @intCast(2 * n);
+        try testing.expectEqual(expected, try p.execute(1, &args, frames, scratch, .{ .blocks = fuel, .branches_left = &left }, &mem));
+        try testing.expectEqual(0, left);
+        try testing.expectError(error.BudgetExceeded, p.execute(1, &args, frames, scratch, .{ .blocks = fuel - 1 }, &mem));
+        try testing.expectError(error.DepthExceeded, p.execute(1, &args, frames[0..n], scratch, .{ .blocks = fuel }, &mem));
+        try testing.expectError(error.NoSpaceLeft, p.execute(1, &args, frames, scratch[0 .. scratch.len - 1], .{ .blocks = fuel }, &mem));
     }
+}
+
+test "identical calls each charge the call and its repeats, independently of block fuel" {
+    const twice: Function = .{
+        .values = &.{
+            .{ .width = .word, .kind = .{ .parameter = 0 } },
+            .{ .width = .word, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+            .{ .width = .word, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        },
+        .arguments = &.{0},
+        .blocks = &.{returns(3, 2)},
+        .result = .word,
+    };
+    const countdown: Function = .{
+        .values = &.{
+            .{ .width = .word, .kind = .{ .parameter = 0 } },
+            .{ .width = .word, .kind = .{ .constant = 1 } },
+            .{ .width = .word, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+            .{ .width = .word, .kind = .{ .binary = .{ .op = .sub, .lhs = 2, .rhs = 1 } } },
+        },
+        .arguments = &.{ 0, 3 },
+        .blocks = &.{
+            .{ .end = 2, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 1 } } },
+            .{ .end = 3, .exit = .{ .branch = .{ .lhs = 2, .op = .gte, .rhs = 1, .yes = 2, .no = 3 } } },
+            .{ .end = 4, .exit = .{ .repeat = .{ .target = 1, .start = 1, .len = 1 } } },
+            returns(4, 2),
+        },
+        .result = .word,
+    };
+    const p: Program = .{ .functions = &.{
+        .{ .body = twice, .calls = &.{ .{ .site = 1, .function = 1 }, .{ .site = 2, .function = 1 } } },
+        .{ .body = countdown },
+    } };
+    var mem = memory.Memory.init(&.{});
+    var stack: [2]Frame = undefined;
+    var words: [7]u64 = undefined;
+    var left: u32 = 1000;
+    const limit: Budget = .{ .blocks = 2007, .branches_left = &left };
+    try testing.expectEqual(0, try p.execute(0, &.{499}, &stack, &words, limit, &mem));
+    try testing.expectEqual(0, left);
+    try testing.expectEqual(0, try p.execute(1, &.{0}, &stack, &words, limit, &mem));
+    try testing.expectError(error.BranchQuotaExceeded, p.execute(0, &.{0}, &stack, &words, limit, &mem));
+    left = 1000;
+    try testing.expectError(error.BranchQuotaExceeded, p.execute(0, &.{500}, &stack, &words, limit, &mem));
+    try testing.expectEqual(0, left);
+    left = 1000;
+    try testing.expectError(error.BudgetExceeded, p.execute(1, &.{1}, &stack, &words, .{ .blocks = 3, .branches_left = &left }, &mem));
+    try testing.expectEqual(999, left);
 }
 
 test "direct calls bind by site across skipped arms and propagate unused traps" {
@@ -823,10 +895,10 @@ test "direct calls bind by site across skipped arms and propagate unused traps" 
     var mem = memory.Memory.init(&.{});
     var stack: [2]Frame = undefined;
     var words: [5]u64 = undefined;
-    try testing.expectEqual(17, try p.execute(0, &.{17}, &stack, &words, 3, &mem));
-    try testing.expectError(error.ReachedUnreachable, p.execute(0, &.{0}, &stack, &words, 3, &mem));
+    try testing.expectEqual(17, try p.execute(0, &.{17}, &stack, &words, .{ .blocks = 3 }, &mem));
+    try testing.expectError(error.ReachedUnreachable, p.execute(0, &.{0}, &stack, &words, .{ .blocks = 3 }, &mem));
     param[0].width = .word;
-    try testing.expectError(error.WidthMismatch, p.execute(0, &.{17}, &stack, &words, 3, &mem));
+    try testing.expectError(error.WidthMismatch, p.execute(0, &.{17}, &stack, &words, .{ .blocks = 3 }, &mem));
 }
 
 test "direct calls share effects and allocate fresh objects on frame reuse" {
@@ -862,19 +934,19 @@ test "direct calls share effects and allocate fresh objects on frame reuse" {
     var stack: [2]Frame = undefined;
     var words: [9]u64 = undefined;
     targets[1].function = 2;
-    try testing.expectError(error.InvalidRef, p.execute(0, &.{}, &stack, &words, 3, &mem));
+    try testing.expectError(error.InvalidRef, p.execute(0, &.{}, &stack, &words, .{ .blocks = 3 }, &mem));
     targets[1] = targets[0];
-    try testing.expectError(error.CallMismatch, p.execute(0, &.{}, &stack, &words, 3, &mem));
+    try testing.expectError(error.CallMismatch, p.execute(0, &.{}, &stack, &words, .{ .blocks = 3 }, &mem));
     targets[1].site = 2;
     defs[1].body = .{ .values = write.values, .arguments = &.{}, .blocks = &.{returns(5, 3)}, .result = .byte };
-    try testing.expectError(error.WidthMismatch, p.execute(0, &.{}, &stack, &words, 3, &mem));
+    try testing.expectError(error.WidthMismatch, p.execute(0, &.{}, &stack, &words, .{ .blocks = 3 }, &mem));
     try testing.expectEqual(1, mem.used);
     defs[1].body = write;
-    try testing.expectEqual('x', try p.execute(0, &.{}, &stack, &words, 3, &mem));
+    try testing.expectEqual('x', try p.execute(0, &.{}, &stack, &words, .{ .blocks = 3 }, &mem));
     try testing.expectEqualSlices(u64, &.{ 2, 3, 4 }, words[0..3]);
     mem.reset();
     defs[1].data = &.{try mem.input("y", 1)};
-    try testing.expectError(error.BudgetExceeded, p.execute(0, &.{}, &stack, &words, 2, &mem));
+    try testing.expectError(error.BudgetExceeded, p.execute(0, &.{}, &stack, &words, .{ .blocks = 2 }, &mem));
     try testing.expectEqual('y', try mem.load(6, 1));
     try testing.expectError(error.OutOfBounds, mem.load(2, 1));
 }

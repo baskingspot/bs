@@ -27,6 +27,7 @@ pub const Reason = union(enum) {
     constant_depth,
     comptime_failure: anyerror,
     comptime_error,
+    branch_quota: u32,
     unsupported_test,
 
     pub const Integer = struct { bits: u16, signed: bool };
@@ -84,6 +85,7 @@ pub const Diagnostic = struct {
             .constant_depth => try w.writeAll("root constant chain exceeds 64 declarations or contains a cycle\n"),
             .comptime_failure => |err| try w.print("unable to evaluate comptime expression: {s}\n", .{@errorName(err)}),
             .comptime_error => try w.writeAll("comptime try propagated an error\n"),
+            .branch_quota => |quota| try w.print("evaluation exceeded {d} backwards branches\n", .{quota}),
             .unsupported_test => try w.writeAll("unsupported test body: expected an empty body, a return, or a comparison guarding an error return\n"),
         }
     }

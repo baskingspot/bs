@@ -90,17 +90,41 @@ test "comptime refuses runtime captures and bounds recursive work" {
     defer s.deinit();
     try testing.expectError(error.RuntimeArgument, s.begin(id ++
         "export fn start() u8 { const x = id(42); const y = comptime id(x); return y; }", "start"));
-    try testing.expectError(error.DepthExceeded, s.begin(
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(
         \\fn spin() u8 { return spin(); }
         \\export fn start() u8 { const n = comptime spin(); return n; }
     , "start"));
-    try testing.expectError(error.BudgetExceeded, s.begin(
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(
         \\fn spin(n: u8) u8 { var i: u8 = 0; while (i < n) { i +%= 2; } return i; }
         \\export fn start() u8 { const n = comptime spin(255); return n; }
     , "start"));
     try s.begin(id ++ "export fn start() u8 { const x = comptime id(42); return x; }", "start");
     s.cancel();
     try testing.expectEqual(null, s.committed);
+}
+
+test "a declaration shares the backwards branch quota and can only raise it" {
+    const prefix =
+        \\fn count(n: u16) u16 {
+        \\    var i: u16 = 0;
+        \\    while (i < n) : (i += 1) { if (i == 999) break; }
+        \\    return i;
+        \\}
+        \\export fn start() u16 {
+        \\    const a = comptime count(1001);
+        \\
+    ;
+    const suffix = "const b = comptime count(0); return a + b; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // The first call and 999 repeats exhaust the default quota. The
+    // synthetic edge that implements break is not a source-level repeat.
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ suffix, "start"));
+    try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
+    try testing.expectEqual(8, s.diagnostic.?.location.line);
+    try s.begin(prefix ++ "@setEvalBranchQuota(1001); @setEvalBranchQuota(1);" ++ suffix, "start");
+    s.cancel();
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ suffix, "start"));
 }
 
 test "each comptime call owns its storage and only the folded scalar survives" {
