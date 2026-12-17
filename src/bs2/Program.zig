@@ -18,12 +18,14 @@ const LineIndex = @import("source").LineIndex;
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
+pub const Decl = Inst.Declaration.Unwrapped;
+
 const Program = @This();
 
 tree: Ast,
 lines: LineIndex,
 zir: Zir,
-decls: std.array_hash_map.String(Inst.Declaration.Unwrapped),
+decls: std.array_hash_map.String(Decl),
 records: std.array_hash_map.String(*const Record),
 imports: []const []const u8,
 
@@ -101,7 +103,7 @@ pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:
     return p;
 }
 
-fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Inst.Declaration.Unwrapped) !?Inst.Index {
+fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst.Index {
     const slot = try p.decls.getOrPut(arena, name);
     if (slot.found_existing) return error.DuplicateName;
     slot.value_ptr.* = decl;
@@ -277,7 +279,7 @@ pub const Array = struct {
     operands: []const Inst.Ref,
 };
 
-pub fn constantArray(p: *const Program, decl: Inst.Declaration.Unwrapped) !?Array {
+pub fn constantArray(p: *const Program, decl: Decl) !?Array {
     if (decl.kind != .@"const") return null;
     const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
     switch (p.tag(i)) {
@@ -360,7 +362,7 @@ pub const Signature = struct {
 };
 
 // AstGen puts an extern prototype in a type block rather than a value body.
-fn externPrototype(p: *const Program, decl: Inst.Declaration.Unwrapped) !Inst.Index {
+fn externPrototype(p: *const Program, decl: Decl) !Inst.Index {
     var buf: [1]Ast.Node.Index = undefined;
     const proto = p.tree.fullFnProto(&buf, decl.src_node).?;
     if (proto.ast.callconv_expr.unwrap()) |cc| {
@@ -373,8 +375,7 @@ fn externPrototype(p: *const Program, decl: Inst.Declaration.Unwrapped) !Inst.In
     return i;
 }
 
-pub fn function(p: *const Program, name: []const u8) !struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index } {
-    const decl = p.decls.get(name) orelse return error.UnknownFunction;
+pub fn function(p: *const Program, decl: Decl) !struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index } {
     const external = decl.linkage == .@"extern";
     const i = if (external) try p.externPrototype(decl) else blk: {
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
@@ -429,13 +430,13 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
     return .{ .body = info.body, .params = params, .signature = sig };
 }
 
-pub fn member(p: *const Program, owner: []const u8, name: []const u8) !?Inst.Declaration.Unwrapped {
+pub fn member(p: *const Program, owner: []const u8, name: []const u8) !?Decl {
     const ns = p.decls.get(owner) orelse return error.UnknownNamespace;
     const i = (try p.result(ns.value_body orelse return error.ExpectedNamespace)).toIndex() orelse return error.ExpectedNamespace;
     if (p.tag(i) != .extended or p.data(i).extended.opcode != .struct_decl) return error.ExpectedNamespace;
     const container = p.zir.getStructDecl(i);
     if (container.field_names.len != 0) return error.UnsupportedDeclaration;
-    var found: ?Inst.Declaration.Unwrapped = null;
+    var found: ?Decl = null;
     for (container.decls) |idx| {
         const decl = p.zir.getDeclaration(idx);
         if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedDeclaration;
@@ -529,7 +530,7 @@ pub const Read = struct {
     }
 };
 
-pub fn constantValue(p: *const Program, decl: Inst.Declaration.Unwrapped) !Constant {
+pub fn constantValue(p: *const Program, decl: Decl) !Constant {
     const n = try p.integer(try p.result(decl.value_body orelse return error.UnsupportedExpression));
     const ty = if (decl.type_body) |body| try intType(try p.result(body)) else null;
     if (ty) |t| if (!t.fits(n)) return error.OutOfRange;

@@ -31,6 +31,10 @@ pub const File = struct {
     imports: std.array_hash_map.String([]const u8),
     symbols: []const []const u8,
 
+    pub fn declaration(file: *const File, index: usize) Decl {
+        return .{ .file = file, .decl = file.program.decls.values()[index], .symbol = file.symbols[index] };
+    }
+
     fn parse(gpa: Allocator, path: []const u8, source: [:0]const u8, failure: *?Diagnostic) !*File {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
@@ -64,25 +68,35 @@ pub const File = struct {
 
 pub const Decl = struct {
     file: *const File,
-    index: usize,
+    decl: Program.Decl,
+    symbol: []const u8,
+    enclosing: ?[]const u8 = null,
+};
 
-    pub fn symbol(d: Decl) []const u8 {
-        return d.file.symbols[d.index];
-    }
+/// The failing segment belongs to the call or an alias initializer. Count
+/// fields to its right in that expression, before any alias expansion.
+pub const Origin = struct {
+    alias: ?Alias = null,
+    trailing: usize = 0,
 
-    pub fn isExtern(d: Decl) bool {
-        return d.file.program.decls.values()[d.index].linkage == .@"extern";
+    const Alias = struct { file: *const File, index: usize };
+
+    fn path(alias: ?Alias, fields: []Origin) Origin {
+        for (fields, 0..) |*field, i| field.* = .{ .alias = alias, .trailing = fields.len - i - 1 };
+        return .{ .alias = alias, .trailing = fields.len };
     }
 };
 
 /// Re-resolve the original name on every revision. The guide to the next
 /// namespace is its current alias initializer, not the previous callee.
-pub fn bind(files: *Files, scratch: Allocator, caller: *const File, call: names.Path, reached: *std.ArrayList(usize)) !Decl {
+pub fn bind(files: *Files, scratch: Allocator, caller: *const File, call: names.Path, reached: *std.ArrayList(usize), origin: *Origin) !Decl {
     var file = caller;
     var start = call.start;
     var fields: [names.max_fields][]const u8 = undefined;
     var rest = fields.len - call.fields.len;
     @memcpy(fields[rest..], call.fields);
+    var origins: [names.max_fields]Origin = undefined;
+    origin.* = Origin.path(null, origins[rest..]);
     var public = false;
     for (0..64) |_| switch (start) {
         .import => |literal| {
@@ -97,6 +111,7 @@ pub fn bind(files: *Files, scratch: Allocator, caller: *const File, call: names.
             file = imported;
             if (rest == fields.len) return error.ExpectedFunction;
             start = .{ .decl = fields[rest] };
+            origin.* = origins[rest];
             rest += 1;
         },
         .decl => |name| {
@@ -105,12 +120,16 @@ pub fn bind(files: *Files, scratch: Allocator, caller: *const File, call: names.
             const decl = p.decls.values()[index];
             if (public and !decl.is_pub) return error.PrivateFunction;
             public = false;
-            if (rest == fields.len and (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl)) return .{ .file = file, .index = index };
+            if (rest == fields.len and (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl)) return file.declaration(index);
             if (decl.kind != .@"const" or decl.type_body != null) return error.ExpectedNamespace;
             const body = decl.value_body orelse return error.ExpectedNamespace;
             const alias = names.read(&p.zir, try p.result(body), null, fields[0..rest]) catch return error.ExpectedNamespace;
             start = alias.start;
+            // Calling a file alias as a function fails at the alias use,
+            // not at the @import that successfully initialized it.
+            if (start == .import and alias.fields.len == 0) continue;
             rest -= alias.fields.len;
+            origin.* = Origin.path(.{ .file = file, .index = index }, origins[rest..][0..alias.fields.len]);
         },
     };
     return error.NameTooDeep;

@@ -102,7 +102,7 @@ const Snapshot = struct {
                 if (decl.linkage != .@"export") continue;
                 if (q.work.contains(name)) return error.DuplicateSymbol;
                 if (q.seen.len != 0) try q.roots.append(q.scratch, q.work.count());
-                try q.work.put(q.scratch, name, .{ .function = .{ .file = file, .index = index } });
+                try q.work.put(q.scratch, name, .{ .function = file.declaration(index) });
             }
         }
 
@@ -114,7 +114,7 @@ const Snapshot = struct {
             const a = s.arena.allocator();
             const tests = try runner.discoverFile(a, &file.program.zir, index, file.path, filters);
             for (tests) |t| {
-                const symbol = try a.print(":test:{d}", .{q.symbols.items.len});
+                const symbol = try a.print(":test:{s}:{s}", .{ file.path, t.name });
                 try q.symbols.append(a, symbol);
                 try q.roots.append(q.scratch, q.work.count());
                 try q.work.put(q.scratch, symbol, .{ .test_root = t });
@@ -148,7 +148,7 @@ const Snapshot = struct {
             for (s.files.by_path.values()) |file| try queue.exports(file);
             if (s.entry) |name| {
                 const entry = queue.work.get(name) orelse return error.MissingEntry;
-                const signature = (try entry.function.file.program.function(name)).signature;
+                const signature = (try entry.function.file.program.function(entry.function.decl)).signature;
                 if (signature.count != 0 or signature.result != .scalar or signature.result.scalar == .boolean) return error.UnsupportedEntry;
             }
         }
@@ -164,13 +164,15 @@ const Snapshot = struct {
             const work = queue.work.values()[i];
             const file = if (work == .function) work.function.file else s.files.by_path.values()[work.test_root.file_index];
             const p = &file.program;
-            const decl = switch (work) {
-                .function => |f| p.decls.values()[f.index],
-                .test_root => |t| p.zir.getDeclaration(t.decl),
+            const caller: Files.Decl = switch (work) {
+                .function => |f| f,
+                .test_root => |t| .{ .file = file, .decl = p.zir.getDeclaration(t.decl), .symbol = key },
             };
-            const source = p.tree.getNodeSource(decl.src_node);
+            const decl = caller.decl;
+            // AstGen can fold a captured constant directly into a local body.
+            const source = caller.enclosing orelse p.tree.getNodeSource(decl.src_node);
             const old = if (session.committed) |prev| prev.units.get(key) else null;
-            var sema = Sema.init(scratch, &s.files, file);
+            var sema = Sema.init(scratch, a, &s.files, caller);
             const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings);
             var state: Scheduler.State = undefined;
             var line: u32 = undefined;
@@ -181,7 +183,7 @@ const Snapshot = struct {
                 s.reused += 1;
             } else {
                 const lowered = (switch (work) {
-                    .function => |f| sema.analyze(p.decls.keys()[f.index]),
+                    .function => sema.analyze(),
                     .test_root => sema.analyzeTest(decl),
                 }) catch |err| {
                     if (err == error.MissingFile) {
@@ -191,9 +193,10 @@ const Snapshot = struct {
                         return s.files.missing.?;
                     }
                     if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
-                    if (sema.reason) |reason| {
-                        const path = try session.gpa.dupe(u8, file.path);
-                        session.diagnostic = .{ .file = path, .location = sema.location, .reason = reason };
+                    if (sema.lookup) |d| {
+                        try session.saveDiagnostic(d);
+                    } else if (sema.reason) |reason| {
+                        try session.saveDiagnostic(.{ .file = file.path, .location = sema.location, .reason = reason });
                     }
                     return err;
                 };
@@ -212,7 +215,7 @@ const Snapshot = struct {
             for (sema.bindings.items, relocations, 0..) |binding, *relocation, index| {
                 bindings[index] = binding.dependency;
                 bindings[index].target = try binding.dependency.target.clone(a);
-                const symbol = binding.decl.symbol();
+                const symbol = binding.decl.symbol;
                 relocation.* = .{
                     .target = symbol,
                     .kind = if (binding.dependency.kind == .call) .call else .data,
@@ -220,7 +223,7 @@ const Snapshot = struct {
                 };
                 switch (binding.dependency.kind) {
                     .call => {
-                        if (binding.decl.isExtern()) continue;
+                        if (binding.decl.decl.linkage == .@"extern") continue;
                         const slot = try queue.work.getOrPut(queue.scratch, symbol);
                         if (!slot.found_existing) {
                             slot.value_ptr.* = .{ .function = binding.decl };
@@ -371,10 +374,19 @@ pub fn cancel(s: *Session) void {
     s.rollback();
 }
 
+fn saveDiagnostic(s: *Session, borrowed: Diagnostic) !void {
+    var d = borrowed;
+    d.file = try s.gpa.dupe(u8, borrowed.file);
+    errdefer s.gpa.free(d.file);
+    if (d.reason == .lookup) d.reason.lookup.name = try s.gpa.dupe(u8, borrowed.reason.lookup.name);
+    s.diagnostic = d;
+}
+
 fn clearDiagnostic(s: *Session) void {
     const d = s.diagnostic orelse return;
     s.gpa.free(d.file);
     switch (d.reason) {
+        .lookup => |r| s.gpa.free(r.name),
         .syntax, .lowering => |message| s.gpa.free(message),
         else => {},
     }
@@ -498,6 +510,7 @@ test {
     _ = @import("bit_count_tests.zig");
     _ = @import("error_tests.zig");
     _ = @import("import_tests.zig");
+    _ = @import("local_namespace_tests.zig");
     _ = @import("numeric_tests.zig");
     _ = @import("revision_tests.zig");
     _ = @import("shift_tests.zig");

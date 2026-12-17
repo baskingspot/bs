@@ -1007,6 +1007,7 @@ test "allocation failure cannot publish a partial frontend diagnostic" {
     try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "pub fn leaf(", error.Syntax });
     try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "test missing {}", error.Lowering });
     try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "export fn leaf() u8 { return 256; }", error.OutOfRange });
+    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "const bad = 1; export fn leaf() u8 { return bad.pick(); }", error.ExpectedNamespace });
 }
 
 test "an import edit reparses one file and validates the cached caller" {

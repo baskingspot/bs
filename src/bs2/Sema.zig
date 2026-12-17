@@ -5,6 +5,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
+const Diagnostic = @import("diagnostic").Diagnostic;
+const LookupError = @import("diagnostic").LookupError;
 const Reason = @import("diagnostic").Reason;
 const error_flow = @import("error_flow");
 const frontend = @import("frontend");
@@ -12,6 +14,7 @@ const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
 const ir = @import("ir");
 const iteration = @import("iteration");
+const namespace = @import("local_namespace");
 const names = @import("names");
 const Location = @import("source").Location;
 const subscript = @import("subscript");
@@ -47,12 +50,16 @@ const Local = union(enum) {
 };
 pub const Dependency = struct {
     target: names.Path,
+    local: ?usize = null,
     order: u32,
     kind: union(enum) { call: Program.Signature, data: Program.Array },
 };
 const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: []const usize = &.{} };
 
 arena: Allocator,
+symbols: Allocator,
+caller: Files.Decl,
+namespaces: std.ArrayList(namespace.Namespace) = .empty,
 files: *Files,
 file: *const Files.File,
 values: std.ArrayList(ir.Value),
@@ -65,17 +72,52 @@ locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
 variables: std.AutoHashMapUnmanaged(Inst.Ref, Typed),
 location: Location,
 reason: ?Reason,
+baseline: Ast.Node.Index = undefined,
+lookup: ?Diagnostic = null,
 
-pub fn init(arena: Allocator, files: *Files, file: *const Files.File) Sema {
-    return .{ .arena = arena, .files = files, .file = file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .variables = .empty, .location = undefined, .reason = null };
+pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.Decl) Sema {
+    return .{ .arena = arena, .symbols = symbols, .caller = caller, .files = files, .file = caller.file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .variables = .empty, .location = undefined, .reason = null };
 }
 
-fn bind(s: *Sema, target: names.Path, order: u32) !Binding {
+// Replay is gated by equality of the whole enclosing source. Keep a binding
+// ordinal within that source, never a file-relative ZIR index. An alias
+// resolves to the first binding of the same struct.
+fn localOrdinal(s: *Sema, owner: Inst.Index) !usize {
+    for (s.namespaces.items, 0..) |ns, ordinal| if (ns.owner == owner) return ordinal;
+    return error.UnknownNamespace;
+}
+
+fn localMethod(s: *Sema, ordinal: usize, member: []const u8) !Files.Decl {
+    const p = &s.file.program;
+    if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
+    const ns = s.namespaces.items[ordinal];
+    if (ns.captures.len != 0) return error.UnsupportedCapture;
+    var found: ?Inst.Index = null;
+    for (ns.decls) |idx| {
+        const decl = p.zir.getDeclaration(idx);
+        if (decl.kind == .@"comptime" or decl.linkage != .normal) return error.UnsupportedDeclaration;
+        if (decl.kind != .@"const" and decl.kind != .@"var") continue;
+        const name = p.zir.nullTerminatedString(decl.name);
+        if (!std.mem.eql(u8, name, member)) continue;
+        if (found != null) return error.DuplicateName;
+        found = idx;
+    }
+    const method = namespace.method(&p.zir, found orelse return error.UnknownFunction) orelse return error.ExpectedFunction;
+    const parent = s.caller.symbol;
+    return .{
+        .file = s.file,
+        .decl = method.decl,
+        .symbol = try s.symbols.print(":local:{d}:{s}:{d}:{s}", .{ parent.len, parent, ordinal, member }),
+        .enclosing = s.caller.enclosing orelse p.tree.getNodeSource(s.caller.decl.src_node),
+    };
+}
+
+fn bind(s: *Sema, target: names.Path, local: ?usize, order: u32, origin: *Files.Origin) !Binding {
     var reached: std.ArrayList(usize) = .empty;
-    const decl = try s.files.bind(s.arena, s.file, target, &reached);
+    const decl = if (local) |ordinal| try s.localMethod(ordinal, target.start.decl) else try s.files.bind(s.arena, s.file, target, &reached, origin);
     const p = &decl.file.program;
-    const sig = (try p.function(p.decls.keys()[decl.index])).signature;
-    return .{ .dependency = .{ .target = target, .order = order, .kind = .{ .call = sig } }, .decl = decl, .reached = reached.items };
+    const sig = (try p.function(decl.decl)).signature;
+    return .{ .dependency = .{ .target = target, .local = local, .order = order, .kind = .{ .call = sig } }, .decl = decl, .reached = reached.items };
 }
 
 fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
@@ -83,7 +125,7 @@ fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
     const index = p.decls.getIndex(name) orelse return null;
     const array = try p.constantArray(p.decls.values()[index]) orelse return null;
     return .{
-        .decl = .{ .file = s.file, .index = index },
+        .decl = s.file.declaration(index),
         .dependency = .{
             .target = .{ .start = .{ .decl = p.decls.keys()[index] } },
             .order = order,
@@ -95,11 +137,19 @@ fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
 pub fn replay(s: *Sema, previous: []const Dependency) !bool {
     try s.bindings.ensureTotalCapacityPrecise(s.arena, previous.len);
     for (previous) |old| {
+        if (old.local != null and s.namespaces.items.len == 0) {
+            const p = &s.file.program;
+            const func = (try p.result(s.caller.decl.value_body.?)).toIndex().?;
+            for (p.zir.getFnInfo(func).body) |i| {
+                if (namespace.binding(&p.zir, i)) |ns| try s.namespaces.append(s.arena, ns);
+            }
+        }
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
         const binding = switch (old.kind) {
             .call => |sig| blk: {
-                const current = s.bind(old.target, old.order) catch |err| switch (err) {
+                var origin: Files.Origin = .{};
+                const current = s.bind(old.target, old.local, old.order, &origin) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => break,
                 };
@@ -116,13 +166,15 @@ pub fn replay(s: *Sema, previous: []const Dependency) !bool {
         s.bindings.appendAssumeCapacity(binding);
     } else return true;
     s.bindings.clearRetainingCapacity();
+    s.namespaces.clearRetainingCapacity();
     return false;
 }
 
-pub fn analyze(s: *Sema, name: []const u8) !ir.Function {
+pub fn analyze(s: *Sema) !ir.Function {
     const p = &s.file.program;
-    const info = try p.function(name);
-    const node = p.decls.get(name).?.src_node;
+    const info = try p.function(s.caller.decl);
+    const node = s.caller.decl.src_node;
+    s.baseline = p.tree.nodeData(node).node_and_node[0];
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
@@ -261,6 +313,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             continue;
         }
         if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const) return unsupported;
+        if (namespace.binding(&p.zir, inst)) |ns| {
+            try s.namespaces.append(s.arena, ns);
+            continue;
+        }
         try s.bindLocal(ref);
     };
     if (count != statements.len or store != null) return unsupported;
@@ -565,6 +621,7 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
 // bodies whose effects we can preserve, including the implicit void return.
 pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped) !ir.Function {
     const p = &s.file.program;
+    s.baseline = decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(decl.src_node))).?;
     const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.UnsupportedTest;
     if (p.tag(func) != .func) return error.UnsupportedTest;
@@ -735,7 +792,14 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             const value = try s.merge(lhs.runtime, yes, no, .byte);
             return s.compare(.neq, value, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
-        .has_decl => return .{ .known = try p.condition(s.arena, condition, &s.reads) },
+        .has_decl => return .{ .known = p.condition(s.arena, condition, &s.reads) catch |err| switch (err) {
+            error.UnknownNamespace, error.ExpectedNamespace => |failure| {
+                var buf: [2]Ast.Node.Index = undefined;
+                const node = p.data(cmp).pl_node.src_node.toAbsolute(s.baseline);
+                return s.lookupFailure(failure, s.file, p.tree.builtinCallParams(&buf, node).?[0], 0);
+            },
+            else => return err,
+        } },
         .cmp_eq => .eq,
         .cmp_neq => .neq,
         .cmp_lt => .lt,
@@ -898,10 +962,33 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     return Local.typed(call.ty.scalar, call.value);
 }
 
+fn lookupFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: Ast.Node.Index, trailing: usize) LookupError {
+    const p = &file.program;
+    const tree = &p.tree;
+    var node = expr;
+    var skip = trailing;
+    while (true) {
+        while (tree.nodeTag(node) == .grouped_expression) node = tree.nodeData(node).node_and_token[0];
+        if (skip == 0 or tree.nodeTag(node) != .field_access) break;
+        node = tree.nodeData(node).node_and_token[0];
+        skip -= 1;
+    }
+    const token = if (tree.nodeTag(node) == .field_access) tree.nodeData(node).node_and_token[1] else tree.nodeMainToken(node);
+    const span = tree.tokenToSpan(token);
+    s.lookup = .{
+        .file = file.path,
+        .location = p.lines.location(span.main).?,
+        .span = .{ .start = span.start, .main = span.main, .end = span.end },
+        .reason = .{ .lookup = .{ .err = err, .name = tree.tokenSlice(token) } },
+    };
+    return err;
+}
+
 fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.Result, value: ir.Ref } {
     const p = &s.file.program;
     const d = p.data(i);
     var target: names.Path = undefined;
+    var local: ?usize = null;
     var fields: [names.max_fields][]const u8 = undefined;
     var receiver: ?RecordValue = null;
     var buf: [ir.max_arguments]Inst.Ref = undefined;
@@ -912,7 +999,10 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
     } else field: {
         const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
         const member = p.zir.nullTerminatedString(call.data.field_name_start);
-        if (try s.localAt(call.data.obj_ptr, depth + 1)) |obj| {
+        if (namespace.callOwner(&p.zir, call.data.obj_ptr)) |owner| {
+            local = try s.localOrdinal(owner);
+            target = .{ .start = .{ .decl = member } };
+        } else if (try s.localAt(call.data.obj_ptr, depth + 1)) |obj| {
             if (obj != .record) return error.UnsupportedExpression;
             receiver = obj.record;
             target = .{ .start = .{ .decl = try s.arena.print("{s}:{s}", .{ obj.record.ty.name, member }) } };
@@ -922,7 +1012,21 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
     target.fields = try s.arena.dupe([]const u8, target.fields);
     // The callee's namespace is reached before its arguments, even though
     // their calls precede this one in the relocation table.
-    const binding = try s.bind(target, s.next_order);
+    var origin: Files.Origin = .{};
+    const binding = s.bind(target, local, s.next_order, &origin) catch |err| switch (err) {
+        error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| {
+            if (origin.alias) |alias| {
+                const owner = &alias.file.program;
+                const decl = owner.decls.values()[alias.index];
+                const init_node = owner.tree.fullVarDecl(decl.src_node).?.ast.init_node.unwrap().?;
+                return s.lookupFailure(failure, alias.file, init_node, origin.trailing);
+            }
+            var call_buf: [1]Ast.Node.Index = undefined;
+            const call = p.tree.fullCall(&call_buf, d.pl_node.src_node.toAbsolute(s.baseline)).?;
+            return s.lookupFailure(failure, s.file, call.ast.fn_expr, origin.trailing);
+        },
+        else => return err,
+    };
     s.next_order += 1;
     const sig = binding.dependency.kind.call;
     const skip: u8 = @intFromBool(receiver != null);
@@ -1144,7 +1248,12 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 return Operand.typed(f.ty.integer, try s.add(.{ .width = f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }));
             }
             const owner = try p.declName(field.lhs);
-            const n = try p.constantValue(try p.member(owner, name) orelse return error.MissingMember);
+            const node = d.pl_node.src_node.toAbsolute(s.baseline);
+            const member = p.member(owner, name) catch |err| switch (err) {
+                error.UnknownNamespace, error.ExpectedNamespace => |failure| return s.lookupFailure(failure, s.file, node, 1),
+                else => return err,
+            };
+            const n = try p.constantValue(member orelse return s.lookupFailure(error.MissingMember, s.file, node, 0));
             try s.reads.append(s.arena, .{ .owner = owner, .name = name, .fact = .{ .value = n } });
             if (n.ty) |ty| return Operand.typed(ty, try s.coerce(.{ .literal = n.number }, ty));
             return .{ .literal = n.number };

@@ -4,6 +4,82 @@ const gpa = testing.allocator;
 
 const Session = @import("Session.zig");
 
+test "a redirected alias diagnoses the failing segment after library demand and rollback" {
+    const root =
+        \\const lib = @import("std");
+        \\fn wrap(x: u8) u8 { return x; }
+        \\export fn answer() u8 {
+        \\    return wrap(lib.api.pick());
+        \\}
+    ;
+    const left = "pub const api = @import(\"a.zig\");";
+    const right = "pub const api = @import(\"b.zig\");";
+    const good = "pub fn pick() u8 { return 7; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const initial = try s.compileFiles(&.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = left },
+        .{ .path = "std:a.zig", .bytes = good },
+    }, "answer");
+    defer gpa.free(initial);
+    for ([_]struct { [:0]const u8, [:0]const u8, anyerror, []const u8 }{
+        .{ right, "fn pick() u8 { return 8; }", error.PrivateFunction, "root.zig:4:25: error: 'pick' is not marked 'pub'\n" },
+        .{ right, "", error.UnknownFunction, "root.zig:4:25: error: unknown function 'pick'\n" },
+        .{ "", "", error.UnknownNamespace, "root.zig:4:21: error: unknown namespace 'api'\n" },
+        .{ "pub const api = 42;", "", error.ExpectedNamespace, "root.zig:4:21: error: expected namespace, found 'api'\n" },
+        .{ "pub const api = @import(\"b.zig\").other;", "", error.UnknownNamespace, "std\\x3astd.zig:1:34: error: unknown namespace 'other'\n" },
+    }) |case| {
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        for ([_]*Session{ &s, &fresh }) |session| {
+            _ = try session.request("root.zig", "answer");
+            try testing.expectEqual(null, session.diagnostic);
+            try testing.expectEqualStrings("std:std.zig", (try session.supply(root)).?);
+            if (std.mem.find(u8, case[0], "b.zig") != null) {
+                try testing.expectEqualStrings("std:b.zig", (try session.supply(case[0])).?);
+                try testing.expectEqual(null, session.diagnostic);
+                try testing.expectError(case[2], session.supply(case[1]));
+            } else try testing.expectError(case[2], session.supply(case[0]));
+            const d = session.diagnostic orelse return error.ExpectedDiagnostic;
+            var buf: [128]u8 = undefined;
+            var w = std.Io.Writer.fixed(&buf);
+            try d.write(&w);
+            try testing.expectEqualStrings(case[3], w.buffered());
+            const source = if (std.mem.eql(u8, d.file, "root.zig")) root else case[0];
+            try testing.expectEqualStrings(d.reason.lookup.name, source[d.span.start..d.span.end]);
+        }
+    }
+    s.cancel();
+    try testing.expectEqual(null, s.diagnostic);
+    const restored = try s.compileFiles(&.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = left },
+        .{ .path = "std:a.zig", .bytes = good },
+    }, "answer");
+    defer gpa.free(restored);
+    try testing.expectEqualSlices(u8, initial, restored);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "lookup points at the source spelling in tests, field reads and namespace probes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, anyerror, []const u8 }{
+        .{ "const lib = @import(\"root.zig\"); test { if (lib.@\"not here\"() != 1) return error.Bad; }", error.UnknownFunction, "@\"not here\"" },
+        .{ "const lib = @import(\"root.zig\"); export fn f() u8 { return lib(); }", error.ExpectedFunction, "lib" },
+        .{ "const X = struct {}; export fn f() u8 { return X.missing; }", error.MissingMember, "missing" },
+        .{ "const X = 1; export fn f() u8 { return X.y; }", error.ExpectedNamespace, "X" },
+        .{ "const X = 1; export fn f() u8 { return if (@hasDecl(X, \"y\")) 1 else 0; }", error.ExpectedNamespace, "X" },
+    }) |case| {
+        _ = try s.requestTests("root.zig", &.{});
+        try testing.expectError(case[1], s.supply(case[0]));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings(case[2], d.reason.lookup.name);
+        try testing.expectEqual(std.mem.findLast(u8, case[0], case[2]).?, d.span.main);
+    }
+}
+
 test "canonical requests collapse aliases and cycles without admitting package escapes" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -116,7 +192,8 @@ test "test discovery follows selected callers and replays nested calls in namesp
     for ([_]struct { []const []const u8, []const []const u8, usize }{
         .{ &.{}, all, 0 },
         .{ &.{}, all, 11 },
-        .{ &.{"keep"}, keep, 5 },
+        // The three imported tests keep their identities when their slots move.
+        .{ &.{"keep"}, keep, 8 },
         .{ &.{"keep"}, keep, 8 },
         .{ &.{"sub.leaf"}, &.{}, 0 },
     }) |case| {

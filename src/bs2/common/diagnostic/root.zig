@@ -4,6 +4,8 @@ const testing = std.testing;
 
 const Location = @import("source").Location;
 
+pub const LookupError = error{ PrivateFunction, UnknownFunction, UnknownNamespace, ExpectedNamespace, ExpectedFunction, MissingMember, NameTooDeep };
+
 pub const Reason = union(enum) {
     out_of_range: struct { value: i128, bits: u8, signed: bool = false },
     overflow: struct { bits: u16, signed: bool },
@@ -15,6 +17,7 @@ pub const Reason = union(enum) {
     loop_limit: u8,
     narrowing: struct { from: u16, to: u16, from_signed: bool = false, to_signed: bool = false },
     argument_count: struct { expected: u8, found: u8 },
+    lookup: struct { err: LookupError, name: []const u8 },
     syntax: []const u8,
     lowering: []const u8,
     unsupported_constant,
@@ -23,7 +26,7 @@ pub const Reason = union(enum) {
     unsupported_test,
 };
 
-/// The caller keeps the file path and frontend message alive through write.
+/// The caller keeps the file path, source name and frontend message alive through write.
 pub const Diagnostic = struct {
     file: []const u8,
     location: Location,
@@ -55,6 +58,15 @@ pub const Diagnostic = struct {
             .loop_limit => |limit| try w.print("bs2 supports updating at most {d} distinct variables per loop\n", .{limit}),
             .narrowing => |r| try w.print("{s}{d} cannot represent all values of {s}{d}\n", .{ if (r.to_signed) "i" else "u", r.to, if (r.from_signed) "i" else "u", r.from }),
             .argument_count => |n| try w.print("expected {d} argument{s}, found {d}\n", .{ n.expected, if (n.expected == 1) "" else "s", n.found }),
+            .lookup => |r| switch (r.err) {
+                error.PrivateFunction => try w.print("'{s}' is not marked 'pub'\n", .{r.name}),
+                error.UnknownFunction => try w.print("unknown function '{s}'\n", .{r.name}),
+                error.UnknownNamespace => try w.print("unknown namespace '{s}'\n", .{r.name}),
+                error.ExpectedNamespace => try w.print("expected namespace, found '{s}'\n", .{r.name}),
+                error.ExpectedFunction => try w.print("expected function, found '{s}'\n", .{r.name}),
+                error.MissingMember => try w.print("no member named '{s}'\n", .{r.name}),
+                error.NameTooDeep => try w.print("name resolution too deep at '{s}'\n", .{r.name}),
+            },
             .syntax, .lowering => |message| try w.print("{s}\n", .{message}),
             .unsupported_constant => try w.writeAll("expected an integer, character or boolean literal or a negated boolean constant\n"),
             .constant_type_mismatch => try w.writeAll("cannot convert a root constant between boolean and integer types\n"),
