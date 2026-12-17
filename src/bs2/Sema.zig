@@ -66,7 +66,7 @@ pub const Dependency = struct {
     target: ?names.Path,
     local: ?usize = null,
     order: u32,
-    kind: union(enum) { call: Program.Signature, data: Program.Array, string: []const u8 },
+    kind: union(enum) { call: Program.Signature, data: Program.Array, string: []const u8, global: Program.Global },
 };
 const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: []const usize = &.{} };
 
@@ -359,7 +359,7 @@ fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(
     return s.files.bind(.call, s.arena, s.file, target, reached, origin);
 }
 
-fn bindData(s: *Sema, name: []const u8, order: u32) !?Binding {
+fn bindData(s: *const Sema, name: []const u8, order: u32) !?Binding {
     const p = &s.file.program;
     const index = p.decls.getIndex(name) orelse return null;
     const decl = p.decls.values()[index];
@@ -369,7 +369,12 @@ fn bindData(s: *Sema, name: []const u8, order: u32) !?Binding {
         .dependency = .{
             .target = names.Path.decl(p.decls.keys()[index]),
             .order = order,
-            .kind = if (try p.constantString(decl)) |bytes| .{ .string = bytes } else .{ .data = try p.constantArray(decl) orelse return null },
+            .kind = if (decl.kind == .@"var")
+                .{ .global = try p.global(decl) }
+            else if (try p.constantString(decl)) |bytes|
+                .{ .string = bytes }
+            else
+                .{ .data = try p.constantArray(decl) orelse return null },
         },
     };
 }
@@ -432,7 +437,7 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
                 dep.kind = .{ .call = current.signature };
                 break :blk Binding{ .dependency = dep, .decl = decl, .reached = reached.items };
             },
-            .data, .string => blk: {
+            .data, .string, .global => blk: {
                 // Unchanged enclosing source guarantees unchanged inline bytes.
                 const target = old.target orelse break :blk Binding{ .dependency = old, .decl = s.caller };
                 const current = (s.bindData(target.start.decl, old.order) catch break) orelse break;
@@ -440,6 +445,7 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
                 switch (old.kind) {
                     .data => |array| if (next != .data or array.operands.len != next.data.operands.len or !array.elem.same(next.data.elem)) break,
                     .string => |bytes| if (next != .string or bytes.len != next.string.len) break,
+                    .global => |global| if (next != .global or global.ty != next.global.ty) break,
                     .call => unreachable,
                 }
                 break :blk current;
@@ -794,6 +800,7 @@ fn observe(s: *Sema, target: names.Path, order: u32, expr: ?Ast.Node.Index) !Obs
 }
 
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
+    if (try s.globalAddress(i.toRef())) |addr| return s.loadScalar(addr.ptr, addr.ty);
     if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
     var fields: [names.max_fields][]const u8 = undefined;
     var target = try names.read(&s.file.program.zir, i.toRef(), null, &fields);
@@ -923,11 +930,31 @@ fn inlineString(s: *Sema, i: Inst.Index) Binding {
     return .{ .decl = s.caller, .dependency = .{ .target = null, .order = s.next_order, .kind = .{ .string = p.data(i).str.get(p.zir) } } };
 }
 
-fn dataLocal(s: *Sema, binding: Binding) !Local {
+fn dataAddress(s: *Sema, binding: Binding) !ir.Ref {
     s.next_order += 1;
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .data = @intCast(s.bindings.items.len) } });
     try s.bindings.append(s.arena, binding);
+    return ptr;
+}
+
+fn globalBinding(s: *const Sema, ref: Inst.Ref) !?Binding {
+    const p = &s.file.program;
+    const name = p.declName(ref) catch return null;
+    const decl = p.decls.get(name) orelse return null;
+    if (decl.kind != .@"var") return null;
+    return s.bindData(name, s.next_order);
+}
+
+fn globalAddress(s: *Sema, ref: Inst.Ref) !?struct { ptr: ir.Ref, ty: Program.Scalar } {
+    const binding = try s.globalBinding(ref) orelse return null;
+    if (s.evaluation.depth != 0) return error.RuntimeArgument;
+    return .{ .ptr = try s.dataAddress(binding), .ty = .{ .integer = binding.dependency.kind.global.ty } };
+}
+
+fn dataLocal(s: *Sema, binding: Binding) !Local {
     const kind = binding.dependency.kind;
+    if (kind == .global) return error.TypeMismatch;
+    const ptr = try s.dataAddress(binding);
     const len = try s.coerce(.{ .literal = if (kind == .string) kind.string.len else kind.data.operands.len }, usize_type);
     return .{ .sequence = .{
         .elem = if (kind == .string) .{ .scalar = .{ .integer = byte } } else kind.data.elem,
@@ -1012,11 +1039,15 @@ fn elementPtr(s: *Sema, seq: Sequence, index: ir.Ref) !ir.Ref {
     return (try s.binary(.add, usize_type, Operand.typed(usize_type, seq.ptr), offset)).value.ref;
 }
 
+fn loadScalar(s: *Sema, ptr: ir.Ref, scalar: Program.Scalar) !Local {
+    return Local.typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }));
+}
+
 fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref) !Local {
     const ptr = try s.elementPtr(seq, index);
     return switch (seq.elem) {
         .record => |r| .{ .record = .{ .ptr = ptr, .ty = r } },
-        .scalar => |scalar| Local.typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } })),
+        .scalar => |scalar| try s.loadScalar(ptr, scalar),
     };
 }
 
@@ -1073,6 +1104,10 @@ fn elementTarget(s: *Sema, lhs: Inst.Ref) ?Inst.Bin {
 }
 
 fn assign(s: *Sema, store: Inst.Bin, split: ?ir.Ref) !void {
+    if (try s.globalAddress(store.lhs)) |addr| {
+        if (split != null) return error.UnsupportedBody;
+        return s.storeScalar(addr.ptr, 0, addr.ty, store.rhs, 0);
+    }
     if (s.elementTarget(store.lhs)) |target| {
         // Only the allocation bound by `var` owns writable storage. Never
         // follow references or slice aliases as localAt does for reads.
@@ -1176,8 +1211,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
         if (p.tag(action) != .store_node) continue;
         const store = p.storeOperands(action);
-        // Element stores update memory, not a loop-carried scalar.
-        if (s.elementTarget(store.lhs) != null) continue;
+        // Element and global stores update memory, not a loop-carried scalar.
+        if (s.elementTarget(store.lhs) != null or p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody) == .decl_ref) continue;
         const current = &(s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody).ref;
         if (std.mem.findScalar(*ir.Ref, carried[0..len], current) != null) continue;
         if (len == carried.len) {
@@ -1754,6 +1789,7 @@ fn castType(s: *Sema, ref: Inst.Ref, arg_type: ?Int) !Int {
             if (p.tag(ptr_ty) != .typeof) return error.UnsupportedExpression;
             const ptr = p.data(ptr_ty).un_node.operand;
             if (s.variables.get(ptr)) |value| return value.ty;
+            if (try s.globalBinding(ptr)) |binding| return binding.dependency.kind.global.ty;
             const alloc = ptr.toIndex() orelse return error.UnsupportedExpression;
             if (p.tag(alloc) != .alloc_mut) return error.UnsupportedExpression;
             return Program.intType(try s.boundType(p.data(alloc).un_node.operand));
@@ -1766,8 +1802,10 @@ fn castType(s: *Sema, ref: Inst.Ref, arg_type: ?Int) !Int {
             };
             const load = operand.toIndex() orelse return error.UnsupportedExpression;
             if (s.file.program.tag(load) != .load) return error.UnsupportedExpression;
-            const value = s.variables.get(s.file.program.data(load).un_node.operand) orelse return error.UnsupportedExpression;
-            return value.ty;
+            const ptr = s.file.program.data(load).un_node.operand;
+            if (s.variables.get(ptr)) |value| return value.ty;
+            if (try s.globalBinding(ptr)) |binding| return binding.dependency.kind.global.ty;
+            return error.UnsupportedExpression;
         },
         else => return error.UnsupportedExpression,
     };
@@ -2198,6 +2236,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             return if (local == .integer) local.integer else error.TypeMismatch;
         },
         .load => {
+            if (try s.globalAddress(d.un_node.operand)) |addr| return (try s.loadScalar(addr.ptr, addr.ty)).integer;
             const current = s.variables.get(d.un_node.operand) orelse return if (s.outer != null) error.RuntimeArgument else error.UnsupportedExpression;
             const value = s.values.items[current.ref];
             // A mutable local is runtime even when its last store was a literal.

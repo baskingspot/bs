@@ -361,6 +361,21 @@ pub const Array = struct {
     operands: []const Inst.Ref,
 };
 
+pub const Global = struct { ty: Int, operand: Inst.Ref };
+
+pub fn global(p: *const Program, decl: Decl) !Global {
+    if (decl.is_pub or decl.is_threadlocal or decl.linkage != .normal or decl.align_body != null or
+        decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
+    const ty = decl.type_body orelse return error.UnsupportedDeclaration;
+    if (ty.len != 1) return error.UnsupportedDeclaration;
+    const body = decl.value_body orelse return error.UnsupportedDeclaration;
+    for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+        .int, .negate => {},
+        else => return error.UnsupportedExpression,
+    };
+    return .{ .ty = try intType(try p.result(ty)), .operand = try p.result(body) };
+}
+
 pub fn constantString(p: *const Program, decl: Decl) !?[]const u8 {
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
     const body = decl.value_body orelse return null;

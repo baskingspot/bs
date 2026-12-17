@@ -1,4 +1,4 @@
-//! Encode a resolved array into the snapshot arena. Names borrow the file;
+//! Encode globals and arrays into the snapshot arena. Names borrow the file;
 //! only the field scratch is temporary. Never copy host struct padding.
 
 const std = @import("std");
@@ -10,6 +10,14 @@ const Diagnostic = @import("diagnostic").Diagnostic;
 const Ref = @import("frontend").Zir.Inst.Ref;
 
 const Program = @import("Program.zig");
+
+pub fn mutable(arena: Allocator, p: *const Program, symbol: []const u8, global: Program.Global) !Data {
+    const size = @divExact(global.ty.bits(), 8);
+    if (global.operand == .zero) return .bss(symbol, size, size);
+    const bytes = try arena.alloc(u8, size);
+    try write(p, bytes, .{ .integer = global.ty }, global.operand);
+    return .initialized(symbol, .data, bytes, size, &.{});
+}
 
 pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, array: Program.Array) !Data {
     const elem = array.elem;

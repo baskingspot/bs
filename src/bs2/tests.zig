@@ -17,6 +17,7 @@ pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
 test {
     _ = @import("conditional_assignment_tests.zig");
+    _ = @import("global_tests.zig");
     _ = @import("subscript_tests.zig");
     _ = @import("string_tests.zig");
     _ = @import("switch_tests.zig");
@@ -43,7 +44,7 @@ pub fn executeOutput(image: []const u8, expected: std.process.Child.Term, output
     if (output) |bytes| try testing.expectEqualStrings(bytes, result.stdout);
 }
 
-fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u8, actual: []const u8) !void {
+pub fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u8, actual: []const u8) !void {
     var clean = Session.init(allocator);
     defer clean.deinit();
     const image = try clean.compile(source, entry);
@@ -536,7 +537,7 @@ test "root constant checks survive failed edits and reject effects" {
     var s = Session.init(gpa);
     defer s.deinit();
     gpa.free(try s.compile(body ++ "const value: i8 = -128;", "main"));
-    try testing.expectError(error.UnsupportedExpression, s.compile(body ++ "var value: i8 = -128;", "main"));
+    try testing.expectError(error.UnsupportedExpression, s.compile(body ++ "var state: i8 = -128; const value = state;", "main"));
     try testing.expectError(error.OutOfRange, s.compile(body ++ "const value: i8 = -129;", "main"));
     try testing.expectEqual(-129, s.diagnostic.?.reason.out_of_range.value);
     try testing.expectEqual(2, s.diagnostic.?.location.line);

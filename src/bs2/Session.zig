@@ -316,10 +316,17 @@ const Snapshot = struct {
                         }
                         bindings[index].kind = .{ .string = slot.value_ptr.bytes[0..bytes.len] };
                     },
-                    .data => |array| {
+                    .data, .global => {
                         // Code depends on shape alone. Always link this revision's bytes.
                         const slot = try s.data.getOrPut(a, symbol);
-                        if (!slot.found_existing) slot.value_ptr.* = try constant_data.encode(a, scratch, &binding.decl.file.program, symbol, array);
+                        if (!slot.found_existing) {
+                            const program = &binding.decl.file.program;
+                            const kind = binding.dependency.kind;
+                            slot.value_ptr.* = if (kind == .global)
+                                try constant_data.mutable(a, program, symbol, kind.global)
+                            else
+                                try constant_data.encode(a, scratch, program, symbol, kind.data);
+                        }
                     },
                 }
             }

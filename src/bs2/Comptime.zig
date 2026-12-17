@@ -136,7 +136,7 @@ const Graph = struct {
                 assert(v.kind.data == cursor);
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
-                    .call => unreachable,
+                    .call, .global => unreachable,
                     .data => |array| blk: {
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, array);
                         break :blk try g.mem.input(input.bytes, input.alignment);

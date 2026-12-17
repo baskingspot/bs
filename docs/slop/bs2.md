@@ -38,6 +38,8 @@ Immutable local arrays can contain integers or records with scalar fields. A `fo
 
 Top-level constant arrays live in read-only data. Their users depend on element layout and length. Editing just the contents replaces the bytes and reuses the code. Eight generated field orders and 240 slice calls matched Zig, including empty arrays and values above the signed 64-bit range.
 
+Private integer globals live in writable data or zero-filled BSS in both executable and relocatable output. Changing only an initializer reuses the readers and writers. Widening the global invalidates both. Removing the type check reused three functions when only one was still valid. A system-linked C caller checked 65,536 successive updates to three globals against its own arithmetic, with both bs2 and Zig 0.17.1 objects.
+
 Indexing requires `index < len`; slicing permits `start <= end <= len`. Known violations produce diagnostics. Runtime violations trap before a load. An in-memory test runs the actual lowered function over 49 endpoint pairs, including values above 32 bits, and compares each call's address and length with arithmetic on the original inputs. Replacing the element stride with one byte made it fail with `CallMismatch`. That let us replace 25 process launches with three native checks for the successful call and the two distinct bounds traps. Conditional assignments inside loops rejoin with the previous value when the condition is false.
 
 Unsigned comparisons support nested `if` expressions and early returns. Both runtime arms demand callees, but only the selected arm runs. Conditions in `if` and `while` can negate comparisons with `!` and short-circuit with `and` or `or`. For example, `x != 0 and 100 / x > 2` skips the division when `x` is zero. Each loop iteration returns to the first comparison, even when a later block makes the final decision.
@@ -70,6 +72,8 @@ File-level `comptime` blocks run when analysis reaches their namespace. Parsing 
 The interpreter suspends at each executed call with its caller, site and argument words. Sema supplies a body only on entry. A broken function or an extern behind an untaken edge therefore cannot fail evaluation just because its signature was bound. In a three-file regression, changing the selected leaf to call a missing function failed compilation. Changing only the argument to skip that leaf then produced 17. The eager graph builder reported the missing function again.
 
 Scalar parameters are known during comptime analysis. Cache each lowered body by declaration instance and argument words, then execute it on every call. Reusing the first body for a second argument returned 36 instead of 42. Runtime analysis never sees those words and must still check both arms.
+
+Generic instances distinguish explicit types, inferred `anytype` arguments and comptime scalar values. An `inline fn` expands in its caller's IR with its own source bindings. Its early returns join before control returns to the caller. An in-memory check covers every byte input across nested guarded returns. Scalar `@TypeOf` queries infer a single or peer type without running the queried calls. A switch over `@typeInfo` can select the corresponding scalar case.
 
 Grow frames and scratch at suspension rather than reserving the maximum on every invocation. Building an object with 1,024 exports folding one call each took 200 ms instead of 410 ms with the full reservation (nine interleaved Debug runs, medians, byte-identical output).
 
