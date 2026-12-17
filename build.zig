@@ -125,7 +125,9 @@ pub fn build(b: *std.Build) void {
     _ = domains.add("interop/depfile");
     _ = domains.add("interop/translate_c");
     _ = domains.add("build/protocol");
-    domains.add("tooling/test_runner").addImport(frontend.name, frontend.module);
+    const runner = domains.add("tooling/test_runner");
+    runner.addImport(frontend.name, frontend.module);
+    bs2.addImport("test_runner", runner);
     _ = domains.add("link/archive");
     _ = domains.add("link/elf_object");
     const atom = domains.add("link/atom");
@@ -147,6 +149,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .imports = &.{
             .{ .name = "session", .module = bs2 },
+            .{ .name = "test_runner", .module = runner },
             .{ .name = "target", .module = platform },
             .{ .name = "cli", .module = cli },
             .{ .name = "toolchain", .module = toolchain },
@@ -163,6 +166,19 @@ pub fn build(b: *std.Build) void {
         smoke.addFileArg(root);
         smoke.expectExitCode(42);
         bs2_step.dependOn(&smoke.step);
+        const suite = inputs.add("suite.zig",
+            \\const lib = @import("lib.zig");
+            \\test "selected pass" { if (lib.leaf() != 40) return error.Wrong; }
+            \\test "other" { @compileError("filtered"); }
+            \\test "selected fail" { if (lib.leaf() != 41) return error.Wrong; }
+            \\test { return error.SkipZigTest; }
+        );
+        const check = b.addRunArtifact(driver_exe);
+        check.addArgs(&.{ "test", "--test-filter", "selected" });
+        check.addFileArg(suite);
+        check.expectExitCode(1);
+        check.expectStdErrEqual("1/3 suite.test.selected pass...OK\n2/3 suite.test.selected fail...FAIL\n3/3 suite.test_0...SKIP\n1 passed; 1 skipped; 1 failed.\n");
+        bs2_step.dependOn(&check.step);
     }
     const bench_bs2 = b.addExecutable(.{ .name = "bench-bs2", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bs2/bench.zig"),

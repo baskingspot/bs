@@ -88,9 +88,45 @@ pub fn analyze(s: *Sema, name: []const u8) !ir.Function {
     var ref = p.data(last).un_node.operand;
     const branch = try s.returnBranch(&ref, info.signature.result);
     const result = try s.coerce(try s.expression(ref, 0), info.signature.result);
-    const f: ir.Function = .{ .values = s.values.items, .ret = result, .result = info.signature.result, .branch = branch };
+    return s.finish(result, info.signature.result, branch);
+}
+
+fn finish(s: *Sema, result: ir.Ref, width: ir.Width, branch: ?ir.Branch) !ir.Function {
+    const f: ir.Function = .{ .values = s.values.items, .ret = result, .result = width, .branch = branch };
     try f.validate();
     return f;
+}
+
+// The first test ABI returns one status byte. Accept only complete test
+// bodies whose effects we can preserve, including the implicit void return.
+pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped) !ir.Function {
+    const p = &s.file.program;
+    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(decl.src_node))).?;
+    const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.UnsupportedTest;
+    if (p.tag(func) != .func) return error.UnsupportedTest;
+    const all = p.zir.getFnInfo(func).body;
+    if (all.len < 2 or p.tag(all[all.len - 1]) != .ret_implicit or p.tag(all[all.len - 2]) != .restore_err_ret_index_unconditional) return error.UnsupportedTest;
+    const body = all[0 .. all.len - 2];
+    const ok = try s.coerce(.{ .literal = 0 }, .byte);
+    if (body.len == 0) return s.finish(ok, .byte, null);
+    if (body.len < 2 or p.tag(body[0]) != .dbg_stmt) return error.UnsupportedTest;
+    if (body.len == 3 and p.tag(body[1]) == .restore_err_ret_index_unconditional and p.tag(body[2]) == .ret_node and p.data(body[2]).un_node.operand == .void_value) return s.finish(ok, .byte, null);
+    if (body.len == 2 and p.tag(body[1]) == .ret_err_value) return s.finish(try s.testError(body[1]), .byte, null);
+    if (body.len != 3 or p.tag(body[1]) != .block or p.tag(body[2]) != .ensure_result_used or p.data(body[2]).un_node.operand.toIndex() != body[1]) return error.UnsupportedTest;
+    const cond = try p.conditional(body[1]);
+    if (cond.yes.len != 2 or p.tag(cond.yes[0]) != .dbg_stmt or p.tag(cond.yes[1]) != .ret_err_value or
+        cond.no.len != 1 or try p.result(cond.no) != .void_value) return error.UnsupportedTest;
+    const failure = try s.testError(cond.yes[1]);
+    switch (try s.comparison(cond.condition)) {
+        .known => |yes| return s.finish(if (yes) failure else ok, .byte, null),
+        .runtime => |cmp| return s.finish(ok, .byte, try cmp.split(failure, s.values.items.len)),
+    }
+}
+
+fn testError(s: *Sema, inst: Inst.Index) !ir.Ref {
+    const p = &s.file.program;
+    const skip = std.mem.eql(u8, p.data(inst).str_tok.get(p.zir), "SkipZigTest");
+    return s.coerce(.{ .literal = if (skip) 2 else 1 }, .byte);
 }
 
 fn commonWidth(s: *const Sema, lhs: Operand, rhs: Operand) ?ir.Width {
@@ -106,9 +142,40 @@ fn returnBranch(s: *Sema, ref: *Inst.Ref, result: ir.Width) !?ir.Branch {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .block) return null;
     const cond = try p.conditional(i);
-    const cmp = cond.condition.toIndex() orelse return error.UnsupportedCondition;
+    if (p.tag(cond.condition.toIndex() orelse return error.UnsupportedCondition) == .has_decl) return null;
+    switch (try s.comparison(cond.condition)) {
+        .known => |yes| {
+            ref.* = try p.result(if (yes) cond.yes else cond.no);
+            return null;
+        },
+        .runtime => |cmp| {
+            const yes = try s.coerce(try s.expression(try p.result(cond.yes), 1), result);
+            ref.* = try p.result(cond.no);
+            return try cmp.split(yes, s.values.items.len);
+        },
+    }
+}
+
+const Comparison = union(enum) {
+    known: bool,
+    runtime: RuntimeComparison,
+};
+
+const RuntimeComparison = struct {
+    op: std.math.CompareOperator,
+    lhs: ir.Ref,
+    rhs: ir.Ref,
+    start: ir.Ref,
+
+    fn split(c: RuntimeComparison, yes: ir.Ref, end: usize) !ir.Branch {
+        return .{ .op = c.op, .lhs = c.lhs, .rhs = c.rhs, .then_start = c.start, .then_ret = yes, .else_start = std.math.cast(ir.Ref, end) orelse return error.FunctionTooLarge };
+    }
+};
+
+fn comparison(s: *Sema, condition: Inst.Ref) !Comparison {
+    const p = &s.file.program;
+    const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
-        .has_decl => return null,
         .cmp_eq => .eq,
         .cmp_neq => .neq,
         .cmp_lt => .lt,
@@ -120,16 +187,11 @@ fn returnBranch(s: *Sema, ref: *Inst.Ref, result: ir.Width) !?ir.Branch {
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
     const lhs = try s.expression(bin.lhs, 1);
     const rhs = try s.expression(bin.rhs, 1);
-    const width = s.commonWidth(lhs, rhs) orelse {
-        ref.* = try p.result(if (std.math.compare(lhs.literal, op, rhs.literal)) cond.yes else cond.no);
-        return null;
-    };
+    const width = s.commonWidth(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
     const left = try s.coerce(lhs, width);
     const right = try s.coerce(rhs, width);
     const start = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    const yes = try s.coerce(try s.expression(try p.result(cond.yes), 1), result);
-    ref.* = try p.result(cond.no);
-    return .{ .op = op, .lhs = left, .rhs = right, .then_start = start, .then_ret = yes, .else_start = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge };
+    return .{ .runtime = .{ .op = op, .lhs = left, .rhs = right, .start = start } };
 }
 
 fn add(s: *Sema, value: ir.Value) !ir.Ref {

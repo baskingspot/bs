@@ -2,11 +2,20 @@
 
 Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the first executable slice. The existing compiler remains the reference.
 
-`zig build bs2` installs `zig-out/bin/bs2`. On x86_64 Linux, try `bs2 run app.zig` or `bs2 build-exe app.zig` with `export fn main() u8 { return 42; }`. The entry returns the process status directly. This slice has no std startup or Zig test runner yet.
+`zig build bs2` installs `zig-out/bin/bs2`. On x86_64 Linux, try `bs2 run app.zig` or `bs2 build-exe app.zig` with `export fn main() u8 { return 42; }`. The entry returns the process status directly. This slice has no std startup yet.
 
 An unsigned comparison can split a terminal `return if` into two arms. Both arms demand callees, but only the selected arm runs. For example, `fn count(x: u8) u8 { return if (x == 0) 0 else count(x - 1) + 1; }` stops before the subtraction would underflow. The IR validator rejects references across arms. The interpreter checks all 256 byte inputs in memory. Native checks covered all six comparisons around the high bit of each supported width. Nested runtime branches still need general control flow.
 
-Executable builds skip top-level test declarations. The `test_runner` module selects test names and declaration indices from one ZIR snapshot, including unnamed tests and name collisions. Its filter tests match Zig 0.17.1. Selection alone does not execute tests.
+`bs2 test app.zig --test-filter increment` selects top-level tests in the root file. Repeated filters match any substring of the full name. Unnamed tests always run, as in Zig 0.17.1. Normal executable builds skip test declarations.
+
+```zig
+fn increment(x: u8) u8 { return x + 1; }
+test "increment" { if (increment(41) != 42) return error.Wrong; }
+```
+
+Test requests select roots before semantic analysis and use the same work queue, code generator and linker as executable builds. The first runner accepts empty bodies, `return;`, direct error returns and one unsigned comparison guarding an error return. `error.SkipZigTest` skips the test. General error unions, nested tests and `std.testing` are still out of scope for this slice. A selected unsupported body fails compilation.
+
+The driver runs one image. Its startup calls each test and writes a status byte to stdout. Only the driver formats the report. Missing, extra or unknown statuses fail the run. This reserves stdout until we support test code that performs I/O. In nine Debug invocations on the Linux orb, a generated file with 1,024 named tests like the one above took a median 65 ms from process launch through reporting. This measures a single shared function and simple comparisons, not std coverage.
 
 The session requests a root basename and one sibling at a time. `supply` consumes borrowed bytes and returns the next path or null. A driver that cannot supply a file cancels the revision. A failed supply discards pending work and retains its diagnostic until the next request or deinit. The CLI publishes a complete image by atomic replacement for `build-exe` or a temporary link for `run`. The toolchain probe, C command planner and translation input builder have independent tests but no CLI consumer yet.
 

@@ -10,6 +10,7 @@ pub const Reason = union(enum) {
     argument_count: bool,
     syntax,
     lowering,
+    unsupported_test,
 };
 
 /// The caller keeps the file path alive and unchanged through write.
@@ -34,6 +35,7 @@ pub const Diagnostic = struct {
             .argument_count => |required| try w.writeAll(if (required) "expected 1 argument, found 0\n" else "expected 0 arguments, found 1\n"),
             .syntax => try w.writeAll("syntax error\n"),
             .lowering => try w.writeAll("failed to lower source to ZIR\n"),
+            .unsupported_test => try w.writeAll("unsupported test body: expected an empty body, a return, or a comparison guarding an error return\n"),
         }
     }
 };

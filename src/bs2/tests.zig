@@ -448,6 +448,40 @@ test "every allocation failure releases the attempt" {
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &before, &after });
 }
 
+test "test selection changes the roots even with unchanged files" {
+    const source =
+        \\fn leaf() u8 { return 41; }
+        \\test "pass" { if (leaf() != 41) return error.Bad; }
+        \\test "fail" { return error.Bad; }
+        \\test "unsupported" { @compileError("not selected"); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { []const u8, usize, usize }{
+        .{ "pass", 2, 0 }, .{ "pass", 2, 2 }, .{ "fail", 1, 0 }, .{ "none", 0, 0 },
+    }) |case| {
+        _ = try s.requestTests("root.zig", &.{case[0]});
+        try testing.expectEqual(null, try s.supply(source));
+        try s.generate();
+        const image = try s.finish();
+        defer gpa.free(image);
+        try testing.expectEqual(case[1], s.committed.?.units.count());
+        try testing.expectEqual(case[2], s.committed.?.reused);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        _ = try fresh.requestTests("root.zig", &.{case[0]});
+        _ = try fresh.supply(source);
+        try fresh.generate();
+        const clean = try fresh.finish();
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+    }
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.UnsupportedTest, s.supply(source));
+    try testing.expectEqual(4, s.diagnostic.?.location.line);
+    try testing.expectEqual(0, s.committed.?.units.count());
+}
+
 test "runtime branches demand both arms but skip untaken traps and recursive calls" {
     const source =
         \\fn count(x: u8) u8 { return if (x == 0) 0 else count(x - 1) + 1; }

@@ -3,13 +3,15 @@
 
 const std = @import("std");
 const print = std.debug.print;
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 pub const usage =
     \\Usage: bs2 build-exe <root.zig> [options] [-femit-bin=<path>]
     \\       bs2 run <root.zig> [options]
+    \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
     \\       bs2 help | version
-    \\Options: -fentry=<name> (default main), -target <triple> (default native), -O Debug
+    \\Build and run options: -fentry=<name> (default main), -target <triple> (default native), -O Debug
     \\Currently supports static x86_64-linux Debug executables with an
     \\export fn main() u8 entry point and imports of sibling Zig files.
     \\
@@ -20,6 +22,13 @@ pub const Command = union(enum) {
     version,
     build_exe: Build,
     run: Build,
+    @"test": Test,
+};
+
+pub const Test = struct {
+    root: []const u8,
+    target: []const u8,
+    filters: []const []const u8,
 };
 
 pub const Build = struct {
@@ -29,8 +38,9 @@ pub const Build = struct {
     target: []const u8,
 };
 
-/// The result borrows argument bytes. Keep them unchanged until done.
-pub fn parse(args: []const []const u8) !Command {
+/// The result borrows argument bytes. The arena owns the filter list,
+/// including any storage allocated before a parse error.
+pub fn parse(arena: Allocator, args: []const []const u8) !Command {
     if (args.len == 0) return error.MissingCommand;
     const cmd = args[0];
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
@@ -42,8 +52,10 @@ pub fn parse(args: []const []const u8) !Command {
         return .version;
     }
     const run = std.mem.eql(u8, cmd, "run");
-    if (!run and !std.mem.eql(u8, cmd, "build-exe")) return error.UnknownCommand;
+    const is_test = std.mem.eql(u8, cmd, "test");
+    if (!run and !is_test and !std.mem.eql(u8, cmd, "build-exe")) return error.UnknownCommand;
 
+    var filters: std.ArrayList([]const u8) = .empty;
     var root: ?[]const u8 = null;
     var entry: ?[]const u8 = null;
     var output: ?[]const u8 = null;
@@ -53,14 +65,19 @@ pub fn parse(args: []const []const u8) !Command {
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
+            if (is_test) return error.UnsupportedOption;
             if (entry != null) return error.DuplicateOption;
             if (!std.zig.isValidId(name)) return error.InvalidEntry;
             entry = name;
         } else if (std.mem.cutPrefix(u8, arg, "-femit-bin=")) |path| {
-            if (run) return error.UnsupportedOption;
+            if (run or is_test) return error.UnsupportedOption;
             if (output != null) return error.DuplicateOption;
             if (path.len == 0) return error.InvalidOutput;
             output = path;
+        } else if (is_test and std.mem.eql(u8, arg, "--test-filter")) {
+            i += 1;
+            if (i == args.len) return error.MissingTestFilter;
+            try filters.append(arena, args[i]);
         } else if (std.mem.eql(u8, arg, "-target")) {
             if (target != null) return error.DuplicateOption;
             i += 1;
@@ -78,22 +95,58 @@ pub fn parse(args: []const []const u8) !Command {
             root = arg;
         }
     }
+    const file = root orelse return error.MissingRoot;
+    const triple = target orelse "native";
+    if (is_test) return .{ .@"test" = .{ .root = file, .target = triple, .filters = filters.items } };
     const build: Build = .{
-        .root = root orelse return error.MissingRoot,
+        .root = file,
         .output = output,
         .entry = entry orelse "main",
-        .target = target orelse "native",
+        .target = triple,
     };
     return if (run) .{ .run = build } else .{ .build_exe = build };
 }
 
 test "standalone commands take no operands" {
-    for ([_][]const u8{ "help", "-h", "--help" }) |cmd| try testing.expect(try parse(&.{cmd}) == .help);
-    for ([_][]const u8{ "version", "--version" }) |cmd| try testing.expect(try parse(&.{cmd}) == .version);
-    try testing.expectError(error.MissingCommand, parse(&.{}));
-    try testing.expectError(error.UnknownCommand, parse(&.{"build"}));
-    try testing.expectError(error.UnexpectedArgument, parse(&.{ "help", "run" }));
-    try testing.expectError(error.UnexpectedArgument, parse(&.{ "version", "-h" }));
+    for ([_][]const u8{ "help", "-h", "--help" }) |cmd| try testing.expect(try parse(testing.allocator, &.{cmd}) == .help);
+    for ([_][]const u8{ "version", "--version" }) |cmd| try testing.expect(try parse(testing.allocator, &.{cmd}) == .version);
+    try testing.expectError(error.MissingCommand, parse(testing.allocator, &.{}));
+    try testing.expectError(error.UnknownCommand, parse(testing.allocator, &.{"build"}));
+    try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "help", "run" }));
+    try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "version", "-h" }));
+}
+
+test "test keeps filters in argument order on either side of the root" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults = (try parse(a, &.{ "test", "a.zig" })).@"test";
+    try testing.expectEqualStrings("native", defaults.target);
+    try testing.expectEqual(0, defaults.filters.len);
+
+    const result = (try parse(a, &.{
+        "test",          "--test-filter", "a b",     "-O",           "Debug",         "a.zig",
+        "--test-filter", "a b",           "-target", "x86_64-linux", "--test-filter", "-prefix",
+    })).@"test";
+    try testing.expectEqualStrings("a.zig", result.root);
+    try testing.expectEqualStrings("x86_64-linux", result.target);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "a b", "a b", "-prefix" }), result.filters);
+}
+
+test "test shares build validation but has its own options" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.MissingRoot, parse(a, &.{ "test", "--test-filter", "a.zig" }));
+    try testing.expectError(error.MissingTestFilter, parse(a, &.{ "test", "a.zig", "--test-filter" }));
+    try testing.expectError(error.ExpectedDebug, parse(a, &.{ "test", "a.zig", "-O", "ReleaseFast" }));
+    try testing.expectError(error.DuplicateOption, parse(a, &.{ "test", "-target", "native", "a.zig", "-target", "native" }));
+    for ([_][]const u8{ "-fentry=start", "-femit-bin=out" }) |arg| {
+        try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "a.zig", arg }));
+    }
+    for ([_][]const u8{ "run", "build-exe" }) |cmd| {
+        try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "--test-filter", "x" }));
+    }
 }
 
 test "generated option subsets and orderings preserve values and reject repeats" {
@@ -119,10 +172,10 @@ test "generated option subsets and orderings preserve values and reject repeats"
                 }
                 errdefer print("seed {x}, {s}, mask {x}, trial {d}\n", .{ seed, cmd, mask, trial });
                 if (kind == 0 and mask & 8 != 0) {
-                    try testing.expectError(error.UnsupportedOption, parse(args[0..n]));
+                    try testing.expectError(error.UnsupportedOption, parse(testing.allocator, args[0..n]));
                     continue;
                 }
-                const result = try parse(args[0..n]);
+                const result = try parse(testing.allocator, args[0..n]);
                 try testing.expect(if (kind == 0) result == .run else result == .build_exe);
                 const build = if (kind == 0) result.run else result.build_exe;
                 try testing.expectEqualStrings("src/a b.zig", build.root);
@@ -132,7 +185,7 @@ test "generated option subsets and orderings preserve values and reject repeats"
                 for (groups[1..], 0..) |group, bit| {
                     if ((mask >> @intCast(bit)) & 1 == 0) continue;
                     @memcpy(args[n..][0..group.len], group);
-                    try testing.expectError(error.DuplicateOption, parse(args[0 .. n + group.len]));
+                    try testing.expectError(error.DuplicateOption, parse(testing.allocator, args[0 .. n + group.len]));
                 }
             }
         }
@@ -140,17 +193,17 @@ test "generated option subsets and orderings preserve values and reject repeats"
 }
 
 test "malformed builds fail before reaching the host" {
-    try testing.expectError(error.MissingRoot, parse(&.{ "run", "-O", "Debug" }));
-    try testing.expectError(error.InvalidRoot, parse(&.{ "build-exe", "a.o" }));
-    try testing.expectError(error.UnexpectedArgument, parse(&.{ "run", "a.zig", "b.zig" }));
+    try testing.expectError(error.MissingRoot, parse(testing.allocator, &.{ "run", "-O", "Debug" }));
+    try testing.expectError(error.InvalidRoot, parse(testing.allocator, &.{ "build-exe", "a.o" }));
+    try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "run", "a.zig", "b.zig" }));
     for ([_][]const u8{ "--", "-OReleaseFast", "-fentry", "-femit-bin", "-lc" }) |arg| {
-        try testing.expectError(error.UnsupportedOption, parse(&.{ "build-exe", "a.zig", arg }));
+        try testing.expectError(error.UnsupportedOption, parse(testing.allocator, &.{ "build-exe", "a.zig", arg }));
     }
-    try testing.expectError(error.InvalidEntry, parse(&.{ "run", "a.zig", "-fentry=" }));
-    try testing.expectError(error.InvalidEntry, parse(&.{ "run", "a.zig", "-fentry=2bad" }));
-    try testing.expectError(error.InvalidOutput, parse(&.{ "build-exe", "a.zig", "-femit-bin=" }));
-    try testing.expectError(error.MissingTarget, parse(&.{ "run", "a.zig", "-target" }));
-    try testing.expectError(error.MissingTarget, parse(&.{ "run", "a.zig", "-target", "-O" }));
-    try testing.expectError(error.ExpectedDebug, parse(&.{ "run", "a.zig", "-O" }));
-    try testing.expectError(error.ExpectedDebug, parse(&.{ "run", "a.zig", "-O", "ReleaseSafe" }));
+    try testing.expectError(error.InvalidEntry, parse(testing.allocator, &.{ "run", "a.zig", "-fentry=" }));
+    try testing.expectError(error.InvalidEntry, parse(testing.allocator, &.{ "run", "a.zig", "-fentry=2bad" }));
+    try testing.expectError(error.InvalidOutput, parse(testing.allocator, &.{ "build-exe", "a.zig", "-femit-bin=" }));
+    try testing.expectError(error.MissingTarget, parse(testing.allocator, &.{ "run", "a.zig", "-target" }));
+    try testing.expectError(error.MissingTarget, parse(testing.allocator, &.{ "run", "a.zig", "-target", "-O" }));
+    try testing.expectError(error.ExpectedDebug, parse(testing.allocator, &.{ "run", "a.zig", "-O" }));
+    try testing.expectError(error.ExpectedDebug, parse(testing.allocator, &.{ "run", "a.zig", "-O", "ReleaseSafe" }));
 }

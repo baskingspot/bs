@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Io = std.Io;
 
 const Atom = @import("atom").Atom;
 const Rel32 = @import("atom").Rel32;
@@ -12,10 +13,12 @@ const elf = @import("elf");
 const ir = @import("ir");
 const scheduler = @import("scheduler");
 const Location = @import("source").Location;
+const runner = @import("test_runner");
 
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
+const test_start = @import("test_start.zig");
 const x86 = @import("x86.zig");
 
 const Session = @This();
@@ -28,7 +31,7 @@ jobs: Scheduler,
 committed: ?Snapshot,
 state: union(enum) {
     idle,
-    discovering: struct { snapshot: Snapshot, paths: std.array_hash_map.String(void) },
+    discovering: struct { snapshot: Snapshot, paths: std.array_hash_map.String(void), filters: ?[]const []const u8 = null },
     relink,
     building: Snapshot,
 },
@@ -61,6 +64,8 @@ const Snapshot = struct {
     files: Files = .empty,
     units: std.array_hash_map.String(Unit) = .empty,
     entry: []const u8,
+    tests: ?[]const runner.Test = null,
+    test_symbols: []const []const u8 = &.{},
     reused: usize = 0,
 
     fn release(s: *const Snapshot, keep: *const Files) void {
@@ -71,28 +76,41 @@ const Snapshot = struct {
 
     fn prepare(s: *Snapshot, session: *Session, scratch: Allocator) !void {
         const a = s.arena.allocator();
-        var queue: std.array_hash_map.String(Files.Decl) = .empty;
+        const Work = union(enum) { function: Files.Decl, test_root: runner.Test };
+        var queue: std.array_hash_map.String(Work) = .empty;
         for (s.files.by_path.values()) |file| {
             for (file.program.decls.keys(), file.program.decls.values(), 0..) |name, decl, index| {
                 if (decl.linkage != .@"export") continue;
                 if (queue.contains(name)) return error.DuplicateSymbol;
-                try queue.put(scratch, name, .{ .file = file, .index = index });
+                try queue.put(scratch, name, .{ .function = .{ .file = file, .index = index } });
             }
         }
-        const entry = queue.get(s.entry) orelse return error.MissingEntry;
-        if ((try entry.file.program.function(s.entry)).signature.parameter != null) return error.UnsupportedEntry;
+        if (s.tests) |tests| {
+            const symbols = try a.alloc([]const u8, tests.len);
+            for (tests, symbols, 0..) |t, *symbol, index| {
+                symbol.* = try a.print(":test:{d}", .{index});
+                try queue.put(scratch, symbol.*, .{ .test_root = t });
+            }
+            s.test_symbols = symbols;
+        } else {
+            const entry = queue.get(s.entry) orelse return error.MissingEntry;
+            if ((try entry.function.file.program.function(s.entry)).signature.parameter != null) return error.UnsupportedEntry;
+        }
         try s.units.ensureTotalCapacity(a, queue.count());
         var i: usize = 0;
         while (i < queue.count()) : (i += 1) {
             const key = queue.keys()[i];
             const work = queue.values()[i];
-            const p = &work.file.program;
-            const name = p.decls.keys()[work.index];
-            const decl = p.decls.values()[work.index];
+            const file = if (work == .function) work.function.file else s.files.by_path.values()[0];
+            const p = &file.program;
+            const decl = switch (work) {
+                .function => |f| p.decls.values()[f.index],
+                .test_root => |t| p.zir.getDeclaration(t.decl),
+            };
             const source = p.tree.getNodeSource(decl.src_node);
             const old = if (session.committed) |prev| prev.units.get(key) else null;
-            var sema = Sema.init(scratch, &s.files, work.file);
-            const reuse = old != null and std.mem.eql(u8, old.?.file, work.file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings);
+            var sema = Sema.init(scratch, &s.files, file);
+            const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings);
             var state: Scheduler.State = undefined;
             var line: u32 = undefined;
             if (reuse) {
@@ -102,9 +120,13 @@ const Snapshot = struct {
                 s.reused += 1;
             } else {
                 const input = try s.pending.allocator().create(ir.Function);
-                input.* = sema.analyze(name) catch |err| {
+                input.* = (switch (work) {
+                    .function => |f| sema.analyze(p.decls.keys()[f.index]),
+                    .test_root => sema.analyzeTest(decl),
+                }) catch |err| {
+                    if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
                     if (sema.reason) |reason| session.diagnostic = .{
-                        .file = try session.gpa.dupe(u8, work.file.path),
+                        .file = try session.gpa.dupe(u8, file.path),
                         .location = sema.location,
                         .reason = reason,
                     };
@@ -120,7 +142,7 @@ const Snapshot = struct {
                 bindings[index] = binding.dependency;
                 const symbol = binding.decl.symbol();
                 relocation.* = .{ .target = symbol, .offset = if (reuse) old.?.relocations[index].offset else undefined };
-                try queue.put(scratch, symbol, binding.decl);
+                try queue.put(scratch, symbol, .{ .function = binding.decl });
             }
             const reads = try a.dupe(Program.Read, if (reuse) old.?.reads else sema.reads.items);
             for (reads) |*read| {
@@ -128,7 +150,7 @@ const Snapshot = struct {
                 read.name = try a.dupe(u8, read.name);
             }
             try s.units.put(a, key, .{
-                .file = work.file.path,
+                .file = file.path,
                 .source = source,
                 .line = line,
                 .decl_line = decl.src_line,
@@ -197,6 +219,17 @@ pub fn request(s: *Session, root: []const u8, entry: []const u8) ![]const u8 {
     return first;
 }
 
+pub fn requestTests(s: *Session, root: []const u8, filters: []const []const u8) ![]const u8 {
+    const path = try s.request(root, ":tests");
+    errdefer s.cancel();
+    const d = &s.state.discovering;
+    const arena = d.snapshot.pending.allocator();
+    const owned = try arena.alloc([]const u8, filters.len);
+    for (owned, filters) |*dest, filter| dest.* = try arena.dupe(u8, filter);
+    d.filters = owned;
+    return path;
+}
+
 /// Null means discovery is complete and lowering can start.
 pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     if (s.state != .discovering) return error.NotRequested;
@@ -221,7 +254,10 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
         try Files.checkPath(next_path);
         return next_path;
     }
-    if (files.parsed == 0 and std.mem.eql(u8, d.paths.keys()[0], previous.by_path.keys()[0]) and
+    if (d.filters) |filters| {
+        const root = files.by_path.values()[0];
+        d.snapshot.tests = try runner.discover(arena, &root.program.zir, Io.Dir.path.stem(root.path), filters);
+    } else if (files.parsed == 0 and s.committed.?.tests == null and std.mem.eql(u8, d.paths.keys()[0], previous.by_path.keys()[0]) and
         std.mem.eql(u8, d.snapshot.entry, s.committed.?.entry))
     {
         d.snapshot.release(previous);
@@ -291,9 +327,11 @@ pub fn finish(s: *Session) ![]u8 {
         _ = attempt.pending.reset(.free_all);
     }
     errdefer s.cancel();
-    const atoms = try s.gpa.alloc(Atom, attempt.units.count());
+    const count = attempt.units.count();
+    const atoms = try s.gpa.alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null)));
     defer s.gpa.free(atoms);
-    for (atoms, attempt.units.keys(), attempt.units.values()) |*atom, name, *u| {
+    if (attempt.tests != null) atoms[count] = try test_start.make(attempt.arena.allocator(), attempt.files.by_path.keys()[0], attempt.test_symbols);
+    for (atoms[0..count], attempt.units.keys(), attempt.units.values()) |*atom, name, *u| {
         atom.* = .{
             .name = name,
             .file = u.file,

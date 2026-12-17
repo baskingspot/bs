@@ -1,6 +1,7 @@
 //! Test roots in one main-module file. Sema decides which other namespaces to visit.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -60,6 +61,39 @@ pub fn discover(
         try selected.append(arena, .{ .name = name, .decl = i });
     }
     return selected.items;
+}
+
+pub fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8) !bool {
+    if (statuses.len != tests.len) return error.InvalidTestResults;
+    var failed: usize = 0;
+    var skipped: usize = 0;
+    for (tests, statuses, 1..) |t, status, i| {
+        const label: []const u8 = switch (status) {
+            0 => "OK",
+            1 => blk: {
+                failed += 1;
+                break :blk "FAIL";
+            },
+            2 => blk: {
+                skipped += 1;
+                break :blk "SKIP";
+            },
+            else => return error.InvalidTestResults,
+        };
+        try out.print("{d}/{d} {s}...{s}\n", .{ i, tests.len, t.name, label });
+    }
+    try out.print("{d} passed; {d} skipped; {d} failed.\n", .{ tests.len - failed - skipped, skipped, failed });
+    return failed == 0;
+}
+
+test "only a complete report without failures succeeds" {
+    const tests: [2]Test = @splat(.{ .name = "t", .decl = .main_struct_inst });
+    var out = Io.Writer.Discarding.init(&.{});
+    try testing.expect(try report(&out.writer, &tests, "\x00\x02"));
+    try testing.expect(!try report(&out.writer, &tests, "\x01\x00"));
+    for ([_][]const u8{ "", "\x00", "\x00\x00\x00", "\x00\x03" }) |bytes| {
+        try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, bytes));
+    }
 }
 
 test "Zig 0.17.1 Debug names, source order and --test-filter selection" {
