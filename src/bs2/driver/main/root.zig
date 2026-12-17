@@ -44,11 +44,25 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             return 0;
         },
         .build_exe, .build_obj, .run => |b| .{ b.root, b.target, command == .run },
+        .translate_c => |t| .{ t.header, t.target, false },
         .@"test" => |t| .{ t.root, t.target, t.emit != .none and !t.no_exec },
     };
     const platform = try target.resolve(triple, &builtin.target);
     if (platform.cpu.arch != .x86_64 or platform.os.tag != .linux) return error.UnsupportedBackend;
     if (run and (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux)) return error.CannotRunTarget;
+
+    if (command == .translate_c) {
+        const arena = init.arena.allocator();
+        const zig = try c_sources.discover(arena, io, init.environ_map);
+        const argv = try command.translate_c.plan(arena, zig);
+        // -O Debug alone doesn't select Debug for Zig's JIT-built translator.
+        try init.environ_map.put("ZIG_DEBUG_CMD", "1");
+        var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = init.environ_map });
+        return switch (try child.wait(io)) {
+            .exited => |code| code,
+            else => error.TranslationTerminated,
+        };
+    }
 
     const cwd = Dir.cwd();
     var session = Session.init(init.gpa);

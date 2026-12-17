@@ -10,6 +10,8 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 Both commands also accept `.c` sources. The driver selects Zig 0.17.1 via `BS_ZIG` or `PATH`, runs `zig cc` in Debug and reads the objects and dependency files before removing the batch directory. `zig build test-bs2-cc` exercises the actual toolchain separately from the edit loop. In one `--listen=-` session a header edit changed the result from 42 to an error, then 19, then 42 again. The server reported the header on every update and never replaced the first image with a failed build.
 
+`bs2 translate-c api.h -I include -DNAME=leaf` uses that same Zig installation to translate a header to stdout. Zig builds its translator in Debug with `ZIG_DEBUG_CMD=1`. The command preserves the order of include paths and definitions and forwards diagnostics and exit status.
+
 `zig build coverage-bs2` compiles and links each Zig 0.17.1 behavior file as an independent test root. It inventories top-level tests before asking the session to compile. A failed file contributes no linked tests. The baseline was 0 of 122 roots, with 2,258 tests and 11 additional files without top-level tests. Nested imports brought that to 1 root and 1 test. This is a measure of reach, not a count of passing tests. It runs no images and stays out of the edit loop. Separately, `bs2 test upstream/test/behavior/decltest.zig` runs that first root unmodified.
 
 Unsigned operations support `u8`, `u16`, `u32`, `u64` and pointer-sized `usize` on x86_64. A separate generated grid compared 2,899 checks with upstream Zig in Debug. The composition suite checks the high bit across calls, loop transfers, saturation, division, reversal and checked narrowing.

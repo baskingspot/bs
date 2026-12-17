@@ -125,7 +125,7 @@ pub fn build(b: *std.Build) void {
     const cc = domains.add("interop/cc");
     cc.addImport("target", platform);
     const depfile = domains.add("interop/depfile");
-    _ = domains.add("interop/translate_c");
+    cli.addImport("translate_c", domains.add("interop/translate_c"));
     const protocol = domains.add("build/protocol");
     const runner = domains.add("tooling/test_runner");
     runner.addImport(frontend.name, frontend.module);
@@ -210,6 +210,20 @@ pub fn build(b: *std.Build) void {
         c_smoke.addFileArg(inputs.add("leaf.c", "unsigned char leaf(void) { volatile int x = 41; return x + 1; }"));
         c_smoke.expectExitCode(42);
         cc_step.dependOn(&c_smoke.step);
+        _ = inputs.add("leaf.h", "extern int NAME(long);\n");
+        const translate = b.addRunArtifact(driver_exe);
+        translate.addArgs(&.{ "translate-c", "-target", "x86_64-linux", "-DNAME=leaf", "-I" });
+        translate.addDirectoryArg2(inputs.getDirectory(), .{});
+        translate.addFileArg(inputs.add("api.h", "#include <leaf.h>\n"));
+        translate.expectStdOutMatch("pub extern fn leaf(c_long) c_int;");
+        cc_step.dependOn(&translate.step);
+        const invalid = b.addRunArtifact(driver_exe);
+        invalid.addArg("translate-c");
+        invalid.addFileArg(inputs.add("bad.h", "#error broken_header\n"));
+        invalid.expectExitCode(1);
+        invalid.expectStdOutEqual("");
+        invalid.expectStdErrMatch("bad.h:1:2: error: broken_header");
+        cc_step.dependOn(&invalid.step);
         const suite = inputs.add("suite.zig",
             \\const lib = @import("lib.zig");
             \\fn next(x: u8) u8 { return x + 1; }

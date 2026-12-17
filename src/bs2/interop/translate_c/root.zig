@@ -4,6 +4,22 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+pub const Request = struct {
+    header: []const u8,
+    target: []const u8,
+    /// Validated -I, -isystem and -D arguments, in command-line order.
+    options: []const []const u8,
+
+    /// The caller owns the vector. Strings borrow zig and the parsed command.
+    pub fn plan(r: Request, gpa: Allocator, zig: []const u8) ![]const []const u8 {
+        return std.mem.concat(gpa, []const u8, &.{
+            &.{ zig, "translate-c", "-target", r.target, "-O", "Debug" },
+            r.options,
+            &.{r.header},
+        });
+    }
+};
+
 pub const Operation = union(enum) {
     include: []const u8,
     define: struct {

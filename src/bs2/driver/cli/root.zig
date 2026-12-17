@@ -7,11 +7,14 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const translate_c = @import("translate_c");
+
 pub const usage =
     \\Usage: bs2 build-exe <root.zig> [options] [-femit-bin=<path>]
     \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-femit-bin=<path>]
     \\       bs2 build-exe <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
     \\       bs2 run <root.zig> [options]
+    \\       bs2 translate-c <header.h> [-I dir] [-isystem dir] [-D name[=value]] [-target <triple>] [-O Debug]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
     \\                [-fno-emit-bin | -femit-bin[=<path>]] [--test-no-exec]
     \\       bs2 help | version
@@ -29,6 +32,7 @@ pub const Command = union(enum) {
     build_exe: Build,
     build_obj: Build,
     run: Build,
+    translate_c: translate_c.Request,
     @"test": Test,
 };
 
@@ -74,8 +78,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     const run = std.mem.eql(u8, cmd, "run");
     const is_test = std.mem.eql(u8, cmd, "test");
     const object = std.mem.eql(u8, cmd, "build-obj");
-    if (!run and !is_test and !object and !std.mem.eql(u8, cmd, "build-exe")) return error.UnknownCommand;
+    const translate = std.mem.eql(u8, cmd, "translate-c");
+    if (!run and !is_test and !object and !translate and !std.mem.eql(u8, cmd, "build-exe")) return error.UnknownCommand;
 
+    var options: std.ArrayList([]const u8) = .empty;
     var filters: std.ArrayList([]const u8) = .empty;
     var c_sources: std.ArrayList([]const u8) = .empty;
     var objects: std.ArrayList([]const u8) = .empty;
@@ -96,7 +102,33 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         errdefer invalid_arg.* = arg;
-        if (std.mem.eql(u8, arg, "--listen=-")) {
+        if (std.mem.eql(u8, arg, "-target")) {
+            if (target != null) return error.DuplicateOption;
+            i += 1;
+            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingTarget;
+            target = args[i];
+        } else if (std.mem.eql(u8, arg, "-O") or std.mem.eql(u8, arg, "-Odebug")) {
+            if (debug) return error.DuplicateOption;
+            if (arg.len == 2) {
+                i += 1;
+                if (i == args.len or !std.mem.eql(u8, args[i], "Debug")) return error.ExpectedDebug;
+            }
+            debug = true;
+        } else if (translate) {
+            // Zig expands response files before parsing even option operands.
+            if (std.mem.eql(u8, arg, "-I") or std.mem.eql(u8, arg, "-D") or std.mem.eql(u8, arg, "-isystem")) {
+                i += 1;
+                if (i == args.len or args[i].len == 0 or args[i][0] == '-' or args[i][0] == '@') return error.MissingArgument;
+                try options.appendSlice(arena, &.{ arg, args[i] });
+            } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
+                try options.append(arena, arg);
+            } else {
+                if (std.mem.startsWith(u8, arg, "-")) return error.UnsupportedOption;
+                if (root != null) return error.UnexpectedArgument;
+                if (!std.mem.endsWith(u8, arg, ".h") or arg[0] == '@') return error.InvalidRoot;
+                root = arg;
+            }
+        } else if (std.mem.eql(u8, arg, "--listen=-")) {
             if (run or is_test or object) return error.UnsupportedOption;
             if (listen) return error.DuplicateOption;
             listen = true;
@@ -110,9 +142,6 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             if (!std.mem.endsWith(u8, file, ".zig")) return error.InvalidRoot;
             module_root = true;
             root = file;
-        } else if (std.mem.eql(u8, arg, "-Odebug")) {
-            if (debug) return error.DuplicateOption;
-            debug = true;
         } else if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
             if (is_test or object) return error.UnsupportedOption;
             if (entry != null) return error.DuplicateOption;
@@ -137,16 +166,6 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             i += 1;
             if (i == args.len) return error.MissingTestFilter;
             try filters.append(arena, args[i]);
-        } else if (std.mem.eql(u8, arg, "-target")) {
-            if (target != null) return error.DuplicateOption;
-            i += 1;
-            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingTarget;
-            target = args[i];
-        } else if (std.mem.eql(u8, arg, "-O")) {
-            if (debug) return error.DuplicateOption;
-            i += 1;
-            if (i == args.len or !std.mem.eql(u8, args[i], "Debug")) return error.ExpectedDebug;
-            debug = true;
         } else {
             if (std.mem.startsWith(u8, arg, "-")) return error.UnsupportedOption;
             if (!object and !is_test) {
@@ -170,6 +189,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     }
     const file = root orelse return error.MissingRoot;
     const triple = target orelse "native";
+    if (translate) return .{ .translate_c = .{ .header = file, .target = triple, .options = options.items } };
     if (!listen and (module_root or maker.count() != 0)) return error.UnsupportedOption;
     if (listen and output != null) return error.ListenWithExplicitOutput;
     const name = maker.get(.@"--name") orelse Io.Dir.path.stem(file);
@@ -194,6 +214,22 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     };
     if (object) return .{ .build_obj = build };
     return if (run) .{ .run = build } else .{ .build_exe = build };
+}
+
+test "translate-c plans one header and only ordered preprocessor options" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request = (try parse(a, &.{ "translate-c", "-Ifirst", "a b.h", "-D", "N=1 + 2", "-I", "next dir", "-DFLAG", "-isystem", "sys" })).translate_c;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "my zig", "translate-c", "-target", "native", "-O", "Debug", "-Ifirst", "-D", "N=1 + 2", "-I", "next dir", "-DFLAG", "-isystem", "sys", "a b.h" }), try request.plan(a, "my zig"));
+    try testing.expectError(error.MissingRoot, parse(a, &.{ "translate-c", "-DFLAG" }));
+    try testing.expectError(error.UnexpectedArgument, parse(a, &.{ "translate-c", "a.h", "b.h" }));
+    try testing.expectError(error.InvalidRoot, parse(a, &.{ "translate-c", "@args.h" }));
+    try testing.expectError(error.InvalidRoot, parse(a, &.{ "translate-c", "a.c" }));
+    try testing.expectError(error.MissingArgument, parse(a, &.{ "translate-c", "a.h", "-I", "@args" }));
+    try testing.expectError(error.MissingArgument, parse(a, &.{ "translate-c", "a.h", "-D" }));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "translate-c", "a.h", "--listen=-" }));
+    try testing.expectError(error.ExpectedDebug, parse(a, &.{ "translate-c", "a.h", "-O", "ReleaseFast" }));
 }
 
 test "only executables accept C, object and archive paths, in input order" {
