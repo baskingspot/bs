@@ -1,0 +1,200 @@
+//! Read Zig 0.17 error unions and direct `try` calls from successful AstGen
+//! output. All references borrow the same ZIR. Sema resolves names, checks
+//! payload types and lowers the call and its arguments in evaluation order.
+
+const testing = @import("std").testing;
+
+const frontend = @import("frontend");
+const Ast = frontend.Ast;
+const Zir = frontend.Zir;
+const Inst = Zir.Inst;
+
+pub const ReturnType = struct {
+    /// `.none` means an inferred error set. Explicit sets still need checking.
+    error_set: Inst.Ref,
+    payload: Inst.Ref,
+};
+
+/// Pass getFnInfo for a .func or .func_inferred declaration. A plain
+/// return type gives null. Never discard code computing a return type.
+pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?ReturnType {
+    const body = info.ret_ty_body;
+    if (info.ret_ty_is_generic) return error.UnsupportedSignature;
+    if (info.inferred_error_set) {
+        if (body.len != 0) return error.UnsupportedSignature;
+        return .{ .error_set = .none, .payload = info.ret_ty_ref };
+    }
+    if (body.len == 0) return null;
+
+    // [decl_val or error_set_decl], error_union_type, break_inline.
+    if (body.len != 2 and body.len != 3) return error.UnsupportedSignature;
+    const ty = body[body.len - 2];
+    const end = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (end.tag != .break_inline or end.data.@"break".operand != ty.toRef()) return error.UnsupportedSignature;
+    const union_type = zir.instructions.get(@backingInt(ty));
+    if (union_type.tag != .error_union_type) return error.UnsupportedSignature;
+    const bin = zir.extraData(Inst.Bin, union_type.data.pl_node.payload_index).data;
+    if (bin.rhs.toIndex() != null) return error.UnsupportedSignature;
+    if (body.len == 2) {
+        if (bin.lhs != .anyerror_type) return error.UnsupportedSignature;
+    } else {
+        const set = zir.instructions.items(.tag)[@backingInt(body[0])];
+        if (bin.lhs != body[0].toRef() or (set != .decl_val and set != .error_set_decl)) return error.UnsupportedSignature;
+    }
+    return .{ .error_set = bin.lhs, .payload = bin.rhs };
+}
+
+/// Pass the `try` syntax node and its ZIR result (the operand of
+/// ensure_result_used for a statement or dbg_var_val for a const binding).
+/// Checking syntax matters: `const x = f(); try x;` also points at a call,
+/// but emitting it here would run f twice.
+pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{UnsupportedBody}!Inst.Index {
+    if (tree.language != .zig_0_17 or tree.nodeTag(node) != .@"try") return error.UnsupportedBody;
+    var buf: [1]Ast.Node.Index = undefined;
+    if (tree.fullCall(&buf, tree.nodeData(node).node) == null) return error.UnsupportedBody;
+    const inst = zir.instructions.get(@backingInt(i));
+    if (inst.tag != .@"try") return error.UnsupportedBody;
+    const unwrap = zir.extraData(Inst.Try, inst.data.pl_node.payload_index);
+    const call = unwrap.data.operand.toIndex() orelse return error.UnsupportedBody;
+    const tags = zir.instructions.items(.tag);
+    const tag = tags[@backingInt(call)];
+    if (tag != .call and tag != .field_call) return error.UnsupportedBody;
+
+    // A defer or errdefer adds work between extracting and returning the
+    // error. Only the bare propagation edge can be replaced by a branch.
+    if (unwrap.data.body_len != 3) return error.UnsupportedBody;
+    const body = zir.bodySlice(unwrap.end, 3);
+    const code = zir.instructions.get(@backingInt(body[0]));
+    const ret = zir.instructions.get(@backingInt(body[2]));
+    if (code.tag != .err_union_code or code.data.un_node.operand != unwrap.data.operand or
+        tags[@backingInt(body[1])] != .dbg_stmt or
+        ret.tag != .ret_node or ret.data.un_node.operand != body[0].toRef()) return error.UnsupportedBody;
+    return call;
+}
+
+const Fixture = struct {
+    tree: Ast,
+    zir: Zir,
+
+    fn init(source: [:0]const u8) !Fixture {
+        var tree = try Ast.parse(testing.allocator, source, .{ .language = .zig_0_17 });
+        errdefer tree.deinit(testing.allocator);
+        try testing.expectEqual(0, tree.errors.len);
+        var zir = try frontend.AstGen.generate(testing.allocator, tree);
+        errdefer zir.deinit(testing.allocator);
+        try testing.expect(!zir.hasCompileErrors());
+        return .{ .tree = tree, .zir = zir };
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.zir.deinit(testing.allocator);
+        f.tree.deinit(testing.allocator);
+        f.* = undefined;
+    }
+
+    fn function(f: Fixture, index: usize) Zir.FnInfo {
+        var n: usize = 0;
+        for (f.zir.instructions.items(.tag), 0..) |tag, i| {
+            if (tag != .func and tag != .func_inferred) continue;
+            if (n == index) return f.zir.getFnInfo(@fromBackingInt(@intCast(i)));
+            n += 1;
+        }
+        unreachable;
+    }
+
+    fn readTry(f: Fixture, marker: Inst.Tag) !Inst.Index {
+        for (f.tree.nodes.items(.tag), 0..) |tag, n| {
+            if (tag != .@"try") continue;
+            for (f.zir.instructions.items(.tag), f.zir.instructions.items(.data)) |op, data| {
+                if (op != marker) continue;
+                const ref = if (op == .dbg_var_val) data.str_op.operand else data.un_node.operand;
+                const i = ref.toIndex() orelse continue;
+                if (f.zir.instructions.items(.tag)[@backingInt(i)] != .@"try") continue;
+                return tryCall(f.tree, f.zir, @fromBackingInt(@intCast(n)), i);
+            }
+        }
+        return error.MissingTry;
+    }
+};
+
+test "try expect propagates the inferred error or falls through with void" {
+    var f = try Fixture.init(
+        \\fn expect(ok: bool) !void { if (!ok) return error.Bad; }
+        \\test { try expect(true); }
+    );
+    defer f.deinit();
+    const info = f.function(0);
+    const ty = (try returnType(f.zir, info)).?;
+    try testing.expectEqual(.none, ty.error_set);
+    try testing.expectEqual(.void_type, ty.payload);
+    const last = f.zir.instructions.get(@backingInt(info.body[info.body.len - 1]));
+    try testing.expectEqual(.ret_implicit, last.tag);
+    try testing.expectEqual(.void_value, last.data.un_tok.operand);
+    const call = try f.readTry(.ensure_result_used);
+    try testing.expectEqual(.call, f.zir.instructions.items(.tag)[@backingInt(call)]);
+}
+
+test "try preserves a namespace call" {
+    var f = try Fixture.init(
+        \\const checks = struct { fn run() !void {} };
+        \\test { try checks.run(); }
+    );
+    defer f.deinit();
+    const call = try f.readTry(.ensure_result_used);
+    try testing.expectEqual(.field_call, f.zir.instructions.items(.tag)[@backingInt(call)]);
+}
+
+test "const binding unwraps the typed result of a call" {
+    var f = try Fixture.init(
+        \\fn next(x: u8) !u8 { if (x == 0) return error.Bad; return x + 1; }
+        \\test { const n = try next(2); if (n != 3) return error.Wrong; }
+    );
+    defer f.deinit();
+    const ty = (try returnType(f.zir, f.function(0))).?;
+    try testing.expectEqual(.u8_type, ty.payload);
+    const call = try f.readTry(.dbg_var_val);
+    const data = f.zir.instructions.items(.data)[@backingInt(call)];
+    const callee = f.zir.extraData(Inst.Call, data.pl_node.payload_index).data.callee.toIndex().?;
+    try testing.expectEqualStrings("next", f.zir.instructions.items(.data)[@backingInt(callee)].str_tok.get(f.zir));
+}
+
+test "explicit sets retain their identity; plain returns are distinct" {
+    var f = try Fixture.init(
+        \\const E = error{Bad};
+        \\fn a() E!u16 { return 7; }
+        \\fn b() error{Bad}!bool { return true; }
+        \\fn c() anyerror!void {}
+        \\fn d() u8 { return 2; }
+    );
+    defer f.deinit();
+    const a = (try returnType(f.zir, f.function(0))).?;
+    const b = (try returnType(f.zir, f.function(1))).?;
+    const c = (try returnType(f.zir, f.function(2))).?;
+    const tags = f.zir.instructions.items(.tag);
+    try testing.expectEqual(.decl_val, tags[@backingInt(a.error_set.toIndex().?)]);
+    try testing.expectEqual(.u16_type, a.payload);
+    try testing.expectEqual(.error_set_decl, tags[@backingInt(b.error_set.toIndex().?)]);
+    try testing.expectEqual(.bool_type, b.payload);
+    try testing.expectEqual(.anyerror_type, c.error_set);
+    try testing.expectEqual(.void_type, c.payload);
+    try testing.expect(try returnType(f.zir, f.function(3)) == null);
+}
+
+test "computed types cannot be skipped" {
+    var f = try Fixture.init(
+        \\fn set() type { return error{Bad}; }
+        \\fn a() set()!u8 { return 1; }
+        \\fn b() !@TypeOf(true) { return true; }
+    );
+    defer f.deinit();
+    try testing.expectError(error.UnsupportedSignature, returnType(f.zir, f.function(1)));
+    try testing.expectError(error.UnsupportedSignature, returnType(f.zir, f.function(2)));
+}
+
+test "do not discard deferred work or repeat a stored call" {
+    inline for (.{ "defer cleanup(); try run();", "errdefer cleanup(); try run();", "const saved = run(); try saved;" }) |stmt| {
+        var f = try Fixture.init("fn cleanup() void {} fn run() !void {} test { " ++ stmt ++ " }");
+        defer f.deinit();
+        try testing.expectError(error.UnsupportedBody, f.readTry(.ensure_result_used));
+    }
+}

@@ -1,0 +1,96 @@
+//! Logical POSIX paths. The package has no host name or parent, so an
+//! absolute path or a walk above the root cannot name a package file.
+
+const std = @import("std");
+const print = std.debug.print;
+const Io = std.Io;
+const path = Io.Dir.path;
+const mem = std.mem;
+const testing = std.testing;
+
+pub const Error = mem.Allocator.Error || error{ OutsidePackage, NamedModule, ForbiddenSeparator, UnsupportedZon };
+
+/// `importer` is a canonical package-relative file name. The result borrows
+/// `literal` or lives in `arena`; keep both alive and do not free it separately.
+pub fn resolve(arena: mem.Allocator, importer: []const u8, literal: []const u8) Error![]const u8 {
+    // bs2 separates file and declaration with ':' and ELF strings with NUL.
+    if (mem.findAny(u8, literal, ":\x00") != null) return error.ForbiddenSeparator;
+    if (mem.endsWith(u8, literal, ".zon")) return error.UnsupportedZon;
+    if (!mem.endsWith(u8, literal, ".zig")) return error.NamedModule;
+    if (path.isAbsolutePosix(literal)) return error.OutsidePackage;
+
+    const dir = path.dirnamePosix(importer) orelse "";
+    if (mem.findScalar(u8, literal, '/') == null) {
+        if (dir.len == 0) return literal;
+        return mem.concat(arena, u8, &.{ dir, "/", literal });
+    }
+    const result = try path.resolveAllocPosix(arena, &.{ dir, literal });
+    if (mem.startsWith(u8, result, "../")) {
+        arena.free(result);
+        return error.OutsidePackage;
+    }
+    return result;
+}
+
+test "root siblings borrow the literal, including POSIX backslashes" {
+    for ([_][]const u8{ "lib.zig", ".zig", "a\\b.zig", "...zig" }) |literal| {
+        const result = try resolve(testing.failing_allocator, "root.zig", literal);
+        try testing.expectEqualStrings(literal, result);
+        try testing.expect(result.ptr == literal.ptr);
+    }
+    try testing.expectError(error.OutOfMemory, resolve(testing.failing_allocator, "sub/a.zig", "b.zig"));
+    try testing.expectError(error.OutOfMemory, resolve(testing.failing_allocator, "root.zig", "sub/b.zig"));
+}
+
+test "classify the literal before normalization" {
+    const a = testing.failing_allocator;
+    for ([_][]const u8{ "std", "", "lib.ZIG", "lib.zig/", "./lib" }) |name| {
+        try testing.expectError(error.NamedModule, resolve(a, "root.zig", name));
+    }
+    try testing.expectError(error.UnsupportedZon, resolve(a, "root.zig", "x.zon"));
+    try testing.expectError(error.OutsidePackage, resolve(a, "sub/a.zig", "//x.zig"));
+    try testing.expectError(error.ForbiddenSeparator, resolve(a, "root.zig", "a:b/../x.zig"));
+    try testing.expectError(error.ForbiddenSeparator, resolve(a, "root.zig", "a\x00b.zig"));
+}
+
+test "all short component walks agree with a directory stack" {
+    const choices = [_][]const u8{ "", ".", "..", "...", "x", "y.zig" };
+    const count = 1 + choices.len * (1 + choices.len * (1 + choices.len));
+    for ([_][]const u8{ "root.zig", "a/root.zig", "a/b/root.zig" }, 0..) |importer, depth| {
+        for (0..count) |n| {
+            var stack: [5][]const u8 = .{ "a", "b", undefined, undefined, undefined };
+            var top = depth;
+            var outside = false;
+            var buf: [64]u8 = undefined;
+            var literal = Io.Writer.fixed(&buf);
+            var code = n;
+            while (code != 0) : (code /= choices.len) {
+                code -= 1; // Zero ends the walk; each other value selects a branch.
+                const component = choices[code % choices.len];
+                if (literal.end == 0 and component.len == 0) outside = true;
+                try literal.print("{s}/", .{component});
+                if (component.len == 0 or mem.eql(u8, component, ".")) continue;
+                if (mem.eql(u8, component, "..")) {
+                    if (top == 0) outside = true else top -= 1;
+                } else {
+                    stack[top] = component;
+                    top += 1;
+                }
+            }
+            try literal.writeAll("z.zig");
+            errdefer print("from {s} import {s}\n", .{ importer, literal.buffered() });
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const result = resolve(arena.allocator(), importer, literal.buffered());
+            if (outside) {
+                try testing.expectError(error.OutsidePackage, result);
+            } else {
+                var expected_buf: [64]u8 = undefined;
+                var expected = Io.Writer.fixed(&expected_buf);
+                for (stack[0..top]) |dir| try expected.print("{s}/", .{dir});
+                try expected.writeAll("z.zig");
+                try testing.expectEqualStrings(expected.buffered(), try result);
+            }
+        }
+    }
+}

@@ -3,11 +3,13 @@
 
 const std = @import("std");
 const print = std.debug.print;
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 pub const usage =
     \\Usage: bs2 build-exe <root.zig> [options] [-femit-bin=<path>]
+    \\       bs2 build-exe <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
     \\       bs2 run <root.zig> [options]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
     \\                [-fno-emit-bin | -femit-bin[=<path>]] [--test-no-exec]
@@ -42,11 +44,17 @@ pub const Build = struct {
     entry: []const u8,
     output: ?[]const u8,
     target: []const u8,
+    listen: ?struct { name: []const u8, cache_dir: []const u8 },
 };
 
 /// The result borrows argument bytes. The arena owns the filter list,
 /// including any storage allocated before a parse error.
 pub fn parse(arena: Allocator, args: []const []const u8) !Command {
+    var unsupported: ?[]const u8 = null;
+    return parseReporting(arena, args, &unsupported);
+}
+
+pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *?[]const u8) !Command {
     if (args.len == 0) return error.MissingCommand;
     const cmd = args[0];
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
@@ -69,10 +77,33 @@ pub fn parse(arena: Allocator, args: []const []const u8) !Command {
     var no_exec = false;
     var target: ?[]const u8 = null;
     var debug = false;
+    var listen = false;
+    var module_root = false;
+    // Maker supplies all five. Sibling imports don't use the library or global cache.
+    const MakerOption = enum { @"--name", @"--cache-dir", @"--global-cache-dir", @"--build-root", @"--zig-lib-dir" };
+    var maker: std.EnumMap(MakerOption, []const u8) = .{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
+        errdefer invalid_arg.* = arg;
+        if (std.mem.eql(u8, arg, "--listen=-")) {
+            if (run or is_test) return error.UnsupportedOption;
+            if (listen) return error.DuplicateOption;
+            listen = true;
+        } else if (std.meta.stringToEnum(MakerOption, arg)) |key| {
+            if (maker.contains(key)) return error.DuplicateOption;
+            i += 1;
+            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
+            maker.put(key, args[i]);
+        } else if (std.mem.cutPrefix(u8, arg, "-Mroot=")) |file| {
+            if (root != null) return error.UnexpectedArgument;
+            if (!std.mem.endsWith(u8, file, ".zig")) return error.InvalidRoot;
+            module_root = true;
+            root = file;
+        } else if (std.mem.eql(u8, arg, "-Odebug")) {
+            if (debug) return error.DuplicateOption;
+            debug = true;
+        } else if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
             if (is_test) return error.UnsupportedOption;
             if (entry != null) return error.DuplicateOption;
             if (!std.zig.isValidId(name)) return error.InvalidEntry;
@@ -115,6 +146,10 @@ pub fn parse(arena: Allocator, args: []const []const u8) !Command {
     }
     const file = root orelse return error.MissingRoot;
     const triple = target orelse "native";
+    if (!listen and (module_root or maker.count() != 0)) return error.UnsupportedOption;
+    if (listen and output != null) return error.ListenWithExplicitOutput;
+    const name = maker.get(.@"--name") orelse Io.Dir.path.stem(file);
+    if (listen and (name.len == 0 or std.mem.findAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))) return error.InvalidOutput;
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
     if (is_test) return .{ .@"test" = .{
         .root = file,
@@ -128,8 +163,24 @@ pub fn parse(arena: Allocator, args: []const []const u8) !Command {
         .output = output,
         .entry = entry orelse "main",
         .target = triple,
+        .listen = if (listen) .{ .name = name, .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache" } else null,
     };
     return if (run) .{ .run = build } else .{ .build_exe = build };
+}
+
+test "listen accepts one Maker root and confines output to its digest directory" {
+    const a = testing.allocator;
+    const b = (try parse(a, &.{ "build-exe", "-Odebug", "-Mroot=src/app.zig", "--name", "tool", "--cache-dir", "cache", "--listen=-" })).build_exe;
+    try testing.expectEqualStrings("src/app.zig", b.root);
+    try testing.expectEqualStrings("tool", b.listen.?.name);
+    try testing.expectEqualStrings("cache", b.listen.?.cache_dir);
+    for ([_][]const u8{ "run", "test" }) |cmd| try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "--listen=-" }));
+    try testing.expectError(error.InvalidOutput, parse(a, &.{ "build-exe", "a.zig", "--listen=-", "--name", "../bad" }));
+    try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "build-exe", "a.zig", "-femit-bin=foo", "--listen=-" }));
+    try testing.expectError(error.DuplicateOption, parse(a, &.{ "build-exe", "a.zig", "--listen=-", "--listen=-" }));
+    var unsupported: ?[]const u8 = null;
+    try testing.expectError(error.UnsupportedOption, parseReporting(a, &.{ "build-exe", "a.zig", "-Mdep=b.zig", "--listen=-" }, &unsupported));
+    try testing.expectEqualStrings("-Mdep=b.zig", unsupported.?);
 }
 
 test "standalone commands take no operands" {

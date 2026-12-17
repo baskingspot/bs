@@ -51,8 +51,11 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
         slot.value_ptr.* = @intCast(end);
         if (std.mem.eql(u8, atom.name, entry)) entry_file = atom.file;
         if (!(try files.getOrPut(gpa, atom.file)).found_existing) {
-            if (atom.file.len == 0 or std.mem.findAny(u8, atom.file, "\x00/\\") != null or
-                std.mem.eql(u8, atom.file, ".") or std.mem.eql(u8, atom.file, "..")) return error.InvalidAtom;
+            if (std.mem.findAny(u8, atom.file, "\x00:") != null) return error.InvalidAtom;
+            var components = std.mem.splitScalar(u8, atom.file, '/');
+            while (components.next()) |part| {
+                if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidAtom;
+            }
             header_size += atom.file.len + 4; // NUL, directory, timestamp, size
             if (header_size >= 0xfffffff0) return error.ImageTooLarge;
         }
@@ -289,6 +292,18 @@ fn writeLines(w: *Writer, atoms: []const Atom, files: *const Files, header_size:
         try w.writeLeb128(atom.code.len);
     }
     try w.writeAll("\x00\x01\x01"); // end_sequence
+}
+
+test "DWARF file names preserve canonical package paths" {
+    const a = testing.allocator;
+    var main: Atom = .{ .name = "main", .file = "a/.../b\\c.zig", .line = 1, .code = "\xc3", .calls = &.{} };
+    const image = try link(a, &.{main}, "main");
+    defer a.free(image);
+    try testing.expect(std.mem.find(u8, image, "a/.../b\\c.zig\x00\x00\x00\x00") != null);
+    for ([_][]const u8{ "", ".", "..", "/a", "a/", "a//b", "a/./b", "a/../b", "a/..", "a\x00b", "a:b" }) |bad| {
+        main.file = bad;
+        try testing.expectError(error.InvalidAtom, link(a, &.{main}, "main"));
+    }
 }
 
 test "forward and backward calls use the end of each displacement" {

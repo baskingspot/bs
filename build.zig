@@ -117,6 +117,7 @@ pub fn build(b: *std.Build) void {
     const diagnostic = domains.add("common/diagnostic");
     diagnostic.addImport("source", source);
     bs2.addImport("source", source);
+    bs2.addImport("import_path", domains.add("common/import_path"));
     bs2.addImport("diagnostic", diagnostic);
     const platform = domains.add("common/target");
     const cli = domains.add("driver/cli");
@@ -124,20 +125,23 @@ pub fn build(b: *std.Build) void {
     domains.add("interop/cc").addImport("target", platform);
     _ = domains.add("interop/depfile");
     _ = domains.add("interop/translate_c");
-    _ = domains.add("build/protocol");
+    const protocol = domains.add("build/protocol");
     const runner = domains.add("tooling/test_runner");
     runner.addImport(frontend.name, frontend.module);
     bs2.addImport("test_runner", runner);
-    _ = domains.add("link/archive");
-    _ = domains.add("link/elf_object");
     const atom = domains.add("link/atom");
+    const objects = domains.add("link/objects");
+    objects.addImport("archive", domains.add("link/archive"));
+    objects.addImport("elf_object", domains.add("link/elf_object"));
+    objects.addImport("atom", atom);
+    bs2.addImport("objects", objects);
     const elf = domains.add("link/elf");
     elf.addImport("atom", atom);
     bs2.addImport("atom", atom);
     bs2.addImport("elf", elf);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
-    inline for (.{ "aggregate", "iteration" }) |name| {
+    inline for (.{ "aggregate", "iteration", "subscript", "error_flow" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport(frontend.name, frontend.module);
         bs2.addImport(name, module);
@@ -167,6 +171,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "test_runner", .module = runner },
             .{ .name = "target", .module = platform },
             .{ .name = "cli", .module = cli },
+            .{ .name = "protocol", .module = protocol },
             .{ .name = "toolchain", .module = toolchain },
         },
     });

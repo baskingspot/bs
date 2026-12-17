@@ -250,11 +250,7 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
         return err;
     };
     for (imports) |dep| try d.paths.put(arena, dep, {});
-    if (files.by_path.count() < d.paths.count()) {
-        const next_path = d.paths.keys()[files.by_path.count()];
-        try Files.checkPath(next_path);
-        return next_path;
-    }
+    if (files.by_path.count() < d.paths.count()) return d.paths.keys()[files.by_path.count()];
     if (d.filters) |filters| {
         const root = files.by_path.values()[0];
         d.snapshot.tests = try runner.discover(arena, &root.program.zir, Io.Dir.path.stem(root.path), filters);
@@ -371,5 +367,6 @@ pub fn compileFiles(s: *Session, sources: []const Source, entry: []const u8) ![]
 }
 
 test {
+    _ = @import("import_tests.zig");
     _ = @import("tests.zig");
 }

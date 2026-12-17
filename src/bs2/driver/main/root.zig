@@ -4,9 +4,11 @@
 const std = @import("std");
 const Io = std.Io;
 const Dir = Io.Dir;
+const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
 const cli = @import("cli");
+const protocol = @import("protocol");
 const Session = @import("session");
 const target = @import("target");
 const runner = @import("test_runner");
@@ -17,8 +19,11 @@ pub fn main(init: std.process.Init) !u8 {
     var buf: [4096]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(init.io, &buf);
     const w = &stderr.interface;
-    const command = cli.parse(init.arena.allocator(), args[1..]) catch |err| {
-        try w.print("bs2: {t}\n{s}", .{ err, cli.usage });
+    var unsupported: ?[]const u8 = null;
+    const command = cli.parseReporting(init.arena.allocator(), args[1..], &unsupported) catch |err| {
+        try w.print("bs2: {t}", .{err});
+        if (unsupported) |arg| try w.print(": {f}", .{std.zig.fmtString(arg)});
+        try w.writeAll("\n" ++ cli.usage);
         try w.flush();
         return 1;
     };
@@ -45,30 +50,23 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     if (run and (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux)) return error.CannotRunTarget;
 
     const cwd = Dir.cwd();
-    const parent = Dir.path.dirname(root) orelse ".";
-    const dir = try cwd.openDir(io, parent, .{});
-    defer dir.close(io);
     var session = Session.init(init.gpa);
     defer session.deinit();
-    const basename = Dir.path.basename(root);
-    var requested: ?[]const u8 = switch (command) {
-        .@"test" => |t| try session.requestTests(basename, t.filters),
-        .build_exe, .run => |b| try session.request(basename, b.entry),
-        else => unreachable,
-    };
-    while (requested) |name| {
-        const bytes = dir.readFileAllocOptions(io, name, init.gpa, .limited(1 << 28), .of(u8), 0) catch |err| {
-            try errors.print("bs2: cannot read {f}: {t}\n", .{ std.zig.fmtString(name), err });
-            return 1;
-        };
-        defer init.gpa.free(bytes);
-        requested = session.supply(bytes) catch |err| {
-            var d = session.diagnostic orelse return err;
-            if (Dir.path.dirname(root) != null) d.file = try Dir.path.join(init.arena.allocator(), &.{ parent, d.file });
-            try d.write(errors);
-            return 1;
-        };
+    if (command == .build_exe and command.build_exe.listen != null) {
+        try serve(io, &session, command.build_exe);
+        return 0;
     }
+    var revision: Revision = .init(init.arena.allocator(), root);
+    revision.analyze(io, &session, command) catch |err| {
+        if (session.diagnostic) |diag| {
+            var d = diag;
+            d.file = try revision.path(d.file);
+            try d.write(errors);
+        } else if (revision.reading) |path| {
+            try errors.print("bs2: cannot read {f}: {t}\n", .{ std.zig.fmtString(path), err });
+        } else return err;
+        return 1;
+    };
     // The final supply analyzed all selected roots and their dependencies.
     if (command == .@"test" and command.@"test".emit == .none) return 0;
     try session.generate();
@@ -87,10 +85,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         break :blk try init.arena.allocator().print(".zig-cache/bs2/run/{x}", .{&nonce});
     };
     if (std.mem.endsWith(u8, path, ".zig")) return error.InvalidOutput;
-    var file = try cwd.createFileAtomic(io, path, .{ .permissions = .executable_file, .replace = output != null, .make_path = output == null });
-    defer file.deinit(io);
-    try file.file.writeStreamingAll(io, image);
-    if (output != null) try file.replace(io) else try file.link(io);
+    try publish(io, path, image, if (output == null) .temporary else .explicit);
     defer if (output == null) cwd.deleteFile(io, path) catch |err| std.log.warn("cannot remove {s}: {t}", .{ path, err });
     if (!run) return 0;
     if (command == .@"test") {
@@ -116,4 +111,135 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             return 1;
         },
     };
+}
+
+fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, cache }) !void {
+    var file = try Dir.cwd().createFileAtomic(io, path, .{ .permissions = .executable_file, .replace = mode != .temporary, .make_path = mode != .explicit });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, image);
+    if (mode == .temporary) try file.link(io) else try file.replace(io);
+}
+
+const Revision = struct {
+    arena: Allocator,
+    root: []const u8,
+    reading: ?[]const u8,
+    inputs: std.ArrayList(u8),
+
+    fn init(arena: Allocator, root: []const u8) Revision {
+        return .{ .arena = arena, .root = root, .reading = null, .inputs = .empty };
+    }
+
+    fn path(r: *Revision, name: []const u8) ![]const u8 {
+        const parent = Dir.path.dirname(r.root) orelse return r.arena.dupe(u8, name);
+        return Dir.path.join(r.arena, &.{ parent, name });
+    }
+
+    fn analyze(r: *Revision, io: Io, session: *Session, command: cli.Command) !void {
+        const basename = Dir.path.basename(r.root);
+        var requested: ?[]const u8 = switch (command) {
+            .@"test" => |t| try session.requestTests(basename, t.filters),
+            .build_exe, .run => |b| try session.request(basename, b.entry),
+            else => unreachable,
+        };
+        errdefer session.cancel();
+        while (requested) |name| {
+            const input = try r.path(name);
+            if (command == .build_exe and command.build_exe.listen != null) {
+                if (r.inputs.items.len != 0) try r.inputs.append(r.arena, 0);
+                try r.inputs.append(r.arena, @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1);
+                try r.inputs.appendSlice(r.arena, input);
+            }
+            r.reading = input;
+            const bytes = try Dir.cwd().readFileAllocOptions(io, input, session.gpa, .limited(1 << 28), .of(u8), 0);
+            defer session.gpa.free(bytes);
+            r.reading = null;
+            requested = try session.supply(bytes);
+        }
+    }
+
+    fn update(r: *Revision, io: Io, session: *Session, build: cli.Build) ![std.Build.Cache.bin_digest_len]u8 {
+        try r.analyze(io, session, .{ .build_exe = build });
+        errdefer session.cancel();
+        try session.generate();
+        const image = try session.finish();
+        defer session.gpa.free(image);
+        const opts = build.listen.?;
+        var digest: [std.Build.Cache.bin_digest_len]u8 = undefined;
+        std.crypto.hash.Blake3.hash(image, &digest, .{});
+        const output = try r.arena.print("{s}/o/{x}/{s}", .{ opts.cache_dir, &digest, opts.name });
+        try publish(io, output, image, .cache);
+        return digest;
+    }
+
+    fn failure(r: *Revision, session: *Session, err: anyerror) !std.zig.ErrorBundle {
+        var wip = try std.zig.ErrorBundle.Wip.init(r.arena);
+        defer wip.deinit();
+        if (session.diagnostic) |d| {
+            var text: Io.Writer.Allocating = .init(r.arena);
+            try d.writeMessage(&text.writer);
+            try wip.addRootErrorMessage(.{
+                .msg = try wip.addString(std.mem.trimEnd(u8, text.written(), "\n")),
+                .src_loc = try wip.addSourceLocation(.{
+                    .src_path = try wip.addString(try r.path(d.file)),
+                    .line = d.location.line - 1,
+                    .column = d.location.column - 1,
+                    .span_start = 0,
+                    .span_main = 0,
+                    .span_end = 0,
+                }),
+            });
+        } else {
+            const message = if (r.reading) |input| try r.arena.print("cannot read {f}: {t}", .{ std.zig.fmtString(input), err }) else @errorName(err);
+            try wip.addRootErrorMessage(.{ .msg = try wip.addString(message) });
+        }
+        return wip.toOwnedBundle("");
+    }
+};
+
+fn serve(io: Io, session: *Session, build: cli.Build) !void {
+    var wire: protocol.Session = .empty;
+    var buf: [4096]u8 = undefined;
+    const stdout = Io.File.stdout();
+    try stdout.writeStreamingAll(io, try wire.handshake(.{ .flags = .{
+        .output_mode = .Exe,
+        .link_mode = .static,
+        .link_libc = false,
+        .link_libcpp = false,
+        .link_libunwind = false,
+        .pie = false,
+    } }, &buf));
+    var in: [256]u8 = undefined;
+    while (true) {
+        const n = Io.File.stdin().readStreaming(io, &.{&in}) catch |err| switch (err) {
+            error.EndOfStream => return wire.finish(),
+            else => return err,
+        };
+        var input: []const u8 = in[0..n];
+        while (try wire.next(&input)) |request| {
+            if (request == .exit) return;
+            var scratch = std.heap.ArenaAllocator.init(session.gpa);
+            defer scratch.deinit();
+            var revision: Revision = .init(scratch.allocator(), build.root);
+            var result: protocol.Result = .empty;
+            if (revision.update(io, session, build)) |digest| {
+                result.artifact = .{ .digest = digest, .cache_hit = false };
+            } else |err| {
+                result.errors = try revision.failure(session, err);
+            }
+            result.file_system_inputs = revision.inputs.items;
+            var storage: []u8 = &buf;
+            while (true) {
+                const response = wire.respond(result, storage) catch |err| switch (err) {
+                    error.WriteFailed => {
+                        storage = try scratch.allocator().alloc(u8, storage.len * 2);
+                        continue;
+                    },
+                    else => return err,
+                };
+                try stdout.writeStreamingAll(io, response);
+                break;
+            }
+        }
+    }
 }

@@ -34,6 +34,10 @@ pub const Diagnostic = struct {
             try std.zig.stringEscape(part, w);
         }
         try w.print(":{d}:{d}: error: ", .{ d.location.line, d.location.column });
+        try d.writeMessage(w);
+    }
+
+    pub fn writeMessage(d: Diagnostic, w: *Io.Writer) !void {
         switch (d.reason) {
             .out_of_range => |r| try w.print("value {d} does not fit in u{d}\n", .{ r.value, r.bits }),
             .overflow => |bits| try w.print("overflow of integer type 'u{d}'\n", .{bits}),

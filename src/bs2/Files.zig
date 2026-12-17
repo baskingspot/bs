@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const import_path = @import("import_path");
 const Location = @import("source").Location;
 
 const Program = @import("Program.zig");
@@ -23,6 +24,8 @@ pub const File = struct {
     arena: std.heap.ArenaAllocator,
     path: []const u8,
     program: Program,
+    // A reused importer can outlive any of its targets. Cache paths, never files.
+    imports: std.array_hash_map.String([]const u8),
     symbols: []const []const u8,
 
     fn parse(gpa: Allocator, path: []const u8, source: [:0]const u8, failure: *Location) !*File {
@@ -33,6 +36,17 @@ pub const File = struct {
         file.path = try a.dupe(u8, path);
         file.program = try Program.parse(gpa, a, try a.dupeSentinel(u8, source, 0), failure);
         errdefer file.program.deinit(gpa);
+        file.imports = .empty;
+        try file.imports.ensureTotalCapacity(a, file.program.imports.len);
+        for (file.program.imports) |literal| {
+            // The package supplies builtin, but we cannot bind its members yet.
+            if (std.mem.eql(u8, literal, "builtin")) continue;
+            const resolved = import_path.resolve(a, file.path, literal) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.UnsupportedImport,
+            };
+            file.imports.putAssumeCapacity(literal, resolved);
+        }
         const decls = &file.program.decls;
         const symbols = try a.alloc([]const u8, decls.count());
         for (symbols, decls.keys(), decls.values()) |*symbol, name, decl| {
@@ -58,7 +72,8 @@ pub const Decl = struct {
 /// the current files before the previous snapshot is released.
 pub fn bind(files: *const Files, caller: *const File, call: *Program.Target) !Decl {
     const file = if (call.owner) |owner| imported: {
-        const path = try caller.program.importPath(owner);
+        const literal = try caller.program.importPath(owner);
+        const path = caller.imports.get(literal) orelse return error.UnsupportedImport;
         call.owner = caller.program.decls.getEntry(owner).?.key_ptr.*;
         break :imported files.by_path.get(path) orelse return error.MissingFile;
     } else caller;
@@ -83,7 +98,7 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8
         break :reuse try File.parse(gpa, path, bytes, failure);
     };
     files.by_path.putAssumeCapacity(file.path, file);
-    return file.program.imports;
+    return file.imports.values();
 }
 
 pub fn releaseExcept(files: *const Files, keep: *const Files) void {
