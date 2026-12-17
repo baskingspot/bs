@@ -220,14 +220,25 @@ pub fn intType(ref: Inst.Ref) !Int {
         .i32_type => ir.Width.dword.signedInteger(),
         .i64_type => ir.Width.qword.signedInteger(),
         .isize_type => .isize,
+        .c_char_type => .c_char,
+        .c_short_type => .c_short,
+        .c_ushort_type => .c_ushort,
+        .c_int_type => .c_int,
+        .c_uint_type => .c_uint,
+        .c_long_type => .c_long,
+        .c_ulong_type => .c_ulong,
+        .c_longlong_type => .c_longlong,
+        .c_ulonglong_type => .c_ulonglong,
         else => error.UnsupportedSignature,
     };
 }
 
 pub fn intRef(ty: Int) !Inst.Ref {
     const refs = [_]Inst.Ref{
-        .u8_type, .u16_type, .u32_type, .u64_type, .usize_type,
-        .i8_type, .i16_type, .i32_type, .i64_type, .isize_type,
+        .u8_type,     .u16_type,     .u32_type,        .u64_type,         .usize_type,
+        .i8_type,     .i16_type,     .i32_type,        .i64_type,         .isize_type,
+        .c_char_type, .c_short_type, .c_ushort_type,   .c_int_type,       .c_uint_type,
+        .c_long_type, .c_ulong_type, .c_longlong_type, .c_ulonglong_type,
     };
     inline for (refs) |ref| if (ty == comptime try intType(ref)) return ref;
     return error.UnsupportedSignature;

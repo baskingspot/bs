@@ -179,6 +179,22 @@ fn checkRevisions(cases: []const struct { [:0]const u8, u8, usize, usize }) !voi
     }
 }
 
+test "same-width C alias edits keep distinct anytype and explicit type instances" {
+    const body =
+        \\fn id(comptime T: type, x: T) T { return x; }
+        \\fn forward(x: anytype) i64 { return id(@TypeOf(x), x); }
+        \\export fn start() i64 {
+        \\    const T = Alias;
+        \\    return forward(@as(T, -2)) + forward(@as(c_long, 20)) + forward(@as(i64, 24));
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ "const Alias = c_long;\n" ++ body, 42, 5, 0 },
+        .{ "const Alias = c_longlong;\n" ++ body, 42, 7, 4 },
+        .{ "const Alias = i64;\n" ++ body, 42, 5, 4 },
+    });
+}
+
 test "private anytype specializes literals by value and runtime arguments by type across imports" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\export fn start() u8 { return @import("lib.zig").run(2, 4); }

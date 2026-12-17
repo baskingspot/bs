@@ -6,6 +6,45 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "C integer type refs round trip independently of LP64 storage" {
+    const Program = @import("Program.zig");
+    const Int = @import("types").Int;
+    inline for (.{
+        .{ .c_char_type, i8, .u8_type },
+        .{ .c_short_type, i16, .c_ushort_type },
+        .{ .c_ushort_type, u16, .c_ushort_type },
+        .{ .c_int_type, i32, .c_uint_type },
+        .{ .c_uint_type, u32, .c_uint_type },
+        .{ .c_long_type, i64, .c_ulong_type },
+        .{ .c_ulong_type, u64, .c_ulong_type },
+        .{ .c_longlong_type, i64, .c_ulonglong_type },
+        .{ .c_ulonglong_type, u64, .c_ulonglong_type },
+    }) |case| {
+        const ty = try Program.intType(case[0]);
+        const fixed = try Int.init(@typeInfo(case[1]).int.signedness, @bitSizeOf(case[1]));
+        try testing.expect(ty != fixed and ty.canCoerceTo(fixed) and fixed.canCoerceTo(ty));
+        try testing.expectEqual(case[0], try Program.intRef(ty));
+        try testing.expectEqual(case[2], try Program.intRef(ty.magnitude()));
+    }
+}
+
+test "equal-width peers retain the first type and abs selects its unsigned counterpart" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(
+        \\fn take(x: anytype) c_uint { return x; }
+        \\fn run(a: c_int, b: i32) c_uint {
+        \\    const x = if (a < 0) a else b;
+        \\    const y = switch (a) { 0 => a, else => b };
+        \\    return take(@abs(x)) + take(@abs(y)) + take(@abs(a + b)) + take(@as(c_uint, 2));
+        \\}
+        \\export fn start() c_uint { return run(-8, -12); }
+    , "start");
+    defer gpa.free(image);
+    try testing.expectEqual(3, session.committed.?.units.count());
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "comptime type queries still demand the queried generic body after an edit" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\export fn start() u16 { return comptime @import("lib.zig").outer(@as(u8, 255)); }

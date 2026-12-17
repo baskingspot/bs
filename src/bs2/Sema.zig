@@ -1913,8 +1913,9 @@ fn voidReturn(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
 fn commonType(lhs: Operand, rhs: Operand) !?Int {
     if (lhs == .literal) return if (rhs == .literal) null else rhs.value.ty;
     if (rhs == .literal) return lhs.value.ty;
-    if (lhs.value.ty.canCoerceTo(rhs.value.ty)) return rhs.value.ty;
+    // Equal ranges keep the first type, even when their ABI is identical.
     if (rhs.value.ty.canCoerceTo(lhs.value.ty)) return lhs.value.ty;
+    if (lhs.value.ty.canCoerceTo(rhs.value.ty)) return rhs.value.ty;
     return error.UnsupportedMixedSign;
 }
 
@@ -2820,7 +2821,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const from = operand.value.ty;
             if (from.signedness() == .unsigned) return operand;
             const width = Program.storageWidth(from);
-            const to = width.integer();
+            const to = from.magnitude();
             if (s.knownInt(operand)) |n| return Operand.typed(to, try s.add(try s.constant(@intCast(@abs(n)), to)));
 
             // The sign mask is zero or all ones. Complement and add one for
@@ -3030,7 +3031,7 @@ fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int) anyerror!Ope
         const jump = &s.blocks.items[arm.yes].exit.jump;
         switch (arm.value) {
             .literal => |n| s.values.items[jump.value] = try s.constant(n, result),
-            .value => |v| jump.sign_extend = v.ty != result and v.ty.signedness() == .signed,
+            .value => |v| jump.sign_extend = v.ty.bits() < result.bits() and v.ty.signedness() == .signed,
         }
         ref = try s.merge(arm.split, arm.yes, try s.endArm(ref), Program.storageWidth(result));
     }
@@ -3090,7 +3091,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int) anyerro
     if (left == .literal) s.values.items[first] = try s.constant(left.literal, ty);
     const no = try s.endArm(if (right == .value) right.value.ref else try s.coerce(right, ty));
     for ([_]Operand{ left, right }, [_]ir.Ref{ yes, no }) |arm, block| {
-        if (arm == .value and arm.value.ty != ty and arm.value.ty.signedness() == .signed) s.blocks.items[block].exit.jump.sign_extend = true;
+        if (arm == .value and arm.value.ty.bits() < ty.bits() and arm.value.ty.signedness() == .signed) s.blocks.items[block].exit.jump.sign_extend = true;
     }
     return .{ .integer = Operand.typed(ty, try s.merge(split, yes, no, Program.storageWidth(ty))) };
 }

@@ -151,11 +151,20 @@ test "checked layout rejects invalid alignments and exhausted byte offsets" {
     }
 }
 
-/// Negative widths denote signed types. Keep the pointer-sized types
-/// distinct from i64 and u64 for generic identity on the 64-bit target.
+/// Negative values denote signed types. Outside Zig's width range, each
+/// named integer has its own identity, paired with its unsigned counterpart.
 pub const Int = enum(i18) {
     isize = -65536,
     usize = 65536,
+    c_short = -65537,
+    c_ushort = 65537,
+    c_int = -65538,
+    c_uint = 65538,
+    c_long = -65539,
+    c_ulong = 65539,
+    c_longlong = -65540,
+    c_ulonglong = 65540,
+    c_char = -65541,
     _,
 
     pub fn init(sign: std.lang.Signedness, width: u32) error{InvalidWidth}!Int {
@@ -169,8 +178,20 @@ pub const Int = enum(i18) {
     }
 
     pub fn bits(t: Int) u16 {
-        if (t == .usize or t == .isize) return 64;
-        return @intCast(@abs(@backingInt(t)));
+        // x86_64-linux LP64, including signed plain char, regardless of host.
+        return switch (t) {
+            .c_char => 8,
+            .c_short, .c_ushort => 16,
+            .c_int, .c_uint => 32,
+            .isize, .usize, .c_long, .c_ulong, .c_longlong, .c_ulonglong => 64,
+            else => @intCast(@abs(@backingInt(t))),
+        };
+    }
+
+    pub fn magnitude(t: Int) Int {
+        // Zig has no c_uchar. @abs(c_char) yields u8.
+        if (t == .c_char) return init(.unsigned, 8) catch unreachable;
+        return @fromBackingInt(@as(i18, @intCast(@abs(@backingInt(t)))));
     }
 
     pub fn shiftCount(t: Int) Int {

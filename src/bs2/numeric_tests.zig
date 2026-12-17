@@ -16,6 +16,44 @@ pub fn mapLeaf(job: Session.Job) ![]align(std.heap.page_size_min) u8 {
     return page;
 }
 
+test "C integer conversions check sign changes even at equal width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: c_uint) c_int { return x; } export fn start() c_int { return f(0); }", "start"));
+    try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: c_int) c_uint { return x; } export fn start() c_uint { return f(0); }", "start"));
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn sum(a: c_int, b: c_uint, c: c_char, d: c_ushort) c_long {
+        \\    return @as(c_long, @as(c_uint, @intCast(a))) + @as(c_int, @intCast(b)) + c + d;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    try testing.expectEqual(2 * 0x7fffffff - 128 + 65535, try f.execute(&.{ 0x7fffffff, 0x7fffffff, 0x80, 65535 }, &.{}, scratch, 1));
+    try testing.expectError(error.OutOfRange, f.execute(&.{ 0xffffffff, 0, 0, 0 }, &.{}, scratch, 1));
+    try testing.expectError(error.OutOfRange, f.execute(&.{ 0, 0x80000000, 0, 0 }, &.{}, scratch, 1));
+}
+
+test "C calls extend narrow arguments and exported results by declared sign" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\extern fn leaf(c_char, c_ushort, c_short) callconv(.c) c_short;
+        \\export fn relay(x: c_char) c_short { return leaf(x, 65535, -321); }
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    try testing.expectEqual(.signed, f.result_extension.?);
+    const call = f.values[f.values.len - 1].kind.call;
+    try testing.expect(call.signed.isSet(0));
+    try testing.expect(!call.signed.isSet(1));
+    try testing.expect(call.signed.isSet(2));
+}
+
 test "signed bit interpretation and unsigned magnitude agree with Zig Debug" {
     inline for (.{ u8, u16, u32, u64 }) |U| {
         const T = @Int(.signed, @bitSizeOf(U));
