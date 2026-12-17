@@ -72,6 +72,8 @@ const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: []co
 const ScalarValue = union(enum) { integer: struct { number: i128, ty: ?Int }, boolean: bool };
 pub const ScalarRead = struct { target: names.Path, value: ScalarValue, order: u32 };
 const Observation = struct { read: ScalarRead, reached: []const usize };
+pub const ImportRead = struct { target: names.Path, order: u32 };
+const ImportObservation = struct { read: ImportRead, reached: []const usize };
 
 arena: Allocator,
 symbols: Allocator,
@@ -85,6 +87,7 @@ arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation) = .empty,
+imports: std.ArrayList(ImportObservation) = .empty,
 evaluation: *Comptime,
 evaluations: std.ArrayList(struct { order: u32, reached: []const usize }) = .empty,
 outer: ?*Sema = null,
@@ -104,9 +107,10 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
 }
 
 pub fn orderedTargets(s: *const Sema, targets: *std.ArrayList([]const usize)) !void {
-    try targets.resize(s.arena, s.bindings.items.len + s.scalars.items.len + s.evaluations.items.len);
+    try targets.resize(s.arena, s.bindings.items.len + s.scalars.items.len + s.imports.items.len + s.evaluations.items.len);
     for (s.bindings.items) |binding| targets.items[binding.dependency.order] = binding.reached;
     for (s.scalars.items) |scalar| targets.items[scalar.read.order] = scalar.reached;
+    for (s.imports.items) |imp| targets.items[imp.read.order] = imp.reached;
     for (s.evaluations.items) |visit| targets.items[visit.order] = visit.reached;
 }
 
@@ -197,7 +201,13 @@ fn replayNamespaces(s: *Sema, body: []const Inst.Index, depth: u32) !void {
     }
 }
 
-pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRead) !bool {
+pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRead, imports: []const ImportRead) !bool {
+    for (imports) |old| {
+        s.observeImport(old) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+    }
     // Rebind even equal values: another namespace may now supply the
     // constant and contribute its tests. Never publish a partial replay.
     try s.scalars.ensureTotalCapacityPrecise(s.arena, scalars.len);
@@ -562,10 +572,37 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     };
 }
 
+fn observeImport(s: *Sema, read: ImportRead) !void {
+    var reached: std.ArrayList(usize) = .empty;
+    var origin: Files.Origin = .{};
+    try s.files.bind(.namespace, s.arena, s.file, read.target, &reached, &origin);
+    try s.imports.append(s.arena, .{ .read = read, .reached = reached.items });
+}
+
+fn bindImport(s: *Sema, ref: Inst.Ref) !bool {
+    const p = &s.file.program;
+    switch (p.tag(ref.toIndex() orelse return false)) {
+        .import, .decl_val, .field_ptr_load => {},
+        else => return false,
+    }
+    var fields: [names.max_fields][]const u8 = undefined;
+    var target = names.read(&p.zir, ref, null, &fields) catch return false;
+    target.fields = try s.arena.dupe([]const u8, target.fields);
+    s.observeImport(.{ .target = target, .order = s.next_order }) catch |err| switch (err) {
+        error.OutOfMemory, error.MissingFile => return err,
+        // A name can also denote data or a scalar. Let ordinary lowering
+        // check it and diagnose invalid uses at their defining expressions.
+        else => return false,
+    };
+    s.next_order += 1;
+    return true;
+}
+
 fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
     // AstGen reuses the initializer reference for an alias. Its calls
     // already ran when the original binding was lowered.
     if (s.locals.contains(ref)) return;
+    if (try s.bindImport(ref)) return;
     try s.locals.put(s.arena, ref, try s.infer(ref, 0, null));
 }
 

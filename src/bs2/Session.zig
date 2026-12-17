@@ -66,6 +66,7 @@ const Unit = struct {
     source: []const u8,
     reads: []const Program.Read,
     scalars: []const Sema.ScalarRead,
+    imports: []const Sema.ImportRead,
     line: u32,
     decl_line: u32,
     bindings: []const Sema.Dependency,
@@ -214,7 +215,7 @@ const Snapshot = struct {
             const old = if (session.committed) |prev| prev.units.get(key) else null;
             var evaluation: Comptime = .{ .gpa = session.gpa };
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
-            const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings, old.?.scalars);
+            const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings, old.?.scalars, old.?.imports);
             var state: Scheduler.State = undefined;
             var line: u32 = undefined;
             if (reuse) {
@@ -250,6 +251,11 @@ const Snapshot = struct {
             if (selection) |tests| {
                 try sema.orderedTargets(&targets);
                 for (targets.items) |path| for (path) |index| try queue.reach(s, index, tests);
+            }
+            const imports = try a.alloc(Sema.ImportRead, sema.imports.items.len);
+            for (sema.imports.items, imports) |imp, *read| {
+                read.* = imp.read;
+                read.target = try imp.read.target.clone(a);
             }
             const scalars = try a.alloc(Sema.ScalarRead, sema.scalars.items.len);
             for (sema.scalars.items, scalars) |scalar, *read| {
@@ -311,6 +317,7 @@ const Snapshot = struct {
                 .decl_line = decl.src_line,
                 .reads = reads,
                 .scalars = scalars,
+                .imports = imports,
                 .bindings = bindings,
                 .relocations = relocations,
                 .evaluated = sema.evaluations.items.len != 0,
@@ -602,6 +609,7 @@ test {
     _ = @import("layout_query_tests.zig");
     _ = @import("local_namespace_tests.zig");
     _ = @import("min_max_tests.zig");
+    _ = @import("namespace_import_tests.zig");
     _ = @import("numeric_tests.zig");
     _ = @import("scalar_import_tests.zig");
     _ = @import("revision_tests.zig");
