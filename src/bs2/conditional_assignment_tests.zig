@@ -1,7 +1,105 @@
-const testing = @import("std").testing;
+const std = @import("std");
+const print = std.debug.print;
+const testing = std.testing;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "first assignment uses the destination type without reading the destination" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(n: u16) u8 {
+        \\    var f: bool = undefined;
+        \\    f = false;
+        \\    var lhs: u8 = undefined;
+        \\    lhs = 1;
+        \\    var x: u8 = undefined;
+        \\    { f = if (n < 256) true else false; }
+        \\    x = if (f) @intCast(n) else 7;
+        \\    x += lhs;
+        \\    return x;
+        \\}
+    ;
+    const image = try s.compile(source ++ "export fn main() u8 { return pick(34) + pick(300); }", "main");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 43 });
+    const overflow = try s.compile(source ++ "export fn main() u8 { return pick(255); }", "main");
+    defer testing.allocator.free(overflow);
+    if (tests.native) try tests.execute(overflow, .{ .signal = .ILL });
+    const narrow = try s.compile("fn f(n: u16) u8 { var x: u8 = undefined; x = @intCast(n); return x; } export fn main() u8 { return f(256); }", "main");
+    defer testing.allocator.free(narrow);
+    if (tests.native) try tests.execute(narrow, .{ .signal = .ILL });
+}
+
+test "each branch reads only its incoming value" {
+    // Run each concrete path independently. A read on either path before
+    // the first write rules out compiling the whole function.
+    const Action = enum {
+        small,
+        large,
+        update,
+        copy,
+
+        const Self = @This();
+
+        fn run(action: Self, input: ?u8) ?u8 {
+            return switch (action) {
+                .small => 3,
+                .large => 11,
+                .update => (input orelse return null) + 2,
+                .copy => input,
+            };
+        }
+    };
+    const statements = std.EnumArray(Action, []const u8).init(.{
+        .small = "x = 3;",
+        .large = "x = 11;",
+        .update = "x += 2;",
+        .copy = "x = x;",
+    });
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]?u8{ null, 6 }) |input| {
+        for (std.enums.values(Action)) |left| for (std.enums.values(Action)) |right| {
+            var buf: [512]u8 = undefined;
+            const source = try std.mem.printSentinel(&buf,
+                \\export fn pick(b: bool) u8 {{
+                \\    var x: u8 = undefined; {s}
+                \\    if (b) {{ {s} }} else {{ {s} }}
+                \\    return x;
+                \\}}
+            , .{ if (input == null) "" else "x = 6;", statements.get(left), statements.get(right) }, 0);
+            errdefer print("{s}\n", .{source});
+            const yes = left.run(input);
+            const no = right.run(input);
+            _ = try s.request("root.zig", null);
+            if (yes == null or no == null) {
+                try testing.expectError(error.Uninitialized, s.supply(source));
+                continue;
+            }
+            try testing.expectEqual(null, try s.supply(source));
+            defer s.cancel();
+            var worker = std.heap.ArenaAllocator.init(testing.allocator);
+            defer worker.deinit();
+            const job = (try s.next(worker.allocator())).?;
+            const scratch = try worker.allocator().alloc(u64, job.input.values.len);
+            try testing.expectEqual(yes.?, try job.input.execute(&.{1}, &.{}, scratch, 3));
+            try testing.expectEqual(no.?, try job.input.execute(&.{0}, &.{}, scratch, 3));
+        };
+    }
+}
+
+test "a skipped store or zero-trip loop cannot define a local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const start = "export fn main() u8 { var x: u8 = undefined; ";
+    try testing.expectError(error.Uninitialized, s.compile(start ++ "if (false) x = 3; return x; }", "main"));
+    try testing.expectError(error.Uninitialized, s.compile(start ++ "const y = x; x = 1; return y; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile(start ++ "var i: u8 = 0; while (i < 1) : (i += 1) { x = i; } return x; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile("fn f(b: bool) u8 { var x: u8 = undefined; if (b) x = 1; return x; } export fn main() u8 { return f(true); }", "main"));
+    try testing.expectError(error.Uninitialized, s.compile("export fn main() u8 { var b: bool = undefined; b = !b; return if (b) 1 else 0; }", "main"));
+}
 
 test "indexed for carries only conditional updates through skipped iterations" {
     var s = Session.init(testing.allocator);

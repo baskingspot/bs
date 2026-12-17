@@ -3,6 +3,8 @@ const Io = std.Io;
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const memory = @import("memory");
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -129,6 +131,34 @@ test "mutable array overwrites match every cell of a seeded trace" {
     try w.writeAll("return 0; } export fn main() u8 { return trace(0); }");
     buf[w.end] = 0;
     try run(&s, buf[0..w.end :0], .{ .exited = 0 });
+}
+
+test "compound element assignment computes one address before the right hand side" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn index(which: u8) usize;
+        \\export fn main() u32 {
+        \\    var xs: [3]u8 = .{ 250, 9, 7 };
+        \\    xs[index(1)] +%= xs[index(2)];
+        \\    return @as(u32, xs[0]) * 65536 + @as(u32, xs[1]) * 256 + xs[2];
+        \\}
+    , "main");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    const scratch = try worker.allocator().alloc(u64, job.input.values.len);
+    for (0..3) |dst| for (0..3) |src| {
+        var xs = [_]u8{ 250, 9, 7 };
+        xs[dst] +%= xs[src];
+        var cells: [3]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const result = try job.input.executeMemory(&.{}, &.{
+            .{ .arguments = &.{1}, .result = dst },
+            .{ .arguments = &.{2}, .result = src },
+        }, scratch, 1, &mem, &.{});
+        try testing.expectEqual(std.mem.readInt(u24, &xs, .big), result);
+    };
 }
 
 test "loop stores see preceding iterations without carrying array contents as scalars" {

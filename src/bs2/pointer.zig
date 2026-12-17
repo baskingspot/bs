@@ -1,0 +1,68 @@
+//! Storage decisions for plain single-item pointers in Zig 0.17.1 ZIR.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const Zir = @import("frontend").Zir;
+const Inst = Zir.Inst;
+const ir = @import("ir");
+const Int = @import("types").Int;
+
+pub const Passing = enum { value, slice, read_only, writable };
+
+/// Only the address crosses a call. Its frame stays live because pointers
+/// are never results, stored values, or arguments to external functions.
+pub const Pointer = struct {
+    ptr: ir.Ref,
+    ty: Int,
+    writable: bool,
+
+    pub fn coerceTo(self: Pointer, ty: Int, writable: bool) !Pointer {
+        if (self.ty != ty or (writable and !self.writable)) return error.TypeMismatch;
+        return .{ .ptr = self.ptr, .ty = ty, .writable = writable };
+    }
+};
+
+pub const Type = struct { passing: Passing, elem: Inst.Ref };
+
+pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
+    const i = @backingInt(ref.toIndex() orelse return null);
+    if (zir.instructions.items(.tag)[i] != .ptr_type) return null;
+    const ptr = zir.instructions.items(.data)[i].ptr_type;
+    var flags = ptr.flags;
+    flags.is_mutable = false;
+    if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+    const passing: Passing = switch (ptr.size) {
+        .one => if (ptr.flags.is_mutable) .writable else .read_only,
+        .slice => if (!ptr.flags.is_mutable) .slice else return error.UnsupportedSignature,
+        else => return error.UnsupportedSignature,
+    };
+    return .{ .passing = passing, .elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type };
+}
+
+pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, void);
+
+/// AstGen uses the allocation itself for `&x`. Index its uses as a value
+/// once per file so storage starts at the first definite initialization,
+/// even when the first borrow occurs inside a branch or loop. Unborrowed
+/// scalars stay in SSA.
+pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
+    var result: Addresses = .empty;
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    for (tags, 0..) |tag, i| {
+        const ref = switch (tag) {
+            .break_inline, .@"break" => data[i].@"break".operand,
+            .dbg_var_val => data[i].str_op.operand,
+            .ref_deref, .deref => data[i].un_node.operand,
+            .as_node => zir.extraData(Inst.As, data[i].pl_node.payload_index).data.operand,
+            else => continue,
+        };
+        const alloc = ref.toIndexAllowNone() orelse continue;
+        switch (tags[@backingInt(alloc)]) {
+            .alloc_mut, .resolve_inferred_alloc => try result.put(arena, ref, {}),
+            else => {},
+        }
+    }
+    return result;
+}

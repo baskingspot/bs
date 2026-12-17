@@ -1,0 +1,259 @@
+const std = @import("std");
+const testing = std.testing;
+
+const ir = @import("ir");
+const memory = @import("memory");
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+fn probeProgram(s: *Session) !ir.Program {
+    const arena = s.state.building.arena.allocator();
+    const units = &s.state.building.units;
+    const probe = units.get("probe").?;
+    const callee = units.get(probe.relocations[0].target).?;
+    const site = for (probe.state.ready.values, 0..) |value, i| {
+        if (value.kind == .call) break i;
+    } else return error.MissingCall;
+    const calls = try arena.dupe(ir.Program.Target, &.{.{ .site = @intCast(site), .function = 0 }});
+    return .{ .functions = try arena.dupe(ir.Program.Definition, &.{
+        .{ .body = callee.state.ready.*, .calls = &.{}, .data = &.{} },
+        .{ .body = probe.state.ready.*, .calls = calls, .data = &.{} },
+    }) };
+}
+
+test "both branches define the borrowed integer and later writes keep its address" {
+    const source =
+        \\fn bump(p: *u8) void { p.* += 1; }
+        \\inline fn choose(b: bool) u8 {
+        \\    const pair: [2]u8 = .{ 3, 11 };
+        \\    var x: u8 = undefined;
+        \\    if (b) { x = pair[0]; } else { x = pair[1]; }
+        \\    const view = &x;
+        \\    if (b) { x += 2; } else { x += 4; }
+        \\    bump(&x);
+        \\    return view.*;
+        \\}
+        \\export fn probe(b: bool) u8 { return choose(b); }
+        \\export fn start() u8 {
+        \\    return probe(true) + 2 * probe(false) + (comptime choose(true)) + (comptime choose(false));
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "start");
+    const program = try probeProgram(&s);
+    var stack: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [8]memory.Cell = undefined;
+    for ([_]u64{ 16, 6 }, 0..) |expected, b| {
+        var mem = memory.Memory.init(&cells);
+        try testing.expectEqual(expected, try program.execute(1, &.{b}, &stack, &scratch, .{ .blocks = 16 }, &mem));
+    }
+    try s.generate();
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 60 });
+}
+
+test "borrowing on a returning edge does not define the fallthrough local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(p: *const u8) u8 { return p.*; }
+        \\export fn start() u8 { return f(false); }
+        \\fn f(b: bool) u8 {
+        \\    var x: u8 = undefined;
+        \\    if (b) { x = 7; return read(&x); }
+    ;
+    try testing.expectError(error.Uninitialized, s.begin(source ++ "return x; }", "start"));
+    const image = try s.compile(source ++ "x = 13; return read(&x); }", "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 13 });
+}
+
+test "borrowing an indexed typed local keeps its address and checks mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn bump(p: *u16, view: []const u16) u16 {
+        \\    p.* += view[0];
+        \\    return view[1];
+        \\}
+        \\export fn start() u16 {
+        \\    var xs: [3]u16 = .{ 7, 11, 31 };
+        \\    const p = &xs[1];
+        \\    const before = bump(p, &xs);
+        \\    const after = bump(&xs[1], &xs);
+        \\    return before + after + xs[1] + p.* + xs[2];
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 124 });
+    const prefix = "fn set(p:*u8) void { p.*=4; } export fn start() u8 { ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const xs:[2]u8=.{2,3}; set(&xs[1]); return xs[1]; }", "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "var xs:[2]u8=.{2,3}; set(&xs[2]); return xs[1]; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var xs:[2]i8=.{2,3}; set(&xs[1]); return 0; }", "start"));
+    inline for (.{ "*[2]u8", "[]u8" }) |ty| {
+        try testing.expectError(error.UnsupportedSignature, s.begin("fn set(p:" ++ ty ++ ") void { p[1]=4; } export fn start() u8 { var xs:[2]u8=.{2,3}; set(&xs); return xs[1]; }", "start"));
+    }
+    try testing.expectError(error.UnsupportedSignature, s.begin("const R=struct{x:u8}; fn set(p:*R) void { p.x=4; } export fn start() u8 { var r:R=.{.x=2}; set(&r); return r.x; }", "start"));
+}
+
+test "by-value iteration cannot silently observe writes through an element alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source = "fn change(p:*u8) u8 { p.*=9; return 1; } export fn start() u8 { var a:[2]u8=.{3,5}; const p=&a[1]; var n:u8=0; ";
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "for(a)|x| { n+=x; p.*=9; } return n; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "for(a)|x| n+=x+change(p); return n; }", "start"));
+}
+
+test "dynamic element aliases agree in the evaluator and native code" {
+    const source =
+        \\fn add(a: *u16, b: *const u16) u16 {
+        \\    a.* += 9;
+        \\    return b.*;
+        \\}
+        \\fn sample(i: usize) u16 {
+        \\    var values: [3]u16 = .{ 17, 3, 6 };
+        \\    const old = values[i];
+        \\    const p: *u16 = &values[i];
+        \\    const seen = add(p, &values[1]);
+        \\    values[i] = 23;
+        \\    return old + seen + p.* + values[0];
+        \\}
+        \\
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "0", "1", "2" }, .{ 66, 55, 49 }) |index, expected| {
+        try s.begin(source ++ "export fn start() u16 { return comptime sample(" ++ index ++ "); }", "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        var slots: [8]u64 = undefined;
+        try testing.expectEqual(expected, try job.input.execute(&.{}, &.{}, &slots, 1));
+        s.cancel();
+    }
+    const image = try s.compile(source ++ "export fn start() u16 { return sample(0) + sample(1) + sample(2); }", "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 170 });
+}
+
+test "aliased arguments and the original variable share storage across calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn update(p: *u16, q: *const u16) u16 {
+        \\    p.* +%= 11;
+        \\    return q.*;
+        \\}
+        \\export fn probe(x: u16) u16 {
+        \\    var a = x;
+        \\    const ptr = &a;
+        \\    const first = update(ptr, &a);
+        \\    a +%= 3;
+        \\    return first +% ptr.* +% a;
+        \\}
+        \\export fn start() u16 { return probe(4); }
+    , "start");
+    const program = try probeProgram(&s);
+    var stack: [2]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    var cells: [2]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    for (0..65536) |x| {
+        mem.reset();
+        try testing.expectEqual((3 * x + 39) % 65536, try program.execute(1, &.{x}, &stack, &scratch, .{ .blocks = 2 }, &mem));
+    }
+    try s.generate();
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 51 });
+}
+
+test "a forwarded pointer writes only its target and const locals keep their snapshot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn write(p: *i32) void { p.* = -7; }
+        \\fn forward(p: *i32) void { write(p); p.* += 10; }
+        \\fn read(p: *const i32) i32 { return p.*; }
+        \\export fn start() i32 {
+        \\    var a: i32 = 24;
+        \\    const old = a;
+        \\    forward(&a);
+        \\    const ptr = &a;
+        \\    ptr.* += 2;
+        \\    return read(&old) + 2 * read(ptr) + a;
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 39 });
+}
+
+test "pointer signature replay distinguishes access, signedness, width and value passing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body = "export fn start() u8 { const x: u8 = 5; return get(&x); }";
+    const image = try s.compile("fn get(p: *const u8) u8 { return p.*; }" ++ body, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 5 });
+    inline for (.{ "*u8", "*const i8", "*const u32" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin("fn get(p: " ++ ty ++ ") u8 { _ = p; return 1; }" ++ body, "start"));
+    }
+    try testing.expectError(error.UnsupportedExpression, s.begin("fn get(p: u8) u8 { return p; }" ++ body, "start"));
+}
+
+test "private pointers cannot write through const, escape a frame or cross the external ABI" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body = "export fn start() u8 { var x: u8 = 3; f(&x); return x; }";
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *const u8) void { p.* = 9; }" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *u8) void { const view: *const u8 = p; view.* += 1; }" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *const u8) void { g(p); } fn g(p: *u8) void { p.* = 9; }" ++ body, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(p: *u8) void { p.* = 9; }" ++ body, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn f() *u8 { var x: u8 = 1; const ptr = &x; return ptr; } export fn start() u8 { _ = f(); return 0; }", "start"));
+}
+
+test "a callee body edit can start writing without rebuilding the caller" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    var x: u64 = 7;
+        \\    const view: *const u64 = &x;
+        \\    f(&x);
+        \\    return @intCast(view.* + x);
+        \\}
+    ;
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ "fn f(p: *u64) void { _ = p; }" ++ body, 14, 0 },
+        .{ "fn f(p: *u64) void { p.* = 19; }" ++ body, 38, 1 },
+        .{ "fn f(p: *const u64) void { _ = p; }" ++ body, 14, 0 },
+    }) |case| {
+        const image = try s.compile(case[0], "start");
+        defer testing.allocator.free(image);
+        try testing.expectEqual(case[2], s.committed.?.reused);
+        if (tests.native) try tests.execute(image, .{ .exited = case[1] });
+    }
+}
+
+test "the first borrow can occur on a skipped path and stores respect the branch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn change(p: *u8, x: u8) u8 {
+        \\    if (x > 1) p.* += 8;
+        \\    return p.*;
+        \\}
+        \\fn probe(x: u8) u8 {
+        \\    var a: u8 = 4;
+        \\    const n = if (x != 0) change(&a, x) else 3;
+        \\    return n + a;
+        \\}
+        \\export fn start() u8 { return probe(0) + probe(1) + probe(2); }
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 39 });
+}

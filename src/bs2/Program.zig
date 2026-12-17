@@ -19,6 +19,8 @@ const LineIndex = @import("source").LineIndex;
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
+const pointer = @import("pointer.zig");
+
 pub const Decl = Inst.Declaration.Unwrapped;
 pub const generic = @import("generic");
 
@@ -28,6 +30,7 @@ tree: Ast,
 lines: LineIndex,
 zir: Zir,
 borrowed: bool,
+addresses: pointer.Addresses,
 decls: std.array_hash_map.String(Decl),
 records: std.array_hash_map.String(*const Record),
 imports: []const []const u8,
@@ -76,7 +79,17 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         };
         return if (syntax) error.Syntax else error.Lowering;
     }
-    var p: Program = .{ .tree = tree, .lines = lines, .zir = zir, .borrowed = true, .decls = .empty, .records = .empty, .imports = &.{}, .checks = &.{} };
+    var p: Program = .{
+        .tree = tree,
+        .lines = lines,
+        .zir = zir,
+        .borrowed = true,
+        .addresses = try pointer.addresses(arena, &zir),
+        .decls = .empty,
+        .records = .empty,
+        .imports = &.{},
+        .checks = &.{},
+    };
     const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
     if (index != 0) {
         const header = zir.extraData(Inst.Imports, index);
@@ -247,7 +260,7 @@ pub const Scalar = union(enum) {
         return if (ty == .boolean) .byte else storageWidth(ty.integer);
     }
 
-    fn layout(ty: Scalar) Layout {
+    pub fn layout(ty: Scalar) Layout {
         const bytes = @divExact(@backingInt(ty.storage()), 8);
         return .{ .size = bytes, .alignment = bytes };
     }
@@ -409,7 +422,7 @@ pub fn arrayInit(p: *const Program, i: Inst.Index) !Array {
     return .{ .elem = try p.arrayElement(ty, array.operands.len), .operands = array.operands };
 }
 
-fn arrayElement(p: *const Program, ref: Inst.Ref, len: usize) !Element {
+pub fn arrayElement(p: *const Program, ref: Inst.Ref, len: usize) !Element {
     const t = ref.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(t) != .array_type) return error.UnsupportedExpression;
     const ty = p.zir.extraData(Inst.Bin, p.data(t).pl_node.payload_index).data;
@@ -429,7 +442,7 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
 
 pub const Parameter = struct {
     elem: Element,
-    slice: bool,
+    passing: pointer.Passing,
 };
 
 pub const Result = union(enum) {
@@ -478,13 +491,13 @@ pub const Signature = struct {
     // so a scalar or slice tag doesn't cost a word of padding per slot.
     records: [ir.max_arguments]?*const Record,
     scalars: [ir.max_arguments]Scalar,
-    slices: [ir.max_arguments]bool,
+    passing: [ir.max_arguments]pointer.Passing,
     count: u8,
     result: Result,
     instance: []const Argument,
 
     pub fn init(count: usize, result_type: Result, instance: []const Argument) Signature {
-        return .{ .records = undefined, .scalars = undefined, .slices = undefined, .count = @intCast(count), .result = result_type, .instance = instance };
+        return .{ .records = undefined, .scalars = undefined, .passing = undefined, .count = @intCast(count), .result = result_type, .instance = instance };
     }
 
     pub fn comptimeInt(sig: *const Signature, ty: generic.Type) bool {
@@ -512,7 +525,7 @@ pub const Signature = struct {
             return;
         }
         sig.records[index] = null;
-        sig.slices[index] = false;
+        sig.passing[index] = .value;
         sig.scalars[index] = if (param.is_comptime) blk: {
             if (arg != .value_arg) return error.UnsupportedSignature;
             break :blk try resolveType(param.ty, sig.instance, sig);
@@ -545,7 +558,7 @@ pub const Signature = struct {
         assert(sig.runtime(index) or sig.instance[index] == .value_arg);
         return .{
             .elem = if (sig.records[index]) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
-            .slice = sig.slices[index],
+            .passing = sig.passing[index],
         };
     }
 
@@ -558,7 +571,7 @@ pub const Signature = struct {
             }
             const x = a.parameter(index);
             const y = b.parameter(index);
-            if (x.slice != y.slice or !x.elem.same(y.elem)) return false;
+            if (x.passing != y.passing or !x.elem.same(y.elem)) return false;
         }
         return true;
     }
@@ -635,23 +648,22 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         if (p.tag(param) != .param) return error.UnsupportedSignature;
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
         var ref = try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len));
-        var slice = false;
-        if (ref.toIndex()) |t| if (p.tag(t) == .ptr_type) {
-            const ptr = p.data(t).ptr_type;
-            if (ptr.size != .slice or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
-            slots += 1;
+        var passing: pointer.Passing = .value;
+        if (try pointer.decode(&p.zir, ref)) |ptr| {
+            passing = ptr.passing;
+            if (passing == .slice) slots += 1;
             if (slots > ir.max_arguments) return error.UnsupportedSignature;
-            ref = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
-            slice = true;
-        };
-        const elem: Element = if (p.countType(ref)) |count| blk: {
-            if (slice or decl.linkage != .normal) return error.UnsupportedSignature;
+            ref = ptr.elem;
+        }
+        const elem: Element = if (passing == .read_only or passing == .writable)
+            .{ .scalar = .{ .integer = try intType(ref) } }
+        else if (p.countType(ref)) |count| blk: {
+            if (passing != .value or decl.linkage != .normal) return error.UnsupportedSignature;
             break :blk .{ .scalar = .{ .integer = count } };
         } else try p.element(ref);
-        // Record addresses and pointer/length pairs are private to bs2.
-        if (decl.linkage != .normal and (slice or elem == .record)) return error.UnsupportedSignature;
+        if (decl.linkage != .normal and (passing != .value or elem == .record)) return error.UnsupportedSignature;
         if (external and elem.scalar != .integer) return error.UnsupportedSignature;
-        sig.slices[index] = slice;
+        sig.passing[index] = passing;
         sig.records[index] = if (elem == .record) elem.record else null;
         if (elem == .scalar) sig.scalars[index] = elem.scalar;
     }

@@ -1,7 +1,9 @@
-//! Value-form aggregates from successful AstGen output. Names and array
+//! Aggregate initializers from successful AstGen output. Names and array
 //! operands borrow the ZIR. Field lists borrow the caller's scratch.
 
-const testing = @import("std").testing;
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const frontend = @import("frontend");
 const Zir = frontend.Zir;
@@ -29,6 +31,57 @@ pub fn fields(zir: *const Zir, i: Inst.Index, scratch: []Field) ![]const Field {
 pub const InitField = struct { name: []const u8, operand: Inst.Ref };
 pub const StructInit = struct { ty: Inst.Ref, fields: []const InitField };
 pub const ArrayInit = struct { ty: Inst.Ref, operands: []const Inst.Ref };
+
+/// AstGen closes each result location with a validation listing its
+/// component pointers in source order. Each pointer owns one store or
+/// nested validation. Consume these before publishing the local.
+pub const Stores = struct {
+    values: std.AutoHashMapUnmanaged(Inst.Ref, Inst.Ref),
+
+    pub const empty: Stores = .{ .values = .empty };
+
+    pub fn collect(s: *Stores, arena: Allocator, zir: *const Zir, i: Inst.Index) !bool {
+        const inst = zir.instructions.get(@backingInt(i));
+        const payload = inst.data.pl_node.payload_index;
+        if (inst.tag == .store_node) {
+            const bin = zir.extraData(Inst.Bin, payload).data;
+            const ptr = bin.lhs.toIndex() orelse return false;
+            switch (zir.instructions.items(.tag)[@backingInt(ptr)]) {
+                .array_init_elem_ptr, .struct_init_field_ptr => try s.values.putNoClobber(arena, bin.lhs, bin.rhs),
+                else => return false,
+            }
+        } else {
+            const ptrs = components(zir, i);
+            const first = zir.instructions.get(@backingInt(ptrs[0]));
+            const base = if (inst.tag == .validate_ptr_array_init)
+                zir.extraData(Inst.ElemPtrImm, first.data.pl_node.payload_index).data.ptr
+            else
+                zir.extraData(Inst.Field, first.data.pl_node.payload_index).data.lhs;
+            const dest = zir.instructions.get(@backingInt(base.toIndex().?)).data.un_node.operand;
+            try s.values.putNoClobber(arena, dest, i.toRef());
+        }
+        return true;
+    }
+
+    pub fn components(zir: *const Zir, i: Inst.Index) []const Inst.Index {
+        const header = zir.extraData(Inst.Block, zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
+        return zir.bodySlice(header.end, header.data.body_len);
+    }
+
+    pub fn take(s: *Stores, ptr: Inst.Ref) !Inst.Ref {
+        return (s.values.fetchRemove(ptr) orelse return error.UnsupportedExpression).value;
+    }
+
+    pub fn record(s: *Stores, zir: *const Zir, i: Inst.Index, scratch: []InitField) ![]const InitField {
+        const ptrs = components(zir, i);
+        if (ptrs.len != scratch.len) return error.MissingMember;
+        for (ptrs, scratch) |ptr, *field| {
+            const info = zir.extraData(Inst.Field, zir.instructions.items(.data)[@backingInt(ptr)].pl_node.payload_index).data;
+            field.* = .{ .name = zir.nullTerminatedString(info.field_name_start), .operand = try s.take(ptr.toRef()) };
+        }
+        return scratch;
+    }
+};
 
 /// A contextual .{ ... } can have a type just like T{ ... }. Only the
 /// untyped form returns .none. Preserve evaluation order, not layout order.

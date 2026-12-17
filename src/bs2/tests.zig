@@ -18,6 +18,7 @@ pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 test {
     _ = @import("conditional_assignment_tests.zig");
     _ = @import("global_tests.zig");
+    _ = @import("pointer_tests.zig");
     _ = @import("subscript_tests.zig");
     _ = @import("string_tests.zig");
     _ = @import("switch_tests.zig");
@@ -145,6 +146,73 @@ test "an invalid scalar edit cannot replace committed data and empty arrays rema
     defer gpa.free(empty);
     if (native) try execute(empty, .{ .exited = 0 });
     try testing.expectError(error.IndexOutOfBounds, s.compile("const xs = [_]u8{}; export fn main() u8 { return xs[0]; }", "main"));
+}
+
+test "typed locals initialize in place in source order, including mixed record literals" {
+    const source =
+        \\const R = struct { x: u8, y: u32 };
+        \\fn id(x: u8) u8 { return x; }
+        \\export fn main() u32 {
+        \\    const rows: [2]R = .{ .{ .y = id(11), .x = id(3) }, R{ .x = id(7), .y = id(19) } };
+        \\    var a: [2]u8 = .{ rows[1].x, id(5) };
+        \\    a[1] = a[0] + a[1];
+        \\    return rows[0].y + rows[0].x + rows[1].y + a[1];
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(source, "main");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 45 });
+
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    try fresh.begin(source, "main");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const input = (try fresh.next(arena.allocator())).?.input;
+    var allocations: usize = 0;
+    var calls: std.ArrayList(u64) = .empty;
+    for (input.values) |v| switch (v.kind) {
+        .alloc => allocations += 1,
+        .call => |call| try calls.append(arena.allocator(), input.values[input.arguments[call.start]].kind.constant),
+        else => {},
+    };
+    try testing.expectEqual(2, allocations);
+    try testing.expectEqualSlices(u64, &.{ 11, 3, 7, 19, 5 }, calls.items);
+}
+
+test "typed aggregate addresses feed read-only arguments and iteration without granting writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const R = struct { x: u8, y: u32 };
+        \\fn score(r: R, xs: []const u8) u32 { return r.x + r.y + xs[0]; }
+        \\export fn main() u32 {
+        \\    const a: [2]u8 = .{ 13, 17 };
+        \\    const b: [0]u8 = .{};
+        \\    const c: R = .{ .x = a[1], .y = 3 };
+        \\    var d: R = .{ .y = 5, .x = 7 };
+        \\    _ = &d;
+        \\    var n: u32 = 0;
+        \\    for (a) |x| n += x;
+        \\    if (b.len != 0) return 1;
+        \\    return n + score(c, &a) + d.x;
+        \\}
+    , "main");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 70 });
+    const prefix = "const R = struct { x:u8, y:u32 }; export fn main() u8 { ";
+    try testing.expectError(error.MissingMember, s.compile(prefix ++ "const a:[1]R=.{.{.x=1}}; return a[0].x; }", "main"));
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(prefix ++ "var a:[2]u8=.{1}; _=&a; return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "const a:[1]u8=.{1}; a[0]=2; return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "const a=[_]u8{1}; var b:[1]u8=a; b[0]=2; return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedExpression, s.compile(prefix ++ "var a:[1]u8=.{1}; const b=a; a[0]=2; return b[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "var a:[2]u8=.{3,5}; var n:u8=0; for(a)|x| { n+=x; a[1]=11; } return n; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const a:[1]u8=[_]u16{3}; return a[0]; }", "main"));
+    const explicit = try s.compile(prefix ++ "const r:R=R{.x=7,.y=3}; var a:[2]u8=[_]u8{1,5}; a[0]=r.x; var n:u8=0; for(a)|x| n+=x; return n; }", "main");
+    defer gpa.free(explicit);
+    if (native) try execute(explicit, .{ .exited = 12 });
 }
 
 test "internal aggregate parameters use scalar slots without exporting a private ABI" {
