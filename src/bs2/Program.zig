@@ -506,16 +506,38 @@ pub fn rootConstant(p: *const Program, name: []const u8, initializer: *?Ast.Node
     return error.ExpressionTooDeep;
 }
 
+// Only a chain of plain const bindings can stand in for the builtin
+// namespace. Do not discard an initializer's effects or an explicit type.
+pub fn isBuiltin(p: *const Program, name: []const u8) bool {
+    var current = name;
+    for (0..64) |_| {
+        const decl = p.decls.get(current) orelse return false;
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return false;
+        const body = decl.value_body orelse return false;
+        if (body.len != 2 or (p.result(body) catch return false) != body[0].toRef()) return false;
+        switch (p.tag(body[0])) {
+            .decl_val => current = p.data(body[0]).str_tok.get(p.zir),
+            .import => {
+                const imp = p.zir.extraData(Inst.Import, p.data(body[0]).pl_tok.payload_index).data;
+                return std.mem.eql(u8, p.zir.nullTerminatedString(imp.path), "builtin");
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
 pub const Read = struct {
     owner: []const u8,
     name: []const u8,
-    fact: union(enum) { present: bool, value: Constant, root: RootConstant, record: *const Record },
+    fact: union(enum) { present: bool, value: Constant, root: RootConstant, record: *const Record, builtin },
 
     pub fn layout(record: *const Record) Read {
         return .{ .owner = record.name, .name = "", .fact = .{ .record = record } };
     }
 
     pub fn valid(r: Read, p: *const Program) bool {
+        if (r.fact == .builtin) return p.isBuiltin(r.name);
         if (r.fact == .record) return r.fact.record.same(p.records.get(r.owner) orelse return false);
         if (r.fact == .root) {
             var initializer: ?Ast.Node.Index = null;
@@ -525,7 +547,7 @@ pub const Read = struct {
         return switch (r.fact) {
             .present => |old| old == (decl != null and decl.?.is_pub),
             .value => |old| decl != null and std.meta.eql(old, p.constantValue(decl.?) catch return false),
-            .root, .record => unreachable,
+            .root, .record, .builtin => unreachable,
         };
     }
 };

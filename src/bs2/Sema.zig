@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
+const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const LookupError = @import("diagnostic").LookupError;
 const Reason = @import("diagnostic").Reason;
@@ -816,6 +817,16 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
         .cmp_gte => .gte,
         else => return error.UnsupportedCondition,
     };
+    if (backend.read(&p.zir, cmp)) |comparison| {
+        const builtin = switch (comparison.namespace) {
+            .import_path => |path| std.mem.eql(u8, path, "builtin"),
+            .declaration => |name| p.isBuiltin(name),
+        };
+        if (try comparison.resolve(if (builtin) .builtin else .other)) |yes| {
+            if (comparison.namespace == .declaration) try s.reads.append(s.arena, .{ .owner = "", .name = comparison.namespace.declaration, .fact = .builtin });
+            return .{ .known = yes };
+        }
+    }
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
     const left = try s.infer(bin.lhs, depth + 1, null);
     const right = try s.infer(bin.rhs, depth + 1, null);

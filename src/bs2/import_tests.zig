@@ -117,6 +117,33 @@ test "rebinding an imported call to builtin cannot reuse the old implementation"
     try testing.expectError(error.UnsupportedImport, s.compile("const lib = @import(\"builtin\");" ++ body, "answer"));
 }
 
+test "backend guards read the builtin namespace through aliases, never its spelling" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn answer() u8 {
+        \\    if (.stage2_llvm == @import("builtin").zig_backend or platform.zig_backend != .stage2_x86_64) return bad();
+        \\    return 42;
+        \\}
+        \\fn bad() u8 { return 256; }
+    ;
+    const direct = "const platform = @import(\"builtin\");\n" ++ body;
+    const alias = "const platform = info; const info = @import(\"builtin\");\n" ++ body;
+    const initial = try s.compile(direct, "answer");
+    defer gpa.free(initial);
+    try testing.expectEqual(1, s.committed.?.units.count());
+    const redirected = try s.compile(alias, "answer");
+    defer gpa.free(redirected);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqualSlices(u8, initial, redirected);
+    try testing.expectError(error.MissingMember, s.begin("const platform = struct {};\n" ++ body, "answer"));
+    try testing.expectError(error.InvalidBackendMember, s.begin("export fn answer() u8 { return if (@import(\"builtin\").zig_backend == .missing) 1 else 0; }", "answer"));
+    const restored = try s.compile(direct, "answer");
+    defer gpa.free(restored);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqualSlices(u8, initial, restored);
+}
+
 test "reused nested calls track a sibling, a redirect and edits after the old files are released" {
     var s = Session.init(gpa);
     defer s.deinit();

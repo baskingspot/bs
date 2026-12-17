@@ -148,7 +148,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("elf_relocatable", relocatable);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
-    inline for (.{ "aggregate", "iteration", "subscript", "error_flow", "names", "local_namespace" }) |name| {
+    inline for (.{ "aggregate", "iteration", "subscript", "error_flow", "names", "local_namespace", "backend" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport(frontend.name, frontend.module);
         bs2.addImport(name, module);
