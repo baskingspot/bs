@@ -20,6 +20,11 @@ release-build TARGET DIR:
 unit *ARGS:
     zig build test-unit --summary failures {{ ARGS }}
 
+[doc("Keep bs2 Debug compilers live. Click Rebuild in Zig's web UI after edits")]
+[group("test")]
+bs2-live:
+    zig build test-bs2 --webui=127.0.0.1:0 -fincremental --seed=0xb52 -j1 --summary all
+
 [doc("Unit tests, run tests, and the end-to-end checks in build.zig")]
 [group("test")]
 test *ARGS:

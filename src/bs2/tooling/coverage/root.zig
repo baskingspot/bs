@@ -8,20 +8,16 @@ const testing = std.testing;
 
 const frontend = @import("frontend");
 const Session = @import("session");
-const runner = @import("test_runner");
 
 // Session may reject a declaration or import before it reaches discovery.
 // Count independently so those files' tests stay in the denominator.
-fn inventory(gpa: Allocator, name: []const u8, bytes: [:0]const u8) !?usize {
+fn inventory(gpa: Allocator, bytes: [:0]const u8) !?usize {
     var tree = try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
     defer tree.deinit(gpa);
     if (tree.errors.len != 0) return null;
-    var zir = try frontend.AstGen.generate(gpa, tree);
-    defer zir.deinit(gpa);
-    if (zir.hasCompileErrors()) return null;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    return (try runner.discover(arena.allocator(), &zir, Dir.path.stem(name), &.{})).len;
+    var count: usize = 0;
+    for (tree.rootDecls()) |node| count += @intFromBool(tree.nodeTag(node) == .test_decl);
+    return count;
 }
 
 const Blocker = struct {
@@ -52,7 +48,7 @@ const Report = struct {
         const name = Dir.path.basename(path);
         const bytes = try dir.readFileAllocOptions(io, path, gpa, .limited(1 << 28), .of(u8), 0);
         defer gpa.free(bytes);
-        const count = try inventory(gpa, name, bytes);
+        const count = try inventory(gpa, bytes);
         if (count == 0) {
             r.empty += 1;
             return;
@@ -75,7 +71,9 @@ const Report = struct {
         session.generate() catch |err| return r.block(arena, path, n, err);
         const image = session.finish() catch |err| return r.block(arena, path, n, err);
         defer gpa.free(image);
-        if (session.committed.?.tests.?.len != count) return error.DiscoveryMismatch;
+        var roots: usize = 0;
+        for (session.committed.?.tests.?) |t| roots += @intFromBool(t.file_index == 0);
+        if (roots != count) return error.DiscoveryMismatch;
         r.compiled += 1;
         r.linked += n;
     }
@@ -129,10 +127,12 @@ test "only linked nonempty roots contribute tests, even when discovery precedes 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var report: Report = .{};
+    // This test belongs to the dependency's inventory, not ok.zig's.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.zig", .data = "pub fn f() u8 { return 1; } test {}" });
     const cases = [_]Session.Source{
         .{ .path = "lib.zig", .bytes = "const Nested = struct { test {} };" },
-        .{ .path = "ok.zig", .bytes = "const lib = @import(\"lib.zig\"); test { return error.Fail; }" },
-        .{ .path = "blocked.zig", .bytes = "const std = @import(\"std\"); test {} test {}" },
+        .{ .path = "ok.zig", .bytes = "const dep = @import(\"dep.zig\"); test { if (dep.f() == 1) return error.Fail; }" },
+        .{ .path = "blocked.zig", .bytes = "const other = @import(\"other\"); test {} test {}" },
         .{ .path = "invalid.zig", .bytes = "test {" },
     };
     for (cases) |case| {

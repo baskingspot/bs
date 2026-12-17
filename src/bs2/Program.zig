@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
 const Diagnostic = @import("diagnostic").Diagnostic;
+const error_flow = @import("error_flow");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
@@ -229,7 +230,8 @@ pub const Parameter = struct {
 pub const Signature = struct {
     parameters: [ir.max_arguments]Parameter,
     count: u8,
-    result: Scalar,
+    /// null denotes inferred !void, distinct from a scalar status byte.
+    result: ?Scalar,
 
     pub fn eql(a: *const Signature, b: *const Signature) bool {
         if (a.count != b.count or !std.meta.eql(a.result, b.result)) return false;
@@ -263,14 +265,18 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
     const i = if (external) try p.externPrototype(decl) else blk: {
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
         const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
-        if (p.tag(func) != .func) return error.UnsupportedSignature;
+        if (p.tag(func) != .func and p.tag(func) != .func_inferred) return error.UnsupportedSignature;
         break :blk func;
     };
     const info = p.zir.getFnInfo(i);
     if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
-    var sig: Signature = .{ .parameters = undefined, .count = @intCast(info.total_params_len), .result = try Scalar.fromRef(info.ret_ty_ref) };
-    if (external and sig.result == .boolean) return error.UnsupportedSignature;
+    const result_type: ?Scalar = if (try error_flow.returnType(p.zir, info)) |ty| blk: {
+        if (ty.error_set != .none or ty.payload != .void_type or decl.linkage != .normal) return error.UnsupportedSignature;
+        break :blk null;
+    } else try Scalar.fromRef(info.ret_ty_ref);
+    var sig: Signature = .{ .parameters = undefined, .count = @intCast(info.total_params_len), .result = result_type };
+    if (external and sig.result.? == .boolean) return error.UnsupportedSignature;
     var slots = info.total_params_len;
     for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;

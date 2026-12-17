@@ -75,3 +75,58 @@ test "reused nested calls track a sibling, a redirect and edits after the old fi
         try testing.expectEqualSlices(u8, clean, image);
     }
 }
+
+test "test discovery follows selected callers and replays nested calls in namespace order" {
+    const sources = std.StaticStringMap([:0]const u8).initComptime(.{
+        .{
+            "root.zig",
+            \\const inner = @import("inner.zig");
+            \\const outer = @import("sub/outer.zig");
+            \\const other = @import("other.zig");
+            \\const dead = @import("dead.zig");
+            \\pub fn base() u8 { return 1; }
+            \\test "keep" { if (outer.id(inner.one()) != 1) return error.Bad; }
+            \\test "other" { if (other.one() != 1) return error.Bad; }
+        },
+        .{
+            "sub/outer.zig",
+            \\const app = @import("../root.zig");
+            \\pub fn id(x: u8) u8 { return x; }
+            \\test "keep" { if (app.base() != 1) return error.Bad; }
+        },
+        .{
+            "inner.zig",
+            \\const leaf = @import("sub/leaf.zig");
+            \\pub fn one() u8 { return leaf.one(); }
+            \\test "keep" {}
+        },
+        .{ "sub/leaf.zig", "pub fn one() u8 { return 1; } test \"keep\" {}" },
+        .{
+            "other.zig",
+            \\const inner = @import("inner.zig");
+            \\pub fn one() u8 { return 1; }
+            \\test "keep" { if (inner.one() != 1) return error.Bad; }
+        },
+        .{ "dead.zig", "export fn bad() u8 { @compileError(\"unused\"); } test \"keep\" { @compileError(\"unused\"); }" },
+    });
+    const all = &.{ "root.test.keep", "root.test.other", "other.test.keep", "sub.outer.test.keep", "inner.test.keep", "sub.leaf.test.keep" };
+    const keep = &.{ "root.test.keep", "sub.outer.test.keep", "inner.test.keep", "sub.leaf.test.keep" };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { []const []const u8, []const []const u8, usize }{
+        .{ &.{}, all, 0 },
+        .{ &.{}, all, 11 },
+        .{ &.{"keep"}, keep, 5 },
+        .{ &.{"keep"}, keep, 8 },
+        .{ &.{"sub.leaf"}, &.{}, 0 },
+    }) |case| {
+        var path: ?[]const u8 = try s.requestTests("root.zig", case[0]);
+        while (path) |name| path = try s.supply(sources.get(name).?);
+        try s.generate();
+        gpa.free(try s.finish());
+        const tests = s.committed.?.tests.?;
+        try testing.expectEqual(case[1].len, tests.len);
+        for (case[1], tests) |expected, actual| try testing.expectEqualStrings(expected, actual.name);
+        try testing.expectEqual(case[2], s.committed.?.reused);
+    }
+}

@@ -162,7 +162,6 @@ pub fn build(b: *std.Build) void {
     unit_step.dependOn(bs2_step);
     const coverage = domains.add("tooling/coverage");
     coverage.addImport("session", bs2);
-    coverage.addImport("test_runner", runner);
     coverage.addImport(frontend.name, frontend.module);
     const measure = b.addRunArtifact(b.addExecutable(.{ .name = "coverage-bs2", .root_module = coverage }));
     measure.addPassthruArgs();

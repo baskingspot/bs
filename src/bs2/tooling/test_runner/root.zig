@@ -11,14 +11,32 @@ const Zir = frontend.Zir;
 pub const Test = struct {
     name: []const u8,
     decl: Zir.Inst.Index,
+    /// Index in the snapshot's file table. ZIR indices are local to this file.
+    file_index: u32 = 0,
 };
 
-/// Pass successfully lowered Zig ZIR and the file's fully qualified namespace.
-/// The arena owns the result, names and scratch space, including on failure.
-/// Declaration indices refer only to this ZIR snapshot.
-pub fn discover(
+/// Call once per reached main-module file, with its normalized module-relative path.
+/// The arena owns the names and result. Declaration indices refer only to this ZIR.
+pub fn discoverFile(
     arena: Allocator,
     zir: *const Zir,
+    file_index: usize,
+    path: []const u8,
+    filters: []const []const u8,
+) Allocator.Error![]const Test {
+    const stem = path[0 .. path.len - Io.Dir.path.extension(path).len];
+    if (std.mem.findAny(u8, stem, "/\\") == null) return scan(arena, zir, file_index, stem, filters);
+    const namespace = try arena.dupe(u8, stem);
+    for (namespace) |*byte| {
+        if (byte.* == '/' or byte.* == '\\') byte.* = '.';
+    }
+    return scan(arena, zir, file_index, namespace, filters);
+}
+
+fn scan(
+    arena: Allocator,
+    zir: *const Zir,
+    file_index: usize,
     namespace: []const u8,
     filters: []const []const u8,
 ) Allocator.Error![]const Test {
@@ -58,7 +76,7 @@ pub fn discover(
                 if (std.mem.find(u8, name, filter) != null) break;
             } else continue;
         }
-        try selected.append(arena, .{ .name = name, .decl = i });
+        try selected.append(arena, .{ .name = name, .decl = i, .file_index = @intCast(file_index) });
     }
     return selected.items;
 }
@@ -120,6 +138,7 @@ test "Zig 0.17.1 Debug names, source order and --test-filter selection" {
         \\const test_0 = 0;
         \\const test_0_0 = 1;
         \\const @"test.zebra" = 2;
+        \\test "zebra_0" {}
     ;
     const gpa = testing.allocator;
     var tree = try frontend.Ast.parse(gpa, source, .{ .language = .newest });
@@ -134,21 +153,53 @@ test "Zig 0.17.1 Debug names, source order and --test-filter selection" {
         .{ .name = "sample.decltest.Item", .decl = decls[3] },
         .{ .name = "sample.test.a b", .decl = decls[4] },
         .{ .name = "sample.test_1", .decl = decls[5] },
+        .{ .name = "sample.test.zebra_0_0", .decl = decls[9] },
     };
     const Case = struct { filters: []const []const u8, indices: []const usize };
     for ([_]Case{
-        .{ .filters = &.{}, .indices = &.{ 0, 1, 2, 3, 4 } },
+        .{ .filters = &.{}, .indices = &.{ 0, 1, 2, 3, 4, 5 } },
         .{ .filters = &.{"ZEBRA"}, .indices = &.{ 1, 4 } },
-        .{ .filters = &.{ "decltest", "sample.test.z" }, .indices = &.{ 0, 1, 2, 4 } },
-        .{ .filters = &.{"sample."}, .indices = &.{ 0, 1, 2, 3, 4 } },
+        .{ .filters = &.{"zebra_0_0"}, .indices = &.{ 1, 4, 5 } },
+        .{ .filters = &.{ "decltest", "sample.test.z" }, .indices = &.{ 0, 1, 2, 4, 5 } },
+        .{ .filters = &.{""}, .indices = &.{ 0, 1, 2, 3, 4, 5 } },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        const actual = try discover(arena.allocator(), &zir, "sample", case.filters);
+        const actual = try discoverFile(arena.allocator(), &zir, 0, "sample.zig", case.filters);
         try testing.expectEqual(case.indices.len, actual.len);
         for (actual, case.indices) |item, index| {
             try testing.expectEqualStrings(expected[index].name, item.name);
             try testing.expectEqual(expected[index].decl, item.decl);
+            try testing.expectEqual(0, item.file_index);
         }
     }
+}
+
+test "reached files filter on dotted paths and keep their own ZIR indices" {
+    const source =
+        \\const @"two words" = 1;
+        \\test @"two words" {}
+        \\test "two\x20words" {}
+        \\test {}
+    ;
+    const gpa = testing.allocator;
+    var tree = try frontend.Ast.parse(gpa, source, .{ .language = .newest });
+    defer tree.deinit(gpa);
+    var zir = try frontend.AstGen.generate(gpa, tree);
+    defer zir.deinit(gpa);
+    try testing.expect(!zir.hasCompileErrors());
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const filters = &.{ "sub.a.b.decltest.two words", "root.test.two words" };
+    const root = try discoverFile(arena.allocator(), &zir, 0, "root.zig", filters);
+    const dep = try discoverFile(arena.allocator(), &zir, 3, "sub/a.b.zig", filters);
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    try testing.expectEqualDeep(@as([]const Test, &.{
+        .{ .name = "root.test.two words", .decl = decls[2] },
+        .{ .name = "root.test_0", .decl = decls[3] },
+    }), root);
+    try testing.expectEqualDeep(@as([]const Test, &.{
+        .{ .name = "sub.a.b.decltest.two words", .decl = decls[1], .file_index = 3 },
+        .{ .name = "sub.a.b.test_0", .decl = decls[3], .file_index = 3 },
+    }), dep);
 }

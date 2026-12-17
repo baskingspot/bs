@@ -28,14 +28,14 @@ A `while` carries up to 16 unsigned locals. Each assignment sees earlier writes.
 
 The interpreter checks a nested classifier on all 256 byte inputs in memory. Native checks covered all six comparisons around the high bit of each supported width. A stress test with 8,192 guards reading the same local took 1.18 s because validation traced every read back to the entry block. Entry definitions are visible everywhere. Checking those directly cut the same Debug run to 159 ms. Other ancestor reads still walk the predecessor chain.
 
-`bs2 test app.zig --test-filter increment` selects top-level tests in the root file. Repeated filters match any substring of the full name. Unnamed tests always run, as in Zig 0.17.1. Normal executable builds skip test declarations.
+`bs2 test app.zig --test-filter increment` selects top-level tests in the root and in main-module files reached by selected callers. Repeated filters match any substring of the full name. Unnamed tests always run in reached files. An unused import adds no tests. A call reaches its callee's namespace before its arguments, even though the argument calls run first. Replay preserves both orders. Normal executable builds skip test declarations.
 
 ```zig
 fn increment(x: u8) u8 { return x + 1; }
 test "increment" { if (increment(41) != 42) return error.Wrong; }
 ```
 
-Test requests select roots before semantic analysis and use the same work queue, code generator and linker as executable builds. Tests can bind inferred or explicitly typed constants, check several comparisons in order and return errors. `error.SkipZigTest` skips the test. General error unions, nested tests and `std.testing` are still out of scope for this slice. A selected unsupported body fails compilation.
+Tests and private `!void` functions can propagate errors through direct `try` calls. Success continues, `error.SkipZigTest` skips the test and any other error fails it. These are the only observable cases for now. General error payloads, nested tests and `std.testing` are still out of scope for this slice. A selected unsupported body fails compilation.
 
 Unsigned `+`, `-` and `*` diagnose constant overflow and trap at runtime. Wrapping and saturating forms use the operand width before return coercion. For instance, `@as(u8, 16) *% 16` yields zero and `@as(u8, 16) *| 16` yields 255 even in a `u16` return. Two untyped literals have no width at which to wrap or saturate. Bitwise `&`, `|` and `^` use the same coercions. `~` needs a typed operand and lowers to XOR with that width's mask.
 
@@ -58,6 +58,8 @@ The session requests a root basename and one canonical package path at a time. `
 `build.zig` defines the import graph. Each leaf below `src/bs2/` owns its `root.zig`, private implementation and tests. The parent directories group related work. Give a new leaf only the imports its production interface needs. Consumers construct inputs using the public API; they cannot reach into a sibling's implementation. `Session.zig` composes the executable slice while we replace its internals. Keep the reference compiler separate.
 
 Run `zig build test-elf` to change relocation handling without compiling the frontend. `zig build test-bs2` runs every leaf and the composition tests, and `test-unit` includes that suite. Tests and their tools use Debug. A focused check should need no installed bs, project directory, worker pool or external toolchain beyond the build compiler. Keep a few real OS checks at the boundary where bytes become a running program.
+
+For repeated source edits, run `just bs2-live`, open the URL Zig prints and click **Rebuild** after saving. Read failures and source locations in the terminal. Zig keeps the compilers alive and reruns the whole suite, including the driver checks. A fixed seed and one build job keep failure order repeatable. Restart after changing the build graph and verify with `zig build test-bs2` before landing. Zig 0.17.1's `--watch` aborts on the orb's Linux 6.1 kernel because the kernel rejects `AT_HANDLE_FID`.
 
 | Area | Independently testable leaves, in dependency order | Contract between owners |
 | --- | --- | --- |
@@ -199,6 +201,8 @@ Upstream Zig 0.17.1 `build-obj -O Debug -target x86_64-linux` and GNU ld supplie
 `Session.beginFiles` discovers imports from `root.zig` and visits reachable declarations. A hit retains the symbolic code and replays its call demand. The driver pulls jobs with `next` only when it has capacity. No separate worker queue is required. Jobs own their inputs. `accept` checks the generation and issued state. Only `finish` can commit, after linking succeeds.
 
 The model generates 128 revisions (seed `0xb52`) of eight functions with two exports. It walks the generated calls independently, predicts the exact set of codegen jobs, shuffles completions and compares each image byte for byte with a fresh build. Separate tests cover cancellation, stale and duplicate results, allocation failures, signature changes, line shifts and syntax errors. Five deliberate mutations failed: dropping demand on a hit, ignoring absence, retaining a stale diagnostic, always rebuilding and accepting a cancelled generation.
+
+Four eight-step traces also cross imported signature changes with a worker result delivered before or after a failed link. A retry supplies a replacement object under the same name. Disabling ticket generation checks failed at seed `0xb520`, step 4. A separate regression covers an actual diagnostic mismatch: replay used to report an invalid nested argument before checking the outer callee. A failed binding now sends the whole caller back through ordinary analysis.
 
 The initial single-file Debug test executable took a median 155 ms over nine uncached executions on the x86_64 Linux orb, including native ELF launches. The base image has frame pointers and line records for `answer` and `leaf` at lines 4 and 2. Checked addition traps with `ud2` on overflow; it has no Zig panic trace yet.
 

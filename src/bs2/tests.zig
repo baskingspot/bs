@@ -26,6 +26,10 @@ fn simulationHeap() std.heap.SafeAllocator {
 }
 
 pub fn execute(image: []const u8, expected: std.process.Child.Term) !void {
+    try executeOutput(image, expected, null);
+}
+
+pub fn executeOutput(image: []const u8, expected: std.process.Child.Term, output: ?[]const u8) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
@@ -33,6 +37,7 @@ pub fn execute(image: []const u8, expected: std.process.Child.Term) !void {
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
     try testing.expectEqual(expected, result.term);
+    if (output) |bytes| try testing.expectEqualStrings(bytes, result.stdout);
 }
 
 fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u8, actual: []const u8) !void {
@@ -307,22 +312,6 @@ test "multiplication checks or wraps at operand width before widening" {
     try testing.expectEqual(1, s.committed.?.units.count());
 }
 
-test "saturation clamps before widening and does not borrow the return width" {
-    var s = Session.init(gpa);
-    defer s.deinit();
-    const image = try s.compile(
-        \\fn mix(x: u8, y: u8) u16 {
-        \\    if (x +| y != 255) return 1;
-        \\    if (y -| x != 0) return 2;
-        \\    return x *| 2;
-        \\}
-        \\export fn start() u8 { return if (mix(200, 100) == 255) @as(u8, 250) +| 10 else 0; }
-    , "start");
-    defer gpa.free(image);
-    if (native) try execute(image, .{ .exited = 255 });
-    try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return 16 *| 16; }", "start"));
-}
-
 test "boolean and byte signatures invalidate callers despite identical storage" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
@@ -391,11 +380,19 @@ test "division clears high product bits and checks zero at the first known stage
     try testing.expectEqual(.division_by_zero, s.diagnostic.?.reason);
 }
 
-test "bitwise masks preserve narrow results through widening" {
-    var s = Session.init(gpa);
+test "saturation, masks, joined products and typed locals use the operand width before widening" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const image = try s.compile(
-        \\fn mix(x: u8, y: u8) u32 {
+        \\fn saturate(x: u8, y: u8) u16 {
+        \\    if (x +| y != 255) return 1;
+        \\    if (y -| x != 0) return 2;
+        \\    return x *| 2;
+        \\}
+        \\fn clamped() u8 { return if (saturate(200, 100) == 255) @as(u8, 250) +| 10 else 0; }
+        \\fn mask(x: u8, y: u8) u32 {
         \\    if (@bitReverse(x) != 0x55) return 4;
         \\    if (@byteSwap(@as(u16, y)) != 0xcc00) return 5;
         \\    if (@bitReverse(@as(u32, y)) != 0x33000000) return 6;
@@ -405,10 +402,27 @@ test "bitwise masks preserve narrow results through widening" {
         \\    if ((x | y) != 0xee) return 2;
         \\    return (((x ^ y) & 0x3f) | 0x80) ^ 0x8c;
         \\}
-        \\export fn start() u8 { return if (mix(0xaa, 0xcc) == 42) 42 else 0; }
+        \\fn mixed(x: u8, y: u16) u16 {
+        \\    const a = if (x == 100) x *% 3 else y;
+        \\    const b = if (x == 100) y else x *% 3;
+        \\    return a + b;
+        \\}
+        \\fn byte() u8 { return 255; }
+        \\export fn start() u8 {
+        \\    if (clamped() != 255) return 1;
+        \\    if (mask(0xaa, 0xcc) != 42) return 2;
+        \\    if (mixed(100, 1000) != 1044) return 3;
+        \\    if (mixed(101, 1000) != 1047) return 4;
+        \\    const wide: u16 = byte();
+        \\    const narrow: u8 = 255;
+        \\    if (wide + 1 != 256) return 5;
+        \\    return narrow +% 43;
+        \\}
     , "start");
-    defer gpa.free(image);
+    defer heap.allocator().free(image);
     if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return 16 *| 16; }", "start"));
+    try testing.expectError(error.OutOfRange, s.compile("export fn start() u16 { const x: u8 = 256; return x; }", "start"));
     try testing.expectError(error.UntypedBitNot, s.compile("export fn start() u8 { return ~42; }", "start"));
     try testing.expectError(error.UntypedReversal, s.compile("export fn start() u8 { return @bitReverse(42); }", "start"));
     try testing.expectError(error.UntypedReversal, s.compile("export fn start() u8 { return @byteSwap(42); }", "start"));
@@ -446,23 +460,6 @@ test "pointer-sized words preserve their high bits through swaps, calls and cast
     const narrow = try s.compile("fn id(x: usize) usize { return x; } export fn start() u8 { return @intCast(id(0x10000002a)); }", "start");
     defer gpa.free(narrow);
     if (native) try execute(narrow, .{ .signal = .ILL });
-}
-
-test "a typed local coerces once before arithmetic" {
-    var s = Session.init(gpa);
-    defer s.deinit();
-    const image = try s.compile(
-        \\fn byte() u8 { return 255; }
-        \\export fn start() u8 {
-        \\    const wide: u16 = byte();
-        \\    const narrow: u8 = 255;
-        \\    if (wide + 1 != 256) return 1;
-        \\    return narrow +% 43;
-        \\}
-    , "start");
-    defer gpa.free(image);
-    if (native) try execute(image, .{ .exited = 42 });
-    try testing.expectError(error.OutOfRange, s.compile("export fn start() u16 { const x: u8 = 256; return x; }", "start"));
 }
 
 test "failed or cancelled revisions cannot publish, and signatures are dependencies" {
@@ -966,25 +963,6 @@ test "test selection changes the roots even with unchanged files" {
     try testing.expectEqual(0, s.committed.?.units.count());
 }
 
-test "either incoming arm can widen a wrapped product at a join" {
-    var s = Session.init(gpa);
-    defer s.deinit();
-    const image = try s.compile(
-        \\fn mixed(x: u8, y: u16) u16 {
-        \\    const a = if (x == 100) x *% 3 else y;
-        \\    const b = if (x == 100) y else x *% 3;
-        \\    return a + b;
-        \\}
-        \\export fn start() u8 {
-        \\    if (mixed(100, 1000) != 1044) return 1;
-        \\    if (mixed(101, 1000) != 1047) return 2;
-        \\    return 42;
-        \\}
-    , "start");
-    defer gpa.free(image);
-    if (native) try execute(image, .{ .exited = 42 });
-}
-
 test "loop guards see the updated value and retain parameters across calls" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -993,6 +971,10 @@ test "loop guards see the updated value and retain parameters across calls" {
         \\fn count(limit: u8) u8 { var n: u8 = 0; while (n < limit) { n = inc(n); } return n; }
         \\export fn down(x: u8) u8 { var n = x; while (n > 17) n -= 1; return n; }
         \\export fn answer() u8 {
+        \\    var x: u16 = 0;
+        \\    while (x != 256) : (x += 1) {
+        \\        if (down(@intCast(x)) != (if (x < 17) x else 17)) return 1;
+        \\    }
         \\    var i: u8 = 0;
         \\    while (i < 5) : (i += 1) {}
         \\    return count(20) + count(0) + down(255) + i;
@@ -1004,7 +986,13 @@ test "loop guards see the updated value and retain parameters across calls" {
     while (try s.next(worker.allocator())) |job| {
         if (std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "down")) {
             var scratch: [16]u64 = undefined;
+            // The executable checks every byte. Only replay the boundaries
+            // in Debug IR when we can run it natively.
             for (0..256) |i| {
+                if (native) switch (i) {
+                    0, 16...19, 255 => {},
+                    else => continue,
+                };
                 const x: u32 = @intCast(i);
                 try testing.expectEqual(@min(x, 17), try job.input.execute(&.{x}, &.{}, &scratch, 512));
             }
@@ -1136,13 +1124,21 @@ test "loop assignments see earlier writes and transfer the final values together
         \\    }
         \\    return a * 2 + b;
         \\}
-        \\export fn answer() u8 { return @intCast(sum(3) + swap(2) + swap(3)); }
+        \\export fn answer() u8 {
+        \\    var n: u16 = 0;
+        \\    while (n != 256) : (n += 1) {
+        \\        if (sum(@intCast(n)) != n * (n + 1) / 2 + 2 * n) return 1;
+        \\    }
+        \\    return @intCast(sum(3) + swap(2) + swap(3));
+        \\}
     , "answer");
     var worker = std.heap.ArenaAllocator.init(gpa);
     defer worker.deinit();
     const job = (try s.next(worker.allocator())).?;
     var scratch: [32]u64 = undefined;
+    // As for down, run the quadratic sweep once, natively when possible.
     for (0..256) |n| {
+        if (native and n > 3 and n < 254) continue;
         const expected = n * (n + 1) / 2 + 2 * n;
         try testing.expectEqual(expected, try job.input.execute(&.{@intCast(n)}, &.{}, &scratch, 514));
     }

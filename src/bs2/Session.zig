@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const Io = std.Io;
 
 const Atom = @import("atom").Atom;
 const Rel32 = @import("atom").Rel32;
@@ -76,35 +75,74 @@ const Snapshot = struct {
         s.arena.deinit();
     }
 
-    fn prepare(s: *Snapshot, session: *Session, scratch: Allocator) !void {
-        const a = s.arena.allocator();
-        const Work = union(enum) { function: Files.Decl, test_root: runner.Test };
-        var queue: std.array_hash_map.String(Work) = .empty;
-        for (s.files.by_path.values()) |file| {
+    const Work = union(enum) { function: Files.Decl, test_root: runner.Test };
+    const Queue = struct {
+        scratch: Allocator,
+        work: std.array_hash_map.String(Work) = .empty,
+        roots: std.ArrayList(usize) = .empty,
+        ready_root: ?usize = null,
+        functions: std.ArrayList(usize) = .empty,
+        tests: std.ArrayList(runner.Test) = .empty,
+        symbols: std.ArrayList([]const u8) = .empty,
+        seen: []bool = &.{},
+
+        fn exports(q: *Queue, file: *const Files.File) !void {
             for (file.program.decls.keys(), file.program.decls.values(), 0..) |name, decl, index| {
                 if (decl.linkage != .@"export") continue;
-                if (queue.contains(name)) return error.DuplicateSymbol;
-                try queue.put(scratch, name, .{ .function = .{ .file = file, .index = index } });
+                if (q.work.contains(name)) return error.DuplicateSymbol;
+                if (q.seen.len != 0) try q.roots.append(q.scratch, q.work.count());
+                try q.work.put(q.scratch, name, .{ .function = .{ .file = file, .index = index } });
             }
         }
-        if (s.tests) |tests| {
-            const symbols = try a.alloc([]const u8, tests.len);
-            for (tests, symbols, 0..) |t, *symbol, index| {
-                symbol.* = try a.print(":test:{d}", .{index});
-                try queue.put(scratch, symbol.*, .{ .test_root = t });
+
+        fn reach(q: *Queue, s: *Snapshot, index: usize, filters: []const []const u8) !void {
+            if (q.seen[index]) return;
+            q.seen[index] = true;
+            const file = s.files.by_path.values()[index];
+            try q.exports(file);
+            const a = s.arena.allocator();
+            const tests = try runner.discoverFile(a, &file.program.zir, index, file.path, filters);
+            for (tests) |t| {
+                const symbol = try a.print(":test:{d}", .{q.symbols.items.len});
+                try q.symbols.append(a, symbol);
+                try q.roots.append(q.scratch, q.work.count());
+                try q.work.put(q.scratch, symbol, .{ .test_root = t });
             }
-            s.test_symbols = symbols;
-        } else if (s.entry) |name| {
-            const entry = queue.get(name) orelse return error.MissingEntry;
-            const signature = (try entry.function.file.program.function(name)).signature;
-            if (signature.count != 0 or signature.result == .boolean) return error.UnsupportedEntry;
+            try q.tests.appendSlice(a, tests);
         }
-        try s.units.ensureTotalCapacity(a, queue.count());
-        var i: usize = 0;
-        while (i < queue.count()) : (i += 1) {
-            const key = queue.keys()[i];
-            const work = queue.values()[i];
-            const file = if (work == .function) work.function.file else s.files.by_path.values()[0];
+
+        fn next(q: *Queue, i: usize) ?usize {
+            if (q.seen.len == 0) return if (i < q.work.count()) i else null;
+            // Zig 0.17 swap-removes the first ready function. The next
+            // declaration is already at the head when this body adds roots.
+            if (q.functions.items.len != 0) return q.functions.swapRemove(0);
+            const root = q.ready_root orelse q.roots.pop() orelse return null;
+            q.ready_root = q.roots.pop();
+            return root;
+        }
+    };
+
+    fn prepare(s: *Snapshot, session: *Session, scratch: Allocator, filters: ?[]const []const u8) !void {
+        const a = s.arena.allocator();
+        var queue: Queue = .{ .scratch = scratch };
+        if (filters) |selection| {
+            queue.seen = try scratch.alloc(bool, s.files.by_path.count());
+            @memset(queue.seen, false);
+            try queue.reach(s, 0, selection);
+        } else {
+            for (s.files.by_path.values()) |file| try queue.exports(file);
+            if (s.entry) |name| {
+                const entry = queue.work.get(name) orelse return error.MissingEntry;
+                const signature = (try entry.function.file.program.function(name)).signature;
+                if (signature.count != 0 or signature.result == null or signature.result.? == .boolean) return error.UnsupportedEntry;
+            }
+        }
+        try s.units.ensureTotalCapacity(a, queue.work.count());
+        var targets: std.ArrayList(*const Files.File) = .empty;
+        while (queue.next(s.units.count())) |i| {
+            const key = queue.work.keys()[i];
+            const work = queue.work.values()[i];
+            const file = if (work == .function) work.function.file else s.files.by_path.values()[work.test_root.file_index];
             const p = &file.program;
             const decl = switch (work) {
                 .function => |f| p.decls.values()[f.index],
@@ -138,13 +176,25 @@ const Snapshot = struct {
                 state = .{ .ready = input };
                 line = sema.location.line;
             }
+            if (filters) |selection| {
+                try targets.resize(scratch, sema.bindings.items.len);
+                for (sema.bindings.items) |binding| targets.items[binding.dependency.order] = binding.decl.file;
+                for (targets.items) |target| {
+                    if (target != file) try queue.reach(s, s.files.by_path.getIndex(target.path).?, selection);
+                }
+            }
             const bindings = try a.alloc(Sema.Dependency, sema.bindings.items.len);
             const relocations = try a.alloc(Rel32, bindings.len);
             for (sema.bindings.items, relocations, 0..) |binding, *relocation, index| {
                 bindings[index] = binding.dependency;
                 const symbol = binding.decl.symbol();
                 relocation.* = .{ .target = symbol, .kind = .call, .offset = if (reuse) old.?.relocations[index].offset else undefined };
-                if (!binding.decl.isExtern()) try queue.put(scratch, symbol, .{ .function = binding.decl });
+                if (binding.decl.isExtern()) continue;
+                const slot = try queue.work.getOrPut(scratch, symbol);
+                if (!slot.found_existing) {
+                    slot.value_ptr.* = .{ .function = binding.decl };
+                    if (filters != null) try queue.functions.append(scratch, slot.index);
+                }
             }
             const reads = try a.dupe(Program.Read, if (reuse) old.?.reads else sema.reads.items);
             for (reads) |*read| {
@@ -165,6 +215,10 @@ const Snapshot = struct {
                 .relocations = relocations,
                 .state = state,
             });
+        }
+        if (filters != null) {
+            s.tests = queue.tests.items;
+            s.test_symbols = queue.symbols.items;
         }
     }
 };
@@ -247,10 +301,8 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     const imports = try files.observe(s.gpa, arena, path, bytes, previous, &s.diagnostic);
     for (imports) |dep| try d.paths.put(arena, dep, {});
     if (files.by_path.count() < d.paths.count()) return d.paths.keys()[files.by_path.count()];
-    if (d.filters) |filters| {
-        const root = files.by_path.values()[0];
-        d.snapshot.tests = try runner.discover(arena, &root.program.zir, Io.Dir.path.stem(root.path), filters);
-    } else if (files.parsed == 0 and s.committed.?.tests == null and std.mem.eql(u8, d.paths.keys()[0], previous.by_path.keys()[0]) and
+    const filters = d.filters;
+    if (filters == null and files.parsed == 0 and s.committed.?.tests == null and std.mem.eql(u8, d.paths.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(d.snapshot.entry, s.committed.?.entry))
     {
         d.snapshot.release(previous);
@@ -260,7 +312,7 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     s.state = .{ .building = d.snapshot };
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
-    try s.state.building.prepare(s, scratch.allocator());
+    try s.state.building.prepare(s, scratch.allocator(), filters);
     try s.jobs.begin();
     return null;
 }
@@ -398,6 +450,7 @@ pub fn compileFiles(s: *Session, sources: []const Source, entry: []const u8) ![]
 }
 
 test {
+    _ = @import("error_tests.zig");
     _ = @import("import_tests.zig");
     _ = @import("revision_tests.zig");
     _ = @import("tests.zig");
