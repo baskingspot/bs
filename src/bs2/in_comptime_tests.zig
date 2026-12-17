@@ -2,6 +2,49 @@ const std = @import("std");
 const testing = std.testing;
 
 const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+test "known statement arms keep writes and calls only on the selected path" {
+    const source =
+        \\fn cold() void { @compileError("unused"); }
+        \\fn check(n: u8) void { if (n != 12) unreachable; }
+        \\fn score() u8 {
+        \\    var n: u8 = 2;
+        \\    if (@inComptime()) {
+        \\        n += 3;
+        \\        n *= 4;
+        \\    } else {
+        \\        n += 10;
+        \\        if (true) check(n) else cold();
+        \\    }
+        \\    return n;
+        \\}
+        \\test {
+        \\    comptime {
+        \\        var n: u8 = 7;
+        \\        if (false) cold() else {
+        \\            n += 2;
+        \\            n *= 3;
+        \\        }
+        \\        if (n != 27) @compileError("lost writes");
+        \\    }
+        \\    if (@inComptime()) { cold(); } else {
+        \\        const folded = comptime score();
+        \\        if (folded == 20) {} else @compileError("wrong score");
+        \\        if (score() != 12) return error.Bad;
+        \\    }
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(source));
+    try s.generate();
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00");
+}
 
 test "@inComptime distinguishes a transitive call from the same runtime function" {
     var s = Session.init(testing.allocator);

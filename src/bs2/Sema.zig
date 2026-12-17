@@ -217,6 +217,14 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Program.
 // Return zero on success or the ZIR reference of the failed try or
 // @compileError. Only the interpreter knows which edge was taken.
 fn wrapBlock(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index) !ir.Function {
+    if (!try s.wrapStatements(statements, body, 0)) {
+        try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+    }
+    return s.finish(.qword);
+}
+
+fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!bool {
+    if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const tree = p.tree;
     var count: usize = 0;
@@ -284,30 +292,17 @@ fn wrapBlock(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.In
                     try s.beginElse(edge.runtime);
                     continue;
                 }
-                if (tree.nodeTag(stmt) != .if_simple) return error.UnsupportedBody;
-                const branch_ast = tree.ifSimple(stmt);
-                if (branch_ast.payload_token != null) return error.UnsupportedBody;
-                var actions: [2]Ast.Node.Index = undefined;
-                if (tree.blockStatements(&actions, branch_ast.ast.then_expr)) |stmts| {
-                    if (stmts.len != 1) return error.UnsupportedBody;
-                }
-                const cond = try p.ifStatement(i);
-                const edge = try s.branch(cond.condition, 0);
-                if (edge == .known and !edge.known) continue;
-                try s.blockFailure(cond.action);
-                if (edge == .known) return s.finish(.qword);
-                try s.beginElse(edge.runtime);
+                if (try s.statementIf(i, stmt, null, depth)) return true;
             },
             .compile_error, .@"unreachable" => {
                 try s.blockFailure(i);
-                return s.finish(.qword);
+                return true;
             },
             else => return error.UnsupportedBody,
         }
     }
     if (count != statements.len) return error.UnsupportedBody;
-    try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
-    return s.finish(.qword);
+    return false;
 }
 
 fn discardNamespace(s: *Sema, ref: Inst.Ref) !bool {
@@ -676,10 +671,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (p.tag(block) == .switch_block) {
                 const sel = try s.typeSwitch(block) orelse return unsupported;
                 const target = try sel.statement(p.tree, stmt);
-                var buf: [2]Ast.Node.Index = undefined;
-                const inner = p.tree.blockStatements(&buf, target) orelse &.{target};
-                if (try s.lowerStatements(inner, sel.body, result, depth + 1)) return true;
-                if (sel.body.len == 0 or try p.voidTarget(sel.body[sel.body.len - 1]) != block) return unsupported;
+                if (try s.selectedStatements(block, target, sel.body, result, depth)) return true;
                 continue;
             }
             if (p.tag(block) == .loop) {
@@ -695,26 +687,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             }
             if (!iteration.simpleIf(p.tree, stmt, false)) {
-                // A false guard without an else needs no lowering support
-                // for its action (for example, @compileError).
-                if (p.tree.nodeTag(stmt) != .if_simple or p.tree.ifSimple(stmt).payload_token != null or p.tag(block) != .block) return unsupported;
-                const cond = try p.conditional(block);
-                const edge = try s.branch(cond.condition, 0);
-                if (edge == .known and !edge.known) continue;
-                const action = p.tree.ifSimple(stmt).ast.then_expr;
-                var buf: [2]Ast.Node.Index = undefined;
-                const taken = p.tree.blockStatements(&buf, action) orelse return unsupported;
-                if (cond.no.len != 1 or try p.result(cond.no) != .void_value) return unsupported;
-                // Only the false edge reaches the next statement. Assignments
-                // on the taken edge must not replace its incoming SSA values.
-                const incoming = s.variables;
-                s.variables = try incoming.clone(s.arena);
-                defer s.variables = incoming;
-                const pending = s.early_returns.items.len;
-                if (!try s.lowerStatements(taken, cond.yes, result, depth + 1)) return unsupported;
-                if (edge == .known) return true;
-                try s.joinReturns(pending);
-                try s.afterGuard(edge.runtime);
+                if (try s.statementIf(inst, stmt, result, depth)) return true;
                 continue;
             }
             if (try s.lowerIf(try p.ifStatement(inst), result)) return true;
@@ -1436,6 +1409,68 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
         if (!implicit or result == .scalar) return error.UnsupportedTest;
         try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
     }
+}
+
+// A null result denotes an explicit comptime block, whose wrapper returns
+// the failing instruction rather than a function result.
+fn statementIf(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index, result: ?Program.Result, depth: u32) !bool {
+    const p = &s.file.program;
+    const unsupported = if (result != null and result.? == .error_void) error.UnsupportedTest else error.UnsupportedBody;
+    const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
+    const branch_ast = p.tree.fullIf(stmt) orelse return unsupported;
+    if (branch_ast.payload_token != null or branch_ast.error_token != null or p.tag(block) != .block) return unsupported;
+    const cond = try p.conditional(block);
+    const edge = try s.branch(cond.condition, 0);
+    if (edge == .known) {
+        // Keep writes in the current scope and never demand the other arm.
+        const target = if (edge.known) branch_ast.ast.then_expr else branch_ast.ast.else_expr.unwrap() orelse return false;
+        return s.selectedStatements(block, target, if (edge.known) cond.yes else cond.no, result, depth);
+    }
+    if (branch_ast.ast.else_expr != .none) return unsupported;
+    var buf: [2]Ast.Node.Index = undefined;
+    const taken = p.tree.blockStatements(&buf, branch_ast.ast.then_expr);
+    if (result) |ty| {
+        if (cond.no.len != 1 or try p.result(cond.no) != .void_value) return unsupported;
+        // Only the false edge reaches the next statement. Assignments
+        // on the taken edge must not replace its incoming SSA values.
+        const incoming = s.variables;
+        s.variables = try incoming.clone(s.arena);
+        defer s.variables = incoming;
+        const pending = s.early_returns.items.len;
+        if (!try s.lowerStatements(taken orelse return unsupported, cond.yes, ty, depth + 1)) return unsupported;
+        try s.joinReturns(pending);
+        try s.afterGuard(edge.runtime);
+    } else {
+        if (taken != null and taken.?.len != 1) return unsupported;
+        try s.blockFailure((try p.ifStatement(inst)).action);
+        try s.beginElse(edge.runtime);
+    }
+    return false;
+}
+
+fn selectedStatements(s: *Sema, block: Inst.Index, target: Ast.Node.Index, body: []const Inst.Index, result: ?Program.Result, depth: u32) !bool {
+    const p = &s.file.program;
+    if (body.len == 0) return error.UnsupportedBody;
+    const last = body[body.len - 1];
+    // An unbraced call supplies the break operand instead of carrying
+    // AstGen's statement flag. Its result must still be void.
+    var args: [1]Ast.Node.Index = undefined;
+    if (p.tree.fullCall(&args, target) != null) {
+        if (p.tag(last) != .@"break") return error.UnsupportedBody;
+        const br = p.data(last).@"break";
+        if (p.zir.extraData(Inst.Break, br.payload_index).data.block_inst != block) return error.UnsupportedBody;
+        const call = br.operand.toIndex() orelse return error.UnsupportedBody;
+        if (p.tag(call) != .call and p.tag(call) != .field_call) return error.UnsupportedBody;
+        s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(target))).?;
+        if ((try s.emitCall(call, 0)).ty != .plain_void) return error.TypeMismatch;
+        return false;
+    }
+    var buf: [2]Ast.Node.Index = undefined;
+    const inner = p.tree.blockStatements(&buf, target) orelse &.{target};
+    const terminated = if (result) |ty| try s.lowerStatements(inner, body, ty, depth + 1) else try s.wrapStatements(inner, body, depth + 1);
+    if (terminated) return true;
+    if (try p.voidTarget(last) != block) return error.UnsupportedBody;
+    return false;
 }
 
 fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!bool {
