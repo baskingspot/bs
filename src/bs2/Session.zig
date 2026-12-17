@@ -481,6 +481,7 @@ fn saveDiagnostic(s: *Session, borrowed: Diagnostic) !void {
     d.file = try s.gpa.dupe(u8, borrowed.file);
     errdefer s.gpa.free(d.file);
     if (d.reason == .lookup) d.reason.lookup.name = try s.gpa.dupe(u8, borrowed.reason.lookup.name);
+    if (d.reason == .lowering) d.reason.lowering = try s.gpa.dupe(u8, borrowed.reason.lowering);
     s.diagnostic = d;
 }
 
@@ -618,6 +619,7 @@ test {
     _ = @import("error_tests.zig");
     _ = @import("generic_tests.zig");
     _ = @import("import_tests.zig");
+    _ = @import("in_comptime_tests.zig");
     _ = @import("layout_query_tests.zig");
     _ = @import("local_namespace_tests.zig");
     _ = @import("min_max_tests.zig");

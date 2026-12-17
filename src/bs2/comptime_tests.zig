@@ -84,6 +84,83 @@ test "comptime try unwraps now and try comptime propagates from the test" {
     if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x02");
 }
 
+test "statement blocks run on the temporary graph in functions and tests" {
+    const helpers =
+        \\fn twice(x: u8) u8 { return x * 2; }
+        \\fn check(x: u8) !void { if (x != 42) return error.Bad; }
+        \\fn touch(x: u8) void { if (x != 40) unreachable; }
+        \\
+    ;
+    const block =
+        \\    const seed: u8 = 20;
+        \\    comptime {
+        \\        const x = twice(seed);
+        \\        touch(x);
+        \\        var y: u8 = x;
+        \\        y += 2;
+        \\        var z = twice(seed);
+        \\        z += 2;
+        \\        const ok = y == z;
+        \\        if (!ok) @compileError("wrong sum");
+        \\        if (x == y) unreachable;
+        \\        try check(y);
+        \\    }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(helpers ++ "export fn start() u8 {" ++ block ++ " return 17; }", "start");
+    defer gpa.free(image);
+    try testing.expectEqual(1, s.committed.?.units.count());
+    try testing.expectEqual(0, s.committed.?.units.get("start").?.relocations.len);
+    if (tests.native) try tests.execute(image, .{ .exited = 17 });
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(helpers ++ "test {" ++ block ++ "}"));
+    try s.generate();
+    const suite = try s.finish();
+    defer gpa.free(suite);
+    try testing.expectEqual(1, s.committed.?.units.count());
+    if (tests.native) try tests.executeOutput(suite, .{ .exited = 0 }, "\x00");
+}
+
+test "only the executed failure escapes a comptime block" {
+    const prefix =
+        \\fn n() u8 { return 7; }
+        \\fn fail() !void { return error.Bad; }
+        \\test { comptime {
+        \\
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.ComptimeError, s.supply(prefix ++
+        \\    if (n() != 7) @compileError("first");
+        \\    if (n() == 7) { @compileError("second"); }
+        \\    unreachable;
+        \\} }
+    ));
+    try testing.expectEqualStrings("second", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(5, s.diagnostic.?.location.line);
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.ComptimeError, s.supply(prefix ++ "try fail(); unreachable; } }"));
+    try testing.expect(s.diagnostic.?.reason == .comptime_error);
+    try testing.expectEqual(4, s.diagnostic.?.location.line);
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.ReachedUnreachable, s.supply(prefix ++ "if (n() > 6) unreachable; } }"));
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.ReachedUnreachable, s.supply("test { comptime { unreachable; } }"));
+}
+
+test "comptime blocks cannot replay runtime values or return from the caller" {
+    const prefix = "fn n() u8 { return 7; } export fn start() u8 { ";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "const x = n(); comptime { if (x != 7) unreachable; } return 1; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "var x: u8 = 6; x += 1; comptime { if (x != 7) unreachable; } return 1; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "comptime { if (false) return 9; } return 1; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var x: u8 = 6; comptime { x = 1; } return x; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "comptime { if (n() == 7) { _ = n(); unreachable; } } return 1; }", "start"));
+}
+
 test "comptime refuses runtime captures and bounds recursive work" {
     const id = "fn id(n: u8) u8 { return n; }\n";
     var s = Session.init(gpa);

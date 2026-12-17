@@ -1,0 +1,62 @@
+const std = @import("std");
+const testing = std.testing;
+
+const Session = @import("Session.zig");
+
+test "@inComptime distinguishes a transitive call from the same runtime function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn mode() bool { return @inComptime(); }
+        \\fn nested() bool { return mode(); }
+        \\fn only() u8 {
+        \\    if (!@inComptime()) unreachable;
+        \\    if (!@inComptime()) @compileError("runtime only");
+        \\    return if (@inComptime() or @compileError("dead")) 40 else unreachable;
+        \\}
+        \\export fn answer() u8 {
+        \\    const flag = @inComptime();
+        \\    const folded = comptime nested();
+        \\    if (flag != @inComptime() or !folded) return 0;
+        \\    if (@inComptime() and @compileError("dead")) unreachable;
+        \\    const n = comptime only();
+        \\    if (@inComptime()) @compileError("comptime only");
+        \\    return if (mode()) 1 else n + 2;
+        \\}
+    , "answer");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var scratch: [32]u64 = undefined;
+    const first = (try s.next(arena.allocator())).?;
+    const second = (try s.next(arena.allocator())).?;
+    const answer, const mode = if (first.ticket.index == 0) .{ first, second } else .{ second, first };
+    const flag = try mode.input.execute(&.{}, &.{}, &scratch, 1);
+    try testing.expectEqual(0, flag);
+    try testing.expectEqual(42, try answer.input.execute(&.{}, &.{.{ .arguments = &.{}, .result = flag }}, &scratch, 2));
+    try testing.expectEqual(2, s.state.building.units.count());
+}
+
+test "@inComptime selects unreachable only in the executing arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.ReachedUnreachable, s.begin(
+        \\fn fail() u8 { return if (@inComptime()) unreachable else 7; }
+        \\export fn answer() u8 { return comptime fail(); }
+    , "answer"));
+    try testing.expectError(error.Lowering, s.begin(
+        \\export fn answer() bool { return comptime @inComptime(); }
+    , "answer"));
+
+    try s.begin(
+        \\export fn answer(x: u8) u8 {
+        \\    return if (@inComptime() or x == 0) 7 else unreachable;
+        \\}
+        \\export fn start() u8 { return answer(0); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    var scratch: [8]u64 = undefined;
+    try testing.expectEqual(7, try job.input.execute(&.{0}, &.{}, &scratch, 2));
+    try testing.expectError(error.ReachedUnreachable, job.input.execute(&.{1}, &.{}, &scratch, 2));
+}

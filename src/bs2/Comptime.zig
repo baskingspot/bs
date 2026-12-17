@@ -29,7 +29,7 @@ pub fn raiseQuota(ctx: *Comptime, requested: u32) void {
     ctx.quota = requested;
 }
 
-pub fn evaluate(ctx: *Comptime, parent: *Sema, call: Inst.Index) anyerror!Value {
+pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value {
     // Nested explicit expressions recurse through Sema. Ordinary recursion
     // uses the interpreter's bounded frame stack instead of the host stack.
     if (ctx.depth == 8) return error.DepthExceeded;
@@ -46,7 +46,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, call: Inst.Index) anyerror!Value 
         const index = graph.defs.items.len;
         const decl = if (index == 0) parent.caller else graph.work.values()[index - 1];
         var sema = Sema.init(a, a, parent.files, decl, ctx);
-        const body = (if (index == 0) sema.wrapCall(parent, call, &ty) else sema.analyze()) catch |err| {
+        const body = (if (index == 0) sema.wrapComptime(parent, root, &ty) else sema.analyze()) catch |err| {
             // Locations and diagnostic names borrow the revision's source.
             parent.diagnostic = sema.diagnostic;
             if (sema.reason) |reason| {

@@ -114,18 +114,129 @@ pub fn orderedTargets(s: *const Sema, targets: *std.ArrayList([]const usize)) !v
     for (s.evaluations.items) |visit| targets.items[visit.order] = visit.reached;
 }
 
-/// Lower the argument expressions in the caller's scope, without emitting
-/// their calls, storage or relocations into its runtime body.
-pub fn wrapCall(s: *Sema, parent: *Sema, call: Inst.Index, result: *Program.Result) !ir.Function {
+/// Lower a call or statement block without emitting its calls, storage or
+/// relocations into the caller's runtime body.
+pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Program.Result) !ir.Function {
     s.outer = parent;
     s.baseline = parent.baseline;
     s.location = parent.location;
     s.namespaces = parent.namespaces;
     s.instance_params = parent.instance_params;
-    const emitted = try s.emitCall(call, 0);
+    if (s.file.program.tag(root) == .block_comptime) {
+        result.* = .plain_void;
+        return s.wrapBlock(root);
+    }
+    const emitted = try s.emitCall(root, 0);
     result.* = emitted.ty;
     try s.endReturn(emitted.value);
     return s.finish(s.values.items[emitted.value].width);
+}
+
+// Return zero on success or the ZIR reference of the failed try or
+// @compileError. Only the interpreter knows which edge was taken.
+fn wrapBlock(s: *Sema, root: Inst.Index) !ir.Function {
+    const p = &s.file.program;
+    const tree = p.tree;
+    const node = p.data(root).pl_node.src_node.toAbsolute(s.baseline);
+    const body = try comptime_call.blockBody(tree, p.zir, node, root);
+    var buf: [2]Ast.Node.Index = undefined;
+    const statements = tree.blockStatements(&buf, tree.nodeData(node).node) orelse return error.UnsupportedBody;
+    var count: usize = 0;
+    for (body, 0..) |i, index| {
+        // AstGen suppresses dbg_var_* in a comptime scope. Match each
+        // statement at its effect, not at calls computing its operands.
+        switch (p.tag(i)) {
+            .call, .field_call => if (!p.callStatement(i)) continue,
+            .validate_const, .store_node, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable" => {},
+            else => continue,
+        }
+        if (count == statements.len) return error.UnsupportedBody;
+        const stmt = statements[count];
+        count += 1;
+        s.location = p.lines.location(tree.tokenStart(tree.firstToken(stmt))).?;
+        if (tree.nodeTag(stmt) == .simple_var_decl) {
+            const local = tree.simpleVarDecl(stmt);
+            if (local.comptime_token != null) return error.UnsupportedBody;
+            if (tree.tokenTag(local.ast.mut_token) == .keyword_const) {
+                if (p.tag(i) != .validate_const) return error.UnsupportedBody;
+                try s.bindLocal(p.data(i).un_node.operand);
+            } else if (p.tag(i) == .store_to_inferred_ptr) {
+                const store = p.storeOperands(i);
+                const ptr = store.lhs.toIndex() orelse return error.UnsupportedBody;
+                if (p.tag(ptr) != .alloc_inferred_comptime_mut or index + 1 >= body.len) return error.UnsupportedBody;
+                const resolved = body[index + 1];
+                if (p.tag(resolved) != .resolve_inferred_alloc or p.data(resolved).un_node.operand != store.lhs) return error.UnsupportedBody;
+                const value = try s.expression(store.rhs, 0, null);
+                if (value != .value) return error.UnsupportedBody;
+                try s.variables.put(s.arena, resolved.toRef(), value.value);
+            } else {
+                if (p.tag(i) != .store_node) return error.UnsupportedBody;
+                const store = p.storeOperands(i);
+                const ptr = store.lhs.toIndex() orelse return error.UnsupportedBody;
+                if (p.tag(ptr) != .alloc_comptime_mut) return error.UnsupportedBody;
+                const ty = try Program.intType(p.data(ptr).un_node.operand);
+                const value = try s.coerce(try s.expression(store.rhs, 0, null), ty);
+                try s.variables.put(s.arena, store.lhs, .{ .ty = ty, .ref = value });
+            }
+            continue;
+        }
+        switch (p.tag(i)) {
+            .store_node => {
+                if (!iteration.assignment(tree, stmt)) return error.UnsupportedBody;
+                try s.assign(p.storeOperands(i), null);
+            },
+            .call, .field_call => {
+                var args: [1]Ast.Node.Index = undefined;
+                if (tree.fullCall(&args, stmt) == null) return error.UnsupportedBody;
+                if ((try s.emitCall(i, 0)).ty != .plain_void) return error.TypeMismatch;
+            },
+            .ensure_result_non_error => {
+                if (tree.nodeTag(stmt) != .assign) return error.UnsupportedBody;
+                try s.bindLocal(p.data(i).un_node.operand);
+            },
+            .ensure_result_used => {
+                if (tree.nodeTag(stmt) == .@"try") {
+                    const unwrap = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+                    const status = try s.emitCall(try comptime_call.tryCall(tree, p.zir, stmt, unwrap), 0);
+                    if (status.ty != .error_void) return error.TypeMismatch;
+                    const edge = try s.compare(.neq, status.value, try s.coerce(.{ .literal = 0 }, byte), byte);
+                    try s.endReturn(try s.coerce(.{ .literal = @backingInt(unwrap.toRef()) }, usize_type));
+                    try s.beginElse(edge.runtime);
+                    continue;
+                }
+                if (tree.nodeTag(stmt) != .if_simple) return error.UnsupportedBody;
+                const branch_ast = tree.ifSimple(stmt);
+                if (branch_ast.payload_token != null) return error.UnsupportedBody;
+                var actions: [2]Ast.Node.Index = undefined;
+                if (tree.blockStatements(&actions, branch_ast.ast.then_expr)) |stmts| {
+                    if (stmts.len != 1) return error.UnsupportedBody;
+                }
+                const cond = try p.ifStatement(i);
+                const edge = try s.branch(cond.condition, 0);
+                if (edge == .known and !edge.known) continue;
+                try s.blockFailure(cond.action);
+                if (edge == .known) return s.finish(.qword);
+                try s.beginElse(edge.runtime);
+            },
+            .compile_error, .@"unreachable" => {
+                try s.blockFailure(i);
+                return s.finish(.qword);
+            },
+            else => return error.UnsupportedBody,
+        }
+    }
+    if (count != statements.len) return error.UnsupportedBody;
+    try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+    return s.finish(.qword);
+}
+
+fn blockFailure(s: *Sema, i: Inst.Index) !void {
+    const p = &s.file.program;
+    if (p.tag(i) == .@"unreachable") return s.endTrap();
+    if (p.tag(i) != .compile_error) return error.UnsupportedBody;
+    const message = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+    if (p.tag(message) != .str) return error.UnsupportedBody;
+    try s.endReturn(try s.coerce(.{ .literal = @backingInt(i.toRef()) }, usize_type));
 }
 
 // A const initialized by a runtime call still refers to that call's ZIR.
@@ -406,6 +517,22 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
             const node = if (p.tree.nodeTag(stmt) == .@"try") p.tree.nodeData(stmt).node else stmt;
             if (p.tree.nodeTag(node) == .@"comptime") {
+                var buf: [2]Ast.Node.Index = undefined;
+                if (stmt == node and p.tree.blockStatements(&buf, p.tree.nodeData(node).node) != null) {
+                    if (p.tag(block) != .block_comptime or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != node) return unsupported;
+                    const status = (try s.evaluate(block, node)).bits;
+                    if (status == 0) continue;
+                    const ref: Inst.Ref = @fromBackingInt(@intCast(status));
+                    const failure = ref.toIndex().?;
+                    if (p.tag(failure) == .@"try") {
+                        s.report(s.file, p.tree.nodeToSpan(p.data(failure).pl_node.src_node.toAbsolute(s.baseline)), .comptime_error);
+                    } else {
+                        const data = p.data(failure).un_node;
+                        const message = p.data(data.operand.toIndex().?).str.get(p.zir);
+                        s.report(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = message });
+                    }
+                    return error.ComptimeError;
+                }
                 const call = try comptime_call.decode(p.tree, p.zir, stmt, block);
                 const value = try s.evaluate(call.call, node);
                 if (call.propagation == .none) {
@@ -442,7 +569,15 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 try s.lowerLoop(stmt, block, result);
                 continue;
             }
-            if (!iteration.simpleIf(p.tree, stmt, false)) return unsupported;
+            if (!iteration.simpleIf(p.tree, stmt, false)) {
+                // A false guard without an else needs no lowering support
+                // for its action (for example, @compileError).
+                if (p.tree.nodeTag(stmt) != .if_simple or p.tree.ifSimple(stmt).payload_token != null or p.tag(block) != .block) return unsupported;
+                const cond = try p.conditional(block);
+                const edge = try s.branch(cond.condition, 0);
+                if (edge == .known and !edge.known) continue;
+                return unsupported;
+            }
             if (try s.lowerIf(try p.ifStatement(inst), result)) return true;
             continue;
         }
@@ -652,6 +787,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
         .struct_init, .array_init, .struct_init_empty => return s.aggregateInit(i, depth),
         .block => return s.conditionalValue(i, depth, arg_type),
         .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => true,
+        .extended => p.data(i).extended.opcode == .in_comptime,
         .as_node => s.boundType(p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type) == .bool_type,
         else => false,
     } else ref == .bool_true or ref == .bool_false;
@@ -1098,6 +1234,12 @@ fn commonType(lhs: Operand, rhs: Operand) !?Int {
     return error.UnsupportedMixedSign;
 }
 
+fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Scalar, node: Ast.Node.Index, depth: u32) !void {
+    const p = &s.file.program;
+    if (p.tree.nodeTag(node) == .unreachable_literal and p.tag(body[body.len - 1]) == .@"unreachable") return s.endTrap();
+    return s.returnExpr(try p.result(body), result, node, depth);
+}
+
 fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Scalar, node: Ast.Node.Index, depth: u32) anyerror!void {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
@@ -1108,11 +1250,11 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Scalar, node: Ast.Node.In
             const yes_node = if (arms) |a| a.ast.then_expr else node;
             const no_node = if (arms) |a| a.ast.else_expr.unwrap() orelse node else node;
             switch (try s.branch(cond.condition, depth)) {
-                .known => |yes| return s.returnExpr(try p.result(if (yes) cond.yes else cond.no), result, if (yes) yes_node else no_node, depth + 1),
+                .known => |yes| return s.returnArm(if (yes) cond.yes else cond.no, result, if (yes) yes_node else no_node, depth + 1),
                 .runtime => |index| {
-                    try s.returnExpr(try p.result(cond.yes), result, yes_node, depth + 1);
+                    try s.returnArm(cond.yes, result, yes_node, depth + 1);
                     try s.beginElse(index);
-                    return s.returnExpr(try p.result(cond.no), result, no_node, depth + 1);
+                    return s.returnArm(cond.no, result, no_node, depth + 1);
                 },
             }
         }
@@ -1171,6 +1313,12 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
+        .extended => {
+            if (p.data(cmp).extended.opcode != .in_comptime) return error.UnsupportedCondition;
+            // Comptime.evaluate holds depth above zero for the whole graph,
+            // including ordinary calls reached from the wrapper.
+            return .{ .known = s.evaluation.depth != 0 };
+        },
         .decl_val, .field_ptr_load => {
             const local = try s.rootLocal(cmp);
             if (local != .boolean) {
@@ -1633,6 +1781,7 @@ fn argumentMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Re
         else => return null,
     } else if (ref.toIndex()) |i| switch (p.tag(i)) {
         .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => .boolean,
+        .extended => if (p.data(i).extended.opcode == .in_comptime) .boolean else return null,
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             break :blk if (cast.dest_type == .bool_type) .boolean else .{ .integer = Program.intType(cast.dest_type) catch return null };
@@ -1774,8 +1923,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             return if (local == .integer) local.integer else error.TypeMismatch;
         },
         .load => {
-            if (s.outer != null) return error.RuntimeArgument;
-            const current = s.variables.get(d.un_node.operand) orelse return error.UnsupportedExpression;
+            const current = s.variables.get(d.un_node.operand) orelse return if (s.outer != null) error.RuntimeArgument else error.UnsupportedExpression;
             const value = s.values.items[current.ref];
             // A mutable local is runtime even when its last store was a literal.
             if (value.kind != .constant) return .{ .value = current };

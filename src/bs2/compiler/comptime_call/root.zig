@@ -52,6 +52,34 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
     return .{ .call = call, .propagation = if (outside) .outside else if (inside) .inside else .none };
 }
 
+pub fn blockBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) error{UnsupportedBody}![]const Inst.Index {
+    const inst = zir.instructions.get(@backingInt(block));
+    if (tree.language != .zig_0_17 or inst.tag != .block_comptime) return error.UnsupportedBody;
+    const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
+    const body = zir.bodySlice(extra.end, extra.data.body_len);
+    if (extra.data.reason != .comptime_keyword or body.len == 0) return error.UnsupportedBody;
+    const end = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (end.tag != .break_inline or end.data.@"break".operand != .void_value or
+        zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
+    // Even a folded guard or an expression buried in an argument must
+    // never transfer control out of the isolated wrapper.
+    for (tree.firstToken(node)..tree.lastToken(node)) |token| switch (tree.tokenTag(@intCast(token))) {
+        .keyword_return, .keyword_break, .keyword_continue, .keyword_defer, .keyword_errdefer => return error.UnsupportedBody,
+        else => {},
+    };
+    return body[0 .. body.len - 1];
+}
+
+pub fn tryCall(tree: Ast, zir: Zir, stmt: Ast.Node.Index, i: Inst.Index) error{UnsupportedBody}!Inst.Index {
+    var buf: [1]Ast.Node.Index = undefined;
+    if (tree.nodeTag(stmt) != .@"try" or tree.fullCall(&buf, tree.nodeData(stmt).node) == null) return error.UnsupportedBody;
+    const call = try tryOperand(zir, i, false);
+    return switch (zir.instructions.items(.tag)[@backingInt(call)]) {
+        .call, .field_call => call,
+        else => error.UnsupportedBody,
+    };
+}
+
 fn tryOperand(zir: Zir, i: Inst.Index, runtime: bool) error{UnsupportedBody}!Inst.Index {
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .@"try") return error.UnsupportedBody;
