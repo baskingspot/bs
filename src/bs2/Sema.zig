@@ -27,7 +27,7 @@ const Program = @import("Program.zig");
 
 const Sema = @This();
 const RecordValue = struct { ty: *const Program.Record, ptr: ir.Ref };
-const Sequence = struct { elem: Program.Element, ptr: ir.Ref, len: ir.Ref, array: bool };
+const Sequence = struct { elem: Program.Element, ptr: ir.Ref, len: ir.Ref, array: bool, writer: Inst.Ref = .none };
 const byte = ir.Width.byte.integer();
 const usize_type = ir.Width.qword.integer();
 const Typed = struct { ref: ir.Ref, ty: Int };
@@ -320,6 +320,22 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             const init_store = store orelse return unsupported;
             store = null;
             const ptr = ref.toIndex() orelse return unsupported;
+            if (init_store.rhs.toIndex()) |initializer| {
+                if (p.tag(initializer) == .array_init or p.tag(initializer) == .struct_init_empty) {
+                    if (p.tag(ptr) != .resolve_inferred_alloc or init_store.lhs != p.data(ptr).un_node.operand) return unsupported;
+                    const alloc = init_store.lhs.toIndex() orelse return unsupported;
+                    if (p.tag(alloc) != .alloc_inferred_mut) return unsupported;
+                    // `var b = a` can reuse a const initializer's ZIR. A
+                    // copy must snapshot its bytes, never rerun its effects.
+                    if (s.locals.contains(init_store.rhs)) return unsupported;
+                    var value = try s.aggregateInit(initializer, 0);
+                    const elem = value.sequence.elem;
+                    if (elem != .scalar or elem.scalar != .integer) return unsupported;
+                    value.sequence.writer = ref;
+                    try s.locals.put(s.arena, ref, value);
+                    continue;
+                }
+            }
             const value = try s.expression(init_store.rhs, 0, null);
             const initial: Typed = switch (p.tag(ptr)) {
                 .alloc_mut => blk: {
@@ -563,7 +579,23 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     return .{ .sequence = .{ .elem = seq.elem, .ptr = try s.elementPtr(seq, start), .len = len.value.ref, .array = false } };
 }
 
+fn elementTarget(s: *Sema, lhs: Inst.Ref) ?Inst.Bin {
+    const op = subscript.read(&s.file.program.zir, lhs.toIndex() orelse return null) orelse return null;
+    return if (op == .elem_ptr_node) op.elem_ptr_node else null;
+}
+
 fn assign(s: *Sema, store: Inst.Bin, split: ?ir.Ref) !void {
+    if (s.elementTarget(store.lhs)) |target| {
+        // Only the allocation bound by `var` owns writable storage. Never
+        // follow references or slice aliases as localAt does for reads.
+        if (split != null) return error.UnsupportedBody;
+        const base = s.locals.get(target.lhs) orelse return error.UnsupportedBody;
+        if (base != .sequence or base.sequence.writer != target.lhs) return error.UnsupportedBody;
+        const seq = base.sequence;
+        const index = try s.coerce(try s.expression(target.rhs, 0, usize_type), usize_type);
+        try s.checkBound(index, .lt, seq.len);
+        return s.storeScalar(try s.elementPtr(seq, index), 0, seq.elem.scalar, store.rhs, 0);
+    }
     const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
     const updated = try s.coerce(try s.expression(store.rhs, 0, null), current.ty);
     if (split) |branch_ref| {
@@ -626,6 +658,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const action = if (p.tag(inst) == .ensure_result_used) (try p.ifStatement(inst)).action else inst;
         if (p.tag(action) != .store_node) continue;
         const store = p.storeOperands(action);
+        // Element stores update memory, not a loop-carried scalar.
+        if (s.elementTarget(store.lhs) != null) continue;
         const current = &(s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody).ref;
         if (std.mem.findScalar(*ir.Ref, carried[0..len], current) != null) continue;
         if (len == carried.len) {

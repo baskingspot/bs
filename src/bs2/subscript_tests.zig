@@ -101,3 +101,59 @@ test "indexed booleans guard indexed record fields" {
         \\}
     , .{ .exited = 42 });
 }
+
+test "mutable array overwrites match every cell of a seeded trace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var rng: std.Random.DefaultPrng = .init(0xb52a);
+    const random = rng.random();
+    var model = [_]i16{ -7, 301, 53, -4096 };
+    var buf: [8192]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try w.writeAll("fn trace(i: usize) u8 { var a = [_]i16{-7, 301, 53, -4096}; const view = a[0..];\n");
+    for (1..25) |step| {
+        const dst = random.int(u2);
+        if (random.boolean()) {
+            const src = random.int(u2);
+            model[dst] = model[src];
+            try w.print("a[i + {d}] = a[{d}];\n", .{ dst, src });
+        } else {
+            model[dst] = random.int(i16);
+            try w.print("a[i + {d}] = {d};\n", .{ dst, model[dst] });
+        }
+        for (model, 0..) |value, index| {
+            try w.print("if (view[{d}] != {d}) return {d};\n", .{ index, value, step });
+        }
+    }
+    try w.writeAll("return 0; } export fn main() u8 { return trace(0); }");
+    buf[w.end] = 0;
+    try run(&s, buf[0..w.end :0], .{ .exited = 0 });
+}
+
+test "loop stores see preceding iterations without carrying array contents as scalars" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try run(&s,
+        \\export fn main() u8 {
+        \\    var a = [_]u8{ 7, 11, 23, 41 };
+        \\    var i: usize = 1;
+        \\    while (i < a.len) : (i += 1) a[i] = a[i - 1] + 3;
+        \\    for (a[0..], 0..) |x, j| a[j] = x + 1;
+        \\    return a[0] + a[3];
+        \\}
+    , .{ .exited = 25 });
+}
+
+test "element stores enforce bounds, integer range and ownership" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { var a = [_]u8{7, 11}; ";
+    try testing.expectError(error.IndexOutOfBounds, s.compile(prefix ++ "a[2] = 1; return 0; }", "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.compile("export fn main() u8 { var a = [_]u8{}; a[0] = 1; return 0; }", "main"));
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ "a[1] = 256; return 0; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile("export fn main() u8 { const a = [_]u8{7}; a[0] = 1; return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile("export fn main() u8 { const a = [_]u8{7}; const b = a[0..]; b[0] = 1; return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedExpression, s.compile(prefix ++ "const b = a; a[0] = 2; b[0] = 1; return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile("export fn main() u8 { var x: u8 = 7; const a = [_]u8{x, 5}; x += 1; var b = a; b[1] = 1; return b[0]; }", "main"));
+    try run(&s, prefix ++ "var i: usize = 0; i += 4294967296; a[i] = 1; return 0; }", .{ .signal = .ILL });
+}
