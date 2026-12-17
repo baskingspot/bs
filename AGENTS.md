@@ -1,4 +1,32 @@
-# bs
+# bs2: Design for Verification
+
+Maximize the production behavior we can verify independently, deterministically and cheaply while preserving production performance. **Prioritize correctness, simplicity, verifiability and performance, in that order.**
+
+## Architecture
+
+- Give each independently verifiable domain its own Zig module. Keep mutable state and dependencies small enough to test the module alone and in composition.
+- Use explicit state machines where history or ordering changes the answer. Use ordinary functions for transformations that depend only on their inputs.
+- Keep the compiler core sans-I/O. The driver owns files, clocks, processes and threads. The core takes observations and returns decisions. Use the same production code in simulations.
+- Name who owns each result, how long it lives, what invalidates it and what survives failure. Bound resource use and define what happens at exhaustion.
+- Introduce only the machinery the problem needs. The existing compiler is a reference, not a requirement to preserve its internal boundaries or cache formats.
+
+## Verification
+
+- Derive expectations independently. For example, check incremental reachability against a fresh traversal of the logical program. Sharing the production edge filter can hide the same missing edge in both results. Check reuse separately so rebuilding everything cannot pass.
+- Use property tests for input spaces, simple reference models for stateful behavior and deterministic simulation for timing, failures and event order. Record the seed and reduce failures to a small input or event sequence.
+- Show that a regression test fails on the original defect or a deliberate mutation. Retire an expensive fixture only when the replacement catches that defect and preserves its distinct observations. Keep real execution for contracts such as ABI and OS loading.
+- Build tests and their tools in Debug only, locally and in CI. No nightly CI.
+
+## Performance
+
+- Make construction, execution, observation and reset cheap. Measure verification throughput separately from production compile speed and generated code speed. A cached test result measures none of these.
+- Compare alternatives on representative workloads. Preserve fidelity: exercise the same decisions, ownership rules and failure paths that ship.
+
+## First bs2 milestone
+
+Start with Zig 0.17.1 and static x86_64-linux Debug executables. Compile a small in-memory program, edit one declaration, then compare the incremental result with a clean build under different schedules and failures. Verify the executable on Linux. Defer Zig 0.16 in bs2; the product goal remains the latest two releases.
+
+## Existing compiler and compatibility goals
 
 bs is an independent Zig compiler aimed at Go-class compile speed. It does
 not track upstream: it compiles two pinned Zig releases, the current one
@@ -6,7 +34,7 @@ and the one before it (today 0.17.1 and 0.16.0), each with the std
 library shipped with it. When a new release ships, bs adds it and drops
 the oldest.
 
-## Scope
+### Existing compiler scope
 
 - Language version: each compilation is in exactly one of the supported
   languages: the newest (0.17) unless the project opts into 0.16 with
@@ -108,7 +136,7 @@ the oldest.
   that language, and each release's std and `test/behavior` must
   compile, since they are the conformance measure.
 
-## Architecture decisions
+### Existing compiler architecture
 
 - Frontend: upstream's tokenizer, Ast, Parse, AstGen and Zir of the
   newest supported release, vendored under `frontend/` (the `frontend`
@@ -165,14 +193,13 @@ the oldest.
 - bs is written in Zig 0.17.1, independently of the languages it
   compiles; its own Zig moves to the newest supported release when that
   release is added. Build with `zig build`; test with `zig build test`.
-- A change to Sema, the frontend or the caches runs the check chain in
+- A change to the existing compiler's Sema, frontend or caches runs the check chain in
   both languages, once 0.16 has numbers, and reports 0.17 compile-time
   numbers.
-- `docs/slop/architecture.md` fixes the boundaries between stages (analysis units,
+- `docs/slop/architecture.md` fixes the existing compiler's boundaries between stages (analysis units,
   InternPool stable hashes, typed IR, Atoms, cache model). Follow it, and
   update it in the same change when a boundary moves.
-- Time bs built with `-Doptimize=fast`; a debug build of bs is about
-  10x slower and says nothing about bs's speed.
+- Use `-Doptimize=fast` only for separate production benchmarks of bs, never for tests or verification throughput.
 - The ziglint rules have their own conformance measure: ziglint 0.8.1's
   test suite, ported in `test/lint/`. Keep it visible. A ziglint release
   with new rules is ported deliberately, with its tests, by bumping the

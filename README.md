@@ -5,7 +5,15 @@
   </picture>
 </h1>
 
-Fast Debug-mode compiler for Zig 0.17 and 0.16.
+## bs2: Design for Verification
+
+We're rebuilding bs so we can verify compiler decisions independently, deterministically and cheaply while preserving compilation speed. **Correctness, simplicity, verifiability and performance, in that order.**
+
+The compiler core makes decisions in memory. The driver handles I/O. Our first milestone is to compile a small Zig 0.17.1 program for x86_64 Linux, edit one declaration and check that incremental and clean builds agree, even when work finishes in a different order. See the [design principles](AGENTS.md#bs2-design-for-verification).
+
+## Existing compiler
+
+The instructions below describe the working compiler we use as a reference during the rewrite.
 
 bs compiles two Zig releases, 0.17.1 and 0.16.0, each with the std library that ships with it, for x86_64 and aarch64 Linux and Apple Silicon macOS. A project builds as 0.17 unless its `.bs.zon` says `.zig_version = "0.16"`. It takes the same commands and flags as `zig build-exe`, `zig build-obj`, `zig run`, `zig test`, and `zig build`, so a project's own `build.zig` builds with it unchanged. Every build has debug semantics: safety checks stay on, and the output keeps line tables and frame pointers. For fast mode, use upstream `zig`.
 
