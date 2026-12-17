@@ -179,6 +179,7 @@ const Snapshot = struct {
                     const root = s.files.by_path.values()[0];
                     const main = root.declaration(root.program.decls.getIndex("main") orelse return error.MissingEntry);
                     if (!main.decl.is_pub or main.decl.linkage != .normal) return error.MissingEntry;
+                    try root.program.checkDecl(main.decl);
                     const signature = (try root.program.function(main.decl, &.{})).signature;
                     if (signature.count != 0) return error.UnsupportedEntry;
                     switch (signature.result) {

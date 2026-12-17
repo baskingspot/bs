@@ -152,17 +152,9 @@ fn localMethod(s: *Sema, ordinal: usize, member: []const u8) !Files.Decl {
     if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
     const ns = s.namespaces.items[ordinal];
     if (ns.captures.len != 0) return error.UnsupportedCapture;
-    var found: ?Inst.Index = null;
-    for (ns.decls) |idx| {
-        const decl = p.zir.getDeclaration(idx);
-        if (decl.kind == .@"comptime" or decl.linkage != .normal) return error.UnsupportedDeclaration;
-        if (decl.kind != .@"const" and decl.kind != .@"var") continue;
-        const name = p.zir.nullTerminatedString(decl.name);
-        if (!std.mem.eql(u8, name, member)) continue;
-        if (found != null) return error.DuplicateName;
-        found = idx;
-    }
-    const method = namespace.method(&p.zir, found orelse return error.UnknownFunction) orelse return error.ExpectedFunction;
+    const index = try p.findMember(ns.decls, member) orelse return error.UnknownFunction;
+    const method = namespace.method(&p.zir, index) orelse return error.ExpectedFunction;
+    try p.checkDecl(method.decl);
     const parent = s.caller.symbol;
     return .{
         .file = s.file,
@@ -181,6 +173,7 @@ fn bindData(s: *Sema, name: []const u8, order: u32) !?Binding {
     const p = &s.file.program;
     const index = p.decls.getIndex(name) orelse return null;
     const decl = p.decls.values()[index];
+    try p.checkDecl(decl);
     return .{
         .decl = s.file.declaration(index),
         .dependency = .{

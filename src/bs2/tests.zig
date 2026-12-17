@@ -200,6 +200,67 @@ test "extern prototypes bind calls without demanding a body" {
     try testing.expect(std.mem.find(u8, obj, "\x00mix\x00") != null);
 }
 
+test "unused declarations keep their names and visibility across demand and replay" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const unused = "const lib = @import(\"lib.zig\"); export fn main() u8 { return 2; }";
+    const call = "export fn main() u8 { return @import(\"lib.zig\").f(); }";
+    const read = "export fn main() u8 { return @import(\"lib.zig\").f; }";
+    const aligned = "pub fn f() align(64) u8 { return 17; }";
+    const external = "pub extern var f: u8;";
+    const repaired = "pub fn f() u8 { return 17; }";
+    const cases = [_]struct { [:0]const u8, [:0]const u8, ?anyerror, usize }{
+        .{ unused, external, null, 0 },
+        .{ read, external, error.UnsupportedDeclaration, 0 },
+        .{ read, "pub const f: u8 = 17;", null, 0 },
+        .{ read, external, error.UnsupportedDeclaration, 0 },
+        .{ unused, aligned, null, 0 },
+        .{ call, aligned, error.UnsupportedDeclaration, 0 },
+        .{ call, repaired, null, 0 },
+        .{ call, aligned, error.UnsupportedDeclaration, 0 },
+        .{ call, external, error.UnsupportedDeclaration, 0 },
+        .{ call, "extern var f: u8;", error.PrivateFunction, 0 },
+        .{ call, "fn f() align(8) u8 { return 17; }", error.PrivateFunction, 0 },
+        .{ call, repaired ++ "extern var other: u8;", null, 2 },
+    };
+    for (cases) |case| {
+        const root, const lib, const failure, const reused = case;
+        const inputs = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "lib.zig", .bytes = lib },
+        };
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        if (failure) |err| {
+            try testing.expectError(err, s.beginFiles(&inputs, "main"));
+            try testing.expectError(err, fresh.beginFiles(&inputs, "main"));
+            continue;
+        }
+        const image = try s.compileFiles(&inputs, "main");
+        defer gpa.free(image);
+        const clean = try fresh.compileFiles(&inputs, "main");
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
+test "unused declarations still undergo lowering and cannot hide required roots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main = "export fn main() u8 { return 2; }";
+    try testing.expectError(error.Lowering, s.begin("extern var f: u8; fn f() void {}" ++ main, "main"));
+    try testing.expectError(error.UnsupportedName, s.begin("extern var @\"a:b\": u8;" ++ main, "main"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin("export var x: u8 = 1;" ++ main, "main"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin("export fn f() align(32) u8 { return 1; }" ++ main, "main"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin("extern fn f() align(32) u8; export fn main() u8 { return f(); }", "main"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin("const a align(32) = [_]u8{1,2}; export fn main() u8 { return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin("const a align(32) = \"abc\"; export fn main() u8 { return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin("export fn main() u8 { const S = struct { fn f() align(32) u8 { return 1; } }; return S.f(); }", "main"));
+    _ = try s.requestMain("root.zig");
+    try testing.expectError(error.UnsupportedDeclaration, s.supply("pub fn main() align(64) u8 { return 1; }"));
+}
+
 test "extern declarations enforce the supported C signature before linking" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -399,6 +460,7 @@ test "incremental and clean builds agree through loss of demand, error and recov
         .{ revision("", "7"), 7, 0, true },
         .{ revision("", "9"), 9, 1, true },
         .{ revision("pub const x = 1;", "9"), 9, 2, true },
+        .{ revision("pub extern var other: u8;", "9"), 9, 2, true },
         .{ revision(alt, "9"), 42, 0, false },
         .{ revision(alt, "256"), 42, 1, false },
         .{ revision("", "256"), null, 0, false },

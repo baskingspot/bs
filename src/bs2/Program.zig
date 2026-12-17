@@ -85,17 +85,9 @@ pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:
             // bs2 owns startup. Loading a library namespace does not run
             // the standard library's startup or test registration blocks.
             .@"comptime" => if (std.mem.eql(u8, file_path, import_path.std_prefix ++ "std.zig")) continue else return error.UnsupportedDeclaration,
-            .@"var" => if (decl.linkage == .normal) {
-                const name = zir.nullTerminatedString(decl.name);
-                if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
-                _ = try p.indexDecl(arena, name, decl);
-                continue;
-            },
-            .@"const" => {},
+            .@"var", .@"const" => {},
         }
-        if (decl.kind != .@"const" or decl.name == .empty or decl.lib_name != .empty or
-            decl.align_body != null or decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
-        if (decl.linkage == .@"extern" and tree.tokenTag(tree.nodeMainToken(decl.src_node)) != .keyword_fn) return error.UnsupportedDeclaration;
+        if (decl.name == .empty) return error.UnsupportedDeclaration;
         const name = zir.nullTerminatedString(decl.name);
         if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
         const value = try p.indexDecl(arena, name, decl) orelse continue;
@@ -104,10 +96,23 @@ pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:
     return p;
 }
 
+/// Unsupported declarations still occupy their names. Check visibility before
+/// demanding one, and never interpret extern data as a function prototype.
+pub fn checkDecl(p: *const Program, decl: Decl) !void {
+    if (decl.lib_name != .empty or decl.align_body != null or decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
+    if (decl.linkage == .@"extern" and p.tree.tokenTag(p.tree.nodeMainToken(decl.src_node)) != .keyword_fn) return error.UnsupportedDeclaration;
+    if (decl.linkage == .@"export" and decl.kind == .@"var") return error.UnsupportedDeclaration;
+}
+
 fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst.Index {
     const slot = try p.decls.getOrPut(arena, name);
     if (slot.found_existing) return error.DuplicateName;
     slot.value_ptr.* = decl;
+    p.checkDecl(decl) catch |err| {
+        if (decl.linkage == .@"export") return err;
+        return null;
+    };
+    if (decl.kind == .@"var") return null;
     const body = decl.value_body orelse return null;
     const value = (p.result(body) catch return null).toIndex() orelse return null;
     // AstGen anchors functions at their prototypes. Compare the entire
@@ -560,17 +565,24 @@ pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !stru
 
 pub fn member(p: *const Program, owner: []const u8, name: []const u8) !?Decl {
     const ns = p.decls.get(owner) orelse return error.UnknownNamespace;
+    try p.checkDecl(ns);
     const i = (try p.result(ns.value_body orelse return error.ExpectedNamespace)).toIndex() orelse return error.ExpectedNamespace;
     if (p.tag(i) != .extended or p.data(i).extended.opcode != .struct_decl) return error.ExpectedNamespace;
     const container = p.zir.getStructDecl(i);
     if (container.field_names.len != 0) return error.UnsupportedDeclaration;
-    var found: ?Decl = null;
-    for (container.decls) |idx| {
+    const index = try p.findMember(container.decls, name) orelse return null;
+    return p.zir.getDeclaration(index);
+}
+
+pub fn findMember(p: *const Program, decls: []const Inst.Index, name: []const u8) !?Inst.Index {
+    var found: ?Inst.Index = null;
+    for (decls) |idx| {
         const decl = p.zir.getDeclaration(idx);
-        if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedDeclaration;
+        if (decl.kind == .@"comptime" or decl.linkage == .@"export") return error.UnsupportedDeclaration;
+        if (decl.kind != .@"const" and decl.kind != .@"var") continue;
         if (!std.mem.eql(u8, p.zir.nullTerminatedString(decl.name), name)) continue;
         if (found != null) return error.DuplicateName;
-        found = decl;
+        found = idx;
     }
     return found;
 }
@@ -618,6 +630,7 @@ pub fn isBuiltin(p: *const Program, name: []const u8) bool {
     for (0..64) |_| {
         const decl = p.decls.get(current) orelse return false;
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return false;
+        p.checkDecl(decl) catch return false;
         const body = decl.value_body orelse return false;
         if (body.len != 2 or (p.result(body) catch return false) != body[0].toRef()) return false;
         switch (p.tag(body[0])) {

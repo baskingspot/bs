@@ -164,6 +164,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar }, scratch: Alloca
             const index = p.decls.getIndex(name) orelse return if (rest != fields.len) error.UnknownNamespace else if (kind == .scalar) error.MissingMember else error.UnknownFunction;
             const decl = p.decls.values()[index];
             if (public and !decl.is_pub) return error.PrivateFunction;
+            try p.checkDecl(decl);
             public = false;
             if (rest == fields.len) {
                 if (kind == .scalar) return .{ .file = file, .decl = decl };
@@ -178,6 +179,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar }, scratch: Alloca
                     origin.* = origins[rest];
                     const found = member orelse return error.MissingMember;
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
+                    try p.checkDecl(found);
                     return .{ .file = file, .decl = found };
                 };
             }
