@@ -45,6 +45,18 @@ const word_slice: []const [:0]const u8 = &words;
 const nums = [_]u32{ 1, 2, 3, 4, 5 };
 const tuple = .{ @as(u32, 7), @as(u8, 8) };
 
+// Scanning a slice of a subarray must not copy the entire view per byte.
+comptime {
+    @setEvalBranchQuota(100_000);
+    const body: [16384]u8 = @splat('a');
+    const text = "head:" ++ body ++ "!";
+    const view = text[2..];
+    const bytes = view[3..];
+    var i: usize = 0;
+    while (bytes[i] != '!') : (i += 1) {}
+    if (i != 16384 or view[view.len] != 0) @compileError("wrong subarray offset or sentinel");
+}
+
 pub fn main() void {
     // Arrays of arrays read as one byte slice.
     const name = comptime blk: {

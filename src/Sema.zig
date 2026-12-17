@@ -14210,6 +14210,30 @@ fn mutPath(sema: *Sema, ptr: Index, buf: []MutStep) ?MutPath {
 
 const MutPath = struct { id: u32, steps: []MutStep };
 
+const ElemAddr = @FieldType(InternPool.Ptr.BaseAddr, "elem");
+
+/// Element i of a subarray view `arr[j..k]` is element j + i of arr.
+/// Loading the view first would copy and intern the entire subarray for
+/// each element read. Leave its sentinel and reinterpretations to the
+/// general path.
+fn underlyingElem(sema: *Sema, elem: ElemAddr, load_ty: ?Index) ElemAddr {
+    const ip = sema.ip;
+    var e = elem;
+    while (true) {
+        const view = ip.keyPayload(.ptr, e.base);
+        if (view.byte_offset != 0 or view.base != .elem) break;
+        const sub = ip.indexToKey(Type.ptrInfo(ip, view.ty).child);
+        if (sub != .array_type or e.index >= sub.array_type.len) break;
+        if (load_ty) |ty| if (ty != sub.array_type.child) break;
+        const outer = ip.indexToKey(Type.ptrInfo(ip, ip.typeOf(view.base.elem.base)).child);
+        if (outer != .array_type or outer.array_type.child != sub.array_type.child) break;
+        if (view.base.elem.index +| sub.array_type.len > outer.array_type.lenIncludingSentinel()) break;
+        e.index += view.base.elem.index;
+        e.base = view.base.elem.base;
+    }
+    return e;
+}
+
 /// `mutPath` of pointer `key`, which need not be interned.
 fn mutPathKey(sema: *Sema, key: InternPool.Ptr, buf: []MutStep) ?MutPath {
     const ip = sema.ip;
@@ -14230,23 +14254,9 @@ fn mutPathKey(sema: *Sema, key: InternPool.Ptr, buf: []MutStep) ?MutPath {
             },
             .elem => |e| {
                 if (n == buf.len) return null;
-                var index = e.index;
-                var base = e.base;
-                // Element `index` of a subarray view (`*[k]T` at element
-                // `j` of an array of `T`, as slicing makes) is element
-                // `j + index` of that array.
-                while (true) {
-                    const view = ip.keyPayload(.ptr, base);
-                    if (view.byte_offset != 0 or view.base != .elem) break;
-                    const sub = ip.indexToKey(Type.ptrInfo(ip, view.ty).child);
-                    if (sub != .array_type or index >= sub.array_type.len) break;
-                    const outer = ip.indexToKey(Type.ptrInfo(ip, ip.typeOf(view.base.elem.base)).child);
-                    if (outer != .array_type or outer.array_type.child != sub.array_type.child) break;
-                    index += view.base.elem.index;
-                    base = view.base.elem.base;
-                }
-                buf[n] = .{ .index = index, .base_ptr_ty = ip.typeOf(base), .is_elem = true };
-                p = base;
+                const addr = sema.underlyingElem(e, null);
+                buf[n] = .{ .index = addr.index, .base_ptr_ty = ip.typeOf(addr.base), .is_elem = true };
+                p = addr.base;
             },
             else => return null,
         }
@@ -14646,9 +14656,10 @@ fn comptimeLoadStructuralKey(sema: *Sema, block: *Block, src: Src, key: InternPo
             }
             break :blk try sema.fieldValue(parent, @intCast(f.index));
         },
-        .elem => |e| blk: {
+        .elem => |elem| blk: {
             if (try sema.mutLoadKey(key, load_ty)) |v| break :blk v;
             if (key.byte_offset != 0) return sema.reinterpretLoadOrNull(block, src, ptr);
+            const e = sema.underlyingElem(elem, load_ty);
             const parent = (try sema.comptimeLoadStructural(block, src, e.base)) orelse break :blk null;
             const parent_ty = Type.ptrInfo(ip, ip.typeOf(e.base)).child;
             if (ip.keyTag(parent_ty) == .vector_type) {
