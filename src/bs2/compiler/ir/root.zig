@@ -69,13 +69,39 @@ pub const Shift = enum {
     left,
     right,
     right_signed,
+    left_exact,
+    left_exact_signed,
+    right_exact,
+    right_exact_signed,
+    left_sat,
+    left_sat_signed,
 
-    pub fn eval(op: Shift, width: Width, value: u64, count: u64) error{InvalidShiftCount}!u64 {
-        if (count >= @backingInt(width)) return error.InvalidShiftCount;
+    pub fn saturating(op: Shift) bool {
+        return op == .left_sat or op == .left_sat_signed;
+    }
+
+    pub fn eval(op: Shift, width: Width, value: u64, count: u64) error{ InvalidShiftCount, Overflow }!u64 {
+        if (!op.saturating() and count >= @backingInt(width)) return error.InvalidShiftCount;
+        const mask = width.mask();
         return switch (op) {
-            .left => (value << @intCast(count)) & width.mask(),
-            .right => value >> @intCast(count),
-            .right_signed => @as(u64, @bitCast(width.signedValue(value) >> @intCast(count))) & width.mask(),
+            .left => (value << @intCast(count)) & mask,
+            .left_exact, .left_sat => blk: {
+                const n = @as(u128, value) << @intCast(@min(count, @backingInt(width)));
+                if (op == .left_exact and n > mask) return error.Overflow;
+                break :blk @intCast(@min(n, mask));
+            },
+            .left_exact_signed, .left_sat_signed => blk: {
+                const n = @as(i128, width.signedValue(value)) << @intCast(@min(count, @backingInt(width)));
+                const max: i128 = mask / 2;
+                const bounded = std.math.clamp(n, ~max, max);
+                if (op == .left_exact_signed and n != bounded) return error.Overflow;
+                break :blk @intCast(bounded & mask);
+            },
+            .right, .right_signed, .right_exact, .right_exact_signed => blk: {
+                if ((op == .right_exact or op == .right_exact_signed) and value & lowMask(@intCast(count)) != 0) return error.Overflow;
+                if (op == .right or op == .right_exact) break :blk value >> @intCast(count);
+                break :blk @as(u64, @bitCast(width.signedValue(value) >> @intCast(count))) & mask;
+            },
         };
     }
 };
@@ -449,7 +475,9 @@ pub const Function = struct {
 
                 .shift => |s| {
                     if (try f.widthOf(chain, index, i, s.operand) != v.width) return error.WidthMismatch;
-                    if (try f.widthOf(chain, index, i, s.count) != .byte) return error.WidthMismatch;
+                    const count_width = try f.widthOf(chain, index, i, s.count);
+                    if (s.op.saturating()) continue;
+                    if (count_width != .byte) return error.WidthMismatch;
                     const count = f.values[s.count].kind;
                     if (count == .constant and count.constant >= @backingInt(v.width)) return error.InvalidShiftCount;
                 },
@@ -1721,10 +1749,37 @@ test "shifts agree with modular multiplication and integer division by powers of
                 const signed: i128 = if (x > max / 2) @as(i128, x) - max - 1 else x;
                 const quotient = @divFloor(signed, @as(i128, @intCast(factor)));
                 try testing.expectEqual(quotient & max, try Shift.right_signed.eval(width, x, count));
+                const product = signed * @as(i128, @intCast(factor));
+                const high: i128 = max / 2;
+                const low = -high - 1;
+                try testing.expectEqual(@min(x * factor, max), try Shift.left_sat.eval(width, x, count));
+                try testing.expectEqual(@max(low, @min(product, high)) & max, try Shift.left_sat_signed.eval(width, x, count));
+                const left = Shift.left_exact.eval(width, x, count);
+                const left_signed = Shift.left_exact_signed.eval(width, x, count);
+                if (x * factor > max) try testing.expectError(error.Overflow, left) else try testing.expectEqual(x * factor, try left);
+                if (product < low or product > high) try testing.expectError(error.Overflow, left_signed) else try testing.expectEqual(product & max, try left_signed);
+                const right = Shift.right_exact.eval(width, x, count);
+                const right_signed = Shift.right_exact_signed.eval(width, x, count);
+                if (x % factor == 0) {
+                    try testing.expectEqual(x / factor, try right);
+                    try testing.expectEqual(quotient & max, try right_signed);
+                } else {
+                    try testing.expectError(error.Overflow, right);
+                    try testing.expectError(error.Overflow, right_signed);
+                }
             }
             factor *= 2;
         }
-        for (std.enums.values(Shift)) |op| try testing.expectError(error.InvalidShiftCount, op.eval(width, 0, @backingInt(width)));
+        for (std.enums.values(Shift)) |op| {
+            if (op.saturating()) continue;
+            try testing.expectError(error.InvalidShiftCount, op.eval(width, 0, @backingInt(width)));
+        }
+        for ([_]u64{ @backingInt(width), 256, std.math.maxInt(u64) }) |count| {
+            try testing.expectEqual(0, try Shift.left_sat.eval(width, 0, count));
+            try testing.expectEqual(max, try Shift.left_sat.eval(width, 1, count));
+            try testing.expectEqual(max / 2, try Shift.left_sat_signed.eval(width, 1, count));
+            try testing.expectEqual(max / 2 + 1, try Shift.left_sat_signed.eval(width, max, count));
+        }
     }
 }
 

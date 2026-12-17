@@ -1540,20 +1540,36 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const extra = p.zir.extraData(Inst.NodeMultiOp, ext.operand);
             return s.minMax(p.zir.refSlice(extra.end, ext.small), depth, ext.opcode == .min_multi);
         },
-        .shl, .shr => |tag| {
+        .shl, .shr, .shl_exact, .shr_exact, .shl_sat => |tag| {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1, null);
             if (lhs == .literal) return error.UnsupportedExpression;
             const ty = lhs.value.ty;
             if (ty.bits() < 8) return error.UnsupportedExpression;
             const width = Program.storageWidth(ty);
-            const count_ty = ty.shiftCount();
-            const count = try s.coerce(try s.expression(bin.rhs, depth + 1, count_ty), count_ty);
-            const op: ir.Shift = if (tag == .shl) .left else if (ty.signedness() == .signed) .right_signed else .right;
+            const signed = ty.signedness() == .signed;
+            const op: ir.Shift = switch (tag) {
+                .shl => .left,
+                .shr => if (signed) .right_signed else .right,
+                .shl_exact => if (signed) .left_exact_signed else .left_exact,
+                .shr_exact => if (signed) .right_exact_signed else .right_exact,
+                .shl_sat => if (signed) .left_sat_signed else .left_sat,
+                else => unreachable,
+            };
+            const count = if (op.saturating()) count: {
+                // <<| takes any unsigned runtime count, without a result type for @intCast.
+                const rhs = try s.expression(bin.rhs, depth + 1, null);
+                if (s.knownInt(rhs)) |n| break :count try s.add(try s.constant(@min(n, ty.bits()), byte));
+                if (rhs.value.ty.signedness() == .signed) return error.TypeMismatch;
+                break :count rhs.value.ref;
+            } else try s.coerce(try s.expression(bin.rhs, depth + 1, ty.shiftCount()), ty.shiftCount());
             const left = s.values.items[lhs.value.ref].kind;
             const right = s.values.items[count].kind;
             if (left == .constant and right == .constant) {
-                const n = try op.eval(width, left.constant, right.constant);
+                const n = op.eval(width, left.constant, right.constant) catch |err| {
+                    s.reason = .{ .overflow = .{ .bits = ty.bits(), .signed = signed } };
+                    return err;
+                };
                 return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .constant = n } }));
             }
             return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = op, .operand = lhs.value.ref, .count = count } } }));

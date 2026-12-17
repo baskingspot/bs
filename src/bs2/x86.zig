@@ -352,30 +352,68 @@ const Emitter = struct {
 
     fn emitShift(e: *Emitter, width: ir.Width, op: ir.Shift, operand: ir.Ref, count: ir.Ref) !void {
         try e.load(operand);
-        const wide = width == .qword;
-        // Bits above a narrow value are unspecified and must not shift into it.
-        if (op == .right and (width == .byte or width == .word)) try e.widen(width);
-        if (op == .right_signed and !wide) try e.signExtend(width);
-        const rhs = e.frame.values[count].kind;
-        if (rhs == .constant) {
-            const n: u8 = @intCast(rhs.constant);
-            if (n == 0) return;
-            return e.put(switch (op) {
-                .left => if (wide) .{ .shl_rax = n } else .{ .shl_eax = n },
-                .right => if (wide) .{ .shr_rax = n } else .{ .shr_eax = n },
-                .right_signed => .{ .sar_rax = n },
-            });
+        const rhs = e.frame.values[count];
+        const immediate: ?u8 = if (rhs.kind == .constant) @intCast(@min(rhs.kind.constant, @backingInt(width))) else null;
+        if (immediate == 0) return;
+        const checked = op != .left and op != .right and op != .right_signed;
+        const signed = op == .right_signed or op == .right_exact_signed or op == .left_exact_signed or op == .left_sat_signed;
+        const right = op == .right or op == .right_signed or op == .right_exact or op == .right_exact_signed;
+        // Compare the original and reversed shift at full width, ignoring dirty padding.
+        if (width != .qword) {
+            if (signed) try e.signExtend(width) else if (checked or (right and width != .dword)) try e.widen(width);
         }
-        try e.loadRcx(count);
-        // x86 masks CL. Debug must trap on an out-of-range @intCast first.
-        try e.put(.{ .cmp_cl = @backingInt(width) - 1 });
-        try e.put(.{ .jbe_rel8 = 2 });
-        try e.put(.ud2);
-        try e.put(switch (op) {
-            .left => if (wide) .shl_rax_cl else .shl_eax_cl,
-            .right => if (wide) .shr_rax_cl else .shr_eax_cl,
-            .right_signed => .sar_rax_cl,
-        });
+        if (checked) try e.put(.{ .mov_arg_rax = 2 }); // RDX
+        if (immediate == null) {
+            try e.loadRcx(count);
+            if (op.saturating()) {
+                // x86 masks CL. Force an oversized shift to round-trip only zero.
+                if (rhs.width == .byte) try e.put(.movzx_ecx_cl);
+                if (rhs.width == .word) try e.put(.movzx_ecx_cx);
+                try e.put(.{ .cmp_rcx = @backingInt(width) - 1 });
+                try e.put(.{ .jbe_rel8 = 5 });
+                try e.put(.{ .mov_eax = 0 });
+            } else {
+                try e.put(.{ .cmp_cl = @backingInt(width) - 1 });
+                try e.put(.{ .jbe_rel8 = 2 });
+                try e.put(.ud2);
+            }
+        }
+        if (immediate == @backingInt(width)) {
+            try e.put(.{ .mov_eax = 0 });
+        } else {
+            try e.shiftRax(right, signed, width == .qword, immediate);
+            if (!checked) return;
+            if (!right and width != .qword) {
+                if (signed) try e.signExtend(width) else try e.widen(width);
+            }
+            try e.put(.mov_r10_rax);
+            try e.shiftRax(!right, signed, true, immediate);
+        }
+        try e.put(.cmp_rax_rdx);
+        if (immediate != @backingInt(width)) try e.put(.mov_rax_r10);
+        try e.put(.{ .je_rel8 = 0 });
+        const after = e.bytes.items.len;
+        if (!op.saturating()) {
+            try e.put(.ud2);
+        } else if (signed) {
+            try e.put(.mov_rax_rdx);
+            try e.put(.{ .sar_rax = 63 });
+            try e.put(.mov_rcx_rax);
+            try e.put(.{ .mov_rax = width.mask() / 2 });
+            try e.put(.xor_rax_rcx);
+        } else try e.put(.{ .mov_rax = width.mask() });
+        e.bytes.items[after - 1] = @intCast(e.bytes.items.len - after);
+    }
+
+    fn shiftRax(e: *Emitter, right: bool, signed: bool, wide: bool, immediate: ?u8) !void {
+        if (immediate) |n| {
+            if (!right) return e.put(if (wide) .{ .shl_rax = n } else .{ .shl_eax = n });
+            if (signed) return e.put(.{ .sar_rax = n });
+            return e.put(if (wide) .{ .shr_rax = n } else .{ .shr_eax = n });
+        }
+        if (!right) return e.put(if (wide) .shl_rax_cl else .shl_eax_cl);
+        if (signed) return e.put(.sar_rax_cl);
+        try e.put(if (wide) .shr_rax_cl else .shr_eax_cl);
     }
 
     fn signedDivision(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {

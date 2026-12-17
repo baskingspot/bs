@@ -5,6 +5,44 @@ const Session = @import("Session.zig");
 const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 
+test "exact shifts preserve signed values and saturating shifts inspect the entire count" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn check(x: i8, y: u64, n: u3, big: u64) u8 {
+        \\    if (@shlExact(x, n) != -128) return 1;
+        \\    if (@shrExact(@shlExact(x, 7), n) != -1) return 2;
+        \\    if (@shrExact(y, 63) != 1) return 3;
+        \\    if (y <<| n != 18446744073709551615) return 4;
+        \\    if (x <<| big != -128) return 5;
+        \\    if (-x <<| 256 != 127) return 6;
+        \\    var a = x;
+        \\    a <<|= 2;
+        \\    if (a != @as(i8, -1) <<| 2) return 7;
+        \\    return if (@as(u64, 0) <<| big == 0) 42 else 8;
+        \\}
+        \\export fn start() u8 { return check(-1, 9223372036854775808, 7, 4294967296); }
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+}
+
+test "exact shifts reject lost bits at folding and trap at runtime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "@shlExact", "@shrExact" }, .{ "64", "-3" }) |op, x| {
+        try testing.expectError(error.Overflow, s.compile("export fn start() i8 { return " ++ op ++ "(@as(i8, " ++ x ++ "), 1); }", "start"));
+        try testing.expectError(error.OutOfRange, s.compile("export fn start() i8 { return " ++ op ++ "(@as(i8, 0), 8); }", "start"));
+        const source = "fn f(x: i8, n: u3) i8 { return " ++ op ++ "(x, n); } export fn start() i8 { return f(" ++ x ++ ", 1); }";
+        const image = try s.compile(source, "start");
+        defer testing.allocator.free(image);
+        if (native) try execute(image, .{ .signal = .ILL });
+    }
+    try testing.expectError(error.OutOfRange, s.compile("export fn start() i8 { return @as(i8, 1) <<| -1; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile("fn f(n: i8) i8 { return @as(i8, 1) <<| n; } export fn start() i8 { return f(1); }", "start"));
+}
+
 test "checked signed counts and unsigned shifts preserve the left operand's range" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
