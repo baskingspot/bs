@@ -47,7 +47,7 @@ const ComptimeRecord = struct {
 const Sequence = struct { elem: Program.Element, ptr: ir.Ref, len: ir.Ref, array: bool, sentinel: bool = false, writer: Inst.Ref = .none };
 const byte = ir.Width.byte.integer();
 const usize_type = Int.usize;
-const Typed = struct { ref: ir.Ref, ty: Int };
+const Typed = struct { ref: ir.Ref, ty: Int, address: ?ir.Ref = null };
 // Result locations have a type even before a store defines their SSA value.
 const Variable = struct { ty: Program.Scalar, ref: ?ir.Ref };
 const Operand = union(enum) {
@@ -591,6 +591,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         }
     }
     try s.bindInstance(info.params);
+    try s.borrowParameters(info.params);
 
     const result = info.signature.result;
     var input = s.lowerBody(statements, info.body, result) catch |err| return switch (err) {
@@ -1058,7 +1059,26 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
     // already ran when the original binding was lowered.
     if (s.locals.contains(ref)) return;
     if (try s.bindImport(ref)) return;
-    try s.locals.put(s.arena, ref, try s.infer(ref, 0, null));
+    try s.bindConst(ref, try s.infer(ref, 0, null));
+}
+
+fn bindConst(s: *Sema, ref: Inst.Ref, local: Local) !void {
+    try s.locals.put(s.arena, ref, local);
+    try s.borrowConst(ref);
+}
+
+// Emit storage after the last parameter, before any branch can borrow it.
+fn borrowParameters(s: *Sema, params: []const Inst.Index) !void {
+    if (s.file.program.addresses.count() == 0) return;
+    for (params) |param| try s.borrowConst(param.toRef());
+}
+
+fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
+    if (!s.file.program.addresses.contains(ref)) return;
+    const local = s.locals.getPtr(ref) orelse return;
+    if (local.* != .integer or local.integer != .value) return;
+    const value = &local.integer.value;
+    value.address = (try s.stackInteger(value.*, false)).ptr;
 }
 
 fn evaluate(s: *Sema, call: Inst.Index, node: Ast.Node.Index) !Comptime.Value {
@@ -1238,7 +1258,8 @@ fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
     if (p.tag(i) != .ref) return error.TypeMismatch;
     const local = s.locals.get(p.data(i).un_tok.operand) orelse return error.TypeMismatch;
     if (local != .integer or local.integer != .value) return error.TypeMismatch;
-    return s.stackInteger(local.integer.value, false);
+    const value = local.integer.value;
+    return .{ .ptr = value.address orelse return error.TypeMismatch, .ty = value.ty, .writable = false };
 }
 
 fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stores) !?Local {
@@ -1666,8 +1687,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             .{ .integer = try s.binary(.add, usize_type, base, Operand.typed(usize_type, index)) }
         else
             try s.elementValue(seq, index);
-        try s.locals.put(s.arena, e.element, element);
-        if (e.index) |capture| try s.locals.put(s.arena, capture, .{ .integer = Operand.typed(usize_type, index) });
+        try s.bindConst(e.element, element);
+        if (e.index) |capture| try s.bindConst(capture, .{ .integer = Operand.typed(usize_type, index) });
     };
     const first_binding = s.bindings.items.len;
     for (parts[0]) |inst| {
@@ -2571,6 +2592,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Pro
         try child.locals.put(s.arena, param.toRef(), .typed(ty.elem.scalar, inputs[slot]));
         slot += 1;
     }
+    try child.borrowParameters(params);
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
     child.emitBody(statements, info.body, sig.result) catch |err| return if (err == error.UnsupportedTest) error.UnsupportedBody else err;

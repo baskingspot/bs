@@ -626,7 +626,7 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
             if (passing != .value or decl.linkage != .normal) return error.UnsupportedSignature;
             break :blk .{ .scalar = .{ .integer = count } };
         } else try p.element(ref);
-        if (decl.linkage != .normal and (passing != .value or elem == .record)) return error.UnsupportedSignature;
+        if (decl.linkage != .normal and (passing == .slice or elem == .record)) return error.UnsupportedSignature;
         if (external and elem.scalar != .integer) return error.UnsupportedSignature;
         sig.passing[index] = passing;
         sig.records[index] = if (elem == .record) elem.record else null;

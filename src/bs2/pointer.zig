@@ -10,8 +10,8 @@ const Int = @import("types").Int;
 
 pub const Passing = enum { value, slice, read_only, writable };
 
-/// Only the address crosses a call. Its frame stays live because pointers
-/// are never results, stored values, or arguments to external functions.
+/// Only the address crosses a call. Zig cannot store or return it. Foreign
+/// callees must respect the borrow and cannot retain it after returning.
 pub const Pointer = struct {
     ptr: ir.Ref,
     ty: Int,
@@ -52,6 +52,11 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
     const data = zir.instructions.items(.data);
     for (tags, 0..) |tag, i| {
         const ref = switch (tag) {
+            .ref => {
+                // Repeated &x on a const binding must name one object too.
+                try result.put(arena, data[i].un_tok.operand, {});
+                continue;
+            },
             .break_inline, .@"break" => data[i].@"break".operand,
             .dbg_var_val => data[i].str_op.operand,
             .ref_deref, .deref => data[i].un_node.operand,

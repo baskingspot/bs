@@ -205,15 +205,76 @@ test "pointer signature replay distinguishes access, signedness, width and value
     try testing.expectError(error.UnsupportedExpression, s.begin("fn get(p: u8) u8 { return p; }" ++ body, "start"));
 }
 
-test "private pointers cannot write through const, escape a frame or cross the external ABI" {
+test "private pointers cannot write through const or escape a frame" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const body = "export fn start() u8 { var x: u8 = 3; f(&x); return x; }";
     try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *const u8) void { p.* = 9; }" ++ body, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *u8) void { const view: *const u8 = p; view.* += 1; }" ++ body, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *const u8) void { g(p); } fn g(p: *u8) void { p.* = 9; }" ++ body, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(p: *u8) void { p.* = 9; }" ++ body, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("fn f() *u8 { var x: u8 = 1; const ptr = &x; return ptr; } export fn start() u8 { _ = f(); return 0; }", "start"));
+}
+
+test "extern calls borrow the same live object in a register and a stack slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn relay(*u16, u8, u8, u8, u8, u8, *const u16) u16;
+        \\export fn update(p: *u16, _: u8, _: u8, _: u8, _: u8, _: u8, q: *const u16) u16 {
+        \\    p.* += 5;
+        \\    return q.*;
+        \\}
+        \\export fn start() u16 {
+        \\    var x: u16 = 7;
+        \\    const seen = relay(&x, 1, 2, 3, 4, 5, &x);
+        \\    return 2 * seen + x;
+        \\}
+    , "start");
+    const units = &s.state.building.units;
+    var stack: [2]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    var cells: [2]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    var machine = try ir.Machine.init(0, units.get("start").?.state.ready.*, &.{}, &.{}, &stack, &scratch, .{ .blocks = 2 }, &mem);
+    const args = (try machine.step()).call.arguments;
+    try testing.expectEqual(args[0], args[6]);
+    try testing.expectEqual(7, try mem.load(args[0], 2));
+    try mem.store(args[0], 2, 9);
+    try machine.enter(1, units.get("update").?.state.ready.*, &.{});
+    try testing.expectEqual(42, (try machine.step()).done);
+}
+
+test "extern signature edits recheck pointer access and identity at equal ABI width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller = "export fn read(p: *const u64) u64 { return f(p); }";
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply("extern fn f(*const u64) u64;" ++ caller));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    inline for (.{ "*u64", "*const i64", "*const usize", "*const u32" }) |ty| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.TypeMismatch, s.supply("extern fn f(" ++ ty ++ ") u64;" ++ caller));
+    }
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedExpression, s.supply("extern fn f(u64) u64;" ++ caller));
+}
+
+test "C signatures reject pointer results, non-integer borrows and aggregate conventions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const start = "export fn start() u8 { return 0; }";
+    const record = "const R = extern struct { x: u8 };";
+    inline for (.{ "[]const u8", "R", "*R", "*bool", "**u8", "[*]u8", "*volatile u8", "*allowzero u8", "*align(1) u32" }) |ty| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
+        try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
+    }
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(p: *u8) *u8 { return p; }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f() *const u8; export fn start() u8 { _ = f(); return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn f(p: *const u8) u8 { p.* = 9; return p.*; }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn f(p: *u8) usize { return p; }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("var leak: usize = 0; export fn f(p: *u8) u8 { leak = p; return 0; }" ++ start, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("extern fn f(*u8) u8; export fn start() u8 { return f(0); }", "start"));
 }
 
 test "a callee body edit can start writing without rebuilding the caller" {

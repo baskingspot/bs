@@ -344,6 +344,34 @@ pub fn build(b: *std.Build) void {
         ));
         c_smoke.expectExitCode(42);
         cc_step.dependOn(&c_smoke.step);
+        const borrow = b.addRunArtifact(driver_exe);
+        borrow.addArg("run");
+        borrow.addFileArg(inputs.add("borrow.zig",
+            \\extern fn relay(*i16, *const i16, *const i16, u8, u8, u8, *const i16) i16;
+            \\export fn update(p: *i16, _: u8, _: u8, _: u8, _: u8, _: u8, q: *const i16) i16 {
+            \\    p.* += 5;
+            \\    return q.*;
+            \\}
+            \\export fn main() u8 {
+            \\    var x: i16 = -7;
+            \\    const old = x;
+            \\    const seen = relay(&x, &old, &old, 3, 4, 5, &x);
+            \\    return @intCast(2 * seen + x);
+            \\}
+        ));
+        borrow.addFileArg(inputs.add("relay.c",
+            \\#include <stdint.h>
+            \\extern int16_t update(int16_t *, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, const int16_t *);
+            \\int16_t relay(int16_t *p, const int16_t *a, const int16_t *b, uint8_t c, uint8_t d, uint8_t e, const int16_t *q) {
+            \\    if (p != q || *q != -7 || a != b) return 0;
+            \\    *p += 13;
+            \\    int16_t seen = update(p, 1, 2, c, d, e, q);
+            \\    *p += 9;
+            \\    return *a == -7 ? seen : 0;
+            \\}
+        ));
+        borrow.expectExitCode(42);
+        cc_step.dependOn(&borrow.step);
         _ = inputs.add("leaf.h", "extern int NAME(long);\n");
         const translate = b.addRunArtifact(driver_exe);
         translate.addArgs(&.{ "translate-c", "-target", "x86_64-linux", "-DNAME=leaf", "-I" });
