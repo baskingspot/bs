@@ -459,10 +459,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                 try e.put(.{ .mov_rax = n });
                                 try e.put(.{ .mov_arg_rax = reg });
                             },
-                            else => try e.put(if (value.width == .qword)
-                                .{ .load_arg64_rbp = .{ .index = reg, .displacement = displacement } }
-                            else
-                                .{ .load_arg_rbp = .{ .index = reg, .displacement = displacement } }),
+                            else => switch (value.width) {
+                                // A truncation can leave high bits in the spill slot.
+                                // C callees expect narrow unsigned arguments zero-extended.
+                                .byte, .word => {
+                                    try e.load(ref);
+                                    try e.widen(value.width);
+                                    try e.put(.{ .mov_arg_rax = reg });
+                                },
+                                .dword => try e.put(.{ .load_arg_rbp = .{ .index = reg, .displacement = displacement } }),
+                                .qword => try e.put(.{ .load_arg64_rbp = .{ .index = reg, .displacement = displacement } }),
+                            },
                         }
                     }
                     try e.put(.{ .call_rel32 = 0 });

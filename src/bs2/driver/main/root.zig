@@ -1,4 +1,4 @@
-//! The process boundary. Only read files the session asks for, and never
+//! The process boundary. Read requested sources and explicit link inputs; never
 //! expose a partially written image to the caller or the child process.
 
 const std = @import("std");
@@ -70,7 +70,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     // The final supply analyzed all selected roots and their dependencies.
     if (command == .@"test" and command.@"test".emit == .none) return 0;
     try session.generate();
-    const image = try session.finish();
+    const image = try session.finishWithInputs(revision.objects, revision.archives);
     defer init.gpa.free(image);
 
     const output: ?[]const u8 = switch (command) {
@@ -130,6 +130,8 @@ const Revision = struct {
     root: []const u8,
     reading: ?[]const u8,
     inputs: std.ArrayList(u8),
+    objects: []const Session.LinkInput = &.{},
+    archives: []const Session.LinkInput = &.{},
 
     fn init(arena: Allocator, root: []const u8) Revision {
         return .{ .arena = arena, .root = root, .reading = null, .inputs = .empty };
@@ -138,6 +140,23 @@ const Revision = struct {
     fn path(r: *Revision, name: []const u8) ![]const u8 {
         const parent = Dir.path.dirname(r.root) orelse return r.arena.dupe(u8, name);
         return Dir.path.join(r.arena, &.{ parent, name });
+    }
+
+    fn watch(r: *Revision, input: []const u8) !void {
+        if (r.inputs.items.len != 0) try r.inputs.append(r.arena, 0);
+        try r.inputs.append(r.arena, @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1);
+        try r.inputs.appendSlice(r.arena, input);
+    }
+
+    fn readInputs(r: *Revision, io: Io, paths: []const []const u8, listen: bool) ![]const Session.LinkInput {
+        const inputs = try r.arena.alloc(Session.LinkInput, paths.len);
+        for (paths, inputs) |name, *input| {
+            if (listen) try r.watch(name);
+            r.reading = name;
+            input.* = .{ .name = name, .bytes = try Dir.cwd().readFileAlloc(io, name, r.arena, .limited(1 << 28)) };
+            r.reading = null;
+        }
+        return inputs;
     }
 
     fn analyze(r: *Revision, io: Io, session: *Session, command: cli.Command) !void {
@@ -149,18 +168,22 @@ const Revision = struct {
             else => unreachable,
         };
         errdefer session.cancel();
+        const listen = command == .build_exe and command.build_exe.listen != null;
         while (requested) |name| {
             const input = try r.path(name);
-            if (command == .build_exe and command.build_exe.listen != null) {
-                if (r.inputs.items.len != 0) try r.inputs.append(r.arena, 0);
-                try r.inputs.append(r.arena, @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1);
-                try r.inputs.appendSlice(r.arena, input);
-            }
+            if (listen) try r.watch(input);
             r.reading = input;
             const bytes = try Dir.cwd().readFileAllocOptions(io, input, session.gpa, .limited(1 << 28), .of(u8), 0);
             defer session.gpa.free(bytes);
             r.reading = null;
             requested = try session.supply(bytes);
+        }
+        switch (command) {
+            .build_exe, .run => |b| {
+                r.objects = try r.readInputs(io, b.objects, listen);
+                r.archives = try r.readInputs(io, b.archives, listen);
+            },
+            else => {},
         }
     }
 
@@ -168,7 +191,7 @@ const Revision = struct {
         try r.analyze(io, session, .{ .build_exe = build });
         errdefer session.cancel();
         try session.generate();
-        const image = try session.finish();
+        const image = try session.finishWithInputs(r.objects, r.archives);
         defer session.gpa.free(image);
         const opts = build.listen.?;
         var digest: [std.Build.Cache.bin_digest_len]u8 = undefined;

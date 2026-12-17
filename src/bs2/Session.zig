@@ -12,6 +12,7 @@ const Diagnostic = @import("diagnostic").Diagnostic;
 const elf = @import("elf");
 const elf_relocatable = @import("elf_relocatable");
 const ir = @import("ir");
+const objects = @import("objects");
 const scheduler = @import("scheduler");
 const Location = @import("source").Location;
 const runner = @import("test_runner");
@@ -144,7 +145,7 @@ const Snapshot = struct {
                 bindings[index] = binding.dependency;
                 const symbol = binding.decl.symbol();
                 relocation.* = .{ .target = symbol, .kind = .call, .offset = if (reuse) old.?.relocations[index].offset else undefined };
-                try queue.put(scratch, symbol, .{ .function = binding.decl });
+                if (!binding.decl.isExtern()) try queue.put(scratch, symbol, .{ .function = binding.decl });
             }
             const reads = try a.dupe(Program.Read, if (reuse) old.?.reads else sema.reads.items);
             for (reads) |*read| {
@@ -331,6 +332,13 @@ pub fn generate(s: *Session) !void {
 
 /// Caller owns the linked bytes, independently of the session.
 pub fn finish(s: *Session) ![]u8 {
+    return s.finishWithInputs(&.{}, &.{});
+}
+
+pub const LinkInput = objects.Input;
+
+/// Borrow the current link inputs only for this call, even on a Zig cache hit.
+pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []const LinkInput) ![]u8 {
     const attempt = switch (s.state) {
         .idle => return error.Idle,
         .discovering => return error.Pending,
@@ -355,7 +363,12 @@ pub fn finish(s: *Session) ![]u8 {
             .code = u.state.done,
         };
     }
-    const image = if (attempt.entry) |entry|
+    const image = if (direct.len != 0 or archives.len != 0) linked: {
+        const entry = attempt.entry orelse return error.UnsupportedLinkInput;
+        var resolved = try objects.resolve(s.gpa, atoms, direct, archives, entry);
+        defer resolved.deinit();
+        break :linked try elf.link(s.gpa, resolved.atoms, entry);
+    } else if (attempt.entry) |entry|
         try elf.link(s.gpa, atoms, entry)
     else
         try elf_relocatable.link(s.gpa, atoms, &.{});

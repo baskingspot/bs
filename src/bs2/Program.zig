@@ -64,8 +64,9 @@ pub fn parse(gpa: Allocator, arena: Allocator, source: [:0]const u8, failure: *L
             .unnamed_test, .@"test", .decltest => continue,
             else => {},
         }
-        if (decl.kind != .@"const" or decl.name == .empty or decl.linkage == .@"extern" or
+        if (decl.kind != .@"const" or decl.name == .empty or decl.lib_name != .empty or
             decl.align_body != null or decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
+        if (decl.linkage == .@"extern" and tree.tokenTag(tree.nodeMainToken(decl.src_node)) != .keyword_fn) return error.UnsupportedDeclaration;
         const name = zir.nullTerminatedString(decl.name);
         if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
         const value = try p.indexDecl(arena, name, decl) orelse continue;
@@ -228,15 +229,34 @@ pub const Signature = struct {
     }
 };
 
+// AstGen puts an extern prototype in a type block rather than a value body.
+fn externPrototype(p: *const Program, decl: Inst.Declaration.Unwrapped) !Inst.Index {
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = p.tree.fullFnProto(&buf, decl.src_node).?;
+    if (proto.ast.callconv_expr.unwrap()) |cc| {
+        if (p.tree.nodeTag(cc) != .enum_literal or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(cc)), "c")) return error.UnsupportedSignature;
+    }
+    const block = (try p.result(decl.type_body.?)).toIndex().?;
+    const i = (try p.result(p.blockBody(block))).toIndex().?;
+    const flags = p.zir.extraData(Inst.FuncFancy, p.data(i).pl_node.payload_index).data.bits;
+    if (flags.is_var_args or flags.has_any_noalias) return error.UnsupportedSignature;
+    return i;
+}
+
 pub fn function(p: *const Program, name: []const u8) !struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index } {
     const decl = p.decls.get(name) orelse return error.UnknownFunction;
-    if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
-    const i = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
-    if (p.tag(i) != .func) return error.UnsupportedSignature;
+    const external = decl.linkage == .@"extern";
+    const i = if (external) try p.externPrototype(decl) else blk: {
+        if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
+        const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
+        if (p.tag(func) != .func) return error.UnsupportedSignature;
+        break :blk func;
+    };
     const info = p.zir.getFnInfo(i);
     if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
     var sig: Signature = .{ .parameters = undefined, .count = @intCast(info.total_params_len), .result = try Scalar.fromRef(info.ret_ty_ref) };
+    if (external and sig.result == .boolean) return error.UnsupportedSignature;
     var slots = info.total_params_len;
     for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;
@@ -253,7 +273,8 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
         };
         const elem = try p.element(ref);
         // Record addresses and pointer/length pairs are private to bs2.
-        if (decl.linkage == .@"export" and (slice or elem == .record)) return error.UnsupportedSignature;
+        if (decl.linkage != .normal and (slice or elem == .record)) return error.UnsupportedSignature;
+        if (external and elem.scalar == .boolean) return error.UnsupportedSignature;
         sig.parameters[index] = .{ .elem = elem, .slice = slice };
     }
     return .{ .body = info.body, .params = params, .signature = sig };
@@ -316,8 +337,8 @@ pub fn constantValue(p: *const Program, decl: Inst.Declaration.Unwrapped) !Const
     return .{ .number = n, .ty = ty };
 }
 
-/// A direct call reads the callee's signature, never its body. Its symbol
-/// also names the body that must be demanded even on a cache hit.
+/// A direct call reads the callee's signature, never its body. Rebind on
+/// cache hits too: the same signature can now name an external symbol.
 pub const Target = struct { owner: ?[]const u8, name: []const u8 };
 
 pub fn importPath(p: *const Program, owner: []const u8) ![]const u8 {

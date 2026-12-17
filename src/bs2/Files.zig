@@ -50,7 +50,7 @@ pub const File = struct {
         const decls = &file.program.decls;
         const symbols = try a.alloc([]const u8, decls.count());
         for (symbols, decls.keys(), decls.values()) |*symbol, name, decl| {
-            symbol.* = if (decl.linkage == .@"export") name else try a.print("{s}:{s}", .{ path, name });
+            symbol.* = if (decl.linkage == .normal) try a.print("{s}:{s}", .{ path, name }) else name;
         }
         file.symbols = symbols;
         file.arena = arena;
@@ -64,6 +64,10 @@ pub const Decl = struct {
 
     pub fn symbol(d: Decl) []const u8 {
         return d.file.symbols[d.index];
+    }
+
+    pub fn isExtern(d: Decl) bool {
+        return d.file.program.decls.values()[d.index].linkage == .@"extern";
     }
 };
 

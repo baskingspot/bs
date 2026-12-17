@@ -7,6 +7,7 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const builtin = @import("builtin");
 
+const elf_relocatable = @import("elf_relocatable");
 const ir = @import("ir");
 
 const Session = @import("Session.zig");
@@ -83,6 +84,97 @@ test "internal aggregate parameters use register slots without exporting a priva
     if (native) try execute(image, .{ .exited = 0 });
     const four = "fn n(a: []const u8, b: []const u8, c: []const u8, d: u8) usize { return a.len + b.len + c.len + d; }";
     try testing.expectError(error.UnsupportedSignature, s.compile(four ++ "export fn main() usize { " ++ empty ++ " return n(&a, &a, &a, 1); }", "main"));
+}
+
+test "extern prototypes bind calls without demanding a body" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expect(try s.supply(
+        \\extern fn mix(u8, u16, u32, u64, usize, u8) u32;
+        \\export fn wrap() u32 { return mix(1, 2, 3, 4, 5, 6); }
+    ) == null);
+    try s.generate();
+    const obj = try s.finish();
+    defer gpa.free(obj);
+    try testing.expectEqual(1, s.committed.?.units.count());
+    try testing.expectEqualStrings("mix", s.committed.?.units.get("wrap").?.relocations[0].target);
+    try testing.expect(std.mem.find(u8, obj, "\x00mix\x00") != null);
+}
+
+test "extern declarations enforce the supported C signature before linking" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "export fn main() u8 { return f(); }";
+    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i32", "(bool) u8", "() bool", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
+        try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f" ++ sig ++ ";" ++ caller, "main"));
+    }
+    try testing.expectError(error.ArgumentCount, s.begin("extern fn f(u32) u8;" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin("extern const f: u8;" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin("extern \"c\" fn f() u8;" ++ caller, "main"));
+}
+
+test "extern calls zero-extend narrow arguments in C registers" {
+    if (!native) return error.SkipZigTest;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn clean(u8, u16) u32;
+        \\fn check(x: u32) u32 { return clean(@truncate(x), @truncate(x)); }
+        \\export fn main() u32 { return check(0xdeadbe31); }
+    , "main");
+    try s.generate();
+    // Compare the full EDI and ESI with 0x31 and 0xbe31. Return 1 iff both match.
+    const obj = try elf_relocatable.link(gpa, &.{.{
+        .name = "clean",
+        .code = "\x31\xc0\x83\xff\x31\x75\x09\x81\xfe\x31\xbe\x00\x00\x0f\x94\xc0\xc3",
+        .calls = &.{},
+        .file = "clean.s",
+        .line = 1,
+    }}, &.{});
+    defer gpa.free(obj);
+    const image = try s.finishWithInputs(&.{.{ .name = "clean.o", .bytes = obj }}, &.{});
+    defer gpa.free(image);
+    try execute(image, .{ .exited = 1 });
+}
+
+test "relink observes replacement objects and failed links preserve the last Zig generation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "export fn main() u8 { return leaf(); }";
+    const src = "extern fn leaf() callconv(.c) u8;" ++ caller;
+    const local = "fn leaf() u8 { return 1; }" ++ caller;
+    const baseline = try s.compile(local, "main");
+    defer gpa.free(baseline);
+    try testing.expectError(error.MissingSymbol, s.compile(src, "main"));
+    try s.begin(local, "main");
+    try testing.expect(s.state == .relink);
+    s.cancel();
+
+    for ([_]u8{ 7, 93 }) |answer| {
+        const code = [_]u8{ 0xb0, answer, 0xc3 };
+        const obj = try elf_relocatable.link(gpa, &.{.{ .name = "leaf", .code = &code, .calls = &.{}, .file = "leaf.s", .line = 1 }}, &.{});
+        defer gpa.free(obj);
+        const input: Session.LinkInput = .{ .name = "leaf.o", .bytes = obj };
+        try s.begin(src, "main");
+        try testing.expectEqual(null, try s.next(gpa));
+        const image = try s.finishWithInputs(&.{input}, &.{});
+        defer gpa.free(image);
+        try testing.expectEqual(1, s.committed.?.reused);
+        try testing.expectEqual(1, s.committed.?.units.count());
+        try testing.expect(std.mem.find(u8, image, &code) != null);
+        try s.begin(src, "main");
+        try testing.expectError(error.DuplicateSymbol, s.finishWithInputs(&.{ input, input }, &.{}));
+        try s.begin(src, "main");
+        try testing.expectError(error.InvalidArchive, s.finishWithInputs(&.{}, &.{input}));
+        try s.begin(src, "main");
+        try testing.expect(s.state == .relink);
+        try testing.expectError(error.MissingSymbol, s.finish());
+    }
+    const restored = try s.compile(local, "main");
+    defer gpa.free(restored);
+    try testing.expectEqualSlices(u8, baseline, restored);
+    try testing.expectEqual(1, s.committed.?.reused);
 }
 
 test "unreachable traps on exactly the taken branch" {
