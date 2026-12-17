@@ -1,9 +1,9 @@
 const ir = @import("ir");
 const x86 = @import("x86_64");
 
-// Frame (4), call (5), arithmetic (5), overflow trap (4), movzx (3), return (2).
+// Frame (4), argument (5), call (5), arithmetic (5), trap (4), movzx (3), return (2).
 pub const Code = struct {
-    bytes: [23]u8,
+    bytes: [28]u8,
     len: usize,
     rel32: ?usize,
 
@@ -22,9 +22,19 @@ pub fn emit(input: ir.Function) Code {
             .word => .{ .mov_ax = @intCast(n) },
             .dword => .{ .mov_eax = n },
         }),
-        .call => |call| {
-            code.put(.{ .call_rel32 = 0 });
-            code.rel32 = code.len - 4;
+        .runtime => |call| {
+            switch (call.source) {
+                .parameter => code.put(switch (call.operand) {
+                    .byte => .movzx_eax_dil,
+                    .word => .movzx_eax_di,
+                    .dword => .mov_eax_edi,
+                }),
+                .call => |arg| {
+                    if (arg) |n| code.put(.{ .mov_edi = n });
+                    code.put(.{ .call_rel32 = 0 });
+                    code.rel32 = code.len - 4;
+                },
+            }
             if (call.arithmetic) |a| {
                 code.put(switch (call.operand) {
                     .byte => if (a.op == .add) .{ .add_al = @intCast(a.rhs) } else .{ .sub_al = @intCast(a.rhs) },

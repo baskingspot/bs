@@ -1,5 +1,5 @@
 //! One immutable source file. Only reached function bodies are analyzed. This slice
-//! supports zero-argument unsigned functions and namespaces of integer constants.
+//! supports unsigned functions with up to one argument and namespaces of integer constants.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -106,14 +106,23 @@ fn width(ref: Inst.Ref) !ir.Width {
     };
 }
 
-pub fn function(p: *const Program, name: []const u8) !struct { result: ir.Width, body: []const Inst.Index } {
+pub const Signature = struct { parameter: ?ir.Width, result: ir.Width };
+
+pub fn function(p: *const Program, name: []const u8) !struct { signature: Signature, body: []const Inst.Index } {
     const decl = p.decls.get(name) orelse return error.UnknownFunction;
     if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
     const i = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
     if (p.tag(i) != .func) return error.UnsupportedSignature;
     const info = p.zir.getFnInfo(i);
-    if (info.total_params_len != 0) return error.UnsupportedSignature;
-    return .{ .body = info.body, .result = try width(info.ret_ty_ref) };
+    if (info.total_params_len > 1) return error.UnsupportedSignature;
+    var parameter: ?ir.Width = null;
+    if (info.total_params_len == 1) {
+        const param = info.param_body[0];
+        if (p.tag(param) != .param) return error.UnsupportedSignature;
+        const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+        parameter = try width(try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)));
+    }
+    return .{ .body = info.body, .signature = .{ .parameter = parameter, .result = try width(info.ret_ty_ref) } };
 }
 
 fn member(p: *const Program, owner: []const u8, name: []const u8) !?Inst.Declaration.Unwrapped {
@@ -179,19 +188,30 @@ pub fn importPath(p: *const Program, owner: []const u8) ![]const u8 {
 
 pub const Expr = union(enum) {
     literal: u64,
-    call: struct { target: Target, arithmetic: ?ir.Arithmetic = null },
+    parameter: ?ir.Arithmetic,
+    call: struct { target: Target, argument: ?u64, arithmetic: ?ir.Arithmetic = null },
 };
 
 pub const Analysis = struct {
     reads: std.ArrayList(Read),
     expr: Expr,
-    result: ir.Width,
+    signature: Signature,
     location: Location,
 
-    pub fn lower(a: Analysis, operand: ?ir.Width) !ir.Function {
-        const f: ir.Function = .{ .result = a.result, .body = switch (a.expr) {
+    pub fn lower(a: Analysis, callee: ?Signature) !ir.Function {
+        const f: ir.Function = .{ .result = a.signature.result, .body = switch (a.expr) {
             .literal => |n| .{ .literal = std.math.cast(u32, n) orelse return error.OutOfRange },
-            .call => |c| .{ .call = .{ .operand = operand.?, .arithmetic = c.arithmetic } },
+            .parameter => |op| .{ .runtime = .{ .source = .parameter, .operand = a.signature.parameter.?, .arithmetic = op } },
+            .call => |c| call: {
+                const param = callee.?.parameter;
+                if ((c.argument == null) != (param == null)) return error.ArgumentCount;
+                if (c.argument) |n| if (!param.?.integer().fits(n)) return error.ArgumentOutOfRange;
+                break :call .{ .runtime = .{
+                    .source = .{ .call = if (c.argument) |n| @intCast(n) else null },
+                    .operand = callee.?.result,
+                    .arithmetic = c.arithmetic,
+                } };
+            },
         } };
         try f.validate();
         return f;
@@ -210,8 +230,8 @@ pub fn analyze(p: *const Program, arena: Allocator, name: []const u8) !Analysis 
     const last = info.body[info.body.len - 1];
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     var reads: std.ArrayList(Read) = .empty;
-    const expr = try p.expression(arena, p.data(last).un_node.operand, &reads, 0, info.result);
-    return .{ .reads = reads, .expr = expr, .result = info.result, .location = location };
+    const expr = try p.expression(arena, p.data(last).un_node.operand, &reads, 0, info.signature.result);
+    return .{ .reads = reads, .expr = expr, .signature = info.signature, .location = location };
 }
 
 fn declName(p: *const Program, ref: Inst.Ref) ![]const u8 {
@@ -238,6 +258,15 @@ fn condition(p: *const Program, arena: Allocator, ref: Inst.Ref, reads: *std.Arr
     return present;
 }
 
+fn argument(p: *const Program, start: usize, count: u32) !?u64 {
+    if (count == 0) return null;
+    if (count != 1) return error.UnsupportedSignature;
+    // The sole argument body follows its end offset, relative to start.
+    const body = p.zir.bodySlice(start + 1, p.zir.extra[start] - 1);
+    const n = try p.integer(try p.result(body));
+    return n;
+}
+
 fn expression(p: *const Program, arena: Allocator, ref: Inst.Ref, reads: *std.ArrayList(Read), depth: u32, expected: ir.Width) !Expr {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (ref == .zero or ref == .one) return .{ .literal = try p.integer(ref) };
@@ -245,28 +274,34 @@ fn expression(p: *const Program, arena: Allocator, ref: Inst.Ref, reads: *std.Ar
     const d = p.data(i);
     switch (p.tag(i)) {
         .int => return .{ .literal = d.int },
+        .param => return .{ .parameter = null },
         .call => {
-            const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index).data;
-            if (call.flags.args_len != 0) return error.UnsupportedSignature;
-            return .{ .call = .{ .target = .{ .owner = null, .name = try p.declName(call.callee) } } };
+            const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index);
+            return .{ .call = .{
+                .target = .{ .owner = null, .name = try p.declName(call.data.callee) },
+                .argument = try p.argument(call.end, call.data.flags.args_len),
+            } };
         },
         .field_call => {
-            const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index).data;
-            if (call.flags.args_len != 0) return error.UnsupportedSignature;
-            return .{ .call = .{ .target = .{
-                .owner = try p.declName(call.obj_ptr),
-                .name = p.zir.nullTerminatedString(call.field_name_start),
-            } } };
+            const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
+            return .{ .call = .{
+                .target = .{
+                    .owner = try p.declName(call.data.obj_ptr),
+                    .name = p.zir.nullTerminatedString(call.data.field_name_start),
+                },
+                .argument = try p.argument(call.end, call.data.flags.args_len),
+            } };
         },
         .add, .sub => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const left = bin.lhs.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(left) != .call and p.tag(left) != .field_call) return error.UnsupportedExpression;
+            if (p.tag(left) != .call and p.tag(left) != .field_call and p.tag(left) != .param) return error.UnsupportedExpression;
             var lhs = try p.expression(arena, bin.lhs, reads, depth + 1, expected);
-            lhs.call.arithmetic = .{
+            const arithmetic: ir.Arithmetic = .{
                 .op = if (p.tag(i) == .add) .add else .sub,
                 .rhs = std.math.cast(u32, try p.integer(bin.rhs)) orelse return error.OutOfRange,
             };
+            if (lhs == .parameter) lhs.parameter = arithmetic else lhs.call.arithmetic = arithmetic;
             return lhs;
         },
         .field_ptr_load => {

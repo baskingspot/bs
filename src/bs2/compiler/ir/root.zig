@@ -22,14 +22,18 @@ pub const Function = struct {
     result: Width,
     body: union(enum) {
         literal: u32,
-        call: struct { operand: Width, arithmetic: ?Arithmetic },
+        runtime: struct {
+            source: union(enum) { parameter, call: ?u32 },
+            operand: Width,
+            arithmetic: ?Arithmetic,
+        },
     },
 
     /// Arithmetic precedes the implicit widening at the return boundary.
     pub fn validate(f: Function) !void {
         switch (f.body) {
             .literal => |n| if (!f.result.integer().fits(n)) return error.OutOfRange,
-            .call => |c| {
+            .runtime => |c| {
                 if (c.arithmetic) |a| if (!c.operand.integer().fits(a.rhs)) return error.OutOfRange;
                 if (!c.operand.integer().canCoerceTo(f.result.integer())) return error.NarrowingReturn;
             },
@@ -43,7 +47,8 @@ test "return width never changes the range of a call operand" {
     for (widths, limits) |operand, max| {
         try testing.expect(!operand.integer().fits(max + 1));
         for (widths, limits) |result, ret_max| {
-            var f: Function = .{ .result = result, .body = .{ .call = .{
+            var f: Function = .{ .result = result, .body = .{ .runtime = .{
+                .source = .{ .call = null },
                 .operand = operand,
                 .arithmetic = .{ .op = .add, .rhs = @intCast(max) },
             } } };
@@ -53,7 +58,7 @@ test "return width never changes the range of a call operand" {
             }
             try f.validate();
             if (max < ret_max) {
-                f.body.call.arithmetic.?.rhs += 1;
+                f.body.runtime.arithmetic.?.rhs += 1;
                 try testing.expectError(error.OutOfRange, f.validate());
             }
         }

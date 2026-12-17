@@ -301,6 +301,48 @@ test "a signature edit changes checked arithmetic before a widening return" {
     }
 }
 
+test "an imported parameter edit rechecks the argument even with the same result type" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn answer() u32 { return lib.leaf(300) - 260; }
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const first = try s.compileFiles(&.{ root, library("pub fn leaf(x: u16) u32 { return x + 2; }") }, "answer");
+    defer gpa.free(first);
+    if (native) try execute(first, .{ .exited = 42 });
+    try testing.expectError(error.ArgumentOutOfRange, s.compileFiles(&.{ root, library("pub fn leaf(x: u8) u32 { return x + 2; }") }, "answer"));
+    try testing.expectEqualStrings("root.zig", s.diagnostic.?.file);
+    try testing.expectEqual(300, s.diagnostic.?.reason.out_of_range.value);
+    try testing.expectEqual(8, s.diagnostic.?.reason.out_of_range.bits);
+    try testing.expectError(error.ArgumentCount, s.compileFiles(&.{ root, library("pub fn leaf() u32 { return 300; }") }, "answer"));
+    const files = [_]Session.Source{ root, library("pub fn leaf(x: u16) u32 { return x - 3; }") };
+    const recovered = try s.compileFiles(&files, "answer");
+    defer gpa.free(recovered);
+    try testing.expectEqual(1, s.committed.?.reused);
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    const clean = try fresh.compileFiles(&files, "answer");
+    defer gpa.free(clean);
+    try testing.expectEqualSlices(u8, clean, recovered);
+    if (native) try execute(recovered, .{ .exited = 37 });
+}
+
+test "parameter arithmetic checks before widening and the entry has no argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn f(x: u8) u32 { return x + 1; } export fn answer() u32 { return f(";
+    const image = try s.compile(prefix ++ "255); }", "answer");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .signal = .ILL });
+    try testing.expectError(error.UnsupportedEntry, s.compile(prefix ++ "255); }", "f"));
+    try testing.expectError(error.ArgumentCount, s.compile(prefix ++ "); }", "answer"));
+    try testing.expectError(error.NarrowingReturn, s.compile("fn f(x: u32) u8 { return x; } export fn answer() u8 { return f(0); }", "answer"));
+    const wide = try s.compile("fn f(x: u32) u32 { return x - 4294967253; } export fn answer() u32 { return f(4294967295); }", "answer");
+    defer gpa.free(wide);
+    if (native) try execute(wide, .{ .exited = 42 });
+}
+
 test "widened results preserve high bits and subtraction checks borrow" {
     var s = Session.init(gpa);
     defer s.deinit();

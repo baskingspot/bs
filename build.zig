@@ -122,9 +122,11 @@ pub fn build(b: *std.Build) void {
     const cli = domains.add("driver/cli");
     const toolchain = domains.add("driver/toolchain");
     domains.add("interop/cc").addImport("target", platform);
+    _ = domains.add("interop/depfile");
     _ = domains.add("interop/translate_c");
     _ = domains.add("build/protocol");
     _ = domains.add("link/archive");
+    _ = domains.add("link/elf_object");
     const atom = domains.add("link/atom");
     const elf = domains.add("link/elf");
     elf.addImport("atom", atom);

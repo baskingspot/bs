@@ -43,7 +43,7 @@ const Unit = struct {
     reads: []const Program.Read,
     line: u32,
     decl_line: u32,
-    call: ?struct { target: Program.Target, width: ir.Width },
+    call: ?struct { target: Program.Target, signature: Program.Signature },
     relocation: ?Rel32,
     state: Scheduler.State,
 
@@ -76,7 +76,8 @@ const Snapshot = struct {
                 try queue.put(scratch, name, .{ .file = file, .index = index });
             }
         }
-        if (!queue.contains(s.entry)) return error.MissingEntry;
+        const entry = queue.get(s.entry) orelse return error.MissingEntry;
+        if ((try entry.file.program.function(s.entry)).signature.parameter != null) return error.UnsupportedEntry;
         try s.units.ensureTotalCapacity(a, queue.count());
         var i: usize = 0;
         while (i < queue.count()) : (i += 1) {
@@ -96,12 +97,12 @@ const Snapshot = struct {
                 analysis = try p.analyze(scratch, name);
                 if (analysis.expr == .call) target = analysis.expr.call.target;
             }
-            var operand: ?ir.Width = null;
+            var signature: ?Program.Signature = null;
             var relocation: ?Rel32 = null;
             if (target) |*call| {
                 const callee = try s.files.bind(work.file, call);
-                operand = (try callee.file.program.function(call.name)).result;
-                if (reuse and old.?.call.?.width != operand.?) {
+                signature = (try callee.file.program.function(call.name)).signature;
+                if (reuse and !std.meta.eql(old.?.call.?.signature, signature.?)) {
                     analysis = try p.analyze(scratch, name);
                     reuse = false;
                 }
@@ -118,20 +119,24 @@ const Snapshot = struct {
                 unit.decl_line = decl.src_line;
                 s.reused += 1;
             } else {
-                const input = analysis.lower(operand) catch |err| {
+                const input = analysis.lower(signature) catch |err| {
+                    const operand = if (signature) |sig| sig.result else analysis.signature.parameter;
                     session.diagnostic = .{
                         .file = try session.gpa.dupe(u8, work.file.path),
                         .location = analysis.location,
-                        .reason = if (err == error.NarrowingReturn)
-                            .{ .narrowing = .{ .from = @backingInt(operand.?), .to = @backingInt(analysis.result) } }
-                        else
-                            .{ .out_of_range = .{
+                        .reason = switch (err) {
+                            error.ArgumentCount => .{ .argument_count = signature.?.parameter != null },
+                            error.ArgumentOutOfRange => .{ .out_of_range = .{ .value = analysis.expr.call.argument.?, .bits = @backingInt(signature.?.parameter.?) } },
+                            error.NarrowingReturn => .{ .narrowing = .{ .from = @backingInt(operand.?), .to = @backingInt(analysis.signature.result) } },
+                            error.OutOfRange => .{ .out_of_range = .{
                                 .value = switch (analysis.expr) {
                                     .literal => |n| n,
+                                    .parameter => |op| op.?.rhs,
                                     .call => |c| c.arithmetic.?.rhs,
                                 },
-                                .bits = @backingInt(operand orelse analysis.result),
+                                .bits = @backingInt(if (analysis.expr == .literal) analysis.signature.result else operand.?),
                             } },
+                        },
                     };
                     return err;
                 };
@@ -152,7 +157,7 @@ const Snapshot = struct {
                 read.name = try a.dupe(u8, read.name);
             }
             unit.reads = reads;
-            unit.call = if (target) |t| .{ .target = t, .width = operand.? } else null;
+            unit.call = if (target) |t| .{ .target = t, .signature = signature.? } else null;
             unit.relocation = relocation;
             try s.units.put(a, key, unit);
         }
