@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const print = std.debug.print;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -3052,6 +3053,71 @@ const Builder = struct {
     }
 };
 
+const test_empty: Ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty };
+
+test "allocation: every live position has at most one owner per register without ties" {
+    const gpa = testing.allocator;
+    var f = test_empty;
+    defer f.deinit(gpa);
+    const n = 12;
+    try f.live.resize(gpa, n);
+    for (0..n) |i| try f.values.append(gpa, .{ .op = .fallback, .inst = @fromBackingInt(@intCast(i)) });
+    var split: std.bit_set.Dynamic = try .initEmpty(gpa, n);
+    defer split.deinit(gpa);
+    const classes = [_]u8{ want_reg, want_pair, want_float, want_vec };
+    const survives = 0b010_011;
+    for (0..256) |seed| {
+        errdefer print("allocation seed {d}\n", .{seed});
+        var rng: std.Random.DefaultPrng = .init(seed);
+        const rand = rng.random();
+        // With disjoint lifetimes no later value can evict this one.
+        const disjoint = seed % 8 == 0;
+        var wants_reg: [n]u8 = undefined;
+        for (&wants_reg, 0..) |*kind, i| {
+            kind.* = classes[rand.int(u2)];
+            f.live.set(i, .{
+                .def = valuePos(i),
+                .end = valuePos(if (disjoint) i else rand.intRangeAtMost(usize, i, n - 1)),
+                .uses = 1,
+                .weight = if (rand.boolean()) 8 else 1,
+                .crosses = rand.boolean(),
+                .reg = kind.*,
+                .reg2 = no_reg,
+                .hint = @splat(no_reg),
+                .tie = no_tie,
+                .share = no_tie,
+                .fwd = no_tie,
+                .fate = .normal,
+            });
+        }
+        const used = f.allocate(3, 3, survives, &.{}, &split, &.{});
+        // Check a time-by-register grid instead of reproducing linear scan.
+        var occupied: [2 * n + 1]u32 = @splat(0);
+        for (wants_reg, 0..) |kind, i| {
+            const v = f.live.get(i);
+            const allowed: u32 = switch (kind) {
+                want_float => 0b111_000,
+                want_vec => 0b101_000,
+                else => 0b000_111,
+            };
+            const legal = if (v.crosses) allowed & survives else allowed;
+            const need: u32 = if (kind == want_pair) 2 else 1;
+            if (disjoint) try testing.expectEqual(@popCount(legal) >= need, v.reg != no_reg);
+            if (v.reg == no_reg) {
+                try testing.expectEqual(no_reg, v.reg2);
+                continue;
+            }
+            const mask = regBit(v.reg) | regBit(v.reg2);
+            try testing.expectEqual(need, @popCount(mask));
+            try testing.expectEqual(mask, mask & legal & used);
+            for (occupied[v.def .. v.end + 1]) |*at| {
+                try testing.expectEqual(0, at.* & mask);
+                at.* |= mask;
+            }
+        }
+    }
+}
+
 test "blocks follow the structured IR's layout" {
     // fn f(c: bool) void { block { loop { cond_br(c, { br block }, { repeat }) } } ret }
     const gpa = testing.allocator;
@@ -3073,7 +3139,7 @@ test "blocks follow the structured IR's layout" {
     try insts.append(gpa, .{ .tag = .repeat, .data = .{ .repeat = .{ .loop_inst = @fromBackingInt(2) } } });
     try insts.append(gpa, .{ .tag = .ret, .data = .{ .un_op = .void_value } });
     const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 9, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
-    var f: Ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty };
+    var f = test_empty;
     defer f.deinit(gpa);
     try f.build(gpa, &ir);
 
@@ -3109,7 +3175,7 @@ test "an empty body falls through" {
     try insts.append(gpa, .{ .tag = .block, .data = .{ .ty_pl = .{ .ty = .void_type, .payload = 0 } } });
     try insts.append(gpa, .{ .tag = .ret, .data = .{ .un_op = .void_value } });
     const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 1, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
-    var f: Ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty };
+    var f = test_empty;
     defer f.deinit(gpa);
     try f.build(gpa, &ir);
 
@@ -3148,7 +3214,7 @@ test "liveness extends over loops and ignores clobbers on paths that end" {
     try insts.append(gpa, .{ .tag = .trap, .data = .{ .no_op = {} } });
     try insts.append(gpa, .{ .tag = .ret, .data = .{ .un_op = .void_value } });
     const ir: Ir = .{ .instructions = insts.slice(), .extra = &extra, .func = .none, .main_block = 11, .rbrace_line = 0, .rbrace_column = 0, .disable_instrumentation = false, .disable_intrinsics = false, .ret_lens = &.{} };
-    var f: Ssa = .{ .values = .empty, .blocks = .empty, .layout = .empty, .order = .empty, .cold_start = 0, .cold = .empty, .fwd = .empty, .doom = .empty, .unreached = .empty, .covered = .empty, .extra = .empty, .targets = .empty, .loops = .empty, .block_loop = .empty, .no_regs = false, .live = .empty, .slots = .{}, .clobbers = .empty, .pairs = .empty, .candidates = .empty, .var_loads = .empty, .var_undefs = .empty, .var_load_loops = .empty, .fills = .{}, .checked_casts = .empty };
+    var f = test_empty;
     defer f.deinit(gpa);
     try f.build(gpa, &ir);
     try f.live.resize(gpa, ir.instructions.len);

@@ -104,9 +104,6 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addOptions("build_options", options);
     test_mod.addImport(frontend.name, frontend.module);
-    test_mod.addAnonymousImport("docs_wasm", .{ .root_source_file = docs_wasm });
-    test_mod.addAnonymousImport("build_web_wasm", .{ .root_source_file = build_web_wasm });
-    test_mod.addImport("fetch", fetch);
     addMachOInputs(b, test_mod);
     const unit_tests = b.addTest(.{ .root_module = test_mod });
     // CI runs the parts in parallel (.github/ci.yaml, `just test-steps`).
