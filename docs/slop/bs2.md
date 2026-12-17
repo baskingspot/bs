@@ -6,6 +6,8 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 Unsigned comparisons support nested `if` expressions and early returns. Both runtime arms demand callees, but only the selected arm runs. Conditions in `if` and `while` can negate comparisons with `!` and short-circuit with `and` or `or`. For example, `x != 0 and 100 / x > 2` skips the division when `x` is zero. Each loop iteration returns to the first comparison, even when a later block makes the final decision.
 
+A `const` can name a comparison or compound condition. Its aliases read the same value without repeating the initializer's calls. Sema keeps booleans distinct from integers even though the IR stores a comparison result in a byte.
+
 An `if` used as a local initializer or call argument rejoins the two arms. Each arm jumps with one value, zero-extending it to the common width if needed. The merge names the split and the two actual predecessors, so nested expressions can finish in their own join blocks. Only definitions visible at the split and the merged value are available to the continuation. The validator checks this without allocating.
 
 A `while` carries up to 16 unsigned locals. Each assignment sees earlier writes. A runtime `if` can return the current value before the continue expression runs. Otherwise the back edge transfers all final values together so a swap preserves both originals. The interpreter snapshots the values; native code orders the copies and uses ECX to break cycles. The loop condition and the code after the loop both read the header values, including when the condition fails immediately. The interpreter charges one unit of fuel per block and returns `BudgetExceeded` at exhaustion. Native code has no artificial iteration limit.

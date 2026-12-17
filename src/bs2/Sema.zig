@@ -16,6 +16,7 @@ const Program = @import("Program.zig");
 
 const Sema = @This();
 const Operand = union(enum) { literal: u64, value: ir.Ref };
+const Local = union(enum) { integer: Operand, boolean: ir.Ref };
 pub const Dependency = struct { target: Program.Target, signature: Program.Signature };
 const Binding = struct { dependency: Dependency, decl: Files.Decl };
 
@@ -27,7 +28,7 @@ arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 bindings: std.ArrayList(Binding),
 reads: std.ArrayList(Program.Read),
-locals: std.AutoHashMapUnmanaged(Inst.Ref, Operand),
+locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
 variables: std.AutoHashMapUnmanaged(Inst.Ref, ir.Ref),
 location: Location,
 reason: ?Reason,
@@ -70,7 +71,7 @@ pub fn analyze(s: *Sema, name: []const u8) !ir.Function {
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     for (info.params, 0..) |param, index| {
         const ref = try s.add(.{ .width = info.signature.parameters[index], .kind = .{ .parameter = @intCast(index) } });
-        try s.locals.put(s.arena, param.toRef(), .{ .value = ref });
+        try s.locals.put(s.arena, param.toRef(), .{ .integer = .{ .value = ref } });
     }
 
     if (try s.statementsBeforeReturn(statements[0 .. statements.len - 1], info.body, info.signature.result)) return s.finish(info.signature.result);
@@ -134,11 +135,24 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             continue;
         }
         if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const) return unsupported;
-        const initializer = try s.expression(ref, 0, null);
-        try s.locals.put(s.arena, ref, initializer);
+        try s.bindLocal(ref);
     };
     if (count != statements.len or store != null) return unsupported;
     return false;
+}
+
+fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
+    // AstGen reuses the initializer reference for an alias. Its calls
+    // already ran when the original binding was lowered.
+    if (s.locals.contains(ref)) return;
+    const p = &s.file.program;
+    const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => true,
+        .as_node => p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type == .bool_type,
+        else => false,
+    } else ref == .bool_true or ref == .bool_false;
+    const local: Local = if (boolean) .{ .boolean = try s.boolValue(ref, 0) } else .{ .integer = try s.expression(ref, 0, null) };
+    try s.locals.put(s.arena, ref, local);
 }
 
 fn assign(s: *Sema, store: Inst.Bin) !void {
@@ -201,10 +215,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?ir.Widt
     if (edge != .runtime) return error.UnsupportedCondition;
     for (loop.parts) |part| for (part) |inst| {
         switch (p.tag(inst)) {
-            .dbg_var_val => {
-                const ref = p.data(inst).str_op.operand;
-                try s.locals.put(s.arena, ref, try s.expression(ref, 0, null));
-            },
+            .dbg_var_val => try s.bindLocal(p.data(inst).str_op.operand),
             .store_node => try s.assign(p.storeOperands(inst)),
             .ensure_result_used => {
                 const condition = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
@@ -315,9 +326,18 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
 fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (condition == .bool_true or condition == .bool_false) return .{ .known = condition == .bool_true };
+    if (s.locals.get(condition)) |local| {
+        if (local != .boolean) return error.UnsupportedCondition;
+        return s.compare(.neq, local.boolean, try s.coerce(.{ .literal = 0 }, .byte));
+    }
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
+        .as_node => {
+            const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
+            if (cast.dest_type != .bool_type) return error.UnsupportedCondition;
+            return s.branch(cast.operand, depth + 1);
+        },
         .bool_not => {
             const edge = try s.branch(p.data(cmp).un_node.operand, depth + 1);
             if (edge == .known) return .{ .known = !edge.known };
@@ -468,7 +488,7 @@ fn castWidth(s: *const Sema, ref: Inst.Ref, arg_width: ?ir.Width) !ir.Width {
 
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
-    if (s.locals.get(ref)) |local| return local;
+    if (s.locals.get(ref)) |local| return if (local == .integer) local.integer else error.UnsupportedExpression;
     if (ref == .zero or ref == .one) return .{ .literal = @intFromBool(ref == .one) };
     if (ref == .zero_u8 or ref == .one_u8) return .{ .value = try s.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(ref == .one_u8) } }) };
     const p = &s.file.program;

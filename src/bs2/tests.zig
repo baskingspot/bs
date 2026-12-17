@@ -691,13 +691,23 @@ test "loop guards see the updated value and retain parameters across calls" {
     try testing.expectError(error.UnsupportedBody, s.compile("export fn answer() u8 { var n: u8 = 0; while (n < 42) { n += 1; break; } return n; }", "answer"));
 }
 
+test "boolean locals cannot implicitly convert to or from integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedExpression, s.compile("export fn answer() u8 { const b = 1 < 2; return b; }", "answer"));
+    try testing.expectError(error.UnsupportedCondition, s.compile("export fn answer() u8 { const n: u8 = 1; return if (n) 2 else 3; }", "answer"));
+}
+
 test "short-circuit conditions call the right operand only on its live path" {
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
         \\fn check(x: u8) u8 { return 100 / x; }
         \\export fn pick(x: u8) u8 {
-        \\    return if (!(x == 0 or (x < 100 and check(x) > 2))) 7 else 2;
+        \\    const small: bool = x == 0 or (x < 100 and check(x) > 2);
+        \\    const alias = small;
+        \\    if (!small) return 7;
+        \\    return if (alias) 2 else 1;
         \\}
         \\export fn answer() u8 { return pick(0); }
     , "answer");
