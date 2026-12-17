@@ -520,3 +520,73 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     }
     return .{ .bytes = e.bytes.items, .rel32 = rel32 };
 }
+
+test "native scalar copies keep both stack objects and loaded values live across loop calls" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const left: u64 = 0xfedc_ba98_7654_3210;
+    const right: u64 = 0x1234_5678_9abc_def0;
+    const step: u64 = 0xc183_a587_e98b_ad8f;
+    for ([_]ir.Width{ .byte, .word, .dword, .qword }) |width| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        // Each iteration saves the old left field on the right, then adds
+        // the incoming step. Full-width reads expose writes past either field.
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = width, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .alloc = .{ .size = 137, .alignment = 16 } } },
+                .{ .width = .qword, .kind = .{ .alloc = .{ .size = 9, .alignment = 16 } } },
+                .{ .width = .qword, .kind = .{ .constant = left } },
+                .{ .width = .qword, .kind = .{ .constant = right } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 128, .value = 4 } } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 1, .value = 5 } } },
+                .{ .width = .dword, .kind = .{ .constant = 0 } },
+                .{ .width = .dword, .kind = .{ .constant = 1 } },
+                .{ .width = .dword, .kind = .{ .constant = 3 } },
+                .{ .width = .dword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+                .{ .width = width, .kind = .{ .load = .{ .ptr = 2, .offset = 128 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 1, .len = 2 } } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 13 } } },
+                .{ .width = width, .kind = .{ .store = .{ .ptr = 3, .offset = 1, .value = 12 } } },
+                .{ .width = width, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 15, .rhs = 0 } } },
+                .{ .width = width, .kind = .{ .store = .{ .ptr = 2, .offset = 128, .value = 16 } } },
+                .{ .width = .dword, .kind = .{ .binary = .{ .op = .add, .lhs = 11, .rhs = 9 } } },
+                .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 1 } } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = 19 } } },
+                .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 128 } } },
+            },
+            .arguments = &.{ 8, 2, 3, 18 },
+            .blocks = &.{
+                .{ .end = 11, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 1 } } },
+                .{ .end = 12, .exit = .{ .branch = .{ .op = .lt, .lhs = 11, .rhs = 10, .yes = 2, .no = 3 } } },
+                .{ .end = 19, .exit = .{ .repeat = .{ .target = 1, .start = 3, .len = 1 } } },
+                .{ .end = 22, .exit = .{ .ret = 21 } },
+            },
+            .result = .qword,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        try testing.expectEqual(1, code.rel32.len);
+        // Return the low four bits of (caller RSP | left address | right address).
+        const probe = "\x48\x8d\x44\x24\x08" ++ // lea 8(%rsp), %rax
+            "\x48\x09\xf8\x48\x09\xf0" ++ // or %rdi, %rax; or %rsi, %rax
+            "\x83\xe0\x0f\xc3"; // and $15, %eax; ret
+        const page = try std.posix.mmap(null, code.bytes.len + probe.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page[0..code.bytes.len], code.bytes);
+        @memcpy(page[code.bytes.len..], probe);
+        const at = code.rel32[0];
+        std.mem.writeInt(i32, page[at..][0..4], @intCast(code.bytes.len - at - 4), .little);
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn (u64, *[2]u64) callconv(.c) u64 = @ptrCast(page.ptr);
+        var out = [_]u64{ 99, 99 };
+        const mask = width.mask();
+        const result = run(step & mask, &out);
+        try testing.expectEqual(0, out[0]);
+        try testing.expectEqual((right & ~mask) | ((left +% step *% 2) & mask), out[1]);
+        try testing.expectEqual((left & ~mask) | ((left +% step *% 3) & mask), result);
+    }
+}

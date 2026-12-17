@@ -9,13 +9,15 @@ const testing = std.testing;
 
 pub const usage =
     \\Usage: bs2 build-exe <root.zig> [options] [-femit-bin=<path>]
+    \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-femit-bin=<path>]
     \\       bs2 build-exe <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
     \\       bs2 run <root.zig> [options]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
     \\                [-fno-emit-bin | -femit-bin[=<path>]] [--test-no-exec]
     \\       bs2 help | version
     \\Tests run by default. -fno-emit-bin checks only. --test-no-exec builds without running.
-    \\Build and run options: -fentry=<name> (default main), -target <triple> (default native), -O Debug
+    \\Objects contain all exports and default to <root>.o. No entry point is required.
+    \\Executable options: -fentry=<name> (default main), -target <triple> (default native), -O Debug
     \\Currently supports static x86_64-linux Debug executables with an
     \\export fn main() u8 entry point and imports of sibling Zig files.
     \\
@@ -25,6 +27,7 @@ pub const Command = union(enum) {
     help,
     version,
     build_exe: Build,
+    build_obj: Build,
     run: Build,
     @"test": Test,
 };
@@ -67,7 +70,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     }
     const run = std.mem.eql(u8, cmd, "run");
     const is_test = std.mem.eql(u8, cmd, "test");
-    if (!run and !is_test and !std.mem.eql(u8, cmd, "build-exe")) return error.UnknownCommand;
+    const object = std.mem.eql(u8, cmd, "build-obj");
+    if (!run and !is_test and !object and !std.mem.eql(u8, cmd, "build-exe")) return error.UnknownCommand;
 
     var filters: std.ArrayList([]const u8) = .empty;
     var root: ?[]const u8 = null;
@@ -87,7 +91,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         const arg = args[i];
         errdefer invalid_arg.* = arg;
         if (std.mem.eql(u8, arg, "--listen=-")) {
-            if (run or is_test) return error.UnsupportedOption;
+            if (run or is_test or object) return error.UnsupportedOption;
             if (listen) return error.DuplicateOption;
             listen = true;
         } else if (std.meta.stringToEnum(MakerOption, arg)) |key| {
@@ -104,7 +108,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             if (debug) return error.DuplicateOption;
             debug = true;
         } else if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
-            if (is_test) return error.UnsupportedOption;
+            if (is_test or object) return error.UnsupportedOption;
             if (entry != null) return error.DuplicateOption;
             if (!std.zig.isValidId(name)) return error.InvalidEntry;
             entry = name;
@@ -165,7 +169,17 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .target = triple,
         .listen = if (listen) .{ .name = name, .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache" } else null,
     };
+    if (object) return .{ .build_obj = build };
     return if (run) .{ .run = build } else .{ .build_exe = build };
+}
+
+test "build-obj accepts a destination but no executable entry or listener" {
+    const a = testing.allocator;
+    const b = (try parse(a, &.{ "build-obj", "-O", "Debug", "src/math.zig", "-femit-bin=lib.o" })).build_obj;
+    try testing.expectEqualStrings("lib.o", b.output.?);
+    for ([_][]const u8{ "-fentry=start", "--listen=-" }) |arg| {
+        try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-obj", "math.zig", arg }));
+    }
 }
 
 test "listen accepts one Maker root and confines output to its digest directory" {

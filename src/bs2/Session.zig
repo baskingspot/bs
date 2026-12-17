@@ -10,6 +10,7 @@ const Atom = @import("atom").Atom;
 const Rel32 = @import("atom").Rel32;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const elf = @import("elf");
+const elf_relocatable = @import("elf_relocatable");
 const ir = @import("ir");
 const scheduler = @import("scheduler");
 const Location = @import("source").Location;
@@ -63,7 +64,7 @@ const Snapshot = struct {
     pending: std.heap.ArenaAllocator,
     files: Files = .empty,
     units: std.array_hash_map.String(Unit) = .empty,
-    entry: []const u8,
+    entry: ?[]const u8,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
     reused: usize = 0,
@@ -92,9 +93,9 @@ const Snapshot = struct {
                 try queue.put(scratch, symbol.*, .{ .test_root = t });
             }
             s.test_symbols = symbols;
-        } else {
-            const entry = queue.get(s.entry) orelse return error.MissingEntry;
-            const signature = (try entry.function.file.program.function(s.entry)).signature;
+        } else if (s.entry) |name| {
+            const entry = queue.get(name) orelse return error.MissingEntry;
+            const signature = (try entry.function.file.program.function(name)).signature;
             if (signature.count != 0 or signature.result == .boolean) return error.UnsupportedEntry;
         }
         try s.units.ensureTotalCapacity(a, queue.count());
@@ -205,7 +206,8 @@ pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void
 
 /// One synchronous source request at a time. A path is valid until supply
 /// or cancel. The driver can release the bytes as soon as supply returns.
-pub fn request(s: *Session, root: []const u8, entry: []const u8) ![]const u8 {
+/// A null entry requests a relocatable object rooted at all exports.
+pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     if (s.state != .idle) return error.Busy;
     if (s.diagnostic) |d| s.gpa.free(d.file);
     s.diagnostic = null;
@@ -214,7 +216,7 @@ pub fn request(s: *Session, root: []const u8, entry: []const u8) ![]const u8 {
     errdefer s.cancel();
     const d = &s.state.discovering;
     const arena = d.snapshot.arena.allocator();
-    d.snapshot.entry = try arena.dupe(u8, entry);
+    if (entry) |name| d.snapshot.entry = try arena.dupe(u8, name);
     const first = try arena.dupe(u8, root);
     try d.paths.put(arena, first, {});
     return first;
@@ -255,7 +257,7 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
         const root = files.by_path.values()[0];
         d.snapshot.tests = try runner.discover(arena, &root.program.zir, Io.Dir.path.stem(root.path), filters);
     } else if (files.parsed == 0 and s.committed.?.tests == null and std.mem.eql(u8, d.paths.keys()[0], previous.by_path.keys()[0]) and
-        std.mem.eql(u8, d.snapshot.entry, s.committed.?.entry))
+        sameEntry(d.snapshot.entry, s.committed.?.entry))
     {
         d.snapshot.release(previous);
         s.state = .relink;
@@ -267,6 +269,11 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     try s.state.building.prepare(s, scratch.allocator());
     try s.jobs.begin();
     return null;
+}
+
+fn sameEntry(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
 }
 
 pub fn cancel(s: *Session) void {
@@ -344,7 +351,10 @@ pub fn finish(s: *Session) ![]u8 {
             .code = u.state.done,
         };
     }
-    const image = try elf.link(s.gpa, atoms, attempt.entry);
+    const image = if (attempt.entry) |entry|
+        try elf.link(s.gpa, atoms, entry)
+    else
+        try elf_relocatable.link(s.gpa, atoms, &.{});
     if (s.state == .building) {
         if (s.committed) |*prev| prev.release(&attempt.files);
         s.committed = attempt.*;

@@ -351,6 +351,37 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     try testing.expectEqualSlices(u8, original, recovered);
 }
 
+test "object relinks reuse exports and local calls without bypassing executable entry checks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const exports = "export fn a() u8 { return leaf(); } export fn b() u8 { return a(); }";
+    const src = exports ++ "fn leaf() u8 { return 7; }";
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(src));
+    try s.generate();
+    const first = try s.finish();
+    defer gpa.free(first);
+    const Elf = std.elf.Elf64;
+    try testing.expect(std.mem.bytesAsValue(Elf.Ehdr, first[0..@sizeOf(Elf.Ehdr)]).type == .REL);
+    try testing.expectError(error.MissingEntry, s.compile(src, "main"));
+
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(src));
+    try testing.expect(s.state == .relink);
+    const again = try s.finish();
+    defer gpa.free(again);
+    try testing.expectEqualSlices(u8, first, again);
+    try testing.expectEqual(3, s.committed.?.reused);
+
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(exports ++ "fn leaf() u8 { return 8; }"));
+    try s.generate();
+    const edited = try s.finish();
+    defer gpa.free(edited);
+    try testing.expect(!std.mem.eql(u8, first, edited));
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "identical inputs relink without borrowing caller storage or changing the baseline on cancel" {
     var s = Session.init(gpa);
     defer s.deinit();

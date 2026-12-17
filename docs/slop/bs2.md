@@ -4,6 +4,8 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 `zig build bs2` installs `zig-out/bin/bs2`. On x86_64 Linux, try `bs2 run app.zig` or `bs2 build-exe app.zig` with `export fn main() u8 { return 42; }`. The entry returns the process status directly. This slice has no std startup yet.
 
+`bs2 build-obj math.zig` emits a relocatable `math.o` with all exports, their local dependencies and no startup code. Local references use PC32; calls to globals use PLT32. A system-linked C caller checked two exports on 8,192 pairs of 64-bit arguments. The incremental check changes the local body, reuses both exports and verifies that switching back to executable output still requires an entry.
+
 `zig build coverage-bs2` compiles and links each Zig 0.17.1 behavior file as an independent test root. It inventories top-level tests before asking the session to compile. A failed file contributes no linked tests. The baseline was 0 of 122 roots, with 2,258 tests and 11 additional files without top-level tests. Nested imports brought that to 1 root and 1 test. This is a measure of reach, not a count of passing tests. It runs no images and stays out of the edit loop. Separately, `bs2 test upstream/test/behavior/decltest.zig` runs that first root unmodified.
 
 Unsigned operations support `u8`, `u16`, `u32`, `u64` and pointer-sized `usize` on x86_64. A separate generated grid compared 2,899 checks with upstream Zig in Debug. The composition suite checks the high bit across calls, loop transfers, saturation, division, reversal and checked narrowing.

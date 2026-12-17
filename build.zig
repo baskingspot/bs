@@ -139,6 +139,9 @@ pub fn build(b: *std.Build) void {
     elf.addImport("atom", atom);
     bs2.addImport("atom", atom);
     bs2.addImport("elf", elf);
+    const relocatable = domains.add("link/elf_relocatable");
+    relocatable.addImport("atom", atom);
+    bs2.addImport("elf_relocatable", relocatable);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
     inline for (.{ "aggregate", "iteration", "subscript", "error_flow" }) |name| {

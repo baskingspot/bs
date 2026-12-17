@@ -1,7 +1,8 @@
 //! ELF64 little-endian x86_64 Linux relocatables. Reader and all functions
 //! borrow the caller's immutable bytes. One sorted text RELA table, with
 //! global functions in address order in that section. Only E8 rel32 calls
-//! (PLT32 or PC32, addend -4) to undefined globals. No allocation.
+//! (PLT32 or PC32, addend -4) to global functions or undefined globals.
+//! ELF symbols do not describe C signatures. No allocation.
 
 const std = @import("std");
 const elf = std.elf;
@@ -49,10 +50,10 @@ pub const Reader = struct {
         if (bytes.len < @sizeOf(elf.Ident)) return error.InvalidObject;
         const id = mem.bytesAsValue(elf.Ident, bytes[0..@sizeOf(elf.Ident)]);
         if (id.class != .@"64" or id.data != .@"2LSB" or
-            (id.osabi != .NONE and id.osabi != .GNU)) return error.UnsupportedObject;
+            (id.osabi != .NONE and id.osabi != .GNU) or id.abiversion != 0) return error.UnsupportedObject;
         if (bytes.len < @sizeOf(Elf.Ehdr)) return error.InvalidObject;
         const h = mem.bytesAsValue(Elf.Ehdr, bytes[0..@sizeOf(Elf.Ehdr)]);
-        if (h.type != .REL or h.machine != .X86_64) return error.UnsupportedObject;
+        if (h.type != .REL or h.machine != .X86_64 or h.flags.int != 0) return error.UnsupportedObject;
         if (id.version != 1 or h.version != 1 or h.ehsize != @sizeOf(Elf.Ehdr) or
             h.shentsize != @sizeOf(Elf.Shdr) or h.shoff < h.ehsize) return error.InvalidObject;
         if (h.shnum == 0) return error.UnsupportedObject; // Extended numbering.
@@ -121,7 +122,7 @@ pub const Reader = struct {
     }
 
     /// Defined STB_GLOBAL functions in symbol order. Failure ends iteration
-    /// without invalidating earlier slices. Local and weak symbols are skipped.
+    /// without invalidating earlier slices. Weak symbols are skipped.
     pub fn next(r: *Reader) Error!?Function {
         errdefer {
             r.remaining = &.{};
@@ -131,7 +132,11 @@ pub const Reader = struct {
             const sym = r.remaining[0];
             r.remaining = r.remaining[1..];
             if (sym.shndx == elf.SHN_COMMON) return error.UnsupportedObject;
-            if (sym.info.bind != .GLOBAL or sym.info.type != .FUNC or sym.shndx == elf.SHN_UNDEF) continue;
+            if (sym.info.type != .FUNC or sym.shndx == elf.SHN_UNDEF) continue;
+            // Calls to static helpers can be assembled without relocations.
+            // Dropping the helper would leave a stale displacement in the caller.
+            if (sym.info.bind == .LOCAL) return error.UnsupportedObject;
+            if (sym.info.bind != .GLOBAL) continue;
             if (sym.shndx >= elf.SHN_LORESERVE or sym.size == 0) return error.UnsupportedObject;
             if (sym.shndx >= r.sections.len or sym.name >= r.strings.len) return error.InvalidObject;
             const name = mem.sliceTo(r.strings[sym.name..], 0);
@@ -163,8 +168,14 @@ pub const Reader = struct {
             }
             if (rel.info.sym == 0 or rel.info.sym >= r.symbols.len) return error.InvalidObject;
             const target = r.symbols[rel.info.sym];
-            if (target.shndx != elf.SHN_UNDEF or target.info.bind != .GLOBAL or
-                (target.info.type != .FUNC and target.info.type != .NOTYPE)) return error.UnsupportedRelocation;
+            // zig cc emits PLT32 even for calls within the translation unit.
+            // init walks every definition, including forward call targets.
+            if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
+            switch (target.info.type) {
+                .FUNC => {},
+                .NOTYPE => if (target.shndx != elf.SHN_UNDEF) return error.UnsupportedRelocation,
+                else => return error.UnsupportedRelocation,
+            }
             if (target.name >= r.strings.len or r.strings[target.name] == 0) return error.InvalidObject;
             end = rel.offset + 4;
             r.relas = r.relas[1..];
@@ -202,8 +213,8 @@ fn fixture() [560]u8 {
     b[60] = 5;
     @memcpy(b[64..70], "\x90\xc3\xcc\x31\xc0\xc3");
     @memcpy(b[70..80], "\x00one\x00two\x00\x00");
-    // Null, local function, global data, undefined function, two definitions.
-    for ([_]u8{ 2, 0x11, 0x12, 0x12, 0x12 }, 0..) |info, i| {
+    // Null, local section, global data, undefined function, two definitions.
+    for ([_]u8{ 3, 0x11, 0x12, 0x12, 0x12 }, 0..) |info, i| {
         const at = 104 + i * 24;
         b[at] = if (i == 4) 5 else 1;
         b[at + 4] = info;
@@ -265,9 +276,9 @@ test "bad second symbol ends iteration, including a one-byte section overrun" {
 }
 
 test "reject other targets and unsupported code relocations, allow metadata relocations" {
-    for ([_]usize{ 4, 5, 16, 18 }) |i| {
+    for ([_]usize{ 4, 5, 7, 8, 16, 18, 48 }) |i| {
         var b = fixture();
-        b[i] = 3;
+        b[i] = 9;
         try testing.expectError(error.UnsupportedObject, Reader.init(&b));
     }
     var b = fixture();
@@ -326,6 +337,27 @@ test "PLT32 and PC32 displacements borrow undefined FUNC or NOTYPE targets" {
     }
 }
 
+test "zig cc calls a global definition and an external declaration from one function" {
+    var b = callFixture();
+    b[588] = 4;
+    b[156] = 0x10;
+    var r = try Reader.init(&b);
+    _ = try r.next();
+    var caller = (try r.next()).?;
+    try testing.expectEqualDeep(Call{ .target = "one", .offset = 2 }, caller.calls.next().?);
+    try testing.expectEqualDeep(Call{ .target = "ext", .offset = 7 }, caller.calls.next().?);
+    try testing.expectEqual(null, caller.calls.next());
+    b[180] = 0x10; // A defined NOTYPE symbol would not produce a function.
+    try testing.expectError(error.UnsupportedRelocation, Reader.init(&b));
+}
+
+test "reject local helpers even without text relocations" {
+    var b = fixture();
+    b[108] = 2;
+    var r = try Reader.init(&b);
+    try testing.expectError(error.UnsupportedObject, r.next());
+}
+
 test "reject malformed call tables, unsupported targets and unowned patches" {
     for ([_]usize{ 536, 540, 588, 152 }) |i| {
         var b = callFixture();
@@ -335,7 +367,7 @@ test "reject malformed call tables, unsupported targets and unowned patches" {
     for ([_][2]u16{
         .{ 552, 16 }, .{ 528, 47 }, .{ 505, 8 }, // entry size, truncation, compression
         .{ 584, 1 }, .{ 592, 0 }, .{ 564, 0xe9 }, // type, addend, jump
-        .{ 156, 0x22 }, .{ 156, 0x11 }, .{ 588, 4 }, // weak, data, defined
+        .{ 156, 0x22 }, .{ 156, 0x11 }, .{ 156, 2 }, // weak, data, local
         .{ 576, 3 }, .{ 576, 2 }, .{ 600, 5 }, // missing opcode, padding, duplicate
         .{ 216, 10 }, .{ 600, 16 }, .{ 607, 255 }, // overrun, orphan, huge offset
     }) |change| {

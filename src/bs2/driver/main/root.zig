@@ -42,7 +42,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             try Io.File.stdout().writeStreamingAll(io, if (command == .help) cli.usage else toolchain.version ++ "\n");
             return 0;
         },
-        .build_exe, .run => |b| .{ b.root, b.target, command == .run },
+        .build_exe, .build_obj, .run => |b| .{ b.root, b.target, command == .run },
         .@"test" => |t| .{ t.root, t.target, t.emit != .none and !t.no_exec },
     };
     const platform = try target.resolve(triple, &builtin.target);
@@ -75,6 +75,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
 
     const output: ?[]const u8 = switch (command) {
         .build_exe => |b| b.output orelse Dir.path.stem(root),
+        .build_obj => |b| b.output orelse try init.arena.allocator().print("{s}.o", .{Dir.path.stem(root)}),
         .@"test" => |t| if (t.emit == .path) t.emit.path else null,
         else => null,
     };
@@ -85,7 +86,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         break :blk try init.arena.allocator().print(".zig-cache/bs2/run/{x}", .{&nonce});
     };
     if (std.mem.endsWith(u8, path, ".zig")) return error.InvalidOutput;
-    try publish(io, path, image, if (output == null) .temporary else .explicit);
+    try publish(io, path, image, if (output == null) .temporary else if (command == .build_obj) .object else .explicit);
     defer if (output == null) cwd.deleteFile(io, path) catch |err| std.log.warn("cannot remove {s}: {t}", .{ path, err });
     if (!run) return 0;
     if (command == .@"test") {
@@ -113,8 +114,12 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     };
 }
 
-fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, cache }) !void {
-    var file = try Dir.cwd().createFileAtomic(io, path, .{ .permissions = .executable_file, .replace = mode != .temporary, .make_path = mode != .explicit });
+fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, object, cache }) !void {
+    var file = try Dir.cwd().createFileAtomic(io, path, .{
+        .permissions = if (mode == .object) .default_file else .executable_file,
+        .replace = mode != .temporary,
+        .make_path = mode == .temporary or mode == .cache,
+    });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, image);
     if (mode == .temporary) try file.link(io) else try file.replace(io);
@@ -139,6 +144,7 @@ const Revision = struct {
         const basename = Dir.path.basename(r.root);
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| try session.requestTests(basename, t.filters),
+            .build_obj => try session.request(basename, null),
             .build_exe, .run => |b| try session.request(basename, b.entry),
             else => unreachable,
         };
