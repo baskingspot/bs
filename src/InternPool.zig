@@ -819,6 +819,7 @@ fn List(comptime T: type) type {
             if (len + n <= l.cap) return;
             const new_cap = @max(16, l.cap * 2, len + n);
             const new = try gpa.alloc(T, new_cap);
+            errdefer gpa.free(new);
             @memcpy(new[0..len], l.ptr.raw[0..len]);
             if (l.cap != 0) try l.retired.append(gpa, l.ptr.raw[0..l.cap]);
             l.ptr.store(new.ptr, .release);
@@ -954,11 +955,16 @@ const StringAdapter = struct {
 pub fn init(gpa: Allocator, io: Io, thread_count: u32) !InternPool {
     const n = std.math.ceilPowerOfTwo(u32, @max(thread_count, 1)) catch unreachable;
     const tid_width: u5 = @intCast(std.math.log2_int(u32, n));
+    const locals = try gpa.alloc(Local, n);
+    const shards = gpa.alloc(Shard, n) catch |err| {
+        gpa.free(locals);
+        return err;
+    };
     var ip: InternPool = .{
         .gpa = gpa,
         .io = io,
-        .locals = try gpa.alloc(Local, n),
-        .shards = try gpa.alloc(Shard, n),
+        .locals = locals,
+        .shards = shards,
         .tid_width = tid_width,
         .tid_shift = 31 - tid_width,
         .local_mask = (@as(u32, 1) << (31 - tid_width)) - 1,
@@ -2530,6 +2536,16 @@ const static_keys = blk: {
 
 comptime {
     assert(static_keys.len == static_len);
+}
+
+test "pool initialization releases partial state at every allocation failure" {
+    const Scenario = struct {
+        fn run(gpa: Allocator) !void {
+            var ip = try InternPool.init(gpa, testing.io, 1);
+            ip.deinit();
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Scenario.run, .{});
 }
 
 test "static items match their indices and deduplicate" {
