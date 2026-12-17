@@ -16,6 +16,8 @@ pub const Reason = union(enum) {
     bounds: struct { left: u64, right: u64, strict: bool },
     loop_limit: u8,
     narrowing: struct { from: u16, to: u16, from_signed: bool = false, to_signed: bool = false },
+    expected_bool: ?Integer,
+    found_bool: Integer,
     argument_count: struct { expected: u8, found: u8 },
     lookup: struct { err: LookupError, name: []const u8 },
     syntax: []const u8,
@@ -24,6 +26,8 @@ pub const Reason = union(enum) {
     constant_type_mismatch,
     constant_depth,
     unsupported_test,
+
+    pub const Integer = struct { bits: u16, signed: bool };
 };
 
 /// The caller keeps the file path, source name and frontend message alive through write.
@@ -48,7 +52,7 @@ pub const Diagnostic = struct {
 
     pub fn writeMessage(d: Diagnostic, w: *Io.Writer) !void {
         switch (d.reason) {
-            .out_of_range => |r| try w.print("value {d} does not fit in {s}{d}\n", .{ r.value, if (r.signed) "i" else "u", r.bits }),
+            .out_of_range => |r| try w.print("type '{s}{d}' cannot represent integer value '{d}'\n", .{ if (r.signed) "i" else "u", r.bits, r.value }),
             .overflow => |r| try w.print("overflow of integer type '{s}{d}'\n", .{ if (r.signed) "i" else "u", r.bits }),
             .untyped_bit_not => try w.writeAll("bitwise not operation on type 'comptime_int'\n"),
             .expected_fixed_integer => try w.writeAll("expected integer or vector, found 'comptime_int'\n"),
@@ -56,7 +60,12 @@ pub const Diagnostic = struct {
             .empty_index => try w.writeAll("cannot index into empty array\n"),
             .bounds => |r| try w.print("{s} {d} {s} {d}\n", .{ if (r.strict) "index" else "slice bound", r.left, if (r.strict) "outside array of length" else "exceeds limit", r.right }),
             .loop_limit => |limit| try w.print("bs2 supports updating at most {d} distinct variables per loop\n", .{limit}),
-            .narrowing => |r| try w.print("{s}{d} cannot represent all values of {s}{d}\n", .{ if (r.to_signed) "i" else "u", r.to, if (r.from_signed) "i" else "u", r.from }),
+            .narrowing => |r| try w.print("expected type '{s}{d}', found '{s}{d}'\n", .{ if (r.to_signed) "i" else "u", r.to, if (r.from_signed) "i" else "u", r.from }),
+            .expected_bool => |ty| if (ty) |t|
+                try w.print("expected type 'bool', found '{s}{d}'\n", .{ if (t.signed) "i" else "u", t.bits })
+            else
+                try w.writeAll("expected type 'bool', found 'comptime_int'\n"),
+            .found_bool => |t| try w.print("expected type '{s}{d}', found 'bool'\n", .{ if (t.signed) "i" else "u", t.bits }),
             .argument_count => |n| try w.print("expected {d} argument{s}, found {d}\n", .{ n.expected, if (n.expected == 1) "" else "s", n.found }),
             .lookup => |r| switch (r.err) {
                 error.PrivateFunction => try w.print("'{s}' is not marked 'pub'\n", .{r.name}),
@@ -78,8 +87,8 @@ pub const Diagnostic = struct {
 
 test "reasons preserve unsigned values, widths and one-based byte locations" {
     const cases = [_]struct { Reason, []const u8 }{
-        .{ .{ .out_of_range = .{ .value = std.math.maxInt(u64), .bits = 32 } }, "value 18446744073709551615 does not fit in u32" },
-        .{ .{ .narrowing = .{ .from = 32, .to = 8 } }, "u8 cannot represent all values of u32" },
+        .{ .{ .out_of_range = .{ .value = std.math.maxInt(u64), .bits = 32 } }, "type 'u32' cannot represent integer value '18446744073709551615'" },
+        .{ .{ .narrowing = .{ .from = 32, .to = 8 } }, "expected type 'u8', found 'u32'" },
         .{ .{ .syntax = "expected expression" }, "expected expression" },
         .{ .{ .loop_limit = 16 }, "bs2 supports updating at most 16 distinct variables per loop" },
         .{ .{ .lowering = "unused local variable" }, "unused local variable" },

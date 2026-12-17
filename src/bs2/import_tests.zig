@@ -4,6 +4,124 @@ const gpa = testing.allocator;
 
 const Session = @import("Session.zig");
 
+test "failed conversions belong to the innermost operand in the current imported source" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn answer() u8 { return lib.run(); }
+    };
+    const prefix =
+        \\fn take(a: bool, b: u8) u8 { return if (a) b else 0; }
+        \\pub fn run() u8 {
+        \\    const S = struct { fn inner(x: u16) u8 {
+        \\        return
+    ++ " ";
+    const suffix = "; } }; return S.inner(1); }\nconst flag = true;";
+    const good: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "@intCast(x)" ++ suffix };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const initial = try s.compileFiles(&.{ root, good }, "answer");
+    defer gpa.free(initial);
+    for ([_]struct { [:0]const u8, anyerror, []const u8, u32, []const u8 }{
+        .{ "x", error.NarrowingReturn, "x", 16, "expected type 'u8', found 'u16'" },
+        .{ "if (x == 0) 1 else 256", error.OutOfRange, "256", 35, "type 'u8' cannot represent integer value '256'" },
+        .{ "take(true, take(x == 0, -1))", error.ArgumentOutOfRange, "-1", 40, "type 'u8' cannot represent integer value '-1'" },
+        .{ "take(true, x)", error.NarrowingReturn, "x", 27, "expected type 'u8', found 'u16'" },
+        .{ "take(x, 0)", error.UnsupportedCondition, "x", 21, "expected type 'bool', found 'u16'" },
+        .{ "take(42, @intCast(x))", error.UnsupportedCondition, "42", 21, "expected type 'bool', found 'comptime_int'" },
+        .{ "take(x == 0, true)", error.UnsupportedExpression, "true", 29, "expected type 'u8', found 'bool'" },
+        .{ "take(x == 0, flag)", error.TypeMismatch, "flag", 29, "expected type 'u8', found 'bool'" },
+    }) |case| {
+        const source = try gpa.printSentinel("{s}{s}{s}", .{ prefix, case[0], suffix }, 0);
+        {
+            defer gpa.free(source);
+            try testing.expectError(case[1], s.beginFiles(&.{ root, .{ .path = "lib.zig", .bytes = source } }, "answer"));
+        }
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        var buf: [128]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try d.write(&w);
+        try testing.expectFmt(w.buffered(), "lib.zig:4:{d}: error: {s}\n", .{ case[3], case[4] });
+        w = std.Io.Writer.fixed(&buf);
+        try d.writeMessage(&w);
+        try testing.expectFmt(w.buffered(), "{s}\n", .{case[4]});
+        const start = prefix.len + case[3] - 16;
+        try testing.expectEqual(start, d.span.start);
+        try testing.expectEqual(start, d.span.main);
+        try testing.expectEqual(start + case[2].len, d.span.end);
+    }
+    const restored = try s.compileFiles(&.{ root, good }, "answer");
+    defer gpa.free(restored);
+    try testing.expectEqual(null, s.diagnostic);
+    try testing.expectEqualSlices(u8, initial, restored);
+}
+
+test "a member initializer owns its range error, the caller owns a rejected call result" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn take(ok: bool) u8 { return if (ok) 1 else 0; }
+        \\export fn answer() u8 { return take(lib.flag()); }
+    };
+    const prefix = "const C = struct { const n: i8 = ";
+    const suffix = "; };\npub fn flag() bool { return C.n == 0; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const good: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "-128" ++ suffix };
+    gpa.free(try s.compileFiles(&.{ root, good }, "answer"));
+    try testing.expectError(error.OutOfRange, s.beginFiles(&.{ root, .{ .path = "lib.zig", .bytes = prefix ++ "-129" ++ suffix } }, "answer"));
+    const member = s.diagnostic.?;
+    try testing.expectEqualStrings("lib.zig", member.file);
+    try testing.expectEqual(prefix.len, member.span.start);
+    try testing.expectEqual(prefix.len, member.span.main);
+    try testing.expectEqual(prefix.len + 4, member.span.end);
+    try testing.expectEqual(-129, member.reason.out_of_range.value);
+    try testing.expectError(error.UnsupportedCondition, s.beginFiles(&.{ root, .{ .path = "lib.zig", .bytes = "pub fn flag() i8 { return 0; }" } }, "answer"));
+    const call = s.diagnostic.?;
+    try testing.expectEqualStrings("root.zig", call.file);
+    try testing.expectEqualStrings("lib.flag()", root.bytes[call.span.start..call.span.end]);
+    try testing.expectEqual(call.span.start + "lib.flag".len, call.span.main);
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try call.write(&w);
+    try testing.expectEqualStrings("root.zig:3:45: error: expected type 'bool', found 'i8'\n", w.buffered());
+}
+
+test "failed scalar edits point to the leaf, typed alias or argument that rejected the value" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn take(n: u8) u8 { return n; }
+        \\export fn main() u8 { return take(lib.value); }
+    };
+    const typed: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\const leaf = @import("leaf.zig");
+        \\pub const value: u8 = leaf.n;
+    };
+    const plain: Session.Source = .{ .path = "lib.zig", .bytes = "pub const value = @import(\"leaf.zig\").n;" };
+    const good: Session.Source = .{ .path = "leaf.zig", .bytes = "pub const n = 255;" };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    gpa.free(try s.compileFiles(&.{ root, typed, good }, "main"));
+    for ([_]struct { Session.Source, [:0]const u8, anyerror, usize, []const u8, []const u8 }{
+        .{ typed, "\npub const n: i8 = -129;", error.ArgumentOutOfRange, 2, "-129", "leaf.zig:2:19: error: type 'i8' cannot represent integer value '-129'\n" },
+        .{ typed, "pub const n = 300;", error.ArgumentOutOfRange, 1, "leaf.n", "lib.zig:2:27: error: type 'u8' cannot represent integer value '300'\n" },
+        .{ typed, "pub const n = true;", error.TypeMismatch, 1, "leaf.n", "lib.zig:2:27: error: expected type 'u8', found 'bool'\n" },
+        .{ plain, "pub const n = true;", error.TypeMismatch, 0, "lib.value", "root.zig:3:38: error: expected type 'u8', found 'bool'\n" },
+    }) |case| {
+        const files = [_]Session.Source{ root, case[0], .{ .path = good.path, .bytes = case[1] } };
+        try testing.expectError(case[2], s.beginFiles(&files, "main"));
+        const d = s.diagnostic.?;
+        const owner = files[case[3]];
+        try testing.expectEqualStrings(owner.path, d.file);
+        try testing.expectEqualStrings(case[4], owner.bytes[d.span.start..d.span.end]);
+        try testing.expectEqual(d.span.start + (std.mem.findScalar(u8, case[4], '.') orelse 0), d.span.main);
+        var buf: [128]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try d.write(&w);
+        try testing.expectEqualStrings(case[5], w.buffered());
+    }
+    gpa.free(try s.compileFiles(&.{ root, typed, good }, "main"));
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "a redirected alias diagnoses the failing segment after library demand and rollback" {
     const root =
         \\const lib = @import("std");

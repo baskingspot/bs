@@ -81,7 +81,8 @@ variables: std.AutoHashMapUnmanaged(Inst.Ref, Typed),
 location: Location,
 reason: ?Reason,
 baseline: Ast.Node.Index = undefined,
-lookup: ?Diagnostic = null,
+diagnostic: ?Diagnostic = null,
+rejected: ?struct { ref: Inst.Ref, value: Local } = null,
 
 pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.Decl) Sema {
     return .{ .arena = arena, .symbols = symbols, .caller = caller, .files = files, .file = caller.file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .variables = .empty, .location = undefined, .reason = null };
@@ -403,6 +404,7 @@ fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, reached: *
     const node = if (p.tree.fullVarDecl(bound.decl.src_node)) |v| v.ast.init_node.unwrap() orelse bound.decl.src_node else bound.decl.src_node;
     errdefer if (s.error_file == null) {
         s.error_file = bound.file;
+        s.conversionFailure(bound.file, node);
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
     };
     const init_value = try p.scalarInit(bound.decl);
@@ -420,10 +422,16 @@ fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, reached: *
     };
     const ty = init_value.ty;
     if (value == .boolean) {
-        if (ty != null and ty.? != .boolean) return error.TypeMismatch;
+        if (ty != null and ty.? != .boolean) {
+            s.reason = .{ .found_bool = diagnosticInt(ty.?.integer) };
+            return error.TypeMismatch;
+        }
         return .{ .boolean = value.boolean != init_value.negated };
     }
-    if (init_value.negated or (ty != null and ty.? == .boolean)) return error.TypeMismatch;
+    if (init_value.negated or (ty != null and ty.? == .boolean)) {
+        s.reason = .{ .expected_bool = if (value.integer.ty) |t| diagnosticInt(t) else null };
+        return error.TypeMismatch;
+    }
     if (ty == null) return value;
     _ = try s.constant(value.integer.number, ty.?.integer);
     return .{ .integer = .{ .number = value.integer.number, .ty = ty.?.integer } };
@@ -652,7 +660,9 @@ fn lowerIf(s: *Sema, inst: Inst.Index, result: Program.Result) !bool {
         try s.endTrap();
     } else if (result == .scalar) {
         if (p.tag(last) != .ret_node) return error.UnsupportedBody;
-        try s.returnExpr(p.data(last).un_node.operand, result.scalar, 0);
+        const ret = p.data(last).un_node;
+        const node = ret.src_node.toAbsolute(s.baseline);
+        try s.returnExpr(ret.operand, result.scalar, p.tree.nodeData(node).opt_node.unwrap() orelse node, 0);
     } else {
         try s.voidReturn(last, result);
     }
@@ -801,7 +811,7 @@ fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
             const operand = p.tree.nodeData(tail.?).opt_node.unwrap() orelse return error.UnsupportedBody;
             if (p.tag(last) != .ret_node) return error.UnsupportedBody;
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(operand))).?;
-            try s.returnExpr(p.data(last).un_node.operand, result.scalar, 0);
+            try s.returnExpr(p.data(last).un_node.operand, result.scalar, operand, 0);
         } else try s.voidReturn(last, result);
     }
     return explicit;
@@ -842,22 +852,26 @@ fn commonType(lhs: Operand, rhs: Operand) !?Int {
     return error.UnsupportedMixedSign;
 }
 
-fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Scalar, depth: u32) anyerror!void {
+fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Scalar, node: Ast.Node.Index, depth: u32) anyerror!void {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     if (ref.toIndex()) |i| {
         if (p.tag(i) == .block and !s.locals.contains(ref)) {
             const cond = try p.conditional(i);
+            const arms = p.tree.fullIf(node);
+            const yes_node = if (arms) |a| a.ast.then_expr else node;
+            const no_node = if (arms) |a| a.ast.else_expr.unwrap() orelse node else node;
             switch (try s.branch(cond.condition, depth)) {
-                .known => |yes| return s.returnExpr(try p.result(if (yes) cond.yes else cond.no), result, depth + 1),
+                .known => |yes| return s.returnExpr(try p.result(if (yes) cond.yes else cond.no), result, if (yes) yes_node else no_node, depth + 1),
                 .runtime => |index| {
-                    try s.returnExpr(try p.result(cond.yes), result, depth + 1);
+                    try s.returnExpr(try p.result(cond.yes), result, yes_node, depth + 1);
                     try s.beginElse(index);
-                    return s.returnExpr(try p.result(cond.no), result, depth + 1);
+                    return s.returnExpr(try p.result(cond.no), result, no_node, depth + 1);
                 },
             }
         }
     }
+    errdefer s.conversionFailure(s.file, node);
     try s.endReturn(if (result == .boolean) try s.boolValue(ref, depth) else try s.coerce(try s.expression(ref, depth, null), result.integer));
 }
 
@@ -873,7 +887,9 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
         .call, .field_call, .elem_ptr_load, .block => {
             const local = try s.infer(condition, depth, null);
-            return if (local == .boolean) local.boolean else error.UnsupportedCondition;
+            if (local == .boolean) return local.boolean;
+            s.rejected = .{ .ref = condition, .value = local };
+            return error.UnsupportedCondition;
         },
         else => {},
     };
@@ -899,6 +915,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
         .decl_val, .field_ptr_load => {
             const local = try s.rootLocal(cmp);
             if (local != .boolean) {
+                s.rejected = .{ .ref = condition, .value = local };
                 s.reason = .constant_type_mismatch;
                 return error.TypeMismatch;
             }
@@ -1135,6 +1152,26 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     return Local.typed(call.ty.scalar, call.value);
 }
 
+// An inner call or a constant initializer takes precedence over its use.
+fn conversionFailure(s: *Sema, file: *const Files.File, node: Ast.Node.Index) void {
+    if (s.diagnostic != null) return;
+    const reason = s.reason orelse return;
+    switch (reason) {
+        .out_of_range, .narrowing, .expected_bool, .found_bool => {},
+        else => return,
+    }
+    s.report(file, file.program.tree.nodeToSpan(node), reason);
+}
+
+fn report(s: *Sema, file: *const Files.File, span: Ast.Span, reason: Reason) void {
+    s.diagnostic = .{
+        .file = file.path,
+        .location = file.program.lines.location(span.main).?,
+        .span = .{ .start = span.start, .main = span.main, .end = span.end },
+        .reason = reason,
+    };
+}
+
 fn pathFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: ?Ast.Node.Index, origin: Files.Origin) LookupError {
     if (origin.alias) |alias| {
         const owner = &alias.file.program;
@@ -1161,13 +1198,7 @@ fn lookupFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: Ast.
         skip -= 1;
     }
     const token = if (tree.nodeTag(node) == .field_access) tree.nodeData(node).node_and_token[1] else tree.nodeMainToken(node);
-    const span = tree.tokenToSpan(token);
-    s.lookup = .{
-        .file = file.path,
-        .location = p.lines.location(span.main).?,
-        .span = .{ .start = span.start, .main = span.main, .end = span.end },
-        .reason = .{ .lookup = .{ .err = err, .name = tree.tokenSlice(token) } },
-    };
+    s.report(file, tree.tokenToSpan(token), .{ .lookup = .{ .err = err, .name = tree.tokenSlice(token) } });
     return err;
 }
 
@@ -1244,6 +1275,12 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
             const scalar = ty.elem.scalar;
             if (scalar == .integer and scalar.integer.signedness() == .signed) signed.set(slots);
             inputs[slots] = s.scalarValue(scalar, arg, depth + 1) catch |err| {
+                if (err == error.UnsupportedCondition or err == error.UnsupportedExpression or err == error.TypeMismatch) {
+                    if (s.argumentMismatch(scalar, arg)) |reason| s.reason = reason;
+                }
+                var call_buf: [1]Ast.Node.Index = undefined;
+                const call = p.tree.fullCall(&call_buf, d.pl_node.src_node.toAbsolute(s.baseline)).?;
+                s.conversionFailure(s.file, call.ast.params[index - skip]);
                 if (err == error.OutOfRange) return error.ArgumentOutOfRange;
                 return err;
             };
@@ -1270,6 +1307,43 @@ fn sliceArgument(s: *Sema, arg: Inst.Ref, depth: u32) !Sequence {
     const value = try s.localAt(base, depth) orelse return error.TypeMismatch;
     if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
     return value.sequence;
+}
+
+fn diagnosticInt(ty: Int) Reason.Integer {
+    return .{ .bits = ty.bits(), .signed = ty.signedness() == .signed };
+}
+
+// Diagnose only known mismatches. Never evaluate an argument again to
+// discover its type, or turn unsupported syntax into a conversion error.
+fn argumentMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Reason {
+    const p = &s.file.program;
+    const local = if (s.rejected) |r| (if (r.ref == ref) r.value else return null) else s.locals.get(ref);
+    const found: Program.Scalar = if (local) |value| switch (value) {
+        .boolean => .boolean,
+        .integer => |n| if (n == .value) .{ .integer = n.value.ty } else return .{ .expected_bool = null },
+        else => return null,
+    } else if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => .boolean,
+        .as_node => blk: {
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            break :blk if (cast.dest_type == .bool_type) .boolean else .{ .integer = Program.intType(cast.dest_type) catch return null };
+        },
+        .load => .{ .integer = (s.variables.get(p.data(i).un_node.operand) orelse return null).ty },
+        .int, .negate => {
+            _ = p.integer(ref) catch return null;
+            return if (expected == .boolean) .{ .expected_bool = null } else null;
+        },
+        else => return null,
+    } else switch (ref) {
+        .bool_true, .bool_false => .boolean,
+        .zero, .one, .negative_one => return if (expected == .boolean) .{ .expected_bool = null } else null,
+        .zero_u8, .one_u8 => .{ .integer = byte },
+        .zero_usize, .one_usize => .{ .integer = usize_type },
+        else => return null,
+    };
+    if (expected == .boolean and found == .integer) return .{ .expected_bool = diagnosticInt(found.integer) };
+    if (expected == .integer and found == .boolean) return .{ .found_bool = diagnosticInt(expected.integer) };
+    return null;
 }
 
 fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
@@ -1375,6 +1449,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         .decl_val, .field_ptr_load => {
             const local = if (p.tag(i) == .decl_val) try s.rootLocal(i) else try s.fieldLocal(i, depth);
             if (local != .integer) {
+                s.rejected = .{ .ref = ref, .value = local };
                 s.reason = .constant_type_mismatch;
                 return error.TypeMismatch;
             }
@@ -1389,7 +1464,9 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         },
         .call, .field_call, .elem_ptr_load => {
             const local = if (p.tag(i) == .elem_ptr_load) try s.lowerSubscript(i, depth) else try s.lowerCall(i, depth);
-            return if (local == .integer) local.integer else error.UnsupportedExpression;
+            if (local == .integer) return local.integer;
+            s.rejected = .{ .ref = ref, .value = local };
+            return error.UnsupportedExpression;
         },
         .min, .max => |tag| {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;

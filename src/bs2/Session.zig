@@ -195,7 +195,7 @@ const Snapshot = struct {
                         return s.files.missing.?;
                     }
                     if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
-                    if (sema.lookup) |d| {
+                    if (sema.diagnostic) |d| {
                         try session.saveDiagnostic(d);
                     } else if (sema.reason) |reason| {
                         try session.saveDiagnostic(.{ .file = (sema.error_file orelse file).path, .location = sema.location, .reason = reason });
