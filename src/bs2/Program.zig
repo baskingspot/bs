@@ -1,5 +1,5 @@
 //! One immutable source file. Only reached function bodies are analyzed. This slice
-//! supports unsigned functions with up to one argument and namespaces of integer constants.
+//! supports unsigned functions with register arguments and namespaces of integer constants.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -110,23 +110,27 @@ pub fn width(ref: Inst.Ref) !ir.Width {
     };
 }
 
-pub const Signature = struct { parameter: ?ir.Width, result: ir.Width };
+pub const Signature = struct {
+    parameters: [ir.max_arguments]ir.Width,
+    count: u8,
+    result: ir.Width,
+};
 
-pub fn function(p: *const Program, name: []const u8) !struct { signature: Signature, body: []const Inst.Index } {
+pub fn function(p: *const Program, name: []const u8) !struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index } {
     const decl = p.decls.get(name) orelse return error.UnknownFunction;
     if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
     const i = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
     if (p.tag(i) != .func) return error.UnsupportedSignature;
     const info = p.zir.getFnInfo(i);
-    if (info.total_params_len > 1) return error.UnsupportedSignature;
-    var parameter: ?ir.Width = null;
-    if (info.total_params_len == 1) {
-        const param = info.param_body[0];
+    if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
+    const params = info.param_body[0..info.total_params_len];
+    var sig: Signature = .{ .parameters = @splat(.byte), .count = @intCast(info.total_params_len), .result = try width(info.ret_ty_ref) };
+    for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
-        parameter = try width(try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)));
+        sig.parameters[index] = try width(try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)));
     }
-    return .{ .body = info.body, .signature = .{ .parameter = parameter, .result = try width(info.ret_ty_ref) } };
+    return .{ .body = info.body, .params = params, .signature = sig };
 }
 
 pub fn member(p: *const Program, owner: []const u8, name: []const u8) !?Inst.Declaration.Unwrapped {
@@ -229,11 +233,12 @@ pub fn condition(p: *const Program, arena: Allocator, ref: Inst.Ref, reads: *std
     return present;
 }
 
-pub fn argument(p: *const Program, start: usize, count: u32) !?Inst.Ref {
-    if (count == 0) return null;
-    if (count != 1) return error.UnsupportedSignature;
-    // The sole argument body follows its end offset, relative to start.
-    const body = p.zir.bodySlice(start + 1, p.zir.extra[start] - 1);
-    const ref = try p.result(body);
-    return ref;
+pub fn arguments(p: *const Program, start: usize, count: u32, buf: *[ir.max_arguments]Inst.Ref) ![]const Inst.Ref {
+    if (count > buf.len) return error.UnsupportedSignature;
+    var offset = count;
+    for (p.zir.extra[start..][0..count], 0..) |end, i| {
+        buf[i] = try p.result(p.zir.bodySlice(start + offset, end - offset));
+        offset = end;
+    }
+    return buf[0..count];
 }

@@ -10,7 +10,8 @@ pub const Code = struct {
 };
 
 // Calls, arithmetic and widening replace EAX. Constants can be rematerialized
-// and the incoming parameter stays in EDI until the first call.
+// and incoming parameters stay in their registers until the first call,
+// except EDX and ECX which multiplication and comparisons can overwrite.
 const Frame = struct {
     values: []const ir.Value,
     slots: []i32,
@@ -28,7 +29,7 @@ const Frame = struct {
     fn use(f: *Frame, ref: ir.Ref, arg: bool) !void {
         switch (f.values[ref].kind) {
             .constant => return,
-            .parameter => if (f.calls == 0) return,
+            .parameter => |index| if (!arg and f.calls == 0 and index != 2 and index != 3) return,
             else => if (!arg and f.eax == ref) return,
         }
         try f.reserve(ref);
@@ -44,8 +45,8 @@ const Frame = struct {
             for (f.values[start..block.end], start..) |v, i| {
                 switch (v.kind) {
                     .constant, .parameter => continue,
-                    .call => |arg| {
-                        if (arg) |ref| try f.use(ref, true);
+                    .call => |args| {
+                        for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.calls += 1;
                     },
                     .binary => |b| {
@@ -130,7 +131,7 @@ const Emitter = struct {
                 .word => .{ .mov_ax = @intCast(n) },
                 .dword => .{ .mov_eax = n },
             }),
-            .parameter => try e.put(.mov_eax_edi),
+            .parameter => |index| try e.put(.{ .mov_eax_arg = index }),
             else => {}, // Still in EAX.
         }
     }
@@ -185,11 +186,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     try e.put(.mov_rbp_rsp);
     if (e.frame.size != 0) {
         try e.put(.{ .sub_rsp = e.frame.size });
-        // EDI may already be clobbered by the time .parameter appears.
+        // Save incoming arguments before any register shuffles or arithmetic.
         for (input.values, e.frame.slots) |v, slot| {
             if (slot == 0) continue;
             switch (v.kind) {
-                .parameter => try e.put(.mov_eax_edi),
+                .parameter => |index| try e.put(.{ .mov_eax_arg = index }),
                 .constant => |n| try e.put(.{ .mov_eax = n }),
                 else => continue,
             }
@@ -208,11 +209,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             const slot = e.frame.slots[i];
             switch (v.kind) {
                 .parameter, .constant => continue,
-                .call => |arg| {
-                    if (arg) |ref| switch (input.values[ref].kind) {
-                        .constant => |n| try e.put(.{ .mov_edi = n }),
-                        else => if (e.frame.slots[ref] != 0) try e.put(.{ .load_edi_rbp = e.frame.slots[ref] }),
-                    };
+                .call => |args| {
+                    for (input.arguments[args.start..][0..args.len], 0..) |ref, arg| {
+                        const reg: u8 = @intCast(arg);
+                        switch (input.values[ref].kind) {
+                            .constant => |n| try e.put(.{ .mov_arg = .{ .index = reg, .value = n } }),
+                            else => try e.put(.{ .load_arg_rbp = .{ .index = reg, .displacement = e.frame.slots[ref] } }),
+                        }
+                    }
                     try e.put(.{ .call_rel32 = 0 });
                     rel32[calls] = e.bytes.items.len - 4;
                     calls += 1;

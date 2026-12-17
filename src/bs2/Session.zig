@@ -94,7 +94,7 @@ const Snapshot = struct {
             s.test_symbols = symbols;
         } else {
             const entry = queue.get(s.entry) orelse return error.MissingEntry;
-            if ((try entry.function.file.program.function(s.entry)).signature.parameter != null) return error.UnsupportedEntry;
+            if ((try entry.function.file.program.function(s.entry)).signature.count != 0) return error.UnsupportedEntry;
         }
         try s.units.ensureTotalCapacity(a, queue.count());
         var i: usize = 0;
@@ -132,8 +132,7 @@ const Snapshot = struct {
                     };
                     return err;
                 };
-                input.values = try s.pending.allocator().dupe(ir.Value, input.values);
-                input.blocks = try s.pending.allocator().dupe(ir.Block, input.blocks);
+                input.* = try copyInput(s.pending.allocator(), input.*);
                 state = .{ .ready = input };
                 line = sema.location.line;
             }
@@ -284,15 +283,21 @@ pub fn cancel(s: *Session) void {
     s.state = .idle;
 }
 
+fn copyInput(arena: Allocator, input: ir.Function) !ir.Function {
+    return .{
+        .values = try arena.dupe(ir.Value, input.values),
+        .arguments = try arena.dupe(ir.Ref, input.arguments),
+        .blocks = try arena.dupe(ir.Block, input.blocks),
+        .result = input.result,
+    };
+}
+
 /// Worker storage can be reset after accept, even on cancellation or rejection.
 pub fn next(s: *Session, worker: Allocator) !?Job {
     if (s.state != .building) return null;
     const job = s.jobs.next(s.state.building.units.values()) orelse return null;
     errdefer s.cancel();
-    var input = job.input.*;
-    input.values = try worker.dupe(ir.Value, input.values);
-    input.blocks = try worker.dupe(ir.Block, input.blocks);
-    return .{ .ticket = job.ticket, .input = input, .arena = worker };
+    return .{ .ticket = job.ticket, .input = try copyInput(worker, job.input.*), .arena = worker };
 }
 
 pub fn accept(s: *Session, result: Completion) !bool {

@@ -23,6 +23,7 @@ arena: Allocator,
 files: *const Files,
 file: *const Files.File,
 values: std.ArrayList(ir.Value),
+arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 bindings: std.ArrayList(Binding),
 reads: std.ArrayList(Program.Read),
@@ -31,7 +32,7 @@ location: Location,
 reason: ?Reason,
 
 pub fn init(arena: Allocator, files: *const Files, file: *const Files.File) Sema {
-    return .{ .arena = arena, .files = files, .file = file, .values = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .location = undefined, .reason = null };
+    return .{ .arena = arena, .files = files, .file = file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .location = undefined, .reason = null };
 }
 
 fn bind(s: *Sema, name: Program.Target) !Program.Signature {
@@ -66,7 +67,10 @@ pub fn analyze(s: *Sema, name: []const u8) !ir.Function {
     const operand = p.tree.nodeData(ret).opt_node.unwrap() orelse return error.UnsupportedBody;
     const last = info.body[info.body.len - 1];
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
-    if (info.signature.parameter) |width| _ = try s.add(.{ .width = width, .kind = .parameter });
+    for (info.params, 0..) |param, index| {
+        const ref = try s.add(.{ .width = info.signature.parameters[index], .kind = .{ .parameter = @intCast(index) } });
+        try s.locals.put(s.arena, param.toRef(), .{ .value = ref });
+    }
 
     if (try s.statementsBeforeReturn(statements[0 .. statements.len - 1], info.body, info.signature.result)) return s.finish(info.signature.result);
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(operand))).?;
@@ -124,7 +128,7 @@ fn endReturn(s: *Sema, result: ir.Ref) !void {
 }
 
 fn finish(s: *Sema, width: ir.Width) !ir.Function {
-    const f: ir.Function = .{ .values = s.values.items, .blocks = s.blocks.items, .result = width };
+    const f: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = width };
     try f.validate();
     return f;
 }
@@ -259,29 +263,35 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
     const d = p.data(i);
     switch (p.tag(i)) {
         .int => return .{ .literal = d.int },
-        .param => return .{ .value = 0 },
         .call, .field_call => {
             var target: Program.Target = undefined;
-            const arg = if (p.tag(i) == .call) direct: {
+            var buf: [ir.max_arguments]Inst.Ref = undefined;
+            const args = if (p.tag(i) == .call) direct: {
                 const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index);
                 target = .{ .owner = null, .name = try p.declName(call.data.callee) };
-                break :direct try p.argument(call.end, call.data.flags.args_len);
+                break :direct try p.arguments(call.end, call.data.flags.args_len, &buf);
             } else field: {
                 const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
                 target = .{ .owner = try p.declName(call.data.obj_ptr), .name = p.zir.nullTerminatedString(call.data.field_name_start) };
-                break :field try p.argument(call.end, call.data.flags.args_len);
+                break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
             };
-            const input = if (arg) |a| try s.expression(a, depth + 1) else null;
+            // Inner calls append their own bindings and arguments first.
+            var inputs: [ir.max_arguments]Operand = undefined;
+            for (args, 0..) |arg, index| inputs[index] = try s.expression(arg, depth + 1);
             const sig = try s.bind(target);
-            if ((input == null) != (sig.parameter == null)) {
-                s.reason = .{ .argument_count = sig.parameter != null };
+            if (args.len != sig.count) {
+                s.reason = .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len) } };
                 return error.ArgumentCount;
             }
-            const argument = if (input) |v| s.coerce(v, sig.parameter.?) catch |err| {
-                if (err == error.OutOfRange) return error.ArgumentOutOfRange;
-                return err;
-            } else null;
-            return .{ .value = try s.add(.{ .width = sig.result, .kind = .{ .call = argument } }) };
+            const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+            for (inputs[0..sig.count], 0..) |v, index| {
+                const argument = s.coerce(v, sig.parameters[index]) catch |err| {
+                    if (err == error.OutOfRange) return error.ArgumentOutOfRange;
+                    return err;
+                };
+                try s.arguments.append(s.arena, argument);
+            }
+            return .{ .value = try s.add(.{ .width = sig.result, .kind = .{ .call = .{ .start = start, .len = sig.count } } }) };
         },
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;

@@ -164,10 +164,11 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     try testing.expectError(error.NarrowingReturn, s.compile(root ++ "fn other() u16 { return 5; }", "start"));
     try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() i16 { return 5; }", "start"));
     try testing.expectError(error.Syntax, s.compile(base ++ "fn unused() u8 { return (; }", "start"));
-    try s.begin(root ++ "fn other() u8 { return 2; }", "start");
+    try s.begin("export fn start() u8 { return other(5, 3); } fn other(a: u8, b: u8) u8 { return a - b; }", "start");
     var worker = std.heap.ArenaAllocator.init(gpa);
     defer worker.deinit();
     const late = (try s.next(worker.allocator())).?;
+    try testing.expectEqual(2, late.input.arguments.len);
     try testing.expectError(error.Pending, s.finish());
     try testing.expectError(error.Busy, s.begin(base, "start"));
     s.cancel();
@@ -374,6 +375,32 @@ test "an imported parameter edit rechecks the argument even with the same result
     if (native) try execute(recovered, .{ .exited = 37 });
 }
 
+test "six arguments survive nested calls, register reversal and a late signature edit" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn delta(a: u8, b: u8) u8 { return a - b; }
+        \\fn reverse(a: u16, b: u8, c: u32, d: u32, e: u8, f: u8) u32 {
+        \\    const n = lib.pack(f, e, d, c, b, a);
+        \\    return n + c - d;
+        \\}
+        \\export fn answer() u8 {
+        \\    const n = reverse(300, delta(9, 7), 3, 4, delta(8, 3), 6);
+        \\    return if (n == 654619) 42 else 0;
+        \\}
+    };
+    const pack = "pub fn pack(a: u8, b: u8, c: u32, d: u32, e: u8, f: u16) u32 { return @as(u32, a) * 100000 + @as(u32, b) * 10000 + c * 1000 + d * 100 + e * 10 + f; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compileFiles(&.{ root, library(pack) }, "answer");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    const narrow = "pub fn pack(a: u8, b: u8, c: u32, d: u32, e: u8, f: u8) u32 { return a + b + c + d + e + f; }";
+    try testing.expectError(error.NarrowingReturn, s.compileFiles(&.{ root, library(narrow) }, "answer"));
+    try testing.expectError(error.ArgumentCount, s.compileFiles(&.{ root, library("pub fn pack(a: u8, b: u8) u32 { return a + b; }") }, "answer"));
+    try testing.expectEqual(2, s.diagnostic.?.reason.argument_count.expected);
+    try testing.expectEqual(6, s.diagnostic.?.reason.argument_count.found);
+}
+
 test "parameter arithmetic checks before widening and the entry has no argument" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -548,7 +575,7 @@ test "early returns and nested arms preserve shared values across the full byte 
             10 => 88,
             else => 99,
         };
-        try testing.expectEqual(expected, try job.input.execute(@intCast(x), &.{}, &scratch));
+        try testing.expectEqual(expected, try job.input.execute(&.{@intCast(x)}, &.{}, &scratch));
     }
     try testing.expect(try s.accept(try job.run()));
     try s.generate();
@@ -617,18 +644,18 @@ test "nested arguments and repeated local uses evaluate each initializer once" {
         const name = s.state.building.units.keys()[job.ticket.index];
         var scratch: [16]u32 = undefined;
         if (std.mem.eql(u8, name, "pick")) {
-            try testing.expectEqual(41, try job.input.execute(19, &.{
-                .{ .argument = 19, .result = 20 },
-                .{ .argument = 20, .result = 21 },
-                .{ .argument = 21, .result = 22 },
-                .{ .argument = 19, .result = 20 },
+            try testing.expectEqual(41, try job.input.execute(&.{19}, &.{
+                .{ .arguments = &.{19}, .result = 20 },
+                .{ .arguments = &.{20}, .result = 21 },
+                .{ .arguments = &.{21}, .result = 22 },
+                .{ .arguments = &.{19}, .result = 20 },
             }, &scratch));
             checked += 1;
         } else if (std.mem.eql(u8, name, "answer")) {
-            try testing.expectEqual(42, try job.input.execute(null, &.{
-                .{ .argument = 17, .result = 18 },
-                .{ .argument = 18, .result = 19 },
-                .{ .argument = 19, .result = 41 },
+            try testing.expectEqual(42, try job.input.execute(&.{}, &.{
+                .{ .arguments = &.{17}, .result = 18 },
+                .{ .arguments = &.{18}, .result = 19 },
+                .{ .arguments = &.{19}, .result = 41 },
             }, &scratch));
             checked += 1;
         }
