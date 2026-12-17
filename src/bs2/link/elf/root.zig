@@ -13,7 +13,7 @@ const builtin = @import("builtin");
 const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
 const Rel32 = @import("atom").Rel32;
-const import_path = @import("import_path");
+const Dwarf = @import("dwarf").Dwarf;
 
 pub const Startup = enum {
     status,
@@ -67,10 +67,9 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     const Location = struct { start: i32, size: u32 };
     var offsets: std.StringHashMapUnmanaged(Location) = .empty;
     defer offsets.deinit(gpa);
-    var files: Files = .empty;
-    defer files.deinit(gpa);
+    var dwarf: Dwarf = .{};
+    defer dwarf.deinit(gpa);
     var entry_file: ?[]const u8 = null;
-    var header_size: usize = line_header.len + 1; // file table terminator
     var end: usize = first;
     var strings: usize = table_names.len;
     for (atoms) |atom| {
@@ -81,11 +80,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         if (slot.found_existing or std.mem.eql(u8, atom.name, "_start")) return error.DuplicateSymbol;
         slot.value_ptr.* = .{ .start = @intCast(end), .size = @intCast(atom.code.len) };
         if (std.mem.eql(u8, atom.name, entry)) entry_file = atom.file;
-        if (!(try files.getOrPut(gpa, atom.file)).found_existing) {
-            if (!import_path.canonical(atom.file)) return error.InvalidAtom;
-            header_size += atom.file.len + 4; // NUL, directory, timestamp, size
-            if (header_size >= 0xfffffff0) return error.ImageTooLarge;
-        }
+        try dwarf.addFile(gpa, atom.file);
         end += atom.code.len;
         strings += atom.name.len + 1;
     }
@@ -117,22 +112,15 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     }
     const entry_offset = (offsets.get(entry) orelse return error.MissingSymbol).start;
     const cu_name = entry_file orelse return error.WrongSymbolKind;
-    const cu_size = 11 + 1 + cu_name.len + 1 + 4 + 8 + 8;
-    if (cu_size >= 0xfffffff0) return error.ImageTooLarge;
+    try dwarf.measure(atoms, cu_name);
     const shoff = std.mem.alignForward(usize, file_end, 8);
     const sym = shoff + sections * @sizeOf(Elf.Shdr);
     const str = sym + (atoms.len + data.len + 2) * @sizeOf(Elf.Sym);
     const abbrev = str + strings;
-    const info = abbrev + cu_abbrev.len;
-    const line = info + cu_size;
-    // Avoid a virtual drain for every opcode and LEB128 byte while sizing.
-    var scratch: [256]u8 = undefined;
-    var measure = Writer.Discarding.init(&scratch);
-    try writeLines(&measure.writer, atoms, &files, @intCast(header_size), first);
-    const line_size = measure.fullCount() + 4;
-    if (line_size >= 0xfffffff0) return error.ImageTooLarge;
+    const info = abbrev + Dwarf.cu_abbrev.len;
+    const line = info + dwarf.info_size;
 
-    const image = try gpa.alloc(u8, line + line_size);
+    const image = try gpa.alloc(u8, line + dwarf.line_size);
     errdefer gpa.free(image);
     var w = Writer.fixed(image);
     try w.writeStruct(Elf.Ehdr{
@@ -271,18 +259,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         try w.writeAll(d.name);
         try w.writeByte(0);
     }
-    try w.writeAll(cu_abbrev);
-    try w.writeInt(u32, @intCast(cu_size - 4), .little);
-    try w.writeInt(u16, 4, .little); // DWARF version
-    try w.writeInt(u32, 0, .little); // abbrev offset
-    try w.writeAll("\x08\x01"); // address size, abbreviation
-    try w.writeAll(cu_name);
-    try w.writeByte(0);
-    try w.writeInt(u32, 0, .little); // stmt_list
-    try w.writeInt(u64, base + first, .little);
-    try w.writeInt(u64, base + end, .little);
-    try w.writeInt(u32, @intCast(line_size - 4), .little);
-    try writeLines(&w, atoms, &files, @intCast(header_size), first);
+    try dwarf.write(&w, atoms, cu_name, base + first, base + end);
     assert(w.end == image.len);
     return image;
 }
@@ -306,48 +283,6 @@ fn function(name: usize, offset: usize, size: usize) Elf.Sym {
         .value = base + offset,
         .size = size,
     };
-}
-
-// One compilation unit connects the address range to the line program.
-const cu_abbrev = "\x01\x11\x00" ++ // compile_unit, no children
-    "\x03\x08\x10\x17" ++ // name: string, stmt_list: sec_offset
-    "\x11\x01\x12\x01" ++ // low_pc and high_pc: addr
-    "\x00\x00\x00";
-
-// DWARF 4 file numbers start at one, in order of first use in .text.
-const Files = std.array_hash_map.String(void);
-const line_header = "\x01\x01\x01\xfb\x0e\x0d" ++ // min instruction, max ops, is_stmt, line base/range, opcode base
-    "\x00\x01\x01\x01\x01\x00\x00\x00\x01\x00\x00\x01" ++ // standard opcode operand counts
-    "\x00"; // no include directories
-
-fn writeLines(w: *Writer, atoms: []const Atom, files: *const Files, header_size: u32, first: usize) !void {
-    try w.writeInt(u16, 4, .little);
-    try w.writeInt(u32, header_size, .little);
-    try w.writeAll(line_header);
-    for (files.keys()) |name| {
-        try w.writeAll(name);
-        try w.writeAll("\x00\x00\x00\x00");
-    }
-    try w.writeByte(0);
-    try w.writeAll("\x00\x09\x02"); // set_address
-    try w.writeInt(u64, base + first, .little);
-    var file: usize = 1;
-    var line: i64 = 1;
-    for (atoms) |atom| {
-        if (!std.mem.eql(u8, files.keys()[file - 1], atom.file)) {
-            const next = files.getIndex(atom.file).? + 1;
-            try w.writeByte(4); // set_file
-            try w.writeLeb128(next);
-            file = next;
-        }
-        try w.writeByte(3); // advance_line
-        try w.writeLeb128(@as(i64, atom.line) - line);
-        line = atom.line;
-        try w.writeByte(1); // copy
-        try w.writeByte(2); // advance_pc
-        try w.writeLeb128(atom.code.len);
-    }
-    try w.writeAll("\x00\x01\x01"); // end_sequence
 }
 
 test "DWARF file names preserve canonical package paths" {

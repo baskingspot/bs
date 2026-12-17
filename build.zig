@@ -147,13 +147,17 @@ pub fn build(b: *std.Build) void {
     objects.addImport("elf_object", elf_object);
     objects.addImport("atom", atom);
     bs2.addImport("objects", objects);
+    const dwarf = domains.add("link/dwarf");
+    dwarf.addImport("atom", atom);
+    dwarf.addImport("import_path", import_path);
     const elf = domains.add("link/elf");
     elf.addImport("atom", atom);
-    elf.addImport("import_path", import_path);
+    elf.addImport("dwarf", dwarf);
     bs2.addImport("atom", atom);
     bs2.addImport("elf", elf);
     const relocatable = domains.add("link/elf_relocatable");
     relocatable.addImport("atom", atom);
+    relocatable.addImport("dwarf", dwarf);
     bs2.addImport("elf_relocatable", relocatable);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
