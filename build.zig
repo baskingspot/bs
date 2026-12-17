@@ -114,6 +114,13 @@ pub fn build(b: *std.Build) void {
     bs2.addImport(frontend.name, frontend.module);
     bs2_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bs2 })).step);
     unit_step.dependOn(bs2_step);
+    const bench_bs2 = b.addExecutable(.{ .name = "bench-bs2", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bs2/bench.zig"),
+        .target = target,
+        .optimize = .debug,
+        .imports = &.{frontend},
+    }) });
+    b.step("bench-bs2", "Measure in-memory Debug revision throughput").dependOn(&b.addRunArtifact(bench_bs2).step);
     const run_step = b.step("test-run", "Build and run test/run's programs and test/language/zig016.zig");
     const edit_step = b.step("test-edit", "Edit and donor builds: test/run's programs with those headers, test/run's scripts, test/diag's edit builds");
     const cache_step = b.step("test-cache", "Link inputs, objects, lint configs and languages through the cache");

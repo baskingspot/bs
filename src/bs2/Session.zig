@@ -15,11 +15,11 @@ const Allocator = std.mem.Allocator;
 gpa: Allocator,
 generation: u64,
 committed: ?Snapshot,
-active: ?Snapshot,
+state: union(enum) { idle, relink, building: Snapshot },
 diagnostic: ?Program.Diagnostic,
 
 pub fn init(gpa: Allocator) Session {
-    return .{ .gpa = gpa, .generation = 0, .committed = null, .active = null, .diagnostic = null };
+    return .{ .gpa = gpa, .generation = 0, .committed = null, .state = .idle, .diagnostic = null };
 }
 
 const Unit = struct {
@@ -41,6 +41,7 @@ const Unit = struct {
 
 const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
+    source: [:0]const u8,
     units: std.array_hash_map.String(Unit) = .empty,
     entry: []const u8,
     cursor: usize = 0,
@@ -80,7 +81,8 @@ const Snapshot = struct {
                     } },
                 };
             }
-            unit.source = try a.dupe(u8, source);
+            // Even on a hit, take the slice from this generation's source.
+            unit.source = source;
             const reads = try a.dupe(Program.Read, unit.reads);
             for (reads) |*read| {
                 read.owner = try a.dupe(u8, read.owner);
@@ -114,26 +116,35 @@ pub fn deinit(s: *Session) void {
 }
 
 pub fn begin(s: *Session, source: [:0]const u8, entry: []const u8) !void {
-    if (s.active != null) return error.Busy;
+    if (s.state != .idle) return error.Busy;
     s.generation = std.math.add(u64, s.generation, 1) catch return error.GenerationExhausted;
     s.diagnostic = null;
+    // The complete request in this single-file compiler is source + entry.
+    if (s.committed) |*prev| {
+        if (std.mem.eql(u8, entry, prev.entry) and std.mem.eql(u8, source, prev.source)) {
+            s.state = .relink;
+            return;
+        }
+    }
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
-    const p = try Program.parse(scratch.allocator(), source);
-    s.active = .{ .arena = .init(s.gpa), .entry = entry };
+    s.state = .{ .building = .{ .arena = .init(s.gpa), .entry = entry, .source = source } };
     errdefer s.cancel();
-    const attempt = &s.active.?;
+    const attempt = &s.state.building;
+    attempt.source = try attempt.arena.allocator().dupeSentinel(u8, source, 0);
     attempt.entry = try attempt.arena.allocator().dupe(u8, entry);
+    const p = try Program.parse(scratch.allocator(), attempt.source);
     try attempt.prepare(s, &p, scratch.allocator());
 }
 
 pub fn cancel(s: *Session) void {
-    if (s.active) |attempt| attempt.arena.deinit();
-    s.active = null;
+    if (s.state == .building) s.state.building.arena.deinit();
+    s.state = .idle;
 }
 
 pub fn next(s: *Session) ?Job {
-    const attempt = if (s.active) |*a| a else return null;
+    if (s.state != .building) return null;
+    const attempt = &s.state.building;
     while (attempt.cursor < attempt.units.count()) {
         const i = attempt.cursor;
         attempt.cursor += 1;
@@ -147,7 +158,8 @@ pub fn next(s: *Session) ?Job {
 }
 
 pub fn accept(s: *Session, result: Completion) bool {
-    const attempt = if (s.active) |*a| a else return false;
+    if (s.state != .building) return false;
+    const attempt = &s.state.building;
     const t = result.ticket;
     if (t.generation != s.generation or t.index >= attempt.units.count()) return false;
     const u = &attempt.units.values()[t.index];
@@ -158,7 +170,11 @@ pub fn accept(s: *Session, result: Completion) bool {
 
 /// Caller owns the linked bytes, independently of the session.
 pub fn finish(s: *Session) ![]u8 {
-    const attempt = if (s.active) |*a| a else return error.Idle;
+    const attempt = switch (s.state) {
+        .idle => return error.Idle,
+        .relink => &s.committed.?,
+        .building => |*a| a,
+    };
     for (attempt.units.values()) |u| if (u.state != .done) return error.Pending;
     errdefer s.cancel();
     const atoms = try s.gpa.alloc(elf.Atom, attempt.units.count());
@@ -173,9 +189,13 @@ pub fn finish(s: *Session) ![]u8 {
         };
     }
     const image = try elf.link(s.gpa, atoms, attempt.entry);
-    if (s.committed) |prev| prev.arena.deinit();
-    s.committed = attempt.*;
-    s.active = null;
+    if (s.state == .building) {
+        if (s.committed) |prev| prev.arena.deinit();
+        s.committed = attempt.*;
+    } else {
+        attempt.reused = attempt.units.count();
+    }
+    s.state = .idle;
     return image;
 }
 

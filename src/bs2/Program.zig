@@ -129,23 +129,29 @@ pub const Analysis = struct {
 
 pub fn analyze(p: *const Program, arena: Allocator, name: []const u8, diagnostic: *?Diagnostic) !Analysis {
     const info = try p.function(name);
-    const node = p.decls.get(name).?.src_node;
+    const decl = p.decls.get(name).?;
+    const node = decl.src_node;
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
     if (statements.len != 1 or p.tree.nodeTag(statements[0]) != .@"return") return error.UnsupportedBody;
     const operand = p.tree.nodeData(statements[0]).opt_node.unwrap() orelse return error.UnsupportedBody;
-    const loc = p.tree.tokenLocation(0, p.tree.firstToken(operand));
+    // AstGen already located the declaration. Scan only up to the operand,
+    // even when thousands of functions share one physical line.
+    const start = p.tree.tokenStart(p.tree.firstToken(node));
+    const end = p.tree.tokenStart(p.tree.firstToken(operand));
+    const prefix = p.tree.source[start..end];
+    const line = decl.src_line + 1 + @as(u32, @intCast(std.mem.countScalar(u8, prefix, '\n')));
     const last = info.body[info.body.len - 1];
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     var reads: std.ArrayList(Read) = .empty;
     const expr = p.expression(arena, p.data(last).un_node.operand, &reads, 0, diagnostic) catch |err| {
         if (diagnostic.*) |*d| {
-            d.line = loc.line + 1;
-            d.column = loc.column + 1;
+            d.line = line;
+            d.column = if (std.mem.findScalarLast(u8, prefix, '\n')) |lf| prefix.len - lf else decl.src_column + prefix.len + 1;
         }
         return err;
     };
-    return .{ .reads = reads, .expr = expr, .line = @intCast(loc.line + 1) };
+    return .{ .reads = reads, .expr = expr, .line = line };
 }
 
 fn byte(n: u64, diagnostic: *?Diagnostic) !u8 {

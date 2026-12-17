@@ -115,7 +115,7 @@ Upstream Zig 0.17.1 `build-obj -O Debug -target x86_64-linux` and GNU ld supplie
 | Remove `alt` | `u8` cannot represent `256` at line 2, column 23 | Reach the broken leaf. Return no image. |
 | Restore 7 | Exit 7 | Recover without leaking stale errors or state from the failed attempt. |
 
-## The first slice establishes reuse, not a speed advantage
+## Unchanged requests can skip the frontend
 
 `Session.begin` parses one file and visits reachable declarations. A hit retains the symbolic code and replays its call demand. The driver pulls jobs with `next` only when it has capacity. No separate worker queue is required. Jobs own their inputs. `accept` checks the generation and issued state. Only `finish` can commit, after linking succeeds.
 
@@ -123,7 +123,16 @@ The model generates 128 revisions (seed `0xb52`) of eight functions with two exp
 
 On the x86_64 Linux orb the Debug test executable took a median 155 ms over nine uncached executions, including native ELF launches. The 961-byte base image has frame pointers and line records for `answer` and `leaf` at lines 4 and 2. Checked addition traps with `ud2` on overflow; it has no Zig panic trace yet.
 
-Across seven batches of 1,000 in-memory compilations, median time per build was 144 µs fresh, 135 µs unchanged and 136 µs alternating the leaf between 7 and 9. The first build made nine allocator requests and retained 1,162 bytes after freeing the image. These Debug timings overlap across runs. The frontend still reparses everything and the session copies retained data. Measure larger graphs before choosing a finer cache. This slice has no CLI, worker threads, disk persistence or general Zig semantics.
+The two-function example was too small to distinguish fresh from incremental compilation reliably. `zig build bench-bs2` scales the same example to 4,096 exported callers. Each timing includes producing a caller-owned image. The benchmark checks the image and reuse counts outside the timed region. Median of seven runs in Debug on the x86_64 Linux orb:
+
+| 4,096 callers | First slice | Declaration-local locations | Also skip identical requests' analysis |
+| --- | ---: | ---: | ---: |
+| Fresh | 3,469 ms | 264 ms | 263 ms |
+| Unchanged | 251 ms | 254 ms | 9 ms |
+| Leaf edit | 253 ms | 249 ms | 250 ms |
+| Introduce `alt` | 3,544 ms | 271 ms | 279 ms |
+
+Computing each return location from the start of the file scanned the same lines thousands of times. Start at the declaration's known position instead. The snapshot now owns the whole source, including unused declarations, instead of copying each reached body. Identical source **and** entry permit relinking the committed units without parsing. Cancellation or link failure leaves that snapshot intact. When imports or options arrive, include all of them in this comparison or disable it. Even a one-byte edit still pays for parsing and lowering the whole file. These are verification costs, not production speed estimates.
 
 ## How to decide whether to continue
 

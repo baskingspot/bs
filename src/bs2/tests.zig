@@ -77,6 +77,22 @@ test "incremental and clean builds agree through loss of demand, error and recov
     }
 }
 
+test "source locations include the declaration offset only on the first line" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "\nfn a() u8 { return 1; }  ";
+    const header = "export fn b() u8 { return ";
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ header ++ "256; }", "b"));
+    try testing.expectEqual(2, s.diagnostic.?.line);
+    try testing.expectEqual(prefix.len + header.len, s.diagnostic.?.column);
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ header ++ "\n\n   256; }", "b"));
+    try testing.expectEqual(4, s.diagnostic.?.line);
+    try testing.expectEqual(4, s.diagnostic.?.column);
+    const image = try s.compile(prefix ++ header ++ "\n\n   12; }", "b");
+    defer gpa.free(image);
+    try testing.expectEqual(4, s.committed.?.units.get("b").?.line);
+}
+
 test "Debug byte addition traps on overflow only" {
     if (!native) return error.SkipZigTest;
     var s = Session.init(gpa);
@@ -116,6 +132,33 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     try testing.expectEqualSlices(u8, original, recovered);
 }
 
+test "identical inputs relink without borrowing caller storage or changing the baseline on cancel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const src = "export fn a() u8 { return 7; } export fn b() u8 { return 8; }";
+    var buf = src.*;
+    try s.begin(&buf, "a");
+    @memset(&buf, ' ');
+    while (s.next()) |job| try testing.expect(s.accept(job.run()));
+    const first = try s.finish();
+    defer gpa.free(first);
+    try s.begin(src, "a");
+    try testing.expect(s.state == .relink);
+    try testing.expectEqual(null, s.next());
+    try testing.expectError(error.Busy, s.begin(src, "b"));
+    s.cancel();
+    try testing.expectEqual(0, s.committed.?.reused);
+    try testing.expectError(error.MissingEntry, s.compile(src, "other"));
+    const second = try s.compile(src, "b");
+    defer gpa.free(second);
+    try testing.expect(!std.mem.eql(u8, first, second));
+    try compareFresh(src, "b", second);
+    const again = try s.compile(src, "b");
+    defer gpa.free(again);
+    try testing.expectEqualSlices(u8, second, again);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "every allocation failure releases the attempt" {
     const Scenario = struct {
         fn run(allocator: Allocator) !void {
@@ -124,7 +167,7 @@ test "every allocation failure releases the attempt" {
             const initial = try s.compile(revision("", "10"), "answer");
             defer allocator.free(initial);
             const edited = s.compile(revision("", "11"), "answer") catch |err| {
-                try testing.expect(s.active == null);
+                try testing.expect(s.state == .idle);
                 s.gpa = gpa;
                 const recovered = try s.compile(revision("", "10"), "answer");
                 defer gpa.free(recovered);
@@ -179,7 +222,7 @@ test "two exports, shared callees and cycles under reordered completions" {
         var count: usize = 0;
         var issued: u8 = 0;
         while (s.next()) |job| {
-            const name = s.active.?.units.keys()[job.ticket.index];
+            const name = s.state.building.units.keys()[job.ticket.index];
             issued |= @as(u8, 1) << @intCast(name[1] - '0');
             jobs[count] = job;
             count += 1;
