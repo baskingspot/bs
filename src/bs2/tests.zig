@@ -647,6 +647,41 @@ test "either incoming arm can widen a wrapped product at a join" {
     if (native) try execute(image, .{ .exited = 42 });
 }
 
+test "loop guards see the updated value and retain parameters across calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\fn count(limit: u8) u8 { var n: u8 = 0; while (n < limit) { n = inc(n); } return n; }
+        \\export fn down(x: u8) u8 { var n = x; while (n > 17) n -= 1; return n; }
+        \\export fn answer() u8 {
+        \\    var i: u8 = 0;
+        \\    while (i < 5) : (i += 1) {}
+        \\    return count(20) + count(0) + down(255) + i;
+        \\}
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    var checked = false;
+    while (try s.next(worker.allocator())) |job| {
+        if (std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "down")) {
+            var scratch: [16]u32 = undefined;
+            for (0..256) |i| {
+                const x: u32 = @intCast(i);
+                try testing.expectEqual(@min(x, 17), try job.input.execute(&.{x}, &.{}, &scratch, 512));
+            }
+            try testing.expectError(error.BudgetExceeded, job.input.execute(&.{255}, &.{}, &scratch, 10));
+            checked = true;
+        }
+        try testing.expect(try s.accept(try job.run()));
+    }
+    try testing.expect(checked);
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedBody, s.compile("export fn answer() u8 { var n: u8 = 0; while (n < 42) { n += 1; n += 2; } return n; }", "answer"));
+}
+
 test "joined locals keep the selected value across calls and skip untaken traps" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -671,7 +706,7 @@ test "joined locals keep the selected value across calls and skip untaken traps"
             else => x - 5,
         };
         const arg: u32 = if (x < 10) 2 else 4;
-        try testing.expectEqual(expected, try job.input.execute(&.{x}, &.{.{ .arguments = &.{arg}, .result = arg + 1 }}, &scratch));
+        try testing.expectEqual(expected, try job.input.execute(&.{x}, &.{.{ .arguments = &.{arg}, .result = arg + 1 }}, &scratch, 16));
     }
     try testing.expect(try s.accept(try job.run()));
     try s.generate();
@@ -705,7 +740,7 @@ test "early returns and nested arms preserve shared values across the full byte 
             10 => 88,
             else => 99,
         };
-        try testing.expectEqual(expected, try job.input.execute(&.{@intCast(x)}, &.{}, &scratch));
+        try testing.expectEqual(expected, try job.input.execute(&.{@intCast(x)}, &.{}, &scratch, 16));
     }
     try testing.expect(try s.accept(try job.run()));
     try s.generate();
@@ -779,14 +814,14 @@ test "nested arguments and repeated local uses evaluate each initializer once" {
                 .{ .arguments = &.{20}, .result = 21 },
                 .{ .arguments = &.{21}, .result = 22 },
                 .{ .arguments = &.{19}, .result = 20 },
-            }, &scratch));
+            }, &scratch, 1));
             checked += 1;
         } else if (std.mem.eql(u8, name, "answer")) {
             try testing.expectEqual(42, try job.input.execute(&.{}, &.{
                 .{ .arguments = &.{17}, .result = 18 },
                 .{ .arguments = &.{18}, .result = 19 },
                 .{ .arguments = &.{19}, .result = 41 },
-            }, &scratch));
+            }, &scratch, 1));
             checked += 1;
         }
         try testing.expect(try s.accept(try job.run()));

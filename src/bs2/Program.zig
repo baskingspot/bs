@@ -205,9 +205,44 @@ pub fn declName(p: *const Program, ref: Inst.Ref) ![]const u8 {
     };
 }
 
-pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {
+fn blockBody(p: *const Program, i: Inst.Index) []const Inst.Index {
     const block = p.zir.extraData(Inst.Block, p.data(i).pl_node.payload_index);
-    const branch = p.zir.bodySlice(block.end, block.data.body_len)[block.data.body_len - 1];
+    return p.zir.bodySlice(block.end, block.data.body_len);
+}
+
+pub fn loopUpdate(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !struct { condition_ref: Inst.Ref, store: Inst.Bin } {
+    const loop = p.tree.fullWhile(stmt) orelse return error.UnsupportedBody;
+    if (loop.inline_token != null or loop.payload_token != null or loop.ast.else_expr != .none) return error.UnsupportedBody;
+    var buf: [2]Ast.Node.Index = undefined;
+    const expr = loop.ast.then_expr;
+    const cont = loop.ast.cont_expr.unwrap();
+    const update = if (cont) |step| blk: {
+        const stmts = p.tree.blockStatements(&buf, expr) orelse return error.UnsupportedBody;
+        if (stmts.len != 0) return error.UnsupportedBody;
+        break :blk step;
+    } else if (p.tree.blockStatements(&buf, expr)) |stmts| blk: {
+        if (stmts.len != 1) return error.UnsupportedBody;
+        break :blk stmts[0];
+    } else expr;
+    switch (p.tree.nodeTag(update)) {
+        .assign, .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_div, .assign_mod, .assign_bit_and, .assign_bit_or, .assign_bit_xor => {},
+        else => return error.UnsupportedBody,
+    }
+    const body = p.blockBody(i);
+    if (body.len != 2 or p.tag(body[0]) != .block or p.tag(body[1]) != .repeat) return error.UnsupportedBody;
+    const cond = try p.conditional(body[0]);
+    if (cond.yes.len == 0 or p.tag(cond.yes[0]) != .block or cond.no.len != 1 or try p.result(cond.no) != .void_value) return error.UnsupportedBody;
+    const instructions = if (cont != null) cond.yes[1..] else p.blockBody(cond.yes[0]);
+    for (instructions) |inst| {
+        if (p.tag(inst) == .store_node) return .{ .condition_ref = cond.condition, .store = p.zir.extraData(Inst.Bin, p.data(inst).pl_node.payload_index).data };
+    }
+    return error.UnsupportedBody;
+}
+
+pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {
+    const body = p.blockBody(i);
+    if (body.len == 0) return error.UnsupportedExpression;
+    const branch = body[body.len - 1];
     if (p.tag(branch) != .condbr) return error.UnsupportedExpression;
     const cond = p.zir.extraData(Inst.CondBr, p.data(branch).pl_node.payload_index);
     return .{

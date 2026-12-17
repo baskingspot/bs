@@ -28,11 +28,12 @@ blocks: std.ArrayList(ir.Block),
 bindings: std.ArrayList(Binding),
 reads: std.ArrayList(Program.Read),
 locals: std.AutoHashMapUnmanaged(Inst.Ref, Operand),
+variables: std.AutoHashMapUnmanaged(Inst.Ref, ir.Ref),
 location: Location,
 reason: ?Reason,
 
 pub fn init(arena: Allocator, files: *const Files, file: *const Files.File) Sema {
-    return .{ .arena = arena, .files = files, .file = file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .location = undefined, .reason = null };
+    return .{ .arena = arena, .files = files, .file = file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .variables = .empty, .location = undefined, .reason = null };
 }
 
 fn bind(s: *Sema, name: Program.Target) !Binding {
@@ -84,15 +85,28 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     const p = &s.file.program;
     const unsupported = if (width == null) error.UnsupportedTest else error.UnsupportedBody;
     var count: usize = 0;
+    var store: ?Inst.Bin = null;
     if (statements.len != 0) for (body) |inst| {
-        if (p.tag(inst) != .dbg_var_val and p.tag(inst) != .ensure_result_used) continue;
+        switch (p.tag(inst)) {
+            .store_node, .store_to_inferred_ptr => {
+                if (store != null) return unsupported;
+                store = p.zir.extraData(Inst.Bin, p.data(inst).pl_node.payload_index).data;
+                continue;
+            },
+            .dbg_var_val, .dbg_var_ptr, .ensure_result_used => {},
+            else => continue,
+        }
         if (count >= statements.len) return unsupported;
         const stmt = statements[count];
         count += 1;
         if (p.tag(inst) == .ensure_result_used) {
-            if (p.tree.nodeTag(stmt) != .if_simple or p.tree.nodeTag(p.tree.ifSimple(stmt).ast.then_expr) != .@"return") return unsupported;
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
+            if (p.tag(block) == .loop) {
+                try s.lowerLoop(stmt, block);
+                continue;
+            }
+            if (p.tree.nodeTag(stmt) != .if_simple or p.tree.nodeTag(p.tree.ifSimple(stmt).ast.then_expr) != .@"return") return unsupported;
             if (p.tag(block) != .block) return unsupported;
             const cond = try p.conditional(block);
             if (cond.no.len != 1 or try p.result(cond.no) != .void_value or cond.yes.len == 0) return unsupported;
@@ -112,14 +126,45 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         }
         if (p.tree.nodeTag(stmt) != .simple_var_decl) return unsupported;
         const local = p.tree.simpleVarDecl(stmt);
-        if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const or local.comptime_token != null) return unsupported;
+        if (local.comptime_token != null) return unsupported;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(local.ast.init_node.unwrap().?))).?;
         const ref = p.data(inst).str_op.operand;
+        if (p.tag(inst) == .dbg_var_ptr) {
+            const init_store = store orelse return unsupported;
+            store = null;
+            const ptr = ref.toIndex() orelse return unsupported;
+            const value = try s.expression(init_store.rhs, 0, null);
+            const initial = switch (p.tag(ptr)) {
+                .alloc_mut => if (init_store.lhs == ref) try s.coerce(value, try Program.width(p.data(ptr).un_node.operand)) else return unsupported,
+                .resolve_inferred_alloc => if (init_store.lhs == p.data(ptr).un_node.operand and value == .value) value.value else return unsupported,
+                else => return unsupported,
+            };
+            try s.variables.put(s.arena, ref, initial);
+            continue;
+        }
+        if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const) return unsupported;
         const initializer = try s.expression(ref, 0, null);
         try s.locals.put(s.arena, ref, initializer);
     };
-    if (count != statements.len) return unsupported;
+    if (count != statements.len or store != null) return unsupported;
     return false;
+}
+
+fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index) !void {
+    const update = try s.file.program.loopUpdate(block, stmt);
+    const current = s.variables.getPtr(update.store.lhs) orelse return error.UnsupportedBody;
+    const width = s.values.items[current.*].width;
+    const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
+    const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
+    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .{ .target = header, .value = current.* } } });
+    current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = .{ .entry = header - 1, .back = undefined } } });
+    const edge = try s.branch(update.condition_ref, 0);
+    if (edge != .runtime or edge.runtime != header) return error.UnsupportedCondition;
+    const next = try s.coerce(try s.expression(update.store.rhs, 0, null), width);
+    s.values.items[current.*].kind.loop_param.back = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
+    const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
+    try s.blocks.append(s.arena, .{ .end = body_end, .exit = .{ .repeat = .{ .target = header, .value = next } } });
+    try s.beginElse(header);
 }
 
 fn endReturn(s: *Sema, result: ir.Ref) !void {
@@ -296,6 +341,14 @@ fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {
 fn castWidth(s: *const Sema, ref: Inst.Ref, arg_width: ?ir.Width) !ir.Width {
     if (ref.toIndex()) |dest| switch (s.file.program.tag(dest)) {
         .call, .field_call => return arg_width orelse error.UnsupportedExpression,
+        .extended => {
+            const ext = s.file.program.data(dest).extended;
+            if (ext.opcode != .inplace_arith_result_ty) return error.UnsupportedExpression;
+            const load = @as(Inst.Ref, @fromBackingInt(ext.operand)).toIndex() orelse return error.UnsupportedExpression;
+            if (s.file.program.tag(load) != .load) return error.UnsupportedExpression;
+            const value = s.variables.get(s.file.program.data(load).un_node.operand) orelse return error.UnsupportedExpression;
+            return s.values.items[value].width;
+        },
         else => return error.UnsupportedExpression,
     };
     return Program.width(ref);
@@ -311,6 +364,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
     const d = p.data(i);
     switch (p.tag(i)) {
         .int => return .{ .literal = d.int },
+        .load => return .{ .value = s.variables.get(d.un_node.operand) orelse return error.UnsupportedExpression },
         .call, .field_call => {
             var target: Program.Target = undefined;
             var buf: [ir.max_arguments]Inst.Ref = undefined;

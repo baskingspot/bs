@@ -17,6 +17,7 @@ const Frame = struct {
     slots: []i32,
     size: u32 = 0,
     calls: usize = 0,
+    args_intact: bool = true,
     eax: ?ir.Ref = null,
 
     fn reserve(f: *Frame, ref: ir.Ref) !void {
@@ -29,7 +30,7 @@ const Frame = struct {
     fn use(f: *Frame, ref: ir.Ref, arg: bool) !void {
         switch (f.values[ref].kind) {
             .constant => return,
-            .parameter => |index| if (!arg and f.calls == 0 and index != 2 and index != 3) return,
+            .parameter => |index| if (!arg and f.args_intact and index != 2 and index != 3) return,
             else => if (!arg and f.eax == ref) return,
         }
         try f.reserve(ref);
@@ -46,9 +47,19 @@ const Frame = struct {
                 switch (v.kind) {
                     .constant, .parameter => continue,
                     .merge => {}, // Both predecessors supply EAX.
+                    .loop_param => |loop| {
+                        // A later call in the loop precedes even the guard on re-entry.
+                        if (f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
+                            if (body.kind == .call) {
+                                f.args_intact = false;
+                                break;
+                            }
+                        };
+                    },
                     .call => |args| {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.calls += 1;
+                        f.args_intact = false;
                     },
                     .binary => |b| {
                         if (b.op == .mul or b.op == .mul_wrap or b.op == .mul_sat or b.op == .div or b.op == .mod) {
@@ -70,7 +81,7 @@ const Frame = struct {
             start = block.end;
             switch (block.exit) {
                 .ret => |ref| try f.use(ref, false),
-                .jump => |j| try f.use(j.value, false),
+                inline .jump, .enter, .repeat => |j| try f.use(j.value, false),
                 .branch => |b| {
                     try f.use(b.lhs, false);
                     try f.reserve(b.rhs);
@@ -120,9 +131,9 @@ const Emitter = struct {
         return e.bytes.items.len;
     }
 
-    fn bind(e: *Emitter, after: usize) !void {
+    fn bind(e: *Emitter, after: usize, target: usize) !void {
         if (after == 0) return;
-        const distance = std.math.cast(i32, e.bytes.items.len - after) orelse return error.FunctionTooLarge;
+        const distance = std.math.cast(i32, @as(i128, target) - after) orelse return error.FunctionTooLarge;
         std.mem.writeInt(i32, e.bytes.items[after - 4 ..][0..4], distance, .little);
     }
 
@@ -237,20 +248,24 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
 
     var calls: usize = 0;
     // Branches record the jump end at the destination, zero for fallthrough.
-    // Once bound, reuse that slot for the block's outgoing jump to a merge.
+    // A merge's predecessors record their outgoing jumps instead, and a
+    // loop header records its own offset for the backward jump.
     const patches: []usize = if (input.blocks.len == 1) &.{} else try arena.alloc(usize, input.blocks.len);
     var start: usize = 0;
     for (input.blocks, 0..) |block, index| {
+        const here = e.bytes.items.len;
         if (start < block.end and input.values[start].kind == .merge) {
             const m = input.values[start].kind.merge;
-            try e.bind(patches[m.yes]);
-            try e.bind(patches[m.no]);
-        } else if (index != 0) try e.bind(patches[index]);
+            try e.bind(patches[m.yes], here);
+            try e.bind(patches[m.no], here);
+        } else if (start < block.end and input.values[start].kind == .loop_param) {
+            patches[index] = here;
+        } else if (index != 0) try e.bind(patches[index], here);
         for (input.values[start..block.end], start..) |v, i| {
             const slot = e.frame.slots[i];
             switch (v.kind) {
                 .parameter, .constant => continue,
-                .merge => {},
+                .merge, .loop_param => {},
                 .call => |args| {
                     for (input.arguments[args.start..][0..args.len], 0..) |ref, arg| {
                         const reg: u8 = @intCast(arg);
@@ -283,12 +298,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         start = block.end;
         switch (block.exit) {
             .branch => |b| try e.branch(b, index + 1, patches),
-            .jump => |j| {
+            inline .jump, .enter, .repeat => |j, tag| {
                 try e.load(j.value);
                 const from = input.values[j.value].width;
                 const to = input.values[input.blocks[j.target - 1].end].width;
                 if (from != to) try e.put(if (from == .byte) .movzx_eax_al else .movzx_eax_ax);
-                patches[index] = try e.jump(j.target, index + 1);
+                switch (tag) {
+                    .jump => patches[index] = try e.jump(j.target, index + 1),
+                    .enter => {}, // Fall through to the header.
+                    .repeat => try e.bind(try e.jump(j.target, index + 1), patches[j.target]),
+                    else => unreachable,
+                }
             },
             .ret => |ref| {
                 try e.load(ref);
