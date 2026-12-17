@@ -49,12 +49,16 @@ const Frame = struct {
                     .merge => {}, // Both predecessors supply EAX.
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
-                        if (f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
+                        if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
                             if (body.kind == .call) {
                                 f.args_intact = false;
                                 break;
                             }
                         };
+                        if (input.blocks[loop.entry].exit.enter.len > 1) {
+                            try f.reserve(@intCast(i));
+                            continue;
+                        }
                     },
                     .call => |args| {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
@@ -81,7 +85,12 @@ const Frame = struct {
             start = block.end;
             switch (block.exit) {
                 .ret => |ref| try f.use(ref, false),
-                inline .jump, .enter, .repeat => |j| try f.use(j.value, false),
+                .jump => |j| try f.use(j.value, false),
+                .enter, .repeat => |t| {
+                    // Parallel copies can load their sources in any order.
+                    if (t.len > 1) f.eax = null;
+                    for (input.arguments[t.start..][0..t.len]) |ref| try f.use(ref, false);
+                },
                 .branch => |b| {
                     try f.use(b.lhs, false);
                     try f.reserve(b.rhs);
@@ -149,6 +158,48 @@ const Emitter = struct {
             }),
             .parameter => |index| try e.put(.{ .mov_eax_arg = index }),
             else => {}, // Still in EAX.
+        }
+    }
+
+    fn loopTransfer(e: *Emitter, first: ir.Ref, refs: []const ir.Ref) !void {
+        if (refs.len == 1) return e.load(refs[0]);
+        const slots = e.frame.slots[first..][0..refs.len];
+        var readers: [ir.max_loop_values]u8 = @splat(0);
+        for (refs) |ref| {
+            const src = ref -% first;
+            if (src < refs.len) readers[src] += 1;
+        }
+
+        // Overwrite a slot only after its last reader. Follow each newly
+        // freed source until another copy still needs it.
+        const done = std.math.maxInt(u8);
+        for (0..refs.len) |i| {
+            var dst = i;
+            while (readers[dst] == 0) {
+                readers[dst] = done;
+                try e.load(refs[dst]);
+                try e.put(.{ .store_eax_rbp = slots[dst] });
+                dst = refs[dst] -% first;
+                if (dst >= refs.len) break;
+                readers[dst] -= 1;
+            }
+        }
+
+        // Only disjoint cycles remain. Save one value in ECX per cycle.
+        for (refs, 0..) |ref, i| {
+            if (readers[i] == done or ref == first + i) continue;
+            try e.put(.{ .load_ecx_rbp = slots[i] });
+            var dst = i;
+            while (true) {
+                readers[dst] = done;
+                const src = refs[dst] - first;
+                if (src == i) break;
+                try e.put(.{ .load_eax_rbp = slots[src] });
+                try e.put(.{ .store_eax_rbp = slots[dst] });
+                dst = src;
+            }
+            try e.put(.mov_eax_ecx);
+            try e.put(.{ .store_eax_rbp = slots[dst] });
         }
     }
 
@@ -265,7 +316,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             const slot = e.frame.slots[i];
             switch (v.kind) {
                 .parameter, .constant => continue,
-                .merge, .loop_param => {},
+                .merge => {},
+                .loop_param => |loop| if (input.blocks[loop.entry].exit.enter.len > 1) continue,
                 .call => |args| {
                     for (input.arguments[args.start..][0..args.len], 0..) |ref, arg| {
                         const reg: u8 = @intCast(arg);
@@ -298,17 +350,16 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         start = block.end;
         switch (block.exit) {
             .branch => |b| try e.branch(b, index + 1, patches),
-            inline .jump, .enter, .repeat => |j, tag| {
+            .jump => |j| {
                 try e.load(j.value);
                 const from = input.values[j.value].width;
                 const to = input.values[input.blocks[j.target - 1].end].width;
                 if (from != to) try e.put(if (from == .byte) .movzx_eax_al else .movzx_eax_ax);
-                switch (tag) {
-                    .jump => patches[index] = try e.jump(j.target, index + 1),
-                    .enter => {}, // Fall through to the header.
-                    .repeat => try e.bind(try e.jump(j.target, index + 1), patches[j.target]),
-                    else => unreachable,
-                }
+                patches[index] = try e.jump(j.target, index + 1);
+            },
+            .enter, .repeat => |t| {
+                try e.loopTransfer(input.blocks[t.target - 1].end, input.arguments[t.start..][0..t.len]);
+                if (block.exit == .repeat) try e.bind(try e.jump(t.target, index + 1), patches[t.target]);
             },
             .ret => |ref| {
                 try e.load(ref);

@@ -89,8 +89,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     if (statements.len != 0) for (body) |inst| {
         switch (p.tag(inst)) {
             .store_node, .store_to_inferred_ptr => {
-                if (store != null) return unsupported;
-                store = p.zir.extraData(Inst.Bin, p.data(inst).pl_node.payload_index).data;
+                if (store != null or count >= statements.len) return unsupported;
+                const stmt = statements[count];
+                if (p.tag(inst) == .store_node and p.assignment(stmt)) {
+                    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
+                    try s.assign(p.storeOperands(inst));
+                    count += 1;
+                } else store = p.storeOperands(inst);
                 continue;
             },
             .dbg_var_val, .dbg_var_ptr, .ensure_result_used => {},
@@ -150,20 +155,64 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     return false;
 }
 
-fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index) !void {
-    const update = try s.file.program.loopUpdate(block, stmt);
-    const current = s.variables.getPtr(update.store.lhs) orelse return error.UnsupportedBody;
+fn assign(s: *Sema, store: Inst.Bin) !void {
+    const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
     const width = s.values.items[current.*].width;
+    current.* = try s.coerce(try s.expression(store.rhs, 0, null), width);
+}
+
+fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index) !void {
+    const p = &s.file.program;
+    const loop = try p.loopUpdates(block, stmt);
+    // Only assignments can change the environment in this body. No new
+    // variables can invalidate pointers into the table during lowering.
+    var carried: [ir.max_loop_values]*ir.Ref = undefined;
+    var len: u8 = 0;
+    for (loop.parts) |part| for (part) |inst| {
+        if (p.tag(inst) != .store_node) continue;
+        const store = p.storeOperands(inst);
+        const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
+        if (std.mem.findScalar(*ir.Ref, carried[0..len], current) != null) continue;
+        if (len == carried.len) {
+            s.reason = .{ .loop_limit = carried.len };
+            return error.TooManyLoopValues;
+        }
+        carried[len] = current;
+        len += 1;
+    };
+    if (len == 0) return error.UnsupportedBody;
     const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .{ .target = header, .value = current.* } } });
-    current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = .{ .entry = header - 1, .back = undefined } } });
-    const edge = try s.branch(update.condition_ref, 0);
+    const initial = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+    for (carried[0..len]) |current| {
+        try s.arguments.append(s.arena, current.*);
+        const width = s.values.items[current.*].width;
+        current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = .{ .entry = header - 1, .back = undefined } } });
+    }
+    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .{ .target = header, .start = initial, .len = len } } });
+    const edge = try s.branch(loop.condition_ref, 0);
     if (edge != .runtime or edge.runtime != header) return error.UnsupportedCondition;
-    const next = try s.coerce(try s.expression(update.store.rhs, 0, null), width);
-    s.values.items[current.*].kind.loop_param.back = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
+    for (loop.parts) |part| for (part) |inst| {
+        switch (p.tag(inst)) {
+            .dbg_var_val => {
+                const ref = p.data(inst).str_op.operand;
+                try s.locals.put(s.arena, ref, try s.expression(ref, 0, null));
+            },
+            .store_node => try s.assign(p.storeOperands(inst)),
+            else => {},
+        }
+    };
+    // Statements see preceding assignments. Only the back edge transfers
+    // all final values together. The exit sees the guard's definitions.
+    const next = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+    const back = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
+    for (carried[0..len], end..) |current, param| {
+        try s.arguments.append(s.arena, current.*);
+        current.* = @intCast(param);
+        s.values.items[param].kind.loop_param.back = back;
+    }
     const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = body_end, .exit = .{ .repeat = .{ .target = header, .value = next } } });
+    try s.blocks.append(s.arena, .{ .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = len } } });
     try s.beginElse(header);
 }
 

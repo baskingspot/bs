@@ -210,33 +210,50 @@ fn blockBody(p: *const Program, i: Inst.Index) []const Inst.Index {
     return p.zir.bodySlice(block.end, block.data.body_len);
 }
 
-pub fn loopUpdate(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !struct { condition_ref: Inst.Ref, store: Inst.Bin } {
+pub fn assignment(p: *const Program, node: Ast.Node.Index) bool {
+    return switch (p.tree.nodeTag(node)) {
+        .assign, .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_div, .assign_mod, .assign_bit_and, .assign_bit_or, .assign_bit_xor => true,
+        else => false,
+    };
+}
+
+pub fn storeOperands(p: *const Program, inst: Inst.Index) Inst.Bin {
+    return p.zir.extraData(Inst.Bin, p.data(inst).pl_node.payload_index).data;
+}
+
+pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !struct { condition_ref: Inst.Ref, parts: [2][]const Inst.Index } {
     const loop = p.tree.fullWhile(stmt) orelse return error.UnsupportedBody;
     if (loop.inline_token != null or loop.payload_token != null or loop.ast.else_expr != .none) return error.UnsupportedBody;
     var buf: [2]Ast.Node.Index = undefined;
     const expr = loop.ast.then_expr;
     const cont = loop.ast.cont_expr.unwrap();
-    const update = if (cont) |step| blk: {
-        const stmts = p.tree.blockStatements(&buf, expr) orelse return error.UnsupportedBody;
-        if (stmts.len != 0) return error.UnsupportedBody;
-        break :blk step;
-    } else if (p.tree.blockStatements(&buf, expr)) |stmts| blk: {
-        if (stmts.len != 1) return error.UnsupportedBody;
-        break :blk stmts[0];
-    } else expr;
-    switch (p.tree.nodeTag(update)) {
-        .assign, .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_div, .assign_mod, .assign_bit_and, .assign_bit_or, .assign_bit_xor => {},
-        else => return error.UnsupportedBody,
-    }
+    const stmts = p.tree.blockStatements(&buf, expr) orelse &.{expr};
     const body = p.blockBody(i);
     if (body.len != 2 or p.tag(body[0]) != .block or p.tag(body[1]) != .repeat) return error.UnsupportedBody;
     const cond = try p.conditional(body[0]);
     if (cond.yes.len == 0 or p.tag(cond.yes[0]) != .block or cond.no.len != 1 or try p.result(cond.no) != .void_value) return error.UnsupportedBody;
-    const instructions = if (cont != null) cond.yes[1..] else p.blockBody(cond.yes[0]);
-    for (instructions) |inst| {
-        if (p.tag(inst) == .store_node) return .{ .condition_ref = cond.condition, .store = p.zir.extraData(Inst.Bin, p.data(inst).pl_node.payload_index).data };
+    // The continue expression appears before the body in source order,
+    // but its instructions follow the body block on the true edge.
+    const parts = [2][]const Inst.Index{ p.blockBody(cond.yes[0]), cond.yes[1..] };
+    const nodes = [2][]const Ast.Node.Index{ stmts, if (cont) |step| &.{step} else &.{} };
+    for (parts, nodes) |instructions, statements| {
+        var n: usize = 0;
+        for (instructions) |inst| {
+            if (p.tag(inst) != .store_node and p.tag(inst) != .dbg_var_val) continue;
+            if (n == statements.len) return error.UnsupportedBody;
+            const node = statements[n];
+            if (p.tag(inst) == .store_node) {
+                if (!p.assignment(node)) return error.UnsupportedBody;
+            } else {
+                if (p.tree.nodeTag(node) != .simple_var_decl) return error.UnsupportedBody;
+                const local = p.tree.simpleVarDecl(node);
+                if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const or local.comptime_token != null) return error.UnsupportedBody;
+            }
+            n += 1;
+        }
+        if (n != statements.len) return error.UnsupportedBody;
     }
-    return error.UnsupportedBody;
+    return .{ .condition_ref = cond.condition, .parts = parts };
 }
 
 pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {

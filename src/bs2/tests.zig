@@ -679,7 +679,51 @@ test "loop guards see the updated value and retain parameters across calls" {
     const image = try s.finish();
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 42 });
-    try testing.expectError(error.UnsupportedBody, s.compile("export fn answer() u8 { var n: u8 = 0; while (n < 42) { n += 1; n += 2; } return n; }", "answer"));
+    try testing.expectError(error.UnsupportedBody, s.compile("export fn answer() u8 { var n: u8 = 0; while (n < 42) { n += 1; break; } return n; }", "answer"));
+}
+
+test "loop assignments see earlier writes and transfer the final values together" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn sum(n: u8) u16 {
+        \\    var i: u8 = 0;
+        \\    var total: u16 = 7;
+        \\    total += 3;
+        \\    while (i < n) {
+        \\        i += 1;
+        \\        total += i;
+        \\        total += 2;
+        \\    }
+        \\    total -= 10;
+        \\    return total;
+        \\}
+        \\fn swap(n: u8) u8 {
+        \\    var a: u8 = 3;
+        \\    var b: u8 = 7;
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        const old = a;
+        \\        a = b;
+        \\        b = old;
+        \\    }
+        \\    return a * 2 + b;
+        \\}
+        \\export fn answer() u8 { return @intCast(sum(3) + swap(2) + swap(3)); }
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var scratch: [32]u32 = undefined;
+    for (0..256) |n| {
+        const expected = n * (n + 1) / 2 + 2 * n;
+        try testing.expectEqual(expected, try job.input.execute(&.{@intCast(n)}, &.{}, &scratch, 514));
+    }
+    try testing.expect(try s.accept(try job.run()));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
 }
 
 test "joined locals keep the selected value across calls and skip untaken traps" {

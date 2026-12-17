@@ -9,6 +9,7 @@ pub const Reason = union(enum) {
     overflow: u8,
     untyped_bit_not,
     division_by_zero,
+    loop_limit: u8,
     narrowing: struct { from: u8, to: u8 },
     argument_count: struct { expected: u8, found: u8 },
     syntax,
@@ -37,6 +38,7 @@ pub const Diagnostic = struct {
             .overflow => |bits| try w.print("overflow of integer type 'u{d}'\n", .{bits}),
             .untyped_bit_not => try w.writeAll("bitwise not operation on type 'comptime_int'\n"),
             .division_by_zero => try w.writeAll("division by zero here causes illegal behavior\n"),
+            .loop_limit => |limit| try w.print("bs2 supports updating at most {d} distinct variables per loop\n", .{limit}),
             .narrowing => |r| try w.print("u{d} cannot represent all values of u{d}\n", .{ r.to, r.from }),
             .argument_count => |n| try w.print("expected {d} argument{s}, found {d}\n", .{ n.expected, if (n.expected == 1) "" else "s", n.found }),
             .syntax => try w.writeAll("syntax error\n"),
@@ -51,6 +53,7 @@ test "reasons preserve unsigned values, widths and one-based byte locations" {
         .{ .{ .out_of_range = .{ .value = std.math.maxInt(u64), .bits = 32 } }, "value 18446744073709551615 does not fit in u32" },
         .{ .{ .narrowing = .{ .from = 32, .to = 8 } }, "u8 cannot represent all values of u32" },
         .{ .syntax, "syntax error" },
+        .{ .{ .loop_limit = 16 }, "bs2 supports updating at most 16 distinct variables per loop" },
         .{ .lowering, "failed to lower source to ZIR" },
     };
     for (cases) |case| {
