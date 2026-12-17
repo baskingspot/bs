@@ -67,6 +67,7 @@
             ++ pkgs.lib.optionals (pkgs.stdenv.hostPlatform.isLinux && pkgs.stdenv.hostPlatform.isx86_64) [
               pkgs.qemu-user
             ];
+            env.ZIG_DEBUG_CMD = "1";
             env.ZIG_SRC = toolchain.zigSrc;
             env.ZIG_SRC_0_16 = toolchain.zigOldSrc;
             env.BS_ZIG_0_16 = "${toolchain.zigOld}/zig";

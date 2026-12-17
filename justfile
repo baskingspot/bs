@@ -1,6 +1,9 @@
 # bs: fast Debug-mode compiler for Zig 0.17 and 0.16. `just --list` shows the recipes.
 # AGENTS.md holds the working conventions.
 
+# Zig builds Maker before build.zig can set the test optimization mode.
+export ZIG_DEBUG_CMD := "1"
+
 [private]
 default:
     @just --list

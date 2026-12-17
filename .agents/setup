@@ -88,11 +88,10 @@ ln -sfn "$cache/zig-$ZIG_OLD_VERSION-src" "$repo_root/upstream-0.16"
 "$bin_dir/zig" version
 "$cache/zig-$ZIG_HOST-$ZIG_OLD_VERSION/zig" version
 
-# `zig build` compiles its build runner into the global cache once per
-# cache, about 85 s on a 4-vCPU orb; compiling it here keeps it out of each
-# orb's first `zig build test`. Orbs only.
+# Warm the same Debug Maker that the test recipes use. The build graph's
+# optimize option cannot select the mode of Maker itself.
 if [ "$ZIG_HOST" = x86_64-linux ]; then
-  (cd "$repo_root" && time "$bin_dir/zig" build --help >/dev/null)
+  (cd "$repo_root" && time ZIG_DEBUG_CMD=1 "$bin_dir/zig" build --help >/dev/null)
 fi
 
 # monstar, a C acceptance target in tools/corpus, links the system's
