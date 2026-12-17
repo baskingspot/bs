@@ -122,6 +122,58 @@ test "failed scalar edits point to the leaf, typed alias or argument that reject
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "module-local aliases and same-named siblings rebind across edits and rollback" {
+    const paths = @import("import_path");
+    const root =
+        \\const unused = @import("unused");
+        \\export fn answer() u8 { return @import("api").pick() + @import("std").pick(); }
+    ;
+    const api =
+        \\const unused = @import("never.zig");
+        \\pub fn pick() u8 { return @import("sub/pick.zig").pick(); }
+    ;
+    const sibling = "pub fn pick() u8 { return @import(\"api\").pick(); }";
+    const one = "pub fn pick() u8 { return 1; }";
+    const two = "pub fn pick() u8 { return 2; }";
+    var retained = Session.init(gpa);
+    defer retained.deinit();
+    for ([_]struct { []const u8, [:0]const u8, usize }{
+        .{ "left", one, 0 }, .{ "left", two, 4 }, .{ "right", one, 4 }, .{ "left", one, 4 },
+    }) |edit| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var modules: paths.Modules = .empty;
+        try modules.put(a, "main", .{ .root = "std.zig", .deps = .empty });
+        for ([_][]const u8{ "std", "left", "right" }) |id| {
+            try modules.put(a, id, .{ .root = try a.print("mod:{s}:std.zig", .{id}), .deps = .empty });
+        }
+        try modules.getPtr("main").?.deps.put(a, "api", "std");
+        try modules.getPtr("main").?.deps.put(a, "unused", if (std.mem.eql(u8, edit[0], "left")) "right" else "left");
+        try modules.getPtr("std").?.deps.put(a, "api", edit[0]);
+        const expected = if (std.mem.eql(u8, edit[0], "left")) "mod:left:std.zig" else "mod:right:std.zig";
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        var clean: []u8 = undefined;
+        for ([_]*Session{ &fresh, &retained }) |s| {
+            _ = try s.request("std.zig", "answer");
+            s.setModules(modules);
+            try testing.expectEqualStrings("mod:std:std.zig", (try s.supply(root)).?);
+            try testing.expectEqualStrings("std:std.zig", (try s.supply(api)).?);
+            try testing.expectEqualStrings("mod:std:sub/pick.zig", (try s.supply("pub fn pick() u8 { return 9; }")).?);
+            try testing.expectEqualStrings(expected, (try s.supply(sibling)).?);
+            try testing.expectEqual(null, try s.supply(edit[1]));
+            try s.generate();
+            const image = try s.finish();
+            defer gpa.free(image);
+            if (s == &fresh) clean = try a.dupe(u8, image) else try testing.expectEqualSlices(u8, clean, image);
+        }
+        try testing.expectEqual(edit[2], retained.committed.?.reused);
+        _ = try retained.request("std.zig", "answer");
+        try testing.expectError(error.UnsupportedImport, retained.supply(root));
+    }
+}
+
 test "a redirected alias diagnoses the failing segment after library demand and rollback" {
     const root =
         \\const lib = @import("std");

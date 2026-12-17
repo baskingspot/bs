@@ -5,9 +5,9 @@ const std = @import("std");
 const testing = std.testing;
 
 const frontend = @import("frontend");
-const names = @import("names");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+const names = @import("names");
 
 const arch: std.Target.Cpu.Arch = .x86_64;
 const os: std.Target.Os.Tag = .linux;

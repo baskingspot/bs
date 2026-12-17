@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const import_path = @import("import_path");
 const translate_c = @import("translate_c");
 
 pub const usage =
@@ -23,6 +24,7 @@ pub const usage =
     \\Tests run by default. -fno-emit-bin checks only. --test-no-exec and --listen=- build without running.
     \\Objects contain all exports and default to <root>.o. No entry point is required.
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
+    \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file.zig)...; the first module is main.
     \\Executable options: [file.c | file.o | lib.a]... -fentry=<name> (default main), -target <triple> (default native), -O Debug
     \\Currently supports static x86_64-linux Debug executables with an
     \\export fn main() u8 entry point and imports of sibling Zig files.
@@ -51,10 +53,46 @@ pub const Command = union(enum) {
 
 pub const Listen = struct { name: []const u8, cache_dir: []const u8 };
 
+pub const Graph = struct {
+    modules: import_path.Modules = .empty,
+    roots: std.ArrayList([]const u8) = .empty,
+
+    fn add(g: *Graph, arena: Allocator, spec: []const u8, deps: import_path.Deps) !void {
+        const id, const file = std.mem.cutScalar(u8, spec, '=') orelse return error.InvalidRoot;
+        if (id.len == 0 or std.mem.findAny(u8, id, "/:") != null) return error.InvalidModule;
+        const base = Io.Dir.path.basename(file);
+        if (!std.mem.endsWith(u8, base, ".zig") or std.mem.findScalar(u8, base, ':') != null) return error.InvalidRoot;
+        if (g.modules.contains(id)) return error.DuplicateModule;
+        const logical = if (g.modules.count() == 0) base else try arena.print("mod:{s}:{s}", .{ id, base });
+        try g.modules.put(arena, id, .{ .root = logical, .deps = deps });
+        try g.roots.append(arena, file);
+    }
+
+    fn validate(g: *const Graph, arena: Allocator) !void {
+        if (g.modules.count() == 0) return;
+        var reached: std.array_hash_map.Auto(usize, void) = .empty;
+        try reached.put(arena, 0, {});
+        var i: usize = 0;
+        while (i < reached.count()) : (i += 1) {
+            for (g.modules.values()[reached.keys()[i]].deps.values()) |target| {
+                const index = g.modules.getIndex(target) orelse return error.UnknownModule;
+                try reached.put(arena, index, {});
+            }
+        }
+        if (reached.count() != g.modules.count()) return error.UnusedModule;
+    }
+
+    pub fn source(g: *const Graph, main: []const u8, name: []const u8) struct { []const u8, []const u8 } {
+        const n = import_path.named(name) orelse return .{ main, name };
+        return .{ g.roots.items[g.modules.getIndex(n.module).?], n.relative };
+    }
+};
+
 pub const Test = struct {
     const Emit = union(enum) { none, temporary, path: []const u8 };
 
     root: []const u8,
+    graph: Graph,
     zig_lib_dir: ?[]const u8,
     target: []const u8,
     filters: []const []const u8,
@@ -65,6 +103,7 @@ pub const Test = struct {
 
 pub const Build = struct {
     root: []const u8,
+    graph: Graph,
     zig_lib_dir: ?[]const u8,
     c_sources: []const []const u8,
     objects: []const []const u8,
@@ -144,7 +183,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var target: ?[]const u8 = null;
     var debug = false;
     var listen = false;
-    var module_root = false;
+    var graph: Graph = .{};
+    var deps: import_path.Deps = .empty;
     // Maker supplies all five. Only --zig-lib-dir also applies outside listen mode.
     const MakerOption = enum { @"--name", @"--cache-dir", @"--global-cache-dir", @"--build-root", @"--zig-lib-dir" };
     var maker: std.EnumMap(MakerOption, []const u8) = .{};
@@ -187,11 +227,22 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
             maker.put(key, args[i]);
-        } else if (std.mem.cutPrefix(u8, arg, "-Mroot=")) |file| {
-            if (root != null) return error.UnexpectedArgument;
-            if (!std.mem.endsWith(u8, file, ".zig")) return error.InvalidRoot;
-            module_root = true;
-            root = file;
+        } else if (std.mem.eql(u8, arg, "--dep")) {
+            i += 1;
+            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
+            const alias, const id = std.mem.cutScalar(u8, args[i], '=') orelse .{ args[i], args[i] };
+            if (alias.len == 0 or id.len == 0) return error.InvalidModule;
+            for ([_][]const u8{ "root", "std", "builtin" }) |reserved| {
+                if (std.mem.eql(u8, alias, reserved)) return error.ReservedImport;
+            }
+            if (deps.contains(alias)) return error.DuplicateImport;
+            try deps.put(arena, alias, id);
+        } else if (std.mem.cutPrefix(u8, arg, "-M")) |spec| {
+            if (root != null and graph.modules.count() == 0) return error.UnsupportedOption;
+            try graph.add(arena, spec, deps);
+            root = graph.roots.items[0];
+            deps = .empty;
+            debug = false;
         } else if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
             if (is_test or object) return error.UnsupportedOption;
             if (entry != null) return error.DuplicateOption;
@@ -241,15 +292,18 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     const triple = target orelse "native";
     if (translate) return .{ .translate_c = .{ .header = file, .target = triple, .options = options.items } };
     const zig_lib_dir = maker.fetchRemove(.@"--zig-lib-dir");
-    if (!listen and (module_root or maker.count() != 0)) return error.UnsupportedOption;
+    if (deps.count() != 0) return error.MissingModule;
+    try graph.validate(arena);
+    if (!listen and maker.count() != 0) return error.UnsupportedOption;
     if (listen and (output != null or emit == .path)) return error.ListenWithExplicitOutput;
-    const default_name = if (!is_test) Io.Dir.path.stem(file) else if (module_root) "root" else "test";
+    const default_name = if (!is_test) Io.Dir.path.stem(file) else if (graph.modules.count() != 0) graph.modules.keys()[0] else "test";
     const name = maker.get(.@"--name") orelse default_name;
     if (listen and (name.len == 0 or std.mem.findAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))) return error.InvalidOutput;
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
     const listener: ?Listen = if (listen) .{ .name = name, .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache" } else null;
     if (is_test) return .{ .@"test" = .{
         .root = file,
+        .graph = graph,
         .zig_lib_dir = zig_lib_dir,
         .target = triple,
         .filters = filters.items,
@@ -259,6 +313,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     } };
     const build: Build = .{
         .root = file,
+        .graph = graph,
         .zig_lib_dir = zig_lib_dir,
         .c_sources = c_sources.items,
         .objects = objects.items,
@@ -327,8 +382,36 @@ test "Zig source commands retain --zig-lib-dir without enabling Maker options" {
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "lib", "--name", "app" }));
 }
 
+test "module options bind to the next -M, including forward references and cycles" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = (try parse(a, &.{
+        "run",        "-Odebug",               "--dep",                "item=second", "-Mapp=src/main.zig",
+        "--dep",      "app",                   "-Mfirst=one/main.zig", "-Odebug",     "--dep",
+        "item=first", "-Msecond=two/main.zig",
+    })).run;
+    const graph = &b.graph.modules;
+    try testing.expectEqualStrings("src/main.zig", b.root);
+    try testing.expectEqualStrings("mod:second:main.zig", import_path.lookup(graph, "main.zig", "item").?);
+    try testing.expectEqualStrings("mod:first:main.zig", import_path.lookup(graph, "mod:second:sub/x.zig", "item").?);
+    try testing.expectEqualStrings("main.zig", import_path.lookup(graph, "mod:first:main.zig", "app").?);
+    try testing.expectEqual(null, import_path.lookup(graph, "mod:first:main.zig", "item"));
+    const host, const relative = b.graph.source(b.root, "mod:first:sub/x.zig");
+    try testing.expectEqualStrings("one/main.zig", host);
+    try testing.expectEqualStrings("sub/x.zig", relative);
+    try testing.expectError(error.UnknownModule, parse(a, &.{ "run", "--dep", "x", "-Ma=a.zig" }));
+    try testing.expectError(error.UnusedModule, parse(a, &.{ "run", "-Ma=a.zig", "-Mx=x.zig" }));
+    try testing.expectError(error.MissingModule, parse(a, &.{ "run", "-Ma=a.zig", "--dep", "x" }));
+    try testing.expectError(error.DuplicateModule, parse(a, &.{ "run", "-Ma=a.zig", "-Ma=b.zig" }));
+    try testing.expectError(error.DuplicateImport, parse(a, &.{ "run", "--dep", "x", "--dep", "x=y", "-Ma=a.zig" }));
+    try testing.expectError(error.ReservedImport, parse(a, &.{ "run", "--dep", "std=x", "-Ma=a.zig" }));
+}
+
 test "listen accepts one Maker root and confines output to its digest directory" {
-    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const b = (try parse(a, &.{ "build-exe", "-Odebug", "-Mroot=src/app.zig", "--name", "tool", "--cache-dir", "cache", "--listen=-" })).build_exe;
     try testing.expectEqualStrings("src/app.zig", b.root);
     try testing.expectEqualStrings("tool", b.listen.?.name);

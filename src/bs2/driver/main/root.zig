@@ -191,6 +191,7 @@ fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, 
 const Revision = struct {
     arena: Allocator,
     root: []const u8,
+    graph: cli.Graph = .{},
     compiler: ?[]const u8 = null,
     zig_lib_dir: ?[]const u8 = null,
     reading: ?[]const u8,
@@ -206,8 +207,9 @@ const Revision = struct {
 
     fn path(r: *Revision, name: []const u8) ![]const u8 {
         if (Session.stdRelative(name)) |relative| return Dir.path.join(r.arena, &.{ r.zig_lib_dir.?, "std", relative });
-        const parent = Dir.path.dirname(r.root) orelse return r.arena.dupe(u8, name);
-        return Dir.path.join(r.arena, &.{ parent, name });
+        const root, const relative = r.graph.source(r.root, name);
+        const parent = Dir.path.dirname(root) orelse return r.arena.dupe(u8, relative);
+        return Dir.path.join(r.arena, &.{ parent, relative });
     }
 
     fn upstream(r: *Revision, process: std.process.Init) ![]const u8 {
@@ -253,6 +255,12 @@ const Revision = struct {
         };
         // supply rolls back its own failures and leaves the diagnostic for us.
         errdefer if (session.state != .idle) session.cancel();
+        r.graph = switch (command) {
+            .@"test" => |t| t.graph,
+            .build_exe, .build_obj, .run => |b| b.graph,
+            else => unreachable,
+        };
+        session.setModules(r.graph.modules);
         const listen = command.listener() != null;
         if (listen and command == .build_exe) for (command.build_exe.c_sources) |source| try r.watch(source);
         while (requested) |name| {

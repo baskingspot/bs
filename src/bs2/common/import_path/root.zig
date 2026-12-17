@@ -14,12 +14,37 @@ pub const Error = mem.Allocator.Error || error{ OutsidePackage, NamedModule, For
 // therefore cannot shadow a file from the standard library.
 pub const std_prefix = "std:";
 
+pub fn isMain(name: []const u8) bool {
+    return mem.findScalar(u8, name, ':') == null;
+}
+
 pub fn stdRelative(name: []const u8) ?[]const u8 {
     return mem.cutPrefix(u8, name, std_prefix);
 }
 
+/// Main files have no prefix. Other modules use their -M identity, never
+/// the local --dep alias or a host directory.
+pub const Named = struct { module: []const u8, relative: []const u8 };
+
+pub fn named(name: []const u8) ?Named {
+    const rest = mem.cutPrefix(u8, name, "mod:") orelse return null;
+    const id, const relative = mem.cutScalar(u8, rest, ':') orelse return null;
+    if (id.len == 0 or mem.findAny(u8, id, "/\x00") != null) return null;
+    return .{ .module = id, .relative = relative };
+}
+
+pub const Deps = std.array_hash_map.String([]const u8);
+pub const Modules = std.array_hash_map.String(struct { root: []const u8, deps: Deps });
+
+pub fn lookup(modules: *const Modules, importer: []const u8, literal: []const u8) ?[]const u8 {
+    if (modules.count() == 0 or stdRelative(importer) != null) return null;
+    const owner = if (named(importer)) |n| modules.get(n.module).? else modules.values()[0];
+    const target = owner.deps.get(literal) orelse return null;
+    return modules.get(target).?.root;
+}
+
 pub fn canonical(name: []const u8) bool {
-    const relative = stdRelative(name) orelse name;
+    const relative = if (named(name)) |n| n.relative else stdRelative(name) orelse name;
     if (mem.findAny(u8, relative, "\x00:") != null) return false;
     var components = mem.splitScalar(u8, relative, '/');
     while (components.next()) |part| {

@@ -47,6 +47,7 @@ state: union(enum) {
         snapshot: Snapshot,
         paths: std.array_hash_map.String(void),
         selection: ?TestSelection = null,
+        modules: import_path.Modules = .empty,
         queue: ?Snapshot.Queue = null,
     },
     relink,
@@ -364,6 +365,14 @@ pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelect
     return path;
 }
 
+/// Attach the validated graph before the first supply. Discovery borrows
+/// it until the final supply or cancellation. Files own resolved edges.
+pub fn setModules(s: *Session, modules: import_path.Modules) void {
+    const d = &s.state.discovering;
+    assert(d.snapshot.files.by_path.count() == 0);
+    d.modules = modules;
+}
+
 /// Null means discovery is complete and lowering can start.
 pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     if (s.state != .discovering) return error.NotRequested;
@@ -373,7 +382,7 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     const files = &d.snapshot.files;
     const path = d.paths.keys()[files.by_path.count()];
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
-    const imports = try files.observe(s.gpa, arena, path, bytes, previous, &s.diagnostic);
+    const imports = try files.observe(s.gpa, arena, path, bytes, &d.modules, previous, &s.diagnostic);
     for (imports) |dep| try d.paths.put(arena, dep, {});
     if (files.by_path.count() < d.paths.count()) return d.paths.keys()[files.by_path.count()];
     if (d.selection == null and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and

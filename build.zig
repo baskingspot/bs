@@ -122,6 +122,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("diagnostic", diagnostic);
     const platform = domains.add("common/target");
     const cli = domains.add("driver/cli");
+    cli.addImport("import_path", import_path);
     const toolchain = domains.add("driver/toolchain");
     const cc = domains.add("interop/cc");
     cc.addImport("target", platform);
@@ -221,8 +222,10 @@ pub fn build(b: *std.Build) void {
         bs2_step.dependOn(&smoke.step);
 
         const project = b.addWriteFiles();
+        _ = project.add("lib/app.zig", "pub fn answer() u8 { return @import(\"leaf.zig\").value(); } test { @compileError(\"dependency test\"); }");
+        _ = project.add("lib/leaf.zig", "pub fn value() u8 { return 42; }");
         _ = project.add("app.zig",
-            \\export fn main() u8 { return 42; }
+            \\export fn main() u8 { return @import("lib").answer(); }
             \\test "answer" { if (main() != 42) return error.Wrong; }
         );
         const graph = b.addRunArtifact(driver_exe);
@@ -232,6 +235,7 @@ pub fn build(b: *std.Build) void {
             \\comptime { if (@import("builtin").mode != .debug) @compileError("expected a Debug configurer"); }
             \\pub fn build(b: *std.Build) void {
             \\    const root = b.createModule(.{ .root_source_file = b.path("app.zig"), .target = b.graph.host, .optimize = .debug });
+            \\    root.addImport("lib", b.createModule(.{ .root_source_file = b.path("lib/app.zig"), .optimize = .debug }));
             \\    const exe = b.addExecutable(.{ .name = "configurer", .root_module = root });
             \\    const run = b.addRunArtifact(exe);
             \\    run.expectExitCode(42);

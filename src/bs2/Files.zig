@@ -29,13 +29,25 @@ pub const File = struct {
     program: Program,
     // A reused importer can outlive any of its targets. Cache paths, never files.
     imports: std.array_hash_map.String([]const u8),
+    named: import_path.Deps,
     symbols: []const []const u8,
 
     pub fn declaration(file: *const File, index: usize) Decl {
         return .{ .file = file, .decl = file.program.decls.values()[index], .symbol = file.symbols[index] };
     }
 
-    fn parse(gpa: Allocator, path: []const u8, source: [:0]const u8, failure: *?Diagnostic) !*File {
+    fn sameImports(file: *const File, modules: *const import_path.Modules) bool {
+        if (modules.count() == 0) return file.named.count() == 0;
+        for (file.program.imports) |literal| {
+            const cached = file.named.get(literal);
+            if (import_path.lookup(modules, file.path, literal)) |target| {
+                if (!std.mem.eql(u8, cached orelse return false, target)) return false;
+            } else if (cached != null) return false;
+        }
+        return true;
+    }
+
+    fn parse(gpa: Allocator, path: []const u8, source: [:0]const u8, modules: *const import_path.Modules, failure: *?Diagnostic) !*File {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -44,16 +56,23 @@ pub const File = struct {
         file.program = try Program.parse(gpa, a, path, try a.dupeSentinel(u8, source, 0), failure);
         errdefer file.program.deinit(gpa);
         file.imports = .empty;
+        file.named = .empty;
         try file.imports.ensureTotalCapacity(a, file.program.imports.len);
         const std_file = import_path.stdRelative(path);
+        const relative = if (import_path.named(path)) |n| n.relative else std_file orelse path;
+        const prefix = path[0 .. path.len - relative.len];
         for (file.program.imports) |literal| {
-            if (std.mem.eql(u8, literal, "builtin") or std.mem.eql(u8, literal, "std")) continue;
-            const resolved = import_path.resolve(a, std_file orelse file.path, literal) catch |err| switch (err) {
+            if (std.mem.eql(u8, literal, "builtin") or std.mem.eql(u8, literal, "std") or std.mem.eql(u8, literal, "root")) continue;
+            if (import_path.lookup(modules, path, literal)) |target| {
+                try file.named.put(a, literal, try a.dupe(u8, target));
+                continue;
+            }
+            const resolved = import_path.resolve(a, relative, literal) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NamedModule => if (std_file != null) continue else return error.UnsupportedImport,
                 else => return error.UnsupportedImport,
             };
-            file.imports.putAssumeCapacity(literal, if (std_file != null) try std.mem.concat(a, u8, &.{ import_path.std_prefix, resolved }) else resolved);
+            file.imports.putAssumeCapacity(literal, if (prefix.len != 0) try std.mem.concat(a, u8, &.{ prefix, resolved }) else resolved);
         }
         const decls = &file.program.decls;
         const symbols = try a.alloc([]const u8, decls.count());
@@ -117,14 +136,19 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar }, scratch: Alloca
     var public = false;
     for (0..64) |_| switch (start) {
         .import => |literal| {
-            const path = if (std.mem.eql(u8, literal, "std")) import_path.std_prefix ++ "std.zig" else file.imports.get(literal) orelse return error.UnsupportedImport;
+            const path = if (std.mem.eql(u8, literal, "std"))
+                import_path.std_prefix ++ "std.zig"
+            else if (std.mem.eql(u8, literal, "root"))
+                files.by_path.keys()[0]
+            else
+                file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedImport;
             const index = files.by_path.getIndex(path) orelse {
                 files.missing = path;
                 return error.MissingFile;
             };
             const imported = files.by_path.values()[index];
             public = imported != file;
-            if (public and import_path.stdRelative(path) == null) try reached.append(scratch, index);
+            if (public and import_path.isMain(path)) try reached.append(scratch, index);
             file = imported;
             if (rest == fields.len) return error.ExpectedFunction;
             start = .{ .decl = fields[rest] };
@@ -169,20 +193,20 @@ pub fn checkPath(path: []const u8) !void {
     if (std.mem.findAny(u8, path, "/\\:\x00") != null or !std.mem.endsWith(u8, path, ".zig")) return error.UnsupportedImport;
 }
 
-pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, bytes: [:0]const u8, previous: *const Files, failure: *?Diagnostic) ![]const []const u8 {
+pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, bytes: [:0]const u8, modules: *const import_path.Modules, previous: *const Files, failure: *?Diagnostic) ![]const []const u8 {
     try files.by_path.ensureUnusedCapacity(arena, 1);
     const file = reuse: {
         if (previous.by_path.get(path)) |prev| {
-            if (std.mem.eql(u8, bytes, prev.program.tree.source)) break :reuse prev;
+            if (std.mem.eql(u8, bytes, prev.program.tree.source) and prev.sameImports(modules)) break :reuse prev;
         }
         files.parsed += 1;
-        break :reuse try File.parse(gpa, path, bytes, failure);
+        break :reuse try File.parse(gpa, path, bytes, modules, failure);
     };
     files.by_path.putAssumeCapacity(file.path, file);
     files.missing = null;
     // Only demand pulls files from library namespaces. Loading std.zig
     // must not read every std module or register their tests.
-    if (import_path.stdRelative(path) != null) return &.{};
+    if (!import_path.isMain(path)) return &.{};
     return file.imports.values();
 }
 
