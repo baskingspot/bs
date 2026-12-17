@@ -6,6 +6,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const Diagnostic = @import("diagnostic").Diagnostic;
+const Inst = @import("frontend").Zir.Inst;
 const import_path = @import("import_path");
 const names = @import("names");
 
@@ -95,8 +96,19 @@ pub const Decl = struct {
     file: *const File,
     decl: Program.Decl,
     symbol: []const u8,
-    enclosing: ?[]const u8,
+    enclosing: ?Enclosing,
     instance: []const Program.Argument,
+
+    pub const Enclosing = struct {
+        source: []const u8,
+        parent: []const u8,
+        ordinal: usize,
+        owner: Inst.Index,
+    };
+
+    pub fn source(d: Decl) []const u8 {
+        return if (d.enclosing) |e| e.source else d.file.program.tree.getNodeSource(d.decl.src_node);
+    }
 
     pub fn init(file: *const File, decl: Program.Decl, symbol: []const u8) Decl {
         return .{ .file = file, .decl = decl, .symbol = symbol, .enclosing = null, .instance = &.{} };

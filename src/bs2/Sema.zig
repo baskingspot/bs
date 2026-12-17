@@ -402,10 +402,43 @@ fn blockFailure(s: *Sema, i: Inst.Index) !void {
     try s.endReturn(try s.coerce(.{ .literal = @backingInt(i.toRef()) }, usize_type));
 }
 
-// A const initialized by a runtime call still refers to that call's ZIR.
-// Never re-run the initializer to turn it into a comptime value.
+// Decode only immutable scalar initializers. A method has its own IR and
+// can be analyzed after replay, when the enclosing locals no longer exist.
+fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
+    const p = &s.file.program;
+    const captured = p.zir.getStructDecl(owner).captures[slot].unwrap();
+    if (captured != .instruction) return error.UnsupportedCapture;
+    const i = captured.instruction;
+    const ref = i.toRef();
+    switch (p.tag(i)) {
+        .decl_val => {
+            // Observe a file scalar again in this method, so changing a
+            // type alias invalidates its users even on enclosing replay.
+            const decl = p.decls.get(try p.declName(ref)) orelse return error.UnsupportedCapture;
+            if (decl.kind != .@"const") return error.UnsupportedCapture;
+            return s.rootLocal(i);
+        },
+        .as_node => {
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            const dest = try Program.generic.castTarget(p.zir, cast.dest_type);
+            if (dest.toIndex() != null) return error.UnsupportedCapture;
+            if (cast.operand.toIndex() != null) _ = p.integer(cast.operand) catch return error.UnsupportedCapture;
+        },
+        .int, .negate => _ = p.integer(ref) catch return error.UnsupportedCapture,
+        else => return error.UnsupportedCapture,
+    }
+    return s.infer(ref, 0, null);
+}
+
 fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (s.locals.get(ref)) |local| return local;
+    if (s.caller.enclosing) |e| if (ref.toIndex()) |i| {
+        const p = &s.file.program;
+        if (p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) {
+            const captured = try s.capturedScalar(e.owner, p.data(i).extended.small);
+            return captured;
+        }
+    };
     const outer = s.outer orelse return null;
     const local = try outer.findLocal(ref) orelse return null;
     if (local == .type_value or (local == .integer and local.integer == .literal)) return local;
@@ -431,26 +464,35 @@ fn localOrdinal(s: *Sema, owner: Inst.Index) !usize {
     return error.UnknownNamespace;
 }
 
-fn localMethod(s: *Sema, ordinal: usize, member: []const u8) !Files.Decl {
+fn localMethod(s: *Sema, e: Files.Decl.Enclosing, index: Inst.Index) !Files.Decl {
     const p = &s.file.program;
-    if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
-    const ns = s.namespaces.items[ordinal];
-    if (ns.captures.len != 0) return error.UnsupportedCapture;
-    const index = try p.findMember(ns.decls, member) orelse return error.UnknownFunction;
     const method = namespace.method(&p.zir, index) orelse return error.ExpectedFunction;
     try p.checkDecl(method.decl);
-    const parent = s.caller.symbol;
     return .{
         .file = s.file,
         .decl = method.decl,
-        .symbol = try s.symbols.print(":local:{d}:{s}:{d}:{s}", .{ parent.len, parent, ordinal, member }),
-        .enclosing = s.caller.enclosing orelse p.tree.getNodeSource(s.caller.decl.src_node),
+        .symbol = try s.symbols.print(":local:{d}:{s}:{d}:{s}", .{ e.parent.len, e.parent, e.ordinal, method.name }),
+        .enclosing = e,
         .instance = &.{},
     };
 }
 
 fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(usize), origin: *Files.Origin) !Files.Decl {
-    if (local) |ordinal| return s.localMethod(ordinal, target.start.decl);
+    const p = &s.file.program;
+    if (local) |ordinal| {
+        if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
+        const ns = s.namespaces.items[ordinal];
+        const index = try p.findMember(ns.decls, target.start.decl) orelse return error.UnknownFunction;
+        return s.localMethod(.{ .source = s.caller.source(), .parent = s.caller.symbol, .ordinal = ordinal, .owner = ns.owner }, index);
+    }
+    // A bare call in a method can name a sibling or a file declaration.
+    // AstGen has already rejected ambiguous references.
+    if (s.caller.enclosing) |e| {
+        if (target.start == .decl and target.fields.len == 0) {
+            const ns = p.zir.getStructDecl(e.owner);
+            if (try p.findMember(ns.decls, target.start.decl)) |index| return s.localMethod(e, index);
+        }
+    }
     return s.files.bind(.call, s.arena, s.file, target, reached, origin);
 }
 

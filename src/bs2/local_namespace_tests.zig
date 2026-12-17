@@ -113,11 +113,72 @@ test "trivial captures invalidate local helpers, aliases share only their owner"
     }
 }
 
+test "sibling calls share the qualified method and replay the enclosing captures" {
+    const prefix = "fn left() u8 { const T = u8; const n: T = ";
+    const body =
+        \\; const m = 22;
+        \\const S = struct {
+        \\    fn run() T { return other(m); }
+        \\    fn other(x: T) T { return x + n; }
+        \\};
+        \\const Alias = S;
+        \\return Alias.run() + S.other(1); }
+        \\fn right() u8 {
+        \\    const n = 5;
+        \\    const S = struct {
+        \\        fn run() u8 { return other(); }
+        \\        fn other() u8 { return n; }
+        \\    };
+        \\    return S.run();
+        \\}
+        \\export fn start() u8 { return left() + right(); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ prefix ++ "13" ++ body, 54, 0 },
+        .{ prefix ++ "17" ++ body, 62, 4 },
+        .{ "fn pad() u8 { return 3; }\n" ++ prefix ++ "17" ++ body, 62, 7 },
+    }) |case| {
+        const image = try s.compile(case[0], "start");
+        defer gpa.free(image);
+        try testing.expectEqual(7, s.committed.?.units.count());
+        try testing.expectEqual(case[2], s.committed.?.reused);
+        var clean = Session.init(gpa);
+        defer clean.deinit();
+        const fresh = try clean.compile(case[0], "start");
+        defer gpa.free(fresh);
+        try testing.expectEqualSlices(u8, fresh, image);
+        if (tests.native) try tests.execute(image, .{ .exited = case[1] });
+    }
+}
+
+test "a captured scalar type follows its file alias even when the method source is unchanged" {
+    const body =
+        \\export fn start() u8 {
+        \\    const T = Word;
+        \\    const S = struct {
+        \\        fn run() u8 { return if (@as(T, 255) +% 1 == 0) 8 else 16; }
+        \\    };
+        \\    return S.run();
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_][:0]const u8{ "const Word = u8;\n" ++ body, "const Word = u16;\n" ++ body }, [_]u8{ 8, 16 }) |source, expected| {
+        const image = try s.compile(source, "start");
+        defer gpa.free(image);
+        try testing.expectEqual(0, s.committed.?.reused);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+    }
+}
+
 test "unsupported closure slots and ambiguous helper references never bind globals" {
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.UnsupportedCapture, build(&s,
-        \\test { const n = 42; const S = struct { fn run() u8 { return n; } }; _ = S.run(); }
+        \\fn runtime() u8 { return 42; }
+        \\test { const n = runtime(); const S = struct { fn run() u8 { return n; } }; _ = S.run(); }
     , &.{}));
     const caller =
         \\test { const S = struct { fn run() void { other(); } }; S.run(); }
@@ -131,6 +192,10 @@ test "unsupported closure slots and ambiguous helper references never bind globa
         \\test { const S = struct { fn other() void {} fn run() void { other(); } }; S.run(); }
     , &.{}));
     try testing.expectEqualStrings("ambiguous reference", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.Lowering, build(&s,
+        \\test { const S = struct { fn other() void {} fn run(other: u8) u8 { return other; } }; _ = S.run(1); }
+    , &.{}));
+    try testing.expectEqualStrings("function parameter shadows declaration of 'other'", s.diagnostic.?.reason.lowering);
     try testing.expectError(error.UnknownFunction, build(&s, global ++
         \\test { const S = struct { fn other() void {} }; S.run(); }
     , &.{}));

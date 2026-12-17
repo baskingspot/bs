@@ -268,7 +268,7 @@ const Snapshot = struct {
             };
             const decl = caller.decl;
             // AstGen can fold a captured constant directly into a local body.
-            const source = caller.enclosing orelse p.tree.getNodeSource(decl.src_node);
+            const source = caller.source();
             const old = if (session.committed) |prev| prev.units.get(key) else null;
             var evaluation = Comptime.init(session.gpa, scratch, a);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
