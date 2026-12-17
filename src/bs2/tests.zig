@@ -37,6 +37,54 @@ fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u8, a
     try testing.expectEqualSlices(u8, image, actual);
 }
 
+test "record fields, methods and slice strides survive independent layout and body edits" {
+    const first = "const Point = struct { x: u8, y: u32, ";
+    const resized = "const Point = struct { x: u64, y: u32, ";
+    const add = "fn score(self: Point, k: u64) u64 { return self.x + self.y * k; } };\n";
+    const sub = "fn score(self: Point, k: u64) u64 { return self.y * k - self.x; } };\n";
+    const body =
+        \\fn fold(points: []const Point, scale: u64) u64 {
+        \\    var n: u64 = 0;
+        \\    for (points) |point| n += point.score(scale);
+        \\    return n;
+        \\}
+        \\export fn main() u64 {
+        \\    const a = [_]Point{ .{ .y = 9, .x = 3 }, .{ .x = 5, .y = 8 } };
+        \\    return fold(&a, 2);
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const cases = [_]struct { [:0]const u8, u8, usize }{
+        .{ first ++ add ++ body, 42, 0 },
+        .{ first ++ sub ++ body, 26, 2 },
+        .{ resized ++ sub ++ body, 26, 0 },
+        .{ resized ++ add ++ body, 42, 2 },
+        .{ first ++ add ++ body, 42, 0 },
+    };
+    for (cases) |case| {
+        const image = try s.compile(case[0], "main");
+        defer gpa.free(image);
+        try testing.expectEqual(case[2], s.committed.?.reused);
+        try compareFresh(gpa, case[0], "main", image);
+        if (native) try execute(image, .{ .exited = case[1] });
+    }
+}
+
+test "internal aggregate parameters use register slots without exporting a private ABI" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const shape = "const Pair = struct { a: u32, b: u16 };";
+    try testing.expectError(error.UnsupportedSignature, s.compile(shape ++ "export fn use(p: Pair) u32 { return p.a; } export fn main() u8 { return 0; }", "main"));
+    const empty = "const a = [_]u8{};";
+    const three = "fn n(a: []const u8, b: []const u8, c: []const u8) usize { return a.len + b.len + c.len; }";
+    const image = try s.compile(three ++ "export fn main() usize { " ++ empty ++ " return n(&a, &a, &a); }", "main");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 0 });
+    const four = "fn n(a: []const u8, b: []const u8, c: []const u8, d: u8) usize { return a.len + b.len + c.len + d; }";
+    try testing.expectError(error.UnsupportedSignature, s.compile(four ++ "export fn main() usize { " ++ empty ++ " return n(&a, &a, &a, 1); }", "main"));
+}
+
 test "unreachable traps on exactly the taken branch" {
     var s = Session.init(gpa);
     defer s.deinit();

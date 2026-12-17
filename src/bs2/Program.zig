@@ -1,9 +1,10 @@
-//! One immutable source file. Only reached function bodies are analyzed. This slice
-//! supports unsigned functions with register arguments and namespaces of integer constants.
+//! One immutable source file. Index declarations and method names here;
+//! only reached functions have their signatures and bodies analyzed.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const aggregate = @import("aggregate");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
@@ -11,6 +12,7 @@ const Inst = Zir.Inst;
 const ir = @import("ir");
 const LineIndex = @import("source").LineIndex;
 const Location = @import("source").Location;
+const Layout = @import("types").Layout;
 
 const Program = @This();
 
@@ -18,6 +20,7 @@ tree: Ast,
 lines: LineIndex,
 zir: Zir,
 decls: std.array_hash_map.String(Inst.Declaration.Unwrapped),
+records: std.array_hash_map.String(*const Record),
 imports: []const []const u8,
 
 /// Let the frontend free temporary buffers as it goes. Only the declaration
@@ -40,7 +43,7 @@ pub fn parse(gpa: Allocator, arena: Allocator, source: [:0]const u8, failure: *L
         failure.* = lines.location(tree.tokenStart(token) + first.byte_offset).?;
         return error.Lowering;
     }
-    var p: Program = .{ .tree = tree, .lines = lines, .zir = zir, .decls = .empty, .imports = &.{} };
+    var p: Program = .{ .tree = tree, .lines = lines, .zir = zir, .decls = .empty, .records = .empty, .imports = &.{} };
     const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
     if (index != 0) {
         const header = zir.extraData(Inst.Imports, index);
@@ -65,18 +68,50 @@ pub fn parse(gpa: Allocator, arena: Allocator, source: [:0]const u8, failure: *L
             decl.align_body != null or decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
         const name = zir.nullTerminatedString(decl.name);
         if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
-        const slot = p.decls.getOrPutAssumeCapacity(name);
-        if (slot.found_existing) return error.DuplicateName;
-        slot.value_ptr.* = decl;
-        // AstGen anchors a function declaration at its prototype. Include
-        // the definition in source comparisons or body edits look unchanged.
-        if (decl.value_body) |body| {
-            if ((p.result(body) catch continue).toIndex()) |v| {
-                if (p.tag(v) == .func) slot.value_ptr.src_node = p.data(v).pl_node.src_node.toAbsolute(decl.src_node);
-            }
-        }
+        const value = try p.indexDecl(arena, name, decl) orelse continue;
+        if (p.tag(value) == .extended and p.data(value).extended.opcode == .struct_decl) try p.indexRecord(arena, name, value);
     }
     return p;
+}
+
+fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Inst.Declaration.Unwrapped) !?Inst.Index {
+    const slot = try p.decls.getOrPut(arena, name);
+    if (slot.found_existing) return error.DuplicateName;
+    slot.value_ptr.* = decl;
+    const body = decl.value_body orelse return null;
+    const value = (p.result(body) catch return null).toIndex() orelse return null;
+    // AstGen anchors functions at their prototypes. Compare the entire
+    // definition when deciding whether an old body is still valid.
+    if (p.tag(value) == .func or p.tag(value) == .func_inferred) slot.value_ptr.src_node = p.data(value).pl_node.src_node.toAbsolute(decl.src_node);
+    return value;
+}
+
+fn indexRecord(p: *Program, arena: Allocator, name: []const u8, value: Inst.Index) !void {
+    const container = p.zir.getStructDecl(value);
+    if (container.field_names.len == 0) return;
+    const count = container.field_names.len;
+    const raw = aggregate.fields(&p.zir, value, try arena.alloc(aggregate.Field, count)) catch return;
+    const fields = try arena.alloc(Record.Field, count);
+    const layouts = try arena.alloc(Layout, count);
+    for (raw, fields, layouts) |f, *field, *layout| {
+        const ty = Scalar.fromRef(f.ty) catch return;
+        field.* = .{ .name = f.name, .ty = ty, .offset = undefined };
+        layout.* = ty.layout();
+    }
+    const order: Layout.Order = if (container.layout == .@"extern") .@"extern" else .auto;
+    const offsets = try arena.alloc(u32, Layout.storageLen(order, @intCast(count)));
+    const layout = try Layout.structure(order, layouts, offsets);
+    for (fields, offsets[0..count]) |*field, offset| field.offset = offset;
+    const record = try arena.create(Record);
+    record.* = .{ .name = name, .fields = fields, .layout = layout };
+    try p.records.put(arena, name, record);
+    for (container.decls) |idx| {
+        const method = p.zir.getDeclaration(idx);
+        if (method.kind != .@"const" or method.linkage != .normal) continue;
+        const member_name = p.zir.nullTerminatedString(method.name);
+        if (std.mem.findScalar(u8, member_name, ':') != null) return error.UnsupportedName;
+        _ = try p.indexDecl(arena, try arena.print("{s}:{s}", .{ name, member_name }), method);
+    }
 }
 
 pub fn deinit(p: *Program, gpa: Allocator) void {
@@ -122,12 +157,75 @@ pub const Scalar = union(enum) {
     pub fn storage(ty: Scalar) ir.Width {
         return if (ty == .boolean) .byte else ty.integer;
     }
+
+    fn layout(ty: Scalar) Layout {
+        const bytes = @divExact(@backingInt(ty.storage()), 8);
+        return .{ .size = bytes, .alignment = bytes };
+    }
+};
+
+pub const Record = struct {
+    name: []const u8,
+    fields: []const Field,
+    layout: Layout,
+
+    pub const Field = struct { name: []const u8, ty: Scalar, offset: u32 };
+
+    pub fn fieldIndex(r: *const Record, name: []const u8) !usize {
+        for (r.fields, 0..) |f, i| if (std.mem.eql(u8, f.name, name)) return i;
+        return error.MissingMember;
+    }
+
+    fn same(a: *const Record, b: *const Record) bool {
+        if (a == b) return true;
+        if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout) or a.fields.len != b.fields.len) return false;
+        for (a.fields, b.fields) |x, y| {
+            if (x.offset != y.offset or !std.meta.eql(x.ty, y.ty) or !std.mem.eql(u8, x.name, y.name)) return false;
+        }
+        return true;
+    }
+};
+
+pub const Element = union(enum) {
+    scalar: Scalar,
+    record: *const Record,
+
+    pub fn layout(e: Element) Layout {
+        return if (e == .record) e.record.layout else e.scalar.layout();
+    }
+};
+
+pub fn element(p: *const Program, ref: Inst.Ref) !Element {
+    var ty = ref;
+    if (ty.toIndex()) |i| if (p.tag(i) == .block_comptime) {
+        const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
+        ty = try p.result(p.zir.bodySlice(block.end, block.data.body_len));
+    };
+    if (ty.toIndex() == null) return .{ .scalar = try Scalar.fromRef(ty) };
+    const name = try p.declName(ty);
+    return .{ .record = p.records.get(name) orelse return error.UnsupportedSignature };
+}
+
+pub const Parameter = struct {
+    elem: Element,
+    slice: bool,
 };
 
 pub const Signature = struct {
-    parameters: [ir.max_arguments]Scalar,
+    parameters: [ir.max_arguments]Parameter,
     count: u8,
     result: Scalar,
+
+    pub fn eql(a: *const Signature, b: *const Signature) bool {
+        if (a.count != b.count or !std.meta.eql(a.result, b.result)) return false;
+        for (a.parameters[0..a.count], b.parameters[0..b.count]) |x, y| {
+            if (x.slice != y.slice) return false;
+            if (x.elem == .record and y.elem == .record) {
+                if (!x.elem.record.same(y.elem.record)) return false;
+            } else if (!std.meta.eql(x.elem, y.elem)) return false;
+        }
+        return true;
+    }
 };
 
 pub fn function(p: *const Program, name: []const u8) !struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index } {
@@ -138,11 +236,25 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
     const info = p.zir.getFnInfo(i);
     if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
-    var sig: Signature = .{ .parameters = @splat(.boolean), .count = @intCast(info.total_params_len), .result = try Scalar.fromRef(info.ret_ty_ref) };
+    var sig: Signature = .{ .parameters = undefined, .count = @intCast(info.total_params_len), .result = try Scalar.fromRef(info.ret_ty_ref) };
+    var slots = info.total_params_len;
     for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
-        sig.parameters[index] = try Scalar.fromRef(try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)));
+        var ref = try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len));
+        var slice = false;
+        if (ref.toIndex()) |t| if (p.tag(t) == .ptr_type) {
+            const ptr = p.data(t).ptr_type;
+            if (ptr.size != .slice or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
+            slots += 1;
+            if (slots > ir.max_arguments) return error.UnsupportedSignature;
+            ref = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+            slice = true;
+        };
+        const elem = try p.element(ref);
+        // Record addresses and pointer/length pairs are private to bs2.
+        if (decl.linkage == .@"export" and (slice or elem == .record)) return error.UnsupportedSignature;
+        sig.parameters[index] = .{ .elem = elem, .slice = slice };
     }
     return .{ .body = info.body, .params = params, .signature = sig };
 }
@@ -164,10 +276,10 @@ pub fn member(p: *const Program, owner: []const u8, name: []const u8) !?Inst.Dec
     return found;
 }
 
-fn integer(p: *const Program, ref: Inst.Ref) !u64 {
+pub fn integer(p: *const Program, ref: Inst.Ref) !u64 {
     switch (ref) {
-        .zero => return 0,
-        .one => return 1,
+        .zero, .zero_usize, .zero_u8 => return 0,
+        .one, .one_usize, .one_u8 => return 1,
         else => {},
     }
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
@@ -180,18 +292,24 @@ pub const Constant = struct { number: u64, ty: ?ir.Width };
 pub const Read = struct {
     owner: []const u8,
     name: []const u8,
-    fact: union(enum) { present: bool, value: Constant },
+    fact: union(enum) { present: bool, value: Constant, record: *const Record },
+
+    pub fn layout(record: *const Record) Read {
+        return .{ .owner = record.name, .name = "", .fact = .{ .record = record } };
+    }
 
     pub fn valid(r: Read, p: *const Program) bool {
+        if (r.fact == .record) return r.fact.record.same(p.records.get(r.owner) orelse return false);
         const decl = p.member(r.owner, r.name) catch return false;
         return switch (r.fact) {
             .present => |old| old == (decl != null and decl.?.is_pub),
-            .value => |old| decl != null and std.meta.eql(old, p.value(decl.?) catch return false),
+            .value => |old| decl != null and std.meta.eql(old, p.constantValue(decl.?) catch return false),
+            .record => unreachable,
         };
     }
 };
 
-pub fn value(p: *const Program, decl: Inst.Declaration.Unwrapped) !Constant {
+pub fn constantValue(p: *const Program, decl: Inst.Declaration.Unwrapped) !Constant {
     const n = try p.integer(try p.result(decl.value_body orelse return error.UnsupportedExpression));
     const ty = if (decl.type_body) |body| try width(try p.result(body)) else null;
     if (ty) |w| if (!w.integer().fits(n)) return error.OutOfRange;

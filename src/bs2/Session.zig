@@ -148,6 +148,10 @@ const Snapshot = struct {
             }
             const reads = try a.dupe(Program.Read, if (reuse) old.?.reads else sema.reads.items);
             for (reads) |*read| {
+                if (read.fact == .record) {
+                    read.* = .layout(p.records.get(read.owner).?);
+                    continue;
+                }
                 read.owner = try a.dupe(u8, read.owner);
                 read.name = try a.dupe(u8, read.name);
             }

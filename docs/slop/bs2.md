@@ -10,6 +10,8 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 Unsigned operations support `u8`, `u16`, `u32`, `u64` and pointer-sized `usize` on x86_64. A separate generated grid compared 2,899 checks with upstream Zig in Debug. The composition suite checks the high bit across calls, loop transfers, saturation, division, reversal and checked narrowing.
 
+Immutable local arrays can contain integers or records with scalar fields. A `for` over a `[]const Point` parameter can call a method on each point. Initializers run in source order even when the field layout differs. Internally a record borrows an address for the call and a slice uses two register slots. Neither convention crosses an exported ABI. Layout reads invalidate code that embeds an offset or stride; a method body edit alone leaves its callers reusable. Ignoring layout reads made the five-revision check incorrectly reuse one method after its receiver changed size.
+
 Unsigned comparisons support nested `if` expressions and early returns. Both runtime arms demand callees, but only the selected arm runs. Conditions in `if` and `while` can negate comparisons with `!` and short-circuit with `and` or `or`. For example, `x != 0 and 100 / x > 2` skips the division when `x` is zero. Each loop iteration returns to the first comparison, even when a later block makes the final decision.
 
 A `const` can name a comparison or compound condition. Its aliases read the same value without repeating the initializer's calls. Functions can accept and return `bool`. The IR stores a boolean in a byte, but Sema records the language type in each signature dependency. Changing `bool` to `u8` invalidates a caller even when the register assignment stays the same.

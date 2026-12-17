@@ -4,21 +4,28 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const aggregate = @import("aggregate");
 const Reason = @import("diagnostic").Reason;
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
 const ir = @import("ir");
+const iteration = @import("iteration");
 const Location = @import("source").Location;
+const Layout = @import("types").Layout;
 
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 
 const Sema = @This();
 const Operand = union(enum) { literal: u64, value: ir.Ref };
+const RecordValue = struct { ty: *const Program.Record, ptr: ir.Ref };
+const Sequence = struct { elem: Program.Element, ptr: ir.Ref, len: ir.Ref, array: bool };
 const Local = union(enum) {
     integer: Operand,
     boolean: ir.Ref,
+    record: RecordValue,
+    sequence: Sequence,
 
     fn typed(ty: Program.Scalar, ref: ir.Ref) Local {
         return if (ty == .boolean) .{ .boolean = ref } else .{ .integer = .{ .value = ref } };
@@ -57,7 +64,7 @@ pub fn replay(s: *Sema, previous: []const Dependency) !bool {
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
         const binding = s.bind(old.target) catch break;
-        if (!std.meta.eql(old.signature, binding.dependency.signature)) break;
+        if (!old.signature.eql(&binding.dependency.signature)) break;
         s.bindings.appendAssumeCapacity(binding);
     } else return true;
     s.bindings.clearRetainingCapacity();
@@ -78,14 +85,33 @@ pub fn analyze(s: *Sema, name: []const u8) !ir.Function {
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     for (info.params, 0..) |param, index| {
         const ty = info.signature.parameters[index];
-        const ref = try s.add(.{ .width = ty.storage(), .kind = .{ .parameter = @intCast(index) } });
-        try s.locals.put(s.arena, param.toRef(), Local.typed(ty, ref));
+        try s.observeElement(ty.elem);
+        const local: Local = if (ty.slice) .{ .sequence = .{
+            .elem = ty.elem,
+            .ptr = try s.parameter(.qword),
+            .len = try s.parameter(.qword),
+            .array = false,
+        } } else switch (ty.elem) {
+            .scalar => |scalar| Local.typed(scalar, try s.parameter(scalar.storage())),
+            .record => |record| .{ .record = .{ .ty = record, .ptr = try s.parameter(.qword) } },
+        };
+        try s.locals.put(s.arena, param.toRef(), local);
     }
 
     if (try s.statementsBeforeReturn(statements[0 .. statements.len - 1], info.body, info.signature.result)) return s.finish(info.signature.result.storage());
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(operand))).?;
     try s.returnExpr(p.data(last).un_node.operand, info.signature.result, 0);
     return s.finish(info.signature.result.storage());
+}
+
+fn parameter(s: *Sema, width: ir.Width) !ir.Ref {
+    return s.add(.{ .width = width, .kind = .{ .parameter = @intCast(s.values.items.len) } });
+}
+
+fn observeElement(s: *Sema, elem: Program.Element) !void {
+    if (elem != .record) return;
+    for (s.reads.items) |read| if (read.fact == .record and read.fact.record == elem.record) return;
+    try s.reads.append(s.arena, .layout(elem.record));
 }
 
 // Pair each source statement with its ZIR result. A comptime-true guard
@@ -117,6 +143,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
             if (p.tag(block) == .loop) {
+                if (p.tree.fullFor(stmt) != null) {
+                    const counter = store orelse return unsupported;
+                    const alloc = counter.lhs.toIndex() orelse return unsupported;
+                    if (counter.rhs != .zero_usize or p.tag(alloc) != .alloc or p.data(alloc).un_node.operand != .usize_type) return unsupported;
+                    store = null;
+                }
                 try s.lowerLoop(stmt, block, result);
                 continue;
             }
@@ -156,12 +188,100 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
     const p = &s.file.program;
     const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
         .call, .field_call => return s.locals.put(s.arena, ref, try s.lowerCall(i, 0)),
+        .struct_init, .array_init, .struct_init_empty => return s.locals.put(s.arena, ref, try s.aggregateInit(i, 0)),
         .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => true,
         .as_node => p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type == .bool_type,
         else => false,
     } else ref == .bool_true or ref == .bool_false;
     const local: Local = if (boolean) .{ .boolean = try s.boolValue(ref, 0) } else .{ .integer = try s.expression(ref, 0, null) };
     try s.locals.put(s.arena, ref, local);
+}
+
+fn localAt(s: *const Sema, ref: Inst.Ref) ?Local {
+    if (s.locals.get(ref)) |local| return local;
+    const i = ref.toIndex() orelse return null;
+    const p = &s.file.program;
+    if (p.tag(i) != .ref) return null;
+    return s.locals.get(p.data(i).un_tok.operand);
+}
+
+fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
+    if (ty == .boolean) return s.boolValue(ref, depth);
+    return s.coerce(try s.expression(ref, depth, ty.integer), ty.integer);
+}
+
+fn stackSpace(s: *Sema, layout: Layout) !ir.Ref {
+    // Empty arrays may be borrowed but never dereferenced.
+    return s.add(.{ .width = .qword, .kind = .{ .alloc = .{ .size = @max(1, layout.size), .alignment = @intCast(layout.alignment) } } });
+}
+
+fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
+    if (p.tag(i) == .struct_init) {
+        const n = p.zir.extraData(Inst.StructInit, p.data(i).pl_node.payload_index).data.fields_len;
+        const fields = try aggregate.structInit(&p.zir, i, try s.arena.alloc(aggregate.InitField, n));
+        const elem = try p.element(fields.ty);
+        if (elem != .record) return error.UnsupportedExpression;
+        try s.observeElement(elem);
+        const ptr = try s.stackSpace(elem.layout());
+        try s.initRecord(ptr, 0, elem.record, fields.fields, depth);
+        return .{ .record = .{ .ptr = ptr, .ty = elem.record } };
+    }
+    const array: aggregate.ArrayInit = if (p.tag(i) == .struct_init_empty)
+        .{ .ty = p.data(i).un_node.operand, .operands = &.{} }
+    else
+        try aggregate.arrayInit(&p.zir, i);
+    const t = array.ty.toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(t) != .array_type) return error.UnsupportedExpression;
+    const ty = p.zir.extraData(Inst.Bin, p.data(t).pl_node.payload_index).data;
+    if (try p.integer(ty.lhs) != array.operands.len) return error.ArrayLengthMismatch;
+    const elem = try p.element(ty.rhs);
+    try s.observeElement(elem);
+    const layout = elem.layout();
+    const ptr = try s.stackSpace(try layout.array(array.operands.len));
+    const fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
+    for (array.operands, 0..) |operand, index| {
+        const offset: u32 = @intCast(layout.size * index);
+        switch (elem) {
+            .record => |r| {
+                const value = operand.toIndex() orelse return error.UnsupportedExpression;
+                const record = try aggregate.structInit(&p.zir, value, fields);
+                if (record.ty != .none and !std.meta.eql(try p.element(record.ty), elem)) return error.TypeMismatch;
+                try s.initRecord(ptr, offset, r, record.fields, depth);
+            },
+            .scalar => |scalar| try s.storeScalar(ptr, offset, scalar, operand, depth),
+        }
+    }
+    const len = try s.coerce(.{ .literal = array.operands.len }, .qword);
+    return .{ .sequence = .{ .ptr = ptr, .len = len, .elem = elem, .array = true } };
+}
+
+fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, depth: u32) !void {
+    if (fields.len != record.fields.len) return error.MissingMember;
+    for (fields, 0..) |init_field, index| {
+        for (fields[0..index]) |prev| if (std.mem.eql(u8, prev.name, init_field.name)) return error.DuplicateName;
+        const field = record.fields[try record.fieldIndex(init_field.name)];
+        try s.storeScalar(ptr, offset + field.offset, field.ty, init_field.operand, depth);
+    }
+}
+
+fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: Inst.Ref, depth: u32) !void {
+    const value = try s.scalarValue(ty, operand, depth + 1);
+    _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
+}
+
+fn elementPtr(s: *Sema, seq: Sequence, index: ir.Ref) !ir.Ref {
+    const offset = try s.binary(.mul, .qword, .{ .value = index }, .{ .literal = seq.elem.layout().size });
+    return (try s.binary(.add, .qword, .{ .value = seq.ptr }, offset)).value;
+}
+
+fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref) !Local {
+    const ptr = try s.elementPtr(seq, index);
+    return switch (seq.elem) {
+        .record => |r| .{ .record = .{ .ptr = ptr, .ty = r } },
+        .scalar => |scalar| Local.typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } })),
+    };
 }
 
 fn assign(s: *Sema, store: Inst.Bin) !void {
@@ -196,12 +316,30 @@ fn guard(s: *Sema, block: Inst.Index, result: ?Program.Scalar) !bool {
 
 fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program.Scalar) !void {
     const p = &s.file.program;
-    const loop = try p.loopUpdates(block, stmt);
+    var buf: [2]Ast.Node.Index = undefined;
+    const each = if (p.tree.fullFor(stmt) != null) try iteration.decode(p.tree, p.zir, stmt, block, &buf) else null;
+    var seq: Sequence = undefined;
+    var index: ir.Ref = undefined;
+    var condition_ref: Inst.Ref = undefined;
+    var parts: [2][]const Inst.Index = undefined;
     // Only assignments can change the environment in this body. No new
     // variables can invalidate pointers into the table during lowering.
     var carried: [ir.max_loop_values]*ir.Ref = undefined;
     var len: u8 = 0;
-    for (loop.parts) |part| for (part) |inst| {
+    if (each) |e| {
+        const iterable = s.localAt(e.iterable) orelse return error.UnsupportedExpression;
+        if (iterable != .sequence) return error.UnsupportedExpression;
+        seq = iterable.sequence;
+        index = try s.coerce(.{ .literal = 0 }, .qword);
+        carried[0] = &index;
+        len = 1;
+        parts = .{ e.body, &.{} };
+    } else {
+        const loop = try p.loopUpdates(block, stmt);
+        condition_ref = loop.condition_ref;
+        parts = loop.parts;
+    }
+    for (parts) |part| for (part) |inst| {
         if (p.tag(inst) != .store_node) continue;
         const store = p.storeOperands(inst);
         const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
@@ -223,9 +361,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program
         current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
     }
     try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .{ .target = header, .start = initial, .len = len } } });
-    const edge = try s.branch(loop.condition_ref, 0);
+    const edge = if (each != null) try s.compare(.lt, index, seq.len) else try s.branch(condition_ref, 0);
     if (edge != .runtime) return error.UnsupportedCondition;
-    for (loop.parts) |part| for (part) |inst| {
+    if (each) |e| {
+        try s.locals.put(s.arena, e.element, try s.elementValue(seq, index));
+        if (e.index) |capture| try s.locals.put(s.arena, capture, .{ .integer = .{ .value = index } });
+    }
+    for (parts) |part| for (part) |inst| {
         switch (p.tag(inst)) {
             .dbg_var_val => try s.bindLocal(p.data(inst).str_op.operand),
             .store_node => try s.assign(p.storeOperands(inst)),
@@ -236,6 +378,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program
             else => {},
         }
     };
+    if (each != null) index = (try s.binary(.add, .qword, .{ .value = index }, .{ .literal = 1 })).value;
     // Statements see preceding assignments. Only the back edge transfers
     // all final values together. The exit sees the guard's definitions.
     const next = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
@@ -512,6 +655,7 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const d = p.data(i);
     var target: Program.Target = undefined;
+    var receiver: ?RecordValue = null;
     var buf: [ir.max_arguments]Inst.Ref = undefined;
     const args = if (p.tag(i) == .call) direct: {
         const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index);
@@ -519,34 +663,62 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         break :direct try p.arguments(call.end, call.data.flags.args_len, &buf);
     } else field: {
         const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
-        target = .{ .owner = try p.declName(call.data.obj_ptr), .name = p.zir.nullTerminatedString(call.data.field_name_start) };
+        const member = p.zir.nullTerminatedString(call.data.field_name_start);
+        if (s.localAt(call.data.obj_ptr)) |obj| {
+            if (obj != .record) return error.UnsupportedExpression;
+            receiver = obj.record;
+            target = .{ .owner = null, .name = try s.arena.print("{s}:{s}", .{ obj.record.ty.name, member }) };
+        } else target = .{ .owner = try p.declName(call.data.obj_ptr), .name = member };
         break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
     };
     const binding = try s.bind(target);
     const sig = binding.dependency.signature;
-    if (args.len != sig.count) {
-        s.reason = .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len) } };
+    const skip: u8 = @intFromBool(receiver != null);
+    if (args.len + skip != sig.count) {
+        s.reason = .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len + skip) } };
         return error.ArgumentCount;
     }
     // Resolve parameter types first, but emit the outer call last.
     var inputs: [ir.max_arguments]ir.Ref = undefined;
-    for (args, 0..) |arg, index| {
+    var slots: u8 = skip;
+    if (receiver) |obj| {
+        const first = sig.parameters[0];
+        if (first.slice or first.elem != .record or first.elem.record != obj.ty) return error.TypeMismatch;
+        inputs[0] = obj.ptr;
+    }
+    for (args, skip..) |arg, index| {
         const ty = sig.parameters[index];
-        if (ty == .boolean) {
-            inputs[index] = try s.boolValue(arg, depth + 1);
-            continue;
-        }
-        const v = try s.expression(arg, depth + 1, ty.integer);
-        inputs[index] = s.coerce(v, ty.integer) catch |err| {
+        if (ty.slice) {
+            const seq = try s.sliceArgument(arg, depth + 1);
+            if (!std.meta.eql(seq.elem, ty.elem)) return error.TypeMismatch;
+            inputs[slots] = seq.ptr;
+            slots += 1;
+            inputs[slots] = seq.len;
+        } else if (ty.elem == .record) {
+            const obj = s.locals.get(arg) orelse try s.aggregateInit(arg.toIndex() orelse return error.TypeMismatch, depth + 1);
+            if (obj != .record or obj.record.ty != ty.elem.record) return error.TypeMismatch;
+            inputs[slots] = obj.record.ptr;
+        } else inputs[slots] = s.scalarValue(ty.elem.scalar, arg, depth + 1) catch |err| {
             if (err == error.OutOfRange) return error.ArgumentOutOfRange;
             return err;
         };
+        slots += 1;
     }
     try s.bindings.append(s.arena, binding);
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
-    try s.arguments.appendSlice(s.arena, inputs[0..sig.count]);
-    const value = try s.add(.{ .width = sig.result.storage(), .kind = .{ .call = .{ .start = start, .len = sig.count } } });
+    try s.arguments.appendSlice(s.arena, inputs[0..slots]);
+    const value = try s.add(.{ .width = sig.result.storage(), .kind = .{ .call = .{ .start = start, .len = slots } } });
     return Local.typed(sig.result, value);
+}
+
+fn sliceArgument(s: *Sema, arg: Inst.Ref, depth: u32) !Sequence {
+    const p = &s.file.program;
+    const i = arg.toIndex() orelse return error.TypeMismatch;
+    const address = p.tag(i) == .ref;
+    const ref = if (address) p.data(i).un_tok.operand else arg;
+    const value = s.locals.get(ref) orelse try s.aggregateInit(ref.toIndex() orelse return error.TypeMismatch, depth);
+    if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
+    return value.sequence;
 }
 
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerror!Operand {
@@ -625,9 +797,17 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
         },
         .field_ptr_load => {
             const field = p.zir.extraData(Inst.Field, d.pl_node.payload_index).data;
-            const owner = try p.declName(field.lhs);
             const name = p.zir.nullTerminatedString(field.field_name_start);
-            const n = try p.value(try p.member(owner, name) orelse return error.MissingMember);
+            if (s.localAt(field.lhs)) |obj| {
+                if (obj == .sequence and std.mem.eql(u8, name, "len")) return .{ .value = obj.sequence.len };
+                if (obj != .record) return error.UnsupportedExpression;
+                const record = obj.record;
+                const f = record.ty.fields[try record.ty.fieldIndex(name)];
+                if (f.ty != .integer) return error.TypeMismatch;
+                return .{ .value = try s.add(.{ .width = f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }) };
+            }
+            const owner = try p.declName(field.lhs);
+            const n = try p.constantValue(try p.member(owner, name) orelse return error.MissingMember);
             try s.reads.append(s.arena, .{ .owner = owner, .name = name, .fact = .{ .value = n } });
             if (n.ty) |ty| return .{ .value = try s.coerce(.{ .literal = n.number }, ty) };
             return .{ .literal = n.number };
