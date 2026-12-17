@@ -6,6 +6,24 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "comptime type queries still demand the queried generic body after an edit" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn start() u16 { return comptime @import("lib.zig").outer(@as(u8, 255)); }
+    };
+    const lib =
+        \\pub inline fn outer(x: anytype) u8 { return @as(@TypeOf(probe(x)), 42); }
+        \\fn probe(x: anytype) @TypeOf(x) { return x +
+    ;
+    var session: Session = .init(gpa);
+    defer session.deinit();
+    for ([_][:0]const u8{ lib ++ " 1; }", lib ++ " 2; }" }) |valid| {
+        // Executing probe(255) would overflow, but its body must type check.
+        gpa.free(try session.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = valid } }, "start"));
+        try testing.expectEqual(0, session.committed.?.units.get("start").?.relocations.len);
+        try testing.expectError(error.OutOfRange, session.beginFiles(&.{ root, .{ .path = "lib.zig", .bytes = lib ++ " 300; }" } }, "start"));
+    }
+}
+
 test "inline equality forwards peer types to a type info switch" {
     var session: Session = .init(gpa);
     defer session.deinit();

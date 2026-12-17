@@ -12,7 +12,7 @@ Executable and object output share a DWARF 4 writer, with one line row per funct
 
 Initialized data can hold absolute 64-bit pointers into data sections or to the start of a function. The resolver follows these references into archives. A pointer to a local helper names the containing code span and an offset. It never publishes the helper's name. Two C objects with identically named static helpers returned 45, matching the system linker for both direct and archive inputs. The ELF writer fills the slots after placing every section. Libc and the UBSan runtime remain unsupported.
 
-Both commands also accept `.c` sources. The driver selects Zig 0.17.1 via `BS_ZIG` or `PATH`, runs `zig cc` in Debug and reads the objects and dependency files before removing the batch directory. `zig build test-bs2-cc` exercises the actual toolchain separately from the edit loop. In one `--listen=-` session a header edit changed the result from 42 to an error, then 19, then 42 again. The server reported the header on every update and never replaced the first image with a failed build.
+Both commands also accept `.c` sources. Joined or separate `-I` and `-D` options apply in command-line order to every C source in the batch. The driver selects Zig 0.17.1 via `BS_ZIG` or `PATH`, runs `zig cc` in Debug and reads the objects and dependency files before removing the batch directory. `zig build test-bs2-cc` exercises the actual toolchain separately from the edit loop. In one `--listen=-` session a header edit changed the result from 42 to an error, then 19, then 42 again. The server reported the header on every update and never replaced the first image with a failed build.
 
 `bs2 translate-c api.h -I include -DNAME=leaf` uses that same Zig installation to translate a header to stdout. Zig builds its translator in Debug with `ZIG_DEBUG_CMD=1`. The command preserves the order of include paths and definitions and forwards diagnostics and exit status.
 
@@ -63,9 +63,11 @@ fn increment(x: u8) u8 { return x + 1; }
 test "increment" { if (increment(41) != 42) return error.Wrong; }
 ```
 
-Tests and private `!void` functions can propagate errors through direct `try` calls. Success continues, `error.SkipZigTest` skips the test and any other error fails it. These are the only observable cases for now. General error payloads and nested tests are still out of scope. A selected unsupported body fails compilation.
+Tests and private `!void` functions can propagate errors through direct `try` calls. Success continues, `error.SkipZigTest` skips the test and any other error fails it. A selected unsupported body fails compilation.
 
-An explicit `comptime f(args)` or local `comptime { ... }` runs the same typed IR interpreter used to check generated code. The argument wrapper can capture known scalars. The graph owns virtual arrays, string data and call frames. Only the result and the order of reached namespaces escape. `comptime try f()` unwraps the error during compilation. `try comptime f()` instead propagates it from the caller, so a failing test can still compile.
+Referencing a named struct with `comptime { _ = Namespace; }` reaches its tests and checks once. The file and container identify that namespace within a revision. They keep a nested test separate from a root test with the same spelling. The three test names, order and results in `duplicated_test_names.zig` match Zig. Only the two top-level tests count in the isolated coverage sweep.
+
+An explicit `comptime f(args)` or local `comptime { ... }` runs the same typed IR interpreter used to check generated code. The argument wrapper can capture known scalars. The graph owns virtual arrays, string data and call frames. The caller retains the result, namespace visits and declarations demanded by type queries. `comptime try f()` unwraps the error during compilation. `try comptime f()` instead propagates it from the caller, so a failing test can still compile.
 
 File-level `comptime` blocks run when analysis reaches their namespace. Parsing a file alone does not run its checks. Each check can demand more files, including through a cycle, without adding runtime code. A missing library file suspends just the current check. A failed edit leaves the last successful revision available for reuse. A three-file cycle selected the same tests as Zig, including when only the leaf matched the filter. Skipping imported checks let a failing edit through and broke the in-memory regression.
 

@@ -172,6 +172,15 @@ const Snapshot = struct {
                 .files => |path| for (path) |index| try q.reach(s, index, .main_struct_inst, null),
                 .named => |ns| try q.reach(s, ns.file, ns.container, ns.name),
             };
+            for (sema.evaluation.queries.items) |decl| try q.demand(decl);
+        }
+
+        fn demand(q: *Queue, decl: Files.Decl) !void {
+            if (decl.decl.linkage == .@"extern") return;
+            const slot = try q.work.getOrPut(q.scratch, decl.symbol);
+            if (slot.found_existing) return;
+            slot.value_ptr.* = .{ .function = decl };
+            if (q.selection != null) try q.functions.append(q.scratch, slot.index);
         }
 
         fn next(q: *Queue, i: usize) ?usize {
@@ -230,7 +239,7 @@ const Snapshot = struct {
             while (queue.checked < queue.checks.items.len) : (queue.checked += 1) {
                 const check = queue.checks.items[queue.checked];
                 const caller: Files.Decl = .init(check.file, check.file.program.zir.getDeclaration(check.index), "");
-                var evaluation = Comptime.init(session.gpa);
+                var evaluation = Comptime.init(session.gpa, scratch, a);
                 var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 sema.checkDeclaration(check.index) catch |err| {
                     if (err == error.MissingFile) return s.files.missing.?;
@@ -252,7 +261,7 @@ const Snapshot = struct {
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.enclosing orelse p.tree.getNodeSource(decl.src_node);
             const old = if (session.committed) |prev| prev.units.get(key) else null;
-            var evaluation = Comptime.init(session.gpa);
+            var evaluation = Comptime.init(session.gpa, scratch, a);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings, old.?.scalars, old.?.imports);
             var state: Scheduler.State = undefined;
@@ -315,14 +324,7 @@ const Snapshot = struct {
                     .target_offset = 0,
                 };
                 switch (binding.dependency.kind) {
-                    .call => {
-                        if (binding.decl.decl.linkage == .@"extern") continue;
-                        const slot = try queue.work.getOrPut(queue.scratch, symbol);
-                        if (!slot.found_existing) {
-                            slot.value_ptr.* = .{ .function = binding.decl };
-                            if (queue.selection != null) try queue.functions.append(queue.scratch, slot.index);
-                        }
-                    },
+                    .call => try queue.demand(binding.decl),
                     .string => |bytes| {
                         // Inline replay borrows the previous snapshot only until
                         // publication. Keep the new dependency on our own bytes.

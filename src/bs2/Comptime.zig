@@ -1,6 +1,6 @@
 //! One declaration's explicit comptime calls share an analysis budget. Each
-//! invocation owns a temporary graph and virtual memory. Only the scalar
-//! result and ordered namespace visits escape into the caller.
+//! invocation owns a temporary graph and virtual memory. Scalar results,
+//! ordered namespace visits and queried declarations escape into the caller.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -19,14 +19,26 @@ const Comptime = @This();
 pub const Value = struct { ty: Program.Result, bits: u64 };
 
 gpa: Allocator,
+scratch: Allocator,
+symbols: Allocator,
+queries: std.ArrayList(Files.Decl),
 depth: usize,
 remaining: usize,
 quota: u32,
 branches_left: u32,
 
-pub fn init(gpa: Allocator) Comptime {
+pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     const quota = 1000;
-    return .{ .gpa = gpa, .depth = 0, .remaining = 1024, .quota = quota, .branches_left = quota };
+    return .{
+        .gpa = gpa,
+        .scratch = scratch,
+        .symbols = symbols,
+        .queries = .empty,
+        .depth = 0,
+        .remaining = 1024,
+        .quota = quota,
+        .branches_left = quota,
+    };
 }
 
 pub fn raiseQuota(ctx: *Comptime, requested: u32) void {
@@ -126,6 +138,15 @@ const Graph = struct {
                 try parent.visit(target);
             },
         };
+        // @TypeOf demands the callee's body without executing a call. Its
+        // instance and generated name must outlive this temporary graph.
+        for (sema.queries.items) |binding| {
+            if (binding.dependency.kind != .call or binding.decl.decl.linkage == .@"extern") continue;
+            var decl = binding.decl;
+            decl.symbol = try ctx.symbols.dupe(u8, decl.symbol);
+            decl.instance = try ctx.symbols.dupe(Program.Argument, decl.instance);
+            try ctx.queries.append(ctx.scratch, decl);
+        }
         var calls: std.ArrayList(ir.Program.Target) = .empty;
         var data: []u64 = &.{};
         var cursor: usize = 0;
