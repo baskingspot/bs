@@ -137,6 +137,23 @@ test "multiplication checks or wraps at operand width before widening" {
     try testing.expectEqual(1, s.committed.?.units.count());
 }
 
+test "bitwise masks preserve narrow results through widening" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn mix(x: u8, y: u8) u32 {
+        \\    if (@as(u32, ~x) != 0x55) return 3;
+        \\    if ((x & y) != 0x88) return 1;
+        \\    if ((x | y) != 0xee) return 2;
+        \\    return (((x ^ y) & 0x3f) | 0x80) ^ 0x8c;
+        \\}
+        \\export fn start() u8 { return if (mix(0xaa, 0xcc) == 42) 42 else 0; }
+    , "start");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UntypedBitNot, s.compile("export fn start() u8 { return ~42; }", "start"));
+}
+
 test "a typed local coerces once before arithmetic" {
     var s = Session.init(gpa);
     defer s.deinit();

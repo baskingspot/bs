@@ -150,18 +150,28 @@ const Emitter = struct {
         } else if (operand == .constant) {
             try e.load(lhs);
             const n = operand.constant;
-            try e.put(switch (width) {
-                .byte => if (add) .{ .add_al = @intCast(n) } else .{ .sub_al = @intCast(n) },
-                .word => if (add) .{ .add_ax = @intCast(n) } else .{ .sub_ax = @intCast(n) },
-                .dword => if (add) .{ .add_eax = n } else .{ .sub_eax = n },
+            try e.put(switch (op) {
+                .bit_and => .{ .and_eax = n },
+                .bit_or => .{ .or_eax = n },
+                .xor => .{ .xor_eax = n },
+                else => switch (width) {
+                    .byte => if (add) .{ .add_al = @intCast(n) } else .{ .sub_al = @intCast(n) },
+                    .word => if (add) .{ .add_ax = @intCast(n) } else .{ .sub_ax = @intCast(n) },
+                    .dword => if (add) .{ .add_eax = n } else .{ .sub_eax = n },
+                },
             });
         } else {
             try e.load(rhs);
             try e.put(.{ .load_ecx_rbp = e.frame.slots[lhs] });
-            try e.put(switch (width) {
-                .byte => if (add) .add_al_cl else .sub_cl_al,
-                .word => if (add) .add_ax_cx else .sub_cx_ax,
-                .dword => if (add) .add_eax_ecx else .sub_ecx_eax,
+            try e.put(switch (op) {
+                .bit_and => .and_eax_ecx,
+                .bit_or => .or_eax_ecx,
+                .xor => .xor_eax_ecx,
+                else => switch (width) {
+                    .byte => if (add) .add_al_cl else .sub_cl_al,
+                    .word => if (add) .add_ax_cx else .sub_cx_ax,
+                    .dword => if (add) .add_eax_ecx else .sub_ecx_eax,
+                },
             });
         }
         switch (op) {
@@ -169,7 +179,7 @@ const Emitter = struct {
                 try e.put(.{ .jnc_rel8 = 2 });
                 try e.put(.ud2);
             },
-            .add_wrap, .sub_wrap, .mul_wrap => {},
+            .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         if ((op == .sub or op == .sub_wrap) and operand != .constant) try e.put(.mov_eax_ecx);
     }

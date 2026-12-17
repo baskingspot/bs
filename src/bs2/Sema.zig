@@ -253,6 +253,21 @@ fn coerce(s: *Sema, operand: Operand, to: ir.Width) !ir.Ref {
     }
 }
 
+fn binary(s: *Sema, op: ir.Op, width: ir.Width, lhs: Operand, rhs: Operand) !Operand {
+    const l = try s.coerce(lhs, width);
+    const r = try s.coerce(rhs, width);
+    const left = s.values.items[l].kind;
+    const right = s.values.items[r].kind;
+    if (left == .constant and right == .constant) {
+        const n = op.eval(width, left.constant, right.constant) catch |err| {
+            s.reason = .{ .overflow = @backingInt(width) };
+            return err;
+        };
+        return .{ .value = try s.add(.{ .width = width, .kind = .{ .constant = n } }) };
+    }
+    return .{ .value = try s.add(.{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = l, .rhs = r } } }) };
+}
+
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (s.locals.get(ref)) |local| return local;
@@ -293,7 +308,17 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
             }
             return .{ .value = try s.add(.{ .width = sig.result, .kind = .{ .call = .{ .start = start, .len = sig.count } } }) };
         },
-        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap => {
+        .bit_not => {
+            const operand = try s.expression(d.un_node.operand, depth + 1);
+            if (operand == .literal) {
+                s.reason = .untyped_bit_not;
+                return error.UntypedBitNot;
+            }
+            const width = s.values.items[operand.value].width;
+            const mask = (@as(u64, 1) << @intCast(@backingInt(width))) - 1;
+            return s.binary(.xor, width, operand, .{ .literal = mask });
+        },
+        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .bit_and, .bit_or, .xor => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1);
             const rhs = try s.expression(bin.rhs, depth + 1);
@@ -304,6 +329,9 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
                 .addwrap => .add_wrap,
                 .subwrap => .sub_wrap,
                 .mulwrap => .mul_wrap,
+                .bit_and => .bit_and,
+                .bit_or => .bit_or,
+                .xor => .xor,
                 else => unreachable,
             };
             const width = s.commonWidth(lhs, rhs) orelse {
@@ -312,21 +340,13 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
                     .add, .add_wrap => try std.math.add(u64, lhs.literal, rhs.literal),
                     .sub, .sub_wrap => try std.math.sub(u64, lhs.literal, rhs.literal),
                     .mul, .mul_wrap => try std.math.mul(u64, lhs.literal, rhs.literal),
+                    .bit_and => lhs.literal & rhs.literal,
+                    .bit_or => lhs.literal | rhs.literal,
+                    .xor => lhs.literal ^ rhs.literal,
                 };
                 return .{ .literal = n };
             };
-            const l = try s.coerce(lhs, width);
-            const r = try s.coerce(rhs, width);
-            const left = s.values.items[l].kind;
-            const right = s.values.items[r].kind;
-            if (left == .constant and right == .constant) {
-                const n = op.eval(width, left.constant, right.constant) catch |err| {
-                    s.reason = .{ .overflow = @backingInt(width) };
-                    return err;
-                };
-                return .{ .value = try s.add(.{ .width = width, .kind = .{ .constant = n } }) };
-            }
-            return .{ .value = try s.add(.{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = l, .rhs = r } } }) };
+            return s.binary(op, width, lhs, rhs);
         },
         .field_ptr_load => {
             const field = p.zir.extraData(Inst.Field, d.pl_node.payload_index).data;

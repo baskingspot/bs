@@ -23,6 +23,9 @@ pub const Op = enum {
     add_wrap,
     sub_wrap,
     mul_wrap,
+    bit_and,
+    bit_or,
+    xor,
 
     pub fn eval(op: Op, width: Width, left: u32, right: u32) error{Overflow}!u32 {
         // Preserve both the full u32 product and negative differences.
@@ -32,11 +35,14 @@ pub const Op = enum {
             .add, .add_wrap => lhs + rhs,
             .sub, .sub_wrap => lhs - rhs,
             .mul, .mul_wrap => lhs * rhs,
+            .bit_and => lhs & rhs,
+            .bit_or => lhs | rhs,
+            .xor => lhs ^ rhs,
         };
         const mask = (@as(i128, 1) << @intCast(@backingInt(width))) - 1;
         switch (op) {
             .add, .sub, .mul => if (result < 0 or result > mask) return error.Overflow,
-            .add_wrap, .sub_wrap, .mul_wrap => {},
+            .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         return @intCast(result & mask);
     }
@@ -362,11 +368,12 @@ test "constants, widening, both binary operands and return obey unsigned interva
     }
 }
 
-test "arithmetic traps or wraps at its own width before widening, like native unsigned operations" {
+test "binary operations match native unsigned results and traps before widening" {
     inline for (.{ u8, u16, u32 }, widths) |T, width| {
         const max = std.math.maxInt(T);
         const half = 1 << (@bitSizeOf(T) / 2);
-        const inputs = [_]T{ 0, 1, 2, half - 1, half, half + 1, max / 2, max / 2 + 1, max - 1, max };
+        const alternating = max / 3;
+        const inputs = [_]T{ 0, 1, 2, half - 1, half, half + 1, alternating, max / 2, max / 2 + 1, max - alternating, max - 1, max };
         for (std.enums.values(Op)) |op| {
             const values = [_]Value{
                 .{ .width = width, .kind = .{ .parameter = 0 } },
@@ -386,6 +393,9 @@ test "arithmetic traps or wraps at its own width before widening, like native un
                         .add_wrap => .{ lhs +% rhs, 0 },
                         .sub_wrap => .{ lhs -% rhs, 0 },
                         .mul_wrap => .{ lhs *% rhs, 0 },
+                        .bit_and => .{ lhs & rhs, 0 },
+                        .bit_or => .{ lhs | rhs, 0 },
+                        .xor => .{ lhs ^ rhs, 0 },
                     };
                     const actual = f.execute(&.{lhs}, &.{.{ .arguments = &.{}, .result = rhs }}, &scratch);
                     if (expected[1] != 0) try testing.expectError(error.Overflow, actual) else try testing.expectEqual(expected[0], try actual);
