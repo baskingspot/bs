@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
 const backend = @import("backend");
+const comptime_call = @import("comptime_call");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const LookupError = @import("diagnostic").LookupError;
 const Reason = @import("diagnostic").Reason;
@@ -23,6 +24,7 @@ const switch_cases = @import("switch_cases");
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
+const Comptime = @import("Comptime.zig");
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 
@@ -83,6 +85,9 @@ arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation) = .empty,
+evaluation: *Comptime,
+evaluations: std.ArrayList(struct { order: u32, reached: []const usize }) = .empty,
+outer: ?*Sema = null,
 error_file: ?*const Files.File = null,
 next_order: u32 = 0,
 reads: std.ArrayList(Program.Read),
@@ -94,8 +99,44 @@ baseline: Ast.Node.Index = undefined,
 diagnostic: ?Diagnostic = null,
 rejected: ?struct { ref: Inst.Ref, value: Local } = null,
 
-pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.Decl) Sema {
-    return .{ .arena = arena, .symbols = symbols, .caller = caller, .files = files, .file = caller.file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .variables = .empty, .location = undefined, .reason = null };
+pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.Decl, evaluation: *Comptime) Sema {
+    return .{ .arena = arena, .symbols = symbols, .caller = caller, .files = files, .file = caller.file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .variables = .empty, .location = undefined, .reason = null, .evaluation = evaluation };
+}
+
+pub fn orderedTargets(s: *const Sema, targets: *std.ArrayList([]const usize)) !void {
+    try targets.resize(s.arena, s.bindings.items.len + s.scalars.items.len + s.evaluations.items.len);
+    for (s.bindings.items) |binding| targets.items[binding.dependency.order] = binding.reached;
+    for (s.scalars.items) |scalar| targets.items[scalar.read.order] = scalar.reached;
+    for (s.evaluations.items) |visit| targets.items[visit.order] = visit.reached;
+}
+
+/// Lower the argument expressions in the caller's scope, without emitting
+/// their calls, storage or relocations into its runtime body.
+pub fn wrapCall(s: *Sema, parent: *Sema, call: Inst.Index, result: *Program.Result) !ir.Function {
+    s.outer = parent;
+    s.baseline = parent.baseline;
+    s.location = parent.location;
+    s.namespaces = parent.namespaces;
+    s.instance_params = parent.instance_params;
+    const emitted = try s.emitCall(call, 0);
+    result.* = emitted.ty;
+    try s.endReturn(emitted.value);
+    return s.finish(s.values.items[emitted.value].width);
+}
+
+// A const initialized by a runtime call still refers to that call's ZIR.
+// Never re-run the initializer to turn it into a comptime value.
+fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
+    if (s.locals.get(ref)) |local| return local;
+    const outer = s.outer orelse return null;
+    const local = try outer.findLocal(ref) orelse return null;
+    if (local == .integer and local.integer == .literal) return local;
+    const ty, const id = local.scalarArgument() catch return error.RuntimeArgument;
+    const value = outer.values.items[id];
+    if (value.kind != .constant) return error.RuntimeArgument;
+    const captured: Local = .typed(ty, try s.add(value));
+    try s.locals.put(s.arena, ref, captured);
+    return captured;
 }
 
 // Replay is gated by equality of the whole enclosing source. Keep a binding
@@ -350,6 +391,25 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         if (p.tag(inst) == .ensure_result_used) {
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
+            const node = if (p.tree.nodeTag(stmt) == .@"try") p.tree.nodeData(stmt).node else stmt;
+            if (p.tree.nodeTag(node) == .@"comptime") {
+                const call = try comptime_call.decode(p.tree, p.zir, stmt, block);
+                const value = try s.evaluate(call.call, node);
+                if (call.propagation == .none) {
+                    if (value.ty != .plain_void) return error.TypeMismatch;
+                } else {
+                    if (value.ty != .error_void or result != .error_void) return error.TypeMismatch;
+                    if (value.bits != 0) {
+                        if (call.propagation == .inside) {
+                            s.report(s.file, p.tree.nodeToSpan(node), .comptime_error);
+                            return error.ComptimeError;
+                        }
+                        try s.endReturn(try s.coerce(.{ .literal = value.bits }, byte));
+                        return true;
+                    }
+                }
+                continue;
+            }
             if (result == .error_void and p.tag(block) == .@"try") {
                 const call = try error_flow.tryCall(p.tree, p.zir, stmt, block);
                 const status = try s.emitCall(call, 0);
@@ -506,13 +566,35 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
     try s.locals.put(s.arena, ref, try s.infer(ref, 0, null));
 }
 
+fn evaluate(s: *Sema, call: Inst.Index, node: Ast.Node.Index) !Comptime.Value {
+    return s.evaluation.evaluate(s, call) catch |err| {
+        if (s.diagnostic == null and s.reason == null) switch (err) {
+            error.RuntimeArgument, error.ComptimeExtern, error.Overflow, error.DivisionByZero, error.ReachedUnreachable, error.OutOfBounds, error.OutOfRange, error.DepthExceeded, error.BudgetExceeded, error.Exhausted, error.NoSpaceLeft => s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .comptime_failure = err }),
+            else => {},
+        };
+        return err;
+    };
+}
+
+fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
+    const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    const call = try comptime_call.decode(p.tree, p.zir, node, i);
+    if (call.propagation != .none) return error.UnsupportedExpression;
+    const value = try s.evaluate(call.call, node);
+    if (value.ty != .scalar) return error.TypeMismatch;
+    const ty = value.ty.scalar;
+    return Local.typed(ty, try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }));
+}
+
 // Calls and root reads reveal their type as we lower them. Keep the
 // result rather than probing one type and replaying effects for another.
 fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
-    if (s.locals.get(ref)) |local| return local;
+    if (try s.findLocal(ref)) |local| return local;
     const p = &s.file.program;
     const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .block_comptime => return s.comptimeValue(i),
         .str => return s.dataLocal(s.inlineString(i)),
         .decl_val => {
             if (try s.bindData(try p.declName(ref), s.next_order)) |binding| {
@@ -556,11 +638,11 @@ fn dataLocal(s: *Sema, binding: Binding) !Local {
 }
 
 fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
-    if (s.locals.get(ref)) |local| return local;
+    if (try s.findLocal(ref)) |local| return local;
     const i = ref.toIndex() orelse return null;
     const p = &s.file.program;
     const base = if (p.tag(i) == .ref) p.data(i).un_tok.operand else ref;
-    if (s.locals.get(base)) |local| return local;
+    if (try s.findLocal(base)) |local| return local;
     const inst = base.toIndex() orelse return null;
     return switch (p.tag(inst)) {
         .str => try s.dataLocal(s.inlineString(inst)),
@@ -1006,9 +1088,9 @@ const Edge = union(enum) { known: bool, runtime: ir.Ref };
 
 fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (depth >= 64) return error.ExpressionTooDeep;
-    if (s.locals.get(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
+    if (try s.findLocal(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
-        .call, .field_call, .elem_ptr_load, .block => {
+        .call, .field_call, .elem_ptr_load, .block, .block_comptime => {
             const local = try s.infer(condition, depth, null);
             if (local == .boolean) return local.boolean;
             s.rejected = .{ .ref = condition, .value = local };
@@ -1041,7 +1123,7 @@ fn platformCondition(s: *Sema, i: Inst.Index) !?bool {
 fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (condition == .bool_true or condition == .bool_false) return .{ .known = condition == .bool_true };
-    if (s.locals.get(condition)) |local| {
+    if (try s.findLocal(condition)) |local| {
         if (local != .boolean) return error.UnsupportedCondition;
         return s.compare(.neq, local.boolean, try s.coerce(.{ .literal = 0 }, byte), byte);
     }
@@ -1057,7 +1139,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             return .{ .known = s.values.items[local.boolean].kind.constant != 0 };
         },
-        .call, .field_call, .elem_ptr_load, .block => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
+        .call, .field_call, .elem_ptr_load, .block, .block_comptime => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             // AstGen wraps arms of a generic boolean return in @as(ret_type, ...).
@@ -1270,10 +1352,13 @@ fn castType(s: *const Sema, dest_type: Inst.Ref, arg_type: ?Int) !Int {
             if (p.tag(alloc) != .alloc_mut) return error.UnsupportedExpression;
             return Program.intType(p.data(alloc).un_node.operand);
         },
-        .extended => {
-            const ext = s.file.program.data(dest).extended;
-            if (ext.opcode != .inplace_arith_result_ty) return error.UnsupportedExpression;
-            const load = @as(Inst.Ref, @fromBackingInt(ext.operand)).toIndex() orelse return error.UnsupportedExpression;
+        .typeof, .extended => |tag| {
+            const data = s.file.program.data(dest);
+            const operand: Inst.Ref = if (tag == .typeof) data.un_node.operand else blk: {
+                if (data.extended.opcode != .inplace_arith_result_ty) return error.UnsupportedExpression;
+                break :blk @fromBackingInt(data.extended.operand);
+            };
+            const load = operand.toIndex() orelse return error.UnsupportedExpression;
             if (s.file.program.tag(load) != .load) return error.UnsupportedExpression;
             const value = s.variables.get(s.file.program.data(load).un_node.operand) orelse return error.UnsupportedExpression;
             return value.ty;
@@ -1428,7 +1513,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
             slots += 1;
             inputs[slots] = seq.len;
         } else if (ty.elem == .record) {
-            const obj = s.locals.get(arg) orelse blk: {
+            const obj = try s.findLocal(arg) orelse blk: {
                 const inst = arg.toIndex() orelse return error.TypeMismatch;
                 if (p.tag(inst) == .elem_ptr_load) break :blk try s.lowerSubscript(inst, depth + 1);
                 break :blk try s.aggregateInit(inst, depth + 1);
@@ -1619,7 +1704,7 @@ fn minMax(s: *Sema, refs: []const Inst.Ref, depth: u32, minimum: bool) !Operand 
 
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
-    if (s.locals.get(ref)) |local| return if (local == .integer) local.integer else error.UnsupportedExpression;
+    if (try s.findLocal(ref)) |local| return if (local == .integer) local.integer else error.UnsupportedExpression;
     if (ref == .zero or ref == .one) return .{ .literal = @intFromBool(ref == .one) };
     if (ref == .negative_one) return .{ .literal = -1 };
     if (ref == .zero_u8 or ref == .one_u8) return Operand.typed(byte, try s.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(ref == .one_u8) } }));
@@ -1643,7 +1728,12 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             }
             return local.integer;
         },
+        .block_comptime => {
+            const local = try s.comptimeValue(i);
+            return if (local == .integer) local.integer else error.TypeMismatch;
+        },
         .load => {
+            if (s.outer != null) return error.RuntimeArgument;
             const current = s.variables.get(d.un_node.operand) orelse return error.UnsupportedExpression;
             const value = s.values.items[current.ref];
             // A mutable local is runtime even when its last store was a literal.

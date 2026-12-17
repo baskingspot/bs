@@ -1,0 +1,123 @@
+//! Direct explicit comptime calls in successful Zig 0.17 AstGen output.
+//! Sema owns name resolution, argument bodies, execution and result types.
+
+const testing = @import("std").testing;
+
+const frontend = @import("frontend");
+const Ast = frontend.Ast;
+const Zir = frontend.Zir;
+const Inst = Zir.Inst;
+
+pub const Call = struct {
+    /// The original call or field_call, valid for the lifetime of this ZIR.
+    call: Inst.Index,
+    /// `try comptime` propagates from the caller; `comptime try` includes
+    /// the unwrap in the comptime region. Do not interchange them.
+    propagation: enum { none, outside, inside },
+};
+
+/// Pass the statement expression or const initializer and the corresponding
+/// ensure_result_used or dbg_var_val operand. Do not peel coercions first.
+pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) error{UnsupportedBody}!Call {
+    if (tree.language != .zig_0_17) return error.UnsupportedBody;
+    const outside = tree.nodeTag(expr) == .@"try";
+    const wrapper = if (outside) tree.nodeData(expr).node else expr;
+    if (tree.nodeTag(wrapper) != .@"comptime") return error.UnsupportedBody;
+    const inner = tree.nodeData(wrapper).node;
+    const inside = tree.nodeTag(inner) == .@"try";
+    if (outside and inside) return error.UnsupportedBody;
+    var buf: [1]Ast.Node.Index = undefined;
+    if (tree.fullCall(&buf, if (inside) tree.nodeData(inner).node else inner) == null) return error.UnsupportedBody;
+
+    const block = if (outside) try tryOperand(zir, result, true) else result;
+    const inst = zir.instructions.get(@backingInt(block));
+    if (inst.tag != .block_comptime) return error.UnsupportedBody;
+    const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
+    const body = zir.bodySlice(extra.end, extra.data.body_len);
+    const tail: usize = if (inside) 3 else 2;
+    if (extra.data.reason != .comptime_keyword or body.len < tail) return error.UnsupportedBody;
+    const end = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (end.tag != .break_inline or end.data.@"break".operand != body[body.len - 2].toRef() or
+        zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
+    const call = body[body.len - tail];
+    if (inside and try tryOperand(zir, body[body.len - 2], false) != call) return error.UnsupportedBody;
+    const tags = zir.instructions.items(.tag);
+    if (tags[@backingInt(call)] != .call and tags[@backingInt(call)] != .field_call) return error.UnsupportedBody;
+    // A local alias can have no lookup here at all. Only allow name path
+    // instructions before the call, never another call, store or branch.
+    for (body[0 .. body.len - tail]) |i| switch (tags[@backingInt(i)]) {
+        .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+        else => return error.UnsupportedBody,
+    };
+    return .{ .call = call, .propagation = if (outside) .outside else if (inside) .inside else .none };
+}
+
+fn tryOperand(zir: Zir, i: Inst.Index, runtime: bool) error{UnsupportedBody}!Inst.Index {
+    const inst = zir.instructions.get(@backingInt(i));
+    if (inst.tag != .@"try") return error.UnsupportedBody;
+    const unwrap = zir.extraData(Inst.Try, inst.data.pl_node.payload_index);
+    const body = zir.bodySlice(unwrap.end, unwrap.data.body_len);
+    // AstGen omits the return's debug statement inside comptime. Either
+    // edge can contain deferred work, which this reader cannot represent.
+    if (body.len != @as(usize, if (runtime) 3 else 2)) return error.UnsupportedBody;
+    const code = zir.instructions.get(@backingInt(body[0]));
+    const ret = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (code.tag != .err_union_code or code.data.un_node.operand != unwrap.data.operand or
+        (runtime and zir.instructions.items(.tag)[@backingInt(body[1])] != .dbg_stmt) or
+        ret.tag != .ret_node or ret.data.un_node.operand != body[0].toRef()) return error.UnsupportedBody;
+    return unwrap.data.operand.toIndex() orelse error.UnsupportedBody;
+}
+
+fn read(source: [:0]const u8, binding: bool) !struct { Inst.Tag, @FieldType(Call, "propagation") } {
+    var tree = try Ast.parse(testing.allocator, source, .{ .language = .zig_0_17 });
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(0, tree.errors.len);
+    var zir = try frontend.AstGen.generate(testing.allocator, tree);
+    defer zir.deinit(testing.allocator);
+    try testing.expect(!zir.hasCompileErrors());
+
+    const decl = tree.rootDecls()[tree.rootDecls().len - 1];
+    var buf: [2]Ast.Node.Index = undefined;
+    const stmts = tree.blockStatements(&buf, tree.nodeData(decl).opt_token_and_node[1]).?;
+    const expr = if (binding) tree.simpleVarDecl(stmts[0]).ast.init_node.unwrap().? else stmts[stmts.len - 1];
+    var result: Inst.Ref = .none;
+    for (zir.instructions.items(.tag), zir.instructions.items(.data)) |tag, data| {
+        if (binding and tag == .dbg_var_val) result = data.str_op.operand;
+        if (!binding and tag == .ensure_result_used) result = data.un_node.operand;
+    }
+    const decoded = try decode(tree, zir, expr, result.toIndex().?);
+    return .{ zir.instructions.items(.tag)[@backingInt(decoded.call)], decoded.propagation };
+}
+
+test "try stays on its own side of comptime for aliases and local helpers" {
+    const outer = try read("fn f() !void {} const alias = f; test { try comptime alias(); }", false);
+    try testing.expectEqual(.call, outer[0]);
+    try testing.expectEqual(.outside, outer[1]);
+    const inner = try read("test { const S = struct { fn run(_: u8) !void {} }; comptime try S.run(3); }", false);
+    try testing.expectEqual(.field_call, inner[0]);
+    try testing.expectEqual(.inside, inner[1]);
+    const plain = try read("fn f() void {} test { const local = f; comptime local(); }", false);
+    try testing.expectEqual(.call, plain[0]);
+    try testing.expectEqual(.none, plain[1]);
+}
+
+test "const bindings must point directly to the wrapper" {
+    const prefix = "fn n() u8 { return 3; } fn m() !u8 { return 4; } test { const x";
+    const suffix = "; _ = x; }";
+    try testing.expectEqual(.none, (try read(prefix ++ " = comptime n()" ++ suffix, true))[1]);
+    try testing.expectEqual(.outside, (try read(prefix ++ " = try comptime m()" ++ suffix, true))[1]);
+    try testing.expectEqual(.inside, (try read(prefix ++ " = comptime try m()" ++ suffix, true))[1]);
+    try testing.expectError(error.UnsupportedBody, read(prefix ++ ": u8 = comptime n()" ++ suffix, true));
+}
+
+test "never skip wrapper effects or replay a saved result" {
+    inline for (.{
+        "defer g(); try comptime f();",
+        "errdefer g(); comptime try f();",
+        "comptime { g(); g(); }",
+        "comptime get()();",
+        "const saved = comptime f(); try saved;",
+    }) |stmt| {
+        try testing.expectError(error.UnsupportedBody, read("fn f() !void {} fn g() void {} fn get() fn () void { return g; } test { " ++ stmt ++ " }", false));
+    }
+}

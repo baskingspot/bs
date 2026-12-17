@@ -160,7 +160,7 @@ pub fn build(b: *std.Build) void {
     const names = domains.add("compiler/names");
     names.addImport(frontend.name, frontend.module);
     bs2.addImport("names", names);
-    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "generic", "local_namespace", "backend" }) |name| {
+    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "generic", "local_namespace", "backend", "comptime_call" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport(frontend.name, frontend.module);
         if (comptime std.mem.eql(u8, name, "backend")) module.addImport("names", names);
@@ -168,7 +168,9 @@ pub fn build(b: *std.Build) void {
     }
     const ir = domains.add("compiler/ir");
     ir.addImport("types", types);
-    ir.addImport("memory", domains.add("compiler/memory"));
+    const memory = domains.add("compiler/memory");
+    ir.addImport("memory", memory);
+    bs2.addImport("memory", memory);
     bs2.addImport("ir", ir);
     _ = domains.add("codegen/aarch64");
     bs2.addImport("x86_64", domains.add("codegen/x86_64"));

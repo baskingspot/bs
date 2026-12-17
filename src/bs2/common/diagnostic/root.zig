@@ -25,6 +25,8 @@ pub const Reason = union(enum) {
     unsupported_constant,
     constant_type_mismatch,
     constant_depth,
+    comptime_failure: anyerror,
+    comptime_error,
     unsupported_test,
 
     pub const Integer = struct { bits: u16, signed: bool };
@@ -80,6 +82,8 @@ pub const Diagnostic = struct {
             .unsupported_constant => try w.writeAll("expected an integer, character or boolean literal or a negated boolean constant\n"),
             .constant_type_mismatch => try w.writeAll("cannot convert a root constant between boolean and integer types\n"),
             .constant_depth => try w.writeAll("root constant chain exceeds 64 declarations or contains a cycle\n"),
+            .comptime_failure => |err| try w.print("unable to evaluate comptime expression: {s}\n", .{@errorName(err)}),
+            .comptime_error => try w.writeAll("comptime try propagated an error\n"),
             .unsupported_test => try w.writeAll("unsupported test body: expected an empty body, a return, or a comparison guarding an error return\n"),
         }
     }

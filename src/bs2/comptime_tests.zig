@@ -1,0 +1,164 @@
+const std = @import("std");
+const testing = std.testing;
+const gpa = testing.allocator;
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+test "comptime calls fold the transitive body without emitting its code" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const math = @import("math.zig");
+        \\export fn start() u8 {
+        \\    const n: u8 = 6;
+        \\    const sum = comptime math.sum(n);
+        \\    return sum + offset();
+        \\}
+        \\fn offset() u8 { return 20; }
+    };
+    const lib: Session.Source = .{ .path = "math.zig", .bytes =
+        \\pub fn sum(n: u8) u8 {
+        \\    return if (n == 0) @import("base.zig").first() else n + sum(n - 1);
+        \\}
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ "pub fn first() u8 { return 1; }", 42 },
+        .{ "pub fn first() u8 { return 19; }", 60 },
+        .{ "pub fn first() u8 { return 0; }", 41 },
+    }, 0..) |case, i| {
+        const sources = [_]Session.Source{ root, lib, .{ .path = "base.zig", .bytes = case[0] } };
+        const image = try s.compileFiles(&sources, "start");
+        defer gpa.free(image);
+        try testing.expectEqual(2, s.committed.?.units.count());
+        try testing.expectEqual(@as(usize, @intFromBool(i != 0)), s.committed.?.reused);
+        const calls = s.committed.?.units.get("start").?.relocations;
+        try testing.expectEqual(1, calls.len);
+        try testing.expectEqualStrings("root.zig:offset", calls[0].target);
+        var clean = Session.init(gpa);
+        defer clean.deinit();
+        try clean.beginFiles(&sources, "start");
+        var worker = std.heap.ArenaAllocator.init(gpa);
+        defer worker.deinit();
+        while (try clean.next(worker.allocator())) |job| {
+            if (std.mem.eql(u8, clean.state.building.units.keys()[job.ticket.index], "start")) {
+                var scratch: [16]u64 = undefined;
+                try testing.expectEqual(case[1], try job.input.execute(&.{}, &.{.{ .arguments = &.{}, .result = 20 }}, &scratch, 2));
+            }
+            try testing.expect(try clean.accept(try job.run()));
+        }
+        const fresh = try clean.finish();
+        defer gpa.free(fresh);
+        try testing.expectEqualSlices(u8, fresh, image);
+        if (i == 0 and tests.native) try tests.execute(image, .{ .exited = case[1] });
+    }
+}
+
+test "comptime try unwraps now and try comptime propagates from the test" {
+    const helpers =
+        \\fn good() !void {}
+        \\fn fail() !void { return error.Failure; }
+        \\fn skip() !void { return error.SkipZigTest; }
+        \\fn nothing() void {}
+        \\
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.ComptimeError, s.supply(helpers ++ "test { comptime try fail(); }"));
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(helpers ++
+        \\test "pass" {
+        \\    const S = struct { fn run() !void { try good(); } };
+        \\    try comptime S.run();
+        \\    comptime try good();
+        \\    comptime nothing();
+        \\}
+        \\test "fail" { try comptime fail(); }
+        \\test "skip" { try comptime skip(); }
+    ));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x02");
+}
+
+test "comptime refuses runtime captures and bounds recursive work" {
+    const id = "fn id(n: u8) u8 { return n; }\n";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(id ++
+        "export fn start() u8 { const x = id(42); const y = comptime id(x); return y; }", "start"));
+    try testing.expectError(error.DepthExceeded, s.begin(
+        \\fn spin() u8 { return spin(); }
+        \\export fn start() u8 { const n = comptime spin(); return n; }
+    , "start"));
+    try testing.expectError(error.BudgetExceeded, s.begin(
+        \\fn spin(n: u8) u8 { var i: u8 = 0; while (i < n) { i +%= 2; } return i; }
+        \\export fn start() u8 { const n = comptime spin(255); return n; }
+    , "start"));
+    try s.begin(id ++ "export fn start() u8 { const x = comptime id(42); return x; }", "start");
+    s.cancel();
+    try testing.expectEqual(null, s.committed);
+}
+
+test "each comptime call owns its storage and only the folded scalar survives" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\const prefix = [_]u8{ 3, 5, 7 };
+        \\fn read(xs: []const u8, i: usize) u8 {
+        \\    var a = [_]u8{ 2, 4 };
+        \\    a[i] = a[i] + xs[i] + prefix[i];
+        \\    return a[0] + a[1];
+        \\}
+        \\export fn main() u8 {
+        \\    const a = comptime read("\x07\x09", 1);
+        \\    const b = comptime read("\x0d\x03", 0);
+        \\    return a + b;
+        \\}
+    , "main");
+    try testing.expectEqual(0, s.state.building.data.count());
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const main = (try s.next(worker.allocator())).?;
+    var slots: [8]u64 = undefined;
+    try testing.expectEqual(42, try main.input.execute(&.{}, &.{}, &slots, 1));
+    try testing.expectEqual(null, try s.next(worker.allocator()));
+}
+
+test "comptime imports retain discovery order across a failed transitive edit" {
+    const root =
+        \\test "root" {
+        \\    const a = comptime @import("one.zig").read();
+        \\    if (@import("two.zig").read() != a) return error.Wrong;
+        \\}
+    ;
+    const one = "pub fn read() u8 { return @import(\"leaf.zig\").read(); } test \"one\" {}";
+    const two = "pub fn read() u8 { return 42; } test \"two\" {}";
+    const leaf = "pub fn read() u8 { return 42; } test \"leaf\" {}";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (0..3) |i| {
+        _ = try s.requestTests("root.zig", &.{});
+        try testing.expectEqualStrings("one.zig", (try s.supply(root)).?);
+        try testing.expectEqualStrings("two.zig", (try s.supply(one)).?);
+        try testing.expectEqualStrings("leaf.zig", (try s.supply(two)).?);
+        if (i == 1) {
+            try testing.expectError(error.UnknownFunction, s.supply("pub fn read() u8 { return @import(\"root\").missing(); }"));
+            try testing.expectEqualStrings("leaf.zig", s.diagnostic.?.file);
+            try testing.expectEqualStrings("missing", s.diagnostic.?.reason.lookup.name);
+            continue;
+        }
+        try testing.expectEqual(null, try s.supply(leaf));
+        try testing.expectEqual(null, s.diagnostic);
+        try s.generate();
+        gpa.free(try s.finish());
+        const selected = s.committed.?.tests.?;
+        const names = [_][]const u8{ "root.test.root", "one.test.one", "leaf.test.leaf", "two.test.two" };
+        try testing.expectEqual(names.len, selected.len);
+        for (names, selected) |name, actual| try testing.expectEqualStrings(name, actual.name);
+        try testing.expectEqual(@as(usize, if (i == 0) 0 else 4), s.committed.?.reused);
+    }
+}

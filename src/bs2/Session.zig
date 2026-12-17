@@ -18,6 +18,7 @@ const objects = @import("objects");
 const scheduler = @import("scheduler");
 const runner = @import("test_runner");
 
+const Comptime = @import("Comptime.zig");
 const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
@@ -69,10 +70,12 @@ const Unit = struct {
     decl_line: u32,
     bindings: []const Sema.Dependency,
     relocations: []Rel32,
+    evaluated: bool,
     state: Scheduler.State,
 
     fn valid(u: Unit, p: *const Program, source: []const u8) bool {
-        if (!std.mem.eql(u8, u.source, source)) return false;
+        // Runtime bindings record signatures, not the bodies read by comptime.
+        if (u.evaluated or !std.mem.eql(u8, u.source, source)) return false;
         for (u.reads) |read| if (!read.valid(p)) return false;
         return true;
     }
@@ -208,7 +211,8 @@ const Snapshot = struct {
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.enclosing orelse p.tree.getNodeSource(decl.src_node);
             const old = if (session.committed) |prev| prev.units.get(key) else null;
-            var sema = Sema.init(scratch, a, &s.files, caller);
+            var evaluation: Comptime = .{ .gpa = session.gpa };
+            var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings, old.?.scalars);
             var state: Scheduler.State = undefined;
             var line: u32 = undefined;
@@ -218,7 +222,7 @@ const Snapshot = struct {
                 line = decl.src_line + (old.?.line - old.?.decl_line);
                 s.reused += 1;
             } else {
-                sema = Sema.init(scratch, a, &s.files, caller);
+                sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 const lowered = (switch (work) {
                     .function => sema.analyze(),
                     .test_root => sema.analyzeTest(decl),
@@ -243,9 +247,7 @@ const Snapshot = struct {
                 line = sema.location.line;
             }
             if (selection) |tests| {
-                try targets.resize(scratch, sema.bindings.items.len + sema.scalars.items.len);
-                for (sema.bindings.items) |binding| targets.items[binding.dependency.order] = binding.reached;
-                for (sema.scalars.items) |scalar| targets.items[scalar.read.order] = scalar.reached;
+                try sema.orderedTargets(&targets);
                 for (targets.items) |path| for (path) |index| try queue.reach(s, index, tests);
             }
             const scalars = try a.alloc(Sema.ScalarRead, sema.scalars.items.len);
@@ -310,6 +312,7 @@ const Snapshot = struct {
                 .scalars = scalars,
                 .bindings = bindings,
                 .relocations = relocations,
+                .evaluated = sema.evaluations.items.len != 0,
                 .state = state,
             });
         }
@@ -590,6 +593,7 @@ pub fn compileFiles(s: *Session, sources: []const Source, entry: []const u8) ![]
 test {
     _ = @import("bit_count_tests.zig");
     _ = @import("bool_comparison_tests.zig");
+    _ = @import("comptime_tests.zig");
     _ = @import("entry_tests.zig");
     _ = @import("error_tests.zig");
     _ = @import("generic_tests.zig");
