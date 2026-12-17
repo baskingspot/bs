@@ -1,7 +1,7 @@
 //! ELF64 little-endian x86_64 Linux relocatables. Reader and all functions
 //! borrow the caller's immutable bytes. One sorted text RELA table, with
-//! global functions in address order in that section. Only E8 rel32 calls
-//! (PLT32 or PC32, addend -4) to global functions or undefined globals.
+//! global functions in address order in that section. E8 rel32 calls
+//! (PLT32 or PC32, addend -4) and PC32 references into this object's rodata.
 //! ELF symbols do not describe C signatures. No allocation.
 
 const std = @import("std");
@@ -15,6 +15,9 @@ pub const Call = struct {
     target: []const u8,
     /// First byte of the rel32 displacement, relative to Function.code.
     offset: usize,
+    /// Nonzero for data. Section indices are local to the input object.
+    section: u16 = 0,
+    target_offset: u32 = 0,
 };
 
 pub const Calls = struct {
@@ -30,10 +33,29 @@ pub const Calls = struct {
         const rel = c.entries[0];
         c.entries = c.entries[1..];
         const sym = c.symbols[rel.info.sym];
+        if (dataTarget(sym)) return .{
+            .target = "",
+            .offset = rel.offset - c.base,
+            .section = sym.shndx,
+            .target_offset = @intCast(dataOffset(sym, rel)),
+        };
         return .{ .target = mem.sliceTo(c.strings[sym.name..], 0), .offset = rel.offset - c.base };
     }
 };
 pub const Error = error{ InvalidObject, UnsupportedObject, UnsupportedRelocation };
+
+fn dataTarget(sym: Elf.Sym) bool {
+    return sym.shndx != elf.SHN_UNDEF and switch (sym.info.type) {
+        .OBJECT => sym.info.bind == .LOCAL or sym.info.bind == .GLOBAL,
+        .SECTION, .NOTYPE => sym.info.bind == .LOCAL,
+        else => false,
+    };
+}
+
+// ELF counts from the start of the field, Rel32 from its end.
+fn dataOffset(sym: Elf.Sym, rel: Elf.Rela) i128 {
+    return @as(i128, sym.value) + rel.addend + 4;
+}
 
 pub const Reader = struct {
     bytes: []const u8,
@@ -44,6 +66,7 @@ pub const Reader = struct {
     relocated: u32,
     relas: []align(1) const Elf.Rela,
     previous_end: u64,
+    shstrndx: u16,
 
     pub fn init(bytes: []const u8) Error!Reader {
         if (!mem.startsWith(u8, bytes, elf.MAGIC)) return error.InvalidObject;
@@ -65,8 +88,12 @@ pub const Reader = struct {
             if (s.type != .NOBITS) _ = try range(bytes, s.offset, s.size);
             if (s.size != 0 and s.flags.shf.ALLOC) {
                 const flags: u64 = @bitCast(s.flags);
+                if (try isRodata(bytes, sections, h.shstrndx, s)) {
+                    if (s.addralign != 0 and !std.math.isPowerOfTwo(s.addralign)) return error.InvalidObject;
+                    continue;
+                }
                 if (flags == elf.SHF_ALLOC and (s.type == elf.SHT.X86_64_UNWIND or
-                    (s.type == .PROGBITS and try isEhFrame(bytes, sections, h.shstrndx, s.name)))) continue;
+                    (s.type == .PROGBITS and mem.eql(u8, try sectionName(bytes, sections, h.shstrndx, s.name), ".eh_frame")))) continue;
                 if (s.type != .PROGBITS or flags != (elf.SHF_ALLOC | elf.SHF_EXECINSTR))
                     return error.UnsupportedObject;
             }
@@ -80,6 +107,7 @@ pub const Reader = struct {
                     if (s.info >= sections.len) return error.InvalidObject;
                     if (s.size == 0) continue;
                     if (s.info == 0) return error.UnsupportedRelocation;
+                    if (try isRodata(bytes, sections, h.shstrndx, sections[s.info])) return error.UnsupportedRelocation;
                     if (!sections[s.info].flags.shf.EXECINSTR) continue;
                     if (s.type != .RELA or rela != null or s.flags.shf.COMPRESSED or s.flags.shf.GROUP or
                         s.entsize != @sizeOf(Elf.Rela) or s.size % @sizeOf(Elf.Rela) != 0)
@@ -109,6 +137,7 @@ pub const Reader = struct {
             .relocated = 0,
             .relas = &.{},
             .previous_end = 0,
+            .shstrndx = h.shstrndx,
         };
         if (rela) |s| {
             if (s.link != index) return error.InvalidObject;
@@ -160,14 +189,26 @@ pub const Reader = struct {
         var end = base;
         for (entries) |rel| {
             if (rel.offset >= r.previous_end) break;
-            if (rel.offset <= end or r.previous_end - rel.offset < 4 or
-                code[rel.offset - base - 1] != 0xe8 or rel.addend != -4) return error.UnsupportedRelocation;
-            switch (@as(elf.R_X86_64, @fromBackingInt(rel.info.type))) {
-                .PLT32, .PC32 => {},
-                else => return error.UnsupportedRelocation,
-            }
+            if (rel.offset <= end or r.previous_end - rel.offset < 4) return error.UnsupportedRelocation;
+            const kind: elf.R_X86_64 = @fromBackingInt(rel.info.type);
+            if (kind != .PLT32 and kind != .PC32) return error.UnsupportedRelocation;
             if (rel.info.sym == 0 or rel.info.sym >= r.symbols.len) return error.InvalidObject;
             const target = r.symbols[rel.info.sym];
+            end = rel.offset + 4;
+            r.relas = r.relas[1..];
+            if (dataTarget(target)) {
+                // RIP-relative ModR/M: mod=00, r/m=101, any register.
+                if (rel.offset - base < 2 or code[rel.offset - base - 1] & 0xc7 != 0x05 or
+                    kind != .PC32 or target.shndx >= elf.SHN_LORESERVE) return error.UnsupportedRelocation;
+                if (target.shndx >= r.sections.len) return error.InvalidObject;
+                const s = r.sections[target.shndx];
+                if (!try isRodata(r.bytes, r.sections, r.shstrndx, s)) return error.UnsupportedRelocation;
+                if (target.value > s.size or target.size > s.size - target.value) return error.InvalidObject;
+                const at = dataOffset(target, rel);
+                if (at < 0 or at >= s.size or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
+                continue;
+            }
+            if (code[rel.offset - base - 1] != 0xe8 or rel.addend != -4) return error.UnsupportedRelocation;
             // zig cc emits PLT32 even for calls within the translation unit.
             // init walks every definition, including forward call targets.
             if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
@@ -177,22 +218,27 @@ pub const Reader = struct {
                 else => return error.UnsupportedRelocation,
             }
             if (target.name >= r.strings.len or r.strings[target.name] == 0) return error.InvalidObject;
-            end = rel.offset + 4;
-            r.relas = r.relas[1..];
         }
         if (entries.len == r.relas.len) return .empty;
         return .{ .entries = entries[0 .. entries.len - r.relas.len], .symbols = r.symbols, .strings = r.strings, .base = base };
     }
 };
 
-// GNU as emits .eh_frame as PROGBITS rather than X86_64_UNWIND.
-fn isEhFrame(bytes: []const u8, sections: []align(1) const Elf.Shdr, index: u16, name: u32) Error!bool {
-    if (index == 0) return false;
+fn isRodata(bytes: []const u8, sections: []align(1) const Elf.Shdr, index: u16, s: Elf.Shdr) Error!bool {
+    const flags: u64 = @bitCast(s.flags);
+    if (s.type != .PROGBITS or flags & ~@as(u64, elf.SHF_MERGE | elf.SHF_STRINGS) != elf.SHF_ALLOC) return false;
+    const name = try sectionName(bytes, sections, index, s.name);
+    return mem.eql(u8, name, ".rodata") or mem.startsWith(u8, name, ".rodata.");
+}
+
+fn sectionName(bytes: []const u8, sections: []align(1) const Elf.Shdr, index: u16, name: u32) Error![]const u8 {
+    if (index == 0) return "";
     if (index >= sections.len) return error.InvalidObject;
     const s = sections[index];
     if (s.type != .STRTAB or s.flags.shf.COMPRESSED or name >= s.size) return error.InvalidObject;
     const names = try range(bytes, s.offset, s.size);
-    return mem.startsWith(u8, names[name..], ".eh_frame\x00");
+    if (names[names.len - 1] != 0) return error.InvalidObject;
+    return mem.sliceTo(names[name..], 0);
 }
 
 fn range(bytes: []const u8, offset: u64, size: u64) Error![]const u8 {

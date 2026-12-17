@@ -9,6 +9,8 @@ pub const Rel32 = struct {
     /// First byte of the displacement, relative to the start of the atom.
     /// Both kinds are relative to the byte immediately after the field.
     offset: usize,
+    /// Byte within the target data atom. Calls always target the entry.
+    target_offset: u32 = 0,
     kind: enum { call, data },
 };
 
@@ -39,6 +41,7 @@ pub const Atom = struct {
         if (a.line == 0 or a.code.len == 0 or !validName(a.name)) return error.InvalidAtom;
         var end: usize = 0;
         for (a.calls) |call| {
+            if (call.kind == .call and call.target_offset != 0) return error.InvalidCall;
             if (call.offset < end or call.offset > a.code.len or a.code.len - call.offset < 4) return error.InvalidCall;
             end = call.offset + 4;
         }

@@ -34,7 +34,8 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
     const first = text + start.len;
     const table_names: []const u8 = if (data.len == 0) names else all_names;
     // Bound the whole loaded range so every difference fits a signed rel32.
-    var offsets: std.StringHashMapUnmanaged(i32) = .empty;
+    const Location = struct { start: i32, size: u32 };
+    var offsets: std.StringHashMapUnmanaged(Location) = .empty;
     defer offsets.deinit(gpa);
     var files: Files = .empty;
     defer files.deinit(gpa);
@@ -48,7 +49,7 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
             atom.name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
         const slot = try offsets.getOrPut(gpa, atom.name);
         if (slot.found_existing or std.mem.eql(u8, atom.name, "_start")) return error.DuplicateSymbol;
-        slot.value_ptr.* = @intCast(end);
+        slot.value_ptr.* = .{ .start = @intCast(end), .size = @intCast(atom.code.len) };
         if (std.mem.eql(u8, atom.name, entry)) entry_file = atom.file;
         if (!(try files.getOrPut(gpa, atom.file)).found_existing) {
             if (std.mem.findAny(u8, atom.file, "\x00:") != null) return error.InvalidAtom;
@@ -76,11 +77,11 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
             d.name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
         const slot = try offsets.getOrPut(gpa, d.name);
         if (slot.found_existing or std.mem.eql(u8, d.name, "_start")) return error.DuplicateSymbol;
-        slot.value_ptr.* = @intCast(loaded);
+        slot.value_ptr.* = .{ .start = @intCast(loaded), .size = @intCast(d.bytes.len) };
         loaded += d.bytes.len;
         strings += d.name.len + 1;
     }
-    const entry_offset = offsets.get(entry) orelse return error.MissingSymbol;
+    const entry_offset = (offsets.get(entry) orelse return error.MissingSymbol).start;
     const cu_name = entry_file orelse return error.WrongSymbolKind;
     const cu_size = 11 + 1 + cu_name.len + 1 + 4 + 8 + 8;
     if (cu_size >= 0xfffffff0) return error.ImageTooLarge;
@@ -147,14 +148,15 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
         try w.writeAll(atom.code);
         for (atom.calls) |ref| {
             const dest = offsets.get(ref.target) orelse return error.MissingSymbol;
-            // The disjoint ranges encode the kind without widening the map.
-            if ((dest >= end) != (ref.kind == .data)) return error.WrongSymbolKind;
+            if ((dest.start >= end) != (ref.kind == .data)) return error.WrongSymbolKind;
+            if (ref.target_offset >= dest.size) return error.InvalidCall;
             const next: i32 = @intCast(at + ref.offset + 4);
-            std.mem.writeInt(i32, image[at + ref.offset ..][0..4], dest - next, .little);
+            const target = dest.start + @as(i32, @intCast(ref.target_offset));
+            std.mem.writeInt(i32, image[at + ref.offset ..][0..4], target - next, .little);
         }
     }
     for (data) |d| {
-        const at: usize = @intCast(offsets.get(d.name).?);
+        const at: usize = @intCast(offsets.get(d.name).?.start);
         try w.splatByteAll(0, at - w.end);
         try w.writeAll(d.bytes);
     }
@@ -195,7 +197,7 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
         pc += atom.code.len;
     }
     for (data) |d| {
-        const at: usize = @intCast(offsets.get(d.name).?);
+        const at: usize = @intCast(offsets.get(d.name).?.start);
         try w.writeStruct(Elf.Sym{
             .name = @intCast(name),
             .info = .{ .bind = .GLOBAL, .type = .OBJECT },
@@ -424,11 +426,15 @@ test "code and data share one namespace but have distinct uses" {
     try testing.expectError(error.WrongSymbolKind, linkWithData(a, &.{bad}, &.{d}, "main"));
     bad.calls = &.{.{ .target = "main", .offset = 2, .kind = .data }};
     try testing.expectError(error.WrongSymbolKind, link(a, &.{bad}, "main"));
+    bad.calls = &.{.{ .target = "answer", .offset = 2, .kind = .data, .target_offset = 1 }};
+    try testing.expectError(error.InvalidCall, linkWithData(a, &.{bad}, &.{ d, .{ .name = "next", .bytes = "y", .alignment = 1 } }, "main"));
 }
 
 test "decoded RIP target matches the aligned object and read-only mapping" {
     for ([_]usize{ 1, 2, 16, 4096, 8192 }) |alignment| {
-        const image = try linkWithData(testing.allocator, &.{load_atom}, &.{
+        var load = load_atom;
+        load.calls = &.{.{ .target = "answer", .offset = 2, .kind = .data, .target_offset = 1 }};
+        const image = try linkWithData(testing.allocator, &.{load}, &.{
             .{ .name = "pad", .bytes = "abc", .alignment = 1 },
             .{ .name = "answer", .bytes = "\xad\x01", .alignment = alignment },
         }, "main");
@@ -454,7 +460,7 @@ test "decoded RIP target matches the aligned object and read-only mapping" {
         try testing.expectEqualStrings("\x8a\x05", bytes[pc..][0..2]);
         const disp = std.mem.readInt(i32, bytes[pc + 2 ..][0..4], .little);
         const next: i64 = @intCast(rx.vaddr + pc + 6);
-        try testing.expect(next + disp == ro.vaddr + pos);
+        try testing.expect(next + disp == ro.vaddr + pos + 1);
 
         const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. h.shnum * h.shentsize]);
         const strings = image[sh[h.shstrndx].offset..][0..sh[h.shstrndx].size];

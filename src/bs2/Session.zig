@@ -371,7 +371,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         const entry = attempt.entry orelse return error.UnsupportedLinkInput;
         var resolved = try objects.resolve(s.gpa, atoms, direct, archives, entry);
         defer resolved.deinit();
-        break :linked try elf.link(s.gpa, resolved.atoms, entry);
+        break :linked try elf.linkWithData(s.gpa, resolved.atoms, resolved.data, entry);
     } else if (attempt.entry) |entry|
         try elf.link(s.gpa, atoms, entry)
     else

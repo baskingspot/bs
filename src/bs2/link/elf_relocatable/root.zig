@@ -100,6 +100,7 @@ const Layout = struct {
         for (atoms) |a| for (a.calls) |ref| {
             if (l.symbols.get(ref.target)) |s| {
                 if ((s.entry.shndx == rodata) != (ref.kind == .data)) return error.WrongSymbolKind;
+                if (ref.kind == .data and ref.target_offset >= s.entry.size) return error.InvalidCall;
             } else {
                 if (ref.target.len == 0 or std.mem.findScalar(u8, ref.target, 0) != null) return error.InvalidCall;
                 if (ref.kind == .data or local(ref.target)) return error.MissingSymbol;
@@ -165,7 +166,7 @@ const Layout = struct {
                 try relocations.writeStruct(Elf.Rela{
                     .offset = base + ref.offset,
                     .info = .{ .type = @backingInt(kind), .sym = s.index },
-                    .addend = -4, // Rel32 counts from the end of the displacement.
+                    .addend = @as(i64, ref.target_offset) - 4, // Rel32 counts from the end of the displacement.
                 }, .little);
             }
         }
@@ -198,7 +199,7 @@ test "relocations follow local-first symbols and use section-relative offsets" {
         } },
         .{ .name = "a:g", .file = "a", .line = 2, .code = "\xe8....\x8b\x05....\xc3", .calls = &.{
             .{ .kind = .call, .target = "ext", .offset = 1 },
-            .{ .kind = .data, .target = "a:d", .offset = 7 },
+            .{ .kind = .data, .target = "a:d", .offset = 7, .target_offset = 2 },
         } },
     }, &.{
         .{ .name = "first", .bytes = "x", .alignment = 1 },
@@ -226,7 +227,8 @@ test "relocations follow local-first symbols and use section-relative offsets" {
     try testing.expectEqualStrings("x" ++ @as([15]u8, @splat(0)) ++ "abcd", image[ro.offset..][0..ro.size]);
     try testing.expectEqual(4, rels.len);
     for (rels, [_]u64{ 1, 6, 12, 18 }, [_]u32{ 1, 5, 5, 2 }) |rel, offset, index| {
-        try testing.expect(rel.offset == offset and rel.info.sym == index and rel.addend == -4);
+        try testing.expect(rel.offset == offset and rel.info.sym == index);
+        try testing.expectEqual(@as(i64, if (index == 2) -2 else -4), rel.addend);
         try testing.expectEqual(@as(u32, if (index == 5) 4 else 2), rel.info.type);
     }
 }
