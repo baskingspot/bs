@@ -13,7 +13,7 @@ pub const Test = struct {
     decl: Zir.Inst.Index,
     /// Index in the snapshot's file table. ZIR indices are local to this file.
     file_index: u32,
-    container: Zir.Inst.Index = .main_struct_inst,
+    container: Zir.Inst.Index,
 
     pub fn isRoot(t: Test) bool {
         return t.file_index == 0 and t.container == .main_struct_inst;
@@ -118,8 +118,12 @@ pub fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8) !bool 
     return failed == 0;
 }
 
+fn topLevel(name: []const u8, decl: Zir.Inst.Index, file: u32) Test {
+    return .{ .name = name, .decl = decl, .file_index = file, .container = .main_struct_inst };
+}
+
 test "all passing includes an empty selection" {
-    const tests = [_]Test{.{ .name = "t", .decl = .main_struct_inst, .file_index = 0 }};
+    const tests = [_]Test{topLevel("t", .main_struct_inst, 0)};
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
     try testing.expect(try report(&out, &.{}, ""));
@@ -128,7 +132,7 @@ test "all passing includes an empty selection" {
 }
 
 test "only a complete report without failures succeeds" {
-    const tests: [2]Test = @splat(.{ .name = "t", .decl = .main_struct_inst, .file_index = 0 });
+    const tests: [2]Test = @splat(topLevel("t", .main_struct_inst, 0));
     var out = Io.Writer.Discarding.init(&.{});
     try testing.expect(try report(&out.writer, &tests, "\x00\x02"));
     try testing.expect(!try report(&out.writer, &tests, "\x01\x00"));
@@ -158,12 +162,12 @@ test "Zig 0.17.1 Debug names, source order and --test-filter selection" {
     try testing.expect(!zir.hasCompileErrors());
     const decls = zir.getStructDecl(.main_struct_inst).decls;
     const expected = [_]Test{
-        .{ .name = "sample.test.zebra_0", .decl = decls[0], .file_index = 0 },
-        .{ .name = "sample.test_0_0_1", .decl = decls[1], .file_index = 0 },
-        .{ .name = "sample.decltest.Item", .decl = decls[3], .file_index = 0 },
-        .{ .name = "sample.test.a b", .decl = decls[4], .file_index = 0 },
-        .{ .name = "sample.test_1", .decl = decls[5], .file_index = 0 },
-        .{ .name = "sample.test.zebra_0_0", .decl = decls[9], .file_index = 0 },
+        topLevel("sample.test.zebra_0", decls[0], 0),
+        topLevel("sample.test_0_0_1", decls[1], 0),
+        topLevel("sample.decltest.Item", decls[3], 0),
+        topLevel("sample.test.a b", decls[4], 0),
+        topLevel("sample.test_1", decls[5], 0),
+        topLevel("sample.test.zebra_0_0", decls[9], 0),
     };
     const Case = struct { filters: []const []const u8, indices: []const usize };
     for ([_]Case{
@@ -205,11 +209,11 @@ test "reached files filter on dotted paths and keep their own ZIR indices" {
     const dep = try discoverFile(arena.allocator(), &zir, 3, "sub/a.b.zig", filters);
     const decls = zir.getStructDecl(.main_struct_inst).decls;
     try testing.expectEqualDeep(@as([]const Test, &.{
-        .{ .name = "root.test.two words", .decl = decls[2], .file_index = 0 },
-        .{ .name = "root.test_0", .decl = decls[3], .file_index = 0 },
+        topLevel("root.test.two words", decls[2], 0),
+        topLevel("root.test_0", decls[3], 0),
     }), root);
     try testing.expectEqualDeep(@as([]const Test, &.{
-        .{ .name = "sub.a.b.decltest.two words", .decl = decls[1], .file_index = 3 },
-        .{ .name = "sub.a.b.test_0", .decl = decls[3], .file_index = 3 },
+        topLevel("sub.a.b.decltest.two words", decls[1], 3),
+        topLevel("sub.a.b.test_0", decls[3], 3),
     }), dep);
 }

@@ -52,7 +52,7 @@ test "ELF runner reports every status in order and distinguishes test and write 
         .{ &.{ "fail", "close" }, "\x01", 2 },
     }) |case| {
         const tests = try a.alloc(Test, case[0].len);
-        for (tests, case[0]) |*t, name| t.* = .{ .name = name, .decl = .main_struct_inst, .file_index = 0 };
+        for (tests, case[0]) |*t, name| t.* = .{ .name = name, .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst };
         const image = try elf.link(a, &.{
             try make(a, "t.zig", tests, case[0]),
             // Return (rsp & 15) ^ 8: zero only on a SysV-aligned call.
@@ -78,7 +78,10 @@ test "listen accepts run before metadata and after failure, rejects incomplete o
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const tests = [_]Test{ .{ .name = "ok", .decl = .main_struct_inst, .file_index = 0 }, .{ .name = "bad", .decl = .main_struct_inst, .file_index = 0 } };
+    const tests = [_]Test{
+        .{ .name = "ok", .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst },
+        .{ .name = "bad", .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst },
+    };
     const image = try elf.link(a, &.{
         try make(a, "t.zig", &tests, &.{ "a", "b" }),
         .{ .name = "a", .code = "\x31\xc0\xc3", .calls = &.{}, .file = "t.zig", .line = 1 },
