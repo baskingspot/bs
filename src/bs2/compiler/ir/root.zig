@@ -444,7 +444,7 @@ pub const Function = struct {
                     if (index != 0 or slot != i or slot != parameters or slot >= max_arguments) return error.InvalidRef;
                     parameters += 1;
                 },
-                .constant => |n| if (!v.width.integer().fits(n)) return error.OutOfRange,
+                .constant => |n| if (n > v.width.mask()) return error.OutOfRange,
                 .alloc => |a| {
                     if (v.width != .qword) return error.WidthMismatch;
                     if (a.size == 0) return error.InvalidSize;
@@ -564,7 +564,7 @@ pub const Function = struct {
             for (f.arguments[call.start..][0..call.len], remaining[0].arguments) |ref, expected| {
                 if (scratch[ref] != expected) return error.CallMismatch;
             }
-            if (!f.values[site].width.integer().fits(remaining[0].result)) return error.OutOfRange;
+            if (remaining[0].result > f.values[site].width.mask()) return error.OutOfRange;
             scratch[site] = remaining[0].result;
             remaining = remaining[1..];
         }
@@ -640,7 +640,7 @@ pub const Function = struct {
                         break :blk operand & mask;
                     },
                 };
-                if (!v.width.integer().fits(value)) return error.OutOfRange;
+                if (value > v.width.mask()) return error.OutOfRange;
                 scratch[i] = value;
             }
             switch (block.exit) {
