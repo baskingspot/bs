@@ -1,0 +1,246 @@
+const testing = @import("std").testing;
+const gpa = testing.allocator;
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+const id = "fn id(comptime T: type, x: T) T { return x; }\n";
+
+test "inline equality forwards peer types to a type info switch" {
+    var session: Session = .init(gpa);
+    defer session.deinit();
+    _ = try session.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try session.supply(
+        \\pub inline fn equal(expected: anytype, actual: anytype) !void {
+        \\    const T = @TypeOf(expected, actual);
+        \\    return inner(T, expected, actual);
+        \\}
+        \\fn inner(comptime T: type, expected: T, actual: T) !void {
+        \\    switch (@typeInfo(@TypeOf(actual))) {
+        \\        .pointer => |p| @compileError(@tagName(p.size)),
+        \\        .bool, .int, .comptime_int => {
+        \\            if (actual != expected) return error.Mismatch;
+        \\        },
+        \\        else => @compileError("unexpected"),
+        \\    }
+        \\}
+        \\fn value() u16 { return 300; }
+        \\test "literal first" { try equal(300, value()); }
+        \\test "literal last" { try equal(value(), 301); return error.SkipZigTest; }
+        \\test "bool" { try equal(false, true); }
+        \\test "two literals" { try equal(-1, -1); try equal(-1, 1); }
+    ));
+    try session.generate();
+    const image = try session.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x01\x01");
+}
+
+test "nested inline queries track imported edits without emitting the queried call" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn arg() u8 { return 20; }
+        \\export fn start() u16 { return lib.outer(arg()) + comptime lib.outer(20); }
+    };
+    const helpers =
+        \\pub inline fn outer(x: anytype) u16 { return nested(x); }
+        \\inline fn nested(x: anytype) u16 {
+        \\    const dep = @import("dep.zig");
+        \\    const T = @TypeOf(dep.trap());
+        \\    return dep.add(T, x) + delta;
+        \\}
+    ;
+    const dep = "pub fn add(comptime T: type, x: T) T { return x + 1; }\n";
+    var session: Session = .init(gpa);
+    defer session.deinit();
+    inline for (.{
+        .{ .delta = "0", .ty = "u8", .answer = 42 },
+        .{ .delta = "1", .ty = "u8", .answer = 44 },
+        .{ .delta = "1", .ty = "u16", .answer = 44 },
+    }) |case| {
+        const sources = [_]Session.Source{
+            root,
+            .{ .path = "lib.zig", .bytes = helpers ++ "\nconst delta = " ++ case.delta ++ ";" },
+            .{ .path = "dep.zig", .bytes = dep ++ "pub fn trap() " ++ case.ty ++ " { unreachable; }" },
+        };
+        const image = try session.compileFiles(&sources, "start");
+        defer gpa.free(image);
+        const calls = session.committed.?.units.get("start").?.relocations;
+        try testing.expectEqual(2, calls.len);
+        try testing.expectEqualStrings("root.zig:arg", calls[0].target);
+        var clean: Session = .init(gpa);
+        defer clean.deinit();
+        const fresh = try clean.compileFiles(&sources, "start");
+        defer gpa.free(fresh);
+        try testing.expectEqualSlices(u8, fresh, image);
+        if (tests.native) try tests.execute(image, .{ .exited = case.answer });
+    }
+}
+
+test "comptime queries inspect runtime types without capturing their values" {
+    var session: Session = .init(gpa);
+    defer session.deinit();
+    const source = id ++
+        \\fn trap(x: u8) u8 { return x + 1; }
+        \\fn f(x: u8) u8 {
+        \\    const n = @as(u8, 42);
+        \\    return comptime id(@TypeOf(trap(x), n), n);
+        \\}
+        \\export fn start() u8 { return f(255); }
+    ;
+    const image = try session.compile(source, "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.RuntimeArgument, session.compile(id ++
+        \\fn f(x: u8) u8 { return comptime id(@TypeOf(x), x); }
+        \\export fn start() u8 { return f(42); }
+    , "start"));
+}
+
+test "query replay rechecks imported types after a signature edit" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes = id ++
+        \\export fn start() u16 {
+        \\    const T = @TypeOf(@import("dep.zig").trap());
+        \\    return id(T, 300);
+        \\}
+    };
+    var session: Session = .init(gpa);
+    defer session.deinit();
+    for (0..2) |_| {
+        const image = try session.compileFiles(&.{ root, .{ .path = "dep.zig", .bytes = "pub fn trap() u16 { unreachable; }" } }, "start");
+        defer gpa.free(image);
+        try testing.expectEqual(1, session.committed.?.units.get("start").?.relocations.len);
+    }
+    try testing.expectError(error.ArgumentOutOfRange, session.compileFiles(&.{ root, .{ .path = "dep.zig", .bytes = "pub fn trap() u8 { unreachable; }" } }, "start"));
+}
+
+test "forward peer type through an error union wrapper" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    _ = try session.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try session.supply(
+        \\pub fn equal(expected: anytype, actual: anytype) !void {
+        \\    const T = @TypeOf(expected, actual);
+        \\    return inner(T, expected, actual);
+        \\}
+        \\fn inner(comptime T: type, expected: T, actual: T) !void {
+        \\    if (expected != actual) return error.Mismatch;
+        \\}
+        \\test "pass" { try equal(@as(u8, 200), @as(u16, 200)); }
+        \\test "fail" { try equal(true, false); }
+    ));
+    try session.generate();
+    const image = try session.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01");
+}
+
+test "peer type forwards scalar arguments and shares the explicit instance" {
+    const source = id ++
+        \\fn inner(comptime T: type, a: T, b: T) bool { return a == b; }
+        \\fn equal(expected: anytype, actual: anytype) bool {
+        \\    const T = @TypeOf(expected, actual);
+        \\    return inner(T, expected, actual);
+        \\}
+        \\export fn start() i16 {
+        \\    const a = @as(u8, 255);
+        \\    const b = @as(i16, 255);
+        \\    const T = @TypeOf(a, b);
+        \\    const U: type = T;
+        \\    const B = @TypeOf(true);
+        \\    if (!equal(a, b)) return 1;
+        \\    if (!equal(b, a)) return 2;
+        \\    if (!equal(@as(B, true), true)) return 3;
+        \\    return id(U, @as(U, -258)) + id(i16, 300);
+        \\}
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(source, "start");
+    defer gpa.free(image);
+    try testing.expectEqual(7, session.committed.?.units.count());
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "type queries check calls without running them and replay signature changes" {
+    const body = id ++
+        \\export fn start() u16 {
+        \\    const T = @TypeOf(trap(255) + 1);
+        \\    return id(T, 42);
+        \\}
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    inline for (.{
+        .{ "fn trap(x: u8) u8 { return x + 1; }\n", 0 },
+        .{ "fn trap(x: u8) u8 { return x + 2; }\n", 2 },
+        .{ "fn trap(x: u8) u16 { return x + 2; }\n", 0 },
+        .{ "const pad = true; fn trap(x: u8) u16 { return x + 2; }\n", 3 },
+    }) |case| {
+        const image = try session.compile(case[0] ++ body, "start");
+        defer gpa.free(image);
+        try testing.expectEqual(case[1], session.committed.?.reused);
+        try testing.expectEqual(1, session.committed.?.units.get("start").?.relocations.len);
+        var clean = Session.init(gpa);
+        defer clean.deinit();
+        const fresh = try clean.compile(case[0] ++ body, "start");
+        defer gpa.free(fresh);
+        try testing.expectEqualSlices(u8, fresh, image);
+        if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    }
+    try testing.expectError(error.ArgumentOutOfRange, session.compile("fn trap(x: i8) i16 { return x; }\n" ++ body, "start"));
+}
+
+test "peer types use all operands and reject incompatible runtime types" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(id ++
+        \\fn choose(x: i8, y: u8) i16 {
+        \\    const T = @TypeOf(x, y, @as(i16, 0));
+        \\    return id(T, x) + @as(@TypeOf(y), 50);
+        \\}
+        \\export fn start() i16 { return choose(-8, 0); }
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedMixedSign, session.compile(
+        \\fn choose(x: i8, y: u8) i16 { return @as(@TypeOf(x, y), 0); }
+        \\export fn start() i16 { return choose(-8, 0); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, session.compile("export fn start() u8 { const T = @TypeOf(true, 1); return @as(T, 1); }", "start"));
+    try testing.expectError(error.ArgumentOutOfRange, session.compile(id ++ "export fn start() u16 { return id(@TypeOf(@as(u8, 1), 300), 256); }", "start"));
+}
+
+test "known integer peers keep the first widest type and literals stay comptime" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(
+        \\export fn start() i16 {
+        \\    const I = @TypeOf(@as(i8, 1), @as(u8, 2));
+        \\    const U = @TypeOf(@as(u8, 1), @as(i8, 2));
+        \\    const N = @TypeOf(42);
+        \\    return @as(i16, @as(I, -100)) + @as(U, 200) - @as(N, 58);
+        \\}
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.TypeMismatch, session.compile("export fn start() u8 { const T: type = 1; return @as(T, 42); }", "start"));
+}
+
+test "aliases keep usize distinct from u64 across revisions" {
+    const body = id ++
+        \\fn forward(x: anytype) u64 { const T = @TypeOf(x); return id(T, x); }
+        \\export fn start() u64 {
+        \\    const U = Alias;
+        \\    return forward(@as(U, 20)) + forward(@as(u64, 22));
+        \\}
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    inline for (.{ .{ "const Alias = usize;\n", 5 }, .{ "const Alias = u64;\n", 3 } }) |case| {
+        const image = try session.compile(case[0] ++ body, "start");
+        defer gpa.free(image);
+        try testing.expectEqual(case[1], session.committed.?.units.count());
+        if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    }
+}

@@ -6,6 +6,69 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "type info selects only the specialized expression or statement body" {
+    const source =
+        \\fn score(comptime T: type, x: u8) u8 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .float, .int => x + 2,
+        \\        .pointer => |p| @compileError(@tagName(p.size)),
+        \\        else => x - 3,
+        \\    };
+        \\}
+        \\fn same(comptime T: type, a: T, b: T) bool {
+        \\    return switch (@typeInfo(T)) { .int, .bool => a == b, else => @compileError("bad") };
+        \\}
+        \\fn choose(comptime T: type, x: u8) u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        .float, .bool => { if (x != 0) return x + 1; },
+        \\        .int => return x - 1,
+        \\        else => @compileError("bad"),
+        \\    }
+        \\    return 9;
+        \\}
+        \\export fn answer() u8 {
+        \\    if (!same(i16, -2, -2)) return 1;
+        \\    if (same(bool, false, true)) return 2;
+        \\    if (choose(bool, 0) != 9) return 3;
+        \\    if (choose(u32, 6) != 5) return 4;
+        \\    return score(i8, 20) + score(bool, 12) + choose(bool, 10);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(source, "answer");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "type info leaves no runtime dispatch or calls from pruned arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn cold() u8 { @compileError("unreachable"); }
+        \\fn pick(comptime T: type, x: u8) u8 {
+        \\    const add = switch (@typeInfo(T)) { .bool => true, else => false };
+        \\    switch (@typeInfo(T)) {
+        \\        .int => return cold(),
+        \\        else => return if (add) x + 3 else x - 1,
+        \\    }
+        \\}
+        \\export fn answer() u8 { return pick(bool, 39); }
+    , "answer");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var checked: usize = 0;
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "answer")) {
+            const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+            try testing.expectEqual(42, try job.input.execute(&.{39}, &.{}, scratch, 1));
+            checked += 1;
+        }
+        try testing.expect(try s.accept(try job.run()));
+    }
+    try testing.expectEqual(1, checked);
+}
+
 test "signed switch includes both endpoints and crosses zero without overflow" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

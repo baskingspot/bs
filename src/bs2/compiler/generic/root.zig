@@ -34,12 +34,29 @@ pub const Signature = struct {
 
 pub const Error = error{UnsupportedSignature};
 
+/// AstGen spells `inline fn` as a two-instruction calling convention
+/// body. Never discard an explicit convention or other fancy attributes.
+pub fn isInline(zir: Zir, func: Inst.Index) bool {
+    const inst = zir.instructions.get(@backingInt(func));
+    if (inst.tag != .func_fancy) return false;
+    const extra = zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index);
+    const bits = extra.data.bits;
+    if (!bits.has_cc_body or bits.is_var_args or bits.is_noinline or bits.has_any_noalias) return false;
+    if (zir.extra[extra.end] != 2) return false;
+    const body = zir.bodySlice(extra.end + 1, 2);
+    const value = zir.instructions.get(@backingInt(body[0]));
+    if (value.tag != .extended or value.data.extended.opcode != .std_lang_value or
+        value.data.extended.small != @backingInt(Inst.StdLangValue.calling_convention_inline)) return false;
+    return (operand(zir, func, body[1]) catch return false) == body[0].toRef();
+}
+
 /// Pass a function declaration's value instruction. Parameters borrow buf
 /// (unspecified on failure); instruction references belong to zir.
 pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(func)]) {
         .func, .func_inferred => {},
+        .func_fancy => if (!isInline(zir, func)) return error.UnsupportedSignature,
         else => return error.UnsupportedSignature,
     }
     const info = zir.getFnInfo(func);
@@ -94,18 +111,21 @@ fn typeBody(zir: Zir, owner: Inst.Index, body: []const Inst.Index, params: []con
     }
 }
 
-/// A type used by @as can be wrapped in a comptime block. Only unwrap
-/// a single break to the parameter, never another computation.
-pub fn typeParameter(zir: Zir, ref: Inst.Ref, params: []const Inst.Index) ?usize {
-    var index = ref.toIndex() orelse return null;
+/// AstGen wraps cast targets in a comptime block. Never skip effects
+/// before the final type expression.
+pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
+    const index = ref.toIndex() orelse return ref;
     const inst = zir.instructions.get(@backingInt(index));
-    if (inst.tag == .block_comptime) {
-        const block = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
-        if (block.data.body_len != 1) return null;
-        const inner = operand(zir, index, zir.bodySlice(block.end, 1)[0]) catch return null;
-        index = inner.toIndex() orelse return null;
-    }
-    return std.mem.findScalar(Inst.Index, params, index);
+    if (inst.tag != .block_comptime) return ref;
+    const block = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
+    const body = zir.bodySlice(block.end, block.data.body_len);
+    const inner = try operand(zir, index, body[body.len - 1]);
+    if (body.len == 1) return inner;
+    if (body.len != 2 or inner != body[0].toRef()) return error.UnsupportedSignature;
+    return switch (zir.instructions.get(@backingInt(body[0])).tag) {
+        .typeof_builtin, .extended, .decl_val, .int_type => inner,
+        else => error.UnsupportedSignature,
+    };
 }
 
 fn operand(zir: Zir, owner: Inst.Index, end: Inst.Index) Error!Inst.Ref {

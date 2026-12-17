@@ -2,6 +2,7 @@
 //! only reached functions have their signatures and bodies analyzed.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
@@ -134,7 +135,7 @@ fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst
     const value = (p.result(body) catch return null).toIndex() orelse return null;
     // AstGen anchors functions at their prototypes. Compare the entire
     // definition when deciding whether an old body is still valid.
-    if (p.tag(value) == .func or p.tag(value) == .func_inferred) slot.value_ptr.src_node = p.data(value).pl_node.src_node.toAbsolute(decl.src_node);
+    if (p.tag(value) == .func or p.tag(value) == .func_inferred or generic.isInline(p.zir, value)) slot.value_ptr.src_node = p.data(value).pl_node.src_node.toAbsolute(decl.src_node);
     return value;
 }
 
@@ -199,13 +200,24 @@ pub fn intType(ref: Inst.Ref) !Int {
         .u8_type => ir.Width.byte.integer(),
         .u16_type => ir.Width.word.integer(),
         .u32_type => ir.Width.dword.integer(),
-        .u64_type, .usize_type => ir.Width.qword.integer(),
+        .u64_type => ir.Width.qword.integer(),
+        .usize_type => .usize,
         .i8_type => ir.Width.byte.signedInteger(),
         .i16_type => ir.Width.word.signedInteger(),
         .i32_type => ir.Width.dword.signedInteger(),
-        .i64_type, .isize_type => ir.Width.qword.signedInteger(),
+        .i64_type => ir.Width.qword.signedInteger(),
+        .isize_type => .isize,
         else => error.UnsupportedSignature,
     };
+}
+
+pub fn intRef(ty: Int) !Inst.Ref {
+    const refs = [_]Inst.Ref{
+        .u8_type, .u16_type, .u32_type, .u64_type, .usize_type,
+        .i8_type, .i16_type, .i32_type, .i64_type, .isize_type,
+    };
+    inline for (refs) |ref| if (ty == comptime try intType(ref)) return ref;
+    return error.UnsupportedSignature;
 }
 
 pub fn countType(p: *const Program, ref: Inst.Ref) ?Int {
@@ -227,7 +239,7 @@ pub const Scalar = union(enum) {
     boolean,
     integer: Int,
 
-    fn fromRef(ref: Inst.Ref) !Scalar {
+    pub fn fromRef(ref: Inst.Ref) !Scalar {
         return if (ref == .bool_type) .boolean else .{ .integer = try intType(ref) };
     }
 
@@ -417,13 +429,14 @@ pub const Argument = union(enum) {
     fixed,
     type_arg: Inst.Ref,
     value_arg: struct { ty: Scalar, bits: u64 },
+    literal: i128,
     inferred: Scalar,
 };
 
 pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter) !?generic.Signature {
     if (decl.linkage != .normal or p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
     const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
-    if (p.tag(func) != .func and p.tag(func) != .func_inferred) return null;
+    if (p.tag(func) != .func and p.tag(func) != .func_inferred and !generic.isInline(p.zir, func)) return null;
     const info = p.zir.getFnInfo(func);
     for (info.param_body[0..info.total_params_len]) |param| {
         if (p.tag(param) == .param) continue;
@@ -437,7 +450,10 @@ fn resolveType(ty: generic.Type, args: []const Argument, sig: *const Signature) 
     return switch (ty) {
         .ref => |ref| Scalar.fromRef(ref),
         .parameter => |i| if (args[i] == .type_arg) Scalar.fromRef(args[i].type_arg) else error.UnsupportedSignature,
-        .type_of => |i| if (args[i] != .type_arg) sig.scalars[i] else error.UnsupportedSignature,
+        .type_of => |i| switch (args[i]) {
+            .type_arg, .literal => error.UnsupportedSignature,
+            else => sig.scalars[i],
+        },
         .any_type => error.UnsupportedSignature,
     };
 }
@@ -456,16 +472,33 @@ pub const Signature = struct {
         return .{ .records = undefined, .scalars = undefined, .slices = undefined, .count = @intCast(count), .result = result_type, .instance = instance };
     }
 
+    pub fn comptimeInt(sig: *const Signature, ty: generic.Type) bool {
+        return switch (ty) {
+            .ref => |ref| ref == .comptime_int_type,
+            .parameter => |i| sig.instance[i] == .type_arg and sig.instance[i].type_arg == .comptime_int_type,
+            .type_of => |i| sig.instance[i] == .literal,
+            .any_type => false,
+        };
+    }
+
     // Resolve from left to right, both while emitting arguments and when
     // replaying their saved type choices against a new declaration.
     pub fn specialize(sig: *Signature, param: generic.Parameter, index: usize) !void {
         const arg = sig.instance[index];
+        // A comptime_int has no scalar storage. Replay must infer again
+        // if the declaration now supplies a concrete parameter type.
+        if (arg == .literal) {
+            if (param.ty != .any_type and !sig.comptimeInt(param.ty)) return error.UnsupportedSignature;
+            return;
+        }
+        if (param.isTypeArgument()) {
+            if (arg != .type_arg) return error.UnsupportedSignature;
+            if (arg.type_arg != .comptime_int_type) _ = try Scalar.fromRef(arg.type_arg);
+            return;
+        }
         sig.records[index] = null;
         sig.slices[index] = false;
-        sig.scalars[index] = if (param.isTypeArgument()) blk: {
-            if (arg != .type_arg) return error.UnsupportedSignature;
-            break :blk try Scalar.fromRef(arg.type_arg);
-        } else if (param.is_comptime) blk: {
+        sig.scalars[index] = if (param.is_comptime) blk: {
             if (arg != .value_arg) return error.UnsupportedSignature;
             break :blk try resolveType(param.ty, sig.instance, sig);
         } else if (param.ty == .any_type) blk: {
@@ -486,7 +519,15 @@ pub const Signature = struct {
         sig.result = .{ .scalar = try resolveType(spec.result, sig.instance, sig) };
     }
 
+    pub fn runtime(sig: *const Signature, index: usize) bool {
+        return sig.instance.len == 0 or switch (sig.instance[index]) {
+            .fixed, .inferred => true,
+            .type_arg, .literal, .value_arg => false,
+        };
+    }
+
     pub fn parameter(sig: *const Signature, index: usize) Parameter {
+        assert(sig.runtime(index) or sig.instance[index] == .value_arg);
         return .{
             .elem = if (sig.records[index]) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
             .slice = sig.slices[index],
@@ -496,6 +537,10 @@ pub const Signature = struct {
     pub fn eql(a: *const Signature, b: *const Signature) bool {
         if (a.count != b.count or a.instance.len != b.instance.len or !std.meta.eql(a.result, b.result)) return false;
         for (0..a.count) |index| {
+            if (!a.runtime(index) or !b.runtime(index)) {
+                if (!std.meta.eql(a.instance[index], b.instance[index])) return false;
+                continue;
+            }
             const x = a.parameter(index);
             const y = b.parameter(index);
             if (x.slice != y.slice or !x.elem.same(y.elem)) return false;
@@ -518,7 +563,15 @@ fn externPrototype(p: *const Program, decl: Decl) !Inst.Index {
     return i;
 }
 
-pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index } {
+pub fn inlineBody(p: *const Program, decl: Decl) ?Zir.FnInfo {
+    if (decl.linkage != .normal or p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
+    const func = (p.result(decl.value_body.?) catch return null).toIndex() orelse return null;
+    return if (generic.isInline(p.zir, func)) p.zir.getFnInfo(func) else null;
+}
+
+pub const Function = struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index };
+
+pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !Function {
     const external = decl.linkage == .@"extern";
     const i = if (external) try p.externPrototype(decl) else blk: {
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
@@ -526,7 +579,11 @@ pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !stru
         if (p.tag(func) != .func and p.tag(func) != .func_inferred) return error.UnsupportedSignature;
         break :blk func;
     };
-    const info = p.zir.getFnInfo(i);
+    return p.functionInfo(decl, instance, p.zir.getFnInfo(i));
+}
+
+pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, info: Zir.FnInfo) !Function {
+    const external = decl.linkage == .@"extern";
     if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
     if (instance.len != 0) {

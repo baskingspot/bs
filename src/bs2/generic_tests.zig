@@ -5,6 +5,112 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline calls rejoin the caller and follow body and convention edits" {
+    const body = "fn f(x: u8) u8 { if (x == 0) return 7; return if (x == 1) 8 else x; }\n";
+    const calls = "fn run(x: u8) u8 { return f(x) + f(x + 1); } export fn start() u8 { return run(0) + run(1); }";
+    try checkRevisions(&.{
+        .{ body ++ calls, 25, 3, 0 },
+        .{ "inline " ++ body ++ calls, 25, 2, 1 },
+        .{ "inline fn f(x: u8) u8 { return x + 3; }\n" ++ calls, 16, 2, 1 },
+        .{ body ++ calls, 25, 3, 1 },
+    });
+}
+
+test "inline returns in a guarded block rejoin before the outer false edge" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    _ = try session.request("root.zig", null);
+    try testing.expectEqual(null, try session.supply(
+        \\inline fn examine(x: u8) u8 {
+        \\    if (x == 7) return 1;
+        \\    if (x < 12) {
+        \\        if (x < 5) return 3;
+        \\        if (x == 9) return 8;
+        \\        return 11;
+        \\    }
+        \\    return 17;
+        \\}
+        \\export fn twice(x: u8) u8 { return examine(x) * 2; }
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try session.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    for (0..256) |x| {
+        const expected: u8 = switch (x) {
+            0...4 => 6,
+            7 => 2,
+            9 => 16,
+            5, 6, 8, 10, 11 => 22,
+            else => 34,
+        };
+        try testing.expectEqual(expected, try job.input.execute(&.{x}, &.{}, scratch, 16));
+    }
+}
+
+test "imported inline bodies bind arguments once and resolve helpers in their own file" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compileFiles(&.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn source() u8 { return 17; }
+        \\fn add(x: u8) u8 { return x + 1; }
+        \\export fn start() u8 { return add(lib.twice(u8, source(), 7)); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\fn add(x: u8, y: u8) u8 { return x + y; }
+        \\pub inline fn twice(comptime T: type, x: T, comptime n: T) T { return add(x + x, n); }
+        },
+    }, "start");
+    defer gpa.free(image);
+    const calls = session.committed.?.units.get("start").?.relocations;
+    try testing.expectEqual(3, calls.len);
+    try testing.expectEqualStrings("root.zig:source", calls[0].target);
+    try testing.expectEqualStrings("lib.zig:add", calls[1].target);
+    try testing.expectEqualStrings("root.zig:add", calls[2].target);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "inline parameters retain call-site constants" {
+    try checkRevisions(&.{.{
+        \\inline fn choose(x: anytype) @TypeOf(x) { return if (x == 3) x else @compileError("cold"); }
+        \\export fn start() u8 { return choose(@as(u8, 3)) + 1; }
+        ,
+        4,
+        1,
+        0,
+    }});
+}
+
+test "inline recursion stops at the expansion limit" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try testing.expectError(error.DepthExceeded, session.compile(
+        \\inline fn again(x: u8) u8 { return again(x); }
+        \\export fn start() u8 { return again(1); }
+    , "start"));
+}
+
+test "generic inline wrappers propagate errors" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    _ = try session.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try session.supply(
+        \\fn actual() u16 { return 300; }
+        \\fn inner(comptime T: type, a: T, b: T) !void { if (a != b) return error.Bad; }
+        \\pub inline fn check(a: anytype, b: anytype) !void { return inner(u16, a, b); }
+        \\inline fn outer(x: u16) !void { try check(x, x); if (x == 301) return error.Bad; }
+        \\test "pass" { try outer(actual()); }
+        \\test "fail" { try check(actual(), @as(u16, 301)); return error.SkipZigTest; }
+    ));
+    try session.generate();
+    const image = try session.finish();
+    defer gpa.free(image);
+    try testing.expectEqual(4, session.committed.?.units.count());
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01");
+}
+
 test "comptime values follow constant edits and parameter type changes" {
     const narrow = "fn adjust(x: i16, comptime n: i8, comptime plus: bool, y: i16) i16 { return if (plus) x + n + y else x - n + y; }\n";
     const wide = "fn adjust(x: i16, comptime n: i16, comptime plus: bool, y: i16) i16 { return if (plus) x + n + y else x - n + y; }\n";
@@ -71,6 +177,42 @@ fn checkRevisions(cases: []const struct { [:0]const u8, u8, usize, usize }) !voi
         try testing.expectEqualSlices(u8, fresh, image);
         if (tests.native) try tests.execute(image, .{ .exited = case[1] });
     }
+}
+
+test "private anytype specializes literals by value and runtime arguments by type across imports" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 { return @import("lib.zig").run(2, 4); }
+    };
+    const run = "pub fn run(a: u8, b: u8) u8 { return add(-7) + add(5) + add(-7) + add(a) + add(b); }\n";
+    var session = Session.init(gpa);
+    defer session.deinit();
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ run ++ "fn add(x: anytype) u8 { return x + 10; }", 47, 0 },
+        .{ run ++ "fn add(x: anytype) u8 { return x + 11; }", 52, 2 },
+    }) |case| {
+        const sources = [_]Session.Source{ root, .{ .path = "lib.zig", .bytes = case[0] } };
+        const image = try session.compileFiles(&sources, "start");
+        defer gpa.free(image);
+        try testing.expectEqual(5, session.committed.?.units.count());
+        try testing.expectEqual(case[2], session.committed.?.reused);
+        var clean = Session.init(gpa);
+        defer clean.deinit();
+        const fresh = try clean.compileFiles(&sources, "start");
+        defer gpa.free(fresh);
+        try testing.expectEqualSlices(u8, fresh, image);
+        if (tests.native) try tests.execute(image, .{ .exited = case[1] });
+    }
+}
+
+test "anytype preserves comptime integer arithmetic and runtime parameter positions" {
+    try checkRevisions(&.{.{
+        \\fn diff(a: u8, x: anytype, b: u8) u8 { return a - b + (x + 42 - 0xffffffffffffffff); }
+        \\export fn start() u8 { return diff(8, 0xffffffffffffffff, 3); }
+        ,
+        47,
+        2,
+        0,
+    }});
 }
 
 test "typed anytype emits each nested call once in argument order" {

@@ -267,6 +267,9 @@ const Snapshot = struct {
                 line = sema.location.line;
             }
             try queue.follow(s, &sema, &targets);
+            // Replay keeps the query-only dependencies after the relocations.
+            const runtime_count = if (reuse) old.?.relocations.len else sema.bindings.items.len;
+            try sema.bindings.appendSlice(scratch, sema.queries.items);
             const imports = try a.alloc(Sema.ImportRead, sema.imports.items.len);
             for (sema.imports.items, imports) |imp, *read| {
                 read.* = imp.read;
@@ -278,14 +281,16 @@ const Snapshot = struct {
                 read.target = try scalar.read.target.clone(a);
             }
             const bindings = try a.alloc(Sema.Dependency, sema.bindings.items.len);
-            const relocations = try a.alloc(Rel32, bindings.len);
-            for (sema.bindings.items, relocations, 0..) |binding, *relocation, index| {
+            const relocations = try a.alloc(Rel32, runtime_count);
+            for (sema.bindings.items, 0..) |binding, index| {
                 bindings[index] = binding.dependency;
-                const symbol = if (binding.dependency.target) |target| blk: {
-                    bindings[index].target = try target.clone(a);
-                    break :blk binding.decl.symbol;
-                } else try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
-                relocation.* = .{
+                if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
+                if (index >= runtime_count and binding.dependency.kind != .call) {
+                    if (binding.dependency.kind == .string) bindings[index].kind = .{ .string = try a.dupe(u8, binding.dependency.kind.string) };
+                    continue;
+                }
+                const symbol = if (binding.dependency.target != null) binding.decl.symbol else try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
+                if (index < runtime_count) relocations[index] = .{
                     .target = symbol,
                     .kind = if (binding.dependency.kind == .call) .call else .data,
                     .offset = if (reuse) old.?.relocations[index].offset else undefined,
@@ -654,5 +659,6 @@ test {
     _ = @import("revision_tests.zig");
     _ = @import("shift_tests.zig");
     _ = @import("tests.zig");
+    _ = @import("type_value_tests.zig");
     _ = @import("void_tests.zig");
 }

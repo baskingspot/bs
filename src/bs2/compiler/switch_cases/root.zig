@@ -1,6 +1,4 @@
-//! Integer switch expressions in successful Zig 0.17 AstGen output.
-//! Decode disjoint literal intervals. Sema checks their bounds against the
-//! operand type and lowers each arm.
+//! Integer and type info switches in successful Zig 0.17 AstGen output.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -30,6 +28,62 @@ pub const Arm = struct {
     body: []const Inst.Index,
     result: Inst.Ref,
 };
+
+pub const Selection = struct {
+    index: Zir.UnwrappedSwitchBlock.Case.Index,
+    body: []const Inst.Index,
+
+    pub fn expression(sel: Selection, zir: Zir, target: Inst.Index) !Inst.Ref {
+        const reader: Reader = .{ .zir = zir, .target = target, .offset = 0 };
+        return (try reader.arm(sel.body)).result;
+    }
+
+    /// AstGen numbers single and grouped cases independently in source order.
+    pub fn statement(sel: Selection, tree: frontend.Ast, node: frontend.Ast.Node.Index) !frontend.Ast.Node.Index {
+        const sw = tree.fullSwitch(node) orelse return error.UnsupportedBody;
+        var ordinal: usize = 0;
+        for (sw.ast.cases) |case| {
+            const c = tree.fullSwitchCase(case).?.ast;
+            if (c.values.len == 0) {
+                if (std.meta.eql(sel.index, .@"else")) return c.target_expr;
+                continue;
+            }
+            if ((c.values.len == 1) != (sel.index.kind == .scalar)) continue;
+            if (ordinal == sel.index.value) return c.target_expr;
+            ordinal += 1;
+        }
+        return error.UnsupportedBody;
+    }
+};
+
+/// Validate the entire label set, but borrow only the selected body. Enum
+/// literals are packed into ItemInfo and have no trailing instruction body.
+pub fn selectType(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: std.lang.TypeId) !Selection {
+    if (block.has_continue or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
+    var seen: std.EnumSet(std.lang.TypeId) = .empty;
+    var selected: ?Selection = null;
+    var offset = block.end;
+    var it = block.iterateCases();
+    while (it.next()) |c| {
+        const info = c.prong_info;
+        for (c.item_infos) |item| {
+            if (item.kind != .enum_literal) return error.UnsupportedExpression;
+            const name = zir.nullTerminatedString(item.unwrap().enum_literal);
+            const tag = std.meta.stringToEnum(std.lang.TypeId, name) orelse return error.UnsupportedExpression;
+            if (seen.contains(tag)) return error.UnsupportedExpression;
+            seen.insert(tag);
+            if (tag != key) continue;
+            if (info.capture != .none or info.has_tag_capture) return error.UnsupportedExpression;
+            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len) };
+        }
+        offset += info.body_len;
+    }
+    if (seen.eql(.full) != (block.else_case == null)) return error.UnsupportedExpression;
+    if (selected) |sel| return sel;
+    const other = block.else_case.?;
+    if (other.capture != .none or other.has_tag_capture) return error.UnsupportedExpression;
+    return .{ .index = other.index, .body = other.body };
+}
 
 /// Cases and ranges live in arena (including partial allocations on error).
 /// Bodies and refs borrow zir. AstGen groups scalar cases before multi cases.
@@ -107,6 +161,7 @@ const Reader = struct {
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
             .dbg_stmt, .int, .decl_val, .load, .as_node, .as_shift_operand, .int_cast, .truncate => {},
+            .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bool_not => {},
             .negate, .negate_wrap, .bit_not, .bit_and, .bit_or, .xor, .shl, .shr => {},
             .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => {},
             .div, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {},
@@ -165,6 +220,20 @@ const Fixture = struct {
         return inst.data;
     }
 };
+
+test "type info checks later labels even when the first case matches" {
+    inline for (.{
+        ".int => 1, .float, .int => 2, else => 3",
+        ".int => 1, .unknown => 2, else => 3",
+        ".int => 1, .bool => 2",
+        ".int => |n| n.bits, else => 3",
+    }) |prongs| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const f = try Fixture.init(arena.allocator(), "fn pick(comptime T: type) u16 { return switch (@typeInfo(T)) { " ++ prongs ++ " }; }");
+        try testing.expectError(error.UnsupportedExpression, selectType(f.zir, f.zir.getSwitchBlock(f.index), .int));
+    }
+}
 
 test "return switch preserves coercions and associates reordered bodies with their own endpoints" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

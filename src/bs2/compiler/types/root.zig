@@ -151,8 +151,11 @@ test "checked layout rejects invalid alignments and exhausted byte offsets" {
     }
 }
 
-/// Negative widths denote signed types. Zero denotes only u0.
-pub const Int = enum(i17) {
+/// Negative widths denote signed types. Keep the pointer-sized types
+/// distinct from i64 and u64 for generic identity on the 64-bit target.
+pub const Int = enum(i18) {
+    isize = -65536,
+    usize = 65536,
     _,
 
     pub fn init(sign: std.lang.Signedness, width: u32) error{InvalidWidth}!Int {
@@ -166,6 +169,7 @@ pub const Int = enum(i17) {
     }
 
     pub fn bits(t: Int) u16 {
+        if (t == .usize or t == .isize) return 64;
         return @intCast(@abs(@backingInt(t)));
     }
 
