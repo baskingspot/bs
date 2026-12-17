@@ -495,8 +495,10 @@ pub fn compileFiles(s: *Session, sources: []const Source, entry: []const u8) ![]
 }
 
 test {
+    _ = @import("bit_count_tests.zig");
     _ = @import("error_tests.zig");
     _ = @import("import_tests.zig");
+    _ = @import("numeric_tests.zig");
     _ = @import("revision_tests.zig");
     _ = @import("shift_tests.zig");
     _ = @import("tests.zig");

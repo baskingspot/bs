@@ -182,11 +182,12 @@ pub fn intType(ref: Inst.Ref) !Int {
 }
 
 pub fn countType(p: *const Program, ref: Inst.Ref) ?Int {
+    if (ref == .none) return null;
     if (ref == .u1_type) return Int.init(.unsigned, 1) catch unreachable;
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .int_type) return null;
     const t = p.data(i).int_type;
-    if (t.signedness != .unsigned or t.bit_count < 2 or t.bit_count > 6) return null;
+    if (t.signedness != .unsigned or t.bit_count < 2 or t.bit_count > 7) return null;
     return Int.init(.unsigned, t.bit_count) catch unreachable;
 }
 
@@ -384,7 +385,13 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
     const info = p.zir.getFnInfo(i);
     if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
-    const result_type: Result = if (try error_flow.returnType(p.zir, info)) |ty| blk: {
+    // AstGen emits an int_type and a break for u2 through u7, but a direct ref for u1.
+    const body = info.ret_ty_body;
+    const result_ref = if (body.len == 2 and p.tag(body[0]) == .int_type and try p.result(body) == body[0].toRef()) body[0].toRef() else info.ret_ty_ref;
+    const result_type: Result = if (p.countType(result_ref)) |count| blk: {
+        if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
+        break :blk .{ .scalar = .{ .integer = count } };
+    } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
         if (ty.error_set != .none or ty.payload != .void_type or decl.linkage != .normal) return error.UnsupportedSignature;
         break :blk .error_void;
     } else switch (info.ret_ty_ref) {

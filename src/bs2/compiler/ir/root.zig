@@ -49,15 +49,33 @@ pub const Unary = enum {
     }
 };
 
+pub const BitCount = struct {
+    op: enum { clz, ctz, pop_count },
+    operand: Ref,
+    // A count can itself be counted. Its logical width can be below a byte.
+    bits: u8,
+
+    pub fn eval(c: BitCount, input: u64) u64 {
+        const value = input & lowMask(c.bits);
+        return switch (c.op) {
+            .clz => @clz(value) - (64 - c.bits),
+            .ctz => @min(@ctz(value), c.bits),
+            .pop_count => @popCount(value),
+        };
+    }
+};
+
 pub const Shift = enum {
     left,
     right,
+    right_signed,
 
     pub fn eval(op: Shift, width: Width, value: u64, count: u64) error{InvalidShiftCount}!u64 {
         if (count >= @backingInt(width)) return error.InvalidShiftCount;
         return switch (op) {
             .left => (value << @intCast(count)) & width.mask(),
             .right => value >> @intCast(count),
+            .right_signed => @as(u64, @bitCast(width.signedValue(value) >> @intCast(count))) & width.mask(),
         };
     }
 };
@@ -80,6 +98,20 @@ pub const Op = enum {
     add_signed,
     sub_signed,
     mul_signed,
+    add_sat_signed,
+    sub_sat_signed,
+    mul_sat_signed,
+    div_trunc_signed,
+    div_floor_signed,
+    rem_signed,
+    mod_signed,
+
+    pub fn signedDivision(op: Op) bool {
+        return switch (op) {
+            .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => true,
+            else => false,
+        };
+    }
 
     pub fn eval(op: Op, width: Width, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
         // The full product fits in u128. A wrapped difference on underflow
@@ -93,19 +125,38 @@ pub const Op = enum {
             .mul, .mul_wrap, .mul_sat => lhs * rhs,
             .div => if (right == 0) return error.DivisionByZero else left / right,
             .mod => if (right == 0) return error.DivisionByZero else left % right,
+            .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => {
+                const a = width.signedValue(left);
+                const b = width.signedValue(right);
+                if (b == 0) return error.DivisionByZero;
+                // Zig 0.17.1 x86 Debug computes a width-sized quotient even for remainders.
+                if (b == -1 and left == width.mask() / 2 + 1) return error.Overflow;
+                const n = switch (op) {
+                    .div_trunc_signed => @divTrunc(a, b),
+                    .div_floor_signed => @divFloor(a, b),
+                    .rem_signed => @rem(a, b),
+                    .mod_signed => @mod(a, b),
+                    else => unreachable,
+                };
+                return @as(u64, @bitCast(n)) & width.mask();
+            },
             .bit_and => lhs & rhs,
             .bit_or => lhs | rhs,
             .xor => lhs ^ rhs,
-            .add_signed, .sub_signed, .mul_signed => blk: {
+            .add_signed, .sub_signed, .mul_signed, .add_sat_signed, .sub_sat_signed, .mul_sat_signed => blk: {
                 const a: i128 = width.signedValue(left);
                 const b: i128 = width.signedValue(right);
                 const n = switch (op) {
-                    .add_signed => a + b,
-                    .sub_signed => a - b,
-                    .mul_signed => a * b,
+                    .add_signed, .add_sat_signed => a + b,
+                    .sub_signed, .sub_sat_signed => a - b,
+                    .mul_signed, .mul_sat_signed => a * b,
                     else => unreachable,
                 };
-                if (!width.signedInteger().fits(n)) return error.Overflow;
+                if (!width.signedInteger().fits(n)) {
+                    if (op == .add_signed or op == .sub_signed or op == .mul_signed) return error.Overflow;
+                    const max = width.mask() >> 1;
+                    return if (n < 0) max + 1 else max;
+                }
                 break :blk @as(u128, @bitCast(n));
             },
         };
@@ -113,7 +164,8 @@ pub const Op = enum {
         switch (op) {
             .add, .sub, .mul => if (result > mask) return error.Overflow,
             .add_sat, .sub_sat, .mul_sat => return @intCast(@min(result, mask)),
-            .add_signed, .sub_signed, .mul_signed => {},
+            .add_signed, .sub_signed, .mul_signed, .add_sat_signed, .sub_sat_signed, .mul_sat_signed => {},
+            .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => unreachable,
             .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         return @intCast(result & mask);
@@ -143,6 +195,7 @@ pub const Value = struct {
         bounds: struct { index: Ref, len: Ref, inclusive: bool = false },
         copy: Ref,
         unary: struct { op: Unary, operand: Ref },
+        bit_count: BitCount,
         shift: struct { op: Shift, operand: Ref, count: Ref },
         binary: struct { op: Op, lhs: Ref, rhs: Ref },
         widen: Ref,
@@ -385,6 +438,10 @@ pub const Function = struct {
                 },
                 .copy => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
                 .unary => |u| if (try f.widthOf(chain, index, i, u.operand) != v.width) return error.WidthMismatch,
+                .bit_count => |c| {
+                    const from = try f.widthOf(chain, index, i, c.operand);
+                    if (c.bits == 0 or @max(8, c.bits) != @backingInt(from) or v.width != .byte) return error.WidthMismatch;
+                },
                 .nonnegative => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
 
                 .shift => |s| {
@@ -470,6 +527,7 @@ pub const Function = struct {
                         break :blk result;
                     },
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
+                    .bit_count => |c| c.eval(scratch[c.operand]),
                     .shift => |s| try s.op.eval(v.width, scratch[s.operand], scratch[s.count]),
                     .binary => |b| try b.op.eval(v.width, scratch[b.lhs], scratch[b.rhs]),
                     .copy, .widen => |ref| scratch[ref],
@@ -1340,12 +1398,34 @@ test "binary operations match native results and traps before zero extension" {
                         .mul => @mulWithOverflow(lhs, rhs),
                         .div => .{ lhs / rhs, 0 },
                         .mod => .{ lhs % rhs, 0 },
+                        .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => blk: {
+                            if (b == 0) {
+                                try testing.expectError(error.DivisionByZero, actual);
+                                continue;
+                            }
+                            if (a == std.math.minInt(S) and b == -1) break :blk .{ 0, 1 };
+                            const magnitude: i128 = @abs(a) / @abs(b);
+                            const opposite = (a < 0) != (b < 0);
+                            const trunc = if (opposite) -magnitude else magnitude;
+                            const floor = if (opposite and trunc * b != a) trunc - 1 else trunc;
+                            const n: S = @intCast(switch (op) {
+                                .div_trunc_signed => trunc,
+                                .div_floor_signed => floor,
+                                .rem_signed => a - trunc * b,
+                                .mod_signed => a - floor * b,
+                                else => unreachable,
+                            });
+                            break :blk .{ @bitCast(n), 0 };
+                        },
                         .add_wrap => .{ lhs +% rhs, 0 },
                         .sub_wrap => .{ lhs -% rhs, 0 },
                         .mul_wrap => .{ lhs *% rhs, 0 },
                         .add_sat => .{ lhs +| rhs, 0 },
                         .sub_sat => .{ lhs -| rhs, 0 },
                         .mul_sat => .{ lhs *| rhs, 0 },
+                        .add_sat_signed => .{ @bitCast(a +| b), 0 },
+                        .sub_sat_signed => .{ @bitCast(a -| b), 0 },
+                        .mul_sat_signed => .{ @bitCast(a *| b), 0 },
                         .bit_and => .{ lhs & rhs, 0 },
                         .bit_or => .{ lhs | rhs, 0 },
                         .xor => .{ lhs ^ rhs, 0 },
@@ -1381,6 +1461,9 @@ test "shifts agree with modular multiplication and integer division by powers of
                 const x = i * (max / 255);
                 try testing.expectEqual((x * factor) % (@as(u128, max) + 1), try Shift.left.eval(width, x, count));
                 try testing.expectEqual(x / factor, try Shift.right.eval(width, x, count));
+                const signed: i128 = if (x > max / 2) @as(i128, x) - max - 1 else x;
+                const quotient = @divFloor(signed, @as(i128, @intCast(factor)));
+                try testing.expectEqual(quotient & max, try Shift.right_signed.eval(width, x, count));
             }
             factor *= 2;
         }

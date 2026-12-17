@@ -1,0 +1,156 @@
+const std = @import("std");
+const testing = std.testing;
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+// Run each leaf in memory. Only a trap needs process isolation.
+pub fn mapLeaf(job: Session.Job) ![]align(std.heap.page_size_min) u8 {
+    if (!tests.native) return error.SkipZigTest;
+    const code = (try job.run()).code;
+    try testing.expectEqual(0, code.rel32.len);
+    const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    errdefer std.posix.munmap(page);
+    @memcpy(page, code.bytes);
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    return page;
+}
+
+test "signed operations agree with Zig on every byte pair and wider boundaries" {
+    inline for (.{ i8, i16, i32, i64 }) |T| try checkSigned(T);
+}
+
+fn checkSigned(comptime T: type) !void {
+    const U = @Int(.unsigned, @bitSizeOf(T));
+    const edges = [_]T{ std.math.minInt(T), -7, -3, -1, 0, 1, 3, 7, @bitSizeOf(T) - 1, std.math.maxInt(T) };
+    const inputs = if (T == i8) blk: {
+        var all: [256]i8 = undefined;
+        for (&all, 0..) |*v, i| v.* = @bitCast(@as(u8, @intCast(i)));
+        break :blk all;
+    } else edges;
+    inline for (.{ "x +| y", "x -| y", "x *| y", "x << @intCast(y)", "x >> @intCast(y)", "@divTrunc(x,y)", "@divFloor(x,y)", "@rem(x,y)", "@mod(x,y)" }, 0..) |expr, op| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin("export fn calc(x: " ++ @typeName(T) ++ ", y: " ++ @typeName(T) ++ ") i64 { return " ++ expr ++ "; } export fn start() i64 { return calc(1, 1); }", "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const page = try mapLeaf(job);
+        defer std.posix.munmap(page);
+        const run: *const fn (T, T) callconv(.c) i64 = @ptrCast(page.ptr);
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        for (inputs) |x| for (inputs) |y| {
+            if ((op == 3 or op == 4) and (y < 0 or y >= @bitSizeOf(T))) continue;
+            const args = [_]u64{ @as(U, @bitCast(x)), @as(U, @bitCast(y)) };
+            if (op >= 5 and (y == 0 or (x == std.math.minInt(T) and y == -1))) {
+                try testing.expectError(if (y == 0) error.DivisionByZero else error.Overflow, job.input.execute(&args, &.{}, scratch, 1));
+                continue;
+            }
+            const expected: i64 = switch (op) {
+                0 => x +| y,
+                1 => x -| y,
+                2 => x *| y,
+                3 => x << @intCast(y),
+                4 => x >> @intCast(y),
+                5 => @divTrunc(x, y),
+                6 => @divFloor(x, y),
+                7 => @rem(x, y),
+                8 => @mod(x, y),
+                else => unreachable,
+            };
+            if (T != i8) try testing.expectEqual(@as(u64, @bitCast(expected)), try job.input.execute(&args, &.{}, scratch, 1));
+            try testing.expectEqual(expected, run(x, y));
+        };
+    }
+}
+
+test "nested counts drive signed shifts, saturation and division before widening" {
+    inline for (.{ i8, i16, i32, i64, isize }) |T| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const source = comptime std.fmt.comptimePrint(
+            \\export fn calc(x: {0s}, y: {0s}) i64 {{
+            \\    const n = @clz(@popCount(y));
+            \\    const a = (x +| y) -| (x >> n);
+            \\    const b = (a *| y) << @ctz(@popCount(x));
+            \\    return @divFloor(b, y);
+            \\}}
+            \\export fn start() i64 {{ return calc(1, 1); }}
+        , .{@typeName(T)});
+        try s.begin(source, "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const page = try mapLeaf(job);
+        defer std.posix.munmap(page);
+        const run: *const fn (T, T) callconv(.c) i64 = @ptrCast(page.ptr);
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const U = @Int(.unsigned, @bitSizeOf(T));
+        const inputs = [_]T{ std.math.minInt(T), -71, -3, 0, 1, 7, std.math.maxInt(T) };
+        for (inputs) |x| for (inputs) |y| {
+            if (y == 0) continue;
+            const a = (x +| y) -| (x >> @clz(@popCount(y)));
+            const b = (a *| y) << @ctz(@popCount(x));
+            const expected: i64 = @divFloor(b, y);
+            const result = try job.input.execute(&.{ @as(U, @bitCast(x)), @as(U, @bitCast(y)) }, &.{}, scratch, 1);
+            try testing.expectEqual(@as(u64, @bitCast(expected)), result);
+            try testing.expectEqual(expected, run(x, y));
+        };
+    }
+}
+
+test "signed division distinguishes constant results and runtime faults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "divTrunc", "divFloor", "rem", "mod" }, .{ -2, -3, 1, -2 }, 0..) |op, expected, i| {
+        const expr = "@" ++ op;
+        const prefix = "export fn start() i8 { return " ++ expr;
+        try testing.expectError(error.DivisionByZero, s.compile(prefix ++ "(-1,0); }", "start"));
+        try testing.expectError(error.DivisionByZero, s.compile("fn f(x:i8) i8 { return " ++ expr ++ "(x,@as(i8,-1)+1); } export fn start() i8 { return f(1); }", "start"));
+        try testing.expectEqual(.division_by_zero, s.diagnostic.?.reason);
+        if (i < 2) try testing.expectError(error.Overflow, s.compile(prefix ++ "(@as(i8,-128),-1); }", "start"));
+        try s.begin(comptime std.fmt.comptimePrint(
+            \\export fn f(x: i8) u8 {{
+            \\    if ({0s}(7,-3) != {1d}) return 1;
+            \\    if ({0s}(@as(i8,7),-3) != {1d}) return 2;
+            \\    if ({0s}(x,-3) != {1d}) return 3;
+            \\    return 0;
+            \\}}
+            \\export fn start() u8 {{ return f(7); }}
+        , .{ expr, expected }), "start");
+        defer s.cancel();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const page = try mapLeaf((try s.next(arena.allocator())).?);
+        defer std.posix.munmap(page);
+        const run: *const fn (i8) callconv(.c) u8 = @ptrCast(page.ptr);
+        try testing.expectEqual(0, run(7));
+    }
+    const bad = try s.compile("fn f(a:i8,b:i8) i8 { return @rem(a,b); } export fn start() i8 { return f(-128,-1); }", "start");
+    defer testing.allocator.free(bad);
+    if (tests.native) try tests.execute(bad, .{ .signal = .ILL });
+}
+
+test "signed operators fold known quotients but require exact negative remainders" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn start() u8 {
+        \\    if (-5 / -3 != 1 or -5 / 3 != -1) return 1;
+        \\    if (@as(i8, 5) / -3 != -1 or @as(i8, 5) % 3 != 2) return 2;
+        \\    if (-6 % 3 != 0 or @as(i8, -128) % -1 != 0) return 3;
+        \\    return 0;
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    try testing.expectEqual(0, try f.execute(&.{}, &.{}, scratch, 1));
+    s.cancel();
+    inline for (.{ "-5 % 3", "@as(i8, -5) % -3", "5 % -3" }) |expr| {
+        try testing.expectError(error.UnsupportedSignedDivision, s.begin("export fn start() i8 { return " ++ expr ++ "; }", "start"));
+    }
+    try testing.expectError(error.Overflow, s.begin("export fn start() i8 { return @as(i8, -128) / -1; }", "start"));
+    try testing.expectError(error.UnsupportedSignedDivision, s.begin("fn f(x:i8) i8 { return x % 3; } export fn start() i8 { return f(1); }", "start"));
+}

@@ -13,6 +13,10 @@ pub const Code = struct {
     rel32: []const usize,
 };
 
+fn isMultiply(op: ir.Op) bool {
+    return op == .mul or op == .mul_signed or op == .mul_wrap or op == .mul_sat or op == .mul_sat_signed;
+}
+
 // Calls, arithmetic and widening replace RAX. Constants can be rematerialized
 // and incoming parameters stay in their registers until the first call,
 // except RDX and RCX which arithmetic and comparisons can overwrite.
@@ -95,12 +99,13 @@ const Frame = struct {
                         f.args_intact = false;
                     },
                     .unary => |u| try f.use(u.operand, false),
+                    .bit_count => |c| try f.use(c.operand, false),
                     .shift => |s| {
                         try f.use(s.operand, false);
                         if (f.values[s.count].kind != .constant) try f.reserve(s.count);
                     },
                     .binary => |b| {
-                        if (b.op == .mul or b.op == .mul_signed or b.op == .mul_wrap or b.op == .mul_sat or b.op == .div or b.op == .mod) {
+                        if (isMultiply(b.op) or b.op == .div or b.op == .mod or b.op.signedDivision()) {
                             try f.use(b.lhs, false);
                             try f.reserve(b.rhs);
                         } else if (f.values[b.rhs].kind == .constant) {
@@ -287,6 +292,24 @@ const Emitter = struct {
         }
     }
 
+    fn bitCount(e: *Emitter, c: ir.BitCount) !void {
+        try e.load(c.operand);
+        if (c.bits < 8) {
+            try e.put(.{ .and_eax = @intCast(ir.lowMask(c.bits)) });
+        } else if (c.bits < 64) try e.widen(e.frame.values[c.operand].width);
+        if (c.op == .pop_count) return e.put(.popcnt_rax_rax);
+
+        // BSF/BSR leave the destination undefined for zero. Keep the fallback
+        // in EAX in that case. A highest set bit of -1 gives exactly bits zeros.
+        try e.put(if (c.op == .clz) .bsr_rcx_rax else .bsf_rcx_rax);
+        try e.put(.{ .mov_eax = if (c.op == .clz) 0xffffffff else c.bits });
+        try e.put(.cmovnz_eax_ecx);
+        if (c.op == .clz) {
+            try e.put(.neg_eax);
+            try e.put(.{ .add_eax = c.bits - 1 });
+        }
+    }
+
     fn unary(e: *Emitter, width: ir.Width, op: ir.Unary, operand: ir.Ref) !void {
         try e.load(operand);
         switch (width) {
@@ -324,6 +347,7 @@ const Emitter = struct {
         const wide = width == .qword;
         // Bits above a narrow value are unspecified and must not shift into it.
         if (op == .right and (width == .byte or width == .word)) try e.widen(width);
+        if (op == .right_signed and !wide) try e.signExtend(width);
         const rhs = e.frame.values[count].kind;
         if (rhs == .constant) {
             const n: u8 = @intCast(rhs.constant);
@@ -331,6 +355,7 @@ const Emitter = struct {
             return e.put(switch (op) {
                 .left => if (wide) .{ .shl_rax = n } else .{ .shl_eax = n },
                 .right => if (wide) .{ .shr_rax = n } else .{ .shr_eax = n },
+                .right_signed => .{ .sar_rax = n },
             });
         }
         try e.loadRcx(count);
@@ -341,12 +366,57 @@ const Emitter = struct {
         try e.put(switch (op) {
             .left => if (wide) .shl_rax_cl else .shl_eax_cl,
             .right => if (wide) .shr_rax_cl else .shr_eax_cl,
+            .right_signed => .sar_rax_cl,
         });
     }
 
+    fn signedDivision(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
+        try e.load(lhs);
+        try e.loadRcx(rhs);
+        if (width != .qword) {
+            try e.signExtend(width);
+            try e.put(switch (width) {
+                .byte => .movsx_rcx_cl,
+                .word => .movsx_rcx_cx,
+                .dword => .movsxd_rcx_ecx,
+                .qword => unreachable,
+            });
+        }
+        const divisor = e.frame.values[rhs].kind;
+        if (divisor != .constant) {
+            try e.put(.test_rcx_rcx);
+            try e.put(.{ .jnz_rel8 = 2 });
+            try e.put(.ud2);
+        }
+        // Widened IDIV would miss narrow quotient overflow, and qword IDIV
+        // would raise SIGFPE instead of the usual Debug trap.
+        if (divisor != .constant or divisor.constant == width.mask()) {
+            if (divisor != .constant) {
+                try e.put(.cmp_rcx_neg_one);
+                try e.put(.{ .jnz_rel8 = 17 });
+            }
+            try e.put(.{ .mov_rdx = ~(width.mask() / 2) });
+            try e.put(.cmp_rax_rdx);
+            try e.put(.{ .jnz_rel8 = 2 });
+            try e.put(.ud2);
+        }
+        try e.put(.cqo);
+        try e.put(.idiv_rcx);
+        if (op == .rem_signed or op == .mod_signed) try e.put(.mov_rax_rdx);
+        if (op == .div_floor_signed or op == .mod_signed) {
+            // Adjust only when the nonzero remainder and divisor have opposite signs.
+            try e.put(.test_rdx_rdx);
+            try e.put(.{ .je_rel8 = 8 });
+            try e.put(.xor_rdx_rcx);
+            try e.put(.{ .jns_rel8 = 3 });
+            try e.put(if (op == .mod_signed) .add_rax_rcx else .dec_rax);
+        }
+    }
+
     fn binary(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
+        if (op.signedDivision()) return e.signedDivision(width, op, lhs, rhs);
         const wide = width == .qword;
-        const add = op == .add or op == .add_signed or op == .add_wrap or op == .add_sat;
+        const add = op == .add or op == .add_signed or op == .add_wrap or op == .add_sat or op == .add_sat_signed;
         const operand = e.frame.values[rhs].kind;
         if (op == .div or op == .mod) {
             try e.load(lhs);
@@ -364,14 +434,15 @@ const Emitter = struct {
             try e.put(.xor_edx_edx);
             try e.put(if (wide) .div_rcx else .div_ecx);
             if (op == .mod) try e.put(if (wide) .mov_rax_rdx else .mov_eax_edx);
-        } else if (op == .mul or op == .mul_signed or op == .mul_wrap or op == .mul_sat) {
+        } else if (isMultiply(op)) {
             try e.load(lhs);
             try e.loadRcx(rhs);
+            const signed = op == .mul_signed or op == .mul_sat_signed;
             try e.put(switch (width) {
-                .byte => if (op == .mul_signed) .imul_cl else .mul_cl,
-                .word => if (op == .mul_signed) .imul_cx else .mul_cx,
-                .dword => if (op == .mul_signed) .imul_ecx else .mul_ecx,
-                .qword => if (op == .mul_signed) .imul_rcx else .mul_rcx,
+                .byte => if (signed) .imul_cl else .mul_cl,
+                .word => if (signed) .imul_cx else .mul_cx,
+                .dword => if (signed) .imul_ecx else .mul_ecx,
+                .qword => if (signed) .imul_rcx else .mul_rcx,
             });
         } else if (!wide and operand == .constant) {
             try e.load(lhs);
@@ -409,12 +480,30 @@ const Emitter = struct {
                 },
             });
             // MOV preserves both borrow and signed overflow.
-            if (op == .sub or op == .sub_signed or op == .sub_wrap or op == .sub_sat) try e.put(if (wide) .mov_rax_rcx else .mov_eax_ecx);
+            if (op == .sub or op == .sub_signed or op == .sub_wrap or op == .sub_sat or op == .sub_sat_signed) try e.put(if (wide) .mov_rax_rcx else .mov_eax_ecx);
         }
         switch (op) {
             .add_signed, .sub_signed, .mul_signed => {
                 try e.put(.{ .jno_rel8 = 2 });
                 try e.put(.ud2);
+            },
+            .add_sat_signed, .sub_sat_signed, .mul_sat_signed => {
+                try e.put(.{ .jno_rel8 = 0 });
+                const after = e.bytes.items.len;
+                // Overflow flips the sign of a sum or difference. A product
+                // can wrap many times, so use its true sign in AX or DX:AX.
+                const product = op == .mul_sat_signed;
+                if (product and width != .byte) try e.put(if (wide) .mov_rax_rdx else .mov_eax_edx);
+                if (!wide) try e.signExtend(if (product and width == .byte) .word else width);
+                try e.put(.{ .sar_rax = 63 });
+                const max = width.mask() >> 1;
+                const limit = if (product) max else max + 1;
+                if (wide) {
+                    try e.put(.mov_rcx_rax);
+                    try e.put(.{ .mov_rax = limit });
+                    try e.put(.xor_rax_rcx);
+                } else try e.put(.{ .xor_eax = @intCast(limit) });
+                e.bytes.items[after - 1] = @intCast(e.bytes.items.len - after);
             },
             .add, .sub, .mul => {
                 try e.put(.{ .jnc_rel8 = 2 });
@@ -431,6 +520,7 @@ const Emitter = struct {
                     try e.put(.{ .mov_eax = @intCast(limit) });
                 }
             },
+            .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => unreachable,
             .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
     }
@@ -547,6 +637,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     relocation += 1;
                 },
                 .unary => |u| try e.unary(v.width, u.op, u.operand),
+                .bit_count => |c| try e.bitCount(c),
                 .shift => |s| try e.emitShift(v.width, s.op, s.operand, s.count),
                 .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
                 .copy => |ref| try e.load(ref),

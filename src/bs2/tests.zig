@@ -626,8 +626,7 @@ test "signedness invalidates equal-width signatures and constants keep mathemati
     try testing.expectEqual(-129, s.diagnostic.?.reason.out_of_range.value);
     try testing.expect(s.diagnostic.?.reason.out_of_range.signed);
     try testing.expectError(error.Overflow, s.compile("export fn start() i16 { return @as(i8, -128) - 1; }", "start"));
-    try testing.expectError(error.UnsupportedSignedDivision, s.compile(root ++ "fn take(x: i8) i8 { return @divTrunc(x, 2); }", "start"));
-    try testing.expectError(error.UnsupportedSignedSaturation, s.compile(root ++ "fn take(x: i8) i8 { return x +| 1; }", "start"));
+    try testing.expectError(error.UnsupportedSignedDivision, s.compile(root ++ "fn take(x: i8) i8 { return x / 2; }", "start"));
 }
 
 test "multiplication checks or wraps at operand width before widening" {
@@ -813,6 +812,7 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     defer gpa.free(original);
     try testing.expectError(error.NarrowingReturn, s.compile(root ++ "fn other() u16 { return 5; }", "start"));
     try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() i17 { return 5; }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() ?u8 { return null; }", "start"));
     try testing.expectError(error.Syntax, s.compile(base ++ "fn unused() u8 { return (; }", "start"));
     try s.begin("export fn start() u8 { return other(5, 3); } fn other(a: u8, b: u8) u8 { return a - b; }", "start");
     var worker = std.heap.ArenaAllocator.init(gpa);

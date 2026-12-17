@@ -801,8 +801,9 @@ fn binary(s: *Sema, operation: ir.Op, ty: Int, lhs: Operand, rhs: Operand) !Oper
         .add => .add_signed,
         .sub => .sub_signed,
         .mul => .mul_signed,
-        .div, .mod => return error.UnsupportedSignedDivision,
-        .add_sat, .sub_sat, .mul_sat => return error.UnsupportedSignedSaturation,
+        .add_sat => .add_sat_signed,
+        .sub_sat => .sub_sat_signed,
+        .mul_sat => .mul_sat_signed,
         else => operation,
     };
     const l = try s.coerce(lhs, ty);
@@ -810,6 +811,9 @@ fn binary(s: *Sema, operation: ir.Op, ty: Int, lhs: Operand, rhs: Operand) !Oper
     const left = s.values.items[l].kind;
     const right = s.values.items[r].kind;
     if (left == .constant and right == .constant) {
+        // Comptime remainders need no representable quotient, unlike x86 IDIV.
+        if ((op == .rem_signed or op == .mod_signed) and right.constant == width.mask())
+            return Operand.typed(ty, try s.add(try s.constant(0, ty)));
         const n = op.eval(width, left.constant, right.constant) catch |err| {
             s.reason = .{ .overflow = .{ .bits = ty.bits(), .signed = ty.signedness() == .signed } };
             return err;
@@ -1014,14 +1018,17 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const lhs = try s.expression(bin.lhs, depth + 1, null);
             if (lhs == .literal) return error.UnsupportedExpression;
             const ty = lhs.value.ty;
-            if (ty.signedness() == .signed or ty.bits() < 8) return error.UnsupportedExpression;
+            if (ty.bits() < 8) return error.UnsupportedExpression;
             const width = Program.storageWidth(ty);
             const count_ty = ty.shiftCount();
             const count = try s.coerce(try s.expression(bin.rhs, depth + 1, count_ty), count_ty);
-            const op: ir.Shift = if (tag == .shl) .left else .right;
+            const op: ir.Shift = if (tag == .shl) .left else if (ty.signedness() == .signed) .right_signed else .right;
             const left = s.values.items[lhs.value.ref].kind;
             const right = s.values.items[count].kind;
-            if (left == .constant and right == .constant) return Operand.typed(ty, try s.coerce(.{ .literal = try op.eval(width, left.constant, right.constant) }, ty));
+            if (left == .constant and right == .constant) {
+                const n = try op.eval(width, left.constant, right.constant);
+                return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .constant = n } }));
+            }
             return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = op, .operand = lhs.value.ref, .count = count } } }));
         },
         .negate, .negate_wrap => |tag| {
@@ -1030,11 +1037,32 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             if (tag == .negate and operand.value.ty.signedness() == .unsigned) return error.UnsupportedExpression;
             return s.binary(if (tag == .negate) .sub else .sub_wrap, operand.value.ty, .{ .literal = 0 }, operand);
         },
+        .clz, .ctz, .pop_count => |tag| {
+            const operand = try s.expression(d.un_node.operand, depth + 1, null);
+            if (operand == .literal) {
+                s.reason = .expected_fixed_integer;
+                return error.UntypedBitCount;
+            }
+            if (operand.value.ty == Program.zero_bit) return operand;
+            const count: ir.BitCount = .{
+                .op = switch (tag) {
+                    .clz => .clz,
+                    .ctz => .ctz,
+                    .pop_count => .pop_count,
+                    else => unreachable,
+                },
+                .operand = operand.value.ref,
+                .bits = @intCast(operand.value.ty.bits()),
+            };
+            const ty = try Int.init(.unsigned, std.math.log2_int(u8, count.bits) + 1);
+            const input = s.values.items[count.operand].kind;
+            return Operand.typed(ty, try s.add(.{ .width = .byte, .kind = if (input == .constant) .{ .constant = count.eval(input.constant) } else .{ .bit_count = count } }));
+        },
         .bit_not, .byte_swap, .bit_reverse => |tag| {
             const operand = try s.expression(d.un_node.operand, depth + 1, null);
             if (operand == .literal) {
                 if (tag != .bit_not) {
-                    s.reason = .untyped_reversal;
+                    s.reason = .expected_fixed_integer;
                     return error.UntypedReversal;
                 }
                 s.reason = .untyped_bit_not;
@@ -1053,6 +1081,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1, null);
             const rhs = try s.expression(bin.rhs, depth + 1, null);
+            const peer = try commonType(lhs, rhs);
+            const unsigned = peer != null and peer.?.signedness() == .unsigned;
             const op: ir.Op = switch (p.tag(i)) {
                 .add => .add,
                 .sub => .sub,
@@ -1066,24 +1096,34 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 .bit_and => .bit_and,
                 .bit_or => .bit_or,
                 .xor => .xor,
-                .div, .div_floor, .div_trunc => .div,
-                .mod_rem, .mod, .rem => .mod,
+                .div_floor => if (unsigned) .div else .div_floor_signed,
+                .div, .div_trunc => if (unsigned) .div else .div_trunc_signed,
+                .mod => if (unsigned) .mod else .mod_signed,
+                .mod_rem, .rem => if (unsigned) .mod else .rem_signed,
                 else => unreachable,
             };
-            if ((op == .div or op == .mod) and s.knownInt(rhs) == 0) {
+            if ((op == .div or op == .mod or op.signedDivision()) and s.knownInt(rhs) == 0) {
                 s.reason = .division_by_zero;
                 return error.DivisionByZero;
             }
-            const ty = try commonType(lhs, rhs) orelse {
+            // Zig 0.17.1 truncates signed comptime `/`. For `%` with a
+            // negative operand it additionally requires an exact division.
+            if (!unsigned and (p.tag(i) == .div or p.tag(i) == .mod_rem)) {
+                const a = s.knownInt(lhs) orelse return error.UnsupportedSignedDivision;
+                const b = s.knownInt(rhs) orelse return error.UnsupportedSignedDivision;
+                if (p.tag(i) == .mod_rem and (a < 0 or b < 0) and b != -1 and @rem(a, b) != 0) return error.UnsupportedSignedDivision;
+            }
+            const ty = peer orelse {
                 // Two comptime integers have no width at which to wrap or saturate.
-                if ((op == .div or op == .mod) and (lhs.literal < 0 or rhs.literal < 0)) return error.UnsupportedSignedDivision;
                 const n = switch (op) {
                     .add, .add_wrap, .add_sat => try std.math.add(i128, lhs.literal, rhs.literal),
                     .sub, .sub_wrap, .sub_sat => try std.math.sub(i128, lhs.literal, rhs.literal),
                     .mul, .mul_wrap, .mul_sat => try std.math.mul(i128, lhs.literal, rhs.literal),
-                    .div => @divTrunc(lhs.literal, rhs.literal),
-                    .mod => @rem(lhs.literal, rhs.literal),
-                    .add_signed, .sub_signed, .mul_signed => unreachable,
+                    .div, .div_trunc_signed => try std.math.divTrunc(i128, lhs.literal, rhs.literal),
+                    .div_floor_signed => try std.math.divFloor(i128, lhs.literal, rhs.literal),
+                    .mod, .rem_signed => if (rhs.literal == -1) 0 else @rem(lhs.literal, rhs.literal),
+                    .mod_signed => if (rhs.literal == -1) 0 else @mod(lhs.literal, rhs.literal),
+                    .add_signed, .sub_signed, .mul_signed, .add_sat_signed, .sub_sat_signed, .mul_sat_signed => unreachable,
                     .bit_and => lhs.literal & rhs.literal,
                     .bit_or => lhs.literal | rhs.literal,
                     .xor => lhs.literal ^ rhs.literal,
