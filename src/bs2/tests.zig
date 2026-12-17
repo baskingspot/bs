@@ -11,6 +11,7 @@ const elf_relocatable = @import("elf_relocatable");
 const ir = @import("ir");
 
 const Session = @import("Session.zig");
+const x86 = @import("x86.zig");
 
 pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
@@ -201,12 +202,68 @@ test "extern declarations enforce the supported C signature before linking" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "export fn main() u8 { return f(); }";
-    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i32", "(bool) u8", "() bool", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
+    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i128", "(bool) u8", "() bool", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
         try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f" ++ sig ++ ";" ++ caller, "main"));
     }
     try testing.expectError(error.ArgumentCount, s.begin("extern fn f(u32) u8;" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("const Pair = extern struct { a: i8, b: i16 }; extern fn f(Pair) i8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern const f: u8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern \"c\" fn f() u8;" ++ caller, "main"));
+}
+
+test "C calls extend narrow values in registers, stack slots and exported results" {
+    if (!native) return error.SkipZigTest;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expect(try s.supply(
+        \\extern fn probe(i8, i16, i8, i16, u8, u16, i8, i16, u8, u16) i8;
+        \\export fn wrap(x: i32, y: u32) i8 {
+        \\    return probe(@truncate(x), @truncate(x), -128, -32768, @truncate(y), @truncate(y), @truncate(x), -2, @truncate(y), @truncate(y));
+        \\}
+    ) == null);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const code = (try job.run()).code;
+    // Observe whole dwords, unlike a C callee that can discard padding.
+    const Probe = struct {
+        fn check(a: i32, b: i32, c: i32, d: i32, e: u32, f: u32, g: i32, h: i32, i: u32, j: u32) callconv(.c) u32 {
+            if (a != -127 or b != -32639 or c != -128 or d != -32768 or e != 129 or f != 32897 or g != -127 or h != -2 or i != 129 or j != 32897) return 0;
+            return 0xdeadbe80;
+        }
+    };
+    const page = try x86.testWrapper(code, @intFromPtr(&Probe.check));
+    defer std.posix.munmap(page);
+    const run: *const fn (i32, u32) callconv(.c) i32 = @ptrCast(page.ptr);
+    try testing.expectEqual(-128, run(0x12348081, 0xdead8081));
+}
+
+test "signed stack arguments and extern results use only their declared bits" {
+    if (!native) return error.SkipZigTest;
+    const Probe = struct {
+        fn probe(x: i64) callconv(.c) i64 {
+            return if (x < 0) 0x1234_5678_8000_8081 else -0x1234_5678_8000_8081;
+        }
+    };
+    inline for (.{ i8, i16, i32, i64 }) |T| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        _ = try s.request("root.zig", null);
+        const ty = @typeName(T);
+        try testing.expect(try s.supply("extern fn probe(i64) " ++ ty ++ "; export fn wrap(_: i8, _: i8, _: i8, _: i8, _: i8, _: i8, x: " ++ ty ++ ") i64 { return probe(x); }") == null);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const page = try x86.testWrapper((try job.run()).code, @intFromPtr(&Probe.probe));
+        defer std.posix.munmap(page);
+        const run: *const fn (u8, u8, u8, u8, u8, u8, i64) callconv(.c) i64 = @ptrCast(page.ptr);
+        for ([_]i64{ 0x1234_5678_8000_8081, -0x1234_5678_8000_8081, -1, 0 }) |x| {
+            const arg: T = @truncate(x);
+            const expected: T = @truncate(Probe.probe(arg));
+            try testing.expectEqual(@as(i64, expected), run(0, 0, 0, 0, 0, 0, x));
+        }
+    }
 }
 
 test "extern calls zero-extend narrow arguments in C registers" {

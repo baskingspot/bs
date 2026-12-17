@@ -410,6 +410,7 @@ fn copyInput(arena: Allocator, input: ir.Function) !ir.Function {
         .arguments = try arena.dupe(ir.Ref, input.arguments),
         .blocks = try arena.dupe(ir.Block, input.blocks),
         .result = input.result,
+        .result_extension = input.result_extension,
     };
 }
 

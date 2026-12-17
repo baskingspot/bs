@@ -187,7 +187,8 @@ pub const Value = struct {
         /// Entry and back supply the initial and next iteration values. Guard
         /// is the final comparison block, the header itself for a simple guard.
         loop_param: struct { entry: Ref, guard: Ref, back: Ref },
-        call: struct { start: Ref, len: u8 },
+        // Signedness belongs to the argument slot, not its source bits.
+        call: struct { start: Ref, len: u8, signed: std.bit_set.Static(max_arguments) = .empty },
         alloc: struct { size: u32, alignment: u8 },
         data: u32,
         load: struct { ptr: Ref, offset: u32 },
@@ -245,6 +246,8 @@ pub const Function = struct {
     arguments: []const Ref,
     blocks: []const Block,
     result: Width,
+    /// Only exported integer results need ABI extension beyond their logical width.
+    result_extension: ?std.lang.Signedness = null,
 
     fn start(f: Function, block: usize) Ref {
         return if (block == 0) 0 else f.blocks[block - 1].end;

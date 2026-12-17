@@ -210,11 +210,6 @@ pub const Scalar = union(enum) {
         return if (ty == .boolean) .byte else storageWidth(ty.integer);
     }
 
-    // The current extern call convention zero-extends narrow arguments.
-    fn supportsExtern(ty: Scalar) bool {
-        return ty == .integer and ty.integer.signedness() == .unsigned;
-    }
-
     fn layout(ty: Scalar) Layout {
         const bytes = @divExact(@backingInt(ty.storage()), 8);
         return .{ .size = bytes, .alignment = bytes };
@@ -401,7 +396,7 @@ pub fn function(p: *const Program, decl: Decl) !struct { signature: Signature, p
         else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
     };
     var sig: Signature = .{ .count = @intCast(info.total_params_len), .result = result_type };
-    if (external and !sig.result.scalar.supportsExtern()) return error.UnsupportedSignature;
+    if (external and sig.result.scalar != .integer) return error.UnsupportedSignature;
     var slots = info.total_params_len;
     for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;
@@ -422,7 +417,7 @@ pub fn function(p: *const Program, decl: Decl) !struct { signature: Signature, p
         } else try p.element(ref);
         // Record addresses and pointer/length pairs are private to bs2.
         if (decl.linkage != .normal and (slice or elem == .record)) return error.UnsupportedSignature;
-        if (external and !elem.scalar.supportsExtern()) return error.UnsupportedSignature;
+        if (external and elem.scalar != .integer) return error.UnsupportedSignature;
         sig.slices[index] = slice;
         sig.records[index] = if (elem == .record) elem.record else null;
         if (elem == .scalar) sig.scalars[index] = elem.scalar;

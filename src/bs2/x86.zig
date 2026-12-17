@@ -251,6 +251,14 @@ const Emitter = struct {
         });
     }
 
+    // Clang passes narrow integers extended to 32 bits. Incoming values
+    // can have dirty padding (notably Zig's stack arguments and results).
+    fn extendAbi(e: *Emitter, width: ir.Width, signed: bool) !void {
+        if (width == .byte or width == .word) {
+            if (signed) try e.signExtend(width) else try e.widen(width);
+        }
+    }
+
     fn loopTransfer(e: *Emitter, first: ir.Ref, refs: []const ir.Ref) !void {
         if (refs.len == 1) return e.load(refs[0]);
         var readers: [ir.max_loop_values]u8 = @splat(0);
@@ -609,17 +617,16 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         const displacement = e.frame.slots[ref];
                         switch (value.kind) {
                             .constant => |n| if (n <= std.math.maxInt(u32)) {
-                                try e.put(.{ .mov_arg = .{ .index = reg, .value = @intCast(n) } });
+                                const bits: u32 = if (args.signed.isSet(arg)) @bitCast(@as(i32, @truncate(value.width.signedValue(n)))) else @intCast(n);
+                                try e.put(.{ .mov_arg = .{ .index = reg, .value = bits } });
                             } else {
                                 try e.put(.{ .mov_rax = n });
                                 try e.put(.{ .mov_arg_rax = reg });
                             },
                             else => switch (value.width) {
-                                // A truncation can leave high bits in the spill slot.
-                                // C callees expect narrow unsigned arguments zero-extended.
                                 .byte, .word => {
                                     try e.load(ref);
-                                    try e.widen(value.width);
+                                    try e.extendAbi(value.width, args.signed.isSet(arg));
                                     try e.put(.{ .mov_arg_rax = reg });
                                 },
                                 .dword => try e.put(.{ .load_arg_rbp = .{ .index = reg, .displacement = displacement } }),
@@ -629,6 +636,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     }
                     for (operands[split..], 0..) |ref, arg| {
                         try e.load(ref);
+                        try e.extendAbi(input.values[ref].width, args.signed.isSet(split + arg));
                         const offset: i32 = @intCast(e.frame.size - arg * 8);
                         try e.put(.{ .store_rax_rbp = -offset });
                     }
@@ -708,6 +716,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             },
             .ret => |ref| {
                 try e.load(ref);
+                if (input.result_extension) |sign| try e.extendAbi(input.result, sign == .signed);
                 if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });
                 try e.put(.pop_rbp);
                 try e.put(.ret);
@@ -741,6 +750,14 @@ test "Debug Zig calls through a SysV wrapper into Debug Zig with three stack arg
     };
     try input.validate();
     const code = try emit(arena.allocator(), input);
+    const page = try testWrapper(code, @intFromPtr(&Callee.check));
+    defer std.posix.munmap(page);
+    const run: *const fn (u64, u8, u16, u32, u64, u64, u64, u16, u8) callconv(.c) u64 = @ptrCast(page.ptr);
+    try testing.expectEqual(high - 1, run(high - 1, 202, 300, 0x80000004, 5, 6, high, 50000, 209));
+}
+
+pub fn testWrapper(code: Code, callee: usize) ![]align(std.heap.page_size_min) u8 {
+    try std.testing.expectEqual(1, code.rel32.len);
     // The Zig function can be outside rel32 range. Check the caller's RSP
     // before jumping to it without disturbing the argument registers or stack.
     const stub = "\x48\x8d\x44\x24\x08\xa8\x0f" ++ // lea 8(%rsp), %rax; test $15, %al
@@ -748,15 +765,14 @@ test "Debug Zig calls through a SysV wrapper into Debug Zig with three stack arg
         "\xff\x25\x00\x00\x00\x00"; // aligned: jmp *0(%rip)
     const end = code.bytes.len;
     const page = try std.posix.mmap(null, end + stub.len + 8, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    defer std.posix.munmap(page);
+    errdefer std.posix.munmap(page);
     @memcpy(page[0..end], code.bytes);
     @memcpy(page[end..][0..stub.len], stub);
-    std.mem.writeInt(u64, page[end + stub.len ..][0..8], @intFromPtr(&Callee.check), .little);
+    std.mem.writeInt(u64, page[end + stub.len ..][0..8], callee, .little);
     const at = code.rel32[0];
     std.mem.writeInt(i32, page[at..][0..4], @intCast(end - at - 4), .little);
     try std.process.protectMemory(page, .{ .read = true, .execute = true });
-    const run: *const fn (u64, u8, u16, u32, u64, u64, u64, u16, u8) callconv(.c) u64 = @ptrCast(page.ptr);
-    try testing.expectEqual(high - 1, run(high - 1, 202, 300, 0x80000004, 5, 6, high, 50000, 209));
+    return page;
 }
 
 test "native scalar copies keep both stack objects and loaded values live across loop calls" {

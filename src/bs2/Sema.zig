@@ -173,8 +173,9 @@ pub fn replay(s: *Sema, previous: []const Dependency) !bool {
 
 pub fn analyze(s: *Sema) !ir.Function {
     const p = &s.file.program;
-    const info = try p.function(s.caller.decl);
-    const node = s.caller.decl.src_node;
+    const decl = s.caller.decl;
+    const info = try p.function(decl);
+    const node = decl.src_node;
     s.baseline = p.tree.nodeData(node).node_and_node[0];
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
@@ -194,10 +195,14 @@ pub fn analyze(s: *Sema) !ir.Function {
         try s.locals.put(s.arena, param.toRef(), local);
     }
 
-    return s.lowerBody(statements, info.body, info.signature.result) catch |err| switch (err) {
+    const result = info.signature.result;
+    var input = s.lowerBody(statements, info.body, result) catch |err| return switch (err) {
         error.UnsupportedTest => error.UnsupportedBody,
         else => err,
     };
+    if (decl.linkage == .@"export" and result.scalar == .integer and result.scalar.integer.bits() < 32)
+        input.result_extension = result.scalar.integer.signedness();
+    return input;
 }
 
 fn parameter(s: *Sema, width: ir.Width) !ir.Ref {
@@ -1060,6 +1065,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
     }
     // Resolve parameter types first, but emit the outer call last.
     var inputs: [ir.max_arguments]ir.Ref = undefined;
+    var signed: std.bit_set.Static(ir.max_arguments) = .empty;
     var slots: u8 = skip;
     if (receiver) |obj| {
         const first = sig.parameter(0);
@@ -1082,17 +1088,21 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
             };
             if (obj != .record or obj.record.ty != ty.elem.record) return error.TypeMismatch;
             inputs[slots] = obj.record.ptr;
-        } else inputs[slots] = s.scalarValue(ty.elem.scalar, arg, depth + 1) catch |err| {
-            if (err == error.OutOfRange) return error.ArgumentOutOfRange;
-            return err;
-        };
+        } else {
+            const scalar = ty.elem.scalar;
+            if (scalar == .integer and scalar.integer.signedness() == .signed) signed.set(slots);
+            inputs[slots] = s.scalarValue(scalar, arg, depth + 1) catch |err| {
+                if (err == error.OutOfRange) return error.ArgumentOutOfRange;
+                return err;
+            };
+        }
         slots += 1;
     }
     try s.bindings.append(s.arena, binding);
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs[0..slots]);
     const width = if (sig.result == .scalar) sig.result.scalar.storage() else .byte;
-    const value = try s.add(.{ .width = width, .kind = .{ .call = .{ .start = start, .len = slots } } });
+    const value = try s.add(.{ .width = width, .kind = .{ .call = .{ .start = start, .len = slots, .signed = signed } } });
     return .{ .ty = sig.result, .value = value };
 }
 
