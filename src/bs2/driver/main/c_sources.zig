@@ -1,0 +1,148 @@
+//! Compile explicit C inputs in the driver's cwd. No files escape the batch.
+
+const std = @import("std");
+const Io = std.Io;
+const Dir = Io.Dir;
+const Allocator = std.mem.Allocator;
+
+const cc = @import("cc");
+const depfile = @import("depfile");
+const toolchain = @import("toolchain");
+
+/// Probe once per revision with C inputs. The result borrows env or arena.
+pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
+    if (env.get("BS_ZIG")) |path| {
+        const candidate = try probe(arena, io, path);
+        return switch (toolchain.select(candidate, &.{})) {
+            .found => |zig| zig,
+            .override_missing => error.ZigOverrideMissing,
+            .override_failed => error.ZigOverrideFailed,
+            .override_wrong_version => error.ZigOverrideWrongVersion,
+            else => unreachable,
+        };
+    }
+    var dirs = std.mem.splitScalar(u8, env.get("PATH") orelse return error.ZigNotFound, Dir.path.delimiter);
+    while (dirs.next()) |dir| {
+        const path = try Dir.path.join(arena, &.{ if (dir.len == 0) "." else dir, "zig" });
+        const candidate = try probe(arena, io, path);
+        switch (toolchain.select(null, &.{candidate})) {
+            .found => |zig| return zig,
+            .not_found => continue,
+            else => unreachable,
+        }
+    }
+    return error.ZigNotFound;
+}
+
+fn probe(arena: Allocator, io: Io, path: []const u8) !toolchain.Candidate {
+    if (path.len == 0) return .{ .path = path, .observation = .missing };
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ path, "version" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch |err| return switch (err) {
+        error.Canceled, error.OutOfMemory => err,
+        error.FileNotFound => .{ .path = path, .observation = .missing },
+        else => .{ .path = path, .observation = .failed },
+    };
+    return .{ .path = path, .observation = if (result.term == .exited and result.term.exited == 0)
+        .{ .version_output = result.stdout }
+    else
+        .failed };
+}
+
+/// Return one ELF image per source. Keep headers and diagnostics even when
+/// compilation fails so Maker can watch the files needed to fix the error.
+pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, sources: []const []const u8, cache_dir: []const u8, errors: *Io.Writer, headers: *std.ArrayList([]const u8)) ![]const []const u8 {
+    const cwd = Dir.cwd();
+    try cwd.createDirPath(io, cache_dir);
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    const scratch = try arena.print("{s}/cc-{x}", .{ cache_dir, &nonce });
+    try cwd.createDir(io, scratch, .fromMode(0o700));
+    defer cwd.deleteTree(io, scratch) catch |err| std.log.warn("cannot remove {s}: {t}", .{ scratch, err });
+
+    const objects = try arena.alloc([]const u8, sources.len);
+    for (sources, objects, 0..) |source, *bytes, i| {
+        const object = try arena.print("{s}/{d}.o", .{ scratch, i });
+        const deps = try arena.print("{s}/{d}.d", .{ scratch, i });
+        var storage: [19][]const u8 = undefined;
+        const argv = try cc.plan(&storage, .{
+            .zig = zig,
+            .triple = triple,
+            .language = .c,
+            .source = source,
+            .object = object,
+            .depfile = deps,
+            .options = &.{},
+        });
+        const result = try std.process.run(arena, io, .{
+            .argv = argv,
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(1 << 20),
+        });
+        try errors.writeAll(result.stderr);
+        const failed = result.term != .exited or result.term.exited != 0;
+        readHeaders(arena, io, deps, headers) catch |err| {
+            if (failed) return error.CCompilationFailed;
+            return err;
+        };
+        if (failed) return error.CCompilationFailed;
+        bytes.* = try cwd.readFileAlloc(io, object, arena, .limited(1 << 28));
+    }
+    return objects;
+}
+
+fn readHeaders(arena: Allocator, io: Io, deps: []const u8, headers: *std.ArrayList([]const u8)) !void {
+    const start = headers.items.len;
+    errdefer headers.shrinkRetainingCapacity(start);
+    var it = try depfile.Iterator.init(try Dir.cwd().readFileAlloc(io, deps, arena, .limited(1 << 24)));
+    _ = try it.next(); // The driver already watches every explicit source.
+    while (try it.next()) |path| try headers.append(arena, path);
+}
+
+test "zig cc observes header edits and cleans a failed batch before retry" {
+    const testing = std.testing;
+    const Reader = @import("elf_object").Reader;
+    const io = testing.io;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    var env = try testing.environ.createMap(arena);
+    const zig = try discover(arena, io, &env);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const cache = try Dir.path.join(arena, &.{ root, "cache" });
+    const header = try Dir.path.join(arena, &.{ root, "local value.h" });
+    const sources = [_][]const u8{
+        try Dir.path.join(arena, &.{ root, "first.c" }),
+        try Dir.path.join(arena, &.{ root, "second.c" }),
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "first.c", .data = "int first(void) { return 1; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second.c", .data = "#include \"local value.h\"\nint NAME(void) { return VALUE; }\n" });
+    var diagnostics: Io.Writer.Allocating = .init(arena);
+    for ([_][]const u8{ "#define NAME before\n#define VALUE 3\n", "#error broken_header\n", "#define NAME after\n#define VALUE 42\n" }, 0..) |contents, i| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "local value.h", .data = contents });
+        var headers: std.ArrayList([]const u8) = .empty;
+        const result = compile(arena, io, zig, "x86_64-linux", &sources, cache, &diagnostics.writer, &headers);
+        try testing.expectEqualDeep(@as([]const []const u8, &.{header}), headers.items);
+        if (i == 1) {
+            try testing.expectError(error.CCompilationFailed, result);
+            try testing.expect(std.mem.find(u8, diagnostics.written(), "broken_header") != null);
+        } else {
+            const objects = try result;
+            try testing.expectEqual(2, objects.len);
+            for (objects, [_][]const u8{ "first", if (i == 0) "before" else "after" }) |bytes, name| {
+                var reader = try Reader.init(bytes);
+                try testing.expectEqualStrings(name, (try reader.next()).?.name);
+            }
+        }
+        var dir = try tmp.dir.openDir(io, "cache", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        try testing.expect(try it.next(io) == null);
+    }
+    try env.put("BS_ZIG", try Dir.path.join(arena, &.{ root, "missing" }));
+    try testing.expectError(error.ZigOverrideMissing, discover(arena, io, &env));
+}

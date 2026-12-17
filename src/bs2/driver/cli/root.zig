@@ -17,7 +17,7 @@ pub const usage =
     \\       bs2 help | version
     \\Tests run by default. -fno-emit-bin checks only. --test-no-exec builds without running.
     \\Objects contain all exports and default to <root>.o. No entry point is required.
-    \\Executable options: [file.o | lib.a]... -fentry=<name> (default main), -target <triple> (default native), -O Debug
+    \\Executable options: [file.c | file.o | lib.a]... -fentry=<name> (default main), -target <triple> (default native), -O Debug
     \\Currently supports static x86_64-linux Debug executables with an
     \\export fn main() u8 entry point and imports of sibling Zig files.
     \\
@@ -44,6 +44,7 @@ pub const Test = struct {
 
 pub const Build = struct {
     root: []const u8,
+    c_sources: []const []const u8,
     objects: []const []const u8,
     archives: []const []const u8,
     entry: []const u8,
@@ -76,6 +77,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     if (!run and !is_test and !object and !std.mem.eql(u8, cmd, "build-exe")) return error.UnknownCommand;
 
     var filters: std.ArrayList([]const u8) = .empty;
+    var c_sources: std.ArrayList([]const u8) = .empty;
     var objects: std.ArrayList([]const u8) = .empty;
     var archives: std.ArrayList([]const u8) = .empty;
     var root: ?[]const u8 = null;
@@ -148,6 +150,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         } else {
             if (std.mem.startsWith(u8, arg, "-")) return error.UnsupportedOption;
             if (!object and !is_test) {
+                if (std.mem.endsWith(u8, arg, ".c")) {
+                    try c_sources.append(arena, arg);
+                    continue;
+                }
                 if (std.mem.endsWith(u8, arg, ".o")) {
                     try objects.append(arena, arg);
                     continue;
@@ -178,6 +184,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     } };
     const build: Build = .{
         .root = file,
+        .c_sources = c_sources.items,
         .objects = objects.items,
         .archives = archives.items,
         .output = output,
@@ -189,11 +196,15 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     return if (run) .{ .run = build } else .{ .build_exe = build };
 }
 
-test "only executables accept object and archive paths, in input order" {
+test "only executables accept C, object and archive paths, in input order" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const b = (try parse(a, &.{ "build-exe", "x.a", "a.o", "root.zig", "b.o", "y.a", "--listen=-" })).build_exe;
+    const b = (try parse(a, &.{ "build-exe", "a.c", "x.a", "a.o", "root.zig", "b.o", "y.a", "b.c", "--listen=-" })).build_exe;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.c", "b.c" }), b.c_sources);
+    try testing.expectEqualStrings("a.c", (try parse(a, &.{ "run", "root.zig", "a.c" })).run.c_sources[0]);
+    for ([_][]const u8{ "test", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "a.c" }));
+    try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.c" }));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.o", "b.o" }), b.objects);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "x.a", "y.a" }), b.archives);
     try testing.expectEqualStrings("x.a", (try parse(a, &.{ "run", "root.zig", "x.a" })).run.archives[0]);
@@ -324,7 +335,7 @@ test "generated option subsets and orderings preserve values and reject repeats"
 
 test "malformed builds fail before reaching the host" {
     try testing.expectError(error.MissingRoot, parse(testing.allocator, &.{ "run", "-O", "Debug" }));
-    try testing.expectError(error.InvalidRoot, parse(testing.allocator, &.{ "build-exe", "a.c" }));
+    try testing.expectError(error.InvalidRoot, parse(testing.allocator, &.{ "build-exe", "a.cpp" }));
     try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "run", "a.zig", "b.zig" }));
     for ([_][]const u8{ "--", "-OReleaseFast", "-fentry", "-femit-bin", "-lc" }) |arg| {
         try testing.expectError(error.UnsupportedOption, parse(testing.allocator, &.{ "build-exe", "a.zig", arg }));

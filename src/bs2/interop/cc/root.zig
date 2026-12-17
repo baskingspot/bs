@@ -23,7 +23,7 @@ pub const Request = struct {
 
 /// Returns a view into caller storage borrowing the request's strings, not
 /// its options array. Keep both storage and strings intact through spawn.
-/// Reserve 17 slots plus two per option. Use an explicit unversioned triple.
+/// Reserve 19 slots plus two per option. Use an explicit unversioned triple.
 /// Failure leaves storage unchanged. Prefix ambiguous paths with `./`.
 pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, InvalidArgument, NoSpaceLeft }![]const []const u8 {
     _ = target.resolve(request.triple, null) catch return error.UnsupportedTarget;
@@ -34,7 +34,8 @@ pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, I
     };
 
     const cpp = request.language == .cpp;
-    const prefix = [_][]const u8{ request.zig, if (cpp) "c++" else "cc", "-target", request.triple, "-O0", "-g", "-fno-omit-frame-pointer" };
+    // Keep Debug checks without depending on a UBSan handler runtime.
+    const prefix = [_][]const u8{ request.zig, if (cpp) "c++" else "cc", "-target", request.triple, "-O0", "-g", "-fno-omit-frame-pointer", "-fPIC", "-fsanitize-trap=undefined" };
     const suffix = [_][]const u8{ "-MD", "-MV", "-MF", request.depfile, "-x", if (cpp) "c++" else "c", "-c", request.source, "-o", request.object };
     const fixed = prefix.len + suffix.len;
     if (storage.len < fixed or request.options.len > (storage.len - fixed) / 2) return error.NoSpaceLeft;
@@ -68,10 +69,10 @@ test "Debug argv preserves option order, duplicates and argument boundaries" {
         .options = &.{ .{ .include = "first dir" }, .{ .define = "N=1 + 2" }, .{ .include = "second" }, .{ .define = "N=1 + 2" } },
     };
     const expected = [_][]const u8{
-        "my tools/zig", "c++",            "-target", "aarch64-linux-gnu", "-O0",      "-g",     "-fno-omit-frame-pointer",
-        "-I",           "first dir",      "-D",      "N=1 + 2",           "-I",       "second", "-D",
-        "N=1 + 2",      "-MD",            "-MV",     "-MF",               "deps/a.d", "-x",     "c++",
-        "-c",           "src/a file.cpp", "-o",      "out/a.o",
+        "my tools/zig", "c++",                       "-target", "aarch64-linux-gnu", "-O0", "-g",      "-fno-omit-frame-pointer",
+        "-fPIC",        "-fsanitize-trap=undefined", "-I",      "first dir",         "-D",  "N=1 + 2", "-I",
+        "second",       "-D",                        "N=1 + 2", "-MD",               "-MV", "-MF",     "deps/a.d",
+        "-x",           "c++",                       "-c",      "src/a file.cpp",    "-o",  "out/a.o",
     };
     var storage: [expected.len][]const u8 = undefined;
     @memset(&storage, "unused");
@@ -92,10 +93,10 @@ test "C uses an explicit platform and no implicit options" {
     for ([_][]const u8{ "x86_64-linux", "aarch64-linux", "aarch64-macos" }) |name| {
         request.triple = name;
         const argv = try plan(&storage, request);
-        try testing.expectEqual(17, argv.len);
+        try testing.expectEqual(19, argv.len);
         try testing.expectEqualStrings("cc", argv[1]);
         try testing.expectEqualStrings(name, argv[3]);
-        try testing.expectEqualStrings("c", argv[12]);
+        try testing.expectEqualStrings("c", argv[14]);
     }
     try testing.expectError(error.NoSpaceLeft, plan(&.{}, request));
     for ([_][]const u8{ "", "@args", "-E", "a\x00b" }) |bad| {

@@ -7,6 +7,7 @@ const Dir = Io.Dir;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
+const c_sources = @import("c_sources");
 const cli = @import("cli");
 const protocol = @import("protocol");
 const Session = @import("session");
@@ -53,11 +54,13 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     var session = Session.init(init.gpa);
     defer session.deinit();
     if (command == .build_exe and command.build_exe.listen != null) {
-        try serve(io, &session, command.build_exe);
+        try serve(init, &session, command.build_exe);
         return 0;
     }
     var revision: Revision = .init(init.arena.allocator(), root);
-    revision.analyze(io, &session, command) catch |err| {
+    const analysis = revision.analyze(init, &session, command);
+    try errors.writeAll(revision.cc_errors.written());
+    analysis catch |err| {
         if (session.diagnostic) |diag| {
             var d = diag;
             d.file = try revision.path(d.file);
@@ -86,6 +89,8 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         break :blk try init.arena.allocator().print(".zig-cache/bs2/run/{x}", .{&nonce});
     };
     if (std.mem.endsWith(u8, path, ".zig")) return error.InvalidOutput;
+    if (command == .build_exe and command.build_exe.c_sources.len != 0 and
+        (std.mem.endsWith(u8, path, ".c") or std.mem.endsWith(u8, path, ".h"))) return error.InvalidOutput;
     try publish(io, path, image, if (output == null) .temporary else if (command == .build_obj) .object else .explicit);
     defer if (output == null) cwd.deleteFile(io, path) catch |err| std.log.warn("cannot remove {s}: {t}", .{ path, err });
     if (!run) return 0;
@@ -130,11 +135,12 @@ const Revision = struct {
     root: []const u8,
     reading: ?[]const u8,
     inputs: std.ArrayList(u8),
+    cc_errors: Io.Writer.Allocating,
     objects: []const Session.LinkInput = &.{},
     archives: []const Session.LinkInput = &.{},
 
     fn init(arena: Allocator, root: []const u8) Revision {
-        return .{ .arena = arena, .root = root, .reading = null, .inputs = .empty };
+        return .{ .arena = arena, .root = root, .reading = null, .inputs = .empty, .cc_errors = .init(arena) };
     }
 
     fn path(r: *Revision, name: []const u8) ![]const u8 {
@@ -148,18 +154,17 @@ const Revision = struct {
         try r.inputs.appendSlice(r.arena, input);
     }
 
-    fn readInputs(r: *Revision, io: Io, paths: []const []const u8, listen: bool) ![]const Session.LinkInput {
-        const inputs = try r.arena.alloc(Session.LinkInput, paths.len);
+    fn readInputs(r: *Revision, io: Io, paths: []const []const u8, inputs: []Session.LinkInput, listen: bool) !void {
         for (paths, inputs) |name, *input| {
             if (listen) try r.watch(name);
             r.reading = name;
             input.* = .{ .name = name, .bytes = try Dir.cwd().readFileAlloc(io, name, r.arena, .limited(1 << 28)) };
             r.reading = null;
         }
-        return inputs;
     }
 
-    fn analyze(r: *Revision, io: Io, session: *Session, command: cli.Command) !void {
+    fn analyze(r: *Revision, process: std.process.Init, session: *Session, command: cli.Command) !void {
+        const io = process.io;
         const basename = Dir.path.basename(r.root);
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| try session.requestTests(basename, t.filters),
@@ -170,6 +175,7 @@ const Revision = struct {
         // supply rolls back its own failures and leaves the diagnostic for us.
         errdefer if (session.state != .idle) session.cancel();
         const listen = command == .build_exe and command.build_exe.listen != null;
+        if (listen) for (command.build_exe.c_sources) |source| try r.watch(source);
         while (requested) |name| {
             const input = try r.path(name);
             if (listen) try r.watch(input);
@@ -181,15 +187,30 @@ const Revision = struct {
         }
         switch (command) {
             .build_exe, .run => |b| {
-                r.objects = try r.readInputs(io, b.objects, listen);
-                r.archives = try r.readInputs(io, b.archives, listen);
+                const objects = try r.arena.alloc(Session.LinkInput, b.objects.len + b.c_sources.len);
+                const archives = try r.arena.alloc(Session.LinkInput, b.archives.len);
+                try r.readInputs(io, b.objects, objects[0..b.objects.len], listen);
+                try r.readInputs(io, b.archives, archives, listen);
+                if (b.c_sources.len != 0) {
+                    const zig = try c_sources.discover(r.arena, io, process.environ_map);
+                    const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
+                    const cache = if (b.listen) |opts| opts.cache_dir else ".zig-cache/bs2";
+                    var headers: std.ArrayList([]const u8) = .empty;
+                    const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, cache, &r.cc_errors.writer, &headers);
+                    if (listen) for (headers.items) |header| try r.watch(header);
+                    for (objects[b.objects.len..], b.c_sources, try batch) |*input, name, bytes| {
+                        input.* = .{ .name = name, .bytes = bytes };
+                    }
+                }
+                r.objects = objects;
+                r.archives = archives;
             },
             else => {},
         }
     }
 
-    fn update(r: *Revision, io: Io, session: *Session, build: cli.Build) ![std.Build.Cache.bin_digest_len]u8 {
-        try r.analyze(io, session, .{ .build_exe = build });
+    fn update(r: *Revision, process: std.process.Init, session: *Session, build: cli.Build) ![std.Build.Cache.bin_digest_len]u8 {
+        try r.analyze(process, session, .{ .build_exe = build });
         errdefer session.cancel();
         try session.generate();
         const image = try session.finishWithInputs(r.objects, r.archives);
@@ -198,7 +219,7 @@ const Revision = struct {
         var digest: [std.Build.Cache.bin_digest_len]u8 = undefined;
         std.crypto.hash.Blake3.hash(image, &digest, .{});
         const output = try r.arena.print("{s}/o/{x}/{s}", .{ opts.cache_dir, &digest, opts.name });
-        try publish(io, output, image, .cache);
+        try publish(process.io, output, image, .cache);
         return digest;
     }
 
@@ -219,6 +240,8 @@ const Revision = struct {
                     .span_end = d.span.end,
                 }),
             });
+        } else if (err == error.CCompilationFailed and r.cc_errors.written().len != 0) {
+            try wip.addRootErrorMessage(.{ .msg = try wip.addString(std.mem.trimEnd(u8, r.cc_errors.written(), "\n")) });
         } else {
             const message = if (r.reading) |input| try r.arena.print("cannot read {f}: {t}", .{ std.zig.fmtString(input), err }) else @errorName(err);
             try wip.addRootErrorMessage(.{ .msg = try wip.addString(message) });
@@ -227,7 +250,8 @@ const Revision = struct {
     }
 };
 
-fn serve(io: Io, session: *Session, build: cli.Build) !void {
+fn serve(init: std.process.Init, session: *Session, build: cli.Build) !void {
+    const io = init.io;
     var wire: protocol.Session = .empty;
     var buf: [4096]u8 = undefined;
     const stdout = Io.File.stdout();
@@ -252,7 +276,7 @@ fn serve(io: Io, session: *Session, build: cli.Build) !void {
             defer scratch.deinit();
             var revision: Revision = .init(scratch.allocator(), build.root);
             var result: protocol.Result = .empty;
-            if (revision.update(io, session, build)) |digest| {
+            if (revision.update(init, session, build)) |digest| {
                 result.artifact = .{ .digest = digest, .cache_hit = false };
             } else |err| {
                 result.errors = try revision.failure(session, err);

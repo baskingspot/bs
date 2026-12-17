@@ -122,8 +122,9 @@ pub fn build(b: *std.Build) void {
     const platform = domains.add("common/target");
     const cli = domains.add("driver/cli");
     const toolchain = domains.add("driver/toolchain");
-    domains.add("interop/cc").addImport("target", platform);
-    _ = domains.add("interop/depfile");
+    const cc = domains.add("interop/cc");
+    cc.addImport("target", platform);
+    const depfile = domains.add("interop/depfile");
     _ = domains.add("interop/translate_c");
     const protocol = domains.add("build/protocol");
     const runner = domains.add("tooling/test_runner");
@@ -132,7 +133,8 @@ pub fn build(b: *std.Build) void {
     const atom = domains.add("link/atom");
     const objects = domains.add("link/objects");
     objects.addImport("archive", domains.add("link/archive"));
-    objects.addImport("elf_object", domains.add("link/elf_object"));
+    const elf_object = domains.add("link/elf_object");
+    objects.addImport("elf_object", elf_object);
     objects.addImport("atom", atom);
     bs2.addImport("objects", objects);
     const elf = domains.add("link/elf");
@@ -165,6 +167,19 @@ pub fn build(b: *std.Build) void {
     const measure = b.addRunArtifact(b.addExecutable(.{ .name = "coverage-bs2", .root_module = coverage }));
     measure.addPassthruArgs();
     b.step("coverage-bs2", "Count behavior test roots bs2 can compile and link in Debug").dependOn(&measure.step);
+    const c_sources = b.createModule(.{
+        .root_source_file = b.path("src/bs2/driver/main/c_sources.zig"),
+        .target = target,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "cc", .module = cc },
+            .{ .name = "depfile", .module = depfile },
+            .{ .name = "toolchain", .module = toolchain },
+            .{ .name = "elf_object", .module = elf_object },
+        },
+    });
+    const cc_step = b.step("test-bs2-cc", "Check bs2 C inputs with upstream zig cc");
+    cc_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c_sources })).step);
     const driver = b.createModule(.{
         .root_source_file = b.path("src/bs2/driver/main/root.zig"),
         .target = target,
@@ -175,6 +190,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "target", .module = platform },
             .{ .name = "cli", .module = cli },
             .{ .name = "protocol", .module = protocol },
+            .{ .name = "c_sources", .module = c_sources },
             .{ .name = "toolchain", .module = toolchain },
         },
     });
@@ -189,6 +205,12 @@ pub fn build(b: *std.Build) void {
         smoke.addFileArg(root);
         smoke.expectExitCode(42);
         bs2_step.dependOn(&smoke.step);
+        const c_smoke = b.addRunArtifact(driver_exe);
+        c_smoke.addArg("run");
+        c_smoke.addFileArg(inputs.add("caller.zig", "extern fn leaf() u8; export fn main() u8 { return leaf(); }"));
+        c_smoke.addFileArg(inputs.add("leaf.c", "unsigned char leaf(void) { volatile int x = 41; return x + 1; }"));
+        c_smoke.expectExitCode(42);
+        cc_step.dependOn(&c_smoke.step);
         const suite = inputs.add("suite.zig",
             \\const lib = @import("lib.zig");
             \\fn next(x: u8) u8 { return x + 1; }
