@@ -20,6 +20,8 @@ pub const Op = enum {
     add,
     sub,
     mul,
+    div,
+    mod,
     add_wrap,
     sub_wrap,
     mul_wrap,
@@ -27,7 +29,7 @@ pub const Op = enum {
     bit_or,
     xor,
 
-    pub fn eval(op: Op, width: Width, left: u32, right: u32) error{Overflow}!u32 {
+    pub fn eval(op: Op, width: Width, left: u32, right: u32) error{ Overflow, DivisionByZero }!u32 {
         // Preserve both the full u32 product and negative differences.
         const lhs: i128 = left;
         const rhs: i128 = right;
@@ -35,6 +37,8 @@ pub const Op = enum {
             .add, .add_wrap => lhs + rhs,
             .sub, .sub_wrap => lhs - rhs,
             .mul, .mul_wrap => lhs * rhs,
+            .div => if (right == 0) return error.DivisionByZero else left / right,
+            .mod => if (right == 0) return error.DivisionByZero else left % right,
             .bit_and => lhs & rhs,
             .bit_or => lhs | rhs,
             .xor => lhs ^ rhs,
@@ -42,7 +46,7 @@ pub const Op = enum {
         const mask = (@as(i128, 1) << @intCast(@backingInt(width))) - 1;
         switch (op) {
             .add, .sub, .mul => if (result < 0 or result > mask) return error.Overflow,
-            .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
+            .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         return @intCast(result & mask);
     }
@@ -386,10 +390,17 @@ test "binary operations match native unsigned results and traps before widening"
             var scratch: [4]u32 = undefined;
             for (inputs) |lhs| {
                 for (inputs) |rhs| {
+                    const actual = f.execute(&.{lhs}, &.{.{ .arguments = &.{}, .result = rhs }}, &scratch);
+                    if ((op == .div or op == .mod) and rhs == 0) {
+                        try testing.expectError(error.DivisionByZero, actual);
+                        continue;
+                    }
                     const expected: struct { T, u1 } = switch (op) {
                         .add => @addWithOverflow(lhs, rhs),
                         .sub => @subWithOverflow(lhs, rhs),
                         .mul => @mulWithOverflow(lhs, rhs),
+                        .div => .{ lhs / rhs, 0 },
+                        .mod => .{ lhs % rhs, 0 },
                         .add_wrap => .{ lhs +% rhs, 0 },
                         .sub_wrap => .{ lhs -% rhs, 0 },
                         .mul_wrap => .{ lhs *% rhs, 0 },
@@ -397,9 +408,24 @@ test "binary operations match native unsigned results and traps before widening"
                         .bit_or => .{ lhs | rhs, 0 },
                         .xor => .{ lhs ^ rhs, 0 },
                     };
-                    const actual = f.execute(&.{lhs}, &.{.{ .arguments = &.{}, .result = rhs }}, &scratch);
                     if (expected[1] != 0) try testing.expectError(error.Overflow, actual) else try testing.expectEqual(expected[0], try actual);
                 }
+            }
+        }
+    }
+}
+
+test "unsigned quotient and bounded remainder reconstruct the dividend" {
+    for (widths, limits) |width, max| {
+        const stride = max / 255;
+        for (0..256) |i| {
+            const dividend = @as(u32, @intCast(i)) * stride;
+            for (1..256) |j| {
+                const divisor = @as(u32, @intCast(j)) * stride;
+                const quotient = try Op.div.eval(width, dividend, divisor);
+                const remainder = try Op.mod.eval(width, dividend, divisor);
+                try testing.expect(remainder < divisor);
+                try testing.expectEqual(dividend, @as(u64, quotient) * divisor + remainder);
             }
         }
     }

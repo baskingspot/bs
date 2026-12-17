@@ -11,7 +11,7 @@ pub const Code = struct {
 
 // Calls, arithmetic and widening replace EAX. Constants can be rematerialized
 // and incoming parameters stay in their registers until the first call,
-// except EDX and ECX which multiplication and comparisons can overwrite.
+// except EDX and ECX which arithmetic and comparisons can overwrite.
 const Frame = struct {
     values: []const ir.Value,
     slots: []i32,
@@ -50,7 +50,7 @@ const Frame = struct {
                         f.calls += 1;
                     },
                     .binary => |b| {
-                        if (b.op == .mul or b.op == .mul_wrap) {
+                        if (b.op == .mul or b.op == .mul_wrap or b.op == .div or b.op == .mod) {
                             try f.use(b.lhs, false);
                             try f.reserve(b.rhs);
                         } else if (f.values[b.rhs].kind == .constant) {
@@ -139,7 +139,23 @@ const Emitter = struct {
     fn binary(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
         const add = op == .add or op == .add_wrap;
         const operand = e.frame.values[rhs].kind;
-        if (op == .mul or op == .mul_wrap) {
+        if (op == .div or op == .mod) {
+            try e.load(lhs);
+            try e.put(.{ .load_ecx_rbp = e.frame.slots[rhs] });
+            // DIV reads all of EDX:EAX and ECX, even for a narrow Zig value.
+            if (width != .dword) {
+                try e.put(if (width == .byte) .movzx_eax_al else .movzx_eax_ax);
+                try e.put(if (width == .byte) .movzx_ecx_cl else .movzx_ecx_cx);
+            }
+            if (operand != .constant) {
+                try e.put(.test_ecx_ecx);
+                try e.put(.{ .jnz_rel8 = 2 });
+                try e.put(.ud2);
+            }
+            try e.put(.xor_edx_edx);
+            try e.put(.div_ecx);
+            if (op == .mod) try e.put(.mov_eax_edx);
+        } else if (op == .mul or op == .mul_wrap) {
             try e.load(lhs);
             try e.put(.{ .load_ecx_rbp = e.frame.slots[rhs] });
             try e.put(switch (width) {
@@ -179,7 +195,7 @@ const Emitter = struct {
                 try e.put(.{ .jnc_rel8 = 2 });
                 try e.put(.ud2);
             },
-            .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
+            .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         if ((op == .sub or op == .sub_wrap) and operand != .constant) try e.put(.mov_eax_ecx);
     }

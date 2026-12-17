@@ -318,7 +318,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
             const mask = (@as(u64, 1) << @intCast(@backingInt(width))) - 1;
             return s.binary(.xor, width, operand, .{ .literal = mask });
         },
-        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .bit_and, .bit_or, .xor => {
+        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .bit_and, .bit_or, .xor, .div, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1);
             const rhs = try s.expression(bin.rhs, depth + 1);
@@ -332,14 +332,31 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
                 .bit_and => .bit_and,
                 .bit_or => .bit_or,
                 .xor => .xor,
+                .div, .div_floor, .div_trunc => .div,
+                .mod_rem, .mod, .rem => .mod,
                 else => unreachable,
             };
+            if (op == .div or op == .mod) {
+                const zero = switch (rhs) {
+                    .literal => |n| n == 0,
+                    .value => |v| switch (s.values.items[v].kind) {
+                        .constant => |n| n == 0,
+                        else => false,
+                    },
+                };
+                if (zero) {
+                    s.reason = .division_by_zero;
+                    return error.DivisionByZero;
+                }
+            }
             const width = s.commonWidth(lhs, rhs) orelse {
                 // Two comptime integers have no width at which to wrap.
                 const n = switch (op) {
                     .add, .add_wrap => try std.math.add(u64, lhs.literal, rhs.literal),
                     .sub, .sub_wrap => try std.math.sub(u64, lhs.literal, rhs.literal),
                     .mul, .mul_wrap => try std.math.mul(u64, lhs.literal, rhs.literal),
+                    .div => lhs.literal / rhs.literal,
+                    .mod => lhs.literal % rhs.literal,
                     .bit_and => lhs.literal & rhs.literal,
                     .bit_or => lhs.literal | rhs.literal,
                     .xor => lhs.literal ^ rhs.literal,

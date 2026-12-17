@@ -137,6 +137,28 @@ test "multiplication checks or wraps at operand width before widening" {
     try testing.expectEqual(1, s.committed.?.units.count());
 }
 
+test "division clears high product bits and checks zero at the first known stage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn ratio(x: u8, y: u8) u8 {
+        \\    const a = x *% 3;
+        \\    const b = y *% 3;
+        \\    return a / b + a % b;
+        \\}
+    ;
+    // 300 and 261 become 44 and 5. The quotient is 8 and the remainder is 4.
+    const image = try s.compile(prefix ++ "export fn start() u8 { return ratio(100, 87); }", "start");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 12 });
+    const trap = try s.compile(prefix ++ "export fn start() u8 { return ratio(100, 0); }", "start");
+    defer gpa.free(trap);
+    if (native) try execute(trap, .{ .signal = .ILL });
+    try testing.expectError(error.DivisionByZero, s.compile("export fn start() u8 { return 10 % 0; }", "start"));
+    try testing.expectError(error.DivisionByZero, s.compile("fn f(x: u8) u8 { return x / (@as(u8, 1) - 1); } export fn start() u8 { return f(3); }", "start"));
+    try testing.expectEqual(.division_by_zero, s.diagnostic.?.reason);
+}
+
 test "bitwise masks preserve narrow results through widening" {
     var s = Session.init(gpa);
     defer s.deinit();
