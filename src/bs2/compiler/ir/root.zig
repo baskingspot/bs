@@ -16,7 +16,31 @@ pub const Width = enum(u8) {
     }
 };
 
-pub const Op = enum { add, sub };
+pub const Op = enum {
+    add,
+    sub,
+    mul,
+    add_wrap,
+    sub_wrap,
+    mul_wrap,
+
+    pub fn eval(op: Op, width: Width, left: u32, right: u32) error{Overflow}!u32 {
+        // Preserve both the full u32 product and negative differences.
+        const lhs: i128 = left;
+        const rhs: i128 = right;
+        const result = switch (op) {
+            .add, .add_wrap => lhs + rhs,
+            .sub, .sub_wrap => lhs - rhs,
+            .mul, .mul_wrap => lhs * rhs,
+        };
+        const mask = (@as(i128, 1) << @intCast(@backingInt(width))) - 1;
+        switch (op) {
+            .add, .sub, .mul => if (result < 0 or result > mask) return error.Overflow,
+            .add_wrap, .sub_wrap, .mul_wrap => {},
+        }
+        return @intCast(result & mask);
+    }
+};
 pub const Ref = u32;
 
 /// A definition's index in Function.values is its Ref. All uses point back.
@@ -143,7 +167,7 @@ pub const Function = struct {
             const block = f.blocks[index];
             for (f.start(index)..block.end) |i| {
                 const v = f.values[i];
-                const value: i64 = switch (v.kind) {
+                const value: u32 = switch (v.kind) {
                     .parameter => parameter orelse return error.MissingParameter,
                     .constant => |n| n,
                     .call => |arg| blk: {
@@ -153,18 +177,11 @@ pub const Function = struct {
                         remaining = remaining[1..];
                         break :blk result;
                     },
-                    .binary => |b| blk: {
-                        const lhs: i64 = scratch[b.lhs];
-                        const rhs: i64 = scratch[b.rhs];
-                        break :blk switch (b.op) {
-                            .add => lhs + rhs,
-                            .sub => lhs - rhs,
-                        };
-                    },
+                    .binary => |b| try b.op.eval(v.width, scratch[b.lhs], scratch[b.rhs]),
                     .widen => |ref| scratch[ref],
                 };
-                if (!v.width.integer().fits(value)) return if (v.kind == .binary) error.Overflow else error.OutOfRange;
-                scratch[i] = @intCast(value);
+                if (!v.width.integer().fits(value)) return error.OutOfRange;
+                scratch[i] = value;
             }
             switch (block.exit) {
                 .ret => |ref| {
@@ -333,11 +350,12 @@ test "constants, widening, both binary operands and return obey unsigned interva
     }
 }
 
-test "arithmetic traps at its own width before widening, like native unsigned operations" {
+test "arithmetic traps or wraps at its own width before widening, like native unsigned operations" {
     inline for (.{ u8, u16, u32 }, widths) |T, width| {
         const max = std.math.maxInt(T);
-        const inputs = [_]T{ 0, 1, 2, max / 2, max / 2 + 1, max - 1, max };
-        for ([_]Op{ .add, .sub }) |op| {
+        const half = 1 << (@bitSizeOf(T) / 2);
+        const inputs = [_]T{ 0, 1, 2, half - 1, half, half + 1, max / 2, max / 2 + 1, max - 1, max };
+        for (std.enums.values(Op)) |op| {
             const values = [_]Value{
                 .{ .width = width, .kind = .parameter },
                 .{ .width = width, .kind = .{ .call = null } },
@@ -349,7 +367,14 @@ test "arithmetic traps at its own width before widening, like native unsigned op
             var scratch: [4]u32 = undefined;
             for (inputs) |lhs| {
                 for (inputs) |rhs| {
-                    const expected = if (op == .add) @addWithOverflow(lhs, rhs) else @subWithOverflow(lhs, rhs);
+                    const expected: struct { T, u1 } = switch (op) {
+                        .add => @addWithOverflow(lhs, rhs),
+                        .sub => @subWithOverflow(lhs, rhs),
+                        .mul => @mulWithOverflow(lhs, rhs),
+                        .add_wrap => .{ lhs +% rhs, 0 },
+                        .sub_wrap => .{ lhs -% rhs, 0 },
+                        .mul_wrap => .{ lhs *% rhs, 0 },
+                    };
                     const actual = f.execute(lhs, &.{.{ .argument = null, .result = rhs }}, &scratch);
                     if (expected[1] != 0) try testing.expectError(error.Overflow, actual) else try testing.expectEqual(expected[0], try actual);
                 }

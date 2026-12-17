@@ -113,6 +113,47 @@ test "Debug byte addition traps on overflow only" {
     try execute(overflow, .{ .signal = .ILL });
 }
 
+test "multiplication checks or wraps at operand width before widening" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn triple(x: u8) u16 { return x ";
+    const suffix = " 3; } export fn start() u8 { return if (triple(100) == 44) 42 else 0; }";
+    const wrapped = try s.compile(prefix ++ "*%" ++ suffix, "start");
+    defer gpa.free(wrapped);
+    const checked = try s.compile(prefix ++ "*" ++ suffix, "start");
+    defer gpa.free(checked);
+    try testing.expectEqual(1, s.committed.?.reused);
+    if (native) {
+        try execute(wrapped, .{ .exited = 42 });
+        try execute(checked, .{ .signal = .ILL });
+    }
+    try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return 16 *% 16; }", "start"));
+    try testing.expectError(error.Overflow, s.compile("export fn start() u8 { return @as(u8, 255) + 1; }", "start"));
+    const folded = try s.compile(
+        \\fn unused() u8 { return 256; }
+        \\export fn start() u8 { return if (@as(u8, 16) *% 16 == 0) @as(u16, 42) else unused(); }
+    , "start");
+    defer gpa.free(folded);
+    try testing.expectEqual(1, s.committed.?.units.count());
+}
+
+test "a typed local coerces once before arithmetic" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn byte() u8 { return 255; }
+        \\export fn start() u8 {
+        \\    const wide: u16 = byte();
+        \\    const narrow: u8 = 255;
+        \\    if (wide + 1 != 256) return 1;
+        \\    return narrow +% 43;
+        \\}
+    , "start");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.OutOfRange, s.compile("export fn start() u16 { const x: u8 = 256; return x; }", "start"));
+}
+
 test "failed or cancelled revisions cannot publish, and signatures are dependencies" {
     const root = "export fn start() u8 { return other(); }";
     const base = root ++ "fn other() u8 { return 5; }";

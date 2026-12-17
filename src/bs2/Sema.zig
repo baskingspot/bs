@@ -108,7 +108,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         }
         if (p.tree.nodeTag(stmt) != .simple_var_decl) return unsupported;
         const local = p.tree.simpleVarDecl(stmt);
-        if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const or local.ast.type_node != .none or local.comptime_token != null) return unsupported;
+        if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const or local.comptime_token != null) return unsupported;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(local.ast.init_node.unwrap().?))).?;
         const ref = p.data(inst).str_op.operand;
         const initializer = try s.expression(ref, 0);
@@ -211,6 +211,9 @@ fn branch(s: *Sema, condition: Inst.Ref) !union(enum) { known: bool, runtime: ir
     const width = s.commonWidth(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
     const left = try s.coerce(lhs, width);
     const right = try s.coerce(rhs, width);
+    const l = s.values.items[left].kind;
+    const r = s.values.items[right].kind;
+    if (l == .constant and r == .constant) return .{ .known = std.math.compare(l.constant, op, r.constant) };
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     const first = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
     try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .branch = .{ .op = op, .lhs = left, .rhs = right, .yes = first, .no = undefined } } });
@@ -235,6 +238,8 @@ fn coerce(s: *Sema, operand: Operand, to: ir.Width) !ir.Ref {
         .value => |ref| {
             const from = s.values.items[ref].width;
             if (from == to) return ref;
+            const kind = s.values.items[ref].kind;
+            if (kind == .constant) return s.coerce(.{ .literal = kind.constant }, to);
             if (!from.integer().canCoerceTo(to.integer())) {
                 s.reason = .{ .narrowing = .{ .from = @backingInt(from), .to = @backingInt(to) } };
                 return error.NarrowingReturn;
@@ -278,17 +283,39 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
             } else null;
             return .{ .value = try s.add(.{ .width = sig.result, .kind = .{ .call = argument } }) };
         },
-        .add, .sub => {
+        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1);
             const rhs = try s.expression(bin.rhs, depth + 1);
-            const op: ir.Op = if (p.tag(i) == .add) .add else .sub;
+            const op: ir.Op = switch (p.tag(i)) {
+                .add => .add,
+                .sub => .sub,
+                .mul => .mul,
+                .addwrap => .add_wrap,
+                .subwrap => .sub_wrap,
+                .mulwrap => .mul_wrap,
+                else => unreachable,
+            };
             const width = s.commonWidth(lhs, rhs) orelse {
-                const n = if (op == .add) try std.math.add(u64, lhs.literal, rhs.literal) else try std.math.sub(u64, lhs.literal, rhs.literal);
+                // Two comptime integers have no width at which to wrap.
+                const n = switch (op) {
+                    .add, .add_wrap => try std.math.add(u64, lhs.literal, rhs.literal),
+                    .sub, .sub_wrap => try std.math.sub(u64, lhs.literal, rhs.literal),
+                    .mul, .mul_wrap => try std.math.mul(u64, lhs.literal, rhs.literal),
+                };
                 return .{ .literal = n };
             };
             const l = try s.coerce(lhs, width);
             const r = try s.coerce(rhs, width);
+            const left = s.values.items[l].kind;
+            const right = s.values.items[r].kind;
+            if (left == .constant and right == .constant) {
+                const n = op.eval(width, left.constant, right.constant) catch |err| {
+                    s.reason = .{ .overflow = @backingInt(width) };
+                    return err;
+                };
+                return .{ .value = try s.add(.{ .width = width, .kind = .{ .constant = n } }) };
+            }
             return .{ .value = try s.add(.{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = l, .rhs = r } } }) };
         },
         .field_ptr_load => {

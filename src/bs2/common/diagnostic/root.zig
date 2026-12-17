@@ -6,6 +6,7 @@ const Location = @import("source").Location;
 
 pub const Reason = union(enum) {
     out_of_range: struct { value: u64, bits: u8 },
+    overflow: u8,
     narrowing: struct { from: u8, to: u8 },
     argument_count: bool,
     syntax,
@@ -31,6 +32,7 @@ pub const Diagnostic = struct {
         try w.print(":{d}:{d}: error: ", .{ d.location.line, d.location.column });
         switch (d.reason) {
             .out_of_range => |r| try w.print("value {d} does not fit in u{d}\n", .{ r.value, r.bits }),
+            .overflow => |bits| try w.print("overflow of integer type 'u{d}'\n", .{bits}),
             .narrowing => |r| try w.print("u{d} cannot represent all values of u{d}\n", .{ r.to, r.from }),
             .argument_count => |required| try w.writeAll(if (required) "expected 1 argument, found 0\n" else "expected 0 arguments, found 1\n"),
             .syntax => try w.writeAll("syntax error\n"),

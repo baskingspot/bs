@@ -15,7 +15,9 @@ fn increment(x: u8) u8 { return x + 1; }
 test "increment" { if (increment(41) != 42) return error.Wrong; }
 ```
 
-Test requests select roots before semantic analysis and use the same work queue, code generator and linker as executable builds. Tests can bind inferred constants, check several comparisons in order and return errors. `error.SkipZigTest` skips the test. General error unions, nested tests and `std.testing` are still out of scope for this slice. A selected unsupported body fails compilation.
+Test requests select roots before semantic analysis and use the same work queue, code generator and linker as executable builds. Tests can bind inferred or explicitly typed constants, check several comparisons in order and return errors. `error.SkipZigTest` skips the test. General error unions, nested tests and `std.testing` are still out of scope for this slice. A selected unsupported body fails compilation.
+
+Unsigned `+`, `-` and `*` diagnose constant overflow and trap at runtime. Their wrapping forms use the operand width before return coercion. For instance, `@as(u8, 16) *% 16` yields zero even in a `u16` return. Two untyped literals have no wrapping width. Sema and the IR interpreter share the typed evaluator. Tests compare it against Zig's native overflow builtins and wrapping operators on 1,800 input pairs and operations across `u8`, `u16` and `u32`.
 
 The driver runs one image. Its startup calls each test and writes a status byte to stdout. Only the driver formats the report. Missing, extra or unknown statuses fail the run. This reserves stdout until we support test code that performs I/O. In nine Debug invocations on the Linux orb, a generated file with 1,024 named tests like the one above took a median 65 ms from process launch through reporting. This measures a single shared function and simple comparisons, not std coverage.
 

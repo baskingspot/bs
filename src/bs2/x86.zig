@@ -49,7 +49,10 @@ const Frame = struct {
                         f.calls += 1;
                     },
                     .binary => |b| {
-                        if (f.values[b.rhs].kind == .constant) {
+                        if (b.op == .mul or b.op == .mul_wrap) {
+                            try f.use(b.lhs, false);
+                            try f.reserve(b.rhs);
+                        } else if (f.values[b.rhs].kind == .constant) {
                             try f.use(b.lhs, false);
                         } else {
                             // Register subtraction computes ECX - EAX.
@@ -133,9 +136,17 @@ const Emitter = struct {
     }
 
     fn binary(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
-        const add = op == .add;
+        const add = op == .add or op == .add_wrap;
         const operand = e.frame.values[rhs].kind;
-        if (operand == .constant) {
+        if (op == .mul or op == .mul_wrap) {
+            try e.load(lhs);
+            try e.put(.{ .load_ecx_rbp = e.frame.slots[rhs] });
+            try e.put(switch (width) {
+                .byte => .mul_cl,
+                .word => .mul_cx,
+                .dword => .mul_ecx,
+            });
+        } else if (operand == .constant) {
             try e.load(lhs);
             const n = operand.constant;
             try e.put(switch (width) {
@@ -152,9 +163,14 @@ const Emitter = struct {
                 .dword => if (add) .add_eax_ecx else .sub_ecx_eax,
             });
         }
-        try e.put(.{ .jnc_rel8 = 2 });
-        try e.put(.ud2);
-        if (!add and operand != .constant) try e.put(.mov_eax_ecx);
+        switch (op) {
+            .add, .sub, .mul => {
+                try e.put(.{ .jnc_rel8 = 2 });
+                try e.put(.ud2);
+            },
+            .add_wrap, .sub_wrap, .mul_wrap => {},
+        }
+        if ((op == .sub or op == .sub_wrap) and operand != .constant) try e.put(.mov_eax_ecx);
     }
 };
 
