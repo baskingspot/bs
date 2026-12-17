@@ -14,7 +14,7 @@ pub const usage =
     \\Usage: bs2 build-exe <root.zig> [options] [-femit-bin=<path>]
     \\       bs2 build [steps] [options] [-- args...]
     \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-femit-bin=<path>]
-    \\       bs2 build-exe <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
+    \\       bs2 (build-exe | build-obj) <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
     \\       bs2 run <root.zig> [options]
     \\       bs2 translate-c <header.h> [-I dir] [-isystem dir] [-D name[=value]] [-target <triple>] [-O Debug]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
@@ -44,7 +44,7 @@ pub const Command = union(enum) {
 
     pub fn listener(command: Command) ?Listen {
         return switch (command) {
-            .build_exe => |b| b.listen,
+            .build_exe, .build_obj => |b| b.listen,
             .@"test" => |t| t.listen,
             else => null,
         };
@@ -185,6 +185,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var target: ?[]const u8 = null;
     var debug = false;
     var listen = false;
+    var include_dir = false;
     var graph: Graph = .empty;
     var deps: import_path.Deps = .empty;
     // Maker supplies all five. Only --zig-lib-dir also applies outside listen mode.
@@ -221,9 +222,13 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
                 root = arg;
             }
         } else if (std.mem.eql(u8, arg, "--listen=-")) {
-            if (run or object) return error.UnsupportedOption;
+            if (run) return error.UnsupportedOption;
             if (listen) return error.DuplicateOption;
             listen = true;
+        } else if (std.mem.eql(u8, arg, "-I")) {
+            i += 1;
+            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
+            include_dir = true;
         } else if (std.meta.stringToEnum(MakerOption, arg)) |key| {
             if (maker.contains(key)) return error.DuplicateOption;
             i += 1;
@@ -296,13 +301,22 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     const zig_lib_dir = maker.fetchRemove(.@"--zig-lib-dir");
     if (deps.count() != 0) return error.MissingModule;
     try graph.validate(arena);
+    // Module.addObject also adds the object's header directory. It has no
+    // effect on a Zig-only link, but ignoring it for C could pick a wrong header.
+    if (include_dir and (!listen or objects.items.len == 0 or c_sources.items.len != 0)) {
+        invalid_arg.* = "-I";
+        return error.UnsupportedOption;
+    }
     if (!listen and maker.count() != 0) return error.UnsupportedOption;
     if (listen and (output != null or emit == .path)) return error.ListenWithExplicitOutput;
     const default_name = if (!is_test) Io.Dir.path.stem(file) else if (graph.modules.count() != 0) graph.modules.keys()[0] else "test";
     const name = maker.get(.@"--name") orelse default_name;
     if (listen and (name.len == 0 or std.mem.findAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))) return error.InvalidOutput;
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
-    const listener: ?Listen = if (listen) .{ .name = name, .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache" } else null;
+    const listener: ?Listen = if (listen) .{
+        .name = if (object) try arena.print("{s}.o", .{name}) else name,
+        .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache",
+    } else null;
     if (is_test) return .{ .@"test" = .{
         .root = file,
         .graph = graph,
@@ -359,15 +373,24 @@ test "only executables accept C, object and archive paths, in input order" {
     try testing.expectEqualStrings("x.a", (try parse(a, &.{ "run", "root.zig", "x.a" })).run.archives[0]);
     for ([_][]const u8{ "test", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "x.o" }));
     try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.o" }));
+    const linked = (try parse(a, &.{ "build-exe", "lib.o", "-I", "generated headers", "root.zig", "--listen=-" })).build_exe;
+    try testing.expectEqualStrings("lib.o", linked.objects[0]);
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "lib.o", "-I", "headers", "root.zig", "a.c", "--listen=-" }));
 }
 
-test "build-obj accepts a destination but no executable entry or listener" {
+test "build-obj accepts a direct destination or a Maker listener but no entry" {
     const a = testing.allocator;
     const b = (try parse(a, &.{ "build-obj", "-O", "Debug", "src/math.zig", "-femit-bin=lib.o" })).build_obj;
     try testing.expectEqualStrings("lib.o", b.output.?);
-    for ([_][]const u8{ "-fentry=start", "--listen=-" }) |arg| {
-        try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-obj", "math.zig", arg }));
-    }
+    try testing.expect(b.listen == null);
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-obj", "math.zig", "-fentry=start" }));
+    try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "build-obj", "math.zig", "--listen=-", "-femit-bin=lib.o" }));
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const cmd = try parse(arena.allocator(), &.{ "build-obj", "-Odebug", "-Mroot=src/math.zig", "--name", "lib", "--cache-dir", "cache", "--listen=-" });
+    try testing.expect(cmd == .build_obj);
+    try testing.expectEqualDeep(Listen{ .name = "lib.o", .cache_dir = "cache" }, cmd.listener().?);
 }
 
 test "Zig source commands retain --zig-lib-dir without enabling Maker options" {

@@ -149,7 +149,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     if (std.mem.endsWith(u8, path, ".zig")) return error.InvalidOutput;
     if (command == .build_exe and command.build_exe.c_sources.len != 0 and
         (std.mem.endsWith(u8, path, ".c") or std.mem.endsWith(u8, path, ".h"))) return error.InvalidOutput;
-    try publish(io, path, image, if (output == null) .temporary else if (command == .build_obj) .object else .explicit);
+    try publish(io, path, image, if (output == null) .temporary else .explicit, command == .build_obj);
     defer if (output == null) cwd.deleteFile(io, path) catch |err| std.log.warn("cannot remove {s}: {t}", .{ path, err });
     if (!run) return 0;
     if (command == .@"test") {
@@ -177,11 +177,11 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     };
 }
 
-fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, object, cache }) !void {
+fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, cache }, object: bool) !void {
     var file = try Dir.cwd().createFileAtomic(io, path, .{
-        .permissions = if (mode == .object) .default_file else .executable_file,
+        .permissions = if (object) .default_file else .executable_file,
         .replace = mode != .temporary,
-        .make_path = mode == .temporary or mode == .cache,
+        .make_path = mode != .explicit,
     });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, image);
@@ -323,7 +323,7 @@ const Revision = struct {
         var digest: std.Build.Cache.BinDigest = undefined;
         std.crypto.hash.Blake3.hash(image, &digest, .{});
         const output = try r.arena.print("{s}/o/{x}/{s}", .{ opts.cache_dir, &digest, opts.name });
-        try publish(process.io, output, image, .cache);
+        try publish(process.io, output, image, .cache, command == .build_obj);
         return digest;
     }
 
@@ -360,7 +360,7 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
     var buf: [4096]u8 = undefined;
     const stdout = Io.File.stdout();
     try stdout.writeStreamingAll(io, try wire.handshake(.{ .flags = .{
-        .output_mode = .Exe,
+        .output_mode = if (command == .build_obj) .Obj else .Exe,
         .link_mode = .static,
         .link_libc = false,
         .link_libcpp = false,

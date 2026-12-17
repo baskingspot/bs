@@ -248,6 +248,8 @@ pub fn build(b: *std.Build) void {
         bs2_step.dependOn(&smoke.step);
 
         const project = b.addWriteFiles();
+        _ = project.add("offset.zig", "export fn offset() u8 { return 3; }");
+        _ = project.add("caller.zig", "extern fn offset() u8; export fn main() u8 { return 40 + offset(); }");
         _ = project.add("lib/app.zig", "pub fn answer() u8 { return @import(\"leaf.zig\").value(); } test { @compileError(\"dependency test\"); }");
         _ = project.add("lib/leaf.zig", "pub fn value() u8 { return 42; }");
         _ = project.add("app.zig",
@@ -265,7 +267,13 @@ pub fn build(b: *std.Build) void {
             \\    const exe = b.addExecutable(.{ .name = "configurer", .root_module = root });
             \\    const run = b.addRunArtifact(exe);
             \\    run.expectExitCode(42);
-            \\    const check = b.step("check", "Run both artifacts");
+            \\    const obj = b.addObject(.{ .name = "delta", .root_module = b.createModule(.{ .root_source_file = b.path("offset.zig"), .target = b.graph.host, .optimize = .debug }) });
+            \\    const caller = b.createModule(.{ .root_source_file = b.path("caller.zig"), .target = b.graph.host, .optimize = .debug });
+            \\    caller.addObject(obj);
+            \\    const linked = b.addRunArtifact(b.addExecutable(.{ .name = "linked", .root_module = caller }));
+            \\    linked.expectExitCode(43);
+            \\    const check = b.step("check", "Run all artifacts");
+            \\    check.dependOn(&linked.step);
             \\    check.dependOn(&run.step);
             \\    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = root })).step);
             \\}
