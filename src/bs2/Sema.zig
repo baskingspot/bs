@@ -1065,6 +1065,18 @@ fn castType(s: *const Sema, ref: Inst.Ref, arg_type: ?Int) !Int {
     if (s.file.program.countType(ref)) |ty| return ty;
     if (ref.toIndex()) |dest| switch (s.file.program.tag(dest)) {
         .call, .field_call, .typeof_log2_int_type => return arg_type orelse error.UnsupportedExpression,
+        .elem_type => {
+            // A store supplies the element type of @TypeOf(&variable), even
+            // for the initializer before the variable has a current value.
+            const p = &s.file.program;
+            const ptr_ty = p.data(dest).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(ptr_ty) != .typeof) return error.UnsupportedExpression;
+            const ptr = p.data(ptr_ty).un_node.operand;
+            if (s.variables.get(ptr)) |value| return value.ty;
+            const alloc = ptr.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(alloc) != .alloc_mut) return error.UnsupportedExpression;
+            return Program.intType(p.data(alloc).un_node.operand);
+        },
         .extended => {
             const ext = s.file.program.data(dest).extended;
             if (ext.opcode != .inplace_arith_result_ty) return error.UnsupportedExpression;
@@ -1234,6 +1246,81 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     return .typed(f.ty, try s.add(.{ .width = f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }));
 }
 
+const Bounds = struct {
+    lo: i128,
+    hi: i128,
+
+    fn of(s: *const Sema, operand: Operand) Bounds {
+        if (s.knownInt(operand)) |n| return .{ .lo = n, .hi = n };
+        const ty = operand.value.ty;
+        const signed = ty.signedness() == .signed;
+        const limit = @as(i128, 1) << @intCast(ty.bits() - @intFromBool(signed));
+        return .{ .lo = if (signed) -limit else 0, .hi = limit - 1 };
+    }
+
+    fn resultType(b: Bounds) !Int {
+        const signed = b.lo < 0;
+        const payload: u128 = @intCast(@max(if (signed) ~b.lo else 0, b.hi));
+        const bits = 128 - @clz(payload) + @intFromBool(signed);
+        // Only unsigned sub-byte types have a distinct logical width in bs2.
+        switch (bits) {
+            0...7 => if (signed) return error.UnsupportedExpression,
+            8, 16, 32, 64 => {},
+            else => return error.UnsupportedExpression,
+        }
+        return Int.init(if (signed) .signed else .unsigned, bits);
+    }
+
+    fn comparisonType(b: Bounds) !Int {
+        for ([_]ir.Width{ .byte, .word, .dword, .qword }) |width| {
+            const ty = if (b.lo < 0) width.signedInteger() else width.integer();
+            if (ty.fits(b.lo) and ty.fits(b.hi)) return ty;
+        }
+        return error.UnsupportedExpression;
+    }
+};
+
+fn minMax(s: *Sema, refs: []const Inst.Ref, depth: u32, minimum: bool) !Operand {
+    // Evaluate once, in order, before branching. A later operand may change
+    // both the comparison width and whether the final type is representable.
+    const args = try s.arena.alloc(Operand, refs.len);
+    args[0] = try s.expression(refs[0], depth + 1, null);
+    var untyped = args[0] == .literal;
+    var inputs: Bounds = .of(s, args[0]);
+    var result = inputs;
+    for (refs[1..], args[1..]) |ref, *arg| {
+        arg.* = try s.expression(ref, depth + 1, null);
+        if (arg.* == .value) untyped = false;
+        const b: Bounds = .of(s, arg.*);
+        inputs.lo = @min(inputs.lo, b.lo);
+        inputs.hi = @max(inputs.hi, b.hi);
+        result.lo = if (minimum) @min(result.lo, b.lo) else @max(result.lo, b.lo);
+        result.hi = if (minimum) @min(result.hi, b.hi) else @max(result.hi, b.hi);
+    }
+    if (untyped) return .{ .literal = result.lo };
+    const to = try result.resultType();
+    if (to == Program.zero_bit) return Operand.typed(to, try s.add(try s.constant(0, to)));
+    const ty = try inputs.comparisonType();
+    const width = Program.storageWidth(ty);
+    var best = try s.coerce(args[0], ty);
+    for (args[1..]) |arg| {
+        const next = try s.coerce(arg, ty);
+        switch (try s.compare(if (minimum) .lt else .gt, best, next, ty)) {
+            .known => |keep| if (!keep) {
+                best = next;
+            },
+            .runtime => |split| {
+                const yes = try s.endArm(best);
+                try s.beginElse(split);
+                const no = try s.endArm(next);
+                best = try s.merge(split, yes, no, width);
+            },
+        }
+    }
+    if (width == Program.storageWidth(to)) return Operand.typed(to, best);
+    return Operand.typed(to, try s.intCast(Operand.typed(ty, best), to, true));
+}
+
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (s.locals.get(ref)) |local| return if (local == .integer) local.integer else error.UnsupportedExpression;
@@ -1265,6 +1352,16 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const local = if (p.tag(i) == .elem_ptr_load) try s.lowerSubscript(i, depth) else try s.lowerCall(i, depth);
             return if (local == .integer) local.integer else error.UnsupportedExpression;
         },
+        .min, .max => |tag| {
+            const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
+            return s.minMax(&.{ bin.lhs, bin.rhs }, depth, tag == .min);
+        },
+        .extended => {
+            const ext = d.extended;
+            if (ext.opcode != .min_multi and ext.opcode != .max_multi) return error.UnsupportedExpression;
+            const extra = p.zir.extraData(Inst.NodeMultiOp, ext.operand);
+            return s.minMax(p.zir.refSlice(extra.end, ext.small), depth, ext.opcode == .min_multi);
+        },
         .shl, .shr => |tag| {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1, null);
@@ -1282,6 +1379,23 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .constant = n } }));
             }
             return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = op, .operand = lhs.value.ref, .count = count } } }));
+        },
+        .abs => {
+            const operand = try s.expression(d.un_node.operand, depth + 1, null);
+            if (operand == .literal) return .{ .literal = std.math.cast(i128, @abs(operand.literal)) orelse return error.Overflow };
+            const from = operand.value.ty;
+            if (from.signedness() == .unsigned) return operand;
+            const width = Program.storageWidth(from);
+            const to = width.integer();
+            if (s.knownInt(operand)) |n| return Operand.typed(to, try s.add(try s.constant(@intCast(@abs(n)), to)));
+
+            // The sign mask is zero or all ones. Complement and add one for
+            // negatives in unsigned bits, including the signed minimum.
+            const bits = operand.value.ref;
+            const count = try s.coerce(.{ .literal = from.bits() - 1 }, from.shiftCount());
+            const mask = Operand.typed(to, try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = .right_signed, .operand = bits, .count = count } } }));
+            const flipped = try s.binary(.xor, to, Operand.typed(to, bits), mask);
+            return s.binary(.sub_wrap, to, flipped, mask);
         },
         .negate, .negate_wrap => |tag| {
             const operand = try s.expression(d.un_node.operand, depth + 1, null);
@@ -1384,11 +1498,15 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             };
             return s.binary(op, ty, lhs, rhs);
         },
-        .int_cast, .truncate => {
+        .int_cast, .truncate, .bitcast => |tag| {
             const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const to = try s.castType(cast.lhs, arg_type);
             const value = try s.expression(cast.rhs, depth + 1, null);
-            return Operand.typed(to, try s.intCast(value, to, p.tag(i) == .int_cast));
+            if (tag == .bitcast) {
+                if (value == .literal or value.value.ty.bits() != to.bits()) return error.InvalidBitCast;
+                return Operand.typed(to, value.value.ref);
+            }
+            return Operand.typed(to, try s.intCast(value, to, tag == .int_cast));
         },
         .as_node, .as_shift_operand => {
             const cast = p.zir.extraData(Inst.As, d.pl_node.payload_index).data;

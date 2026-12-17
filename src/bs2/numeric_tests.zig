@@ -16,6 +16,92 @@ pub fn mapLeaf(job: Session.Job) ![]align(std.heap.page_size_min) u8 {
     return page;
 }
 
+test "signed bit interpretation and unsigned magnitude agree with Zig Debug" {
+    inline for (.{ u8, u16, u32, u64 }) |U| {
+        const T = @Int(.signed, @bitSizeOf(U));
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin(comptime std.fmt.comptimePrint(
+            \\export fn magnitude(bits: {0s}) {0s} {{
+            \\    const x: {1s} = @bitCast(bits);
+            \\    return @abs(x);
+            \\}}
+            \\export fn start() {0s} {{ return magnitude(0); }}
+        , .{ @typeName(U), @typeName(T) }), "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const page = try mapLeaf(job);
+        defer std.posix.munmap(page);
+        const run: *const fn (U) callconv(.c) U = @ptrCast(page.ptr);
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const sign = @as(U, 1) << (@bitSizeOf(U) - 1);
+        for (0..256) |i| {
+            const bits: U = @as(U, @intCast(i)) * (std.math.maxInt(U) / 255);
+            for ([_]U{ bits, sign +% bits }) |x| {
+                const expected = @abs(@as(T, @bitCast(x)));
+                try testing.expectEqual(expected, try job.input.execute(&.{x}, &.{}, scratch, 1));
+                try testing.expectEqual(expected, run(x));
+            }
+        }
+    }
+}
+
+test "bit casts and abs preserve known values, inferred destinations and checked effects" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn bits(x: i8) u8 { return @bitCast(x); }
+        \\export fn start() u8 {
+        \\    const a: u8 = @abs(@as(i16, -128));
+        \\    const b: i8 = @as(i16, @bitCast(@as(u16, 65535)));
+        \\    if (a != 128 or b != -1 or @abs(-42) != 42) return 1;
+        \\    if (@as(u64, @bitCast(@as(i64, -1))) != 18446744073709551615) return 2;
+        \\    return @abs(bits(@bitCast(a)));
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 128 });
+    const trap = try s.compile("fn f(x: u8) u0 { return @abs(@as(u0, @bitCast(@as(u0, @intCast(x))))); } export fn start() u8 { return f(1); }", "start");
+    defer testing.allocator.free(trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+}
+
+test "inferred bit casts and signed abs evaluate each operand once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn read(u8) u8;
+        \\export fn start() u8 {
+        \\    var x: i8 = @bitCast(read(1));
+        \\    const first = @abs(x);
+        \\    x = @bitCast(read(2));
+        \\    return first + @abs(x) + @abs(@as(i8, @bitCast(read(3))));
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    try testing.expectEqual(134, try f.execute(&.{}, &.{
+        .{ .arguments = &.{1}, .result = 128 },
+        .{ .arguments = &.{2}, .result = 5 },
+        .{ .arguments = &.{3}, .result = 255 },
+    }, scratch, 1));
+}
+
+test "integer bit casts require equal logical widths and abs returns unsigned" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "1", "@as(u0, 0)", "@as(u7, 1)", "@as(i16, 1)" }) |expr| {
+        try testing.expectError(error.InvalidBitCast, s.begin("export fn start() u8 { return @bitCast(" ++ expr ++ "); }", "start"));
+    }
+    inline for (.{ "@abs(true)", "@bitCast(false)" }) |expr| {
+        try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { return " ++ expr ++ "; }", "start"));
+    }
+    try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: i8) i8 { return @abs(x); } export fn start() i8 { return f(1); }", "start"));
+}
+
 test "signed operations agree with Zig on every byte pair and wider boundaries" {
     inline for (.{ i8, i16, i32, i64 }) |T| try checkSigned(T);
 }
