@@ -41,7 +41,7 @@ pub const Decoder = struct {
         return request;
     }
 
-    /// Signal transport EOF. Between requests this is a clean shutdown.
+    /// Check framing at transport EOF. Session decides whether shutdown was clean.
     pub fn finish(d: *Decoder) error{ Closed, TruncatedHeader }!void {
         if (d.closed) return error.Closed;
         d.closed = true;
@@ -110,10 +110,15 @@ pub const Session = struct {
         return writer.buffered();
     }
 
-    /// EOF is final even when the caller has yet to complete an update.
+    /// Only an explicit exit ends the session successfully. Zig reads another
+    /// complete header after every reply, even when no bytes are buffered.
     pub fn finish(s: *Session) !void {
-        try s.decoder.finish();
+        s.decoder.finish() catch |err| switch (err) {
+            error.Closed => return error.Closed,
+            error.TruncatedHeader => return error.EndOfStream,
+        };
         if (s.phase != .ready) return error.InvalidOrder;
+        return error.EndOfStream;
     }
 };
 
@@ -175,7 +180,7 @@ test "Maker can read a failed update without a stale digest or a second bundle" 
     var s: Session = .empty;
     var buf: [128]u8 = undefined;
     _ = try s.handshake(object, &buf);
-    var input: []const u8 = update;
+    var input: []const u8 = update ++ update;
     try testing.expectEqual(Request.update, try s.next(&input));
     const bytes = try s.respond(.{
         .file_system_inputs = "",
@@ -191,7 +196,18 @@ test "Maker can read a failed update without a stale digest or a second bundle" 
     try testing.expectEqualSlices(u32, errors.extra, decoded.extra);
     try testing.expectEqualStrings(errors.string_bytes, decoded.string_bytes);
     try testing.expectEqual(0, reader.bufferedLen());
-    try s.finish();
+
+    // A queued retry still gets its complete reply before the server sees EOF.
+    try testing.expectEqual(Request.update, try s.next(&input));
+    const recovered = try s.respond(.{
+        .file_system_inputs = "\x01a.zig",
+        .errors = .empty,
+        .artifact = .{ .digest = "0123456789abcdef".*, .cache_hit = false },
+    }, &buf);
+    try testing.expectEqualStrings("\x06\x00\x00\x00\x06\x00\x00\x00\x01a.zig" ++
+        "\x02\x00\x00\x00\x11\x00\x00\x00\x000123456789abcdef" ++
+        "\x01\x00\x00\x00\x08\x00\x00\x00" ++ exit, recovered);
+    try testing.expectError(error.EndOfStream, s.finish());
 }
 
 test "out-of-order calls leave the request intact; EOF is terminal at every cut" {
@@ -205,11 +221,8 @@ test "out-of-order calls leave the request intact; EOF is terminal at every cut"
         try testing.expectError(error.InvalidOrder, s.handshake(object, &buf));
         try testing.expectError(error.InvalidOrder, s.respond(.empty, &buf));
         _ = try s.next(&input);
-        switch (cut) {
-            0 => try s.finish(),
-            update.len => try testing.expectError(error.InvalidOrder, s.finish()),
-            else => try testing.expectError(error.TruncatedHeader, s.finish()),
-        }
+        // Zig 0.17.1 --listen=- requires an explicit exit, even between headers.
+        try testing.expectError(if (cut == update.len) error.InvalidOrder else error.EndOfStream, s.finish());
         try testing.expectError(error.Closed, s.finish());
         try testing.expectError(error.Closed, s.next(&input));
         try testing.expectError(error.Closed, s.respond(.empty, &buf));
