@@ -13,7 +13,7 @@ pub const Input = struct { name: []const u8, bytes: []const u8 };
 
 pub const Result = struct {
     atoms: []const atom.Atom,
-    /// Sections containing global definitions or local references for elf.linkWithData.
+    /// Sections with definitions, local references or pointer initializers.
     data: []const atom.Data,
     arena: std.heap.ArenaAllocator,
 
@@ -56,17 +56,17 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     var i: usize = 0;
     while (i < r.pending.items.len) : (i += 1) {
         const pending = r.pending.items[i];
-        const ref = pending.ref;
-        const sym = try r.require(ref.target);
-        if (ref.kind == .call) {
-            if (sym != .code) return error.WrongSymbolKind;
+        const sym = try r.require(pending.target.*);
+        if (sym == .code) {
+            if (pending.kind == .data) return error.WrongSymbolKind;
+            if (pending.delta != 0) return error.UnsupportedRelocation;
         } else {
-            if (sym != .data) return error.WrongSymbolKind;
+            if (pending.kind == .code) return error.WrongSymbolKind;
             const d = r.data.items[sym.data.index];
             const at = @as(i128, sym.data.offset) + pending.delta;
             if (at < 0 or at >= d.size() or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
-            ref.target = d.name;
-            ref.target_offset = @intCast(at);
+            pending.target.* = d.name;
+            pending.offset.* = @intCast(at);
         }
     }
     return .{ .atoms = r.atoms.items, .data = r.data.items, .arena = arena };
@@ -85,7 +85,12 @@ const Resolver = struct {
     archives: []const Input,
     current: ?archive.Reader = null,
     symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
-    pending: std.ArrayList(struct { ref: *atom.Rel32, delta: i64 }) = .empty,
+    pending: std.ArrayList(struct {
+        target: *[]const u8,
+        offset: *u32,
+        delta: i64,
+        kind: enum { code, data, either },
+    }) = .empty,
     atoms: std.ArrayList(atom.Atom) = .empty,
     data: std.ArrayList(atom.Data) = .empty,
 
@@ -146,7 +151,12 @@ const Resolver = struct {
                     ref.target = r.data.items[index].name;
                     ref.target_offset = @intCast(call.target_offset);
                 } else {
-                    try r.pending.append(r.gpa, .{ .ref = ref, .delta = call.target_offset });
+                    try r.pending.append(r.gpa, .{
+                        .target = &ref.target,
+                        .offset = &ref.target_offset,
+                        .delta = call.target_offset,
+                        .kind = if (ref.kind == .call) .code else .data,
+                    });
                 }
             }
             try r.atoms.append(r.out, .{
@@ -156,6 +166,37 @@ const Resolver = struct {
                 .file = Io.Dir.path.basename(input.name),
                 .line = 1,
             });
+        }
+        for (reader.sections) |s| {
+            const entries = try reader.dataRelas(s) orelse continue;
+            const index = try r.sectionIndex(&reader, &sections, @intCast(s.info));
+            if (r.data.items[index].pointers.len != 0) return error.UnsupportedRelocation;
+            const refs = try r.out.alloc(atom.Pointer, entries.len);
+            r.data.items[index].pointers = refs;
+            for (entries, refs) |rel, *ref| {
+                const sym = reader.symbols[rel.info.sym];
+                if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC) {
+                    const dest = try r.sectionIndex(&reader, &sections, sym.shndx);
+                    ref.* = .{
+                        .offset = rel.offset,
+                        .target = r.data.items[dest].name,
+                        .target_offset = @intCast(@as(i128, sym.value) + rel.addend),
+                    };
+                } else {
+                    ref.* = .{ .offset = rel.offset, .target = std.mem.sliceTo(reader.strings[sym.name..], 0) };
+                    try r.pending.append(r.gpa, .{
+                        .target = &ref.target,
+                        .offset = &ref.target_offset,
+                        .delta = rel.addend,
+                        .kind = switch (sym.info.type) {
+                            .FUNC => .code,
+                            .OBJECT => .data,
+                            .NOTYPE => .either,
+                            else => unreachable,
+                        },
+                    });
+                }
+            }
         }
     }
 
@@ -355,6 +396,100 @@ fn dataOnly() [608]u8 {
     b[160] = 4;
     b[168] = 4;
     return b;
+}
+
+fn pointers() [664]u8 {
+    var b = dataOnly() ++ @as([56]u8, @splat(0));
+    b[589] = 'p'; // global p, two pointer slots
+    b[160] = 0;
+    b[168] = 16;
+    b[552] = 16;
+    b[104] = 1; // undefined c (function), d (untyped data)
+    b[108] = 0x12;
+    b[128] = 3;
+    b[132] = 0x10;
+    b[488] = 48;
+    b[500] = 5;
+    b[176] = 0;
+    b[184] = 1;
+    b[188] = 1;
+    std.mem.writeInt(u64, b[480..488], 616, .little);
+    @memcpy(b[616..640], b[176..200]);
+    b[640] = 8;
+    b[648] = 1;
+    b[652] = 2;
+    std.mem.writeInt(i64, b[656..664], -3, .little);
+    return b;
+}
+
+fn checkPointers(gpa: Allocator) !void {
+    const p = pointers();
+    var d = dataOnly();
+    d[589] = 'd';
+    const lib = std.elf.ARMAG ++ std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ "d.o/", "608" }) ++ d ++
+        header("c.o/") ++ fixture('c', 'e', 'b') ++ "bad tail";
+    var load = externalLoad();
+    load[77] = 'p';
+    var result = try resolve(gpa, &.{}, &.{
+        .{ .name = "load.o", .bytes = &load }, .{ .name = "p.o", .bytes = &p },
+    }, &.{.{ .name = "lib.a", .bytes = lib }}, "b");
+    defer result.deinit();
+    try testing.expectEqual(4, result.atoms.len);
+    try testing.expectEqual(2, result.data.len);
+    try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
+        .{ .target = "c", .offset = 0 },
+        .{ .target = result.data[1].name, .offset = 8, .target_offset = 1 },
+    }), result.data[0].pointers);
+}
+
+test "pointer slots pull function and data providers from an archive" {
+    try testing.checkAllAllocationFailures(testing.allocator, checkPointers, .{});
+}
+
+test "section and local object pointers can refer back to their own storage" {
+    var b = pointers();
+    b[108] = 3; // SECTION + 15
+    b[110] = 5;
+    b[632] = 15;
+    b[132] = 1; // LOCAL OBJECT at 3, addend -3
+    b[134] = 5;
+    b[136] = 3;
+    const f = fixture('a', 'b', 'a');
+    var result = try resolve(testing.allocator, &.{}, &.{
+        .{ .name = "f.o", .bytes = &f }, .{ .name = "p.o", .bytes = &b },
+    }, &.{}, "b");
+    defer result.deinit();
+    try testing.expectEqual(1, result.data.len);
+    const d = result.data[0];
+    try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
+        .{ .target = d.name, .offset = 0, .target_offset = 15 },
+        .{ .target = d.name, .offset = 8 },
+    }), d.pointers);
+    b[632] = 16;
+    try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
+}
+
+test "pointer fields reject overlap, overrun, wrong kinds and overflowing addends" {
+    for ([_][2]usize{ .{ 640, 7 }, .{ 640, 9 }, .{ 624, 10 }, .{ 632, 1 }, .{ 132, 0x20 } }) |change| {
+        var b = pointers();
+        b[change[0]] = @intCast(change[1]);
+        try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
+    }
+    var b = pointers();
+    const f = fixture('c', 'e', 'c');
+    var d = dataOnly();
+    d[589] = 'd';
+    const inputs = [_]Input{
+        .{ .name = "p.o", .bytes = &b }, .{ .name = "f.o", .bytes = &f }, .{ .name = "d.o", .bytes = &d },
+    };
+    try testing.expectError(error.MissingSymbol, resolve(testing.allocator, &.{}, inputs[0..2], &.{}, "c"));
+    b[108] = 0x11;
+    try testing.expectError(error.WrongSymbolKind, resolve(testing.allocator, &.{}, &inputs, &.{}, "c"));
+    b[108] = 0x10;
+    for ([_]i64{ std.math.minInt(i64), -5, 4, std.math.maxInt(i64) }) |addend| {
+        std.mem.writeInt(i64, b[656..664], addend, .little);
+        try testing.expectError(error.UnsupportedRelocation, resolve(testing.allocator, &.{}, &inputs, &.{}, "c"));
+    }
 }
 
 fn checkExternal(gpa: Allocator) !void {

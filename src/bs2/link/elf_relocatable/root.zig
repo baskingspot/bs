@@ -126,6 +126,7 @@ const Layout = struct {
         for (data) |d| {
             try d.validate();
             if (d.kind != .rodata) return error.UnsupportedObject;
+            if (d.pointers.len != 0) return error.UnsupportedRelocation;
             if (d.alignment > std.math.maxInt(u32)) return error.ImageTooLarge;
             alignment = @max(alignment, d.alignment);
             bytes = std.mem.alignForward(usize, bytes, d.alignment);

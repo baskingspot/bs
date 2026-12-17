@@ -197,6 +197,12 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         const at: usize = @intCast(offsets.get(d.name).?.start);
         try w.splatByteAll(0, at - w.end);
         try w.writeAll(d.bytes);
+        for (d.pointers) |p| {
+            const dest = offsets.get(p.target) orelse return error.MissingSymbol;
+            if (p.target_offset >= dest.size) return error.InvalidAtom;
+            const address = base + @as(u64, @intCast(dest.start)) + p.target_offset;
+            std.mem.writeInt(u64, image[at + p.offset ..][0..8], address, .little);
+        }
     };
     try w.splatByteAll(0, shoff - file_end);
     try w.splatByteAll(0, @sizeOf(Elf.Shdr));
@@ -516,6 +522,30 @@ test "interleaved input groups by permission; only memory pays for BSS alignment
     try testing.expectError(error.ImageTooLarge, linkWithData(a, &.{load_atom}, &.{
         .{ .name = "answer", .kind = .bss, .bss_size = std.math.maxInt(usize), .alignment = 1 },
     }, "main"));
+}
+
+test "absolute slots use final virtual addresses across RX, R, RW and zero fill" {
+    const gpa = testing.allocator;
+    const slots = "!................";
+    const image = try linkWithData(gpa, &.{load_atom}, &.{
+        .{ .name = "zero", .kind = .bss, .alignment = 32, .bss_size = 8 },
+        .{ .name = "table", .kind = .data, .alignment = 8, .bytes = slots, .pointers = &.{
+            .{ .offset = 1, .target = "main" },
+            .{ .offset = 9, .target = "answer", .target_offset = 12 },
+        } },
+        .{ .name = "answer", .alignment = 1, .bytes = slots, .pointers = &.{
+            .{ .offset = 0, .target = "table" },
+            .{ .offset = 8, .target = "zero", .target_offset = 7 },
+        } },
+    }, "main");
+    defer gpa.free(image);
+    // Four program headers follow the ELF header, then the 15-byte startup.
+    try testing.expectEqual(0x40012f, std.mem.readInt(u64, image[0x2001..0x2009], .little));
+    try testing.expectEqual(0x40100c, std.mem.readInt(u64, image[0x2009..0x2011], .little));
+    try testing.expectEqual(0x402000, std.mem.readInt(u64, image[0x1000..0x1008], .little));
+    try testing.expectEqual(0x402027, std.mem.readInt(u64, image[0x1008..0x1010], .little));
+    try testing.expectEqual('!', image[0x2000]);
+    try testing.expectEqual('.', image[0x1010]);
 }
 
 test "Linux zeroes and permits stores in BSS with and without initialized data" {

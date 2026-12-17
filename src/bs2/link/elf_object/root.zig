@@ -2,7 +2,8 @@
 //! borrow the caller's immutable bytes. One sorted text RELA table, with
 //! locals and globals each in address order in that section. E8 rel32 calls
 //! (PLT32 or PC32, addend -4), PC32 data references and relaxable GOT loads.
-//! ELF symbols do not describe C signatures. No allocation.
+//! Sorted R_X86_64_64 tables patch initialized data with section-relative
+//! addresses or named globals. ELF symbols do not describe C signatures. No allocation.
 
 const std = @import("std");
 const elf = std.elf;
@@ -58,6 +59,10 @@ fn dataTarget(sym: Elf.Sym, before: []const u8) bool {
     // Undefined C names are usually NOTYPE. E8 is never a RIP ModR/M.
     if (sym.shndx == elf.SHN_UNDEF) return sym.info.bind == .GLOBAL and
         (sym.info.type == .NOTYPE or sym.info.type == .OBJECT) and before[before.len - 1] != 0xe8;
+    return definedDataTarget(sym);
+}
+
+fn definedDataTarget(sym: Elf.Sym) bool {
     return switch (sym.info.type) {
         .OBJECT => sym.info.bind == .LOCAL or sym.info.bind == .GLOBAL,
         .SECTION, .NOTYPE => sym.info.bind == .LOCAL,
@@ -131,11 +136,17 @@ pub const Reader = struct {
                     if (s.info >= sections.len) return error.InvalidObject;
                     if (s.size == 0) continue;
                     if (s.info == 0) return error.UnsupportedRelocation;
-                    if (try isData(bytes, sections, h.shstrndx, sections[s.info])) return error.UnsupportedRelocation;
-                    if (!sections[s.info].flags.shf.EXECINSTR) continue;
-                    if (s.type != .RELA or rela != null or s.flags.shf.COMPRESSED or s.flags.shf.GROUP or
+                    const dest = sections[s.info];
+                    const data = try isData(bytes, sections, h.shstrndx, dest);
+                    if (!data and !dest.flags.shf.EXECINSTR) continue;
+                    if (s.type != .RELA or s.flags.shf.COMPRESSED or s.flags.shf.GROUP or
                         s.entsize != @sizeOf(Elf.Rela) or s.size % @sizeOf(Elf.Rela) != 0)
                         return error.UnsupportedRelocation;
+                    if (data) {
+                        if (dest.type == .NOBITS) return error.UnsupportedRelocation;
+                        continue;
+                    }
+                    if (rela != null) return error.UnsupportedRelocation;
                     rela = s;
                 },
                 // Unknown section formats with a target may also patch text.
@@ -167,6 +178,34 @@ pub const Reader = struct {
             if (s.link != index) return error.InvalidObject;
             reader.relocated = s.info;
             reader.relas = mem.bytesAsSlice(Elf.Rela, try range(bytes, s.offset, s.size));
+        }
+        for (sections) |s| {
+            const entries = try reader.dataRelas(s) orelse continue;
+            if (s.link != index) return error.InvalidObject;
+            const size = sections[s.info].size;
+            var end: u64 = 0;
+            for (entries) |rel| {
+                if (rel.info.type != @backingInt(elf.R_X86_64.@"64") or rel.offset < end or
+                    rel.offset > size or size - rel.offset < 8) return error.UnsupportedRelocation;
+                end = rel.offset + 8;
+                if (rel.info.sym == 0 or rel.info.sym >= symbols.len) return error.InvalidObject;
+                const target = symbols[rel.info.sym];
+                if (target.shndx == elf.SHN_UNDEF or target.info.type == .FUNC) {
+                    if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
+                    switch (target.info.type) {
+                        .FUNC => if (rel.addend != 0) return error.UnsupportedRelocation,
+                        .OBJECT, .NOTYPE => {},
+                        else => return error.UnsupportedRelocation,
+                    }
+                    if (target.name >= strings.len or strings[target.name] == 0 or
+                        (target.shndx == elf.SHN_UNDEF and target.value != 0)) return error.InvalidObject;
+                } else {
+                    if (!definedDataTarget(target)) return error.UnsupportedRelocation;
+                    const section = try reader.dataSection(target);
+                    const at = @as(i128, target.value) + rel.addend;
+                    if (at < 0 or at >= section.size or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
+                }
+            }
         }
         for (symbols) |fun| {
             if (fun.info.type == .FUNC and fun.info.bind == .LOCAL and fun.shndx != elf.SHN_UNDEF) {
@@ -226,6 +265,12 @@ pub const Reader = struct {
         if (r.helpers) |locals| if (locals.len != 0) return error.UnsupportedObject;
         if (r.relas.len != 0) return error.UnsupportedRelocation;
         return null;
+    }
+
+    /// Pass a section header from this reader. init validates every returned field.
+    pub fn dataRelas(r: *const Reader, s: Elf.Shdr) Error!?[]align(1) const Elf.Rela {
+        if (s.type != .RELA or s.size == 0 or !try isData(r.bytes, r.sections, r.shstrndx, r.sections[s.info])) return null;
+        return mem.bytesAsSlice(Elf.Rela, r.bytes[s.offset..][0..s.size]);
     }
 
     pub const DataSymbol = struct { name: []const u8, section: u16, offset: u64 };

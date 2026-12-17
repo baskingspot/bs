@@ -16,6 +16,14 @@ pub const Rel32 = struct {
     kind: enum { call, data },
 };
 
+/// An absolute 64-bit address in initialized data. Offsets are byte offsets
+/// within the source and target atoms, respectively.
+pub const Pointer = struct {
+    offset: usize,
+    target: []const u8,
+    target_offset: u32 = 0,
+};
+
 pub const Data = struct {
     pub const Kind = enum { rodata, data, bss };
 
@@ -24,6 +32,7 @@ pub const Data = struct {
     kind: Kind = .rodata,
     bss_size: usize = 0,
     alignment: usize,
+    pointers: []const Pointer = &.{},
 
     pub fn size(d: Data) usize {
         return if (d.kind == .bss) d.bss_size else d.bytes.len;
@@ -33,6 +42,12 @@ pub const Data = struct {
         if ((d.kind == .bss) != (d.bytes.len == 0) or (d.kind == .bss) != (d.bss_size != 0) or
             !validName(d.name) or d.alignment == 0 or
             !std.math.isPowerOfTwo(d.alignment)) return error.InvalidAtom;
+        var end: usize = 0;
+        for (d.pointers) |p| {
+            if (p.offset < end or p.offset > d.bytes.len or d.bytes.len - p.offset < 8 or
+                !validName(p.target)) return error.InvalidAtom;
+            end = p.offset + 8;
+        }
     }
 };
 
@@ -67,5 +82,15 @@ test "ordered displacement fields fit without overlap" {
             .{ .offset = i, .target = "g", .kind = .call }, .{ .offset = j, .target = "f", .kind = .call },
         } };
         if (i <= 2 and j >= i + 4 and j <= 6) try a.validate() else try testing.expectError(error.InvalidCall, a.validate());
+    };
+}
+
+test "absolute addresses occupy eight disjoint file bytes each" {
+    const offsets = [_]usize{ 0, 1, 7, 8, 9, 10, std.math.maxInt(usize) };
+    for (offsets) |i| for (offsets) |j| {
+        const d: Data = .{ .name = "p", .alignment = 1, .bytes = &@as([17]u8, @splat(0)), .pointers = &.{
+            .{ .offset = i, .target = "g" }, .{ .offset = j, .target = "p" },
+        } };
+        if (i <= 1 and j >= i + 8 and j <= 9) try d.validate() else try testing.expectError(error.InvalidAtom, d.validate());
     };
 }
