@@ -1,15 +1,18 @@
-//! Compile each behavior file as a separate test root. Never run the images.
-//! zig build coverage-bs2 -- [--individual] [behavior-directory]
+//! Compile each behavior file as a separate test root. Only --execute runs code.
+//! zig build coverage-bs2 -- [--individual|--execute] [behavior-directory]
 
 const std = @import("std");
-const Io = std.Io;
-const Dir = Io.Dir;
-const Allocator = std.mem.Allocator;
-const testing = std.testing;
+const builtin = @import("builtin");
 
 const frontend = @import("frontend");
 const Session = @import("session");
 const runner = @import("test_runner");
+
+const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+const Io = std.Io;
+const Dir = Io.Dir;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 fn inventory(tree: frontend.Ast) ?usize {
     if (tree.errors.len != 0) return null;
@@ -24,6 +27,67 @@ const Blocker = struct {
     example: []const u8,
 };
 
+const Outcome = enum { pass, fail, skip, trap, timeout, invalid };
+
+// Standalone startup writes one byte and exits with its failure bit.
+fn classify(term: std.process.Child.Term, bytes: []const u8) Outcome {
+    if (term == .signal) return .trap;
+    if (term != .exited or bytes.len != 1 or term.exited != bytes[0] & 1) return .invalid;
+    return switch (bytes[0]) {
+        0 => .pass,
+        1 => .fail,
+        2 => .skip,
+        else => .invalid,
+    };
+}
+
+fn execute(io: Io, image: []const u8) !Outcome {
+    if (!native) return error.RequiresX86_64Linux;
+    const linux = std.os.linux;
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    var buf: [80]u8 = undefined;
+    const path = try std.mem.print(&buf, ".zig-cache/bs2/coverage-{x}", .{&nonce});
+    const cwd = Dir.cwd();
+    try cwd.createDirPath(io, ".zig-cache/bs2");
+    try cwd.createDir(io, path, .default_dir);
+    defer cwd.deleteTree(io, path) catch |err| std.log.warn("cannot remove {s}: {t}", .{ path, err });
+    const dir = try cwd.openDir(io, path, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+    var child = try std.process.spawn(io, .{
+        .argv = &.{"./app"},
+        .cwd = .{ .dir = dir },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer if (child.id) |pid| {
+        _ = linux.kill(pid, .KILL);
+        child.kill(io);
+    };
+
+    // Bound the process lifetime, not just pipe reads: a test can close stdout
+    // before looping. The expected byte fits in the pipe without draining it.
+    const fd = linux.pidfd_open(child.id.?, 0);
+    if (linux.errno(fd) != .SUCCESS) return error.CannotWatchTest;
+    defer _ = linux.close(@intCast(fd));
+    var watch = [_]linux.pollfd{.{ .fd = @intCast(fd), .events = linux.POLL.IN }};
+    if (try std.posix.poll(&watch, 1000) == 0) return .timeout;
+    if (watch[0].revents & linux.POLL.IN == 0) return error.CannotWatchTest;
+    watch[0] = .{ .fd = child.stdout.?.handle, .events = linux.POLL.IN };
+    _ = try std.posix.poll(&watch, 0);
+    if (watch[0].revents & linux.POLL.HUP == 0) return .invalid;
+    var bytes: [2]u8 = undefined;
+    const len = child.stdout.?.readStreaming(io, &.{&bytes}) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => return err,
+    };
+    return classify(try child.wait(io), bytes[0..len]);
+}
+
+const Outcomes = std.EnumArray(Outcome, usize);
+
 const Root = struct {
     gpa: Allocator,
     session: *Session,
@@ -31,6 +95,7 @@ const Root = struct {
     dir: Dir,
     path: []const u8,
     bytes: [:0]const u8,
+    outcomes: ?*Outcomes = null,
 
     fn dependency(root: Root, dep: []const u8) ![:0]u8 {
         const relative = Session.stdRelative(dep);
@@ -66,6 +131,9 @@ const Root = struct {
             var roots: usize = 0;
             for (tests) |t| roots += @intFromBool(t.file_index == 0);
             if (roots != count) return error.DiscoveryMismatch;
+        }
+        if (root.outcomes) |outcomes| {
+            if (tests.len == 1 and tests[0].file_index == 0) outcomes.getPtr(try execute(root.io, image)).* += 1;
         }
         return .linked;
     }
@@ -130,8 +198,12 @@ const Individual = struct {
     }
 };
 
+const Mode = enum { files, individual, execute };
+
 const Report = struct {
-    individual: ?Individual = null,
+    mode: Mode = .files,
+    individual: Individual = .{},
+    outcomes: Outcomes = .initFill(0),
     empty: usize = 0,
     unknown: usize = 0,
     compiled: usize = 0,
@@ -166,31 +238,49 @@ const Report = struct {
 
         var session = Session.init(gpa);
         defer session.deinit();
-        const root: Root = .{ .gpa = gpa, .session = &session, .io = io, .dir = dir, .path = path, .bytes = bytes };
+        const root: Root = .{
+            .gpa = gpa,
+            .session = &session,
+            .io = io,
+            .dir = dir,
+            .path = path,
+            .bytes = bytes,
+            .outcomes = if (r.mode == .execute) &r.outcomes else null,
+        };
         switch (try root.link(count, null)) {
             .linked => {
                 r.compiled += 1;
                 r.linked += n;
+                // A singleton already ran, even if unnamed. Never run a batch:
+                // one trap would hide the outcomes of every later test.
+                if (r.mode != .execute or session.committed.?.tests.?.len == 1) return;
             },
             .unisolated => unreachable,
-            .blocked => |err| {
-                try r.block(arena, path, n, err);
-                if (r.individual) |*individual| {
-                    if (count) |known| try individual.retry(arena, root, tree, known);
-                }
-            },
+            .blocked => |err| try r.block(arena, path, n, err),
         }
+        if (r.mode != .files and count != null) try r.individual.retry(arena, root, tree, n);
     }
 
     fn write(r: *Report, out: *Io.Writer) !void {
-        try out.print("Recursive .zig files as independent roots (compile + link only, no execution)\n" ++
-            "{d} files: {d} without top-level tests (excluded)\n" ++
+        try out.writeAll(if (r.mode == .execute)
+            "Recursive .zig files as independent roots (execute isolated tests)\n"
+        else
+            "Recursive .zig files as independent roots (compile + link only, no execution)\n");
+        try out.print("{d} files: {d} without top-level tests (excluded)\n" ++
             "{d}/{d} attempted files compiled, {d} blocked ({d} with unknown test count)\n" ++
             "{d}/{d} discovered top-level tests in fully linked files\n", .{
             r.compiled + r.blocked + r.empty, r.empty, r.compiled, r.compiled + r.blocked, r.blocked, r.unknown, r.linked, r.tests,
         });
-        if (r.blocked == 0) return;
-        try out.writeAll("First blocker per file (tests count the whole file):\n");
+        const individual = &r.individual;
+        if (r.mode == .execute) {
+            const o = r.outcomes;
+            try out.print("Isolated tests: {d}/{d} passed, {d} failed, {d} skipped, {d} trapped, {d} timed out, {d} invalid results\n" ++
+                "Not run: {d} blocked, {d} not isolated\n", .{
+                o.get(.pass),       r.tests,               o.get(.fail), o.get(.skip), o.get(.trap), o.get(.timeout), o.get(.invalid),
+                individual.blocked, individual.unisolated,
+            });
+        }
+        if (r.blocked != 0) try out.writeAll("First blocker per file (tests count the whole file):\n");
         for (r.blockers.keys(), r.blockers.values(), 0..) |reason, b, i| {
             if (i == 10) {
                 try out.print("  {d} other blocker kinds omitted\n", .{r.blockers.count() - i});
@@ -198,15 +288,15 @@ const Report = struct {
             }
             try out.print("  {s}: {d} files, {d} tests (e.g. {f})\n", .{ reason, b.files, b.tests, std.zig.fmtString(b.example) });
         }
-        if (r.individual) |*individual| {
+        if (r.mode == .individual and r.blocked != 0) {
             try out.print("Blocked files: {d} tests linked individually, {d} blocked, {d} not isolated\n" ++
                 "{d}/{d} discovered tests linked in total (no execution)\n", .{
                 individual.linked, individual.blocked, individual.unisolated, r.linked + individual.linked, r.tests,
             });
-            individual.blockers.sort(individual);
-            for (individual.blockers.keys(), individual.blockers.values()) |reason, b| {
-                try out.print("  {s}: {d} individual attempts (e.g. {f})\n", .{ reason, b.count, std.zig.fmtString(b.example) });
-            }
+        }
+        individual.blockers.sort(individual);
+        for (individual.blockers.keys(), individual.blockers.values()) |reason, b| {
+            try out.print("  {s}: {d} individual attempts (e.g. {f})\n", .{ reason, b.count, std.zig.fmtString(b.example) });
         }
     }
 };
@@ -218,8 +308,10 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    const individual = args.len > 1 and std.mem.eql(u8, args[1], "--individual");
-    const rest = args[1 + @as(usize, @intFromBool(individual)) ..];
+    const first = if (args.len > 1) args[1] else "";
+    const mode: Mode = if (std.mem.eql(u8, first, "--execute")) .execute else if (std.mem.eql(u8, first, "--individual")) .individual else .files;
+    if (mode == .execute and !native) return error.RequiresX86_64Linux;
+    const rest = args[1 + @as(usize, @intFromBool(mode != .files)) ..];
     if (rest.len > 1) return error.ExpectedBehaviorDirectory;
     const dir = try Dir.cwd().openDir(init.io, if (rest.len == 1) rest[0] else "upstream/test/behavior", .{ .iterate = true });
     defer dir.close(init.io);
@@ -232,7 +324,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (paths.items.len == 0) return error.NoZigFiles;
     std.mem.sort([]const u8, paths.items, {}, lessThan);
-    var report: Report = .{ .individual = if (individual) .{} else null };
+    var report: Report = .{ .mode = mode };
     for (paths.items) |path| try report.measure(arena, std.heap.smp_allocator, init.io, dir, path);
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
@@ -272,7 +364,7 @@ test "individual retries keep file totals separate and exclude ambiguous selecti
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var report: Report = .{ .individual = .{} };
+    var report: Report = .{ .mode = .individual };
     const cases = [_]Session.Source{
         .{ .path = "whole.zig", .bytes = "test {}" },
         .{ .path = "mixed.zig", .bytes =
@@ -290,7 +382,7 @@ test "individual retries keep file totals separate and exclude ambiguous selecti
     try testing.expectEqual(2, report.blocked);
     try testing.expectEqual(6, report.tests);
     try testing.expectEqual(1, report.linked);
-    const individual = report.individual.?;
+    const individual = report.individual;
     try testing.expectEqual(1, individual.linked);
     try testing.expectEqual(3, individual.unisolated);
     try testing.expectEqual(1, individual.blocked);
@@ -327,4 +419,49 @@ test "a failed retry preserves syntax; zero matches and extra dependency tests e
     try testing.expectEqual(2, session.committed.?.tests.?.len);
     try testing.expectEqual(0, session.committed.?.files.parsed);
     try testing.expect(try root.link(2, "a.test.none") == .unisolated);
+}
+
+test "only an exact standalone status and matching exit code count" {
+    for (0..256) |i| {
+        const bytes = [_]u8{@intCast(i)};
+        const success: Outcome = switch (i) {
+            0 => .pass,
+            2 => .skip,
+            else => .invalid,
+        };
+        try testing.expectEqual(success, classify(.{ .exited = 0 }, &bytes));
+        try testing.expectEqual(if (i == 1) Outcome.fail else Outcome.invalid, classify(.{ .exited = 1 }, &bytes));
+    }
+    try testing.expectEqual(.invalid, classify(.{ .exited = 0 }, ""));
+    try testing.expectEqual(.invalid, classify(.{ .exited = 0 }, "\x00\x00"));
+    try testing.expectEqual(.invalid, classify(.{ .exited = 2 }, "\x02"));
+}
+
+test "execute isolates linked siblings across traps and retries blocked files" {
+    if (!native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var report: Report = .{ .mode = .execute };
+    const cases = [_]Session.Source{
+        .{ .path = "single.zig", .bytes = "test {}" },
+        .{ .path = "whole.zig", .bytes =
+        \\test "trap" { unreachable; }
+        \\test "skip" { return error.SkipZigTest; }
+        \\test "fail" { return error.Fail; }
+        },
+        .{ .path = "mixed.zig", .bytes =
+        \\test "prefix" {}
+        \\test "prefix longer" {}
+        \\test "blocked" { @compileError("blocked"); }
+        },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = case.path, .data = case.bytes });
+        try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, case.path);
+    }
+    var out = Io.Writer.Allocating.init(arena.allocator());
+    try report.write(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "2/7 passed, 1 failed, 1 skipped, 1 trapped, 0 timed out, 0 invalid results\nNot run: 1 blocked, 1 not isolated\n") != null);
 }

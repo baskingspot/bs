@@ -16,6 +16,8 @@ Both commands also accept `.c` sources. The driver selects Zig 0.17.1 via `BS_ZI
 
 `zig build coverage-bs2 -- --individual` also retries unambiguous filters in blocked files. A retry must select exactly one test with the expected name from the root. Unnamed tests, overlapping names and other ambiguous selections do not earn credit. With namespace aliases, 5 additional tests linked, 2,055 failed to link and 197 could not be isolated. The largest blocker was namespace resolution in 1,131 attempts, including checks of `builtin.zig_backend`.
 
+`zig build coverage-bs2 -- --execute` runs each isolated test on x86_64 Linux. Each process has one second to exit with exactly one matching status byte. Report skips, test failures, traps, timeouts and malformed results separately. The first execution run with local helper functions and boolean equality passed 18 of 2,258 top-level tests. The compiler blocked 2,043 and the filter could not isolate 197.
+
 Unsigned operations support `u8`, `u16`, `u32`, `u64` and pointer-sized `usize` on x86_64. A separate generated grid compared 2,899 checks with upstream Zig in Debug. The composition suite checks the high bit across calls, loop transfers, saturation, division, reversal and checked narrowing.
 
 The corresponding signed types support comparisons, checked, wrapping and saturating arithmetic, widening and checked casts. A native comparison with Zig matched 256 cases, including 82 traps. Runtime signed division uses `@divTrunc`, `@divFloor`, `@rem` and `@mod`. Zig 0.17.1 truncates signed `/` on known operands and accepts `%` with negative operands only when the remainder is zero. Signed `extern` declarations remain unsupported. Both `<<` and `>>` check the count before x86 can mask it. The interpreter exercises all 65,536 pairs of `u8` operands and `i8` counts, including negative counts.
@@ -36,6 +38,8 @@ Unsigned comparisons support nested `if` expressions and early returns. Both run
 
 A `const` can name a comparison or compound condition. Its aliases read the same value without repeating the initializer's calls. Functions can accept and return `bool`. The IR stores a boolean in a byte, but Sema records the language type in each signature dependency. Changing `bool` to `u8` invalidates a caller even when the register assignment stays the same.
 
+Boolean equality and inequality evaluate the two operands once in source order, including calls returning booleans. A four-row truth table returned 105 with both compilers. Replacing equality with inequality in the implementation changed it to zero.
+
 An `if` used as a local initializer or call argument rejoins the two arms. Each arm jumps with one value, zero-extending it to the common width if needed. The merge names the split and the two actual predecessors, so nested expressions can finish in their own join blocks. Only definitions visible at the split and the merged value are available to the continuation. The validator checks this without allocating.
 
 A `while` carries up to 16 unsigned locals. Each assignment sees earlier writes. A runtime `if` can return the current value before the continue expression runs. Otherwise the back edge transfers all final values together so a swap preserves both originals. The interpreter snapshots the values; native code orders the copies and uses ECX to break cycles. The loop condition and the code after the loop both read the header values, including when the condition fails immediately. The interpreter charges one unit of fuel per block and returns `BudgetExceeded` at exhaustion. Native code has no artificial iteration limit.
@@ -50,6 +54,8 @@ test "increment" { if (increment(41) != 42) return error.Wrong; }
 ```
 
 Tests and private `!void` functions can propagate errors through direct `try` calls. Success continues, `error.SkipZigTest` skips the test and any other error fails it. These are the only observable cases for now. General error payloads and nested tests are still out of scope. A selected unsupported body fails compilation.
+
+Local struct helpers use the same work queue as top-level functions. A helper belongs to its enclosing declaration and the first local binding of that struct. Aliases share the function. Changing a filter preserves that identity. Editing the enclosing body invalidates the helper because AstGen may have substituted a captured literal into it. Explicit closure slots are unsupported. Lookup failures retain the file, spelling and token span from the failing expression, including failures inside an imported alias initializer.
 
 Plain `void`, inferred `!void` and scalar results are distinct signature facts. A bare statement requires `void`. An explicit discard still evaluates its operand, including calls and checked casts to `u0`. Both tests and functions lower an early return or a trailing `unreachable` through the same control flow. A read of a top-level scalar constant records its type and value; changing `const` to `var` invalidates the read even if the initializer stays identical.
 
