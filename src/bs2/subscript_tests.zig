@@ -1,0 +1,103 @@
+const std = @import("std");
+const testing = std.testing;
+const gpa = testing.allocator;
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !void {
+    const image = try s.compile(source, "main");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, expected);
+}
+
+test "constant subscripts diagnose impossible bounds, including a known empty array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() usize { const a = [_]u8{7, 11, 23}; return ";
+    inline for (.{ "a[3]", "a[4..].len", "a[1..4].len", "a[2..1].len", "a[1..2][1]" }) |expr| {
+        try testing.expectError(error.IndexOutOfBounds, s.compile(prefix ++ expr ++ "; }", "main"));
+        try testing.expect(s.diagnostic.?.reason == .bounds);
+    }
+    const empty = "fn at(i: usize) u8 { const a = [_]u8{}; return a[i]; } export fn main() u8 { return at(0); }";
+    try testing.expectError(error.IndexOutOfBounds, s.compile(empty, "main"));
+    try testing.expectEqual(.empty_index, s.diagnostic.?.reason);
+    try run(&s, prefix ++ "a[3..].len + a[0..0].len + a[1]; }", .{ .exited = 11 });
+}
+
+test "slice replay checks both full-width bounds, the offset and the length passed to a call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn consume(xs: []const u16) usize { return xs.len; }
+        \\fn window(xs: []const u16, i: usize, j: usize) usize {
+        \\    const part = xs[i..j];
+        \\    return consume(part[0..]);
+        \\}
+        \\export fn main() usize { const a = [_]u16{5}; return window(&a, 0, 1); }
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:window")) continue;
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const endpoints = [_]u64{ 0, 1, 2, 3, 4, 1 << 32, std.math.maxInt(u64) };
+        for (endpoints) |i| for (endpoints) |j| {
+            const params = &[_]u64{ 16, 3, i, j };
+            if (i <= j and j <= 3) {
+                const args = &[_]u64{ 16 + 2 * i, j - i };
+                try testing.expectEqual(91, try job.input.execute(params, &.{.{ .arguments = args, .result = 91 }}, scratch, 1));
+            } else try testing.expectError(error.OutOfBounds, job.input.execute(params, &.{}, scratch, 1));
+        };
+        return;
+    }
+    return error.MissingSliceFunction;
+}
+
+test "half-open slice arguments preserve offsets, lengths and empty endpoints" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn sum(xs: []const u16) u16 {
+        \\    var n: u16 = 0;
+        \\    for (xs) |x| n += x;
+        \\    return n;
+        \\}
+        \\fn window(xs: []const u16, i: u8, j: usize) u16 {
+        \\    const part = xs[i..j];
+        \\    return sum(part[0..]);
+        \\}
+        \\export fn main() u16 { const a = [_]u16{99, 5, 17, 31};
+    ;
+    try run(&s, prefix ++ "return window(a[1..], 1, 3) + window(a[1..], 3, 3); }", .{ .exited = 48 });
+    try run(&s, prefix ++ "return window(a[1..], 2, 1); }", .{ .signal = .ILL });
+    try run(&s, prefix ++ "return window(a[1..], 1, 4); }", .{ .signal = .ILL });
+}
+
+test "runtime element checks guard the load, including mutable indices and empty slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn at(xs: []const u8, i: usize) u8 { return xs[i]; }
+        \\export fn main() u8 { const a = [_]u8{ 11, 31, 65 };
+    ;
+    try run(&s, prefix ++ "return at(a[1..3], 1); }", .{ .exited = 65 });
+    try run(&s, prefix ++ "return at(a[1..3], 2); }", .{ .signal = .ILL });
+    try run(&s, prefix ++ "return at(a[3..], 0); }", .{ .signal = .ILL });
+    try run(&s, prefix ++ "var i: usize = 0; i += 3; return a[i]; }", .{ .signal = .ILL });
+}
+
+test "indexed booleans guard indexed record fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try run(&s,
+        \\const P = struct { x: u8, y: u32 };
+        \\fn pick(xs: []const P, flags: []const bool) u32 {
+        \\    return if (flags[1]) xs[1].y else xs[2].y;
+        \\}
+        \\export fn main() u32 {
+        \\    const a = [_]P{ .{ .x = 3, .y = 7 }, .{ .x = 5, .y = 42 } };
+        \\    return pick(&a, &[_]bool{ false, true });
+        \\}
+    , .{ .exited = 42 });
+}

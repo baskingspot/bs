@@ -97,7 +97,7 @@ const Frame = struct {
                             try f.use(b.rhs, false);
                         }
                     },
-                    .widen => |ref| try f.use(ref, false),
+                    .copy, .widen => |ref| try f.use(ref, false),
                     .narrow => |n| try f.use(n.operand, false),
                 }
                 f.rax = @intCast(i);
@@ -444,7 +444,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(b.index);
                     try e.loadRcx(b.len);
                     try e.put(.cmp_rax_rcx);
-                    try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 2 } });
+                    try e.put(.{ .jcc_rel32 = .{ .condition = if (b.inclusive) .below_equal else .below, .displacement = 2 } });
                     try e.put(.ud2);
                 },
                 .call => |args| {
@@ -478,6 +478,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 .unary => |u| try e.unary(v.width, u.op, u.operand),
                 .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
+                .copy => |ref| try e.load(ref),
                 .widen => |ref| {
                     try e.load(ref);
                     try e.widen(input.values[ref].width);

@@ -70,7 +70,7 @@ pub fn structInit(zir: *const Zir, i: Inst.Index, scratch: []InitField) !StructI
 
 pub fn arrayInit(zir: *const Zir, i: Inst.Index) !ArrayInit {
     const inst = zir.instructions.get(@backingInt(i));
-    if (inst.tag != .array_init and inst.tag != .array_init_anon) return error.UnsupportedExpression;
+    if (inst.tag != .array_init and inst.tag != .array_init_ref and inst.tag != .array_init_anon) return error.UnsupportedExpression;
     const header = zir.extraData(Inst.MultiOp, inst.data.pl_node.payload_index);
     const refs = zir.refSlice(header.end, header.data.operands_len);
     if (inst.tag == .array_init_anon) return .{ .ty = .none, .operands = refs };

@@ -12,7 +12,12 @@ const ir = @import("ir");
 
 const Session = @import("Session.zig");
 
-const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+
+test {
+    _ = @import("conditional_assignment_tests.zig");
+    _ = @import("subscript_tests.zig");
+}
 
 // The simulations replay thousands of allocations. Keep Debug's ownership
 // and leak checks without collecting a stack trace per allocation.
@@ -20,7 +25,7 @@ fn simulationHeap() std.heap.SafeAllocator {
     return .init(std.heap.smp_allocator, .{ .stack_trace_frames = 0 });
 }
 
-fn execute(image: []const u8, expected: std.process.Child.Term) !void {
+pub fn execute(image: []const u8, expected: std.process.Child.Term) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });

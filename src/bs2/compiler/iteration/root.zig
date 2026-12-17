@@ -72,6 +72,12 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         buf[0] = expr;
         break :blk buf[0..1];
     };
+    try validateStatements(tree, zir, body, statements);
+    return .{ .iterable = elem.lhs, .element = yes[0].toRef(), .index = if (indexed) index else null, .body = body, .statements = statements };
+}
+
+pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node) error{UnsupportedBody}!void {
+    const z: Reader = .{ .zir = zir };
     var n: usize = 0;
     for (body) |inst| {
         const tag = z.tag(inst);
@@ -84,19 +90,37 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         n += 1;
     }
     if (n != statements.len) return error.UnsupportedBody;
-    return .{ .iterable = elem.lhs, .element = yes[0].toRef(), .index = if (indexed) index else null, .body = body, .statements = statements };
+}
+
+pub fn assignment(tree: Ast, node: Node) bool {
+    return switch (tree.nodeTag(node)) {
+        .assign, .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_div, .assign_mod, .assign_bit_and, .assign_bit_or, .assign_bit_xor => true,
+        else => false,
+    };
+}
+
+pub fn simpleIf(tree: Ast, node: Node) bool {
+    if (tree.nodeTag(node) != .if_simple) return false;
+    const branch = tree.ifSimple(node);
+    if (branch.payload_token != null) return false;
+    var buf: [2]Node = undefined;
+    if (tree.blockStatements(&buf, branch.ast.then_expr)) |stmts| {
+        return stmts.len == 1 and assignment(tree, stmts[0]);
+    }
+    return switch (tree.nodeTag(branch.ast.then_expr)) {
+        .@"return", .unreachable_literal => true,
+        else => assignment(tree, branch.ast.then_expr),
+    };
 }
 
 fn matches(tree: Ast, node: Node, tag: Inst.Tag) bool {
-    switch (tree.nodeTag(node)) {
-        .assign, .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_div, .assign_mod, .assign_bit_and, .assign_bit_or, .assign_bit_xor => return tag == .store_node,
-        .simple_var_decl => {
+    switch (tag) {
+        .store_node => return assignment(tree, node),
+        .ensure_result_used => return simpleIf(tree, node),
+        .dbg_var_val => {
+            if (tree.nodeTag(node) != .simple_var_decl) return false;
             const local = tree.simpleVarDecl(node);
-            return tag == .dbg_var_val and local.comptime_token == null and tree.tokenTag(local.ast.mut_token) == .keyword_const;
-        },
-        .if_simple => {
-            const guard = tree.ifSimple(node);
-            return tag == .ensure_result_used and guard.payload_token == null and tree.nodeTag(guard.ast.then_expr) == .@"return";
+            return local.comptime_token == null and tree.tokenTag(local.ast.mut_token) == .keyword_const;
         },
         else => return false,
     }

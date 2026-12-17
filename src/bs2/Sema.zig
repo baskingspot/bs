@@ -12,6 +12,7 @@ const Inst = frontend.Zir.Inst;
 const ir = @import("ir");
 const iteration = @import("iteration");
 const Location = @import("source").Location;
+const subscript = @import("subscript");
 const Layout = @import("types").Layout;
 
 const Files = @import("Files.zig");
@@ -126,9 +127,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             .store_node, .store_to_inferred_ptr => {
                 if (store != null or count >= statements.len) return unsupported;
                 const stmt = statements[count];
-                if (p.tag(inst) == .store_node and p.assignment(stmt)) {
+                if (p.tag(inst) == .store_node and iteration.assignment(p.tree, stmt)) {
                     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
-                    try s.assign(p.storeOperands(inst));
+                    try s.assign(p.storeOperands(inst), null);
                     count += 1;
                 } else store = p.storeOperands(inst);
                 continue;
@@ -152,8 +153,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 try s.lowerLoop(stmt, block, result);
                 continue;
             }
-            if (!p.returnGuard(stmt)) return unsupported;
-            if (try s.guard(block, result)) return true;
+            if (!iteration.simpleIf(p.tree, stmt)) return unsupported;
+            if (try s.lowerIf(inst, result)) return true;
             continue;
         }
         if (p.tree.nodeTag(stmt) != .simple_var_decl) return unsupported;
@@ -188,6 +189,7 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
     const p = &s.file.program;
     const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
         .call, .field_call => return s.locals.put(s.arena, ref, try s.lowerCall(i, 0)),
+        .elem_ptr_load, .slice_start, .slice_end => return s.locals.put(s.arena, ref, try s.lowerSubscript(i, 0)),
         .struct_init, .array_init, .struct_init_empty => return s.locals.put(s.arena, ref, try s.aggregateInit(i, 0)),
         .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => true,
         .as_node => p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type == .bool_type,
@@ -197,12 +199,18 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
     try s.locals.put(s.arena, ref, local);
 }
 
-fn localAt(s: *const Sema, ref: Inst.Ref) ?Local {
+fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (s.locals.get(ref)) |local| return local;
     const i = ref.toIndex() orelse return null;
     const p = &s.file.program;
-    if (p.tag(i) != .ref) return null;
-    return s.locals.get(p.data(i).un_tok.operand);
+    const base = if (p.tag(i) == .ref) p.data(i).un_tok.operand else ref;
+    if (s.locals.get(base)) |local| return local;
+    const inst = base.toIndex() orelse return null;
+    return switch (p.tag(inst)) {
+        .elem_ptr_node, .slice_start, .slice_end => try s.lowerSubscript(inst, depth),
+        .array_init, .array_init_ref, .struct_init_empty => try s.aggregateInit(inst, depth),
+        else => null,
+    };
 }
 
 fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
@@ -284,21 +292,67 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref) !Local {
     };
 }
 
-fn assign(s: *Sema, store: Inst.Bin) !void {
-    const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
-    const width = s.values.items[current.*].width;
-    current.* = try s.coerce(try s.expression(store.rhs, 0, null), width);
+fn checkBound(s: *Sema, index: ir.Ref, op: enum { lt, lte }, limit: ir.Ref) !void {
+    const lhs = s.values.items[index].kind;
+    const rhs = s.values.items[limit].kind;
+    if (op == .lt and rhs == .constant and rhs.constant == 0) {
+        s.reason = .empty_index;
+        return error.IndexOutOfBounds;
+    }
+    if (op == .lte and (index == limit or (lhs == .constant and lhs.constant == 0))) return;
+    if (lhs == .constant and rhs == .constant) {
+        if (lhs.constant < rhs.constant or (op == .lte and lhs.constant == rhs.constant)) return;
+        s.reason = .{ .bounds = .{ .left = lhs.constant, .right = rhs.constant, .strict = op == .lt } };
+        return error.IndexOutOfBounds;
+    }
+    _ = try s.add(.{ .width = .qword, .kind = .{ .bounds = .{ .index = index, .len = limit, .inclusive = op == .lte } } });
 }
 
-fn guard(s: *Sema, block: Inst.Index, result: ?Program.Scalar) !bool {
+fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const op = subscript.read(&s.file.program.zir, i).?;
+    const lhs, const start_ref = switch (op) {
+        .elem_ptr_load, .elem_ptr_node => |bin| .{ bin.lhs, bin.rhs },
+        inline .slice_start, .slice_end => |slice| .{ slice.lhs, slice.start },
+    };
+    const base = try s.localAt(lhs, depth + 1) orelse return error.UnsupportedExpression;
+    if (base != .sequence) return error.TypeMismatch;
+    const seq = base.sequence;
+    const start = try s.coerce(try s.expression(start_ref, depth + 1, .qword), .qword);
+    if (op == .elem_ptr_load or op == .elem_ptr_node) {
+        try s.checkBound(start, .lt, seq.len);
+        return s.elementValue(seq, start);
+    }
+    const end = if (op == .slice_start) seq.len else try s.coerce(try s.expression(op.slice_end.end, depth + 1, .qword), .qword);
+    try s.checkBound(end, .lte, seq.len);
+    try s.checkBound(start, .lte, end);
+    const len = try s.binary(.sub, .qword, .{ .value = end }, .{ .value = start });
+    return .{ .sequence = .{ .elem = seq.elem, .ptr = try s.elementPtr(seq, start), .len = len.value, .array = false } };
+}
+
+fn assign(s: *Sema, store: Inst.Bin, split: ?ir.Ref) !void {
+    const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
+    const width = s.values.items[current.*].width;
+    const updated = try s.coerce(try s.expression(store.rhs, 0, null), width);
+    if (split) |branch_ref| {
+        const yes = try s.endArm(updated);
+        try s.beginElse(branch_ref);
+        const no = try s.endArm(current.*);
+        current.* = try s.merge(branch_ref, yes, no, width);
+    } else current.* = updated;
+}
+
+fn lowerIf(s: *Sema, inst: Inst.Index, result: ?Program.Scalar) !bool {
     const p = &s.file.program;
     const unsupported = if (result == null) error.UnsupportedTest else error.UnsupportedBody;
-    if (p.tag(block) != .block) return unsupported;
-    const cond = try p.conditional(block);
-    if (cond.no.len != 1 or try p.result(cond.no) != .void_value or cond.yes.len == 0) return unsupported;
-    const last = cond.yes[cond.yes.len - 1];
+    const cond = try p.ifStatement(inst);
+    const last = cond.action;
     const edge = try s.branch(cond.condition, 0);
     if (edge == .known and !edge.known) return false;
+    if (p.tag(last) == .store_node) {
+        try s.assign(p.storeOperands(last), if (edge == .runtime) edge.runtime else null);
+        return false;
+    }
     if (p.tag(last) == .@"unreachable") {
         const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
         try s.blocks.append(s.arena, .{ .end = end, .exit = .trap });
@@ -327,7 +381,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program
     var carried: [ir.max_loop_values]*ir.Ref = undefined;
     var len: u8 = 0;
     if (each) |e| {
-        const iterable = s.localAt(e.iterable) orelse return error.UnsupportedExpression;
+        const iterable = try s.localAt(e.iterable, 0) orelse return error.UnsupportedExpression;
         if (iterable != .sequence) return error.UnsupportedExpression;
         seq = iterable.sequence;
         index = try s.coerce(.{ .literal = 0 }, .qword);
@@ -340,8 +394,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program
         parts = loop.parts;
     }
     for (parts) |part| for (part) |inst| {
-        if (p.tag(inst) != .store_node) continue;
-        const store = p.storeOperands(inst);
+        const action = if (p.tag(inst) == .ensure_result_used) (try p.ifStatement(inst)).action else inst;
+        if (p.tag(action) != .store_node) continue;
+        const store = p.storeOperands(action);
         const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
         if (std.mem.findScalar(*ir.Ref, carried[0..len], current) != null) continue;
         if (len == carried.len) {
@@ -370,11 +425,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?Program
     for (parts) |part| for (part) |inst| {
         switch (p.tag(inst)) {
             .dbg_var_val => try s.bindLocal(p.data(inst).str_op.operand),
-            .store_node => try s.assign(p.storeOperands(inst)),
-            .ensure_result_used => {
-                const condition = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-                if (try s.guard(condition, result)) return error.UnsupportedBody;
-            },
+            .store_node => try s.assign(p.storeOperands(inst), null),
+            .ensure_result_used => if (try s.lowerIf(inst, result)) return error.UnsupportedBody,
             else => {},
         }
     };
@@ -472,8 +524,8 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (s.locals.get(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
-        .call, .field_call => {
-            const local = try s.lowerCall(i, depth);
+        .call, .field_call, .elem_ptr_load => {
+            const local = if (s.file.program.tag(i) == .elem_ptr_load) try s.lowerSubscript(i, depth) else try s.lowerCall(i, depth);
             return if (local == .boolean) local.boolean else error.UnsupportedCondition;
         },
         else => {},
@@ -497,7 +549,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
-        .call, .field_call => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, .byte)),
+        .call, .field_call, .elem_ptr_load => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, .byte)),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             if (cast.dest_type != .bool_type) return error.UnsupportedCondition;
@@ -664,7 +716,7 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     } else field: {
         const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
         const member = p.zir.nullTerminatedString(call.data.field_name_start);
-        if (s.localAt(call.data.obj_ptr)) |obj| {
+        if (try s.localAt(call.data.obj_ptr, depth + 1)) |obj| {
             if (obj != .record) return error.UnsupportedExpression;
             receiver = obj.record;
             target = .{ .owner = null, .name = try s.arena.print("{s}:{s}", .{ obj.record.ty.name, member }) };
@@ -695,7 +747,11 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             slots += 1;
             inputs[slots] = seq.len;
         } else if (ty.elem == .record) {
-            const obj = s.locals.get(arg) orelse try s.aggregateInit(arg.toIndex() orelse return error.TypeMismatch, depth + 1);
+            const obj = s.locals.get(arg) orelse blk: {
+                const inst = arg.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(inst) == .elem_ptr_load) break :blk try s.lowerSubscript(inst, depth + 1);
+                break :blk try s.aggregateInit(inst, depth + 1);
+            };
             if (obj != .record or obj.record.ty != ty.elem.record) return error.TypeMismatch;
             inputs[slots] = obj.record.ptr;
         } else inputs[slots] = s.scalarValue(ty.elem.scalar, arg, depth + 1) catch |err| {
@@ -715,8 +771,12 @@ fn sliceArgument(s: *Sema, arg: Inst.Ref, depth: u32) !Sequence {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     const address = p.tag(i) == .ref;
-    const ref = if (address) p.data(i).un_tok.operand else arg;
-    const value = s.locals.get(ref) orelse try s.aggregateInit(ref.toIndex() orelse return error.TypeMismatch, depth);
+    var base = arg;
+    if (address) {
+        const operand = p.data(i).un_tok.operand.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(operand) == .coerce_ptr_elem_ty) base = p.zir.extraData(Inst.Bin, p.data(operand).pl_node.payload_index).data.rhs;
+    }
+    const value = try s.localAt(base, depth) orelse return error.TypeMismatch;
     if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
     return value.sequence;
 }
@@ -732,9 +792,15 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
     const d = p.data(i);
     switch (p.tag(i)) {
         .int => return .{ .literal = d.int },
-        .load => return .{ .value = s.variables.get(d.un_node.operand) orelse return error.UnsupportedExpression },
-        .call, .field_call => {
-            const local = try s.lowerCall(i, depth);
+        .load => {
+            const current = s.variables.get(d.un_node.operand) orelse return error.UnsupportedExpression;
+            const value = s.values.items[current];
+            // A mutable local is runtime even when its last store was a literal.
+            if (value.kind != .constant) return .{ .value = current };
+            return .{ .value = try s.add(.{ .width = value.width, .kind = .{ .copy = current } }) };
+        },
+        .call, .field_call, .elem_ptr_load => {
+            const local = if (p.tag(i) == .elem_ptr_load) try s.lowerSubscript(i, depth) else try s.lowerCall(i, depth);
             return if (local == .integer) local.integer else error.UnsupportedExpression;
         },
         .bit_not, .byte_swap, .bit_reverse => |tag| {
@@ -798,7 +864,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
         .field_ptr_load => {
             const field = p.zir.extraData(Inst.Field, d.pl_node.payload_index).data;
             const name = p.zir.nullTerminatedString(field.field_name_start);
-            if (s.localAt(field.lhs)) |obj| {
+            if (try s.localAt(field.lhs, depth + 1)) |obj| {
                 if (obj == .sequence and std.mem.eql(u8, name, "len")) return .{ .value = obj.sequence.len };
                 if (obj != .record) return error.UnsupportedExpression;
                 const record = obj.record;

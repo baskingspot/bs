@@ -11,6 +11,7 @@ const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 const ir = @import("ir");
+const iteration = @import("iteration");
 const LineIndex = @import("source").LineIndex;
 const Layout = @import("types").Layout;
 
@@ -376,25 +377,23 @@ fn blockBody(p: *const Program, i: Inst.Index) []const Inst.Index {
     return p.zir.bodySlice(block.end, block.data.body_len);
 }
 
-pub fn assignment(p: *const Program, node: Ast.Node.Index) bool {
-    return switch (p.tree.nodeTag(node)) {
-        .assign, .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_div, .assign_mod, .assign_bit_and, .assign_bit_or, .assign_bit_xor => true,
-        else => false,
-    };
-}
-
 pub fn storeOperands(p: *const Program, inst: Inst.Index) Inst.Bin {
     return p.zir.extraData(Inst.Bin, p.data(inst).pl_node.payload_index).data;
 }
 
-pub fn returnGuard(p: *const Program, stmt: Ast.Node.Index) bool {
-    if (p.tree.nodeTag(stmt) != .if_simple) return false;
-    const guard = p.tree.ifSimple(stmt);
-    if (guard.payload_token != null) return false;
-    return switch (p.tree.nodeTag(guard.ast.then_expr)) {
-        .@"return", .unreachable_literal => true,
-        else => false,
-    };
+/// An assignment rejoins through a void break. A return guard ends its arm directly.
+pub fn ifStatement(p: *const Program, inst: Inst.Index) !struct { condition: Inst.Ref, action: Inst.Index } {
+    const block = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+    if (p.tag(block) != .block) return error.UnsupportedBody;
+    const cond = try p.conditional(block);
+    if (cond.no.len != 1 or try p.result(cond.no) != .void_value or cond.yes.len == 0) return error.UnsupportedBody;
+    var action = cond.yes[cond.yes.len - 1];
+    if (p.tag(action) == .@"break") {
+        if (cond.yes.len < 2 or try p.result(cond.yes) != .void_value) return error.UnsupportedBody;
+        action = cond.yes[cond.yes.len - 2];
+        if (p.tag(action) != .store_node) return error.UnsupportedBody;
+    }
+    return .{ .condition = cond.condition, .action = action };
 }
 
 pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !struct { condition_ref: Inst.Ref, parts: [2][]const Inst.Index } {
@@ -413,23 +412,7 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !stru
     const parts = [2][]const Inst.Index{ p.blockBody(cond.yes[0]), cond.yes[1..] };
     const nodes = [2][]const Ast.Node.Index{ stmts, if (cont) |step| &.{step} else &.{} };
     for (parts, nodes) |instructions, statements| {
-        var n: usize = 0;
-        for (instructions) |inst| {
-            if (p.tag(inst) != .store_node and p.tag(inst) != .dbg_var_val and p.tag(inst) != .ensure_result_used) continue;
-            if (n == statements.len) return error.UnsupportedBody;
-            const node = statements[n];
-            if (p.tag(inst) == .store_node) {
-                if (!p.assignment(node)) return error.UnsupportedBody;
-            } else if (p.tag(inst) == .ensure_result_used) {
-                if (!p.returnGuard(node)) return error.UnsupportedBody;
-            } else {
-                if (p.tree.nodeTag(node) != .simple_var_decl) return error.UnsupportedBody;
-                const local = p.tree.simpleVarDecl(node);
-                if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const or local.comptime_token != null) return error.UnsupportedBody;
-            }
-            n += 1;
-        }
-        if (n != statements.len) return error.UnsupportedBody;
+        try iteration.validateStatements(p.tree, p.zir, instructions, statements);
     }
     return .{ .condition_ref = cond.condition, .parts = parts };
 }

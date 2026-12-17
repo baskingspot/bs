@@ -96,7 +96,8 @@ pub const Value = struct {
         data: u32,
         load: struct { ptr: Ref, offset: u32 },
         store: struct { ptr: Ref, offset: u32, value: Ref },
-        bounds: struct { index: Ref, len: Ref },
+        bounds: struct { index: Ref, len: Ref, inclusive: bool = false },
+        copy: Ref,
         unary: struct { op: Unary, operand: Ref },
         binary: struct { op: Op, lhs: Ref, rhs: Ref },
         widen: Ref,
@@ -330,6 +331,7 @@ pub const Function = struct {
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
                     for (f.arguments[call.start..][0..call.len]) |ref| _ = try f.widthOf(chain, index, i, ref);
                 },
+                .copy => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
                 .unary => |u| if (try f.widthOf(chain, index, i, u.operand) != v.width) return error.WidthMismatch,
                 .binary => |b| {
                     const lhs = try f.widthOf(chain, index, i, b.lhs);
@@ -392,7 +394,7 @@ pub const Function = struct {
                         try mem.store(address, @backingInt(v.width) / 8, scratch[s.value]);
                         break :blk scratch[s.value];
                     },
-                    .bounds => |b| if (scratch[b.index] < scratch[b.len]) scratch[b.index] else return error.OutOfBounds,
+                    .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .call => |call| blk: {
                         if (remaining.len == 0 or remaining[0].arguments.len != call.len) return error.CallMismatch;
@@ -405,7 +407,7 @@ pub const Function = struct {
                     },
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
                     .binary => |b| try b.op.eval(v.width, scratch[b.lhs], scratch[b.rhs]),
-                    .widen => |ref| scratch[ref],
+                    .copy, .widen => |ref| scratch[ref],
                     .narrow => |n| blk: {
                         const operand = scratch[n.operand];
                         if (n.checked) break :blk operand;
