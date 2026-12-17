@@ -79,6 +79,8 @@ The session requests a root basename and one canonical package path at a time. `
 
 `bs2 test --listen=-` builds the filtered test image without executing it. A check-only update returns a digest of the selected inputs without writing an image. The image itself accepts `--listen=-` to report test names and run tests by index, even if a restart precedes the next run. With three tests, one test and no tests, valid transcripts matched Zig 0.17.1 byte for byte. A Debug Zig Maker and configurer drove both protocols through `addTest` and `addRunArtifact`. The compiler and test process have separate protocols; only the latter sees individual test results.
 
+`bs2 build` runs a Zig 0.17.1 build graph on x86_64 Linux. Zig builds Maker and its configurer in Debug. Maker invokes bs2 for the project's supported Debug compilation steps. `zig build test-bs2-build` runs a single-module project with an executable and a test, separately from the edit loop. The executable is named `configurer` to check that a project artifact with the tool's name still goes through bs2.
+
 **A build answers a question about one immutable revision.** Given the same inputs and requested roots, a fresh session, an edited session and a session with a different legal work order must give the same answer. History may change how much work we do. It must never decide which program we compile.
 
 ## A module is the unit of parallel development

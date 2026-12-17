@@ -16,11 +16,13 @@ fn libraryPath(dir: []const u8) ![]const u8 {
     return dir;
 }
 
+pub const Env = struct { version: []const u8, lib_dir: []const u8, global_cache_dir: []const u8 };
+
 /// Decode the selected compiler's `zig env` in the revision arena. Check
 /// the release again in case a shim changed since the version probe.
-pub fn libraryFromEnv(arena: std.mem.Allocator, output: [:0]const u8) ![]const u8 {
+pub fn parseEnv(arena: std.mem.Allocator, output: [:0]const u8) !Env {
     var diagnostics: std.zon.parse.Diagnostics = undefined;
-    const env = std.zon.parse.fromSlice(struct { version: []const u8, lib_dir: []const u8 }, .{
+    const env = std.zon.parse.fromSlice(Env, .{
         .gpa = arena,
         .arena = arena,
         .source = output,
@@ -31,7 +33,8 @@ pub fn libraryFromEnv(arena: std.mem.Allocator, output: [:0]const u8) ![]const u
         error.OutOfMemory => return err,
     };
     if (!std.mem.eql(u8, env.version, version)) return error.InvalidZigEnv;
-    return libraryPath(env.lib_dir);
+    _ = try libraryPath(env.lib_dir);
+    return env;
 }
 
 test "library overrides are authoritative even when invalid" {
@@ -47,12 +50,14 @@ test "zig env requires the selected release and decodes the library path" {
     for ([_][:0]const u8{
         "bad output",
         ".{ .version = \"0.17.1\" }",
-        ".{ .version = \"0.17.10\", .lib_dir = \"lib\" }",
-    }) |bad| try testing.expectError(error.InvalidZigEnv, libraryFromEnv(arena.allocator(), bad));
+        ".{ .version = \"0.17.10\", .lib_dir = \"lib\", .global_cache_dir = \"cache\" }",
+    }) |bad| try testing.expectError(error.InvalidZigEnv, parseEnv(arena.allocator(), bad));
     const good =
-        \\.{ .extra = .{}, .lib_dir = "a\"b/lib", .version = "0.17.1" }
+        \\.{ .extra = .{}, .lib_dir = "a\"b/lib", .version = "0.17.1", .global_cache_dir = "my cache" }
     ;
-    try testing.expectEqualStrings("a\"b/lib", try libraryFromEnv(arena.allocator(), good));
+    const env = try parseEnv(arena.allocator(), good);
+    try testing.expectEqualStrings("a\"b/lib", env.lib_dir);
+    try testing.expectEqualStrings("my cache", env.global_cache_dir);
 }
 
 pub const Candidate = struct {

@@ -36,9 +36,53 @@ pub fn main(init: std.process.Init) !u8 {
     return status;
 }
 
+fn zigEnv(arena: Allocator, io: Io, zig: []const u8) !toolchain.Env {
+    const result = try std.process.run(arena, io, .{
+        .argv = &.{ zig, "env" },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(4096),
+    });
+    if (!result.term.success()) return error.ZigEnvFailed;
+    return toolchain.parseEnv(arena, try arena.dupeSentinel(u8, result.stdout, 0));
+}
+
+fn build(init: std.process.Init, command: cli.Command) !u8 {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.UnsupportedBackend;
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const zig = try c_sources.discover(arena, io, init.environ_map);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(arena, zig);
+    if (command == .configurer) {
+        try argv.appendSlice(arena, command.configurer);
+    } else {
+        const env = try zigEnv(arena, io, zig);
+        var args = command.build;
+        const override = if (args.len != 0) std.mem.cutPrefix(u8, args[0], "--zig-lib=") else null;
+        if (override != null) args = args[1..];
+        const lib = try Dir.cwd().realPathFileAlloc(io, override orelse env.lib_dir, arena);
+        const self = try std.process.executablePathAlloc(io, arena);
+        var seed: u32 = undefined;
+        io.random(std.mem.asBytes(&seed));
+        // Let Zig cache its own Debug Maker. Like jitCmd, supply the private
+        // prefix before the untouched build arguments, with bs2 as compiler.
+        try argv.appendSlice(arena, &.{ "run", try Dir.path.join(arena, &.{ lib, "compiler/Maker.zig" }), "-O", "Debug", "--zig-lib-dir", lib, "--" });
+        try argv.appendSlice(arena, &.{
+            "build",
+            try arena.print("--zig-lib={s}", .{lib}),
+            try arena.print("--zig={s}", .{self}),
+            try arena.print("--global-cache={s}", .{env.global_cache_dir}),
+            try arena.print("--seed={d}", .{seed}),
+        });
+        try argv.appendSlice(arena, args);
+    }
+    return std.process.replace(io, .{ .argv = argv.items });
+}
+
 fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8 {
     const io = init.io;
     const root, const triple, const run = switch (command) {
+        .build, .configurer => return build(init, command),
         .help, .version => {
             try Io.File.stdout().writeStreamingAll(io, if (command == .help) cli.usage else toolchain.version ++ "\n");
             return 0;
@@ -180,13 +224,7 @@ const Revision = struct {
             else => unreachable,
         };
         if (try toolchain.libraryOverride(flag, process.environ_map.get("ZIG_LIB_DIR"))) |lib| return lib;
-        const result = try std.process.run(r.arena, process.io, .{
-            .argv = &.{ try r.upstream(process), "env" },
-            .stdout_limit = .limited(64 * 1024),
-            .stderr_limit = .limited(4096),
-        });
-        if (!result.term.success()) return error.ZigEnvFailed;
-        return toolchain.libraryFromEnv(r.arena, try r.arena.dupeSentinel(u8, result.stdout, 0));
+        return (try zigEnv(r.arena, process.io, try r.upstream(process))).lib_dir;
     }
 
     fn watch(r: *Revision, input: []const u8) !void {

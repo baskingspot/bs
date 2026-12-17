@@ -215,6 +215,33 @@ pub fn build(b: *std.Build) void {
         smoke.addFileArg(root);
         smoke.expectExitCode(42);
         bs2_step.dependOn(&smoke.step);
+
+        const project = b.addWriteFiles();
+        _ = project.add("app.zig",
+            \\export fn main() u8 { return 42; }
+            \\test "answer" { if (main() != 42) return error.Wrong; }
+        );
+        const graph = b.addRunArtifact(driver_exe);
+        graph.addArgs(&.{ "build", "check", "--summary", "all", "--color", "off", "--build-file" });
+        graph.addFileArg(project.add("build.zig",
+            \\const std = @import("std");
+            \\comptime { if (@import("builtin").mode != .debug) @compileError("expected a Debug configurer"); }
+            \\pub fn build(b: *std.Build) void {
+            \\    const root = b.createModule(.{ .root_source_file = b.path("app.zig"), .target = b.graph.host, .optimize = .debug });
+            \\    const exe = b.addExecutable(.{ .name = "configurer", .root_module = root });
+            \\    const run = b.addRunArtifact(exe);
+            \\    run.expectExitCode(42);
+            \\    const check = b.step("check", "Run both artifacts");
+            \\    check.dependOn(&run.step);
+            \\    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = root })).step);
+            \\}
+        ));
+        graph.addArg("--cache-dir");
+        _ = graph.addOutputDirectoryArg2("project cache", .{});
+        graph.expectExitCode(0);
+        graph.expectStdErrMatch("1/1 tests passed");
+        b.step("test-bs2-build", "Run a Debug build graph with upstream Maker").dependOn(&graph.step);
+
         const c_smoke = b.addRunArtifact(driver_exe);
         c_smoke.addArg("run");
         c_smoke.addFileArg(inputs.add("caller.zig",

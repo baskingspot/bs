@@ -11,6 +11,7 @@ const translate_c = @import("translate_c");
 
 pub const usage =
     \\Usage: bs2 build-exe <root.zig> [options] [-femit-bin=<path>]
+    \\       bs2 build [steps] [options] [-- args...]
     \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-femit-bin=<path>]
     \\       bs2 build-exe <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
     \\       bs2 run <root.zig> [options]
@@ -31,6 +32,8 @@ pub const usage =
 pub const Command = union(enum) {
     help,
     version,
+    build: []const []const u8,
+    configurer: []const []const u8,
     build_exe: Build,
     build_obj: Build,
     run: Build,
@@ -72,6 +75,36 @@ pub const Build = struct {
     listen: ?Listen,
 };
 
+/// Maker 0.17.1 uses the same compiler for its configurer and project steps.
+/// Match the tool's root and reserved imports, never an artifact name alone.
+fn isConfigurer(args: []const []const u8) bool {
+    const eql = std.mem.eql;
+    if (!eql(u8, args[0], "build-exe") or !eql(u8, args[args.len - 1], "--listen=-")) return false;
+    var lib: ?[]const u8 = null;
+    var matched = false;
+    for (args[0 .. args.len - 1], 0..) |arg, i| {
+        if (std.mem.startsWith(u8, arg, "-O")) return false;
+        if (eql(u8, arg, "--zig-lib-dir")) lib = args[i + 1];
+        if (matched or !std.mem.startsWith(u8, arg, "-M")) continue;
+        const path = std.mem.cutPrefix(u8, arg, "-Mroot=") orelse return false;
+        const suffix = std.mem.cutPrefix(u8, path, lib orelse return false) orelse return false;
+        if (!eql(u8, suffix, "/compiler/configurer.zig") or i < 4) return false;
+        for (args[i - 4 .. i], [_][]const u8{ "--dep", "@build", "--dep", "@dependencies" }) |got, want| {
+            if (!eql(u8, got, want)) return false;
+        }
+        matched = true;
+    }
+    return matched;
+}
+
+test "only Maker's Debug configurer goes to Zig" {
+    const tool = [_][]const u8{ "--zig-lib-dir", "/zig/lib", "--dep", "@build", "--dep", "@dependencies", "-Mroot=/zig/lib/compiler/configurer.zig", "--listen=-" };
+    try testing.expect(isConfigurer(&(.{"build-exe"} ++ tool)));
+    try testing.expect(!isConfigurer(&(.{"test"} ++ tool)));
+    try testing.expect(!isConfigurer(&(.{ "build-exe", "-Ofast" } ++ tool)));
+    try testing.expect(!isConfigurer(&.{ "build-exe", "--name", "configurer", "-Mroot=app.zig", "--listen=-" }));
+}
+
 /// The result borrows argument bytes. The arena owns the input and filter lists,
 /// including any storage allocated before a parse error.
 pub fn parse(arena: Allocator, args: []const []const u8) !Command {
@@ -82,6 +115,8 @@ pub fn parse(arena: Allocator, args: []const []const u8) !Command {
 pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *?[]const u8) !Command {
     if (args.len == 0) return error.MissingCommand;
     const cmd = args[0];
+    if (std.mem.eql(u8, cmd, "build")) return .{ .build = args[1..] };
+    if (isConfigurer(args)) return .{ .configurer = args };
     if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         if (args.len != 1) return error.UnexpectedArgument;
         return .help;
@@ -311,7 +346,7 @@ test "standalone commands take no operands" {
     for ([_][]const u8{ "help", "-h", "--help" }) |cmd| try testing.expect(try parse(testing.allocator, &.{cmd}) == .help);
     for ([_][]const u8{ "version", "--version" }) |cmd| try testing.expect(try parse(testing.allocator, &.{cmd}) == .version);
     try testing.expectError(error.MissingCommand, parse(testing.allocator, &.{}));
-    try testing.expectError(error.UnknownCommand, parse(testing.allocator, &.{"build"}));
+    try testing.expectError(error.UnknownCommand, parse(testing.allocator, &.{"unknown"}));
     try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "help", "run" }));
     try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "version", "-h" }));
 }
