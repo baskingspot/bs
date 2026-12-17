@@ -249,8 +249,21 @@ pub fn build(b: *std.Build) void {
         smoke.expectExitCode(42);
         bs2_step.dependOn(&smoke.step);
 
+        const build_test = b.step("test-bs2-build", "Check Debug builds directly and through upstream Maker");
         const project = b.addWriteFiles();
         _ = project.add("offset.zig", "export fn offset() u8 { return 3; }");
+        const external = project.add("external.zig", "extern fn unresolved() u8; pub fn main() u8 { return unresolved(); }");
+        const valid = b.addRunArtifact(driver_exe);
+        valid.addArgs(&.{ "build-exe", "-fno-emit-bin" });
+        valid.addFileArg(external);
+        valid.expectExitCode(0);
+        build_test.dependOn(&valid.step);
+        const bad = b.addRunArtifact(driver_exe);
+        bad.addArgs(&.{ "build-obj", "-fno-emit-bin" });
+        bad.addFileArg(inputs.add("overflow.zig", "pub fn main() u8 { return 256; }"));
+        bad.expectExitCode(1);
+        bad.expectStdErrMatch("type 'u8' cannot represent integer value '256'");
+        build_test.dependOn(&bad.step);
         _ = project.add("caller.zig", "extern fn offset() u8; extern fn base() u8; export fn main() u8 { return base() + offset(); }");
         _ = project.add("delta.h", "#define BASE 31\n");
         _ = project.add("include/base.h", "#error expected the object's header first\n");
@@ -282,6 +295,9 @@ pub fn build(b: *std.Build) void {
             \\    const linked = b.addRunArtifact(b.addExecutable(.{ .name = "linked", .root_module = caller }));
             \\    linked.expectExitCode(43);
             \\    const check = b.step("check", "Run all artifacts");
+            \\    const external = b.createModule(.{ .root_source_file = b.path("external.zig"), .target = b.graph.host, .optimize = .debug });
+            \\    check.dependOn(&b.addExecutable(.{ .name = "check-exe", .root_module = external }).step);
+            \\    check.dependOn(&b.addObject(.{ .name = "check-obj", .root_module = obj.root_module }).step);
             \\    check.dependOn(&linked.step);
             \\    check.dependOn(&run.step);
             \\    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = root })).step);
@@ -291,7 +307,7 @@ pub fn build(b: *std.Build) void {
         _ = graph.addOutputDirectoryArg2("project cache", .{});
         graph.expectExitCode(0);
         graph.expectStdErrMatch("1/1 tests passed");
-        b.step("test-bs2-build", "Run a Debug build graph with upstream Maker").dependOn(&graph.step);
+        build_test.dependOn(&graph.step);
 
         const c_smoke = b.addRunArtifact(driver_exe);
         c_smoke.addArg("run");

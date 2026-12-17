@@ -129,14 +129,14 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         return 1;
     };
     // The final supply analyzed all selected roots and their dependencies.
-    if (command == .@"test" and command.@"test".emit == .none) return 0;
+    if (command.checkOnly()) return 0;
     try session.generate();
     const image = try session.finishWithInputs(revision.objects, revision.archives);
     defer init.gpa.free(image);
 
     const output: ?[]const u8 = switch (command) {
-        .build_exe => |b| b.output orelse Dir.path.stem(root),
-        .build_obj => |b| b.output orelse try init.arena.allocator().print("{s}.o", .{Dir.path.stem(root)}),
+        .build_exe => |b| if (b.emit == .path) b.emit.path else Dir.path.stem(root),
+        .build_obj => |b| if (b.emit == .path) b.emit.path else try init.arena.allocator().print("{s}.o", .{Dir.path.stem(root)}),
         .@"test" => |t| if (t.emit == .path) t.emit.path else null,
         else => null,
     };
@@ -250,7 +250,8 @@ const Revision = struct {
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| try session.requestTests(basename, t.filters),
             .build_obj => try session.request(basename, null),
-            .build_exe, .run => |b| if (b.entry) |name| try session.request(basename, name) else try session.requestMain(basename),
+            // -fentry selects a linker symbol. A check still analyzes Zig's main.
+            .build_exe, .run => |b| if (b.entry != null and !command.checkOnly()) try session.request(basename, b.entry.?) else try session.requestMain(basename),
             else => unreachable,
         };
         // supply rolls back its own failures and leaves the diagnostic for us.
@@ -305,21 +306,39 @@ const Revision = struct {
 
     fn update(r: *Revision, process: std.process.Init, session: *Session, command: cli.Command) !std.Build.Cache.BinDigest {
         // Zig reports a digest even for a successful check with no output file.
-        if (command == .@"test" and command.@"test".emit == .none) {
+        const opts = command.listener().?;
+        if (command.checkOnly()) {
             r.check_hash = .{};
-            r.check_hash.?.addBytes(command.@"test".target);
-            r.check_hash.?.addListOfBytes(command.@"test".filters);
+            const hash = &r.check_hash.?;
+            hash.addBytes(@tagName(command));
+            hash.addBytes(opts.name);
+            switch (command) {
+                .build_exe, .build_obj => |b| {
+                    hash.addBytes(b.target);
+                    hash.addOptionalBytes(b.entry);
+                },
+                .@"test" => |t| {
+                    hash.addBytes(t.target);
+                    hash.addListOfBytes(t.filters);
+                },
+                else => unreachable,
+            }
         }
         try r.analyze(process, session, command);
         errdefer session.cancel();
-        if (r.check_hash) |hash| {
+        if (r.check_hash) |*hash| {
             session.cancel();
+            for ([_][]const Session.LinkInput{ r.objects, r.archives }) |inputs| {
+                for (inputs) |input| {
+                    hash.addBytes(input.name);
+                    hash.addBytes(input.bytes);
+                }
+            }
             return hash.peekBin();
         }
         try session.generate();
         const image = try session.finishWithInputs(r.objects, r.archives);
         defer session.gpa.free(image);
-        const opts = command.listener().?;
         var digest: std.Build.Cache.BinDigest = undefined;
         std.crypto.hash.Blake3.hash(image, &digest, .{});
         const output = try r.arena.print("{s}/o/{x}/{s}", .{ opts.cache_dir, &digest, opts.name });

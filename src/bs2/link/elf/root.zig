@@ -19,7 +19,8 @@ pub const Startup = enum {
     status,
     error_void,
 
-    fn bytes(mode: Startup) []const u8 {
+    /// The initial call has a rel32 displacement at byte one.
+    pub fn bytes(mode: Startup) []const u8 {
         const call = "\xe8\x00\x00\x00\x00";
         const exit = "\xb8\x3c\x00\x00\x00\x0f\x05";
         return switch (mode) {

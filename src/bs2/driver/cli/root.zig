@@ -12,9 +12,9 @@ const import_path = @import("import_path");
 const translate_c = @import("translate_c");
 
 pub const usage =
-    \\Usage: bs2 build-exe <root.zig> [options] [-femit-bin=<path>]
+    \\Usage: bs2 build-exe <root.zig> [options] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 build [steps] [options] [-- args...]
-    \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-femit-bin=<path>]
+    \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 (build-exe | build-obj) <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
     \\       bs2 run <root.zig> [options]
     \\       bs2 translate-c <header.h> [-I dir] [-isystem dir] [-D name[=value]] [-target <triple>] [-O Debug]
@@ -43,6 +43,13 @@ pub const Command = union(enum) {
     run: Build,
     translate_c: translate_c.Request,
     @"test": Test,
+
+    pub fn checkOnly(command: Command) bool {
+        return switch (command) {
+            inline .build_exe, .build_obj, .@"test" => |b| b.emit == .none,
+            else => false,
+        };
+    }
 
     pub fn listener(command: Command) ?Listen {
         return switch (command) {
@@ -92,9 +99,9 @@ pub const Graph = struct {
     }
 };
 
-pub const Test = struct {
-    const Emit = union(enum) { none, temporary, path: []const u8 };
+const Emit = union(enum) { none, default, path: []const u8 };
 
+pub const Test = struct {
     root: []const u8,
     graph: Graph,
     zig_lib_dir: ?[]const u8,
@@ -114,7 +121,7 @@ pub const Build = struct {
     objects: []const []const u8,
     archives: []const []const u8,
     entry: ?[]const u8,
-    output: ?[]const u8,
+    emit: Emit,
     target: []const u8,
     listen: ?Listen,
 };
@@ -182,8 +189,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var archives: std.ArrayList([]const u8) = .empty;
     var root: ?[]const u8 = null;
     var entry: ?[]const u8 = null;
-    var output: ?[]const u8 = null;
-    var emit: Test.Emit = .temporary;
+    var emit: Emit = .default;
     var no_exec = false;
     var target: ?[]const u8 = null;
     var debug = false;
@@ -263,16 +269,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             entry = name;
         } else if (std.mem.cutPrefix(u8, arg, "-femit-bin=")) |path| {
             if (run) return error.UnsupportedOption;
-            if (is_test) {
-                emit = .{ .path = path };
-            } else {
-                if (output != null) return error.DuplicateOption;
-                if (path.len == 0) return error.InvalidOutput;
-                output = path;
-            }
-        } else if (is_test and std.mem.eql(u8, arg, "-femit-bin")) {
-            emit = .temporary;
-        } else if (is_test and std.mem.eql(u8, arg, "-fno-emit-bin")) {
+            emit = .{ .path = path };
+        } else if (!run and std.mem.eql(u8, arg, "-femit-bin")) {
+            emit = .default;
+        } else if (!run and std.mem.eql(u8, arg, "-fno-emit-bin")) {
             emit = .none;
         } else if (is_test and std.mem.eql(u8, arg, "--test-no-exec")) {
             no_exec = true;
@@ -314,7 +314,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         return error.UnsupportedOption;
     };
     if (!listen and maker.count() != 0) return error.UnsupportedOption;
-    if (listen and (output != null or emit == .path)) return error.ListenWithExplicitOutput;
+    if (listen and emit == .path) return error.ListenWithExplicitOutput;
     const default_name = if (!is_test) Io.Dir.path.stem(file) else if (graph.modules.count() != 0) graph.modules.keys()[0] else "test";
     const name = maker.get(.@"--name") orelse default_name;
     if (listen and (name.len == 0 or std.mem.findAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))) return error.InvalidOutput;
@@ -341,7 +341,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .c_options = c_options.items,
         .objects = objects.items,
         .archives = archives.items,
-        .output = output,
+        .emit = emit,
         .entry = entry,
         .target = triple,
         .listen = listener,
@@ -404,7 +404,7 @@ test "C options keep order and duplicates across source arguments" {
 test "build-obj accepts a direct destination or a Maker listener but no entry" {
     const a = testing.allocator;
     const b = (try parse(a, &.{ "build-obj", "-O", "Debug", "src/math.zig", "-femit-bin=lib.o" })).build_obj;
-    try testing.expectEqualStrings("lib.o", b.output.?);
+    try testing.expectEqualStrings("lib.o", b.emit.path);
     try testing.expect(b.listen == null);
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-obj", "math.zig", "-fentry=start" }));
     try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "build-obj", "math.zig", "--listen=-", "-femit-bin=lib.o" }));
@@ -531,8 +531,22 @@ test "test shares build validation but has its own options" {
     try testing.expectError(error.InvalidOutput, parse(a, &.{ "test", "a.zig", "-femit-bin=" }));
     for ([_][]const u8{ "run", "build-exe" }) |cmd| {
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "--test-filter", "x" }));
-        try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "-fno-emit-bin" }));
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "--test-no-exec" }));
+    }
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "a.zig", "-fno-emit-bin" }));
+}
+
+test "last emission option selects check, default or named output for builds and Maker" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ "build-exe", "build-obj" }) |cmd| {
+        const check = try parse(a, &.{ cmd, "-femit-bin=x", "a.zig", "-fno-emit-bin", "--listen=-" });
+        try testing.expect(check.checkOnly() and check.listener() != null);
+        const emit = try parse(a, &.{ cmd, "a.zig", "-fno-emit-bin", "-femit-bin" });
+        try testing.expect(!emit.checkOnly());
+        const named = try parse(a, &.{ cmd, "a.zig", "-fno-emit-bin", "-femit-bin=y" });
+        try testing.expectEqualStrings("y", if (named == .build_exe) named.build_exe.emit.path else named.build_obj.emit.path);
     }
 }
 
@@ -541,7 +555,7 @@ test "last test emission option wins independently of --test-no-exec" {
     const check = (try parse(a, &.{ "test", "-femit-bin=x", "a.zig", "-fno-emit-bin" })).@"test";
     try testing.expect(check.emit == .none);
     const run = (try parse(a, &.{ "test", "a.zig", "-femit-bin=x", "-femit-bin" })).@"test";
-    try testing.expect(run.emit == .temporary and !run.no_exec);
+    try testing.expect(run.emit == .default and !run.no_exec);
     const build = (try parse(a, &.{ "test", "--test-no-exec", "-fno-emit-bin", "a.zig", "-femit-bin=x=y" })).@"test";
     try testing.expectEqualStrings("x=y", build.emit.path);
     try testing.expect(build.no_exec);
@@ -579,9 +593,10 @@ test "generated option subsets and orderings preserve values and reject repeats"
                 try testing.expectEqualStrings("src/a b.zig", build.root);
                 try testing.expectEqualDeep(@as(?[]const u8, if (mask & 1 != 0) "start_2" else null), build.entry);
                 try testing.expectEqualStrings(if (mask & 2 != 0) "x86_64-linux" else "native", build.target);
-                try testing.expectEqualDeep(@as(?[]const u8, if (mask & 8 != 0) "out=a" else null), build.output);
+                try testing.expectEqualDeep(@as(Emit, if (mask & 8 != 0) .{ .path = "out=a" } else .default), build.emit);
                 for (groups[1..], 0..) |group, bit| {
                     if ((mask >> @intCast(bit)) & 1 == 0) continue;
+                    if (bit == 3) continue; // Emission options override earlier ones.
                     @memcpy(args[n..][0..group.len], group);
                     try testing.expectError(error.DuplicateOption, parse(testing.allocator, args[0 .. n + group.len]));
                 }
@@ -594,7 +609,7 @@ test "malformed builds fail before reaching the host" {
     try testing.expectError(error.MissingRoot, parse(testing.allocator, &.{ "run", "-O", "Debug" }));
     try testing.expectError(error.InvalidRoot, parse(testing.allocator, &.{ "build-exe", "a.cpp" }));
     try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "run", "a.zig", "b.zig" }));
-    for ([_][]const u8{ "--", "-OReleaseFast", "-fentry", "-femit-bin", "-lc" }) |arg| {
+    for ([_][]const u8{ "--", "-OReleaseFast", "-fentry", "-lc" }) |arg| {
         try testing.expectError(error.UnsupportedOption, parse(testing.allocator, &.{ "build-exe", "a.zig", arg }));
     }
     try testing.expectError(error.InvalidEntry, parse(testing.allocator, &.{ "run", "a.zig", "-fentry=" }));

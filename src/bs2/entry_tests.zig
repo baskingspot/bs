@@ -2,6 +2,8 @@ const std = @import("std");
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const objects = @import("objects");
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -65,4 +67,32 @@ test "only a public root main with a supported signature is an implicit Zig entr
     _ = try s.requestMain("root.zig");
     try testing.expectEqualStrings("lib.zig", (try s.supply("const lib = @import(\"lib.zig\");")).?);
     try testing.expectError(error.MissingEntry, s.supply("pub fn main() u8 { return 42; }"));
+}
+
+test "objects demand public main and relocate startup without exporting the Zig function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedEntry, s.supply("pub fn main() u16 { return 42; }"));
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.OutOfRange, s.supply("pub fn main() u8 { return 300; }"));
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply("fn main() u8 { return 300; }"));
+    s.cancel();
+
+    const source = "pub fn main() u8 { return 42; }";
+    const exe = try executable(&s, source);
+    defer gpa.free(exe);
+    for (0..2) |_| {
+        _ = try s.request("root.zig", null);
+        try testing.expectEqual(null, try s.supply(source));
+        try s.generate();
+        const obj = try s.finish();
+        defer gpa.free(obj);
+        try testing.expectEqual(1, s.committed.?.reused);
+        const inputs = [_]Session.LinkInput{.{ .name = "root.o", .bytes = obj }};
+        var linked = try objects.resolve(gpa, &.{}, &inputs, &.{}, "_start");
+        defer linked.deinit();
+        try testing.expectError(error.MissingSymbol, objects.resolve(gpa, &.{}, &inputs, &.{}, "main"));
+    }
 }

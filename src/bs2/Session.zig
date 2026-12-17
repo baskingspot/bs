@@ -88,8 +88,8 @@ const Snapshot = struct {
     files: Files = .empty,
     units: std.array_hash_map.String(Unit) = .empty,
     data: std.array_hash_map.String(Data) = .empty,
+    output: enum { object, explicit, implicit },
     entry: ?[]const u8,
-    default_main: bool = false,
     startup: elf.Startup = .status,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
@@ -204,30 +204,39 @@ const Snapshot = struct {
         try queue.reach(s, 0, .main_struct_inst, null);
         if (selection == null) {
             for (s.files.by_path.values()) |file| try queue.exports(file);
-            if (s.entry) |name| {
-                if (queue.work.get(name)) |entry| {
-                    const signature = (try entry.function.file.program.function(entry.function.decl, &.{})).signature;
-                    if (signature.count != 0 or signature.result != .scalar or signature.result.scalar == .boolean) return error.UnsupportedEntry;
-                } else {
-                    if (!s.default_main) return error.MissingEntry;
-                    const root = s.files.by_path.values()[0];
-                    const main = root.declaration(root.program.decls.getIndex("main") orelse return error.MissingEntry);
-                    if (!main.decl.is_pub or main.decl.linkage != .normal) return error.MissingEntry;
-                    try root.program.checkDecl(main.decl);
-                    const signature = (try root.program.function(main.decl, &.{})).signature;
-                    if (signature.count != 0) return error.UnsupportedEntry;
-                    switch (signature.result) {
-                        .plain_void => {}, // Sema returns zero for void.
-                        .error_void => s.startup = .error_void,
-                        .scalar => |ty| if (ty != .integer or ty.integer != ir.Width.byte.integer()) return error.UnsupportedEntry,
-                    }
-                    s.entry = main.symbol;
-                    try queue.work.put(scratch, main.symbol, .{ .function = main });
-                }
+            const exported = if (s.entry) |name| queue.work.get(name) else null;
+            if (exported) |entry| {
+                const signature = (try entry.function.file.program.function(entry.function.decl, &.{})).signature;
+                if (signature.count != 0 or signature.result != .scalar or signature.result.scalar == .boolean) return error.UnsupportedEntry;
+            } else switch (s.output) {
+                .explicit => return error.MissingEntry,
+                .implicit => if (!try s.demandMain(&queue)) return error.MissingEntry,
+                .object => _ = try s.demandMain(&queue),
             }
         }
         try s.units.ensureTotalCapacity(s.arena.allocator(), queue.work.count());
         return queue;
+    }
+
+    // Zig's startup also reaches a public root main in a relocatable object.
+    // The object can omit main; a default executable cannot.
+    fn demandMain(s: *Snapshot, queue: *Queue) !bool {
+        const root = s.files.by_path.values()[0];
+        const main = root.declaration(root.program.decls.getIndex("main") orelse return false);
+        if (!main.decl.is_pub or main.decl.linkage != .normal) return false;
+        if (root.program.decls.get("_start")) |start| if (start.is_pub) return false;
+        if (queue.work.contains("_start")) return error.DuplicateSymbol;
+        try root.program.checkDecl(main.decl);
+        const signature = (try root.program.function(main.decl, &.{})).signature;
+        if (signature.count != 0) return error.UnsupportedEntry;
+        switch (signature.result) {
+            .plain_void => {}, // Sema returns zero for void.
+            .error_void => s.startup = .error_void,
+            .scalar => |ty| if (ty != .integer or ty.integer != ir.Width.byte.integer()) return error.UnsupportedEntry,
+        }
+        s.entry = main.symbol;
+        try queue.demand(main);
+        return true;
     }
 
     fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator) !?[]const u8 {
@@ -420,12 +429,17 @@ pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void
 
 /// One synchronous source request at a time. A path is valid until supply
 /// or cancel. The driver can release the bytes as soon as supply returns.
-/// A null entry requests a relocatable object rooted at all exports.
+/// A null entry requests a relocatable object rooted at exports and public main.
 pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     if (s.state != .idle) return error.Busy;
     s.clearDiagnostic();
     try Files.checkPath(root);
-    s.state = .{ .discovering = .{ .snapshot = .{ .arena = .init(s.gpa), .pending = .init(s.gpa), .entry = entry }, .paths = .empty } };
+    s.state = .{ .discovering = .{ .snapshot = .{
+        .arena = .init(s.gpa),
+        .pending = .init(s.gpa),
+        .output = if (entry == null) .object else .explicit,
+        .entry = entry,
+    }, .paths = .empty } };
     errdefer s.cancel();
     const d = &s.state.discovering;
     const arena = d.snapshot.arena.allocator();
@@ -435,10 +449,10 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     return first;
 }
 
-/// Only the implicit executable entry may resolve to a file-local Zig main.
+/// The default executable entry may resolve to a file-local Zig main.
 pub fn requestMain(s: *Session, root: []const u8) ![]const u8 {
     const path = try s.request(root, "main");
-    s.state.discovering.snapshot.default_main = true;
+    s.state.discovering.snapshot.output = .implicit;
     return path;
 }
 
@@ -514,9 +528,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
 
 fn sameEntry(a: *const Snapshot, b: *const Snapshot) bool {
     // Compare requests, not the file-qualified symbol resolved by roots.
-    if (a.default_main or b.default_main) return a.default_main and b.default_main;
-    if (a.entry == null or b.entry == null) return a.entry == null and b.entry == null;
-    return std.mem.eql(u8, a.entry.?, b.entry.?);
+    return a.output == b.output and (a.output != .explicit or std.mem.eql(u8, a.entry.?, b.entry.?));
 }
 
 pub fn cancel(s: *Session) void {
@@ -625,8 +637,14 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     const count = attempt.units.count();
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
-    const atoms = try scratch.allocator().alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null)));
+    const object_start = attempt.output == .object and attempt.entry != null;
+    const atoms = try scratch.allocator().alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null or object_start)));
     if (attempt.tests) |tests| atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols);
+    var call: [1]Rel32 = undefined;
+    if (object_start) {
+        call[0] = .call(attempt.entry.?, 1);
+        atoms[count] = .{ .name = "_start", .file = attempt.files.by_path.keys()[0], .line = 1, .code = attempt.startup.bytes(), .calls = &call };
+    }
     for (atoms[0..count], attempt.units.keys(), attempt.units.values()) |*atom, name, *u| {
         atom.* = .{
             .name = name,
@@ -636,16 +654,16 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
             .code = u.state.done,
         };
     }
-    const image = if (direct.len != 0 or archives.len != 0) linked: {
-        const entry = attempt.entry orelse return error.UnsupportedLinkInput;
+    const image = if (attempt.output == .object) object: {
+        if (direct.len != 0 or archives.len != 0) return error.UnsupportedLinkInput;
+        break :object try elf_relocatable.link(s.gpa, atoms, attempt.data.values());
+    } else if (direct.len != 0 or archives.len != 0) linked: {
+        const entry = attempt.entry.?;
         var resolved = try objects.resolve(s.gpa, atoms, direct, archives, entry);
         defer resolved.deinit();
         const data = try std.mem.concat(resolved.arena.allocator(), Data, &.{ attempt.data.values(), resolved.data });
         break :linked try elf.linkExecutable(s.gpa, resolved.atoms, data, entry, attempt.startup);
-    } else if (attempt.entry) |entry|
-        try elf.linkExecutable(s.gpa, atoms, attempt.data.values(), entry, attempt.startup)
-    else
-        try elf_relocatable.link(s.gpa, atoms, attempt.data.values());
+    } else try elf.linkExecutable(s.gpa, atoms, attempt.data.values(), attempt.entry.?, attempt.startup);
     if (s.state == .building) {
         if (s.committed) |*prev| prev.release(&attempt.files);
         s.committed = attempt.*;

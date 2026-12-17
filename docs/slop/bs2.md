@@ -4,7 +4,9 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 `zig build bs2` installs `zig-out/bin/bs2`. On x86_64 Linux, try `bs2 run app.zig` or `bs2 build-exe app.zig` with `pub fn main() u8 { return 42; }`. An exported `main` still takes precedence, and `-fentry=<name>` selects only exports. Otherwise the root's `pub fn main()` can return `void` (exit 0), `u8` (the exit status) or `!void` (0 on success, 1 on any error). This startup does not print the error name or return trace. Zig 0.17.1 also accepts `noreturn` and `!u8`, outside this slice.
 
-`bs2 build-obj math.zig` emits a relocatable `math.o` with all exports, their local dependencies and no startup code. Local references use PC32; calls to globals use PLT32. A system-linked C caller checked two exports on 8,192 pairs of 64-bit arguments. The incremental check changes the local body, reuses both exports and verifies that switching back to executable output still requires an entry.
+`bs2 build-obj math.zig` emits a relocatable `math.o` with all exports and their local dependencies. As in Zig, a public Zig `main` also demands `_start`, even in an object. A private `main` does not. The system linker produced working static executables for five startup cases. Local references use PC32; calls to globals use PLT32. A system-linked C caller checked two exports on 8,192 pairs of 64-bit arguments.
+
+`-fno-emit-bin` checks executables, objects and tests without generating or linking them. The driver still reports semantic errors. Maker receives a digest for a successful check, even though there is no output file.
 
 Executable and object output share a DWARF 4 writer, with one line row per function. Object files relocate the compilation unit's section offsets, low and high addresses, and the start of the line program. After linking a C caller with a two-file Zig object, `addr2line` resolved both the exported function and its file-local helper to their original source lines.
 
