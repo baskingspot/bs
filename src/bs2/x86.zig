@@ -1,83 +1,164 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const ir = @import("ir");
 const x86 = @import("x86_64");
 
-// Frame and spill slot (12), two widened calls (26), spill/reload (6),
-// subtraction and move (5), trap (4), widening (3), return (2).
 pub const Code = struct {
-    bytes: [58]u8,
-    len: usize,
-    rel32: [2]u8,
+    bytes: []const u8,
+    rel32: []const usize,
+};
 
-    fn put(code: *Code, inst: x86.Instruction) void {
-        code.len += x86.encode(code.bytes[code.len..], inst) catch unreachable;
+// Calls, arithmetic and widening replace EAX. Constants can be rematerialized
+// and the incoming parameter stays in EDI until the first call.
+const Frame = struct {
+    values: []const ir.Value,
+    slots: []i32,
+    size: u32 = 0,
+    calls: usize = 0,
+    eax: ?ir.Ref = null,
+
+    fn reserve(f: *Frame, ref: ir.Ref) !void {
+        if (f.slots[ref] != 0) return;
+        if (f.size >= 0x7fff_fff0) return error.FrameTooLarge;
+        f.size += 4;
+        f.slots[ref] = -@as(i32, @intCast(f.size));
     }
 
-    fn callAt(code: *Code, index: usize, arg: ?u32) void {
-        if (arg) |n| code.put(.{ .mov_edi = n });
-        code.put(.{ .call_rel32 = 0 });
-        code.rel32[index] = @intCast(code.len - 4);
+    fn use(f: *Frame, ref: ir.Ref, arg: bool) !void {
+        switch (f.values[ref].kind) {
+            .constant => return,
+            .parameter => if (f.calls == 0) return,
+            else => if (!arg and f.eax == ref) return,
+        }
+        try f.reserve(ref);
     }
 
-    fn widen(code: *Code, from: ir.Width, to: ir.Width) void {
-        if (from != to) code.put(if (from == .byte) .movzx_eax_al else .movzx_eax_ax);
-    }
-
-    fn checkCarry(code: *Code) void {
-        code.put(.{ .jnc_rel8 = 2 });
-        code.put(.ud2);
+    fn plan(f: *Frame, ret: ir.Ref) !void {
+        @memset(f.slots, 0);
+        for (f.values, 0..) |v, i| {
+            switch (v.kind) {
+                .constant, .parameter => continue,
+                .call => |arg| {
+                    if (arg) |ref| try f.use(ref, true);
+                    f.calls += 1;
+                },
+                .binary => |b| {
+                    if (f.values[b.rhs].kind == .constant) {
+                        try f.use(b.lhs, false);
+                    } else {
+                        // Register subtraction computes ECX - EAX.
+                        try f.reserve(b.lhs);
+                        try f.use(b.rhs, false);
+                    }
+                },
+                .widen => |ref| try f.use(ref, false),
+            }
+            f.eax = @intCast(i);
+        }
+        try f.use(ret, false);
+        f.size = std.mem.alignForward(u32, f.size, 16);
     }
 };
 
-pub fn emit(input: ir.Function) Code {
-    var code: Code = .{ .bytes = @splat(0), .len = 0, .rel32 = @splat(0) };
-    code.put(.push_rbp);
-    code.put(.mov_rbp_rsp);
-    switch (input.body) {
-        .literal => |n| code.put(switch (input.result) {
-            .byte => .{ .mov_al = @intCast(n) },
-            .word => .{ .mov_ax = @intCast(n) },
-            .dword => .{ .mov_eax = n },
-        }),
-        .pair => |pair| {
-            const width = pair.peer();
-            code.put(.sub_rsp_16);
-            code.callAt(0, pair.args[0]);
-            code.widen(pair.widths[0], width);
-            code.put(.store_eax_rbp_minus_4);
-            code.callAt(1, pair.args[1]);
-            code.widen(pair.widths[1], width);
-            code.put(.load_ecx_rbp_minus_4);
-            code.put(.add_rsp_16);
-            code.put(switch (width) {
-                .byte => if (pair.op == .add) .add_al_cl else .sub_cl_al,
-                .word => if (pair.op == .add) .add_ax_cx else .sub_cx_ax,
-                .dword => if (pair.op == .add) .add_eax_ecx else .sub_ecx_eax,
-            });
-            code.checkCarry();
-            if (pair.op == .sub) code.put(.mov_eax_ecx);
-            code.widen(width, input.result);
-        },
-        .runtime => |call| {
-            switch (call.source) {
-                .parameter => code.put(switch (call.operand) {
-                    .byte => .movzx_eax_dil,
-                    .word => .movzx_eax_di,
-                    .dword => .mov_eax_edi,
-                }),
-                .call => |arg| code.callAt(0, arg),
-            }
-            if (call.arithmetic) |a| {
-                code.put(switch (call.operand) {
-                    .byte => if (a.op == .add) .{ .add_al = @intCast(a.rhs) } else .{ .sub_al = @intCast(a.rhs) },
-                    .word => if (a.op == .add) .{ .add_ax = @intCast(a.rhs) } else .{ .sub_ax = @intCast(a.rhs) },
-                    .dword => if (a.op == .add) .{ .add_eax = a.rhs } else .{ .sub_eax = a.rhs },
-                });
-                code.checkCarry();
-            }
-            code.widen(call.operand, input.result);
-        },
+const Emitter = struct {
+    arena: Allocator,
+    frame: Frame,
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn put(e: *Emitter, inst: x86.Instruction) !void {
+        try e.bytes.ensureUnusedCapacity(e.arena, 15);
+        e.bytes.items.len += try x86.encode(e.bytes.unusedCapacitySlice(), inst);
     }
-    code.put(.pop_rbp);
-    code.put(.ret);
-    return code;
+
+    fn load(e: *Emitter, ref: ir.Ref) !void {
+        const v = e.frame.values[ref];
+        const slot = e.frame.slots[ref];
+        if (slot != 0) return e.put(.{ .load_eax_rbp = slot });
+        switch (v.kind) {
+            .constant => |n| try e.put(switch (v.width) {
+                .byte => .{ .mov_al = @intCast(n) },
+                .word => .{ .mov_ax = @intCast(n) },
+                .dword => .{ .mov_eax = n },
+            }),
+            .parameter => try e.put(.mov_eax_edi),
+            else => {}, // Still in EAX.
+        }
+    }
+
+    fn binary(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
+        const add = op == .add;
+        const operand = e.frame.values[rhs].kind;
+        if (operand == .constant) {
+            try e.load(lhs);
+            const n = operand.constant;
+            try e.put(switch (width) {
+                .byte => if (add) .{ .add_al = @intCast(n) } else .{ .sub_al = @intCast(n) },
+                .word => if (add) .{ .add_ax = @intCast(n) } else .{ .sub_ax = @intCast(n) },
+                .dword => if (add) .{ .add_eax = n } else .{ .sub_eax = n },
+            });
+        } else {
+            try e.load(rhs);
+            try e.put(.{ .load_ecx_rbp = e.frame.slots[lhs] });
+            try e.put(switch (width) {
+                .byte => if (add) .add_al_cl else .sub_cl_al,
+                .word => if (add) .add_ax_cx else .sub_cx_ax,
+                .dword => if (add) .add_eax_ecx else .sub_ecx_eax,
+            });
+        }
+        try e.put(.{ .jnc_rel8 = 2 });
+        try e.put(.ud2);
+        if (!add and operand != .constant) try e.put(.mov_eax_ecx);
+    }
+};
+
+pub fn emit(arena: Allocator, input: ir.Function) !Code {
+    var e: Emitter = .{ .arena = arena, .frame = .{
+        .values = input.values,
+        .slots = try arena.alloc(i32, input.values.len),
+    } };
+    try e.frame.plan(input.ret);
+    const rel32 = try arena.alloc(usize, e.frame.calls);
+    try e.put(.push_rbp);
+    try e.put(.mov_rbp_rsp);
+    if (e.frame.size != 0) {
+        try e.put(.{ .sub_rsp = e.frame.size });
+        // EDI may already be clobbered by the time .parameter appears.
+        for (input.values, e.frame.slots) |v, slot| {
+            if (slot == 0) continue;
+            switch (v.kind) {
+                .parameter => try e.put(.mov_eax_edi),
+                .constant => |n| try e.put(.{ .mov_eax = n }),
+                else => continue,
+            }
+            try e.put(.{ .store_eax_rbp = slot });
+        }
+    }
+
+    var calls: usize = 0;
+    for (input.values, e.frame.slots) |v, slot| {
+        switch (v.kind) {
+            .parameter, .constant => continue,
+            .call => |arg| {
+                if (arg) |ref| switch (input.values[ref].kind) {
+                    .constant => |n| try e.put(.{ .mov_edi = n }),
+                    else => if (e.frame.slots[ref] != 0) try e.put(.{ .load_edi_rbp = e.frame.slots[ref] }),
+                };
+                try e.put(.{ .call_rel32 = 0 });
+                rel32[calls] = e.bytes.items.len - 4;
+                calls += 1;
+            },
+            .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
+            .widen => |ref| {
+                try e.load(ref);
+                try e.put(if (input.values[ref].width == .byte) .movzx_eax_al else .movzx_eax_ax);
+            },
+        }
+        if (slot != 0) try e.put(.{ .store_eax_rbp = slot });
+    }
+    try e.load(input.ret);
+    if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });
+    try e.put(.pop_rbp);
+    try e.put(.ret);
+    return .{ .bytes = e.bytes.items, .rel32 = rel32 };
 }

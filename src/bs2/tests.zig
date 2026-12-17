@@ -124,15 +124,18 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() i16 { return 5; }", "start"));
     try testing.expectError(error.Syntax, s.compile(base ++ "fn unused() u8 { return (; }", "start"));
     try s.begin(root ++ "fn other() u8 { return 2; }", "start");
-    const late = s.next().?;
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const late = (try s.next(worker.allocator())).?;
     try testing.expectError(error.Pending, s.finish());
     try testing.expectError(error.Busy, s.begin(base, "start"));
     s.cancel();
     try s.begin(root ++ "fn other() u8 { return 3; }", "start");
-    const current = s.next().?;
-    try testing.expect(!s.accept(late.run()));
-    try testing.expect(s.accept(current.run()));
-    try testing.expect(!s.accept(current.run()));
+    const current = (try s.next(worker.allocator())).?;
+    try testing.expect(!try s.accept(try late.run()));
+    const completion = try current.run();
+    try testing.expect(try s.accept(completion));
+    try testing.expect(!try s.accept(completion));
     s.cancel();
     const recovered = try s.compile(base, "start");
     defer gpa.free(recovered);
@@ -147,12 +150,12 @@ test "identical inputs relink without borrowing caller storage or changing the b
     var buf = src.*;
     try s.begin(&buf, "a");
     @memset(&buf, ' ');
-    while (s.next()) |job| try testing.expect(s.accept(job.run()));
+    try s.generate();
     const first = try s.finish();
     defer gpa.free(first);
     try s.begin(src, "a");
     try testing.expect(s.state == .relink);
-    try testing.expectEqual(null, s.next());
+    try testing.expectEqual(null, try s.next(testing.failing_allocator));
     try testing.expectError(error.Busy, s.begin(src, "b"));
     s.cancel();
     try testing.expectEqual(0, s.committed.?.reused);
@@ -191,10 +194,10 @@ test "the session requests each reachable sibling once and releases the driver's
     try testing.expectEqualStrings("lib.zig", second);
     try testing.expectError(error.Busy, s.request("other.zig", "answer"));
     try testing.expectError(error.Pending, s.finish());
-    try testing.expectEqual(null, s.next());
+    try testing.expectEqual(null, try s.next(testing.failing_allocator));
     try testing.expectEqual(null, try s.supply(cycle));
     try testing.expectError(error.NotRequested, s.supply(cycle));
-    while (s.next()) |job| try testing.expect(s.accept(job.run()));
+    try s.generate();
     const initial = try s.finish();
     defer gpa.free(initial);
     try testing.expectEqual(2, s.committed.?.files.parsed);
@@ -251,12 +254,14 @@ test "an import edit reparses one file and validates the cached caller" {
     try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
     try testing.expectEqual(27, s.diagnostic.?.location.column);
     try s.beginFiles(&.{ cycle, importing }, "answer");
-    const late = s.next().?;
-    try testing.expectEqual(null, s.next());
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const late = (try s.next(worker.allocator())).?;
+    try testing.expectEqual(null, try s.next(worker.allocator()));
     s.cancel();
     const edited = try s.compileFiles(&.{ cycle, importing }, "answer");
     defer gpa.free(edited);
-    try testing.expect(!s.accept(late.run()));
+    try testing.expect(!try s.accept(try late.run()));
     try testing.expectEqual(1, s.committed.?.files.parsed);
     try testing.expectEqual(1, s.committed.?.reused);
     if (native) try execute(edited, .{ .exited = 13 });
@@ -443,6 +448,65 @@ test "every allocation failure releases the attempt" {
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &before, &after });
 }
 
+test "a field width edit changes the operand type without changing its value" {
+    const body = " = 10; }; export fn add(x: u8) u16 { return x + C.n; } export fn answer() u16 { return add(250); }";
+    const prefix = "const C = struct { pub const n: ";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const first = try s.compile(prefix ++ "u8" ++ body, "answer");
+    defer gpa.free(first);
+    const edited = try s.compile(prefix ++ "u16" ++ body, "answer");
+    defer gpa.free(edited);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try compareFresh(gpa, prefix ++ "u16" ++ body, "answer", edited);
+    if (native) {
+        try execute(first, .{ .signal = .ILL });
+        try execute(edited, .{ .exited = 4 });
+    }
+}
+
+test "nested arguments and repeated local uses evaluate each initializer once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\export fn pick(x: u8) u16 {
+        \\    const a = inc(x);
+        \\    const b = inc(a);
+        \\    return inc(b) + inc(x) + a - b;
+        \\}
+        \\export fn answer() u16 { return pick(inc(inc(17))) + 1; }
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    var checked: usize = 0;
+    while (try s.next(worker.allocator())) |job| {
+        const name = s.state.building.units.keys()[job.ticket.index];
+        var scratch: [16]u32 = undefined;
+        if (std.mem.eql(u8, name, "pick")) {
+            try testing.expectEqual(41, try job.input.execute(19, &.{
+                .{ .argument = 19, .result = 20 },
+                .{ .argument = 20, .result = 21 },
+                .{ .argument = 21, .result = 22 },
+                .{ .argument = 19, .result = 20 },
+            }, &scratch));
+            checked += 1;
+        } else if (std.mem.eql(u8, name, "answer")) {
+            try testing.expectEqual(42, try job.input.execute(null, &.{
+                .{ .argument = 17, .result = 18 },
+                .{ .argument = 18, .result = 19 },
+                .{ .argument = 19, .result = 41 },
+            }, &scratch));
+            checked += 1;
+        }
+        try testing.expect(try s.accept(try job.run()));
+    }
+    try testing.expectEqual(2, checked);
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+}
+
 test "ordered calls preserve locals and check both signatures across edits" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
@@ -528,7 +592,9 @@ test "two exports, shared callees and cycles under reordered completions" {
         var jobs: [8]Session.Job = undefined;
         var count: usize = 0;
         var issued: u8 = 0;
-        while (s.next()) |job| {
+        var worker = std.heap.ArenaAllocator.init(heap.allocator());
+        defer worker.deinit();
+        while (try s.next(worker.allocator())) |job| {
             const name = s.state.building.units.keys()[job.ticket.index];
             issued |= @as(u8, 1) << @intCast(name[name.len - 1] - '0');
             jobs[count] = job;
@@ -537,7 +603,8 @@ test "two exports, shared callees and cycles under reordered completions" {
         try testing.expectEqual(expected, issued);
         try testing.expectEqual(@popCount(expected), count);
         random.shuffle(Session.Job, jobs[0..count]);
-        for (jobs[0..count]) |job| try testing.expect(s.accept(job.run()));
+        for (jobs[0..count]) |job| try testing.expect(try s.accept(try job.run()));
+        _ = worker.reset(.free_all);
         const image = try s.finish();
         defer heap.allocator().free(image);
         var reached: u8 = 0;

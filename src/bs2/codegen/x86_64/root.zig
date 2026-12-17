@@ -7,8 +7,8 @@ const testing = std.testing;
 pub const Instruction = union(enum) {
     push_rbp,
     mov_rbp_rsp,
-    sub_rsp_16,
-    add_rsp_16,
+    sub_rsp: u32,
+    add_rsp: u32,
     pop_rbp,
     ret,
     call_rel32: i32,
@@ -20,8 +20,10 @@ pub const Instruction = union(enum) {
     mov_edi: u32,
     mov_eax_edi,
     mov_eax_ecx,
-    store_eax_rbp_minus_4,
-    load_ecx_rbp_minus_4,
+    store_eax_rbp: i32,
+    load_ecx_rbp: i32,
+    load_eax_rbp: i32,
+    load_edi_rbp: i32,
     movzx_eax_dil,
     movzx_eax_di,
     movzx_ax_al,
@@ -43,12 +45,13 @@ pub const Instruction = union(enum) {
 
 /// Writes exactly one instruction to the caller's buffer and returns its
 /// length. A short buffer stays unchanged. The call's last four bytes hold rel32.
-pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
+/// RSP adjustments must fit a signed imm32 because the CPU sign-extends it.
+pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange }!usize {
     return switch (inst) {
         .push_rbp => put(out, "\x55"),
         .mov_rbp_rsp => put(out, "\x48\x89\xe5"),
-        .sub_rsp_16 => put(out, "\x48\x83\xec\x10"),
-        .add_rsp_16 => put(out, "\x48\x83\xc4\x10"),
+        .sub_rsp => |n| signedOperand(out, "\x48\x83\xec", "\x48\x81\xec", n),
+        .add_rsp => |n| signedOperand(out, "\x48\x83\xc4", "\x48\x81\xc4", n),
         .pop_rbp => put(out, "\x5d"),
         .ret => put(out, "\xc3"),
         .call_rel32 => |d| immediate(out, "\xe8", d),
@@ -60,8 +63,10 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
         .mov_edi => |n| immediate(out, "\xbf", n),
         .mov_eax_edi => put(out, "\x89\xf8"),
         .mov_eax_ecx => put(out, "\x89\xc8"),
-        .store_eax_rbp_minus_4 => put(out, "\x89\x45\xfc"),
-        .load_ecx_rbp_minus_4 => put(out, "\x8b\x4d\xfc"),
+        .store_eax_rbp => |d| signedOperand(out, "\x89\x45", "\x89\x85", d),
+        .load_ecx_rbp => |d| signedOperand(out, "\x8b\x4d", "\x8b\x8d", d),
+        .load_eax_rbp => |d| signedOperand(out, "\x8b\x45", "\x8b\x85", d),
+        .load_edi_rbp => |d| signedOperand(out, "\x8b\x7d", "\x8b\xbd", d),
         .movzx_eax_dil => put(out, "\x40\x0f\xb6\xc7"),
         .movzx_eax_di => put(out, "\x0f\xb7\xc7"),
         .movzx_ax_al => put(out, "\x66\x0f\xb6\xc0"),
@@ -81,6 +86,11 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
         .sub_cx_ax => put(out, "\x66\x29\xc1"),
         .sub_ecx_eax => put(out, "\x29\xc1"),
     };
+}
+
+fn signedOperand(out: []u8, comptime short: []const u8, comptime wide: []const u8, value: anytype) !usize {
+    if (std.math.cast(i8, value)) |byte| return immediate(out, short, byte);
+    return immediate(out, wide, std.math.cast(i32, value) orelse return error.ImmediateOutOfRange);
 }
 
 fn immediate(out: []u8, comptime opcode: []const u8, value: anytype) !usize {
@@ -119,10 +129,21 @@ test "GNU as --64 encodings and exact buffer bounds" {
         .{ .movzx_ax_al, "\x66\x0f\xb6\xc0" },
         .{ .movzx_eax_al, "\x0f\xb6\xc0" },
         .{ .movzx_eax_ax, "\x0f\xb7\xc0" },
-        .{ .sub_rsp_16, "\x48\x83\xec\x10" },
-        .{ .add_rsp_16, "\x48\x83\xc4\x10" },
-        .{ .store_eax_rbp_minus_4, "\x89\x45\xfc" },
-        .{ .load_ecx_rbp_minus_4, "\x8b\x4d\xfc" },
+        .{ .{ .sub_rsp = 16 }, "\x48\x83\xec\x10" },
+        .{ .{ .add_rsp = 16 }, "\x48\x83\xc4\x10" },
+        .{ .{ .sub_rsp = 127 }, "\x48\x83\xec\x7f" },
+        .{ .{ .sub_rsp = 128 }, "\x48\x81\xec\x80\x00\x00\x00" },
+        .{ .{ .add_rsp = 0 }, "\x48\x83\xc4\x00" },
+        .{ .{ .add_rsp = 2147483647 }, "\x48\x81\xc4\xff\xff\xff\x7f" },
+        .{ .{ .store_eax_rbp = -4 }, "\x89\x45\xfc" },
+        .{ .{ .load_ecx_rbp = -4 }, "\x8b\x4d\xfc" },
+        .{ .{ .store_eax_rbp = -129 }, "\x89\x85\x7f\xff\xff\xff" },
+        .{ .{ .load_ecx_rbp = -2147483648 }, "\x8b\x8d\x00\x00\x00\x80" },
+        .{ .{ .load_eax_rbp = -128 }, "\x8b\x45\x80" },
+        .{ .{ .load_eax_rbp = 128 }, "\x8b\x85\x80\x00\x00\x00" },
+        .{ .{ .load_edi_rbp = 0 }, "\x8b\x7d\x00" },
+        .{ .{ .load_edi_rbp = 127 }, "\x8b\x7d\x7f" },
+        .{ .{ .load_edi_rbp = 2147483647 }, "\x8b\xbd\xff\xff\xff\x7f" },
         .{ .add_al_cl, "\x00\xc8" },
         .{ .add_ax_cx, "\x66\x01\xc8" },
         .{ .add_eax_ecx, "\x01\xc8" },
@@ -139,7 +160,7 @@ test "GNU as --64 encodings and exact buffer bounds" {
     };
     for (cases) |case| {
         const inst, const expected = case;
-        var buf: [5]u8 = @splat(0xcc);
+        var buf: [7]u8 = @splat(0xcc);
         const before = buf;
         for (0..expected.len) |size| {
             try testing.expectError(error.NoSpace, encode(buf[0..size], inst));
@@ -148,4 +169,12 @@ test "GNU as --64 encodings and exact buffer bounds" {
         const len = try encode(buf[0..expected.len], inst);
         try testing.expectEqualSlices(u8, expected, buf[0..len]);
     }
+}
+
+test "RSP adjustments cannot reverse direction through sign extension" {
+    var buf: [7]u8 = @splat(0xcc);
+    const before = buf;
+    try testing.expectError(error.ImmediateOutOfRange, encode(&buf, .{ .sub_rsp = 0x80000000 }));
+    try testing.expectError(error.ImmediateOutOfRange, encode(&buf, .{ .add_rsp = 0xffffffff }));
+    try testing.expectEqualSlices(u8, &before, &buf);
 }

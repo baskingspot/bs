@@ -1,5 +1,5 @@
-//! Sealed input to function lowering. All operands travel by value. The
-//! caller owns the symbolic target, which lowering doesn't need to read.
+//! Sealed input to function lowering. The caller keeps the definitions
+//! immutable through lowering and owns the separate bindings in call order.
 
 const std = @import("std");
 const testing = std.testing;
@@ -17,62 +17,199 @@ pub const Width = enum(u8) {
 };
 
 pub const Op = enum { add, sub };
-pub const Arithmetic = struct { op: Op, rhs: u32 };
-pub const Pair = struct {
-    args: [2]?u32,
-    widths: [2]Width,
-    op: Op,
+pub const Ref = u32;
 
-    pub fn peer(pair: Pair) Width {
-        return @fromBackingInt(@max(@backingInt(pair.widths[0]), @backingInt(pair.widths[1])));
-    }
+/// A definition's index in Function.values is its Ref. All uses point back.
+pub const Value = struct {
+    width: Width,
+    kind: union(enum) {
+        parameter,
+        constant: u32,
+        call: ?Ref,
+        binary: struct { op: Op, lhs: Ref, rhs: Ref },
+        widen: Ref,
+    },
 };
+
+/// One observed call for execution without a symbol table.
+pub const Call = struct { argument: ?u32, result: u32 };
 
 pub const Function = struct {
+    values: []const Value,
+    ret: Ref,
     result: Width,
-    body: union(enum) {
-        literal: u32,
-        pair: Pair,
-        runtime: struct {
-            source: union(enum) { parameter, call: ?u32 },
-            operand: Width,
-            arithmetic: ?Arithmetic,
-        },
-    },
 
-    /// Arithmetic precedes the implicit widening at the return boundary.
+    fn widthOf(prior: []const Value, ref: Ref) !Width {
+        if (ref >= prior.len) return error.InvalidRef;
+        return prior[ref].width;
+    }
+
+    /// The binding owner checks call signatures. All coercions are explicit.
     pub fn validate(f: Function) !void {
-        switch (f.body) {
-            .literal => |n| if (!f.result.integer().fits(n)) return error.OutOfRange,
-            .pair => |pair| if (!pair.peer().integer().canCoerceTo(f.result.integer())) return error.NarrowingReturn,
-            .runtime => |c| {
-                if (c.arithmetic) |a| if (!c.operand.integer().fits(a.rhs)) return error.OutOfRange;
-                if (!c.operand.integer().canCoerceTo(f.result.integer())) return error.NarrowingReturn;
-            },
+        var has_parameter = false;
+        for (f.values, 0..) |v, i| {
+            const prior = f.values[0..i];
+            switch (v.kind) {
+                .parameter => {
+                    if (has_parameter) return error.DuplicateParameter;
+                    has_parameter = true;
+                },
+                .constant => |n| if (!v.width.integer().fits(n)) return error.OutOfRange,
+                .call => |arg| if (arg) |ref| {
+                    _ = try widthOf(prior, ref);
+                },
+                .binary => |b| {
+                    const lhs = try widthOf(prior, b.lhs);
+                    const rhs = try widthOf(prior, b.rhs);
+                    if (lhs != v.width or rhs != v.width) return error.WidthMismatch;
+                },
+                .widen => |ref| {
+                    const from = try widthOf(prior, ref);
+                    if (@backingInt(from) >= @backingInt(v.width)) return error.InvalidWiden;
+                },
+            }
         }
+        if (try widthOf(f.values, f.ret) != f.result) return error.WidthMismatch;
+    }
+
+    /// Replay every definition, even unused ones, until a trap or return.
+    /// Supply one scratch slot per definition, disjoint from the inputs.
+    /// On failure scratch may contain a prefix of the intermediate results.
+    pub fn execute(f: Function, parameter: ?u32, calls: []const Call, scratch: []u32) !u32 {
+        try f.validate();
+        if (scratch.len < f.values.len) return error.NoSpaceLeft;
+        var remaining = calls;
+        for (f.values, 0..) |v, i| {
+            const value: i64 = switch (v.kind) {
+                .parameter => parameter orelse return error.MissingParameter,
+                .constant => |n| n,
+                .call => |arg| blk: {
+                    const actual = if (arg) |ref| scratch[ref] else null;
+                    if (remaining.len == 0 or remaining[0].argument != actual) return error.CallMismatch;
+                    const result = remaining[0].result;
+                    remaining = remaining[1..];
+                    break :blk result;
+                },
+                .binary => |b| blk: {
+                    const lhs: i64 = scratch[b.lhs];
+                    const rhs: i64 = scratch[b.rhs];
+                    break :blk switch (b.op) {
+                        .add => lhs + rhs,
+                        .sub => lhs - rhs,
+                    };
+                },
+                .widen => |ref| scratch[ref],
+            };
+            if (!v.width.integer().fits(value)) return if (v.kind == .binary) error.Overflow else error.OutOfRange;
+            scratch[i] = @intCast(value);
+        }
+        if (remaining.len != 0) return error.CallMismatch;
+        return scratch[f.ret];
     }
 };
 
-test "return width never changes the range of a call operand" {
-    const widths = [_]Width{ .byte, .word, .dword };
-    const limits = [_]u64{ 255, 65535, 4294967295 };
-    for (widths, limits) |operand, max| {
-        try testing.expect(!operand.integer().fits(max + 1));
-        for (widths, limits) |result, ret_max| {
-            var f: Function = .{ .result = result, .body = .{ .runtime = .{
-                .source = .{ .call = null },
-                .operand = operand,
-                .arithmetic = .{ .op = .add, .rhs = @intCast(max) },
-            } } };
-            if (max > ret_max) {
-                try testing.expectError(error.NarrowingReturn, f.validate());
-                continue;
-            }
-            try f.validate();
-            if (max < ret_max) {
-                f.body.runtime.arithmetic.?.rhs += 1;
-                try testing.expectError(error.OutOfRange, f.validate());
+const widths = [_]Width{ .byte, .word, .dword };
+const limits = [_]u32{ 255, 65535, 4294967295 };
+
+test "only earlier definitions are visible and return sees the entire body" {
+    const param: Value = .{ .width = .byte, .kind = .parameter };
+    var values = [_]Value{ param, param, .{ .width = .byte, .kind = .{ .constant = 0 } } };
+    var f: Function = .{ .values = &values, .result = .byte, .ret = 0 };
+    try testing.expectError(error.DuplicateParameter, f.validate());
+    try testing.expectError(error.InvalidRef, (Function{ .values = &.{}, .result = .byte, .ret = 0 }).validate());
+    for ([_]Ref{ 0, 1, 2, 3, 0xffffffff }) |ref| {
+        for ([_]Value{
+            .{ .width = .word, .kind = .{ .widen = ref } },
+            .{ .width = .byte, .kind = .{ .call = ref } },
+            .{ .width = .byte, .kind = .{ .binary = .{ .op = .add, .lhs = ref, .rhs = 0 } } },
+            .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = ref } } },
+        }) |v| {
+            values[1] = v;
+            if (ref == 0) try f.validate() else try testing.expectError(error.InvalidRef, f.validate());
+        }
+        f.ret = ref;
+        values[1].kind = .{ .call = null };
+        if (ref < 3) try f.validate() else try testing.expectError(error.InvalidRef, f.validate());
+        f.ret = 0;
+    }
+}
+
+test "constants, widening, both binary operands and return obey unsigned intervals" {
+    for (widths, limits) |a, max_a| {
+        var values = [_]Value{
+            .{ .width = a, .kind = .{ .constant = max_a } },
+            .{ .width = a, .kind = .{ .widen = 0 } },
+            .{ .width = a, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1 } } },
+        };
+        var f: Function = .{ .values = values[0..1], .ret = 0, .result = a };
+        try f.validate();
+        if (max_a < 0xffffffff) {
+            values[0].kind.constant += 1;
+            try testing.expectError(error.OutOfRange, f.validate());
+            values[0].kind.constant = max_a;
+        }
+        for (widths, limits) |b, max_b| {
+            f = .{ .values = values[0..1], .ret = 0, .result = b };
+            if (max_a == max_b) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
+            values[1] = .{ .width = b, .kind = .{ .widen = 0 } };
+            f = .{ .values = values[0..2], .ret = 1, .result = b };
+            if (max_a < max_b) try f.validate() else try testing.expectError(error.InvalidWiden, f.validate());
+            values[1].kind = .parameter;
+            for (widths, limits) |c, max_c| {
+                values[2].width = c;
+                f = .{ .values = &values, .ret = 2, .result = c };
+                if (max_a == max_c and max_b == max_c) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
             }
         }
     }
+}
+
+test "arithmetic traps at its own width before widening, like native unsigned operations" {
+    inline for (.{ u8, u16, u32 }, widths) |T, width| {
+        const max = std.math.maxInt(T);
+        const inputs = [_]T{ 0, 1, 2, max / 2, max / 2 + 1, max - 1, max };
+        for ([_]Op{ .add, .sub }) |op| {
+            const values = [_]Value{
+                .{ .width = width, .kind = .parameter },
+                .{ .width = width, .kind = .{ .call = null } },
+                .{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = 0, .rhs = 1 } } },
+                .{ .width = .dword, .kind = .{ .widen = 2 } },
+            };
+            const ret = if (T == u32) 2 else 3;
+            const f: Function = .{ .values = values[0 .. ret + 1], .ret = ret, .result = .dword };
+            var scratch: [4]u32 = undefined;
+            for (inputs) |lhs| {
+                for (inputs) |rhs| {
+                    const expected = if (op == .add) @addWithOverflow(lhs, rhs) else @subWithOverflow(lhs, rhs);
+                    const actual = f.execute(lhs, &.{.{ .argument = null, .result = rhs }}, &scratch);
+                    if (expected[1] != 0) try testing.expectError(error.Overflow, actual) else try testing.expectEqual(expected[0], try actual);
+                }
+            }
+        }
+    }
+}
+
+test "ordered call trace, reused values, bounded scratch and unused traps" {
+    const values = [_]Value{
+        .{ .width = .byte, .kind = .{ .call = null } },
+        .{ .width = .byte, .kind = .parameter },
+        .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = 1 } } },
+        .{ .width = .word, .kind = .{ .call = 2 } },
+        .{ .width = .byte, .kind = .{ .constant = 1 } },
+        .{ .width = .byte, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 4 } } },
+        .{ .width = .byte, .kind = .{ .call = 5 } },
+    };
+    const f: Function = .{ .values = &values, .ret = 3, .result = .word };
+    var calls = [_]Call{ .{ .argument = null, .result = 42 }, .{ .argument = 39, .result = 60000 }, .{ .argument = 43, .result = 0 } };
+    var scratch: [values.len]u32 = undefined;
+    for (0..values.len) |n| try testing.expectError(error.NoSpaceLeft, f.execute(3, &calls, scratch[0..n]));
+    try testing.expectEqual(60000, try f.execute(3, &calls, &scratch));
+    try testing.expectError(error.MissingParameter, f.execute(null, &calls, &scratch));
+    try testing.expectError(error.OutOfRange, f.execute(256, &calls, &scratch));
+    try testing.expectError(error.CallMismatch, f.execute(4, &calls, &scratch));
+    try testing.expectError(error.CallMismatch, f.execute(3, calls[0..2], &scratch));
+    calls[0].result = 256;
+    try testing.expectError(error.OutOfRange, f.execute(3, &calls, &scratch));
+    calls[0].result = 255;
+    try testing.expectError(error.Overflow, f.execute(216, calls[0..2], &scratch));
 }

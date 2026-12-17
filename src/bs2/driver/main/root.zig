@@ -2,7 +2,6 @@
 //! expose a partially written image to the caller or the child process.
 
 const std = @import("std");
-const assert = std.debug.assert;
 const Io = std.Io;
 const Dir = Io.Dir;
 const builtin = @import("builtin");
@@ -63,7 +62,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             return 1;
         };
     }
-    while (session.next()) |job| assert(session.accept(job.run()));
+    try session.generate();
     const image = try session.finish();
     defer init.gpa.free(image);
 
