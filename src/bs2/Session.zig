@@ -55,6 +55,7 @@ const Unit = struct {
     file: []const u8,
     source: []const u8,
     reads: []const Program.Read,
+    scalars: []const Sema.ScalarRead,
     line: u32,
     decl_line: u32,
     bindings: []const Sema.Dependency,
@@ -173,7 +174,7 @@ const Snapshot = struct {
             const source = caller.enclosing orelse p.tree.getNodeSource(decl.src_node);
             const old = if (session.committed) |prev| prev.units.get(key) else null;
             var sema = Sema.init(scratch, a, &s.files, caller);
-            const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings);
+            const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings, old.?.scalars);
             var state: Scheduler.State = undefined;
             var line: u32 = undefined;
             if (reuse) {
@@ -182,6 +183,7 @@ const Snapshot = struct {
                 line = decl.src_line + (old.?.line - old.?.decl_line);
                 s.reused += 1;
             } else {
+                sema = Sema.init(scratch, a, &s.files, caller);
                 const lowered = (switch (work) {
                     .function => sema.analyze(),
                     .test_root => sema.analyzeTest(decl),
@@ -196,7 +198,7 @@ const Snapshot = struct {
                     if (sema.lookup) |d| {
                         try session.saveDiagnostic(d);
                     } else if (sema.reason) |reason| {
-                        try session.saveDiagnostic(.{ .file = file.path, .location = sema.location, .reason = reason });
+                        try session.saveDiagnostic(.{ .file = (sema.error_file orelse file).path, .location = sema.location, .reason = reason });
                     }
                     return err;
                 };
@@ -206,9 +208,15 @@ const Snapshot = struct {
                 line = sema.location.line;
             }
             if (filters) |selection| {
-                try targets.resize(scratch, sema.bindings.items.len);
+                try targets.resize(scratch, sema.bindings.items.len + sema.scalars.items.len);
                 for (sema.bindings.items) |binding| targets.items[binding.dependency.order] = binding.reached;
+                for (sema.scalars.items) |scalar| targets.items[scalar.read.order] = scalar.reached;
                 for (targets.items) |path| for (path) |index| try queue.reach(s, index, selection);
+            }
+            const scalars = try a.alloc(Sema.ScalarRead, sema.scalars.items.len);
+            for (sema.scalars.items, scalars) |scalar, *read| {
+                read.* = scalar.read;
+                read.target = try scalar.read.target.clone(a);
             }
             const bindings = try a.alloc(Sema.Dependency, sema.bindings.items.len);
             const relocations = try a.alloc(Rel32, bindings.len);
@@ -252,6 +260,7 @@ const Snapshot = struct {
                 .line = line,
                 .decl_line = decl.src_line,
                 .reads = reads,
+                .scalars = scalars,
                 .bindings = bindings,
                 .relocations = relocations,
                 .state = state,
@@ -515,6 +524,7 @@ test {
     _ = @import("import_tests.zig");
     _ = @import("local_namespace_tests.zig");
     _ = @import("numeric_tests.zig");
+    _ = @import("scalar_import_tests.zig");
     _ = @import("revision_tests.zig");
     _ = @import("shift_tests.zig");
     _ = @import("tests.zig");

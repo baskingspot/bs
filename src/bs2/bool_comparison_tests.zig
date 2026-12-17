@@ -55,9 +55,11 @@ test "comparison calls bind once in evaluation order and replay after edits" {
         defer testing.allocator.free(image);
         try testing.expectEqual(step[2], s.committed.?.reused);
         const unit = s.committed.?.units.get("answer").?;
-        try testing.expectEqual(1, unit.reads.len);
+        try testing.expectEqual(1, unit.scalars.len);
+        try testing.expectEqualStrings("flag", unit.scalars[0].target.start.decl);
+        try testing.expectEqual(2, unit.scalars[0].order);
         try testing.expectEqual(4, unit.bindings.len);
-        for (unit.bindings, [_][]const u8{ "first", "take", "take", "last" }, [_]u32{ 0, 1, 3, 2 }) |binding, name, order| {
+        for (unit.bindings, [_][]const u8{ "first", "take", "take", "last" }, [_]u32{ 0, 1, 4, 3 }) |binding, name, order| {
             try testing.expectEqualStrings(name, binding.target.start.decl);
             try testing.expectEqual(order, binding.order);
         }

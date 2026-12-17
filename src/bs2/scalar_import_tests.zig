@@ -1,0 +1,221 @@
+const std = @import("std");
+const testing = std.testing;
+const gpa = testing.allocator;
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+const Edit = struct {
+    enabled: bool = true,
+    right: bool = false,
+    wide: bool = false,
+    value: u8 = 17,
+    private: bool = false,
+
+    // main reads only the switch. Only an enabled revision has a reader
+    // for the selected number, regardless of the path to that number.
+    fn demand(e: Edit, previous: ?Edit) u2 {
+        const old = previous orelse return if (e.enabled) 3 else 1;
+        var jobs: u2 = @intFromBool(e.enabled != old.enabled);
+        if (e.enabled and (!old.enabled or e.value != old.value or e.wide != old.wide)) jobs |= 2;
+        return jobs;
+    }
+};
+
+test "imported scalars replay the selected facts after redirects, failures and dead edits" {
+    const root =
+        \\const lib = @import("std");
+        \\const disabled = !lib.enabled;
+        \\fn read() u16 { const x = lib.api.number; return x; }
+        \\export fn main() u16 { return if (disabled) 3 else read(); }
+    ;
+    const edits = [_]Edit{
+        .{},
+        .{ .right = true },
+        .{ .right = true, .private = true },
+        .{ .right = true },
+        .{ .wide = true },
+        .{ .wide = true, .value = 42 },
+        .{ .enabled = false },
+        .{ .enabled = false, .private = true, .value = 55 },
+        .{ .private = true },
+        .{},
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var previous: ?Edit = null;
+    for (edits, 0..) |edit, i| {
+        errdefer std.debug.print("edit {d}: {any}\n", .{ i, edit });
+        const path = if (edit.right) "b.zig" else "a.zig";
+        var lib: [160]u8 = undefined;
+        var leaf: [80]u8 = undefined;
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "std:std.zig", .bytes = try std.mem.printSentinel(&lib, "pub const enabled = {}; pub const api = @import(\"{s}\"); // {d}", .{ edit.enabled, path, i }, 0) },
+            .{ .path = if (edit.right) "std:b.zig" else "std:a.zig", .bytes = try std.mem.printSentinel(&leaf, "{s}const number: {s} = {d};", .{ if (edit.private) "" else "pub ", if (edit.wide) "u16" else "u8", edit.value }, 0) },
+        };
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        if (edit.enabled and edit.private) {
+            try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "main"));
+            try testing.expectError(error.PrivateFunction, fresh.beginFiles(&files, "main"));
+            continue;
+        }
+        try s.beginFiles(&files, "main");
+        var worker = std.heap.ArenaAllocator.init(gpa);
+        defer worker.deinit();
+        var pending = edit.demand(previous);
+        while (try s.next(worker.allocator())) |job| {
+            const name = s.state.building.units.keys()[job.ticket.index];
+            const bit: u2 = if (std.mem.eql(u8, name, "main")) 1 else 2;
+            try testing.expect(pending & bit != 0);
+            pending &= ~bit;
+            try testing.expect(try s.accept(try job.run()));
+        }
+        try testing.expectEqual(0, pending);
+        const image = try s.finish();
+        defer gpa.free(image);
+        const snapshot = s.committed.?;
+        const units: usize = if (edit.enabled) 2 else 1;
+        try testing.expectEqual(units, snapshot.units.count());
+        try testing.expectEqual(units - @popCount(edit.demand(previous)), snapshot.reused);
+        try testing.expectEqual(edit.enabled, snapshot.units.contains("root.zig:read"));
+        try testing.expectEqual(units + 1, snapshot.files.by_path.count());
+        try testing.expectEqual(edit.enabled, snapshot.files.by_path.contains(files[2].path));
+        const clean = try fresh.compileFiles(&files, "main");
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        if (tests.native) try tests.execute(image, .{ .exited = if (edit.enabled) edit.value else 3 });
+        previous = edit;
+    }
+}
+
+test "equal scalar aliases redirect test demand in mixed call and argument order" {
+    const root =
+        \\const config = @import("config.zig");
+        \\const check = @import("check.zig");
+        \\test "root" {
+        \\    const S = struct { fn ok(x: bool) bool { return x; } };
+        \\    if (S.ok(config.enabled == true) and check.id(config.n) != 7) return error.Bad;
+        \\}
+    ;
+    const left = "pub const n = @import(\"a.zig\").n;";
+    const right = "pub const n = @import(\"b.zig\").n;";
+    const prefix = "pub const enabled = true; test \"config\" {} ";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]bool{ false, true, true, false }, 0..) |b, i| {
+        const sources = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "config.zig", .bytes = if (b) prefix ++ right else prefix ++ left },
+            .{ .path = "check.zig", .bytes = "pub fn id(x: u8) u8 { return x; } test \"check\" {}" },
+            .{ .path = if (b) "b.zig" else "a.zig", .bytes = "pub const n: u8 = 7; test \"leaf\" {}" },
+        };
+        if (i == 1) {
+            // Scalar replay reaches b, then the old call fails to bind.
+            var broken = sources;
+            broken[2].bytes = "";
+            try testing.expectError(error.UnknownFunction, buildTests(&s, &broken));
+            try testing.expectEqualStrings("id", s.diagnostic.?.reason.lookup.name);
+            try testing.expectEqualStrings("a.test.leaf", s.committed.?.tests.?[3].name);
+        }
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        const image = try buildTests(&s, &sources);
+        defer gpa.free(image);
+        const clean = try buildTests(&fresh, &sources);
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        const expected = [_][]const u8{ "root.test.root", "config.test.config", "check.test.check", if (b) "b.test.leaf" else "a.test.leaf" };
+        const actual = s.committed.?.tests.?;
+        try testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |name, t| try testing.expectEqualStrings(name, t.name);
+        const reused: usize = switch (i) {
+            0 => 0,
+            2 => 6,
+            else => 5,
+        };
+        try testing.expectEqual(reused, s.committed.?.reused);
+        if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00\x00\x00\x00");
+    }
+}
+
+test "failed scalar redirects diagnose the exact alias segment and preserve the committed reader" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn main() u8 { return if (lib.on) 7 else 3; }
+    };
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\const api = @import("mid.zig").inner;
+        \\pub const on = !(api.off);
+    };
+    const mid: Session.Source = .{ .path = "mid.zig", .bytes = "pub const inner = @import(\"leaf.zig\");" };
+    const leaf: Session.Source = .{ .path = "leaf.zig", .bytes = "pub const off = false;" };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compileFiles(&.{ root, lib, mid, leaf }, "main");
+    defer gpa.free(image);
+    for ([_]struct { [:0]const u8, [:0]const u8, anyerror, []const u8 }{
+        .{ mid.bytes, "const off = false;", error.PrivateFunction, "off" },
+        .{ mid.bytes, "", error.MissingMember, "off" },
+        .{ "const inner = @import(\"leaf.zig\");", leaf.bytes, error.PrivateFunction, "inner" },
+        .{ "", leaf.bytes, error.UnknownNamespace, "inner" },
+    }) |case| {
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        for ([_]*Session{ &s, &fresh }) |session| {
+            try testing.expectError(case[2], session.beginFiles(&.{ root, lib, .{ .path = mid.path, .bytes = case[0] }, .{ .path = leaf.path, .bytes = case[1] } }, "main"));
+            const d = session.diagnostic.?;
+            try testing.expectEqualStrings(lib.path, d.file);
+            try testing.expectEqualStrings(case[3], d.reason.lookup.name);
+            try testing.expectEqualStrings(case[3], lib.bytes[d.span.start..d.span.end]);
+        }
+    }
+    const restored = try s.compileFiles(&.{ root, lib, mid, leaf }, "main");
+    defer gpa.free(restored);
+    try testing.expectEqualSlices(u8, image, restored);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+fn buildTests(s: *Session, sources: []const Session.Source) ![]u8 {
+    var path: ?[]const u8 = try s.requestTests("root.zig", &.{});
+    while (path) |name| {
+        for (sources) |src| {
+            if (std.mem.eql(u8, name, src.path)) {
+                path = try s.supply(src.bytes);
+                break;
+            }
+        } else return error.MissingFile;
+    }
+    try s.generate();
+    return s.finish();
+}
+
+test "direct imports check each alias and diagnose the defining file after rollback" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn main() u8 { const go = lib.on; return if (go) @import("lib.zig").answer else 0; }
+    };
+    const body = "const off = false; pub const on = !off; pub const answer: u8 = n;\n";
+    const ok: Session.Source = .{ .path = "lib.zig", .bytes = body ++ "const n = 21;" };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compileFiles(&.{ root, ok }, "main");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 21 });
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ "const n: u8 = 256;", error.OutOfRange },
+        .{ "const n = true;", error.TypeMismatch },
+        .{ "const n = answer;", error.ExpressionTooDeep },
+        .{ "var n: u8 = 21;", error.UnsupportedExpression },
+    }) |bad| {
+        const bytes = try gpa.printSentinel(body ++ "{s}", .{bad[0]}, 0);
+        defer gpa.free(bytes);
+        try testing.expectError(bad[1], s.beginFiles(&.{ root, .{ .path = "lib.zig", .bytes = bytes } }, "main"));
+        try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
+    }
+    const restored = try s.compileFiles(&.{ root, ok }, "main");
+    defer gpa.free(restored);
+    try testing.expectEqualSlices(u8, image, restored);
+    try testing.expectEqual(1, s.committed.?.reused);
+}

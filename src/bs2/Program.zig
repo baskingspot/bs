@@ -459,46 +459,22 @@ pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {
     return p.data(i).int;
 }
 
-pub const Constant = struct { number: i128, ty: ?Int };
-pub const RootConstant = union(enum) { integer: Constant, boolean: bool };
-
-// Replay the whole chain so the read stores only the final scalar, never a
-// borrowed intermediate name. Bound cycles and long chains alike.
-pub fn rootConstant(p: *const Program, name: []const u8, initializer: *?Ast.Node.Index) !RootConstant {
-    var current = name;
-    var invert = false;
-    for (0..64) |depth| {
-        const decl = p.decls.get(current) orelse return error.UnsupportedExpression;
-        const variable = p.tree.fullVarDecl(decl.src_node) orelse return error.UnsupportedExpression;
-        initializer.* = variable.ast.init_node.unwrap();
-        if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
-        const ty: ?Scalar = if (decl.type_body) |body| blk: {
-            if (body.len != 1) return error.UnsupportedExpression;
-            const ref = try p.result(body);
-            break :blk if (ref == .u0_type) .{ .integer = zero_bit } else try Scalar.fromRef(ref);
-        } else null;
-        const body = decl.value_body orelse return error.UnsupportedExpression;
-        // A literal result alone does not prove the initializer is pure.
-        for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
-            .int, .negate, .bool_not, .decl_val => {},
-            else => return error.UnsupportedExpression,
-        };
+pub fn scalarInit(p: *const Program, decl: Decl) !struct { ty: ?Scalar, operand: Inst.Ref, negated: bool } {
+    if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
+    const ty: ?Scalar = if (decl.type_body) |body| blk: {
+        if (body.len != 1) return error.UnsupportedExpression;
         const ref = try p.result(body);
-        const negated = if (ref.toIndex()) |i| p.tag(i) == .bool_not else false;
-        if (!negated and ref != .bool_true and ref != .bool_false) {
-            const number = try p.integer(ref);
-            if (depth != 0 or (ty != null and ty.? == .boolean)) return error.TypeMismatch;
-            return .{ .integer = .{ .number = number, .ty = if (ty) |t| t.integer else null } };
-        }
-        if (ty != null and ty.? != .boolean) return error.TypeMismatch;
-        const operand = if (negated) p.data(ref.toIndex().?).un_node.operand else ref;
-        invert = invert != negated;
-        if (operand == .bool_true or operand == .bool_false) return .{ .boolean = (operand == .bool_true) != invert };
-        const target = operand.toIndex() orelse return error.TypeMismatch;
-        if (p.tag(target) != .decl_val) return error.UnsupportedExpression;
-        current = try p.declName(operand);
-    }
-    return error.ExpressionTooDeep;
+        break :blk if (ref == .u0_type) .{ .integer = zero_bit } else try Scalar.fromRef(ref);
+    } else null;
+    const body = decl.value_body orelse return error.UnsupportedExpression;
+    // A literal result alone does not prove the initializer is pure.
+    for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+        .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+        else => return error.UnsupportedExpression,
+    };
+    const ref = try p.result(body);
+    const negated = if (ref.toIndex()) |i| p.tag(i) == .bool_not else false;
+    return .{ .ty = ty, .negated = negated, .operand = if (negated) p.data(ref.toIndex().?).un_node.operand else ref };
 }
 
 // Only a chain of plain const bindings can stand in for the builtin
@@ -525,7 +501,7 @@ pub fn isBuiltin(p: *const Program, name: []const u8) bool {
 pub const Read = struct {
     owner: []const u8,
     name: []const u8,
-    fact: union(enum) { present: bool, value: Constant, root: RootConstant, record: *const Record, builtin },
+    fact: union(enum) { present: bool, record: *const Record, builtin },
 
     pub fn layout(record: *const Record) Read {
         return .{ .owner = record.name, .name = "", .fact = .{ .record = record } };
@@ -534,25 +510,10 @@ pub const Read = struct {
     pub fn valid(r: Read, p: *const Program) bool {
         if (r.fact == .builtin) return p.isBuiltin(r.name);
         if (r.fact == .record) return r.fact.record.same(p.records.get(r.owner) orelse return false);
-        if (r.fact == .root) {
-            var initializer: ?Ast.Node.Index = null;
-            return std.meta.eql(r.fact.root, p.rootConstant(r.name, &initializer) catch return false);
-        }
         const decl = p.member(r.owner, r.name) catch return false;
-        return switch (r.fact) {
-            .present => |old| old == (decl != null and decl.?.is_pub),
-            .value => |old| decl != null and std.meta.eql(old, p.constantValue(decl.?) catch return false),
-            .root, .record, .builtin => unreachable,
-        };
+        return r.fact.present == (decl != null and decl.?.is_pub);
     }
 };
-
-pub fn constantValue(p: *const Program, decl: Decl) !Constant {
-    const n = try p.integer(try p.result(decl.value_body orelse return error.UnsupportedExpression));
-    const ty = if (decl.type_body) |body| try intType(try p.result(body)) else null;
-    if (ty) |t| if (!t.fits(n)) return error.OutOfRange;
-    return .{ .number = n, .ty = ty };
-}
 
 pub fn declName(p: *const Program, ref: Inst.Ref) ![]const u8 {
     const i = ref.toIndex() orelse return error.ExpectedName;

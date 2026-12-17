@@ -57,6 +57,10 @@ pub const Dependency = struct {
 };
 const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: []const usize = &.{} };
 
+const ScalarValue = union(enum) { integer: struct { number: i128, ty: ?Int }, boolean: bool };
+pub const ScalarRead = struct { target: names.Path, value: ScalarValue, order: u32 };
+const Observation = struct { read: ScalarRead, reached: []const usize };
+
 arena: Allocator,
 symbols: Allocator,
 caller: Files.Decl,
@@ -67,6 +71,8 @@ values: std.ArrayList(ir.Value),
 arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 bindings: std.ArrayList(Binding),
+scalars: std.ArrayList(Observation) = .empty,
+error_file: ?*const Files.File = null,
 next_order: u32 = 0,
 reads: std.ArrayList(Program.Read),
 locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
@@ -115,7 +121,7 @@ fn localMethod(s: *Sema, ordinal: usize, member: []const u8) !Files.Decl {
 
 fn bind(s: *Sema, target: names.Path, local: ?usize, order: u32, origin: *Files.Origin) !Binding {
     var reached: std.ArrayList(usize) = .empty;
-    const decl = if (local) |ordinal| try s.localMethod(ordinal, target.start.decl) else try s.files.bind(s.arena, s.file, target, &reached, origin);
+    const decl = if (local) |ordinal| try s.localMethod(ordinal, target.start.decl) else try s.files.bind(.call, s.arena, s.file, target, &reached, origin);
     const p = &decl.file.program;
     const sig = (try p.function(decl.decl)).signature;
     return .{ .dependency = .{ .target = target, .local = local, .order = order, .kind = .{ .call = sig } }, .decl = decl, .reached = reached.items };
@@ -135,7 +141,18 @@ fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
     };
 }
 
-pub fn replay(s: *Sema, previous: []const Dependency) !bool {
+pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRead) !bool {
+    // Rebind even equal values: another namespace may now supply the
+    // constant and contribute its tests. Never publish a partial replay.
+    try s.scalars.ensureTotalCapacityPrecise(s.arena, scalars.len);
+    for (scalars) |old| {
+        const current = s.observe(old.target, old.order, null) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        if (!std.meta.eql(old.value, current.read.value)) return false;
+        s.scalars.appendAssumeCapacity(current);
+    }
     try s.bindings.ensureTotalCapacityPrecise(s.arena, previous.len);
     for (previous) |old| {
         if (old.local != null and s.namespaces.items.len == 0) {
@@ -166,8 +183,6 @@ pub fn replay(s: *Sema, previous: []const Dependency) !bool {
         };
         s.bindings.appendAssumeCapacity(binding);
     } else return true;
-    s.bindings.clearRetainingCapacity();
-    s.namespaces.clearRetainingCapacity();
     return false;
 }
 
@@ -329,23 +344,66 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     return false;
 }
 
-fn rootLocal(s: *Sema, i: Inst.Index) !Local {
-    const p = &s.file.program;
-    const name = p.data(i).str_tok.get(p.zir);
-    var initializer: ?Ast.Node.Index = null;
-    errdefer if (initializer) |node| {
+fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, reached: *std.ArrayList(usize), depth: u32, expr: ?Ast.Node.Index) anyerror!ScalarValue {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    var origin: Files.Origin = .{};
+    const bound = s.files.bind(.scalar, s.arena, file, path, reached, &origin) catch |err| switch (err) {
+        error.PrivateFunction, error.MissingMember, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
+        else => return err,
+    };
+    const p = &bound.file.program;
+    const node = if (p.tree.fullVarDecl(bound.decl.src_node)) |v| v.ast.init_node.unwrap() orelse bound.decl.src_node else bound.decl.src_node;
+    errdefer if (s.error_file == null) {
+        s.error_file = bound.file;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
     };
-    const value = p.rootConstant(name, &initializer) catch |err| {
-        s.reason = switch (err) {
+    const init_value = try p.scalarInit(bound.decl);
+    const ref = init_value.operand;
+    const value: ScalarValue = if (ref == .bool_true or ref == .bool_false) .{ .boolean = ref == .bool_true } else blk: {
+        if (ref.toIndex()) |i| switch (p.tag(i)) {
+            .decl_val, .field_ptr_load => {
+                var fields: [names.max_fields][]const u8 = undefined;
+                const next = try names.read(&p.zir, ref, null, &fields);
+                break :blk try s.resolveScalar(bound.file, next, reached, depth + 1, node);
+            },
+            else => {},
+        };
+        break :blk .{ .integer = .{ .number = try p.integer(ref), .ty = null } };
+    };
+    const ty = init_value.ty;
+    if (value == .boolean) {
+        if (ty != null and ty.? != .boolean) return error.TypeMismatch;
+        return .{ .boolean = value.boolean != init_value.negated };
+    }
+    if (init_value.negated or (ty != null and ty.? == .boolean)) return error.TypeMismatch;
+    if (ty == null) return value;
+    _ = try s.constant(value.integer.number, ty.?.integer);
+    return .{ .integer = .{ .number = value.integer.number, .ty = ty.?.integer } };
+}
+
+fn observe(s: *Sema, target: names.Path, order: u32, expr: ?Ast.Node.Index) !Observation {
+    var reached: std.ArrayList(usize) = .empty;
+    const value = try s.resolveScalar(s.file, target, &reached, 0, expr);
+    return .{ .read = .{ .target = target, .value = value, .order = order }, .reached = reached.items };
+}
+
+fn rootLocal(s: *Sema, i: Inst.Index) !Local {
+    var fields: [names.max_fields][]const u8 = undefined;
+    var target = try names.read(&s.file.program.zir, i.toRef(), null, &fields);
+    target.fields = try s.arena.dupe([]const u8, target.fields);
+    const p = &s.file.program;
+    const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
+    const observed = s.observe(target, s.next_order, expr) catch |err| {
+        if (s.reason == null) s.reason = switch (err) {
             error.TypeMismatch => .constant_type_mismatch,
             error.ExpressionTooDeep => .constant_depth,
             else => .unsupported_constant,
         };
         return err;
     };
-    try s.reads.append(s.arena, .{ .owner = "", .name = name, .fact = .{ .root = value } });
-    return switch (value) {
+    try s.scalars.append(s.arena, observed);
+    s.next_order += 1;
+    return switch (observed.read.value) {
         .boolean => |b| .{ .boolean = try s.coerce(.{ .literal = @intFromBool(b) }, byte) },
         .integer => |n| .{ .integer = if (n.ty) |ty| Operand.typed(ty, try s.coerce(.{ .literal = n.number }, ty)) else .{ .literal = n.number } },
     };
@@ -366,6 +424,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
     const p = &s.file.program;
     const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
         .decl_val => return s.rootLocal(i),
+        .field_ptr_load => return s.fieldLocal(i, depth),
         .call, .field_call => return s.lowerCall(i, depth),
         .elem_ptr_load, .slice_start, .slice_end => return s.lowerSubscript(i, depth),
         .struct_init, .array_init, .struct_init_empty => return s.aggregateInit(i, depth),
@@ -764,7 +823,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
-        .decl_val => {
+        .decl_val, .field_ptr_load => {
             const local = try s.rootLocal(cmp);
             if (local != .boolean) {
                 s.reason = .constant_type_mismatch;
@@ -991,13 +1050,27 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     return Local.typed(call.ty.scalar, call.value);
 }
 
+fn pathFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: ?Ast.Node.Index, origin: Files.Origin) LookupError {
+    if (origin.alias) |alias| {
+        const owner = &alias.file.program;
+        const decl = owner.decls.values()[alias.index];
+        const init_node = owner.tree.fullVarDecl(decl.src_node).?.ast.init_node.unwrap().?;
+        return s.lookupFailure(err, alias.file, init_node, origin.trailing);
+    }
+    return s.lookupFailure(err, file, expr orelse return err, origin.trailing);
+}
+
 fn lookupFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: Ast.Node.Index, trailing: usize) LookupError {
     const p = &file.program;
     const tree = &p.tree;
     var node = expr;
     var skip = trailing;
     while (true) {
-        while (tree.nodeTag(node) == .grouped_expression) node = tree.nodeData(node).node_and_token[0];
+        while (true) switch (tree.nodeTag(node)) {
+            .grouped_expression => node = tree.nodeData(node).node_and_token[0],
+            .bool_not => node = tree.nodeData(node).node,
+            else => break,
+        };
         if (skip == 0 or tree.nodeTag(node) != .field_access) break;
         node = tree.nodeData(node).node_and_token[0];
         skip -= 1;
@@ -1044,15 +1117,9 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
     var origin: Files.Origin = .{};
     const binding = s.bind(target, local, s.next_order, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| {
-            if (origin.alias) |alias| {
-                const owner = &alias.file.program;
-                const decl = owner.decls.values()[alias.index];
-                const init_node = owner.tree.fullVarDecl(decl.src_node).?.ast.init_node.unwrap().?;
-                return s.lookupFailure(failure, alias.file, init_node, origin.trailing);
-            }
             var call_buf: [1]Ast.Node.Index = undefined;
             const call = p.tree.fullCall(&call_buf, d.pl_node.src_node.toAbsolute(s.baseline)).?;
-            return s.lookupFailure(failure, s.file, call.ast.fn_expr, origin.trailing);
+            return s.pathFailure(failure, s.file, call.ast.fn_expr, origin);
         },
         else => return err,
     };
@@ -1120,6 +1187,19 @@ fn sliceArgument(s: *Sema, arg: Inst.Ref, depth: u32) !Sequence {
     return value.sequence;
 }
 
+fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
+    const p = &s.file.program;
+    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    const name = p.zir.nullTerminatedString(field.field_name_start);
+    const obj = try s.localAt(field.lhs, depth + 1) orelse return s.rootLocal(i);
+    if (obj == .sequence and std.mem.eql(u8, name, "len")) return .{ .integer = Operand.typed(usize_type, obj.sequence.len) };
+    if (obj != .record) return error.UnsupportedExpression;
+    const record = obj.record;
+    const f = record.ty.fields[try record.ty.fieldIndex(name)];
+    if (f.ty != .integer) return error.TypeMismatch;
+    return .typed(f.ty, try s.add(.{ .width = f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }));
+}
+
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (s.locals.get(ref)) |local| return if (local == .integer) local.integer else error.UnsupportedExpression;
@@ -1132,8 +1212,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     const d = p.data(i);
     switch (p.tag(i)) {
         .int => return .{ .literal = d.int },
-        .decl_val => {
-            const local = try s.rootLocal(i);
+        .decl_val, .field_ptr_load => {
+            const local = if (p.tag(i) == .decl_val) try s.rootLocal(i) else try s.fieldLocal(i, depth);
             if (local != .integer) {
                 s.reason = .constant_type_mismatch;
                 return error.TypeMismatch;
@@ -1269,28 +1349,6 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 return .{ .literal = n };
             };
             return s.binary(op, ty, lhs, rhs);
-        },
-        .field_ptr_load => {
-            const field = p.zir.extraData(Inst.Field, d.pl_node.payload_index).data;
-            const name = p.zir.nullTerminatedString(field.field_name_start);
-            if (try s.localAt(field.lhs, depth + 1)) |obj| {
-                if (obj == .sequence and std.mem.eql(u8, name, "len")) return Operand.typed(usize_type, obj.sequence.len);
-                if (obj != .record) return error.UnsupportedExpression;
-                const record = obj.record;
-                const f = record.ty.fields[try record.ty.fieldIndex(name)];
-                if (f.ty != .integer) return error.TypeMismatch;
-                return Operand.typed(f.ty.integer, try s.add(.{ .width = f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }));
-            }
-            const owner = try p.declName(field.lhs);
-            const node = d.pl_node.src_node.toAbsolute(s.baseline);
-            const member = p.member(owner, name) catch |err| switch (err) {
-                error.UnknownNamespace, error.ExpectedNamespace => |failure| return s.lookupFailure(failure, s.file, node, 1),
-                else => return err,
-            };
-            const n = try p.constantValue(member orelse return s.lookupFailure(error.MissingMember, s.file, node, 0));
-            try s.reads.append(s.arena, .{ .owner = owner, .name = name, .fact = .{ .value = n } });
-            if (n.ty) |ty| return Operand.typed(ty, try s.coerce(.{ .literal = n.number }, ty));
-            return .{ .literal = n.number };
         },
         .int_cast, .truncate => {
             const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;

@@ -87,14 +87,15 @@ pub const Origin = struct {
     }
 };
 
-/// Re-resolve the original name on every revision. The guide to the next
-/// namespace is its current alias initializer, not the previous callee.
-pub fn bind(files: *Files, scratch: Allocator, caller: *const File, call: names.Path, reached: *std.ArrayList(usize), origin: *Origin) !Decl {
+const ScalarDecl = struct { file: *const File, decl: Program.Decl };
+
+/// A scalar stops at its declaration so Sema checks each alias initializer.
+pub fn bind(files: *Files, comptime kind: enum { call, scalar }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(usize), origin: *Origin) !(if (kind == .call) Decl else ScalarDecl) {
     var file = caller;
-    var start = call.start;
+    var start = target.start;
     var fields: [names.max_fields][]const u8 = undefined;
-    var rest = fields.len - call.fields.len;
-    @memcpy(fields[rest..], call.fields);
+    var rest = fields.len - target.fields.len;
+    @memcpy(fields[rest..], target.fields);
     var origins: [names.max_fields]Origin = undefined;
     origin.* = Origin.path(null, origins[rest..]);
     var public = false;
@@ -116,14 +117,27 @@ pub fn bind(files: *Files, scratch: Allocator, caller: *const File, call: names.
         },
         .decl => |name| {
             const p = &file.program;
-            const index = p.decls.getIndex(name) orelse return if (rest == fields.len) error.UnknownFunction else error.UnknownNamespace;
+            const index = p.decls.getIndex(name) orelse return if (rest != fields.len) error.UnknownNamespace else if (kind == .scalar) error.MissingMember else error.UnknownFunction;
             const decl = p.decls.values()[index];
             if (public and !decl.is_pub) return error.PrivateFunction;
             public = false;
-            if (rest == fields.len and (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl)) return file.declaration(index);
+            if (rest == fields.len) {
+                if (kind == .scalar) return .{ .file = file, .decl = decl };
+                if (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl) return file.declaration(index);
+            }
             if (decl.kind != .@"const" or decl.type_body != null) return error.ExpectedNamespace;
             const body = decl.value_body orelse return error.ExpectedNamespace;
-            const alias = names.read(&p.zir, try p.result(body), null, fields[0..rest]) catch return error.ExpectedNamespace;
+            const ref = try p.result(body);
+            if (kind == .scalar and rest + 1 == fields.len) {
+                if (ref.toIndex()) |i| if (p.tag(i) == .extended) {
+                    const member = try p.member(name, fields[rest]);
+                    origin.* = origins[rest];
+                    const found = member orelse return error.MissingMember;
+                    if (file != caller and !found.is_pub) return error.PrivateFunction;
+                    return .{ .file = file, .decl = found };
+                };
+            }
+            const alias = names.read(&p.zir, ref, null, fields[0..rest]) catch return error.ExpectedNamespace;
             start = alias.start;
             // Calling a file alias as a function fails at the alias use,
             // not at the @import that successfully initialized it.
