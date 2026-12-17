@@ -90,6 +90,7 @@ const Layout = struct {
         var alignment: usize = 1;
         for (data) |d| {
             try d.validate();
+            if (d.kind != .rodata) return error.UnsupportedObject;
             if (d.alignment > std.math.maxInt(u32)) return error.ImageTooLarge;
             alignment = @max(alignment, d.alignment);
             bytes = std.mem.alignForward(usize, bytes, d.alignment);
@@ -166,7 +167,7 @@ const Layout = struct {
                 try relocations.writeStruct(Elf.Rela{
                     .offset = base + ref.offset,
                     .info = .{ .type = @backingInt(kind), .sym = s.index },
-                    .addend = @as(i64, ref.target_offset) - 4, // Rel32 counts from the end of the displacement.
+                    .addend = @as(i64, ref.target_offset) - 4 - ref.trailing,
                 }, .little);
             }
         }

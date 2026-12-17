@@ -91,15 +91,18 @@ const Resolver = struct {
                 const slot = try sections.getOrPut(r.gpa, call.section);
                 if (!slot.found_existing) {
                     const s = reader.sections[call.section];
-                    const name = try r.out.print(":rodata:{d}", .{r.data.items.len});
+                    const kind: atom.Data.Kind = if (s.type == .NOBITS) .bss else if (s.flags.shf.WRITE) .data else .rodata;
+                    const name = try r.out.print(":{t}:{d}", .{ kind, r.data.items.len });
                     try r.data.append(r.out, .{
                         .name = name,
-                        .bytes = input.bytes[s.offset..][0..s.size],
+                        .kind = kind,
+                        .bytes = if (kind == .bss) &.{} else input.bytes[s.offset..][0..s.size],
+                        .bss_size = if (kind == .bss) s.size else 0,
                         .alignment = @max(1, s.addralign),
                     });
                     slot.value_ptr.* = name;
                 }
-                ref.* = .{ .kind = .data, .target = slot.value_ptr.*, .offset = call.offset, .target_offset = call.target_offset };
+                ref.* = .{ .kind = .data, .target = slot.value_ptr.*, .offset = call.offset, .target_offset = call.target_offset, .trailing = call.trailing };
             }
             try r.define(.{
                 .name = f.name,
@@ -337,5 +340,44 @@ test "reject absolute, PLT, call-to-data, out-of-range and rodata patches" {
         var b = constantFixture('a', 'b', 42);
         b[change[0]] = @intCast(change[1]);
         try testing.expectError(error.UnsupportedRelocation, resolve(testing.allocator, &.{}, &.{.{ .name = "a.o", .bytes = &b }}, &.{}, "b"));
+    }
+}
+
+test "archive member stores an immediate in object-local data or NOBITS" {
+    for ([_]atom.Data.Kind{ .data, .bss }) |kind| {
+        var b = constantFixture('a', 'b', 42);
+        b[528] = 3; // WRITE | ALLOC
+        b[65] = 0xc6; // movb $7, disp32(%rip)
+        b[71] = 7;
+        std.mem.writeInt(i64, b[192..200], -5, .little);
+        if (kind == .bss) {
+            @memcpy(b[592..600], ".bss.x\x00\x00");
+            b[524] = 8;
+            @memset(b[544..552], 0xff); // No file range, even for the first byte.
+            std.mem.writeInt(u64, b[552..560], 1 << 24, .little);
+        } else {
+            @memcpy(b[592..600], ".data.x\x00");
+        }
+        const lib = std.elf.ARMAG ++ std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ "state.o/", "608" }) ++ b;
+        var result = try resolve(testing.allocator, &.{}, &.{}, &.{.{ .name = "lib.a", .bytes = lib }}, "b");
+        defer result.deinit();
+        try testing.expectEqual(1, result.data.len);
+        const d = result.data[0];
+        try testing.expectEqual(kind, d.kind);
+        try testing.expectEqual(8, d.alignment);
+        if (kind == .bss) {
+            try testing.expectEqual(0, d.bytes.len);
+            try testing.expectEqual(1 << 24, d.bss_size);
+        } else try testing.expectEqual(42, d.bytes[4]);
+        try testing.expectEqualDeep(atom.Rel32{ .target = d.name, .kind = .data, .offset = 2, .trailing = 1 }, result.atoms[1].calls[0]);
+
+        b[500] = 5;
+        try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
+        b[500] = 1;
+        b[568] = 3;
+        try testing.expectError(error.InvalidObject, elf_object.Reader.init(&b));
+        b[568] = 8;
+        b[528] = 7; // W+X
+        try testing.expectError(error.UnsupportedObject, elf_object.Reader.init(&b));
     }
 }

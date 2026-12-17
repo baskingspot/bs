@@ -7,20 +7,31 @@ const testing = std.testing;
 pub const Rel32 = struct {
     target: []const u8,
     /// First byte of the displacement, relative to the start of the atom.
-    /// Both kinds are relative to the byte immediately after the field.
+    /// Both kinds are relative to the end of the instruction.
     offset: usize,
+    /// Immediate bytes following a RIP-relative displacement.
+    trailing: u3 = 0,
     /// Byte within the target data atom. Calls always target the entry.
     target_offset: u32 = 0,
     kind: enum { call, data },
 };
 
 pub const Data = struct {
+    pub const Kind = enum { rodata, data, bss };
+
     name: []const u8,
-    bytes: []const u8,
+    bytes: []const u8 = &.{},
+    kind: Kind = .rodata,
+    bss_size: usize = 0,
     alignment: usize,
 
+    pub fn size(d: Data) usize {
+        return if (d.kind == .bss) d.bss_size else d.bytes.len;
+    }
+
     pub fn validate(d: Data) !void {
-        if (d.bytes.len == 0 or !validName(d.name) or d.alignment == 0 or
+        if ((d.kind == .bss) != (d.bytes.len == 0) or (d.kind == .bss) != (d.bss_size != 0) or
+            !validName(d.name) or d.alignment == 0 or
             !std.math.isPowerOfTwo(d.alignment)) return error.InvalidAtom;
     }
 };
@@ -41,9 +52,10 @@ pub const Atom = struct {
         if (a.line == 0 or a.code.len == 0 or !validName(a.name)) return error.InvalidAtom;
         var end: usize = 0;
         for (a.calls) |call| {
-            if (call.kind == .call and call.target_offset != 0) return error.InvalidCall;
-            if (call.offset < end or call.offset > a.code.len or a.code.len - call.offset < 4) return error.InvalidCall;
-            end = call.offset + 4;
+            if (call.kind == .call and (call.target_offset != 0 or call.trailing != 0)) return error.InvalidCall;
+            const width = 4 + @as(usize, call.trailing);
+            if (call.offset < end or call.offset > a.code.len or a.code.len - call.offset < width) return error.InvalidCall;
+            end = call.offset + width;
         }
     }
 };

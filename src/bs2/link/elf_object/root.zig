@@ -1,7 +1,7 @@
 //! ELF64 little-endian x86_64 Linux relocatables. Reader and all functions
 //! borrow the caller's immutable bytes. One sorted text RELA table, with
 //! global functions in address order in that section. E8 rel32 calls
-//! (PLT32 or PC32, addend -4) and PC32 references into this object's rodata.
+//! (PLT32 or PC32, addend -4) and PC32 references into this object's data.
 //! ELF symbols do not describe C signatures. No allocation.
 
 const std = @import("std");
@@ -18,6 +18,7 @@ pub const Call = struct {
     /// Nonzero for data. Section indices are local to the input object.
     section: u16 = 0,
     target_offset: u32 = 0,
+    trailing: u3 = 0,
 };
 
 pub const Calls = struct {
@@ -25,6 +26,7 @@ pub const Calls = struct {
     symbols: []align(1) const Elf.Sym,
     strings: []const u8,
     base: u64,
+    code: []const u8 = &.{},
 
     pub const empty: Calls = .{ .entries = &.{}, .symbols = &.{}, .strings = &.{}, .base = 0 };
 
@@ -33,12 +35,16 @@ pub const Calls = struct {
         const rel = c.entries[0];
         c.entries = c.entries[1..];
         const sym = c.symbols[rel.info.sym];
-        if (dataTarget(sym)) return .{
-            .target = "",
-            .offset = rel.offset - c.base,
-            .section = sym.shndx,
-            .target_offset = @intCast(dataOffset(sym, rel)),
-        };
+        if (dataTarget(sym)) {
+            const trailing = immediateSize(c.code[0 .. rel.offset - c.base]);
+            return .{
+                .target = "",
+                .offset = rel.offset - c.base,
+                .section = sym.shndx,
+                .target_offset = @intCast(dataOffset(sym, rel, trailing)),
+                .trailing = trailing,
+            };
+        }
         return .{ .target = mem.sliceTo(c.strings[sym.name..], 0), .offset = rel.offset - c.base };
     }
 };
@@ -52,9 +58,19 @@ fn dataTarget(sym: Elf.Sym) bool {
     };
 }
 
-// ELF counts from the start of the field, Rel32 from its end.
-fn dataOffset(sym: Elf.Sym, rel: Elf.Rela) i128 {
-    return @as(i128, sym.value) + rel.addend + 4;
+// Debug C stores and comparisons can have an immediate after disp32.
+// ELF counts from the field; the CPU counts from the end of the immediate.
+fn immediateSize(before: []const u8) u3 {
+    const op = before.len - 2;
+    return switch (before[op]) {
+        0xc6, 0x80, 0x83 => 1,
+        0xc7, 0x81 => if (op != 0 and before[op - 1] == 0x66) 2 else 4,
+        else => 0,
+    };
+}
+
+fn dataOffset(sym: Elf.Sym, rel: Elf.Rela, trailing: u3) i128 {
+    return @as(i128, sym.value) + rel.addend + 4 + trailing;
 }
 
 pub const Reader = struct {
@@ -88,7 +104,7 @@ pub const Reader = struct {
             if (s.type != .NOBITS) _ = try range(bytes, s.offset, s.size);
             if (s.size != 0 and s.flags.shf.ALLOC) {
                 const flags: u64 = @bitCast(s.flags);
-                if (try isRodata(bytes, sections, h.shstrndx, s)) {
+                if (try isData(bytes, sections, h.shstrndx, s)) {
                     if (s.addralign != 0 and !std.math.isPowerOfTwo(s.addralign)) return error.InvalidObject;
                     continue;
                 }
@@ -107,7 +123,7 @@ pub const Reader = struct {
                     if (s.info >= sections.len) return error.InvalidObject;
                     if (s.size == 0) continue;
                     if (s.info == 0) return error.UnsupportedRelocation;
-                    if (try isRodata(bytes, sections, h.shstrndx, sections[s.info])) return error.UnsupportedRelocation;
+                    if (try isData(bytes, sections, h.shstrndx, sections[s.info])) return error.UnsupportedRelocation;
                     if (!sections[s.info].flags.shf.EXECINSTR) continue;
                     if (s.type != .RELA or rela != null or s.flags.shf.COMPRESSED or s.flags.shf.GROUP or
                         s.entsize != @sizeOf(Elf.Rela) or s.size % @sizeOf(Elf.Rela) != 0)
@@ -202,9 +218,12 @@ pub const Reader = struct {
                     kind != .PC32 or target.shndx >= elf.SHN_LORESERVE) return error.UnsupportedRelocation;
                 if (target.shndx >= r.sections.len) return error.InvalidObject;
                 const s = r.sections[target.shndx];
-                if (!try isRodata(r.bytes, r.sections, r.shstrndx, s)) return error.UnsupportedRelocation;
+                if (!try isData(r.bytes, r.sections, r.shstrndx, s)) return error.UnsupportedRelocation;
                 if (target.value > s.size or target.size > s.size - target.value) return error.InvalidObject;
-                const at = dataOffset(target, rel);
+                const trailing = immediateSize(code[0 .. rel.offset - base]);
+                if (trailing > r.previous_end - end) return error.UnsupportedRelocation;
+                end += trailing;
+                const at = dataOffset(target, rel, trailing);
                 if (at < 0 or at >= s.size or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
                 continue;
             }
@@ -220,12 +239,20 @@ pub const Reader = struct {
             if (target.name >= r.strings.len or r.strings[target.name] == 0) return error.InvalidObject;
         }
         if (entries.len == r.relas.len) return .empty;
-        return .{ .entries = entries[0 .. entries.len - r.relas.len], .symbols = r.symbols, .strings = r.strings, .base = base };
+        return .{ .entries = entries[0 .. entries.len - r.relas.len], .symbols = r.symbols, .strings = r.strings, .base = base, .code = code };
     }
 };
 
-fn isRodata(bytes: []const u8, sections: []align(1) const Elf.Shdr, index: u16, s: Elf.Shdr) Error!bool {
+fn isData(bytes: []const u8, sections: []align(1) const Elf.Shdr, index: u16, s: Elf.Shdr) Error!bool {
     const flags: u64 = @bitCast(s.flags);
+    if (flags == elf.SHF_ALLOC | elf.SHF_WRITE) {
+        const name = try sectionName(bytes, sections, index, s.name);
+        return switch (s.type) {
+            .PROGBITS => mem.eql(u8, name, ".data") or mem.startsWith(u8, name, ".data."),
+            .NOBITS => mem.eql(u8, name, ".bss") or mem.startsWith(u8, name, ".bss."),
+            else => false,
+        };
+    }
     if (s.type != .PROGBITS or flags & ~@as(u64, elf.SHF_MERGE | elf.SHF_STRINGS) != elf.SHF_ALLOC) return false;
     const name = try sectionName(bytes, sections, index, s.name);
     return mem.eql(u8, name, ".rodata") or mem.startsWith(u8, name, ".rodata.");

@@ -1,4 +1,4 @@
-//! Static x86_64 Linux image. Optional .rodata starts on its own page.
+//! Static x86_64 Linux image. Separate RX, R and RW pages, BSS last.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -8,6 +8,7 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const builtin = @import("builtin");
 
 const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
@@ -18,8 +19,9 @@ const start = "\xe8\x00\x00\x00\x00" ++ // call entry
     "\xb8\x3c\x00\x00\x00\x0f\x05"; // exit(edi)
 const base = 0x400000;
 const names = "\x00_start\x00.text\x00.symtab\x00.strtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00";
-const all_names = names ++ ".rodata\x00";
-const ro_index = 7;
+const all_names = names ++ ".rodata\x00.data\x00.bss\x00";
+const kinds = [_]Data.Kind{ .rodata, .data, .bss };
+const Part = struct { alignment: usize = 0, index: u16 = 0, start: usize = 0, end: usize = 0 };
 
 pub fn link(gpa: Allocator, atoms: []const Atom, entry: []const u8) ![]u8 {
     return linkWithData(gpa, atoms, &.{}, entry);
@@ -27,9 +29,20 @@ pub fn link(gpa: Allocator, atoms: []const Atom, entry: []const u8) ![]u8 {
 
 /// The caller owns the returned image. All inputs remain borrowed and symbolic.
 pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, entry: []const u8) ![]u8 {
-    const extra: u16 = @intFromBool(data.len != 0);
-    const phnum = 2 + extra;
-    const sections = ro_index + extra;
+    var parts: std.enums.EnumArray(Data.Kind, Part) = .initFill(.{});
+    for (data) |d| {
+        try d.validate();
+        if (d.alignment > std.math.maxInt(i32)) return error.ImageTooLarge;
+        const part = parts.getPtr(d.kind);
+        part.alignment = @max(part.alignment, d.alignment);
+    }
+    const ro = parts.getPtr(.rodata);
+    const rw = parts.getPtr(.data);
+    const bss = parts.getPtr(.bss);
+    const writable = rw.alignment != 0 or bss.alignment != 0;
+    var phnum: u16 = 2;
+    if (ro.alignment != 0) phnum += 1;
+    if (writable) phnum += 1;
     const text = @sizeOf(Elf.Ehdr) + @as(usize, phnum) * @sizeOf(Elf.Phdr);
     const first = text + start.len;
     const table_names: []const u8 = if (data.len == 0) names else all_names;
@@ -63,29 +76,37 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
         end += atom.code.len;
         strings += atom.name.len + 1;
     }
-    var alignment: usize = 1;
-    for (data) |d| {
-        try d.validate();
-        if (d.alignment > std.math.maxInt(i32)) return error.ImageTooLarge;
-        alignment = @max(alignment, d.alignment);
-    }
-    const ro = std.mem.alignForward(usize, base + end, @max(4096, alignment)) - base;
-    var loaded = if (data.len == 0) end else ro;
-    for (data) |d| {
-        loaded = std.mem.alignForward(usize, base + loaded, d.alignment) - base;
-        if (loaded > std.math.maxInt(i32) or d.bytes.len > std.math.maxInt(i32) - loaded or
-            d.name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
-        const slot = try offsets.getOrPut(gpa, d.name);
-        if (slot.found_existing or std.mem.eql(u8, d.name, "_start")) return error.DuplicateSymbol;
-        slot.value_ptr.* = .{ .start = @intCast(loaded), .size = @intCast(d.bytes.len) };
-        loaded += d.bytes.len;
-        strings += d.name.len + 1;
+    var sections: u16 = 7;
+    var loaded = end;
+    var file_end = end;
+    for (kinds) |kind| {
+        const part = parts.getPtr(kind);
+        if (part.alignment == 0) continue;
+        part.index = sections;
+        sections += 1;
+        const new_page = kind != .bss or rw.alignment == 0;
+        const alignment = if (new_page) @max(4096, part.alignment) else part.alignment;
+        loaded = std.mem.alignForward(usize, base + loaded, alignment) - base;
+        part.start = loaded;
+        for (data) |d| {
+            if (d.kind != kind) continue;
+            loaded = std.mem.alignForward(usize, base + loaded, d.alignment) - base;
+            if (loaded > std.math.maxInt(i32) or d.size() > std.math.maxInt(i32) - loaded or
+                d.name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
+            const slot = try offsets.getOrPut(gpa, d.name);
+            if (slot.found_existing or std.mem.eql(u8, d.name, "_start")) return error.DuplicateSymbol;
+            slot.value_ptr.* = .{ .start = @intCast(loaded), .size = @intCast(d.size()) };
+            loaded += d.size();
+            strings += d.name.len + 1;
+        }
+        part.end = loaded;
+        if (kind != .bss) file_end = loaded;
     }
     const entry_offset = (offsets.get(entry) orelse return error.MissingSymbol).start;
     const cu_name = entry_file orelse return error.WrongSymbolKind;
     const cu_size = 11 + 1 + cu_name.len + 1 + 4 + 8 + 8;
     if (cu_size >= 0xfffffff0) return error.ImageTooLarge;
-    const shoff = std.mem.alignForward(usize, loaded, 8);
+    const shoff = std.mem.alignForward(usize, file_end, 8);
     const sym = shoff + sections * @sizeOf(Elf.Shdr);
     const str = sym + (atoms.len + data.len + 2) * @sizeOf(Elf.Sym);
     const abbrev = str + strings;
@@ -125,16 +146,29 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
         .memsz = end,
         .@"align" = 4096,
     }, .little);
-    if (data.len != 0) try w.writeStruct(Elf.Phdr{
+    if (ro.index != 0) try w.writeStruct(Elf.Phdr{
         .type = .LOAD,
         .flags = .{ .R = true },
-        .offset = ro,
-        .vaddr = base + ro,
-        .paddr = base + ro,
-        .filesz = loaded - ro,
-        .memsz = loaded - ro,
+        .offset = ro.start,
+        .vaddr = base + ro.start,
+        .paddr = base + ro.start,
+        .filesz = ro.end - ro.start,
+        .memsz = ro.end - ro.start,
         .@"align" = 4096,
     }, .little);
+    if (writable) {
+        const at = if (rw.index != 0) rw.start else bss.start;
+        try w.writeStruct(Elf.Phdr{
+            .type = .LOAD,
+            .flags = .{ .R = true, .W = true },
+            .offset = at,
+            .vaddr = base + at,
+            .paddr = base + at,
+            .filesz = rw.end - rw.start,
+            .memsz = loaded - at,
+            .@"align" = 4096,
+        }, .little);
+    }
     try w.writeStruct(std.mem.zeroInit(Elf.Phdr, .{
         .type = std.elf.PT.GNU_STACK,
         .flags = std.elf.PF{ .R = true, .W = true },
@@ -150,17 +184,18 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
             const dest = offsets.get(ref.target) orelse return error.MissingSymbol;
             if ((dest.start >= end) != (ref.kind == .data)) return error.WrongSymbolKind;
             if (ref.target_offset >= dest.size) return error.InvalidCall;
-            const next: i32 = @intCast(at + ref.offset + 4);
+            const next: i32 = @intCast(at + ref.offset + 4 + ref.trailing);
             const target = dest.start + @as(i32, @intCast(ref.target_offset));
             std.mem.writeInt(i32, image[at + ref.offset ..][0..4], target - next, .little);
         }
     }
-    for (data) |d| {
+    for ([_]Data.Kind{ .rodata, .data }) |kind| for (data) |d| {
+        if (d.kind != kind) continue;
         const at: usize = @intCast(offsets.get(d.name).?.start);
         try w.splatByteAll(0, at - w.end);
         try w.writeAll(d.bytes);
-    }
-    try w.splatByteAll(0, shoff - loaded);
+    };
+    try w.splatByteAll(0, shoff - file_end);
     try w.splatByteAll(0, @sizeOf(Elf.Shdr));
     var code = section(".text", text, end);
     code.flags.shf = .{ .ALLOC = true, .EXECINSTR = true };
@@ -179,12 +214,16 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
     try w.writeStruct(section(".debug_abbrev", abbrev, info), .little);
     try w.writeStruct(section(".debug_info", info, line), .little);
     try w.writeStruct(section(".debug_line", line, image.len), .little);
-    if (data.len != 0) {
-        var readonly = section(".rodata", ro, loaded);
-        readonly.flags.shf = .{ .ALLOC = true };
-        readonly.addr = base + ro;
-        readonly.addralign = alignment;
-        try w.writeStruct(readonly, .little);
+    inline for (kinds) |kind| {
+        const part = parts.get(kind);
+        if (part.index != 0) {
+            var sh = section("." ++ @tagName(kind), part.start, part.end);
+            sh.flags.shf = .{ .ALLOC = true, .WRITE = kind != .rodata };
+            if (kind == .bss) sh.type = .NOBITS;
+            sh.addr = base + part.start;
+            sh.addralign = part.alignment;
+            try w.writeStruct(sh, .little);
+        }
     }
 
     try w.splatByteAll(0, @sizeOf(Elf.Sym));
@@ -202,9 +241,9 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
             .name = @intCast(name),
             .info = .{ .bind = .GLOBAL, .type = .OBJECT },
             .other = .{ .visibility = .DEFAULT },
-            .shndx = ro_index,
+            .shndx = parts.get(d.kind).index,
             .value = base + at,
-            .size = d.bytes.len,
+            .size = d.size(),
         }, .little);
         name += d.name.len + 1;
     }
@@ -482,8 +521,82 @@ test "decoded RIP target matches the aligned object and read-only mapping" {
     }
 }
 
+test "interleaved input groups by permission; only memory pays for BSS alignment and size" {
+    const a = testing.allocator;
+    const image = try linkWithData(a, &.{load_atom}, &.{
+        .{ .name = "answer", .kind = .bss, .bss_size = 5, .alignment = 8192 },
+        .{ .name = "x", .kind = .data, .bytes = "abc", .alignment = 1 },
+        .{ .name = "constant", .bytes = "z", .alignment = 1 },
+        .{ .name = "large", .kind = .bss, .bss_size = 1 << 24, .alignment = 16 },
+        .{ .name = "y", .kind = .data, .bytes = "de", .alignment = 8 },
+    }, "main");
+    defer a.free(image);
+    try testing.expect(image.len < 12288);
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..64]);
+    try testing.expectEqual(4, h.phnum);
+    const ph = std.mem.bytesAsSlice(Elf.Phdr, image[64..288]);
+    for (ph[0..3], [_]u32{ 5, 4, 6 }, [_]usize{ 0, 4096, 8192 }) |p, flags, offset| {
+        try testing.expectEqual(std.elf.PT.LOAD, p.type);
+        try testing.expectEqual(flags, @as(u32, @bitCast(p.flags)));
+        try testing.expectEqual(offset, p.offset);
+        try testing.expectEqual(0x400000 + offset, p.vaddr);
+    }
+    try testing.expectEqual(10, ph[2].filesz);
+    try testing.expectEqual(8192 + 16 + (1 << 24), ph[2].memsz);
+    try testing.expectEqualStrings("abc\x00\x00\x00\x00\x00de", image[8192..8202]);
+    try testing.expectEqual(8208, h.shoff);
+    const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. h.shnum * h.shentsize]);
+    const strings = image[sh[3].offset..][0..sh[3].size];
+    try testing.expectEqualStrings(".data", std.mem.sliceTo(strings[sh[8].name..], 0));
+    try testing.expectEqualStrings(".bss", std.mem.sliceTo(strings[sh[9].name..], 0));
+    try testing.expect(sh[8].type == .PROGBITS and sh[9].type == .NOBITS);
+    for (sh[8..10], [_]usize{ 8, 8192 }) |s, alignment| {
+        try testing.expectEqual(3, @as(u64, @bitCast(s.flags)));
+        try testing.expectEqual(alignment, s.addralign);
+    }
+    const syms = std.mem.bytesAsSlice(Elf.Sym, image[sh[2].offset..][0..sh[2].size]);
+    for (syms[3..], [_]u16{ 9, 8, 7, 9, 8 }, [_]usize{ 0x404000, 0x402000, 0x401000, 0x404010, 0x402008 }) |s, index, addr| {
+        try testing.expectEqual(index, s.shndx);
+        try testing.expectEqual(addr, s.value);
+    }
+    try testing.expectEqual(1 << 24, syms[6].size);
+    const pc: usize = @intCast(try callDestination(image, 288));
+    const disp = std.mem.readInt(i32, image[pc + 2 ..][0..4], .little);
+    try testing.expectEqual(0x404000, @as(i64, @intCast(0x400000 + pc + 6)) + disp);
+    try testing.expectError(error.ImageTooLarge, linkWithData(a, &.{load_atom}, &.{
+        .{ .name = "answer", .kind = .bss, .bss_size = std.math.maxInt(usize), .alignment = 1 },
+    }, "main"));
+}
+
+test "Linux zeroes and permits stores in BSS with and without initialized data" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = [_]Data{
+        .{ .name = "answer", .kind = .bss, .bss_size = 8193, .alignment = 1 },
+        .{ .name = "prefix", .kind = .data, .bytes = "abc", .alignment = 1 },
+    };
+    for (1..3) |count| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var f = load_atom;
+        // Read the first byte, store 42 at the far end, add it back.
+        f.code = "\x8a\x05....\xc6\x05....\x2a\x02\x05....\xc3";
+        f.calls = &.{
+            .{ .kind = .data, .target = "answer", .offset = 2 },
+            .{ .kind = .data, .target = "answer", .offset = 8, .target_offset = 8192, .trailing = 1 },
+            .{ .kind = .data, .target = "answer", .offset = 15, .target_offset = 8192 },
+        };
+        const image = try linkWithData(a, &.{f}, data[0..count], "main");
+        try testing.expect(image.len < 8192);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+        const result = try std.process.run(a, testing.io, .{ .argv = &.{"./app"}, .cwd = .{ .dir = tmp.dir } });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, result.term);
+    }
+}
+
 test "Linux loads through a function call and a RIP-relative byte read" {
-    const builtin = @import("builtin");
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
