@@ -9893,20 +9893,12 @@ fn coerceInner(sema: *Sema, block: *Block, dest_ty: Index, inst: Ref, src: Src) 
                 try sema.resolveLayout(block, src, dest_ty);
                 return try sema.addTyOp(block, .wrap_errunion_err, dest_ty, err);
             }
-            // An error union whose payload is an error union may take one
-            // as its payload instead.
-            const payload_is_eu = Type.class(ip, eu.payload_type) == .error_union;
+            // Prefer an in-memory coercion. Otherwise try the whole error
+            // union as the payload, e.g. E!T into F!?(E!T).
             if (sc == .error_union) eu: {
                 const s_eu = ip.keyPayload(.error_union_type, src_ty);
-                // As upstream, the payload must coerce in memory.
-                if (s_eu.payload_type != eu.payload_type and !sema.payloadCoercibleInMemory(s_eu.payload_type, eu.payload_type)) {
-                    if (payload_is_eu) break :eu;
-                    return null;
-                }
-                if (!try sema.errorSetCoercible(block, src, s_eu.error_set_type, eu.error_set_type, if (val) |v| v else .none)) {
-                    if (payload_is_eu) break :eu;
-                    return null;
-                }
+                if (!sema.payloadCoercibleInMemory(s_eu.payload_type, eu.payload_type)) break :eu;
+                if (!try sema.errorSetCoercible(block, src, s_eu.error_set_type, eu.error_set_type, val orelse .none)) break :eu;
                 if (val) |v| return .fromInterned(switch (ip.indexToKey(v)) {
                     .error_union => |e| try sema.intern(.{ .error_union = .{ .ty = dest_ty, .val = switch (e.val) {
                         .err_name => e.val,
