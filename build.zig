@@ -131,6 +131,14 @@ pub fn build(b: *std.Build) void {
     const runner = domains.add("tooling/test_runner");
     runner.addImport(frontend.name, frontend.module);
     bs2.addImport("test_runner", runner);
+    bs2.addImport("test_protocol", domains.add("tooling/test_protocol"));
+    const startup = b.addObject(.{ .name = "test_start", .root_module = b.createModule(.{
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux }),
+        .optimize = .debug,
+    }) });
+    startup.root_module.addAssemblyFile(b.path("src/bs2/test_start.s"));
+    const text = b.addObjCopy(startup.getEmittedBin(), .{ .format = .binary, .only_section = ".text" });
+    bs2.addAnonymousImport("test_start.bin", .{ .root_source_file = text.getOutput() });
     const atom = domains.add("link/atom");
     const objects = domains.add("link/objects");
     objects.addImport("archive", domains.add("link/archive"));
@@ -265,6 +273,14 @@ pub fn build(b: *std.Build) void {
         check.expectExitCode(1);
         check.expectStdErrEqual("1/3 suite.test.selected pass...OK\n2/3 suite.test.selected fail...FAIL\n3/3 suite.test_0...SKIP\n1 passed; 1 skipped; 1 failed.\n");
         bs2_step.dependOn(&check.step);
+
+        const emit = b.addRunArtifact(driver_exe);
+        emit.addArgs(&.{ "test", "--test-no-exec", "--test-filter", "selected pass", "--zig-lib-dir", zig_lib_dir });
+        emit.addFileArg(suite);
+        const listen = std.Build.Step.Run.create(b, "run bs2 tests through Zig's test protocol");
+        listen.addFileArg(emit.addOutputFileArg2("suite", .{ .prefix = "-femit-bin=" }));
+        listen.stdio = .zig_test;
+        bs2_step.dependOn(&listen.step);
     }
     const bench_bs2 = b.addExecutable(.{ .name = "bench-bs2", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bs2/bench.zig"),

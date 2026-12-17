@@ -67,8 +67,8 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     const cwd = Dir.cwd();
     var session = Session.init(init.gpa);
     defer session.deinit();
-    if (command == .build_exe and command.build_exe.listen != null) {
-        try serve(init, &session, command.build_exe);
+    if (command.listener() != null) {
+        try serve(init, &session, command, root);
         return 0;
     }
     var revision: Revision = .init(init.arena.allocator(), root);
@@ -151,6 +151,7 @@ const Revision = struct {
     zig_lib_dir: ?[]const u8 = null,
     reading: ?[]const u8,
     inputs: std.ArrayList(u8),
+    check_hash: ?std.Build.Cache.HashHelper = null,
     cc_errors: Io.Writer.Allocating,
     objects: []const Session.LinkInput = &.{},
     archives: []const Session.LinkInput = &.{},
@@ -214,8 +215,8 @@ const Revision = struct {
         };
         // supply rolls back its own failures and leaves the diagnostic for us.
         errdefer if (session.state != .idle) session.cancel();
-        const listen = command == .build_exe and command.build_exe.listen != null;
-        if (listen) for (command.build_exe.c_sources) |source| try r.watch(source);
+        const listen = command.listener() != null;
+        if (listen and command == .build_exe) for (command.build_exe.c_sources) |source| try r.watch(source);
         while (requested) |name| {
             if (r.zig_lib_dir == null and Session.stdRelative(name) != null) {
                 r.zig_lib_dir = try r.library(process, command);
@@ -226,6 +227,10 @@ const Revision = struct {
             const bytes = try Dir.cwd().readFileAllocOptions(io, input, session.gpa, .limited(1 << 28), .of(u8), 0);
             defer session.gpa.free(bytes);
             r.reading = null;
+            if (r.check_hash) |*hash| {
+                hash.addBytes(input);
+                hash.addBytes(bytes);
+            }
             requested = try session.supply(bytes);
         }
         switch (command) {
@@ -252,14 +257,24 @@ const Revision = struct {
         }
     }
 
-    fn update(r: *Revision, process: std.process.Init, session: *Session, build: cli.Build) ![std.Build.Cache.bin_digest_len]u8 {
-        try r.analyze(process, session, .{ .build_exe = build });
+    fn update(r: *Revision, process: std.process.Init, session: *Session, command: cli.Command) !std.Build.Cache.BinDigest {
+        // Zig reports a digest even for a successful check with no output file.
+        if (command == .@"test" and command.@"test".emit == .none) {
+            r.check_hash = .{};
+            r.check_hash.?.addBytes(command.@"test".target);
+            r.check_hash.?.addListOfBytes(command.@"test".filters);
+        }
+        try r.analyze(process, session, command);
         errdefer session.cancel();
+        if (r.check_hash) |hash| {
+            session.cancel();
+            return hash.peekBin();
+        }
         try session.generate();
         const image = try session.finishWithInputs(r.objects, r.archives);
         defer session.gpa.free(image);
-        const opts = build.listen.?;
-        var digest: [std.Build.Cache.bin_digest_len]u8 = undefined;
+        const opts = command.listener().?;
+        var digest: std.Build.Cache.BinDigest = undefined;
         std.crypto.hash.Blake3.hash(image, &digest, .{});
         const output = try r.arena.print("{s}/o/{x}/{s}", .{ opts.cache_dir, &digest, opts.name });
         try publish(process.io, output, image, .cache);
@@ -293,7 +308,7 @@ const Revision = struct {
     }
 };
 
-fn serve(init: std.process.Init, session: *Session, build: cli.Build) !void {
+fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: []const u8) !void {
     const io = init.io;
     var wire: protocol.Session = .empty;
     var buf: [4096]u8 = undefined;
@@ -317,9 +332,9 @@ fn serve(init: std.process.Init, session: *Session, build: cli.Build) !void {
             if (request == .exit) return;
             var scratch = std.heap.ArenaAllocator.init(session.gpa);
             defer scratch.deinit();
-            var revision: Revision = .init(scratch.allocator(), build.root);
+            var revision: Revision = .init(scratch.allocator(), root);
             var result: protocol.Result = .empty;
-            if (revision.update(init, session, build)) |digest| {
+            if (revision.update(init, session, command)) |digest| {
                 result.artifact = .{ .digest = digest, .cache_hit = false };
             } else |err| {
                 result.errors = try revision.failure(session, err);

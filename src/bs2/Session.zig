@@ -464,9 +464,10 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     }
     errdefer s.cancel();
     const count = attempt.units.count();
-    const atoms = try s.gpa.alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null)));
-    defer s.gpa.free(atoms);
-    if (attempt.tests != null) atoms[count] = try test_start.make(attempt.arena.allocator(), attempt.files.by_path.keys()[0], attempt.test_symbols);
+    var scratch = std.heap.ArenaAllocator.init(s.gpa);
+    defer scratch.deinit();
+    const atoms = try scratch.allocator().alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null)));
+    if (attempt.tests) |tests| atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols);
     for (atoms[0..count], attempt.units.keys(), attempt.units.values()) |*atom, name, *u| {
         atom.* = .{
             .name = name,

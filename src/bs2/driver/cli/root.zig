@@ -17,8 +17,9 @@ pub const usage =
     \\       bs2 translate-c <header.h> [-I dir] [-isystem dir] [-D name[=value]] [-target <triple>] [-O Debug]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
     \\                [-fno-emit-bin | -femit-bin[=<path>]] [--test-no-exec]
+    \\                [--listen=- [--name <name>] [--cache-dir <dir>]]
     \\       bs2 help | version
-    \\Tests run by default. -fno-emit-bin checks only. --test-no-exec builds without running.
+    \\Tests run by default. -fno-emit-bin checks only. --test-no-exec and --listen=- build without running.
     \\Objects contain all exports and default to <root>.o. No entry point is required.
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Executable options: [file.c | file.o | lib.a]... -fentry=<name> (default main), -target <triple> (default native), -O Debug
@@ -35,7 +36,17 @@ pub const Command = union(enum) {
     run: Build,
     translate_c: translate_c.Request,
     @"test": Test,
+
+    pub fn listener(command: Command) ?Listen {
+        return switch (command) {
+            .build_exe => |b| b.listen,
+            .@"test" => |t| t.listen,
+            else => null,
+        };
+    }
 };
+
+pub const Listen = struct { name: []const u8, cache_dir: []const u8 };
 
 pub const Test = struct {
     const Emit = union(enum) { none, temporary, path: []const u8 };
@@ -46,6 +57,7 @@ pub const Test = struct {
     filters: []const []const u8,
     emit: Emit,
     no_exec: bool,
+    listen: ?Listen,
 };
 
 pub const Build = struct {
@@ -57,7 +69,7 @@ pub const Build = struct {
     entry: []const u8,
     output: ?[]const u8,
     target: []const u8,
-    listen: ?struct { name: []const u8, cache_dir: []const u8 },
+    listen: ?Listen,
 };
 
 /// The result borrows argument bytes. The arena owns the input and filter lists,
@@ -132,7 +144,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
                 root = arg;
             }
         } else if (std.mem.eql(u8, arg, "--listen=-")) {
-            if (run or is_test or object) return error.UnsupportedOption;
+            if (run or object) return error.UnsupportedOption;
             if (listen) return error.DuplicateOption;
             listen = true;
         } else if (std.meta.stringToEnum(MakerOption, arg)) |key| {
@@ -195,17 +207,20 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     if (translate) return .{ .translate_c = .{ .header = file, .target = triple, .options = options.items } };
     const zig_lib_dir = maker.fetchRemove(.@"--zig-lib-dir");
     if (!listen and (module_root or maker.count() != 0)) return error.UnsupportedOption;
-    if (listen and output != null) return error.ListenWithExplicitOutput;
-    const name = maker.get(.@"--name") orelse Io.Dir.path.stem(file);
+    if (listen and (output != null or emit == .path)) return error.ListenWithExplicitOutput;
+    const default_name = if (!is_test) Io.Dir.path.stem(file) else if (module_root) "root" else "test";
+    const name = maker.get(.@"--name") orelse default_name;
     if (listen and (name.len == 0 or std.mem.findAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))) return error.InvalidOutput;
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
+    const listener: ?Listen = if (listen) .{ .name = name, .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache" } else null;
     if (is_test) return .{ .@"test" = .{
         .root = file,
         .zig_lib_dir = zig_lib_dir,
         .target = triple,
         .filters = filters.items,
         .emit = emit,
-        .no_exec = no_exec,
+        .no_exec = no_exec or listen,
+        .listen = listener,
     } };
     const build: Build = .{
         .root = file,
@@ -216,7 +231,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .output = output,
         .entry = entry orelse "main",
         .target = triple,
-        .listen = if (listen) .{ .name = name, .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache" } else null,
+        .listen = listener,
     };
     if (object) return .{ .build_obj = build };
     return if (run) .{ .run = build } else .{ .build_exe = build };
@@ -283,7 +298,7 @@ test "listen accepts one Maker root and confines output to its digest directory"
     try testing.expectEqualStrings("src/app.zig", b.root);
     try testing.expectEqualStrings("tool", b.listen.?.name);
     try testing.expectEqualStrings("cache", b.listen.?.cache_dir);
-    for ([_][]const u8{ "run", "test" }) |cmd| try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "--listen=-" }));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "a.zig", "--listen=-" }));
     try testing.expectError(error.InvalidOutput, parse(a, &.{ "build-exe", "a.zig", "--listen=-", "--name", "../bad" }));
     try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "build-exe", "a.zig", "-femit-bin=foo", "--listen=-" }));
     try testing.expectError(error.DuplicateOption, parse(a, &.{ "build-exe", "a.zig", "--listen=-", "--listen=-" }));
@@ -299,6 +314,26 @@ test "standalone commands take no operands" {
     try testing.expectError(error.UnknownCommand, parse(testing.allocator, &.{"build"}));
     try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "help", "run" }));
     try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "version", "-h" }));
+}
+
+test "test listener builds without running and keeps filters for check-only updates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cmd = try parse(a, &.{ "test", "app.zig", "--listen=-" });
+    try testing.expect(cmd.@"test".no_exec and cmd.@"test".emit != .none);
+    try testing.expectEqualStrings("test", cmd.listener().?.name);
+    const module = (try parse(a, &.{ "test", "-Mroot=app.zig", "--listen=-" })).@"test";
+    try testing.expectEqualStrings("root", module.listen.?.name);
+    const check = (try parse(a, &.{
+        "test",   "--test-filter", "alpha",       "-Mroot=app.zig", "--listen=-",    "--test-filter", "beta",
+        "--name", "suite",         "--cache-dir", "cache",          "-fno-emit-bin",
+    })).@"test";
+    try testing.expect(check.no_exec and check.emit == .none);
+    try testing.expectEqualStrings("suite", check.listen.?.name);
+    try testing.expectEqualStrings("cache", check.listen.?.cache_dir);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "alpha", "beta" }), check.filters);
+    try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "test", "app.zig", "--listen=-", "-femit-bin=foo" }));
 }
 
 test "test keeps filters in argument order on either side of the root" {

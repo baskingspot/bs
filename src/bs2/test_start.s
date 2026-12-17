@@ -1,0 +1,120 @@
+# Called once by the ELF entry stub, which only uses the returned AL.
+# No external relocations: test_start.zig appends frames and rel32 jumps.
+.text
+    lea 24(%rsp), %rdi             # skip return address, argc, argv[0]
+    sub $40, %rsp                  # aligned calls; result and request scratch
+    lea .Lmetadata(%rip), %r12
+    mov 4(%r12), %r13d
+    add $8, %r13                   # complete metadata frame length
+    lea (%r12,%r13), %r14          # jump table
+.Larg:
+    mov (%rdi), %rsi
+    test %rsi, %rsi
+    jz .Lstandalone
+    add $8, %rdi
+    lea .Llisten(%rip), %rdx
+.Lcompare:
+    mov (%rdx), %al
+    cmp (%rsi), %al
+    jne .Larg
+    inc %rdx
+    inc %rsi
+    test %al, %al
+    jne .Lcompare
+
+    lea .Lgreeting(%rip), %rsi
+    mov $14, %edx
+    call .Lwrite
+.Lcommand:
+    lea 24(%rsp), %rsi
+    mov $8, %edx
+    call .Lread
+    mov 24(%rsp), %rax
+    cmp .Lexit(%rip), %rax
+    je .Lreturn
+    cmp .Lquery(%rip), %rax
+    jne .Lrun
+    mov %r12, %rsi
+    mov %r13, %rdx
+    call .Lwrite
+    jmp .Lcommand
+.Lrun:
+    cmp .Lrequest(%rip), %rax
+    jne .Lbad
+    lea .Lresult(%rip), %rsi
+    mov %rsp, %rdi
+    mov $5, %ecx
+    rep movsl
+    lea 8(%rsp), %rsi              # read index directly into the result
+    mov $4, %edx
+    call .Lread
+    mov 8(%rsp), %ebx
+    cmp 12(%r12), %ebx
+    jae .Lbad
+    lea .Lstarted(%rip), %rsi
+    mov $8, %edx
+    call .Lwrite
+    lea (%rbx,%rbx,4), %rax
+    add %r14, %rax
+    call *%rax
+    mov %al, 12(%rsp)
+    mov %rsp, %rsi
+    mov $20, %edx
+    call .Lwrite
+    jmp .Lcommand
+
+.Lstandalone:
+    xor %ebx, %ebx
+    xor %r15d, %r15d
+.Lnext:
+    cmp 12(%r12), %ebx
+    jae .Ldone
+    call *%r14
+    mov %al, (%rsp)
+    or %al, %r15b                 # only failure (1) sets bit zero
+    mov %rsp, %rsi
+    mov $1, %edx
+    call .Lwrite
+    add $5, %r14
+    inc %ebx
+    jmp .Lnext
+.Ldone:
+    mov %r15b, %al
+    and $1, %al
+.Lreturn:
+    add $40, %rsp
+    ret
+.Lbad:
+    mov $1, %al
+    jmp .Lreturn
+
+# read(0, ...) and write(1, ...) have matching syscall and fd numbers.
+.Lread:
+    xor %edi, %edi
+    jmp .Ltransfer
+.Lwrite:
+    mov $1, %edi
+.Ltransfer:
+    mov %edi, %eax
+    syscall
+    cmp $-4, %rax                 # EINTR
+    je .Ltransfer
+    test %rax, %rax
+    jle .Lio_error
+    add %rax, %rsi
+    sub %rax, %rdx
+    jne .Ltransfer
+    ret
+.Lio_error:
+    add $8, %rsp                  # discard transfer return address
+    mov $2, %al
+    jmp .Lreturn
+
+.Llisten: .asciz "--listen=-"
+.Lexit:
+.set .Lquery, .Lexit + 8
+.set .Lrequest, .Lquery + 8
+.set .Lgreeting, .Lrequest + 8
+.set .Lstarted, .Lgreeting + 14
+.set .Lresult, .Lstarted + 8
+.set .Lmetadata, .Lresult + 20
