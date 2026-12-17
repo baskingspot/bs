@@ -635,7 +635,19 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 const cond = try p.conditional(block);
                 const edge = try s.branch(cond.condition, 0);
                 if (edge == .known and !edge.known) continue;
-                return unsupported;
+                const action = p.tree.ifSimple(stmt).ast.then_expr;
+                var buf: [2]Ast.Node.Index = undefined;
+                const taken = p.tree.blockStatements(&buf, action) orelse return unsupported;
+                if (cond.no.len != 1 or try p.result(cond.no) != .void_value) return unsupported;
+                // Only the false edge reaches the next statement. Assignments
+                // on the taken edge must not replace its incoming SSA values.
+                const incoming = s.variables;
+                s.variables = try incoming.clone(s.arena);
+                defer s.variables = incoming;
+                if (!try s.lowerStatements(taken, cond.yes, result, depth + 1)) return unsupported;
+                if (edge == .known) return true;
+                try s.beginElse(edge.runtime);
+                continue;
             }
             if (try s.lowerIf(try p.ifStatement(inst), result)) return true;
             continue;

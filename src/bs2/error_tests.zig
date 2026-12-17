@@ -63,6 +63,61 @@ test "nested discarded calls run once in order up to the taken return" {
     try testing.expectEqual(23, try job.input.execute(&.{7}, &calls, scratch, 2));
 }
 
+test "terminating guards execute only the first matching sequence of calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\fn record(x: u8) void { _ = x; }
+        \\fn check(x: u8) !void {
+        \\    if (x < 80) { record(x); return error.Bad; }
+        \\    record(90);
+        \\    if (x != 100) { record(91); record(x); return error.SkipZigTest; }
+        \\    record(92);
+        \\}
+        \\test "check" { try check(100); }
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:check")) continue;
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        for (0..256) |x| {
+            const status: u8, const trace: []const u64 = switch (x) {
+                0...79 => .{ 1, &.{x} },
+                100 => .{ 0, &.{ 90, 92 } },
+                else => .{ 2, &.{ 90, 91, x } },
+            };
+            var calls: [3]ir.Call = undefined;
+            for (trace, 0..) |_, i| calls[i] = .{ .arguments = trace[i..][0..1], .result = 0 };
+            try testing.expectEqual(status, try job.input.execute(&.{x}, calls[0..trace.len], scratch, 3));
+        }
+        return;
+    }
+    return error.MissingCheck;
+}
+
+test "a terminating guard keeps its writes off the fallthrough path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn choose(x: u8) u8 {
+        \\    var n: u8 = 7;
+        \\    if (x < 20) { const delta = x + 1; n += delta; return n; }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return choose(9); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    for (0..256) |x| {
+        const expected = if (x < 20) x + 8 else 7;
+        try testing.expectEqual(expected, try job.input.execute(&.{x}, &.{}, scratch, 2));
+    }
+}
+
 test "statement blocks reject unsupported effects" {
     var s = Session.init(gpa);
     defer s.deinit();
