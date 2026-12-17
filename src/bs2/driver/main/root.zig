@@ -250,7 +250,7 @@ const Revision = struct {
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| try session.requestTests(basename, t.filters),
             .build_obj => try session.request(basename, null),
-            .build_exe, .run => |b| try session.request(basename, b.entry),
+            .build_exe, .run => |b| if (b.entry) |name| try session.request(basename, name) else try session.requestMain(basename),
             else => unreachable,
         };
         // supply rolls back its own failures and leaves the diagnostic for us.

@@ -85,6 +85,8 @@ const Snapshot = struct {
     units: std.array_hash_map.String(Unit) = .empty,
     data: std.array_hash_map.String(Data) = .empty,
     entry: ?[]const u8,
+    default_main: bool = false,
+    startup: elf.Startup = .status,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
     reused: usize = 0,
@@ -166,9 +168,24 @@ const Snapshot = struct {
         } else {
             for (s.files.by_path.values()) |file| try queue.exports(file);
             if (s.entry) |name| {
-                const entry = queue.work.get(name) orelse return error.MissingEntry;
-                const signature = (try entry.function.file.program.function(entry.function.decl, &.{})).signature;
-                if (signature.count != 0 or signature.result != .scalar or signature.result.scalar == .boolean) return error.UnsupportedEntry;
+                if (queue.work.get(name)) |entry| {
+                    const signature = (try entry.function.file.program.function(entry.function.decl, &.{})).signature;
+                    if (signature.count != 0 or signature.result != .scalar or signature.result.scalar == .boolean) return error.UnsupportedEntry;
+                } else {
+                    if (!s.default_main) return error.MissingEntry;
+                    const root = s.files.by_path.values()[0];
+                    const main = root.declaration(root.program.decls.getIndex("main") orelse return error.MissingEntry);
+                    if (!main.decl.is_pub or main.decl.linkage != .normal) return error.MissingEntry;
+                    const signature = (try root.program.function(main.decl, &.{})).signature;
+                    if (signature.count != 0) return error.UnsupportedEntry;
+                    switch (signature.result) {
+                        .plain_void => {}, // Sema returns zero for void.
+                        .error_void => s.startup = .error_void,
+                        .scalar => |ty| if (ty != .integer or ty.integer != ir.Width.byte.integer()) return error.UnsupportedEntry,
+                    }
+                    s.entry = main.symbol;
+                    try queue.work.put(scratch, main.symbol, .{ .function = main });
+                }
             }
         }
         try s.units.ensureTotalCapacity(s.arena.allocator(), queue.work.count());
@@ -347,6 +364,13 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     return first;
 }
 
+/// Only the implicit executable entry may resolve to a file-local Zig main.
+pub fn requestMain(s: *Session, root: []const u8) ![]const u8 {
+    const path = try s.request(root, "main");
+    s.state.discovering.snapshot.default_main = true;
+    return path;
+}
+
 pub fn requestTests(s: *Session, root: []const u8, filters: []const []const u8) ![]const u8 {
     return s.requestSelectedTests(root, .{ .filters = filters });
 }
@@ -387,7 +411,7 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     if (files.by_path.count() < d.paths.count()) return d.paths.keys()[files.by_path.count()];
     if (d.selection == null and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
         s.committed.?.tests == null and std.mem.eql(u8, d.paths.keys()[0], previous.by_path.keys()[0]) and
-        sameEntry(d.snapshot.entry, s.committed.?.entry))
+        sameEntry(&d.snapshot, &s.committed.?))
     {
         d.snapshot.release(previous);
         s.state = .relink;
@@ -405,9 +429,11 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     return null;
 }
 
-fn sameEntry(a: ?[]const u8, b: ?[]const u8) bool {
-    if (a == null or b == null) return a == null and b == null;
-    return std.mem.eql(u8, a.?, b.?);
+fn sameEntry(a: *const Snapshot, b: *const Snapshot) bool {
+    // Compare requests, not the file-qualified symbol resolved by roots.
+    if (a.default_main or b.default_main) return a.default_main and b.default_main;
+    if (a.entry == null or b.entry == null) return a.entry == null and b.entry == null;
+    return std.mem.eql(u8, a.entry.?, b.entry.?);
 }
 
 pub fn cancel(s: *Session) void {
@@ -523,9 +549,9 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         var resolved = try objects.resolve(s.gpa, atoms, direct, archives, entry);
         defer resolved.deinit();
         const data = try std.mem.concat(resolved.arena.allocator(), Data, &.{ attempt.data.values(), resolved.data });
-        break :linked try elf.linkWithData(s.gpa, resolved.atoms, data, entry);
+        break :linked try elf.linkExecutable(s.gpa, resolved.atoms, data, entry, attempt.startup);
     } else if (attempt.entry) |entry|
-        try elf.linkWithData(s.gpa, atoms, attempt.data.values(), entry)
+        try elf.linkExecutable(s.gpa, atoms, attempt.data.values(), entry, attempt.startup)
     else
         try elf_relocatable.link(s.gpa, atoms, attempt.data.values());
     if (s.state == .building) {
@@ -552,6 +578,7 @@ pub fn compileFiles(s: *Session, sources: []const Source, entry: []const u8) ![]
 test {
     _ = @import("bit_count_tests.zig");
     _ = @import("bool_comparison_tests.zig");
+    _ = @import("entry_tests.zig");
     _ = @import("error_tests.zig");
     _ = @import("generic_tests.zig");
     _ = @import("import_tests.zig");

@@ -25,9 +25,9 @@ pub const usage =
     \\Objects contain all exports and default to <root>.o. No entry point is required.
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file.zig)...; the first module is main.
-    \\Executable options: [file.c | file.o | lib.a]... -fentry=<name> (default main), -target <triple> (default native), -O Debug
-    \\Currently supports static x86_64-linux Debug executables with an
-    \\export fn main() u8 entry point and imports of sibling Zig files.
+    \\Executable options: [file.c | file.o | lib.a]... -fentry=<export>, -target <triple> (default native), -O Debug
+    \\Static x86_64-linux Debug: export fn main or pub fn main() void, u8 or !void.
+    \\Errors from main exit with status 1 without std logging or a stack trace.
     \\
 ;
 
@@ -108,7 +108,7 @@ pub const Build = struct {
     c_sources: []const []const u8,
     objects: []const []const u8,
     archives: []const []const u8,
-    entry: []const u8,
+    entry: ?[]const u8,
     output: ?[]const u8,
     target: []const u8,
     listen: ?Listen,
@@ -319,7 +319,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .objects = objects.items,
         .archives = archives.items,
         .output = output,
-        .entry = entry orelse "main",
+        .entry = entry,
         .target = triple,
         .listen = listener,
     };
@@ -529,7 +529,7 @@ test "generated option subsets and orderings preserve values and reject repeats"
                 try testing.expect(if (kind == 0) result == .run else result == .build_exe);
                 const build = if (kind == 0) result.run else result.build_exe;
                 try testing.expectEqualStrings("src/a b.zig", build.root);
-                try testing.expectEqualStrings(if (mask & 1 != 0) "start_2" else "main", build.entry);
+                try testing.expectEqualDeep(@as(?[]const u8, if (mask & 1 != 0) "start_2" else null), build.entry);
                 try testing.expectEqualStrings(if (mask & 2 != 0) "x86_64-linux" else "native", build.target);
                 try testing.expectEqualDeep(@as(?[]const u8, if (mask & 8 != 0) "out=a" else null), build.output);
                 for (groups[1..], 0..) |group, bit| {

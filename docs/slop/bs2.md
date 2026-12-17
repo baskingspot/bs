@@ -2,7 +2,7 @@
 
 Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the first executable slice. The existing compiler remains the reference.
 
-`zig build bs2` installs `zig-out/bin/bs2`. On x86_64 Linux, try `bs2 run app.zig` or `bs2 build-exe app.zig` with `export fn main() u8 { return 42; }`. The entry returns the process status directly. This slice has no std startup yet.
+`zig build bs2` installs `zig-out/bin/bs2`. On x86_64 Linux, try `bs2 run app.zig` or `bs2 build-exe app.zig` with `pub fn main() u8 { return 42; }`. An exported `main` still takes precedence, and `-fentry=<name>` selects only exports. Otherwise the root's `pub fn main()` can return `void` (exit 0), `u8` (the exit status) or `!void` (0 on success, 1 on any error). This startup does not print the error name or return trace. Zig 0.17.1 also accepts `noreturn` and `!u8`, outside this slice.
 
 `bs2 build-obj math.zig` emits a relocatable `math.o` with all exports, their local dependencies and no startup code. Local references use PC32; calls to globals use PLT32. A system-linked C caller checked two exports on 8,192 pairs of 64-bit arguments. The incremental check changes the local body, reuses both exports and verifies that switching back to executable output still requires an entry.
 

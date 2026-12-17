@@ -15,9 +15,20 @@ const Data = @import("atom").Data;
 const Rel32 = @import("atom").Rel32;
 const import_path = @import("import_path");
 
-const start = "\xe8\x00\x00\x00\x00" ++ // call entry
-    "\x0f\xb6\xf8" ++ // movzbl %al, %edi
-    "\xb8\x3c\x00\x00\x00\x0f\x05"; // exit(edi)
+pub const Startup = enum {
+    status,
+    error_void,
+
+    fn bytes(mode: Startup) []const u8 {
+        const call = "\xe8\x00\x00\x00\x00";
+        const exit = "\xb8\x3c\x00\x00\x00\x0f\x05";
+        return switch (mode) {
+            .status => call ++ "\x0f\xb6\xf8" ++ exit, // movzbl %al, %edi
+            // Every error, including the test runner's skip code, exits 1.
+            .error_void => call ++ "\x31\xff\x84\xc0\x40\x0f\x95\xc7" ++ exit, // xor edi,edi; test al,al; setne dil
+        };
+    }
+};
 const base = 0x400000;
 const names = "\x00_start\x00.text\x00.symtab\x00.strtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00";
 const all_names = names ++ ".rodata\x00.data\x00.bss\x00";
@@ -30,6 +41,11 @@ pub fn link(gpa: Allocator, atoms: []const Atom, entry: []const u8) ![]u8 {
 
 /// The caller owns the returned image. All inputs remain borrowed and symbolic.
 pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, entry: []const u8) ![]u8 {
+    return linkExecutable(gpa, atoms, data, entry, .status);
+}
+
+pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, entry: []const u8, startup: Startup) ![]u8 {
+    const start = startup.bytes();
     var parts: std.enums.EnumArray(Data.Kind, Part) = .initFill(.{});
     for (data) |d| {
         try d.validate();
@@ -407,7 +423,7 @@ test "generated calls reach the named function in shuffled ELF layouts" {
         const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
         const load = std.mem.bytesAsValue(Elf.Phdr, image[h.phoff..][0..@sizeOf(Elf.Phdr)]);
         const bytes = image[load.offset..][0..load.filesz];
-        var pc = h.entry - load.vaddr + start.len;
+        var pc = h.entry - load.vaddr + Startup.status.bytes().len;
         var addresses: [labels.len]i64 = undefined;
         for (shuffled) |atom| {
             try testing.expectEqual(0xb0, bytes[pc]);
