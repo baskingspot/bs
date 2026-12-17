@@ -41,7 +41,9 @@ test "imported scalars replay the selected facts after redirects, failures and d
         .{ .private = true },
         .{},
     };
-    var s = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer std.debug.assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     var previous: ?Edit = null;
     for (edits, 0..) |edit, i| {
@@ -54,7 +56,7 @@ test "imported scalars replay the selected facts after redirects, failures and d
             .{ .path = "std:std.zig", .bytes = try std.mem.printSentinel(&lib, "pub const enabled = {}; pub const api = @import(\"{s}\"); // {d}", .{ edit.enabled, path, i }, 0) },
             .{ .path = if (edit.right) "std:b.zig" else "std:a.zig", .bytes = try std.mem.printSentinel(&leaf, "{s}const number: {s} = {d};", .{ if (edit.private) "" else "pub ", if (edit.wide) "u16" else "u8", edit.value }, 0) },
         };
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(s.gpa);
         defer fresh.deinit();
         if (edit.enabled and edit.private) {
             try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "main"));
@@ -62,7 +64,7 @@ test "imported scalars replay the selected facts after redirects, failures and d
             continue;
         }
         try s.beginFiles(&files, "main");
-        var worker = std.heap.ArenaAllocator.init(gpa);
+        var worker = std.heap.ArenaAllocator.init(s.gpa);
         defer worker.deinit();
         var pending = edit.demand(previous);
         while (try s.next(worker.allocator())) |job| {
@@ -74,7 +76,7 @@ test "imported scalars replay the selected facts after redirects, failures and d
         }
         try testing.expectEqual(0, pending);
         const image = try s.finish();
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         const snapshot = s.committed.?;
         const units: usize = if (edit.enabled) 2 else 1;
         try testing.expectEqual(units, snapshot.units.count());
@@ -82,10 +84,8 @@ test "imported scalars replay the selected facts after redirects, failures and d
         try testing.expectEqual(edit.enabled, snapshot.units.contains("root.zig:read"));
         try testing.expectEqual(units + 1, snapshot.files.by_path.count());
         try testing.expectEqual(edit.enabled, snapshot.files.by_path.contains(files[2].path));
-        const clean = try fresh.compileFiles(&files, "main");
-        defer gpa.free(clean);
-        try testing.expectEqualSlices(u8, clean, image);
-        if (tests.native) try tests.execute(image, .{ .exited = if (edit.enabled) edit.value else 3 });
+        try fresh.beginFiles(&files, "main");
+        try tests.checkScalarRevision(&fresh, image, if (edit.enabled) edit.value else 3, if (edit.enabled) "root.zig:read" else null);
         previous = edit;
     }
 }

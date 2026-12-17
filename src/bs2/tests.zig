@@ -23,7 +23,7 @@ test {
 
 // The simulations replay thousands of allocations. Keep Debug's ownership
 // and leak checks without collecting a stack trace per allocation.
-fn simulationHeap() std.heap.SafeAllocator {
+pub fn simulationHeap() std.heap.SafeAllocator {
     return .init(std.heap.smp_allocator, .{ .stack_trace_frames = 0 });
 }
 
@@ -361,6 +361,37 @@ fn revision(comptime config: []const u8, comptime leaf: []const u8) [:0]const u8
     ;
 }
 
+// These revisions either return a folded scalar or forward a single
+// zero-argument leaf. Only a fresh build issues IR for reused functions.
+// Check the leaf independently and probe the caller with a different value
+// so a discarded call followed by a constant return cannot pass.
+pub fn checkScalarRevision(fresh: *Session, image: []const u8, expected: u8, leaf: ?[]const u8) !void {
+    const snapshot = &fresh.state.building;
+    try testing.expectEqual(@as(usize, if (leaf != null) 2 else 1), snapshot.units.count());
+    var worker = std.heap.ArenaAllocator.init(fresh.gpa);
+    defer worker.deinit();
+    while (try fresh.next(worker.allocator())) |job| {
+        const name = snapshot.units.keys()[job.ticket.index];
+        const caller = std.mem.eql(u8, name, snapshot.entry.?);
+        var scratch: [16]u64 = undefined;
+        if (caller and leaf != null) {
+            const calls = snapshot.units.values()[job.ticket.index].relocations;
+            try testing.expectEqual(1, calls.len);
+            try testing.expectEqualStrings(leaf.?, calls[0].target);
+            for ([_]u8{ expected, ~expected }) |result| {
+                try testing.expectEqual(result, try job.input.execute(&.{}, &.{.{ .arguments = &.{}, .result = result }}, &scratch, 1));
+            }
+        } else {
+            if (!caller) try testing.expectEqualStrings(leaf.?, name);
+            try testing.expectEqual(expected, try job.input.execute(&.{}, &.{}, &scratch, 1));
+        }
+        try testing.expect(try fresh.accept(try job.run()));
+    }
+    const clean = try fresh.finish();
+    defer fresh.gpa.free(clean);
+    try testing.expectEqualSlices(u8, clean, image);
+}
+
 test "incremental and clean builds agree through loss of demand, error and recovery" {
     const alt = "pub const alt: u8 = 42;";
     const steps = comptime [_]struct { [:0]const u8, ?u8, usize, bool }{
@@ -376,15 +407,17 @@ test "incremental and clean builds agree through loss of demand, error and recov
         .{ revision("pub const alt: u8 = 23;", "7"), 23, 0, false },
         .{ "\n\n" ++ revision("pub const alt: u8 = 23;", "7"), 23, 1, false },
     };
-    var s = Session.init(gpa);
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     for (steps, 0..) |step, i| {
         errdefer print("revision {d}\n", .{i});
         const source, const exit, const reused, const needs_leaf = step;
+        var fresh = Session.init(s.gpa);
+        defer fresh.deinit();
         if (exit == null) {
             try testing.expectError(error.OutOfRange, s.compile(source, "answer"));
-            var fresh = Session.init(gpa);
-            defer fresh.deinit();
             try testing.expectError(error.OutOfRange, fresh.compile(source, "answer"));
             try testing.expectEqualDeep(fresh.diagnostic, s.diagnostic);
             try testing.expectEqual(2, s.diagnostic.?.location.line);
@@ -393,12 +426,12 @@ test "incremental and clean builds agree through loss of demand, error and recov
             continue;
         }
         const image = try s.compile(source, "answer");
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         try testing.expectEqual(null, s.diagnostic);
         try testing.expectEqual(reused, s.committed.?.reused);
         try testing.expectEqual(needs_leaf, s.committed.?.units.contains("root.zig:leaf"));
-        try compareFresh(gpa, source, "answer", image);
-        if (native) try execute(image, .{ .exited = exit.? });
+        try fresh.begin(source, "answer");
+        try checkScalarRevision(&fresh, image, exit.?, if (needs_leaf) "root.zig:leaf" else null);
     }
 }
 
@@ -418,16 +451,20 @@ test "root scalar reads invalidate only consumers, including through boolean neg
         .{ body ++ "const base: u8 = 11; const mark = 'y'; const flag = false;", 7, 2 },
         .{ body ++ "const base: u8 = 11; const mark = 'y'; const flag: bool = true;", 3, 0 },
     };
-    var s = Session.init(gpa);
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     for (steps, 0..) |step, index| {
         errdefer print("revision {d}\n", .{index});
         const source, const exit, const reused = step;
         const image = try s.compile(source, "main");
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         try testing.expectEqual(reused, s.committed.?.reused);
-        try compareFresh(gpa, source, "main", image);
-        if (native) try execute(image, .{ .exited = exit });
+        var fresh = Session.init(s.gpa);
+        defer fresh.deinit();
+        try fresh.begin(source, "main");
+        try checkScalarRevision(&fresh, image, exit, if (exit == 3) null else "root.zig:score");
     }
 }
 
