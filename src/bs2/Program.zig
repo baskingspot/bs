@@ -221,6 +221,10 @@ pub fn storeOperands(p: *const Program, inst: Inst.Index) Inst.Bin {
     return p.zir.extraData(Inst.Bin, p.data(inst).pl_node.payload_index).data;
 }
 
+pub fn returnGuard(p: *const Program, stmt: Ast.Node.Index) bool {
+    return p.tree.nodeTag(stmt) == .if_simple and p.tree.nodeTag(p.tree.ifSimple(stmt).ast.then_expr) == .@"return";
+}
+
 pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !struct { condition_ref: Inst.Ref, parts: [2][]const Inst.Index } {
     const loop = p.tree.fullWhile(stmt) orelse return error.UnsupportedBody;
     if (loop.inline_token != null or loop.payload_token != null or loop.ast.else_expr != .none) return error.UnsupportedBody;
@@ -239,11 +243,13 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !stru
     for (parts, nodes) |instructions, statements| {
         var n: usize = 0;
         for (instructions) |inst| {
-            if (p.tag(inst) != .store_node and p.tag(inst) != .dbg_var_val) continue;
+            if (p.tag(inst) != .store_node and p.tag(inst) != .dbg_var_val and p.tag(inst) != .ensure_result_used) continue;
             if (n == statements.len) return error.UnsupportedBody;
             const node = statements[n];
             if (p.tag(inst) == .store_node) {
                 if (!p.assignment(node)) return error.UnsupportedBody;
+            } else if (p.tag(inst) == .ensure_result_used) {
+                if (!p.returnGuard(node)) return error.UnsupportedBody;
             } else {
                 if (p.tree.nodeTag(node) != .simple_var_decl) return error.UnsupportedBody;
                 const local = p.tree.simpleVarDecl(node);

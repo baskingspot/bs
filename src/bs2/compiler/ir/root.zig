@@ -217,7 +217,12 @@ pub const Function = struct {
                 .repeat => |r| {
                     if (r.target >= index) return error.InvalidRef;
                     try f.validateTransfer(chain, index, r);
-                    try f.validatePath(f.blocks[r.target].exit.branch.yes, index);
+                    // A guard may return instead of rejoining. The repeat
+                    // must still be dominated by the loop's true arm.
+                    const body = f.blocks[r.target].exit.branch.yes;
+                    var owner = index;
+                    while (owner > body) owner = try f.parent(owner);
+                    if (owner != body) return error.InvalidRef;
                     edges += 1;
                 },
                 .branch => |b| {

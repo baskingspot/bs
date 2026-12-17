@@ -108,25 +108,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
             if (p.tag(block) == .loop) {
-                try s.lowerLoop(stmt, block);
+                try s.lowerLoop(stmt, block, width);
                 continue;
             }
-            if (p.tree.nodeTag(stmt) != .if_simple or p.tree.nodeTag(p.tree.ifSimple(stmt).ast.then_expr) != .@"return") return unsupported;
-            if (p.tag(block) != .block) return unsupported;
-            const cond = try p.conditional(block);
-            if (cond.no.len != 1 or try p.result(cond.no) != .void_value or cond.yes.len == 0) return unsupported;
-            const last = cond.yes[cond.yes.len - 1];
-            const edge = try s.branch(cond.condition, 0);
-            if (edge == .known and !edge.known) continue;
-            if (width) |w| {
-                if (p.tag(last) != .ret_node) return unsupported;
-                try s.returnExpr(p.data(last).un_node.operand, w, 0);
-            } else {
-                if (p.tag(last) != .ret_err_value) return unsupported;
-                try s.endReturn(try s.testError(last));
-            }
-            if (edge == .known) return true;
-            try s.beginElse(edge.runtime);
+            if (!p.returnGuard(stmt)) return unsupported;
+            if (try s.guard(block, width)) return true;
             continue;
         }
         if (p.tree.nodeTag(stmt) != .simple_var_decl) return unsupported;
@@ -161,7 +147,28 @@ fn assign(s: *Sema, store: Inst.Bin) !void {
     current.* = try s.coerce(try s.expression(store.rhs, 0, null), width);
 }
 
-fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index) !void {
+fn guard(s: *Sema, block: Inst.Index, width: ?ir.Width) !bool {
+    const p = &s.file.program;
+    const unsupported = if (width == null) error.UnsupportedTest else error.UnsupportedBody;
+    if (p.tag(block) != .block) return unsupported;
+    const cond = try p.conditional(block);
+    if (cond.no.len != 1 or try p.result(cond.no) != .void_value or cond.yes.len == 0) return unsupported;
+    const last = cond.yes[cond.yes.len - 1];
+    const edge = try s.branch(cond.condition, 0);
+    if (edge == .known and !edge.known) return false;
+    if (width) |w| {
+        if (p.tag(last) != .ret_node) return unsupported;
+        try s.returnExpr(p.data(last).un_node.operand, w, 0);
+    } else {
+        if (p.tag(last) != .ret_err_value) return unsupported;
+        try s.endReturn(try s.testError(last));
+    }
+    if (edge == .known) return true;
+    try s.beginElse(edge.runtime);
+    return false;
+}
+
+fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?ir.Width) !void {
     const p = &s.file.program;
     const loop = try p.loopUpdates(block, stmt);
     // Only assignments can change the environment in this body. No new
@@ -199,6 +206,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index) !void {
                 try s.locals.put(s.arena, ref, try s.expression(ref, 0, null));
             },
             .store_node => try s.assign(p.storeOperands(inst)),
+            .ensure_result_used => {
+                const condition = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+                if (try s.guard(condition, result)) return error.UnsupportedBody;
+            },
             else => {},
         }
     };

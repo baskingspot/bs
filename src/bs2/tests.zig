@@ -7,6 +7,8 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const builtin = @import("builtin");
 
+const ir = @import("ir");
+
 const Session = @import("Session.zig");
 
 const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
@@ -687,6 +689,36 @@ test "loop guards see the updated value and retain parameters across calls" {
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 42 });
     try testing.expectError(error.UnsupportedBody, s.compile("export fn answer() u8 { var n: u8 = 0; while (n < 42) { n += 1; break; } return n; }", "answer"));
+}
+
+test "a loop guard returns the updated local before the continue expression" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn step(x: u8) u8 { return x + 1; }
+        \\export fn find(n: u8) u16 {
+        \\    var sum: u16 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i = step(i)) {
+        \\        sum += i;
+        \\        if (i == 3) return sum + 10;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn answer() u8 { return @intCast(find(10)); }
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    const calls = [_]ir.Call{
+        .{ .arguments = &.{0}, .result = 1 },
+        .{ .arguments = &.{1}, .result = 2 },
+        .{ .arguments = &.{2}, .result = 3 },
+    };
+    var scratch: [16]u32 = undefined;
+    for ([_]u32{ 0, 1, 2, 3, 4, 255 }, [_]u32{ 0, 0, 1, 3, 16, 16 }) |limit, expected| {
+        try testing.expectEqual(expected, try job.input.execute(&.{limit}, calls[0..@min(limit, 3)], &scratch, 16));
+    }
 }
 
 test "loop assignments see earlier writes and transfer the final values together" {
