@@ -195,6 +195,7 @@ pub const Reader = struct {
                 end = rel.offset + 8;
                 if (rel.info.sym == 0 or rel.info.sym >= symbols.len) return error.InvalidObject;
                 const target = symbols[rel.info.sym];
+                if (try reader.helperPointer(rel) != null) continue;
                 if (target.shndx == elf.SHN_UNDEF or target.info.type == .FUNC) {
                     if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
                     switch (target.info.type) {
@@ -276,6 +277,32 @@ pub const Reader = struct {
     pub fn dataRelas(r: *const Reader, s: Elf.Shdr) Error!?[]align(1) const Elf.Rela {
         if (s.type != .RELA or s.size == 0 or !try isData(r.bytes, r.sections, r.shstrndx, r.sections[s.info])) return null;
         return mem.bytesAsSlice(Elf.Rela, r.bytes[s.offset..][0..s.size]);
+    }
+
+    /// clang names the text section plus an addend instead of the helper.
+    /// Only an exact function entry is valid. takeSpan checks the partition.
+    pub fn helperPointer(r: *const Reader, rel: Elf.Rela) Error!?struct { owner: Elf.Sym, offset: u32 } {
+        const sym = r.symbols[rel.info.sym];
+        if (sym.info.bind != .LOCAL or sym.shndx == elf.SHN_UNDEF) return null;
+        const at: u64 = switch (sym.info.type) {
+            .FUNC => if (rel.addend == 0) sym.value else return error.UnsupportedRelocation,
+            .SECTION => blk: {
+                if (sym.shndx >= r.sections.len or !r.sections[sym.shndx].flags.shf.EXECINSTR) return null;
+                if (sym.value != 0 or rel.addend < 0) return error.UnsupportedRelocation;
+                break :blk @intCast(rel.addend);
+            },
+            else => return null,
+        };
+        var found = sym.info.type == .FUNC;
+        var owner: ?Elf.Sym = null;
+        for (r.symbols) |f| {
+            if (f.shndx != sym.shndx or f.info.type != .FUNC or f.value > at) continue;
+            if (f.info.bind == .LOCAL and f.value == at) found = true;
+            if (f.info.bind == .GLOBAL) owner = f;
+        }
+        const span = owner orelse return error.UnsupportedRelocation;
+        if (!found or at - span.value > std.math.maxInt(u32)) return error.UnsupportedRelocation;
+        return .{ .owner = span, .offset = @intCast(at - span.value) };
     }
 
     pub const DataSymbol = struct { name: []const u8, section: u16, offset: u64 };

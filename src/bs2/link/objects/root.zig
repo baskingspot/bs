@@ -187,7 +187,13 @@ const Resolver = struct {
             r.data.items[index].pointers = refs;
             for (entries, refs) |rel, *ref| {
                 const sym = reader.symbols[rel.info.sym];
-                if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC) {
+                if (try reader.helperPointer(rel)) |helper| {
+                    ref.* = .{
+                        .offset = rel.offset,
+                        .target = std.mem.sliceTo(reader.strings[helper.owner.name..], 0),
+                        .target_offset = helper.offset,
+                    };
+                } else if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC) {
                     const dest = try r.sectionIndex(&reader, &sections, sym.shndx);
                     ref.* = .{
                         .offset = rel.offset,
@@ -472,6 +478,39 @@ fn checkPointers(gpa: Allocator) !void {
 
 test "pointer slots pull function and data providers from an archive" {
     try testing.checkAllAllocationFailures(testing.allocator, checkPointers, .{});
+}
+
+test "section and function pointers keep same-named helpers private to each object" {
+    var a = pointers();
+    a[108] = 2; // local c at .text + 6
+    a[110] = 1;
+    a[112] = 6;
+    a[120] = 2;
+    a[132] = 0x12; // global d owns the span
+    a[134] = 1;
+    a[144] = 4;
+    a[156] = 3; // .text section symbol
+    a[158] = 1;
+    a[168] = 0;
+    a[652] = 3;
+    std.mem.writeInt(i64, a[656..664], 6, .little);
+    var b = a;
+    b[587] = 'e';
+    const inputs = [_]Input{ .{ .name = "same.o", .bytes = &a }, .{ .name = "same.o", .bytes = &b } };
+    var result = try resolve(testing.allocator, &.{}, &inputs, &.{}, "d");
+    defer result.deinit();
+    try testing.expectEqual(2, result.atoms.len);
+    try testing.expectEqual(2, result.data.len);
+    for (result.data, "de") |d, name| {
+        try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
+            .{ .target = &.{name}, .offset = 0, .target_offset = 6 },
+            .{ .target = &.{name}, .offset = 8, .target_offset = 6 },
+        }), d.pointers);
+    }
+    for ([_]u8{ 5, 7, 8 }) |at| {
+        a[656] = at;
+        try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&a));
+    }
 }
 
 test "section and local object pointers can refer back to their own storage" {
