@@ -133,6 +133,7 @@ const Snapshot = struct {
                     return err;
                 };
                 input.values = try s.pending.allocator().dupe(ir.Value, input.values);
+                input.blocks = try s.pending.allocator().dupe(ir.Block, input.blocks);
                 state = .{ .ready = input };
                 line = sema.location.line;
             }
@@ -290,6 +291,7 @@ pub fn next(s: *Session, worker: Allocator) !?Job {
     errdefer s.cancel();
     var input = job.input.*;
     input.values = try worker.dupe(ir.Value, input.values);
+    input.blocks = try worker.dupe(ir.Block, input.blocks);
     return .{ .ticket = job.ticket, .input = input, .arena = worker };
 }
 

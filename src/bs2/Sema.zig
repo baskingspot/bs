@@ -23,6 +23,7 @@ arena: Allocator,
 files: *const Files,
 file: *const Files.File,
 values: std.ArrayList(ir.Value),
+blocks: std.ArrayList(ir.Block),
 bindings: std.ArrayList(Binding),
 reads: std.ArrayList(Program.Read),
 locals: std.AutoHashMapUnmanaged(Inst.Ref, Operand),
@@ -30,7 +31,7 @@ location: Location,
 reason: ?Reason,
 
 pub fn init(arena: Allocator, files: *const Files, file: *const Files.File) Sema {
-    return .{ .arena = arena, .files = files, .file = file, .values = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .location = undefined, .reason = null };
+    return .{ .arena = arena, .files = files, .file = file, .values = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .location = undefined, .reason = null };
 }
 
 fn bind(s: *Sema, name: Program.Target) !Program.Signature {
@@ -67,32 +68,63 @@ pub fn analyze(s: *Sema, name: []const u8) !ir.Function {
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     if (info.signature.parameter) |width| _ = try s.add(.{ .width = width, .kind = .parameter });
 
-    // A local is evaluated once, even when its last use is in a branch
-    // discarded at comptime. Later uses refer to the same ZIR operand.
+    if (try s.statementsBeforeReturn(statements[0 .. statements.len - 1], info.body, info.signature.result)) return s.finish(info.signature.result);
+    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(operand))).?;
+    try s.returnExpr(p.data(last).un_node.operand, info.signature.result, 0);
+    return s.finish(info.signature.result);
+}
+
+// Pair each source statement with its ZIR result. A comptime-true guard
+// terminates the body; a runtime guard leaves the false arm open.
+fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, width: ?ir.Width) !bool {
+    const p = &s.file.program;
+    const unsupported = if (width == null) error.UnsupportedTest else error.UnsupportedBody;
     var count: usize = 0;
-    if (statements.len > 1) for (info.body) |inst| {
-        if (p.tag(inst) != .dbg_var_val) continue;
-        if (count >= statements.len - 1) return error.UnsupportedBody;
+    if (statements.len != 0) for (body) |inst| {
+        if (p.tag(inst) != .dbg_var_val and p.tag(inst) != .ensure_result_used) continue;
+        if (count >= statements.len) return unsupported;
         const stmt = statements[count];
         count += 1;
-        if (p.tree.nodeTag(stmt) != .simple_var_decl) return error.UnsupportedBody;
+        if (p.tag(inst) == .ensure_result_used) {
+            if (p.tree.nodeTag(stmt) != .if_simple or p.tree.nodeTag(p.tree.ifSimple(stmt).ast.then_expr) != .@"return") return unsupported;
+            s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
+            const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
+            if (p.tag(block) != .block) return unsupported;
+            const cond = try p.conditional(block);
+            if (cond.no.len != 1 or try p.result(cond.no) != .void_value or cond.yes.len == 0) return unsupported;
+            const last = cond.yes[cond.yes.len - 1];
+            const edge = try s.branch(cond.condition);
+            if (edge == .known and !edge.known) continue;
+            if (width) |w| {
+                if (p.tag(last) != .ret_node) return unsupported;
+                try s.returnExpr(p.data(last).un_node.operand, w, 0);
+            } else {
+                if (p.tag(last) != .ret_err_value) return unsupported;
+                try s.endReturn(try s.testError(last));
+            }
+            if (edge == .known) return true;
+            try s.beginElse(edge.runtime);
+            continue;
+        }
+        if (p.tree.nodeTag(stmt) != .simple_var_decl) return unsupported;
         const local = p.tree.simpleVarDecl(stmt);
-        if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const or local.ast.type_node != .none or local.comptime_token != null) return error.UnsupportedBody;
+        if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const or local.ast.type_node != .none or local.comptime_token != null) return unsupported;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(local.ast.init_node.unwrap().?))).?;
         const ref = p.data(inst).str_op.operand;
         const initializer = try s.expression(ref, 0);
         try s.locals.put(s.arena, ref, initializer);
     };
-    if (count != statements.len - 1) return error.UnsupportedBody;
-    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(operand))).?;
-    var ref = p.data(last).un_node.operand;
-    const branch = try s.returnBranch(&ref, info.signature.result);
-    const result = try s.coerce(try s.expression(ref, 0), info.signature.result);
-    return s.finish(result, info.signature.result, branch);
+    if (count != statements.len) return unsupported;
+    return false;
 }
 
-fn finish(s: *Sema, result: ir.Ref, width: ir.Width, branch: ?ir.Branch) !ir.Function {
-    const f: ir.Function = .{ .values = s.values.items, .ret = result, .result = width, .branch = branch };
+fn endReturn(s: *Sema, result: ir.Ref) !void {
+    const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
+    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .ret = result } });
+}
+
+fn finish(s: *Sema, width: ir.Width) !ir.Function {
+    const f: ir.Function = .{ .values = s.values.items, .blocks = s.blocks.items, .result = width };
     try f.validate();
     return f;
 }
@@ -107,20 +139,21 @@ pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped) !ir.Function {
     const all = p.zir.getFnInfo(func).body;
     if (all.len < 2 or p.tag(all[all.len - 1]) != .ret_implicit or p.tag(all[all.len - 2]) != .restore_err_ret_index_unconditional) return error.UnsupportedTest;
     const body = all[0 .. all.len - 2];
-    const ok = try s.coerce(.{ .literal = 0 }, .byte);
-    if (body.len == 0) return s.finish(ok, .byte, null);
-    if (body.len < 2 or p.tag(body[0]) != .dbg_stmt) return error.UnsupportedTest;
-    if (body.len == 3 and p.tag(body[1]) == .restore_err_ret_index_unconditional and p.tag(body[2]) == .ret_node and p.data(body[2]).un_node.operand == .void_value) return s.finish(ok, .byte, null);
-    if (body.len == 2 and p.tag(body[1]) == .ret_err_value) return s.finish(try s.testError(body[1]), .byte, null);
-    if (body.len != 3 or p.tag(body[1]) != .block or p.tag(body[2]) != .ensure_result_used or p.data(body[2]).un_node.operand.toIndex() != body[1]) return error.UnsupportedTest;
-    const cond = try p.conditional(body[1]);
-    if (cond.yes.len != 2 or p.tag(cond.yes[0]) != .dbg_stmt or p.tag(cond.yes[1]) != .ret_err_value or
-        cond.no.len != 1 or try p.result(cond.no) != .void_value) return error.UnsupportedTest;
-    const failure = try s.testError(cond.yes[1]);
-    switch (try s.comparison(cond.condition)) {
-        .known => |yes| return s.finish(if (yes) failure else ok, .byte, null),
-        .runtime => |cmp| return s.finish(ok, .byte, try cmp.split(failure, s.values.items.len)),
+    var buf: [2]Ast.Node.Index = undefined;
+    const statements = p.tree.blockStatements(&buf, p.tree.nodeData(decl.src_node).opt_token_and_node[1]) orelse return error.UnsupportedTest;
+    const explicit = statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"return";
+    if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], body, null)) return s.finish(.byte);
+    if (explicit) {
+        if (body.len == 0) return error.UnsupportedTest;
+        const last = body[body.len - 1];
+        if (p.tag(last) == .ret_err_value) {
+            try s.endReturn(try s.testError(last));
+            return s.finish(.byte);
+        }
+        if (p.tag(last) != .ret_node or p.data(last).un_node.operand != .void_value) return error.UnsupportedTest;
     }
+    try s.endReturn(try s.coerce(.{ .literal = 0 }, .byte));
+    return s.finish(.byte);
 }
 
 fn testError(s: *Sema, inst: Inst.Index) !ir.Ref {
@@ -135,47 +168,35 @@ fn commonWidth(s: *const Sema, lhs: Operand, rhs: Operand) ?ir.Width {
     return if (left == 0 and right == 0) null else @fromBackingInt(@max(left, right));
 }
 
-// Only the outermost return can split control flow. Both arms are checked,
-// but each execution reaches just one. Leave the final arm in ref.
-fn returnBranch(s: *Sema, ref: *Inst.Ref, result: ir.Width) !?ir.Branch {
+fn returnExpr(s: *Sema, ref: Inst.Ref, result: ir.Width, depth: u32) anyerror!void {
+    if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
-    const i = ref.toIndex() orelse return null;
-    if (p.tag(i) != .block) return null;
-    const cond = try p.conditional(i);
-    if (p.tag(cond.condition.toIndex() orelse return error.UnsupportedCondition) == .has_decl) return null;
-    switch (try s.comparison(cond.condition)) {
-        .known => |yes| {
-            ref.* = try p.result(if (yes) cond.yes else cond.no);
-            return null;
-        },
-        .runtime => |cmp| {
-            const yes = try s.coerce(try s.expression(try p.result(cond.yes), 1), result);
-            ref.* = try p.result(cond.no);
-            return try cmp.split(yes, s.values.items.len);
-        },
+    if (ref.toIndex()) |i| {
+        if (p.tag(i) == .block and !s.locals.contains(ref)) {
+            const cond = try p.conditional(i);
+            switch (try s.branch(cond.condition)) {
+                .known => |yes| return s.returnExpr(try p.result(if (yes) cond.yes else cond.no), result, depth + 1),
+                .runtime => |index| {
+                    try s.returnExpr(try p.result(cond.yes), result, depth + 1);
+                    try s.beginElse(index);
+                    return s.returnExpr(try p.result(cond.no), result, depth + 1);
+                },
+            }
+        }
     }
+    try s.endReturn(try s.coerce(try s.expression(ref, depth), result));
 }
 
-const Comparison = union(enum) {
-    known: bool,
-    runtime: RuntimeComparison,
-};
+fn beginElse(s: *Sema, index: ir.Ref) !void {
+    s.blocks.items[index].exit.branch.no = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
+}
 
-const RuntimeComparison = struct {
-    op: std.math.CompareOperator,
-    lhs: ir.Ref,
-    rhs: ir.Ref,
-    start: ir.Ref,
-
-    fn split(c: RuntimeComparison, yes: ir.Ref, end: usize) !ir.Branch {
-        return .{ .op = c.op, .lhs = c.lhs, .rhs = c.rhs, .then_start = c.start, .then_ret = yes, .else_start = std.math.cast(ir.Ref, end) orelse return error.FunctionTooLarge };
-    }
-};
-
-fn comparison(s: *Sema, condition: Inst.Ref) !Comparison {
+// Seal the current block. The false edge follows the entire true subtree.
+fn branch(s: *Sema, condition: Inst.Ref) !union(enum) { known: bool, runtime: ir.Ref } {
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
+        .has_decl => return .{ .known = try p.condition(s.arena, condition, &s.reads) },
         .cmp_eq => .eq,
         .cmp_neq => .neq,
         .cmp_lt => .lt,
@@ -190,8 +211,10 @@ fn comparison(s: *Sema, condition: Inst.Ref) !Comparison {
     const width = s.commonWidth(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
     const left = try s.coerce(lhs, width);
     const right = try s.coerce(rhs, width);
-    const start = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    return .{ .runtime = .{ .op = op, .lhs = left, .rhs = right, .start = start } };
+    const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
+    const first = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
+    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .branch = .{ .op = op, .lhs = left, .rhs = right, .yes = first, .no = undefined } } });
+    return .{ .runtime = first - 1 };
 }
 
 fn add(s: *Sema, value: ir.Value) !ir.Ref {

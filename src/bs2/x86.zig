@@ -36,36 +36,40 @@ const Frame = struct {
 
     fn plan(f: *Frame, input: ir.Function) !void {
         @memset(f.slots, 0);
-        if (input.branch) |b| {
-            try f.reserve(b.rhs);
-            try f.reserve(b.lhs);
-            try f.reserve(b.then_ret);
-            try f.reserve(input.ret);
-        }
-        for (f.values, 0..) |v, i| {
-            if (input.branch) |b| {
-                if (i == b.then_start or i == b.else_start) f.eax = null;
+        var start: usize = 0;
+        for (input.blocks) |block| {
+            // Only trust EAX within a block. A use in a successor will
+            // reserve a slot at the dominating definition.
+            f.eax = null;
+            for (f.values[start..block.end], start..) |v, i| {
+                switch (v.kind) {
+                    .constant, .parameter => continue,
+                    .call => |arg| {
+                        if (arg) |ref| try f.use(ref, true);
+                        f.calls += 1;
+                    },
+                    .binary => |b| {
+                        if (f.values[b.rhs].kind == .constant) {
+                            try f.use(b.lhs, false);
+                        } else {
+                            // Register subtraction computes ECX - EAX.
+                            try f.reserve(b.lhs);
+                            try f.use(b.rhs, false);
+                        }
+                    },
+                    .widen => |ref| try f.use(ref, false),
+                }
+                f.eax = @intCast(i);
             }
-            switch (v.kind) {
-                .constant, .parameter => continue,
-                .call => |arg| {
-                    if (arg) |ref| try f.use(ref, true);
-                    f.calls += 1;
+            start = block.end;
+            switch (block.exit) {
+                .ret => |ref| try f.use(ref, false),
+                .branch => |b| {
+                    try f.use(b.lhs, false);
+                    try f.reserve(b.rhs);
                 },
-                .binary => |b| {
-                    if (f.values[b.rhs].kind == .constant) {
-                        try f.use(b.lhs, false);
-                    } else {
-                        // Register subtraction computes ECX - EAX.
-                        try f.reserve(b.lhs);
-                        try f.use(b.rhs, false);
-                    }
-                },
-                .widen => |ref| try f.use(ref, false),
             }
-            f.eax = @intCast(i);
         }
-        try f.use(input.ret, false);
         f.size = std.mem.alignForward(u32, f.size, 16);
     }
 };
@@ -80,7 +84,7 @@ const Emitter = struct {
         e.bytes.items.len += try x86.encode(e.bytes.unusedCapacitySlice(), inst);
     }
 
-    fn jumpIfFalse(e: *Emitter, b: ir.Branch) !usize {
+    fn branch(e: *Emitter, b: ir.Branch, next: usize, incoming: []usize) !void {
         try e.load(b.lhs);
         try e.put(.{ .load_ecx_rbp = e.frame.slots[b.rhs] });
         try e.put(switch (e.frame.values[b.lhs].width) {
@@ -88,16 +92,24 @@ const Emitter = struct {
             .word => .cmp_ax_cx,
             .dword => .cmp_eax_ecx,
         });
-        const inverse: x86.Condition = switch (b.op) {
-            .eq => .ne,
-            .neq => .eq,
-            .gt => .below_equal,
-            .gte => .below,
-            .lt => .above_equal,
-            .lte => .above,
+        const invert = b.yes == next;
+        const condition: x86.Condition = switch (b.op) {
+            .eq => if (invert) .ne else .eq,
+            .neq => if (invert) .eq else .ne,
+            .gt => if (invert) .below_equal else .above,
+            .gte => if (invert) .below else .above_equal,
+            .lt => if (invert) .above_equal else .below,
+            .lte => if (invert) .above else .below_equal,
         };
-        try e.put(.{ .jcc_rel32 = .{ .condition = inverse, .displacement = 0 } });
-        return e.bytes.items.len;
+        try e.put(.{ .jcc_rel32 = .{ .condition = condition, .displacement = 0 } });
+        incoming[if (invert) b.no else b.yes] = e.bytes.items.len;
+        const other = if (invert) b.yes else b.no;
+        if (other == next) {
+            incoming[other] = 0;
+        } else {
+            try e.put(.{ .jmp_rel32 = 0 });
+            incoming[other] = e.bytes.items.len;
+        }
     }
 
     fn bind(e: *Emitter, after: usize) !void {
@@ -170,44 +182,43 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     }
 
     var calls: usize = 0;
-    var to_else: usize = undefined;
-    var to_end: usize = undefined;
-    for (0..input.values.len + 1) |i| {
-        if (input.branch) |b| {
-            if (i == b.then_start) to_else = try e.jumpIfFalse(b);
-            if (i == b.else_start) {
-                try e.load(b.then_ret);
-                try e.put(.{ .jmp_rel32 = 0 });
-                to_end = e.bytes.items.len;
-                try e.bind(to_else);
+    // Each non-entry block has one earlier predecessor. It records the
+    // end of the jump to patch, or zero for fallthrough.
+    const incoming: []usize = if (input.blocks.len == 1) &.{} else try arena.alloc(usize, input.blocks.len);
+    var start: usize = 0;
+    for (input.blocks, 0..) |block, index| {
+        if (index != 0 and incoming[index] != 0) try e.bind(incoming[index]);
+        for (input.values[start..block.end], start..) |v, i| {
+            const slot = e.frame.slots[i];
+            switch (v.kind) {
+                .parameter, .constant => continue,
+                .call => |arg| {
+                    if (arg) |ref| switch (input.values[ref].kind) {
+                        .constant => |n| try e.put(.{ .mov_edi = n }),
+                        else => if (e.frame.slots[ref] != 0) try e.put(.{ .load_edi_rbp = e.frame.slots[ref] }),
+                    };
+                    try e.put(.{ .call_rel32 = 0 });
+                    rel32[calls] = e.bytes.items.len - 4;
+                    calls += 1;
+                },
+                .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
+                .widen => |ref| {
+                    try e.load(ref);
+                    try e.put(if (input.values[ref].width == .byte) .movzx_eax_al else .movzx_eax_ax);
+                },
             }
+            if (slot != 0) try e.put(.{ .store_eax_rbp = slot });
         }
-        if (i == input.values.len) break;
-        const v = input.values[i];
-        const slot = e.frame.slots[i];
-        switch (v.kind) {
-            .parameter, .constant => continue,
-            .call => |arg| {
-                if (arg) |ref| switch (input.values[ref].kind) {
-                    .constant => |n| try e.put(.{ .mov_edi = n }),
-                    else => if (e.frame.slots[ref] != 0) try e.put(.{ .load_edi_rbp = e.frame.slots[ref] }),
-                };
-                try e.put(.{ .call_rel32 = 0 });
-                rel32[calls] = e.bytes.items.len - 4;
-                calls += 1;
-            },
-            .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
-            .widen => |ref| {
+        start = block.end;
+        switch (block.exit) {
+            .branch => |b| try e.branch(b, index + 1, incoming),
+            .ret => |ref| {
                 try e.load(ref);
-                try e.put(if (input.values[ref].width == .byte) .movzx_eax_al else .movzx_eax_ax);
+                if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });
+                try e.put(.pop_rbp);
+                try e.put(.ret);
             },
         }
-        if (slot != 0) try e.put(.{ .store_eax_rbp = slot });
     }
-    try e.load(input.ret);
-    if (input.branch != null) try e.bind(to_end);
-    if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });
-    try e.put(.pop_rbp);
-    try e.put(.ret);
     return .{ .bytes = e.bytes.items, .rel32 = rel32 };
 }

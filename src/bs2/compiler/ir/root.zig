@@ -34,113 +34,155 @@ pub const Value = struct {
 /// One observed call for execution without a symbol table.
 pub const Call = struct { argument: ?u32, result: u32 };
 
-/// A terminal comparison splits the definitions into a common prefix and
-/// two disjoint arms. Function.ret returns from the false arm.
+/// Both successors are forward indices in Function.blocks.
 pub const Branch = struct {
     op: std.math.CompareOperator,
     lhs: Ref,
     rhs: Ref,
-    then_start: Ref,
-    else_start: Ref,
-    then_ret: Ref,
+    yes: Ref,
+    no: Ref,
+};
+
+/// Definitions run from the previous end (or zero) up to but excluding end.
+pub const Block = struct {
+    end: Ref,
+    exit: union(enum) { ret: Ref, branch: Branch },
 };
 
 pub const Function = struct {
     values: []const Value,
-    ret: Ref,
+    blocks: []const Block,
     result: Width,
-    branch: ?Branch = null,
 
-    fn widthOf(f: Function, end: usize, ref: Ref) !Width {
+    fn start(f: Function, block: usize) Ref {
+        return if (block == 0) 0 else f.blocks[block - 1].end;
+    }
+
+    fn parent(f: Function, block: usize) !usize {
+        var i = block;
+        while (i > 0) {
+            i -= 1;
+            switch (f.blocks[i].exit) {
+                .ret => {},
+                .branch => |b| if (b.yes == block or b.no == block) return i,
+            }
+        }
+        return error.InvalidRef;
+    }
+
+    fn widthOf(f: Function, block: usize, end: usize, ref: Ref) !Width {
         if (ref >= end) return error.InvalidRef;
-        if (f.branch) |b| {
-            if (end >= b.else_start and ref >= b.then_start and ref < b.else_start) return error.InvalidRef;
+        // Entry definitions dominate every block. Walking back to entry
+        // for every guard on a parameter makes a chain quadratic.
+        if (ref < f.blocks[0].end) return f.values[ref].width;
+        var owner = block;
+        while (ref < f.start(owner)) {
+            owner = try f.parent(owner);
+            if (ref >= f.blocks[owner].end) return error.InvalidRef;
         }
         return f.values[ref].width;
     }
 
     /// The binding owner checks call signatures. All coercions are explicit.
     pub fn validate(f: Function) !void {
-        if (f.branch) |b| {
-            if (b.then_start > b.else_start or b.else_start > f.values.len or b.then_ret >= b.else_start) return error.InvalidRef;
-            if (try f.widthOf(b.then_start, b.lhs) != try f.widthOf(b.then_start, b.rhs)) return error.WidthMismatch;
-            if (f.values[b.then_ret].width != f.result) return error.WidthMismatch;
+        // One incoming edge per non-entry block on average. Checking that
+        // each has a parent then rules out joins without a predecessor table.
+        var edges: usize = 0;
+        for (f.blocks, 0..) |block, index| {
+            if (block.end < f.start(index) or block.end > f.values.len) return error.InvalidRef;
+            if (index != 0) _ = try f.parent(index);
+            try f.validateValues(index);
+            switch (block.exit) {
+                .ret => |ref| if (try f.widthOf(index, block.end, ref) != f.result) return error.WidthMismatch,
+                .branch => |b| {
+                    if (b.yes <= index or b.no <= index or b.yes >= f.blocks.len or b.no >= f.blocks.len) return error.InvalidRef;
+                    edges += 2;
+                    if (try f.widthOf(index, block.end, b.lhs) != try f.widthOf(index, block.end, b.rhs)) return error.WidthMismatch;
+                },
+            }
         }
+        if (edges + 1 != f.blocks.len or f.start(f.blocks.len) != f.values.len) return error.InvalidRef;
+    }
+
+    fn validateValues(f: Function, index: usize) !void {
         var has_parameter = false;
-        for (f.values, 0..) |v, i| {
+        for (f.start(index)..f.blocks[index].end) |i| {
+            const v = f.values[i];
             switch (v.kind) {
                 .parameter => {
-                    if (f.branch) |b| if (i >= b.then_start) return error.InvalidRef;
+                    if (index != 0) return error.InvalidRef;
                     if (has_parameter) return error.DuplicateParameter;
                     has_parameter = true;
                 },
                 .constant => |n| if (!v.width.integer().fits(n)) return error.OutOfRange,
                 .call => |arg| if (arg) |ref| {
-                    _ = try f.widthOf(i, ref);
+                    _ = try f.widthOf(index, i, ref);
                 },
                 .binary => |b| {
-                    const lhs = try f.widthOf(i, b.lhs);
-                    const rhs = try f.widthOf(i, b.rhs);
+                    const lhs = try f.widthOf(index, i, b.lhs);
+                    const rhs = try f.widthOf(index, i, b.rhs);
                     if (lhs != v.width or rhs != v.width) return error.WidthMismatch;
                 },
                 .widen => |ref| {
-                    const from = try f.widthOf(i, ref);
+                    const from = try f.widthOf(index, i, ref);
                     if (@backingInt(from) >= @backingInt(v.width)) return error.InvalidWiden;
                 },
             }
         }
-        if (try f.widthOf(f.values.len, f.ret) != f.result) return error.WidthMismatch;
     }
 
     /// Replay every reached definition, even unused ones, until a trap or return.
     /// Supply one scratch slot per definition, disjoint from the inputs.
-    /// On failure scratch may contain a prefix of the intermediate results.
+    /// Only reached definitions write scratch, including on failure.
     pub fn execute(f: Function, parameter: ?u32, calls: []const Call, scratch: []u32) !u32 {
         try f.validate();
         if (scratch.len < f.values.len) return error.NoSpaceLeft;
         var remaining = calls;
-        var ret = f.ret;
-        var end = f.values.len;
-        var i: usize = 0;
-        while (true) : (i += 1) {
-            if (f.branch) |b| if (i == b.then_start) {
-                if (std.math.compare(scratch[b.lhs], b.op, scratch[b.rhs])) {
-                    ret = b.then_ret;
-                    end = b.else_start;
-                } else i = b.else_start;
-            };
-            if (i == end) break;
-            const v = f.values[i];
-            const value: i64 = switch (v.kind) {
-                .parameter => parameter orelse return error.MissingParameter,
-                .constant => |n| n,
-                .call => |arg| blk: {
-                    const actual = if (arg) |ref| scratch[ref] else null;
-                    if (remaining.len == 0 or remaining[0].argument != actual) return error.CallMismatch;
-                    const result = remaining[0].result;
-                    remaining = remaining[1..];
-                    break :blk result;
+        var index: Ref = 0;
+        while (true) {
+            const block = f.blocks[index];
+            for (f.start(index)..block.end) |i| {
+                const v = f.values[i];
+                const value: i64 = switch (v.kind) {
+                    .parameter => parameter orelse return error.MissingParameter,
+                    .constant => |n| n,
+                    .call => |arg| blk: {
+                        const actual = if (arg) |ref| scratch[ref] else null;
+                        if (remaining.len == 0 or remaining[0].argument != actual) return error.CallMismatch;
+                        const result = remaining[0].result;
+                        remaining = remaining[1..];
+                        break :blk result;
+                    },
+                    .binary => |b| blk: {
+                        const lhs: i64 = scratch[b.lhs];
+                        const rhs: i64 = scratch[b.rhs];
+                        break :blk switch (b.op) {
+                            .add => lhs + rhs,
+                            .sub => lhs - rhs,
+                        };
+                    },
+                    .widen => |ref| scratch[ref],
+                };
+                if (!v.width.integer().fits(value)) return if (v.kind == .binary) error.Overflow else error.OutOfRange;
+                scratch[i] = @intCast(value);
+            }
+            switch (block.exit) {
+                .ret => |ref| {
+                    if (remaining.len != 0) return error.CallMismatch;
+                    return scratch[ref];
                 },
-                .binary => |b| blk: {
-                    const lhs: i64 = scratch[b.lhs];
-                    const rhs: i64 = scratch[b.rhs];
-                    break :blk switch (b.op) {
-                        .add => lhs + rhs,
-                        .sub => lhs - rhs,
-                    };
-                },
-                .widen => |ref| scratch[ref],
-            };
-            if (!v.width.integer().fits(value)) return if (v.kind == .binary) error.Overflow else error.OutOfRange;
-            scratch[i] = @intCast(value);
+                .branch => |b| index = if (std.math.compare(scratch[b.lhs], b.op, scratch[b.rhs])) b.yes else b.no,
+            }
         }
-        if (remaining.len != 0) return error.CallMismatch;
-        return scratch[ret];
     }
 };
 
 const widths = [_]Width{ .byte, .word, .dword };
 const limits = [_]u32{ 255, 65535, 4294967295 };
+
+fn returns(end: Ref, ref: Ref) Block {
+    return .{ .end = end, .exit = .{ .ret = ref } };
+}
 
 test "a branch can return prefix values but cannot read the opposite arm" {
     var values = [_]Value{
@@ -149,14 +191,12 @@ test "a branch can return prefix values but cannot read the opposite arm" {
         .{ .width = .byte, .kind = .{ .call = 0 } },
         .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = 1 } } },
     };
-    var f: Function = .{ .values = &values, .ret = 3, .result = .byte, .branch = .{
-        .lhs = 0,
-        .rhs = 1,
-        .op = .lt,
-        .then_start = 2,
-        .else_start = 3,
-        .then_ret = 2,
-    } };
+    var blocks = [_]Block{
+        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 1, .op = .lt, .yes = 1, .no = 2 } } },
+        returns(3, 2),
+        returns(4, 3),
+    };
+    var f: Function = .{ .values = &values, .blocks = &blocks, .result = .byte };
     var scratch: [4]u32 = undefined;
     for (0..256) |i| {
         const n: u32 = @intCast(i);
@@ -166,19 +206,86 @@ test "a branch can return prefix values but cannot read the opposite arm" {
     values[3].kind.binary.lhs = 2;
     try testing.expectError(error.InvalidRef, f.validate());
     f.values = values[0..2];
-    f.branch.?.else_start = 2;
-    f.branch.?.then_ret = 0;
-    f.ret = 1;
+    blocks[1] = returns(2, 0);
+    blocks[2] = returns(2, 1);
     try testing.expectEqual(9, try f.execute(9, &.{}, &scratch));
     try testing.expectEqual(128, try f.execute(200, &.{}, &scratch));
+}
+
+test "nested exits see ancestors across intervening siblings and replay only reached calls" {
+    var values = [_]Value{
+        .{ .width = .byte, .kind = .parameter },
+        .{ .width = .byte, .kind = .{ .constant = 10 } },
+        .{ .width = .byte, .kind = .{ .call = 0 } },
+        .{ .width = .byte, .kind = .{ .call = 1 } },
+        .{ .width = .byte, .kind = .{ .call = 2 } },
+    };
+    var blocks = [_]Block{
+        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 1, .op = .lt, .yes = 1, .no = 2 } } },
+        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 2, .rhs = 1, .op = .gt, .yes = 4, .no = 3 } } },
+        returns(4, 3),
+        returns(4, 2),
+        returns(5, 4),
+    };
+    const f: Function = .{ .values = &values, .blocks = &blocks, .result = .byte };
+    var scratch: [values.len]u32 = undefined;
+    try testing.expectEqual(31, try f.execute(10, &.{.{ .argument = 10, .result = 31 }}, &scratch));
+    try testing.expectEqual(8, try f.execute(7, &.{.{ .argument = 7, .result = 8 }}, &scratch));
+    try testing.expectEqual(42, try f.execute(7, &.{ .{ .argument = 7, .result = 11 }, .{ .argument = 11, .result = 42 } }, &scratch));
+    values[4].kind.call = 3;
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[4].kind.call = 2;
+    blocks[3].exit.ret = 3;
+    try testing.expectError(error.InvalidRef, f.validate());
+    blocks[3].exit.ret = 2;
+    blocks[2].exit.ret = 2;
+    try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "empty branches still check scope, forward edges, unique parents and complete coverage" {
+    const values = [_]Value{
+        .{ .width = .byte, .kind = .parameter },
+        .{ .width = .byte, .kind = .{ .constant = 1 } },
+    };
+    var blocks = [_]Block{
+        .{ .end = 1, .exit = .{ .branch = .{ .lhs = 0, .rhs = 0, .op = .neq, .yes = 1, .no = 2 } } },
+        returns(2, 1),
+        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 0, .op = .eq, .yes = 3, .no = 4 } } },
+        returns(2, 0),
+        returns(2, 0),
+    };
+    var f: Function = .{ .values = &values, .blocks = &blocks, .result = .byte };
+    var scratch: [2]u32 = undefined;
+    try testing.expectEqual(9, try f.execute(9, &.{}, &scratch));
+    blocks[2].exit.branch.rhs = 1;
+    try testing.expectError(error.InvalidRef, f.validate());
+    blocks[2].exit.branch.rhs = 0;
+    for ([_]Ref{ 1, 2, 3, 5 }) |target| {
+        blocks[2].exit.branch.no = target;
+        try testing.expectError(error.InvalidRef, f.validate());
+    }
+    blocks[2].exit.branch.no = 3;
+    f.blocks = blocks[0..4];
+    try testing.expectError(error.InvalidRef, f.validate());
+    blocks[2].exit.branch.no = 4;
+    f.blocks = &blocks;
+    for ([_]Ref{ 1, 3 }) |end| {
+        blocks[4].end = end;
+        try testing.expectError(error.InvalidRef, f.validate());
+    }
+    f.blocks = &.{returns(1, 0)};
+    try testing.expectError(error.InvalidRef, f.validate());
+    f.blocks = &.{};
+    try testing.expectError(error.InvalidRef, f.validate());
 }
 
 test "only earlier definitions are visible and return sees the entire body" {
     const param: Value = .{ .width = .byte, .kind = .parameter };
     var values = [_]Value{ param, param, .{ .width = .byte, .kind = .{ .constant = 0 } } };
-    var f: Function = .{ .values = &values, .result = .byte, .ret = 0 };
+    var blocks = [_]Block{returns(3, 0)};
+    const f: Function = .{ .values = &values, .result = .byte, .blocks = &blocks };
     try testing.expectError(error.DuplicateParameter, f.validate());
-    try testing.expectError(error.InvalidRef, (Function{ .values = &.{}, .result = .byte, .ret = 0 }).validate());
+    try testing.expectError(error.InvalidRef, (Function{ .values = &.{}, .result = .byte, .blocks = &.{returns(0, 0)} }).validate());
     for ([_]Ref{ 0, 1, 2, 3, 0xffffffff }) |ref| {
         for ([_]Value{
             .{ .width = .word, .kind = .{ .widen = ref } },
@@ -189,10 +296,10 @@ test "only earlier definitions are visible and return sees the entire body" {
             values[1] = v;
             if (ref == 0) try f.validate() else try testing.expectError(error.InvalidRef, f.validate());
         }
-        f.ret = ref;
+        blocks[0].exit.ret = ref;
         values[1].kind = .{ .call = null };
         if (ref < 3) try f.validate() else try testing.expectError(error.InvalidRef, f.validate());
-        f.ret = 0;
+        blocks[0].exit.ret = 0;
     }
 }
 
@@ -203,7 +310,7 @@ test "constants, widening, both binary operands and return obey unsigned interva
             .{ .width = a, .kind = .{ .widen = 0 } },
             .{ .width = a, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1 } } },
         };
-        var f: Function = .{ .values = values[0..1], .ret = 0, .result = a };
+        var f: Function = .{ .values = values[0..1], .blocks = &.{returns(1, 0)}, .result = a };
         try f.validate();
         if (max_a < 0xffffffff) {
             values[0].kind.constant += 1;
@@ -211,15 +318,15 @@ test "constants, widening, both binary operands and return obey unsigned interva
             values[0].kind.constant = max_a;
         }
         for (widths, limits) |b, max_b| {
-            f = .{ .values = values[0..1], .ret = 0, .result = b };
+            f = .{ .values = values[0..1], .blocks = &.{returns(1, 0)}, .result = b };
             if (max_a == max_b) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
             values[1] = .{ .width = b, .kind = .{ .widen = 0 } };
-            f = .{ .values = values[0..2], .ret = 1, .result = b };
+            f = .{ .values = values[0..2], .blocks = &.{returns(2, 1)}, .result = b };
             if (max_a < max_b) try f.validate() else try testing.expectError(error.InvalidWiden, f.validate());
             values[1].kind = .parameter;
             for (widths, limits) |c, max_c| {
                 values[2].width = c;
-                f = .{ .values = &values, .ret = 2, .result = c };
+                f = .{ .values = &values, .blocks = &.{returns(3, 2)}, .result = c };
                 if (max_a == max_c and max_b == max_c) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
             }
         }
@@ -238,7 +345,7 @@ test "arithmetic traps at its own width before widening, like native unsigned op
                 .{ .width = .dword, .kind = .{ .widen = 2 } },
             };
             const ret = if (T == u32) 2 else 3;
-            const f: Function = .{ .values = values[0 .. ret + 1], .ret = ret, .result = .dword };
+            const f: Function = .{ .values = values[0 .. ret + 1], .blocks = &.{returns(ret + 1, ret)}, .result = .dword };
             var scratch: [4]u32 = undefined;
             for (inputs) |lhs| {
                 for (inputs) |rhs| {
@@ -261,7 +368,7 @@ test "ordered call trace, reused values, bounded scratch and unused traps" {
         .{ .width = .byte, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 4 } } },
         .{ .width = .byte, .kind = .{ .call = 5 } },
     };
-    const f: Function = .{ .values = &values, .ret = 3, .result = .word };
+    const f: Function = .{ .values = &values, .blocks = &.{returns(values.len, 3)}, .result = .word };
     var calls = [_]Call{ .{ .argument = null, .result = 42 }, .{ .argument = 39, .result = 60000 }, .{ .argument = 43, .result = 0 } };
     var scratch: [values.len]u32 = undefined;
     for (0..values.len) |n| try testing.expectError(error.NoSpaceLeft, f.execute(3, &calls, scratch[0..n]));

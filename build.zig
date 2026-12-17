@@ -168,9 +168,17 @@ pub fn build(b: *std.Build) void {
         bs2_step.dependOn(&smoke.step);
         const suite = inputs.add("suite.zig",
             \\const lib = @import("lib.zig");
-            \\test "selected pass" { if (lib.leaf() != 40) return error.Wrong; }
+            \\fn next(x: u8) u8 { return x + 1; }
+            \\test "selected pass" {
+            \\    const x = lib.leaf();
+            \\    if (x != 40) return error.Wrong;
+            \\    if (next(x) != 41) return error.Wrong;
+            \\}
             \\test "other" { @compileError("filtered"); }
-            \\test "selected fail" { if (lib.leaf() != 41) return error.Wrong; }
+            \\test "selected fail" {
+            \\    if (lib.leaf() != 41) return error.Wrong;
+            \\    if (next(255) == 0) return error.SkipZigTest;
+            \\}
             \\test { return error.SkipZigTest; }
         );
         const check = b.addRunArtifact(driver_exe);

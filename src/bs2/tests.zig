@@ -482,6 +482,40 @@ test "test selection changes the roots even with unchanged files" {
     try testing.expectEqual(0, s.committed.?.units.count());
 }
 
+test "early returns and nested arms preserve shared values across the full byte range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn classify(x: u8) u8 {
+        \\    if (x == 0) return 42;
+        \\    const y = x - 1;
+        \\    if (y == 0) return 17;
+        \\    return if (x < 10) (if (y == 1) 5 else 6) else if (x == 10) 88 else 99;
+        \\}
+        \\export fn answer() u8 { return classify(0) + classify(2) + classify(10) + classify(255); }
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var scratch: [32]u32 = undefined;
+    for (0..256) |x| {
+        const expected: u32 = switch (x) {
+            0 => 42,
+            1 => 17,
+            2 => 5,
+            3...9 => 6,
+            10 => 88,
+            else => 99,
+        };
+        try testing.expectEqual(expected, try job.input.execute(@intCast(x), &.{}, &scratch));
+    }
+    try testing.expect(try s.accept(try job.run()));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 234 });
+}
+
 test "runtime branches demand both arms but skip untaken traps and recursive calls" {
     const source =
         \\fn count(x: u8) u8 { return if (x == 0) 0 else count(x - 1) + 1; }
