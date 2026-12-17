@@ -320,6 +320,57 @@ test "incremental and clean builds agree through loss of demand, error and recov
     }
 }
 
+test "root scalar reads invalidate only consumers, including through boolean negation" {
+    const body =
+        \\fn score() u8 { const one = 1; const sum = base + one; return if (sum == 11 and mark == '\'') 42 else 7; }
+        \\export fn main() u8 { const enabled = inverted; return if (!enabled) 3 else score(); }
+        \\const inverted = !flag;
+        \\
+    ;
+    const steps = [_]struct { [:0]const u8, u8, usize }{
+        .{ body ++ "const base = 10; const mark = '\\''; const flag = false;", 42, 0 },
+        .{ body ++ "const base = 10; const mark = '\\''; const flag = false; const unused = 99;", 42, 2 },
+        .{ body ++ "const base: u8 = 10; const mark = '\\''; const flag = false;", 42, 1 },
+        .{ body ++ "const base: u8 = 10; const mark = 'x'; const flag = false;", 7, 1 },
+        .{ body ++ "const base: u8 = 11; const mark = 'x'; const flag = false;", 7, 1 },
+        .{ body ++ "const base: u8 = 11; const mark = 'y'; const flag = false;", 7, 2 },
+        .{ body ++ "const base: u8 = 11; const mark = 'y'; const flag: bool = true;", 3, 0 },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (steps, 0..) |step, index| {
+        errdefer print("revision {d}\n", .{index});
+        const source, const exit, const reused = step;
+        const image = try s.compile(source, "main");
+        defer gpa.free(image);
+        try testing.expectEqual(reused, s.committed.?.reused);
+        try compareFresh(gpa, source, "main", image);
+        if (native) try execute(image, .{ .exited = exit });
+    }
+}
+
+test "root constant checks survive failed edits and reject effects" {
+    const body = "export fn main() i8 { return value; }\n";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    gpa.free(try s.compile(body ++ "const value: i8 = -128;", "main"));
+    try testing.expectError(error.UnsupportedExpression, s.compile(body ++ "var value: i8 = -128;", "main"));
+    try testing.expectError(error.OutOfRange, s.compile(body ++ "const value: i8 = -129;", "main"));
+    try testing.expectEqual(-129, s.diagnostic.?.reason.out_of_range.value);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectEqual(19, s.diagnostic.?.location.column);
+    try testing.expectError(error.UnsupportedExpression, s.compile(body ++ "const value: i8 = blk: { @compileLog(42); break :blk -128; };", "main"));
+    try testing.expect(s.diagnostic.?.reason == .unsupported_constant);
+    try testing.expectError(error.TypeMismatch, s.compile(body ++ "const value = true;", "main"));
+    try testing.expect(s.diagnostic.?.reason == .constant_type_mismatch);
+    try testing.expectError(error.Lowering, s.compile(body, "main"));
+    try testing.expect(s.diagnostic.?.reason == .lowering);
+    try testing.expectError(error.ExpressionTooDeep, s.compile(body ++ "const value = !flag; const flag = !value;", "main"));
+    try testing.expect(s.diagnostic.?.reason == .constant_depth);
+    gpa.free(try s.compile(body ++ "const value: i8 = -128;", "main"));
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "source locations include the declaration offset only on the first line" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -334,6 +385,71 @@ test "source locations include the declaration offset only on the first line" {
     const image = try s.compile(prefix ++ header ++ "\n\n   12; }", "b");
     defer gpa.free(image);
     try testing.expectEqual(4, s.committed.?.units.get("b").?.line);
+}
+
+test "discard evaluates non-void calls and checks arithmetic on mutable locals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn check(n: u8) u8 { if (n == 10) unreachable; return n; }
+        \\export fn start() u8 {
+        \\    var n = @as(u8, number());
+        \\    _ = &n;
+        \\    const a: u64 = 245;
+        \\    _ = &a;
+        \\    var b: u8 = a;
+        \\    _ = &b;
+        \\    _ = check(n);
+        \\    _ = b + n;
+        \\    return 42;
+        \\}
+    ;
+    const cases = [_]struct { [:0]const u8, std.process.Child.Term }{
+        .{ "fn number() u8 { return 9; }", .{ .exited = 42 } },
+        .{ "fn number() u8 { return 10; }", .{ .signal = .ILL } },
+        .{ "fn number() u8 { return 11; }", .{ .signal = .ILL } },
+    };
+    inline for (cases) |case| {
+        const image = try s.compile(case[0] ++ body, "start");
+        defer gpa.free(image);
+        if (native) try execute(image, case[1]);
+    }
+}
+
+test "discarded void calls retain only the demanded u0 checks across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const enabled = !skip;
+        \\const zero: u0 = 0;
+        \\fn checked(n: i8) u0 { return @intCast(n); }
+        \\fn check() void { _ = enabled and checked(input) == zero; }
+        \\export fn start() u8 { _ = check(); return 42; }
+    ;
+    const steps = [_]struct { [:0]const u8, std.process.Child.Term, usize }{
+        .{ "const skip = true; const input: i8 = 128;", .{ .exited = 42 }, 0 },
+        .{ "const skip = true; const input: i8 = -1;", .{ .exited = 42 }, 2 },
+        .{ "const skip = false; const input: i8 = -1;", .{ .signal = .ILL }, 1 },
+        .{ "const skip = false; const input: i8 = 0;", .{ .exited = 42 }, 2 },
+    };
+    inline for (steps) |step| {
+        const source = body ++ step[0];
+        const image = try s.compile(source, "start");
+        defer gpa.free(image);
+        try testing.expectEqual(step[2], s.committed.?.reused);
+        try compareFresh(gpa, source, "start", image);
+        if (native) try execute(image, step[1]);
+    }
+    try testing.expectError(error.ArgumentOutOfRange, s.compile(body ++ "const skip = false; const input: i8 = 128;", "start"));
+    try testing.expectEqual(128, s.diagnostic.?.reason.out_of_range.value);
+}
+
+test "only explicit discards of supported non-error expressions are accepted" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedExpression, s.compile("export fn start() u8 { var n: u8 = 1; _ = &n.missing; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile("fn fail() !void { return error.Bad; } export fn start() u8 { _ = fail(); return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile("fn f() u8 { return 1; } export fn start() u8 { f(); return 0; }", "start"));
 }
 
 test "Debug byte addition traps on overflow only" {
@@ -405,6 +521,57 @@ test "Debug signed arithmetic and casts trap at the operand boundaries" {
         const bad = try s.compile(prefix ++ expr ++ " == 0" ++ suffix, "start");
         defer gpa.free(bad);
         try execute(bad, .{ .signal = .ILL });
+    }
+}
+
+test "u0 truncation and private returns are typed known zeros after evaluation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn zero() u0 { return 0; }
+        \\fn check(x: i8) u8 {
+        \\    const a: u0 = @truncate(0);
+        \\    const n: usize = 0;
+        \\    const b: u0 = @truncate(n);
+        \\    var v: u8 = 2;
+        \\    _ = &v;
+        \\    const z: u0 = @truncate(v);
+        \\    const c: u0 = @truncate(x);
+        \\    const d: u8 = zero();
+        \\    const e: u8 = @truncate(c);
+        \\    return if (a == 0 and b == 0 and z == 0 and c == 0 and d == 0 and e == 0) 42 else 1;
+        \\}
+        \\export fn start() u8 { return
+    ;
+    const image = try s.compile(prefix ++ " check(-2); }", "start");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.DivisionByZero, s.compile(prefix ++ " @as(u8, 1) / @as(u8, zero()); }", "start"));
+    try testing.expectError(error.DivisionByZero, s.compile(prefix ++ " @as(u0, @truncate(1 / 0)); }", "start"));
+    try testing.expectError(error.UnsupportedTruncate, s.compile("export fn start() i8 { return @truncate(@as(u0, 0)); }", "start"));
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ " @as(u0, @intCast(1)); }", "start"));
+    try testing.expectError(error.OutOfRange, s.compile("fn bad() u0 { return 1; } export fn start() u8 { return bad(); }", "start"));
+    try testing.expectError(error.NarrowingReturn, s.compile("fn bad(x: u8) u0 { return x; } export fn start() u8 { return bad(0); }", "start"));
+}
+
+test "u0 folding retains checked narrowing and calls even when their results are known" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn checked(x: u64) u0 { return @intCast(x); }
+        \\fn signed(x: i8) u8 { return @as(u0, @intCast(x)); }
+        \\fn small(x: i8) u8 { return @intCast(x); }
+        \\fn drop(x: i8) u0 { return @truncate(small(x)); }
+        \\export fn start() u8 { return if (
+    ;
+    const suffix = " == 0) 42 else 1; }";
+    const ok = try s.compile(prefix ++ "checked(0) == 0 and signed(0) == 0 and drop(7) == 0 or drop(-1)" ++ suffix, "start");
+    defer gpa.free(ok);
+    if (native) try execute(ok, .{ .exited = 42 });
+    inline for (.{ "checked(1)", "checked(1099511627776)", "signed(-1)", "drop(-1)" }) |expr| {
+        const bad = try s.compile(prefix ++ expr ++ suffix, "start");
+        defer gpa.free(bad);
+        if (native) try execute(bad, .{ .signal = .ILL });
     }
 }
 

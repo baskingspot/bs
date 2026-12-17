@@ -149,7 +149,7 @@ const Snapshot = struct {
             if (s.entry) |name| {
                 const entry = queue.work.get(name) orelse return error.MissingEntry;
                 const signature = (try entry.function.file.program.function(name)).signature;
-                if (signature.count != 0 or signature.result == null or signature.result.? == .boolean) return error.UnsupportedEntry;
+                if (signature.count != 0 or signature.result != .scalar or signature.result.scalar == .boolean) return error.UnsupportedEntry;
             }
         }
         try s.units.ensureTotalCapacity(s.arena.allocator(), queue.work.count());
@@ -500,4 +500,5 @@ test {
     _ = @import("revision_tests.zig");
     _ = @import("shift_tests.zig");
     _ = @import("tests.zig");
+    _ = @import("void_tests.zig");
 }

@@ -163,6 +163,10 @@ pub fn result(p: *const Program, body: []const Inst.Index) !Inst.Ref {
     };
 }
 
+// The byte IR carrier for u0 is private. Do not give it a byte of
+// aggregate layout or expose it as a C ABI type via Scalar.fromRef.
+pub const zero_bit = Int.init(.unsigned, 0) catch unreachable;
+
 pub fn intType(ref: Inst.Ref) !Int {
     return switch (ref) {
         .u8_type => ir.Width.byte.integer(),
@@ -321,11 +325,16 @@ pub const Parameter = struct {
     slice: bool,
 };
 
+pub const Result = union(enum) {
+    scalar: Scalar,
+    plain_void,
+    error_void,
+};
+
 pub const Signature = struct {
     parameters: [ir.max_arguments]Parameter,
     count: u8,
-    /// null denotes inferred !void, distinct from a scalar status byte.
-    result: ?Scalar,
+    result: Result,
 
     pub fn eql(a: *const Signature, b: *const Signature) bool {
         if (a.count != b.count or !std.meta.eql(a.result, b.result)) return false;
@@ -362,12 +371,16 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
     const info = p.zir.getFnInfo(i);
     if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
-    const result_type: ?Scalar = if (try error_flow.returnType(p.zir, info)) |ty| blk: {
+    const result_type: Result = if (try error_flow.returnType(p.zir, info)) |ty| blk: {
         if (ty.error_set != .none or ty.payload != .void_type or decl.linkage != .normal) return error.UnsupportedSignature;
-        break :blk null;
-    } else try Scalar.fromRef(info.ret_ty_ref);
+        break :blk .error_void;
+    } else switch (info.ret_ty_ref) {
+        .void_type => if (decl.linkage == .normal) .plain_void else return error.UnsupportedSignature,
+        .u0_type => if (decl.linkage == .normal) .{ .scalar = .{ .integer = zero_bit } } else return error.UnsupportedSignature,
+        else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
+    };
     var sig: Signature = .{ .parameters = undefined, .count = @intCast(info.total_params_len), .result = result_type };
-    if (external and !sig.result.?.supportsExtern()) return error.UnsupportedSignature;
+    if (external and !sig.result.scalar.supportsExtern()) return error.UnsupportedSignature;
     var slots = info.total_params_len;
     for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;
@@ -429,11 +442,51 @@ pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {
 }
 
 pub const Constant = struct { number: i128, ty: ?Int };
+pub const RootConstant = union(enum) { integer: Constant, boolean: bool };
+
+// Replay the whole chain so the read stores only the final scalar, never a
+// borrowed intermediate name. Bound cycles and long chains alike.
+pub fn rootConstant(p: *const Program, name: []const u8, initializer: *?Ast.Node.Index) !RootConstant {
+    var current = name;
+    var invert = false;
+    for (0..64) |depth| {
+        const decl = p.decls.get(current) orelse return error.UnsupportedExpression;
+        const variable = p.tree.fullVarDecl(decl.src_node) orelse return error.UnsupportedExpression;
+        initializer.* = variable.ast.init_node.unwrap();
+        if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
+        const ty: ?Scalar = if (decl.type_body) |body| blk: {
+            if (body.len != 1) return error.UnsupportedExpression;
+            const ref = try p.result(body);
+            break :blk if (ref == .u0_type) .{ .integer = zero_bit } else try Scalar.fromRef(ref);
+        } else null;
+        const body = decl.value_body orelse return error.UnsupportedExpression;
+        // A literal result alone does not prove the initializer is pure.
+        for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+            .int, .negate, .bool_not, .decl_val => {},
+            else => return error.UnsupportedExpression,
+        };
+        const ref = try p.result(body);
+        const negated = if (ref.toIndex()) |i| p.tag(i) == .bool_not else false;
+        if (!negated and ref != .bool_true and ref != .bool_false) {
+            const number = try p.integer(ref);
+            if (depth != 0 or (ty != null and ty.? == .boolean)) return error.TypeMismatch;
+            return .{ .integer = .{ .number = number, .ty = if (ty) |t| t.integer else null } };
+        }
+        if (ty != null and ty.? != .boolean) return error.TypeMismatch;
+        const operand = if (negated) p.data(ref.toIndex().?).un_node.operand else ref;
+        invert = invert != negated;
+        if (operand == .bool_true or operand == .bool_false) return .{ .boolean = (operand == .bool_true) != invert };
+        const target = operand.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(target) != .decl_val) return error.UnsupportedExpression;
+        current = try p.declName(operand);
+    }
+    return error.ExpressionTooDeep;
+}
 
 pub const Read = struct {
     owner: []const u8,
     name: []const u8,
-    fact: union(enum) { present: bool, value: Constant, record: *const Record },
+    fact: union(enum) { present: bool, value: Constant, root: RootConstant, record: *const Record },
 
     pub fn layout(record: *const Record) Read {
         return .{ .owner = record.name, .name = "", .fact = .{ .record = record } };
@@ -441,11 +494,15 @@ pub const Read = struct {
 
     pub fn valid(r: Read, p: *const Program) bool {
         if (r.fact == .record) return r.fact.record.same(p.records.get(r.owner) orelse return false);
+        if (r.fact == .root) {
+            var initializer: ?Ast.Node.Index = null;
+            return std.meta.eql(r.fact.root, p.rootConstant(r.name, &initializer) catch return false);
+        }
         const decl = p.member(r.owner, r.name) catch return false;
         return switch (r.fact) {
             .present => |old| old == (decl != null and decl.?.is_pub),
             .value => |old| decl != null and std.meta.eql(old, p.constantValue(decl.?) catch return false),
-            .record => unreachable,
+            .root, .record => unreachable,
         };
     }
 };
@@ -472,6 +529,16 @@ fn blockBody(p: *const Program, i: Inst.Index) []const Inst.Index {
 
 pub fn storeOperands(p: *const Program, inst: Inst.Index) Inst.Bin {
     return p.zir.extraData(Inst.Bin, p.data(inst).pl_node.payload_index).data;
+}
+
+/// AstGen folds a statement's ensure_result_used into the call flags.
+pub fn callStatement(p: *const Program, inst: Inst.Index) bool {
+    const payload = p.data(inst).pl_node.payload_index;
+    return switch (p.tag(inst)) {
+        .call => p.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used,
+        .field_call => p.zir.extraData(Inst.FieldCall, payload).data.flags.ensure_result_used,
+        else => unreachable,
+    };
 }
 
 /// An assignment rejoins through a void break. A return guard ends its arm directly.

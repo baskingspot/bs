@@ -1,0 +1,84 @@
+const std = @import("std");
+const testing = std.testing;
+const gpa = testing.allocator;
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+test "test roots call empty and fallthrough functions and propagate only errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\/// Empty with comments.
+        \\fn empty() void {}
+        \\fn success() !void { return empty(); }
+        \\test "empty" { empty(); try success(); }
+        \\fn locals(b: u32) void {
+        \\    const a: u32 = 1;
+        \\    if (a + b != 3) unreachable;
+        \\}
+        \\fn check() !void { locals(2); return error.SkipZigTest; }
+        \\fn forward() !void { return check(); }
+        \\test "locals" { try forward(); }
+    ));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    try testing.expectEqual(7, s.committed.?.units.count());
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00\x02");
+}
+
+test "void calls preserve effects across early returns and signature replay" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\export fn start() u8 { check(true); return 42; }
+        \\fn fail(b: bool) void { if (!b) return; unreachable; }
+    ;
+    const ok = try s.compile(caller ++ "fn check(b: bool) void { if (b) return; fail(true); return; }", "start");
+    defer gpa.free(ok);
+    if (tests.native) try tests.execute(ok, .{ .exited = 42 });
+    const bad = try s.compile(caller ++ "fn check(b: bool) void { return fail(b); }", "start");
+    defer gpa.free(bad);
+    try testing.expectEqual(2, s.committed.?.reused);
+    if (tests.native) try tests.execute(bad, .{ .signal = .ILL });
+    try testing.expectError(error.TypeMismatch, s.compile(caller ++ "fn check(b: bool) !void { fail(b); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(caller ++ "fn check(b: bool) bool { return b; }", "start"));
+    try testing.expectError(error.ArgumentCount, s.compile(caller ++ "fn check() void {}", "start"));
+    try testing.expectEqual(24, s.diagnostic.?.location.column);
+    try testing.expectEqual(1, s.diagnostic.?.reason.argument_count.found);
+}
+
+test "a void statement reaches imported tests before its scalar argument's file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqualStrings("outer.zig", (try s.supply(
+        \\const outer = @import("outer.zig");
+        \\const inner = @import("inner.zig");
+        \\test { outer.check(inner.value()); }
+    )).?);
+    try testing.expectEqualStrings("inner.zig", (try s.supply(
+        \\pub fn check(x: u8) void { if (x != 42) unreachable; }
+        \\test { return error.SkipZigTest; }
+    )).?);
+    try testing.expectEqual(null, try s.supply("pub fn value() u8 { return 42; } test {}"));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00\x02\x00");
+}
+
+test "ordinary void cannot supply a scalar or error status or return one" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "export fn start() u8 { f(); return 0; }\n";
+    inline for (.{ "return 1;", "return error.Bad;", "if (b()) return error.Bad;" }) |body| {
+        try testing.expectError(error.TypeMismatch, s.compile(caller ++ "fn f() void { " ++ body ++ " } fn b() bool { return true; }", "start"));
+    }
+    try testing.expectError(error.TypeMismatch, s.compile("fn f() void {} export fn start() u8 { return f(); }", "start"));
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.TypeMismatch, s.supply("fn f() void {} test { try f(); }"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(caller ++ "extern fn f() void;", "start"));
+}

@@ -32,6 +32,7 @@ pub const Width = enum(u8) {
 };
 
 pub fn lowMask(bits: u8) u64 {
+    if (bits == 0) return 0;
     return ~@as(u64, 0) >> @intCast(64 - bits);
 }
 
@@ -148,7 +149,7 @@ pub const Value = struct {
         /// Changing signedness at equal width requires a clear sign bit.
         nonnegative: Ref,
         narrow_signed: Ref,
-        /// A shift count can occupy fewer bits than its byte storage.
+        /// Shift counts and checked casts to u0 use a byte carrier.
         narrow: struct { operand: Ref, bits: u8, checked: bool },
     },
 };
@@ -402,7 +403,7 @@ pub const Function = struct {
                 },
                 .narrow => |n| {
                     const from = try f.widthOf(chain, index, i, n.operand);
-                    if (n.bits == 0 or n.bits >= @backingInt(from) or @max(8, n.bits) != @backingInt(v.width)) return error.InvalidNarrow;
+                    if (n.bits >= @backingInt(from) or @max(8, n.bits) != @backingInt(v.width)) return error.InvalidNarrow;
                 },
                 .narrow_signed => |ref| {
                     const from = try f.widthOf(chain, index, i, ref);
@@ -1220,7 +1221,7 @@ test "signed branches compare the declared width even across the sign boundary" 
 
 test "narrowing matches native unsigned casts and truncation at width boundaries" {
     inline for (.{ u8, u16, u32, u64 }, widths) |From, from| {
-        inline for (.{ u8, u16, u32, u64 }, widths) |To, to| {
+        inline for (.{ u0, u8, u16, u32, u64 }, [_]Width{.byte} ++ widths) |To, to| {
             var values = [_]Value{
                 .{ .width = from, .kind = .{ .parameter = 0 } },
                 .{ .width = to, .kind = .{ .narrow = .{ .operand = 0, .bits = @bitSizeOf(To), .checked = true } } },
@@ -1232,9 +1233,9 @@ test "narrowing matches native unsigned casts and truncation at width boundaries
                 try testing.expectError(error.InvalidNarrow, f.validate());
                 continue;
             }
-            const max = std.math.maxInt(To);
+            const max: From = std.math.maxInt(To);
             var scratch: [2]u64 = undefined;
-            for ([_]From{ 0, 1, max - 1, max, max + 1, max + 2, std.math.maxInt(From) }) |input| {
+            for ([_]From{ 0, 1, max -| 1, max, max + 1, max + 2, std.math.maxInt(From) }) |input| {
                 values[1].kind.narrow.checked = true;
                 const actual = f.execute(&.{input}, &.{}, &scratch, f.blocks.len);
                 if (std.math.cast(To, input)) |expected| {

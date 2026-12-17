@@ -17,6 +17,9 @@ pub const Reason = union(enum) {
     argument_count: struct { expected: u8, found: u8 },
     syntax: []const u8,
     lowering: []const u8,
+    unsupported_constant,
+    constant_type_mismatch,
+    constant_depth,
     unsupported_test,
 };
 
@@ -53,6 +56,9 @@ pub const Diagnostic = struct {
             .narrowing => |r| try w.print("{s}{d} cannot represent all values of {s}{d}\n", .{ if (r.to_signed) "i" else "u", r.to, if (r.from_signed) "i" else "u", r.from }),
             .argument_count => |n| try w.print("expected {d} argument{s}, found {d}\n", .{ n.expected, if (n.expected == 1) "" else "s", n.found }),
             .syntax, .lowering => |message| try w.print("{s}\n", .{message}),
+            .unsupported_constant => try w.writeAll("expected an integer, character or boolean literal or a negated boolean constant\n"),
+            .constant_type_mismatch => try w.writeAll("cannot convert a root constant between boolean and integer types\n"),
+            .constant_depth => try w.writeAll("root constant chain exceeds 64 declarations or contains a cycle\n"),
             .unsupported_test => try w.writeAll("unsupported test body: expected an empty body, a return, or a comparison guarding an error return\n"),
         }
     }
