@@ -179,7 +179,10 @@ fn guard(s: *Sema, block: Inst.Index, result: ?Program.Scalar) !bool {
     const last = cond.yes[cond.yes.len - 1];
     const edge = try s.branch(cond.condition, 0);
     if (edge == .known and !edge.known) return false;
-    if (result) |ty| {
+    if (p.tag(last) == .@"unreachable") {
+        const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
+        try s.blocks.append(s.arena, .{ .end = end, .exit = .trap });
+    } else if (result) |ty| {
         if (p.tag(last) != .ret_node) return unsupported;
         try s.returnExpr(p.data(last).un_node.operand, ty, 0);
     } else {

@@ -236,7 +236,13 @@ pub fn storeOperands(p: *const Program, inst: Inst.Index) Inst.Bin {
 }
 
 pub fn returnGuard(p: *const Program, stmt: Ast.Node.Index) bool {
-    return p.tree.nodeTag(stmt) == .if_simple and p.tree.nodeTag(p.tree.ifSimple(stmt).ast.then_expr) == .@"return";
+    if (p.tree.nodeTag(stmt) != .if_simple) return false;
+    const guard = p.tree.ifSimple(stmt);
+    if (guard.payload_token != null) return false;
+    return switch (p.tree.nodeTag(guard.ast.then_expr)) {
+        .@"return", .unreachable_literal => true,
+        else => false,
+    };
 }
 
 pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !struct { condition_ref: Inst.Ref, parts: [2][]const Inst.Index } {

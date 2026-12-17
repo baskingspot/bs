@@ -6,6 +6,7 @@ const x86 = @import("x86_64");
 
 pub const Code = struct {
     bytes: []const u8,
+    /// Displacements of calls and RIP-relative data references in definition order.
     rel32: []const usize,
 };
 
@@ -16,7 +17,7 @@ const Frame = struct {
     values: []const ir.Value,
     slots: []i32,
     size: u32 = 0,
-    calls: usize = 0,
+    relocations: usize = 0,
     args_intact: bool = true,
     rax: ?ir.Ref = null,
 
@@ -60,9 +61,27 @@ const Frame = struct {
                             continue;
                         }
                     },
+                    .alloc => |a| {
+                        // Grow down from aligned RBP. Keep the pointer slot immediately
+                        // below its object so one displacement locates both.
+                        const end = @as(u64, f.size) + @max(a.size, 1);
+                        if (end > 0x7fff_fff0) return error.FrameTooLarge;
+                        f.size = std.mem.alignForward(u32, @intCast(end), a.alignment);
+                        try f.reserve(@intCast(i));
+                    },
+                    .data => f.relocations += 1,
+                    .load => |l| try f.use(l.ptr, false),
+                    .store => |s| {
+                        try f.use(s.value, false);
+                        try f.reserve(s.ptr);
+                    },
+                    .bounds => |b| {
+                        try f.use(b.index, false);
+                        try f.reserve(b.len);
+                    },
                     .call => |args| {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
-                        f.calls += 1;
+                        f.relocations += 1;
                         f.args_intact = false;
                     },
                     .unary => |u| try f.use(u.operand, false),
@@ -85,6 +104,7 @@ const Frame = struct {
             }
             start = block.end;
             switch (block.exit) {
+                .trap => {},
                 .ret => |ref| try f.use(ref, false),
                 .jump => |j| try f.use(j.value, false),
                 .enter, .repeat => |t| {
@@ -110,6 +130,11 @@ const Emitter = struct {
     fn put(e: *Emitter, inst: x86.Instruction) !void {
         try e.bytes.ensureUnusedCapacity(e.arena, 15);
         e.bytes.items.len += try x86.encode(e.bytes.unusedCapacitySlice(), inst);
+    }
+
+    fn memory(e: *Emitter, inst: x86.memory.Instruction) !void {
+        try e.bytes.ensureUnusedCapacity(e.arena, 15);
+        e.bytes.items.len += try x86.memory.encode(e.bytes.unusedCapacitySlice(), inst);
     }
 
     fn branch(e: *Emitter, b: ir.Branch, next: usize, patches: []usize) !void {
@@ -354,7 +379,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         .slots = try arena.alloc(i32, input.values.len),
     } };
     try e.frame.plan(input);
-    const rel32 = try arena.alloc(usize, e.frame.calls);
+    const rel32 = try arena.alloc(usize, e.frame.relocations);
     try e.put(.push_rbp);
     try e.put(.mov_rbp_rsp);
     if (e.frame.size != 0) {
@@ -367,7 +392,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         }
     }
 
-    var calls: usize = 0;
+    var relocation: usize = 0;
     // Branches record the jump end at the destination, zero for fallthrough.
     // A merge's predecessors record their outgoing jumps instead, and a
     // loop header records its own offset for the backward jump.
@@ -388,6 +413,40 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .parameter, .constant => continue,
                 .merge => {},
                 .loop_param => |loop| if (input.blocks[loop.entry].exit.enter.len > 1) continue,
+                .alloc => try e.memory(.{ .lea_rax_rbp = slot + 8 }),
+                .data => {
+                    try e.memory(.{ .lea_rax_rip = 0 });
+                    rel32[relocation] = e.bytes.items.len - 4;
+                    relocation += 1;
+                },
+                .load => |l| {
+                    try e.load(l.ptr);
+                    const offset: i32 = @intCast(l.offset);
+                    try e.memory(switch (v.width) {
+                        .byte => .{ .movzx_eax_byte_rax = offset },
+                        .word => .{ .movzx_eax_word_rax = offset },
+                        .dword => .{ .load_eax_rax = offset },
+                        .qword => .{ .load_rax_rax = offset },
+                    });
+                },
+                .store => |s| {
+                    try e.load(s.value);
+                    try e.loadRcx(s.ptr);
+                    const offset: i32 = @intCast(s.offset);
+                    try e.memory(switch (v.width) {
+                        .byte => .{ .store_al_rcx = offset },
+                        .word => .{ .store_ax_rcx = offset },
+                        .dword => .{ .store_eax_rcx = offset },
+                        .qword => .{ .store_rax_rcx = offset },
+                    });
+                },
+                .bounds => |b| {
+                    try e.load(b.index);
+                    try e.loadRcx(b.len);
+                    try e.put(.cmp_rax_rcx);
+                    try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 2 } });
+                    try e.put(.ud2);
+                },
                 .call => |args| {
                     for (input.arguments[args.start..][0..args.len], 0..) |ref, arg| {
                         const reg: u8 = @intCast(arg);
@@ -407,8 +466,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         }
                     }
                     try e.put(.{ .call_rel32 = 0 });
-                    rel32[calls] = e.bytes.items.len - 4;
-                    calls += 1;
+                    rel32[relocation] = e.bytes.items.len - 4;
+                    relocation += 1;
                 },
                 .unary => |u| try e.unary(v.width, u.op, u.operand),
                 .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
@@ -438,6 +497,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         }
         start = block.end;
         switch (block.exit) {
+            .trap => try e.put(.ud2),
             .branch => |b| try e.branch(b, index + 1, patches),
             .jump => |j| {
                 try e.load(j.value);

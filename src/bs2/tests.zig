@@ -37,6 +37,29 @@ fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u8, a
     try testing.expectEqualSlices(u8, image, actual);
 }
 
+test "unreachable traps on exactly the taken branch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source = "export fn check(x: u8) u8 { if (x != 42) unreachable; return x; }";
+    try s.begin(source ++ "export fn main() u8 { return check(42); }", "main");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const check = (try s.next(arena.allocator())).?;
+    var values: [8]u64 = undefined;
+    for (0..256) |x| {
+        const result = check.input.execute(&.{x}, &.{}, &values, 2);
+        if (x == 42) try testing.expectEqual(42, try result) else try testing.expectError(error.ReachedUnreachable, result);
+    }
+    try testing.expect(try s.accept(try check.run()));
+    try s.generate();
+    const ok = try s.finish();
+    defer gpa.free(ok);
+    if (native) try execute(ok, .{ .exited = 42 });
+    const bad = try s.compile(source ++ "export fn main() u8 { return check(43); }", "main");
+    defer gpa.free(bad);
+    if (native) try execute(bad, .{ .signal = .ILL });
+}
+
 fn revision(comptime config: []const u8, comptime leaf: []const u8) [:0]const u8 {
     return "const Config = struct { " ++ config ++ " };\nfn leaf() u8 { return " ++ leaf ++ "; }\n" ++
         \\export fn answer() u8 {

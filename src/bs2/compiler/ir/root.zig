@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 
+const memory = @import("memory");
 const Int = @import("types").Int;
 
 pub const Width = enum(u8) {
@@ -91,6 +92,11 @@ pub const Value = struct {
         /// is the final comparison block, the header itself for a simple guard.
         loop_param: struct { entry: Ref, guard: Ref, back: Ref },
         call: struct { start: Ref, len: u8 },
+        alloc: struct { size: u32, alignment: u8 },
+        data: u32,
+        load: struct { ptr: Ref, offset: u32 },
+        store: struct { ptr: Ref, offset: u32, value: Ref },
+        bounds: struct { index: Ref, len: Ref },
         unary: struct { op: Unary, operand: Ref },
         binary: struct { op: Op, lhs: Ref, rhs: Ref },
         widen: Ref,
@@ -120,6 +126,7 @@ pub const Block = struct {
     end: Ref,
     exit: union(enum) {
         ret: Ref,
+        trap,
         branch: Branch,
         jump: Transfer,
         enter: LoopTransfer,
@@ -153,7 +160,7 @@ pub const Function = struct {
         while (i > 0) {
             i -= 1;
             switch (f.blocks[i].exit) {
-                .ret, .jump, .enter, .repeat => {},
+                .ret, .trap, .jump, .enter, .repeat => {},
                 .branch => |b| if (b.yes == block or b.no == block) return i,
             }
         }
@@ -207,6 +214,7 @@ pub const Function = struct {
             } else if (index != 0) _ = try f.parent(index);
             try f.validateValues(index, chain);
             switch (block.exit) {
+                .trap => {},
                 .ret => |ref| if (try f.widthOf(chain, index, block.end, ref) != f.result) return error.WidthMismatch,
                 .jump => |j| {
                     if (j.target <= index or j.target >= f.blocks.len) return error.InvalidRef;
@@ -287,6 +295,22 @@ pub const Function = struct {
                     parameters += 1;
                 },
                 .constant => |n| if (!v.width.integer().fits(n)) return error.OutOfRange,
+                .alloc => |a| {
+                    if (v.width != .qword) return error.WidthMismatch;
+                    if (a.size == 0) return error.InvalidSize;
+                    if (a.alignment > 16 or @popCount(a.alignment) != 1) return error.InvalidAlignment;
+                },
+                .data => if (v.width != .qword) return error.WidthMismatch,
+                inline .load, .store => |access, tag| {
+                    if (try f.widthOf(chain, index, i, access.ptr) != .qword) return error.WidthMismatch;
+                    if (access.offset > std.math.maxInt(i32)) return error.OutOfRange;
+                    if (tag == .store and try f.widthOf(chain, index, i, access.value) != v.width) return error.WidthMismatch;
+                },
+                .bounds => |b| {
+                    const idx = try f.widthOf(chain, index, i, b.index);
+                    const len = try f.widthOf(chain, index, i, b.len);
+                    if (idx != .qword or len != .qword or v.width != .qword) return error.WidthMismatch;
+                },
                 .loop_param => |p| {
                     if (index == 0 or f.blocks[index].exit != .branch) return error.InvalidRef;
                     const entry = f.blocks[index - 1].exit;
@@ -324,17 +348,28 @@ pub const Function = struct {
         }
     }
 
+    /// Scalar replay has no storage or data bindings.
+    pub fn execute(f: Function, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize) !u64 {
+        var mem = memory.Memory.init(&.{});
+        return f.executeMemory(parameters, calls, scratch, fuel, &mem, &.{});
+    }
+
     /// Replay every reached definition, even unused ones, until a trap or return.
     /// Supply one scratch slot per definition, disjoint from the inputs.
-    /// Only reached definitions write scratch, including on failure.
+    /// Apart from clearing allocation slots, only reached definitions write scratch.
     /// Charge one unit of fuel before running each reached block.
-    pub fn execute(f: Function, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize) !u64 {
+    pub fn executeMemory(f: Function, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize, mem: *memory.Memory, data: []const u64) !u64 {
         try f.validate();
         if (scratch.len < f.values.len) return error.NoSpaceLeft;
         var count: usize = 0;
         while (count < f.values.len and f.values[count].kind == .parameter) count += 1;
         if (parameters.len < count) return error.MissingParameter;
         if (parameters.len > count) return error.ExtraParameter;
+        // Memory never hands out zero. Reserve each object on first use only,
+        // even when the definition sits inside a repeated block.
+        for (f.values, 0..) |v, i| {
+            if (v.kind == .alloc) scratch[i] = 0;
+        }
         var remaining = calls;
         var index: Ref = 0;
         var incoming: [max_loop_values]u64 = undefined;
@@ -346,6 +381,18 @@ pub const Function = struct {
                 const value: u64 = switch (v.kind) {
                     .parameter => |slot| parameters[slot],
                     .constant => |n| n,
+                    .alloc => |a| if (scratch[i] != 0) scratch[i] else try mem.alloc(a.size, a.alignment),
+                    .data => |slot| if (slot < data.len) data[slot] else return error.InvalidRef,
+                    .load => |l| blk: {
+                        const address = std.math.add(u64, scratch[l.ptr], l.offset) catch return error.OutOfBounds;
+                        break :blk try mem.load(address, @backingInt(v.width) / 8);
+                    },
+                    .store => |s| blk: {
+                        const address = std.math.add(u64, scratch[s.ptr], s.offset) catch return error.OutOfBounds;
+                        try mem.store(address, @backingInt(v.width) / 8, scratch[s.value]);
+                        break :blk scratch[s.value];
+                    },
+                    .bounds => |b| if (scratch[b.index] < scratch[b.len]) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .call => |call| blk: {
                         if (remaining.len == 0 or remaining[0].arguments.len != call.len) return error.CallMismatch;
@@ -369,6 +416,7 @@ pub const Function = struct {
                 scratch[i] = value;
             }
             switch (block.exit) {
+                .trap => return error.ReachedUnreachable,
                 .ret => |ref| {
                     if (remaining.len != 0) return error.CallMismatch;
                     return scratch[ref];
@@ -398,6 +446,139 @@ fn returns(end: Ref, ref: Ref) Block {
 
 fn jumps(end: Ref, target: Ref, value: Ref) Block {
     return .{ .end = end, .exit = .{ .jump = .{ .target = target, .value = value } } };
+}
+
+test "memory operands require dominating definitions, exact widths and encodable displacements" {
+    var values = [_]Value{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 1, .alignment = 1 } } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .byte, .kind = .{ .constant = 7 } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 1, .offset = 0x7fff_ffff } } },
+        .{ .width = .byte, .kind = .{ .store = .{ .ptr = 0, .offset = 0x7fff_ffff, .value = 3 } } },
+        .{ .width = .qword, .kind = .{ .bounds = .{ .index = 0, .len = 1 } } },
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(6, 2)}, .result = .byte };
+    const original = values;
+    for ([_]u8{ 1, 2, 4, 8, 16 }) |alignment| {
+        values[0].kind.alloc.alignment = alignment;
+        try f.validate();
+    }
+    for ([_]u8{ 0, 3, 32 }) |alignment| {
+        values[0].kind.alloc.alignment = alignment;
+        try testing.expectError(error.InvalidAlignment, f.validate());
+    }
+    values = original;
+    values[0].kind.alloc.size = 0;
+    try testing.expectError(error.InvalidSize, f.validate());
+    for ([_]usize{ 0, 1, 4, 5 }) |i| {
+        values = original;
+        values[i].width = .dword;
+        try testing.expectError(error.WidthMismatch, f.validate());
+    }
+    values = original;
+    for ([_]*u32{ &values[3].kind.load.offset, &values[4].kind.store.offset }) |offset| {
+        offset.* = 0x8000_0000;
+        try testing.expectError(error.OutOfRange, f.validate());
+        offset.* = 0;
+    }
+    const refs = [_]*Ref{
+        &values[3].kind.load.ptr,
+        &values[4].kind.store.ptr,
+        &values[4].kind.store.value,
+        &values[5].kind.bounds.index,
+        &values[5].kind.bounds.len,
+    };
+    for (refs, [_]Ref{ 2, 2, 0, 2, 2 }) |ref, wrong_width| {
+        ref.* = 5;
+        try testing.expectError(error.InvalidRef, f.validate());
+        ref.* = wrong_width;
+        try testing.expectError(error.WidthMismatch, f.validate());
+        values = original;
+    }
+}
+
+test "ordered overlapping stores preserve earlier loads and yield the stored bits" {
+    for (widths, [_]u64{ 0x21, 0x4321, 0x87654321, 0xfedcba0987654321 }) |width, expected| {
+        const values = [_]Value{
+            .{ .width = .qword, .kind = .{ .data = 1 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 10, .alignment = 16 } } },
+            .{ .width = width, .kind = .{ .load = .{ .ptr = 0, .offset = 1 } } },
+            .{ .width = width, .kind = .{ .store = .{ .ptr = 1, .offset = 2, .value = 2 } } },
+            .{ .width = width, .kind = .{ .load = .{ .ptr = 1, .offset = 2 } } },
+            .{ .width = .byte, .kind = .{ .constant = 0xab } },
+            .{ .width = .byte, .kind = .{ .store = .{ .ptr = 1, .offset = 2, .value = 5 } } },
+            .{ .width = width, .kind = .{ .load = .{ .ptr = 1, .offset = 2 } } },
+        };
+        const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(8, 7)}, .result = width };
+        var cells: [25]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const input = try mem.input("_\x21\x43\x65\x87\x09\xba\xdc\xfe", 1);
+        var scratch: [values.len]u64 = undefined;
+        const result = try f.executeMemory(&.{}, &.{}, &scratch, 1, &mem, &.{ 0, input });
+        try testing.expectEqual(expected - 0x21 + 0xab, result);
+        try testing.expectEqualSlices(u64, &.{ input, 16, expected, expected, expected, 0xab, 0xab }, scratch[0..7]);
+        try testing.expectError(error.Uninitialized, mem.load(17, 1));
+    }
+}
+
+test "bounds trap before later effects and memory errors stop replay" {
+    var values = [_]Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .constant = 0x1_0000_0001 } },
+        .{ .width = .qword, .kind = .{ .bounds = .{ .index = 0, .len = 1 } } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 3, .offset = 2 } } },
+        .{ .width = .byte, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 4 } } },
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(6, 2)}, .result = .qword };
+    var scratch: [values.len]u64 = undefined;
+    var cells: [6]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const input = try mem.input("abc", 1);
+    const output = try mem.alloc(3, 1);
+    for ([_]u64{ 0x1_0000_0001, 0x1_0000_0002, limits[3] }) |idx| {
+        try testing.expectError(error.OutOfBounds, f.executeMemory(&.{idx}, &.{}, &scratch, 1, &mem, &.{}));
+    }
+    const args = [_]u64{0x1_0000_0000};
+    try testing.expectError(error.InvalidRef, f.executeMemory(&args, &.{}, &scratch, 1, &mem, &.{}));
+    try testing.expectError(error.ReadOnly, f.executeMemory(&args, &.{}, &scratch, 1, &mem, &.{input}));
+    try testing.expectError(error.Uninitialized, f.executeMemory(&args, &.{}, &scratch, 1, &mem, &.{output}));
+    try testing.expectError(error.OutOfBounds, f.executeMemory(&args, &.{}, &scratch, 1, &mem, &.{limits[3]}));
+    try mem.store(output + 2, 1, 42);
+    try testing.expectEqual(args[0], try f.executeMemory(&args, &.{}, &scratch, 1, &mem, &.{output}));
+    try testing.expectEqual(42, try mem.load(output, 1));
+    values[5].kind.store.offset = 3;
+    try testing.expectError(error.OutOfBounds, f.executeMemory(&args, &.{}, &scratch, 1, &mem, &.{output}));
+}
+
+test "loop allocations consume one object per reached definition per invocation" {
+    const values = [_]Value{
+        .{ .width = .byte, .kind = .{ .parameter = 0 } },
+        .{ .width = .byte, .kind = .{ .constant = 1 } },
+        .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 1, .alignment = 1 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 1, .alignment = 1 } } },
+        .{ .width = .byte, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 2 } } },
+        .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 2, .rhs = 1 } } },
+    };
+    const blocks = [_]Block{
+        .{ .end = 2, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 1 } } },
+        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 2, .op = .gte, .rhs = 1, .yes = 2, .no = 3 } } },
+        .{ .end = 7, .exit = .{ .repeat = .{ .target = 1, .start = 1, .len = 1 } } },
+        returns(7, 2),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{ 0, 6 }, .blocks = &blocks, .result = .byte };
+    var cells: [2]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    var scratch: [values.len]u64 = @splat(99);
+    try testing.expectEqual(0, try f.executeMemory(&.{0}, &.{}, &scratch, 3, &mem, &.{}));
+    try testing.expectEqual(0, try f.executeMemory(&.{8}, &.{}, &scratch, 19, &mem, &.{}));
+    try testing.expectEqualSlices(u64, &.{ 1, 2 }, scratch[3..5]);
+    try testing.expectEqual(1, try mem.load(1, 1));
+    try testing.expectError(error.Exhausted, f.executeMemory(&.{1}, &.{}, &scratch, 5, &mem, &.{}));
+    mem.reset();
+    try testing.expectError(error.BudgetExceeded, f.executeMemory(&.{8}, &.{}, &scratch, 5, &mem, &.{}));
+    try testing.expectEqual(7, try mem.load(3, 1));
 }
 
 test "loop charges entry, every guard and body, and the exit before writing scratch" {
