@@ -148,7 +148,8 @@ pub fn build(b: *std.Build) void {
     bs2.addAnonymousImport("test_start.bin", .{ .root_source_file = text.getOutput() });
     const atom = domains.add("link/atom");
     const objects = domains.add("link/objects");
-    objects.addImport("archive", domains.add("link/archive"));
+    const archive = domains.add("link/archive");
+    objects.addImport("archive", archive);
     const elf_object = domains.add("link/elf_object");
     objects.addImport("elf_object", elf_object);
     objects.addImport("atom", atom);
@@ -162,6 +163,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("atom", atom);
     bs2.addImport("elf", elf);
     const relocatable = domains.add("link/elf_relocatable");
+    relocatable.addImport("archive", archive);
     relocatable.addImport("atom", atom);
     relocatable.addImport("dwarf", dwarf);
     bs2.addImport("elf_relocatable", relocatable);
@@ -252,18 +254,22 @@ pub fn build(b: *std.Build) void {
         const build_test = b.step("test-bs2-build", "Check Debug builds directly and through upstream Maker");
         const project = b.addWriteFiles();
         _ = project.add("offset.zig", "export fn offset() u8 { return 3; }");
+        _ = project.add("consumer.zig", "extern fn offset() u8; pub fn main() u8 { return offset() + 18; }");
         const external = project.add("external.zig", "extern fn unresolved() u8; pub fn main() u8 { return unresolved(); }");
         const valid = b.addRunArtifact(driver_exe);
         valid.addArgs(&.{ "build-exe", "-fno-emit-bin" });
         valid.addFileArg(external);
         valid.expectExitCode(0);
         build_test.dependOn(&valid.step);
-        const bad = b.addRunArtifact(driver_exe);
-        bad.addArgs(&.{ "build-obj", "-fno-emit-bin" });
-        bad.addFileArg(inputs.add("overflow.zig", "pub fn main() u8 { return 256; }"));
-        bad.expectExitCode(1);
-        bad.expectStdErrMatch("type 'u8' cannot represent integer value '256'");
-        build_test.dependOn(&bad.step);
+        const overflow = inputs.add("overflow.zig", "pub fn main() u8 { return 256; }");
+        for ([_][]const u8{ "build-obj", "build-lib" }) |command| {
+            const bad = b.addRunArtifact(driver_exe);
+            bad.addArgs(&.{ command, "-fno-emit-bin" });
+            bad.addFileArg(overflow);
+            bad.expectExitCode(1);
+            bad.expectStdErrMatch("type 'u8' cannot represent integer value '256'");
+            build_test.dependOn(&bad.step);
+        }
         _ = project.add("caller.zig", "extern fn offset() u8; extern fn base() u8; export fn main() u8 { return base() + offset(); }");
         _ = project.add("delta.h", "#define BASE 31\n");
         _ = project.add("include/base.h", "#error expected the object's header first\n");
@@ -294,10 +300,17 @@ pub fn build(b: *std.Build) void {
             \\    caller.addCSourceFile(.{ .file = b.path("base.c") });
             \\    const linked = b.addRunArtifact(b.addExecutable(.{ .name = "linked", .root_module = caller }));
             \\    linked.expectExitCode(43);
+            \\    const lib = b.addLibrary(.{ .name = "shift", .linkage = .static, .root_module = obj.root_module });
+            \\    const consumer = b.createModule(.{ .root_source_file = b.path("consumer.zig"), .target = b.graph.host, .optimize = .debug });
+            \\    consumer.linkLibrary(lib);
+            \\    const archived = b.addRunArtifact(b.addExecutable(.{ .name = "archived", .root_module = consumer }));
+            \\    archived.expectExitCode(21);
             \\    const check = b.step("check", "Run all artifacts");
             \\    const external = b.createModule(.{ .root_source_file = b.path("external.zig"), .target = b.graph.host, .optimize = .debug });
             \\    check.dependOn(&b.addExecutable(.{ .name = "check-exe", .root_module = external }).step);
             \\    check.dependOn(&b.addObject(.{ .name = "check-obj", .root_module = obj.root_module }).step);
+            \\    check.dependOn(&b.addLibrary(.{ .name = "check-lib", .root_module = external }).step);
+            \\    check.dependOn(&archived.step);
             \\    check.dependOn(&linked.step);
             \\    check.dependOn(&run.step);
             \\    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = root })).step);

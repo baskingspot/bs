@@ -88,7 +88,7 @@ const Snapshot = struct {
     files: Files = .empty,
     units: std.array_hash_map.String(Unit) = .empty,
     data: std.array_hash_map.String(Data) = .empty,
-    output: enum { object, explicit, implicit },
+    output: enum { object, library, explicit, implicit },
     entry: ?[]const u8,
     startup: elf.Startup = .status,
     tests: ?[]const runner.Test = null,
@@ -211,15 +211,15 @@ const Snapshot = struct {
             } else switch (s.output) {
                 .explicit => return error.MissingEntry,
                 .implicit => if (!try s.demandMain(&queue)) return error.MissingEntry,
-                .object => _ = try s.demandMain(&queue),
+                .object, .library => _ = try s.demandMain(&queue),
             }
         }
         try s.units.ensureTotalCapacity(s.arena.allocator(), queue.work.count());
         return queue;
     }
 
-    // Zig's startup also reaches a public root main in a relocatable object.
-    // The object can omit main; a default executable cannot.
+    // Zig's startup also reaches a public root main in objects and static
+    // libraries. Only a default executable requires it.
     fn demandMain(s: *Snapshot, queue: *Queue) !bool {
         const root = s.files.by_path.values()[0];
         const main = root.declaration(root.program.decls.getIndex("main") orelse return false);
@@ -449,6 +449,12 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     return first;
 }
 
+pub fn requestLibrary(s: *Session, root: []const u8) ![]const u8 {
+    const path = try s.request(root, null);
+    s.state.discovering.snapshot.output = .library;
+    return path;
+}
+
 /// The default executable entry may resolve to a file-local Zig main.
 pub fn requestMain(s: *Session, root: []const u8) ![]const u8 {
     const path = try s.request(root, "main");
@@ -637,7 +643,8 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     const count = attempt.units.count();
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
-    const object_start = attempt.output == .object and attempt.entry != null;
+    const relocatable = attempt.output == .object or attempt.output == .library;
+    const object_start = relocatable and attempt.entry != null;
     const atoms = try scratch.allocator().alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null or object_start)));
     if (attempt.tests) |tests| atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols);
     var call: [1]Rel32 = undefined;
@@ -654,8 +661,9 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
             .code = u.state.done,
         };
     }
-    const image = if (attempt.output == .object) object: {
+    const image = if (relocatable) object: {
         if (direct.len != 0 or archives.len != 0) return error.UnsupportedLinkInput;
+        if (attempt.output == .library) break :object try elf_relocatable.linkArchive(s.gpa, atoms, attempt.data.values());
         break :object try elf_relocatable.link(s.gpa, atoms, attempt.data.values());
     } else if (direct.len != 0 or archives.len != 0) linked: {
         const entry = attempt.entry.?;

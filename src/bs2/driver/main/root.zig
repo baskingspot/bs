@@ -87,7 +87,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             try Io.File.stdout().writeStreamingAll(io, if (command == .help) cli.usage else toolchain.version ++ "\n");
             return 0;
         },
-        .build_exe, .build_obj, .run => |b| .{ b.root, b.target, command == .run },
+        .build_exe, .build_obj, .build_lib, .run => |b| .{ b.root, b.target, command == .run },
         .translate_c => |t| .{ t.header, t.target, false },
         .@"test" => |t| .{ t.root, t.target, t.emit != .none and !t.no_exec },
     };
@@ -137,6 +137,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     const output: ?[]const u8 = switch (command) {
         .build_exe => |b| if (b.emit == .path) b.emit.path else Dir.path.stem(root),
         .build_obj => |b| if (b.emit == .path) b.emit.path else try init.arena.allocator().print("{s}.o", .{Dir.path.stem(root)}),
+        .build_lib => |b| if (b.emit == .path) b.emit.path else try init.arena.allocator().print("lib{s}.a", .{Dir.path.stem(root)}),
         .@"test" => |t| if (t.emit == .path) t.emit.path else null,
         else => null,
     };
@@ -149,7 +150,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     if (std.mem.endsWith(u8, path, ".zig")) return error.InvalidOutput;
     if (command == .build_exe and command.build_exe.c_sources.len != 0 and
         (std.mem.endsWith(u8, path, ".c") or std.mem.endsWith(u8, path, ".h"))) return error.InvalidOutput;
-    try publish(io, path, image, if (output == null) .temporary else .explicit, command == .build_obj);
+    try publish(io, path, image, if (output == null) .temporary else .explicit, outputMode(command));
     defer if (output == null) cwd.deleteFile(io, path) catch |err| std.log.warn("cannot remove {s}: {t}", .{ path, err });
     if (!run) return 0;
     if (command == .@"test") {
@@ -177,9 +178,17 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     };
 }
 
-fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, cache }, object: bool) !void {
+fn outputMode(command: cli.Command) std.builtin.OutputMode {
+    return switch (command) {
+        .build_obj => .Obj,
+        .build_lib => .Lib,
+        else => .Exe,
+    };
+}
+
+fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, cache }, output: std.builtin.OutputMode) !void {
     var file = try Dir.cwd().createFileAtomic(io, path, .{
-        .permissions = if (object) .default_file else .executable_file,
+        .permissions = if (output == .Exe) .executable_file else .default_file,
         .replace = mode != .temporary,
         .make_path = mode != .explicit,
     });
@@ -221,7 +230,7 @@ const Revision = struct {
 
     fn library(r: *Revision, process: std.process.Init, command: cli.Command) ![]const u8 {
         const flag = switch (command) {
-            .build_exe, .build_obj, .run => |b| b.zig_lib_dir,
+            .build_exe, .build_obj, .build_lib, .run => |b| b.zig_lib_dir,
             .@"test" => |t| t.zig_lib_dir,
             else => unreachable,
         };
@@ -250,6 +259,7 @@ const Revision = struct {
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| try session.requestTests(basename, t.filters),
             .build_obj => try session.request(basename, null),
+            .build_lib => try session.requestLibrary(basename),
             // -fentry selects a linker symbol. A check still analyzes Zig's main.
             .build_exe, .run => |b| if (b.entry != null and !command.checkOnly()) try session.request(basename, b.entry.?) else try session.requestMain(basename),
             else => unreachable,
@@ -258,7 +268,7 @@ const Revision = struct {
         errdefer if (session.state != .idle) session.cancel();
         r.graph = switch (command) {
             .@"test" => |t| t.graph,
-            .build_exe, .build_obj, .run => |b| b.graph,
+            .build_exe, .build_obj, .build_lib, .run => |b| b.graph,
             else => unreachable,
         };
         session.setModules(r.graph.modules);
@@ -313,7 +323,7 @@ const Revision = struct {
             hash.addBytes(@tagName(command));
             hash.addBytes(opts.name);
             switch (command) {
-                .build_exe, .build_obj => |b| {
+                .build_exe, .build_obj, .build_lib => |b| {
                     hash.addBytes(b.target);
                     hash.addOptionalBytes(b.entry);
                 },
@@ -342,7 +352,7 @@ const Revision = struct {
         var digest: std.Build.Cache.BinDigest = undefined;
         std.crypto.hash.Blake3.hash(image, &digest, .{});
         const output = try r.arena.print("{s}/o/{x}/{s}", .{ opts.cache_dir, &digest, opts.name });
-        try publish(process.io, output, image, .cache, command == .build_obj);
+        try publish(process.io, output, image, .cache, outputMode(command));
         return digest;
     }
 
@@ -379,7 +389,7 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
     var buf: [4096]u8 = undefined;
     const stdout = Io.File.stdout();
     try stdout.writeStreamingAll(io, try wire.handshake(.{ .flags = .{
-        .output_mode = if (command == .build_obj) .Obj else .Exe,
+        .output_mode = outputMode(command),
         .link_mode = .static,
         .link_libc = false,
         .link_libcpp = false,

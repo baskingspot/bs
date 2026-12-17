@@ -6,7 +6,9 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 `bs2 build-obj math.zig` emits a relocatable `math.o` with all exports and their local dependencies. As in Zig, a public Zig `main` also demands `_start`, even in an object. A private `main` does not. The system linker produced working static executables for five startup cases. Local references use PC32; calls to globals use PLT32. A system-linked C caller checked two exports on 8,192 pairs of 64-bit arguments.
 
-`-fno-emit-bin` checks executables, objects and tests without generating or linking them. The driver still reports semantic errors. Maker receives a digest for a successful check, even though there is no output file.
+`bs2 build-lib math.zig` puts the same relocatable object in `libmath.a`. Its GNU index includes only defined global symbols. Both a system-linked C caller and a Zig build graph using `addLibrary` and `linkLibrary` consumed these libraries. The writer accepts one Zig compilation. It cannot combine object files or emit a shared library.
+
+`-fno-emit-bin` checks executables, objects, static libraries and tests without generating or linking them. The driver still reports semantic errors. Maker receives a digest for a successful check, even though there is no output file.
 
 Executable and object output share a DWARF 4 writer, with one line row per function. Object files relocate the compilation unit's section offsets, low and high addresses, and the start of the line program. After linking a C caller with a two-file Zig object, `addr2line` resolved both the exported function and its file-local helper to their original source lines.
 

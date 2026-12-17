@@ -1,13 +1,51 @@
-//! Sequential static ar inputs. Reader and every Member borrow the caller's
-//! immutable archive, including across subsequent calls to next. No allocation.
+//! Static ar archives. Reader and every Member borrow the caller's
+//! immutable archive, including across subsequent calls to next. Reading allocates nothing.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const print = std.debug.print;
 const elf = std.elf;
+const Io = std.Io;
 const mem = std.mem;
 const testing = std.testing;
 
 pub const Member = struct { name: []const u8, bytes: []const u8 };
+
+/// One bs2 ET_REL and its ordered exported names, borrowed until return.
+/// The caller owns the deterministic GNU archive. Failure retains nothing.
+pub fn write(gpa: mem.Allocator, object: []const u8, exports: []const []const u8) ![]u8 {
+    const prefix = elf.ARMAG.len + @sizeOf(elf.ar_hdr);
+    const limit = std.math.maxInt(u32);
+    if (object.len > limit) return error.ImageTooLarge;
+    var size: usize = 4;
+    for (exports) |name| {
+        if (name.len > limit or prefix + size + 5 + name.len >= limit) return error.ImageTooLarge;
+        if (name.len == 0 or mem.findScalar(u8, name, 0) != null) return error.InvalidSymbol;
+        size += 4 + name.len + 1;
+    }
+    // GNU ar counts the final NUL padding in the index, but excludes the
+    // newline after an odd object. Offsets point to the member header.
+    size += size % 2;
+    const offset: u32 = @intCast(prefix + size);
+    const bytes = try gpa.alloc(u8, @as(usize, offset) + @sizeOf(elf.ar_hdr) + object.len + object.len % 2);
+    errdefer gpa.free(bytes);
+    var w = Io.Writer.fixed(bytes);
+    const record = "{s: <16}{d: <12}{d: <6}{d: <6}{o: <8}{d: <10}`\n";
+    try w.writeAll(elf.ARMAG);
+    try w.print(record, .{ "/", 0, 0, 0, 0, size });
+    try w.writeInt(u32, @intCast(exports.len), .big);
+    for (exports) |_| try w.writeInt(u32, offset, .big);
+    for (exports) |name| {
+        try w.writeAll(name);
+        try w.writeByte(0);
+    }
+    if (w.end % 2 != 0) try w.writeByte(0);
+    try w.print(record, .{ "bs2.o/", 0, 0, 0, 0o644, object.len });
+    try w.writeAll(object);
+    if (object.len % 2 != 0) try w.writeByte('\n');
+    assert(w.end == bytes.len);
+    return bytes;
+}
 
 pub const Reader = struct {
     remaining: []const u8,
@@ -76,6 +114,27 @@ fn decimal(field: []const u8) error{InvalidArchive}!usize {
 
 fn header(comptime name: []const u8, comptime size: []const u8) *const [60]u8 {
     return std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ name, size });
+}
+
+test "GNU index preserves export order and points at the object header" {
+    const bytes = try write(testing.allocator, "abc", &.{ "sum", "bias" });
+    defer testing.allocator.free(bytes);
+    // 8 magic + 60 header + 4 count + 8 offsets + 9 names + 1 pad = 90.
+    try testing.expectEqualStrings("!<arch>\n/               0           0     0     0       22        `\n" ++
+        "\x00\x00\x00\x02\x00\x00\x00\x5a\x00\x00\x00\x5asum\x00bias\x00\x00" ++
+        "bs2.o/          0           0     0     644     3         `\nabc\n", bytes);
+}
+
+test "no exports still emits a zero-count index and even objects have no padding" {
+    const bytes = try write(testing.allocator, "xy", &.{});
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("4         `\n\x00\x00\x00\x00bs2.o/", bytes[56..78]);
+    try testing.expectEqualStrings("2         `\nxy", bytes[120..]);
+}
+
+test "reject ambiguous symbol names" {
+    try testing.expectError(error.InvalidSymbol, write(testing.allocator, "xy", &.{""}));
+    try testing.expectError(error.InvalidSymbol, write(testing.allocator, "xy", &.{"a\x00b"}));
 }
 
 test "GNU indexes, out-of-order long names, odd padding and duplicate members" {
