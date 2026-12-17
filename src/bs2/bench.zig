@@ -7,7 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const Session = @import("Session.zig");
+const Session = @import("session");
 
 fn source(gpa: Allocator, count: usize, leaf: u8, alt: bool, split: bool) ![]const Session.Source {
     var out = Io.Writer.Allocating.init(gpa);

@@ -120,7 +120,8 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     defer s.deinit();
     const original = try s.compile(base, "start");
     defer gpa.free(original);
-    try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() u16 { return 5; }", "start"));
+    try testing.expectError(error.NarrowingReturn, s.compile(root ++ "fn other() u16 { return 5; }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() i16 { return 5; }", "start"));
     try testing.expectError(error.Syntax, s.compile(base ++ "fn unused() u8 { return (; }", "start"));
     try s.begin(root ++ "fn other() u8 { return 2; }", "start");
     const late = s.next().?;
@@ -187,7 +188,7 @@ test "an import edit reparses one file and validates the cached caller" {
     try testing.expectError(error.MissingFile, s.compileFiles(&.{importing}, "answer"));
     try testing.expectError(error.DuplicateFile, s.compileFiles(&.{ importing, first, first }, "answer"));
     try testing.expectError(error.PrivateFunction, s.compileFiles(&.{ importing, library("fn leaf() u8 { return 7; }") }, "answer"));
-    try testing.expectError(error.UnsupportedSignature, s.compileFiles(&.{ importing, library("pub fn leaf() u16 { return 7; }") }, "answer"));
+    try testing.expectError(error.NarrowingReturn, s.compileFiles(&.{ importing, library("pub fn leaf() u16 { return 7; }") }, "answer"));
     try testing.expectError(error.OutOfRange, s.compileFiles(&.{ importing, library("pub fn leaf() u8 { return 256; }") }, "answer"));
     try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
     try testing.expectEqual(27, s.diagnostic.?.column);
@@ -211,6 +212,52 @@ test "an import edit reparses one file and validates the cached caller" {
     defer gpa.free(unchanged);
     try testing.expectEqual(0, s.committed.?.files.parsed);
     try testing.expectEqualSlices(u8, edited, unchanged);
+}
+
+test "a signature edit changes checked arithmetic before a widening return" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn answer() u32 { return lib.leaf() + 1; }
+    };
+    const cases = [_]struct { [:0]const u8, usize, std.process.Child.Term }{
+        .{ "pub fn leaf() u8 { return 255; }", 0, .{ .signal = .ILL } },
+        .{ "pub fn leaf() u16 { return 255; }", 0, .{ .exited = 0 } },
+        .{ "pub fn leaf() u16 { return 65535; }", 1, .{ .signal = .ILL } },
+        .{ "pub fn leaf() u32 { return 65535; }", 0, .{ .exited = 0 } },
+        .{ "pub fn leaf() u32 { return 4294967295; }", 1, .{ .signal = .ILL } },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (cases) |case| {
+        const body, const hits, const expected = case;
+        const files = [_]Session.Source{ root, library(body) };
+        const image = try s.compileFiles(&files, "answer");
+        defer gpa.free(image);
+        try testing.expectEqual(hits, s.committed.?.reused);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        const clean = try fresh.compileFiles(&files, "answer");
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        if (native) try execute(image, expected);
+    }
+}
+
+test "widened results preserve high bits and subtraction checks borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root = "fn wide() u32 { return leaf(); } export fn answer() u32 { return wide() - 65500; }";
+    const good = try s.compile(root ++ "fn leaf() u16 { return 65535; }", "answer");
+    defer gpa.free(good);
+    const bad = try s.compile(root ++ "fn leaf() u16 { return 65499; }", "answer");
+    defer gpa.free(bad);
+    if (native) {
+        try execute(good, .{ .exited = 35 });
+        try execute(bad, .{ .signal = .ILL });
+    }
+    try testing.expectError(error.OutOfRange, s.compile("fn a() u8 { return 0; } export fn answer() u16 { return a() + 256; }", "answer"));
+    try testing.expectEqual(256, s.diagnostic.?.value);
+    try testing.expectError(error.OutOfRange, s.compile("export fn answer() u32 { return 4294967296; }", "answer"));
 }
 
 test "changing an import alias rebinds a reused call and drops the old file" {

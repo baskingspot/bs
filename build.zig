@@ -109,16 +109,30 @@ pub fn build(b: *std.Build) void {
     // CI runs the parts in parallel (.github/ci.yaml, `just test-steps`).
     const test_step = b.step("test", "Run bs's Debug unit and integration tests");
     const unit_step = b.step("test-unit", "Run bs's unit tests");
-    const bs2_step = b.step("test-bs2", "Check bs2 compilation, edit sequences and static Linux images");
-    const bs2 = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = optimize });
+    const bs2_step = b.step("test-bs2", "Check bs2 domains and compile edited programs");
+    const bs2 = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = .debug });
     bs2.addImport(frontend.name, frontend.module);
+    const domains: Bs2Domains = .{ .b = b, .target = target, .suite = bs2_step };
+    bs2.addImport("source", domains.add("common/source"));
+    _ = domains.add("common/target");
+    _ = domains.add("build/protocol");
+    _ = domains.add("link/archive");
+    const atom = domains.add("link/atom");
+    const elf = domains.add("link/elf");
+    elf.addImport("atom", atom);
+    bs2.addImport("atom", atom);
+    bs2.addImport("elf", elf);
+    bs2.addImport("ir", domains.add("compiler/ir"));
+    _ = domains.add("codegen/aarch64");
+    bs2.addImport("x86_64", domains.add("codegen/x86_64"));
+    bs2.addImport("scheduler", domains.add("session/scheduler"));
     bs2_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bs2 })).step);
     unit_step.dependOn(bs2_step);
     const bench_bs2 = b.addExecutable(.{ .name = "bench-bs2", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bs2/bench.zig"),
         .target = target,
         .optimize = .debug,
-        .imports = &.{frontend},
+        .imports = &.{.{ .name = "session", .module = bs2 }},
     }) });
     b.step("bench-bs2", "Measure in-memory Debug revision throughput").dependOn(&b.addRunArtifact(bench_bs2).step);
     const run_step = b.step("test-run", "Build and run test/run's programs and test/language/zig016.zig");
@@ -367,6 +381,25 @@ pub fn build(b: *std.Build) void {
         }
     }
 }
+
+const Bs2Domains = struct {
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    suite: *std.Build.Step,
+
+    fn add(d: Bs2Domains, comptime path: []const u8) *std.Build.Module {
+        const name = comptime std.Io.Dir.path.basename(path);
+        const module = d.b.createModule(.{
+            .root_source_file = d.b.path("src/bs2/" ++ path ++ "/root.zig"),
+            .target = d.target,
+            .optimize = .debug,
+        });
+        const step = d.b.step("test-" ++ name, "Run bs2 " ++ name ++ " tests");
+        step.dependOn(&d.b.addRunArtifact(d.b.addTest(.{ .root_module = module })).step);
+        d.suite.dependOn(step);
+        return module;
+    }
+};
 
 /// Each `test/run/*.zig` program (other than the shared `rt.zig`) starts
 /// with `//!` header lines giving its expected behavior:

@@ -6,9 +6,9 @@ const Allocator = std.mem.Allocator;
 
 const Program = @import("Program.zig");
 
-const Files = @This();
+pub const Source = @import("source").Source;
 
-pub const Source = struct { path: []const u8, bytes: [:0]const u8 };
+const Files = @This();
 pub const Inputs = std.StringHashMapUnmanaged([:0]const u8);
 pub const root = "root.zig";
 
@@ -63,7 +63,6 @@ pub fn bind(files: *const Files, caller: *const File, call: *Program.Target) !De
     const decls = &file.program.decls;
     const index = decls.getIndex(call.name) orelse return error.UnknownFunction;
     if (file != caller and !decls.values()[index].is_pub) return error.PrivateFunction;
-    _ = try file.program.function(call.name);
     call.name = decls.keys()[index];
     return .{ .file = file, .index = index };
 }

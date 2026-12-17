@@ -6,14 +6,9 @@ const Elf = std.elf.Elf64;
 const Io = std.Io;
 const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
-pub const Atom = struct {
-    name: []const u8,
-    code: []const u8,
-    call: ?struct { target: []const u8, offset: usize },
-    file: []const u8,
-    line: u32,
-};
+const Atom = @import("atom").Atom;
 
 const start = "\xe8\x00\x00\x00\x00" ++ // call entry
     "\x0f\xb6\xf8" ++ // movzbl %al, %edi
@@ -35,9 +30,7 @@ pub fn link(gpa: Allocator, atoms: []const Atom, entry: []const u8) ![]u8 {
     var end: usize = first;
     var strings: usize = names.len;
     for (atoms) |atom| {
-        if (atom.line == 0 or atom.code.len == 0 or atom.name.len == 0 or
-            std.mem.findScalar(u8, atom.name, 0) != null) return error.InvalidAtom;
-        if (atom.call) |call| if (atom.code.len < 4 or call.offset > atom.code.len - 4) return error.InvalidCall;
+        try atom.validate();
         if (atom.code.len > std.math.maxInt(i32) - end or
             atom.name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
         const slot = try offsets.getOrPut(gpa, atom.name);
@@ -108,7 +101,7 @@ pub fn link(gpa: Allocator, atoms: []const Atom, entry: []const u8) ![]u8 {
     for (atoms) |atom| {
         const at = w.end;
         try w.writeAll(atom.code);
-        if (atom.call) |call| {
+        for (atom.calls) |call| {
             const dest = offsets.get(call.target) orelse return error.MissingSymbol;
             const next: i32 = @intCast(at + call.offset + 4);
             std.mem.writeInt(i32, image[at + call.offset ..][0..4], dest - next, .little);
@@ -225,4 +218,22 @@ fn writeLines(w: *Writer, atoms: []const Atom, files: *const Files, header_size:
         try w.writeLeb128(atom.code.len);
     }
     try w.writeAll("\x00\x01\x01"); // end_sequence
+}
+
+test "forward and backward calls use the end of each displacement" {
+    const gpa = testing.allocator;
+    const caller = "\xe8\x00\x00\x00\x00\xe8\x00\x00\x00\x00\xc3";
+    const atoms = [_]Atom{
+        .{ .name = "before", .file = "a.zig", .line = 1, .code = "\x90\xc3", .calls = &.{} },
+        .{ .name = "main", .file = "a.zig", .line = 2, .code = caller, .calls = &.{
+            .{ .target = "after", .offset = 1 },
+            .{ .target = "before", .offset = 6 },
+        } },
+        .{ .name = "after", .file = "b.zig", .line = 3, .code = "\xc3", .calls = &.{} },
+    };
+    const image = try link(gpa, &atoms, "main");
+    defer gpa.free(image);
+    try testing.expect(std.mem.find(u8, image, "\x90\xc3\xe8\x06\x00\x00\x00\xe8\xf4\xff\xff\xff\xc3\xc3") != null);
+    try testing.expectError(error.MissingSymbol, link(gpa, atoms[0..2], "main"));
+    try testing.expectError(error.DuplicateSymbol, link(gpa, &.{ atoms[0], atoms[0] }, "before"));
 }

@@ -1,0 +1,106 @@
+//! One concrete x86_64 instruction at a time. Relative operands are signed
+//! byte displacements from the end of the instruction, not target addresses.
+
+const std = @import("std");
+const testing = std.testing;
+
+pub const Instruction = union(enum) {
+    push_rbp,
+    mov_rbp_rsp,
+    pop_rbp,
+    ret,
+    call_rel32: i32,
+    jnc_rel8: i8,
+    ud2,
+    mov_al: u8,
+    mov_ax: u16,
+    mov_eax: u32,
+    movzx_ax_al,
+    movzx_eax_al,
+    movzx_eax_ax,
+    add_al: u8,
+    add_ax: u16,
+    add_eax: u32,
+    sub_al: u8,
+    sub_ax: u16,
+    sub_eax: u32,
+};
+
+/// Writes exactly one instruction to the caller's buffer and returns its
+/// length. A short buffer stays unchanged. The call's last four bytes hold rel32.
+pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
+    return switch (inst) {
+        .push_rbp => put(out, "\x55"),
+        .mov_rbp_rsp => put(out, "\x48\x89\xe5"),
+        .pop_rbp => put(out, "\x5d"),
+        .ret => put(out, "\xc3"),
+        .call_rel32 => |d| immediate(out, "\xe8", d),
+        .jnc_rel8 => |d| immediate(out, "\x73", d),
+        .ud2 => put(out, "\x0f\x0b"),
+        .mov_al => |n| immediate(out, "\xb0", n),
+        .mov_ax => |n| immediate(out, "\x66\xb8", n),
+        .mov_eax => |n| immediate(out, "\xb8", n),
+        .movzx_ax_al => put(out, "\x66\x0f\xb6\xc0"),
+        .movzx_eax_al => put(out, "\x0f\xb6\xc0"),
+        .movzx_eax_ax => put(out, "\x0f\xb7\xc0"),
+        // Accumulator forms always take the full operand width, even for +1.
+        .add_al => |n| immediate(out, "\x04", n),
+        .add_ax => |n| immediate(out, "\x66\x05", n),
+        .add_eax => |n| immediate(out, "\x05", n),
+        .sub_al => |n| immediate(out, "\x2c", n),
+        .sub_ax => |n| immediate(out, "\x66\x2d", n),
+        .sub_eax => |n| immediate(out, "\x2d", n),
+    };
+}
+
+fn immediate(out: []u8, comptime opcode: []const u8, value: anytype) !usize {
+    const bytes = std.mem.toBytes(std.mem.nativeToLittle(@TypeOf(value), value));
+    return put(out, opcode ++ bytes);
+}
+
+fn put(out: []u8, bytes: []const u8) !usize {
+    if (out.len < bytes.len) return error.NoSpace;
+    @memcpy(out[0..bytes.len], bytes);
+    return bytes.len;
+}
+
+test "GNU as --64 encodings and exact buffer bounds" {
+    const cases = [_]struct { Instruction, []const u8 }{
+        .{ .push_rbp, "\x55" },
+        .{ .mov_rbp_rsp, "\x48\x89\xe5" },
+        .{ .{ .call_rel32 = 0 }, "\xe8\x00\x00\x00\x00" },
+        .{ .{ .add_al = 0xfe }, "\x04\xfe" },
+        .{ .{ .jnc_rel8 = 2 }, "\x73\x02" },
+        .{ .ud2, "\x0f\x0b" },
+        .{ .pop_rbp, "\x5d" },
+        .{ .ret, "\xc3" },
+        .{ .{ .mov_al = 0xa5 }, "\xb0\xa5" },
+        .{ .{ .mov_ax = 0x8123 }, "\x66\xb8\x23\x81" },
+        .{ .{ .mov_eax = 0xfedcba98 }, "\xb8\x98\xba\xdc\xfe" },
+        .{ .{ .add_ax = 0x8001 }, "\x66\x05\x01\x80" },
+        .{ .{ .add_eax = 0x89abcdef }, "\x05\xef\xcd\xab\x89" },
+        .{ .{ .sub_al = 0x81 }, "\x2c\x81" },
+        .{ .{ .sub_ax = 0x4321 }, "\x66\x2d\x21\x43" },
+        .{ .{ .sub_eax = 0x80000001 }, "\x2d\x01\x00\x00\x80" },
+        .{ .movzx_ax_al, "\x66\x0f\xb6\xc0" },
+        .{ .movzx_eax_al, "\x0f\xb6\xc0" },
+        .{ .movzx_eax_ax, "\x0f\xb7\xc0" },
+        // jnc .-126 / .+129 and call .-2147483643 / .+2147483652 / .-5
+        .{ .{ .jnc_rel8 = -128 }, "\x73\x80" },
+        .{ .{ .jnc_rel8 = 127 }, "\x73\x7f" },
+        .{ .{ .call_rel32 = -2147483648 }, "\xe8\x00\x00\x00\x80" },
+        .{ .{ .call_rel32 = 2147483647 }, "\xe8\xff\xff\xff\x7f" },
+        .{ .{ .call_rel32 = -10 }, "\xe8\xf6\xff\xff\xff" },
+    };
+    for (cases) |case| {
+        const inst, const expected = case;
+        var buf: [5]u8 = @splat(0xcc);
+        const before = buf;
+        for (0..expected.len) |size| {
+            try testing.expectError(error.NoSpace, encode(buf[0..size], inst));
+            try testing.expectEqualSlices(u8, &before, &buf);
+        }
+        const len = try encode(buf[0..expected.len], inst);
+        try testing.expectEqualSlices(u8, expected, buf[0..len]);
+    }
+}

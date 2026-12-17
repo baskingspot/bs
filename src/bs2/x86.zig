@@ -1,24 +1,44 @@
-const std = @import("std");
-const Io = std.Io;
+const ir = @import("ir");
+const x86 = @import("x86_64");
 
-pub const Input = union(enum) { literal: u8, call: ?u8 };
-pub const Code = struct { bytes: [17]u8, len: usize, rel32: ?usize };
+// Frame (4), call (5), arithmetic (5), overflow trap (4), movzx (3), return (2).
+pub const Code = struct {
+    bytes: [23]u8,
+    len: usize,
+    rel32: ?usize,
 
-pub fn emit(input: Input) Code {
+    fn put(code: *Code, inst: x86.Instruction) void {
+        code.len += x86.encode(code.bytes[code.len..], inst) catch unreachable;
+    }
+};
+
+pub fn emit(input: ir.Function) Code {
     var code: Code = .{ .bytes = @splat(0), .len = 0, .rel32 = null };
-    var out = Io.Writer.fixed(&code.bytes);
-    out.writeAll("\x55\x48\x89\xe5") catch unreachable; // push rbp; mov rbp,rsp
-    switch (input) {
-        .literal => |n| out.writeAll(&.{ 0xb0, n }) catch unreachable,
-        .call => |add| {
-            out.writeByte(0xe8) catch unreachable;
-            code.rel32 = out.end;
-            out.splatByteAll(0, 4) catch unreachable;
-            // add al,imm8; jnc ok; ud2. A Debug overflow cannot wrap.
-            if (add) |n| out.writeAll(&.{ 0x04, n, 0x73, 2, 0x0f, 0x0b }) catch unreachable;
+    code.put(.push_rbp);
+    code.put(.mov_rbp_rsp);
+    switch (input.body) {
+        .literal => |n| code.put(switch (input.result) {
+            .byte => .{ .mov_al = @intCast(n) },
+            .word => .{ .mov_ax = @intCast(n) },
+            .dword => .{ .mov_eax = n },
+        }),
+        .call => |call| {
+            code.put(.{ .call_rel32 = 0 });
+            code.rel32 = code.len - 4;
+            if (call.arithmetic) |a| {
+                code.put(switch (call.operand) {
+                    .byte => if (a.op == .add) .{ .add_al = @intCast(a.rhs) } else .{ .sub_al = @intCast(a.rhs) },
+                    .word => if (a.op == .add) .{ .add_ax = @intCast(a.rhs) } else .{ .sub_ax = @intCast(a.rhs) },
+                    .dword => if (a.op == .add) .{ .add_eax = a.rhs } else .{ .sub_eax = a.rhs },
+                });
+                // Carry means unsigned overflow on add and borrow on sub.
+                code.put(.{ .jnc_rel8 = 2 });
+                code.put(.ud2);
+            }
+            if (call.operand != input.result) code.put(if (call.operand == .byte) .movzx_eax_al else .movzx_eax_ax);
         },
     }
-    out.writeAll("\x5d\xc3") catch unreachable;
-    code.len = out.end;
+    code.put(.pop_rbp);
+    code.put(.ret);
     return code;
 }

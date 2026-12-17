@@ -4,6 +4,36 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 **A build answers a question about one immutable revision.** Given the same inputs and requested roots, a fresh session, an edited session and a session with a different legal work order must give the same answer. History may change how much work we do. It must never decide which program we compile.
 
+## A module is the unit of parallel development
+
+`build.zig` defines the import graph. Each leaf below `src/bs2/` owns its `root.zig`, private implementation and tests. The parent directories group related work. Give a new leaf only the imports its production interface needs. Consumers construct inputs using the public API; they cannot reach into a sibling's implementation. `Session.zig` composes the executable slice while we replace its internals. Keep the reference compiler separate.
+
+Run `zig build test-elf` to change relocation handling without compiling the frontend. `zig build test-bs2` runs every leaf and the composition tests, and `test-unit` includes that suite. Tests and their tools use Debug. A focused check should need no installed bs, project directory, worker pool or external toolchain beyond the build compiler. Keep a few real OS checks at the boundary where bytes become a running program.
+
+| Area | Independently testable leaves, in dependency order | Contract between owners |
+| --- | --- | --- |
+| Common | `source`, `target`, then `diagnostic`, `request` | Immutable bytes, file spans, target facts and options. The host supplies observations. |
+| Compiler | `frontend`, `types`, `comptime`, `sema`, `ir`, `ssa`, `optimize` | Sema resolves names and language effects. Lowering consumes sealed IR without borrowing semantic state. Compare optimizations with independent interpretation. |
+| Code generation | `x86_64`, `aarch64`, `abi`, `mir`, `regalloc`, `asm` | Encoders accept concrete instructions. Allocation sees registers, constraints and flow; selection owns instruction semantics. |
+| Link | `atom`, `archive`, `resolve`, `elf`, `macho`, `dwarf` | Producers lend bytes and ordered relocations. Resolution selects definitions. Image writers assign addresses and patch output only. |
+| Session | `scheduler`, `revision`, `cache`, `compilation` | The scheduler owns ticket validity, the revision owns facts, and compilation decides what to demand. Persistence can be discarded. |
+| Driver | `cli`, `toolchain`, `host`, `main` | Parse commands and plan discovery in memory. Only the host performs external operations. |
+| Build | `protocol`, `package`, `runner` | A byte stream produces commands; project configuration and commands produce ordinary compilation requests. |
+| Interop | `translate_c`, `cc`, `runtime` | Plan external work and account for headers and tool versions. Use upstream translation and Clang. Return generated sources, objects and helper demands. |
+| Tooling | `test_runner`, `lint`, `doc` | Test roots use the normal pipeline. Tools consume shared syntax, source spans and semantic facts. |
+
+This is an ownership map, not a list of implemented modules. Add a module with its first useful operation and a check that can distinguish a broken implementation. Don't create placeholder packages. If a dependency would form a cycle, pass a smaller fact or move the coordination to the caller.
+
+## Integration follows working programs
+
+1. Keep the executable proof green while extracting independent modules. Change an imported function's signature, compare clean and retained images, and check that a body-only edit still reuses the caller. Test arithmetic at the operand width before widening the return.
+2. Add parameters, multiple calls, locals and branches. Run the same program through `build-exe` and `run`; verify failure never publishes stale output. Separate CLI decisions from the host adapter.
+3. Grow types, comptime memory and control flow through aggregates, pointers, loops, error unions and generics. Add `test` with filtering, failure and exit reporting. Measure upstream behavior and std coverage by feature.
+4. Exercise the build protocol, package resolution, C translation and object ingestion together on real `build.zig` projects. Add persistence only after measuring its value against in-memory reuse.
+5. Verify AArch64 Linux and macOS executable behavior, ABI and debug information on their targets. Restore the previous Zig release and compare both languages before replacing the reference compiler.
+
+These are composition gates. Encoders, archive readers and protocol decoding can proceed before the compiler can use them. A module test never substitutes for the first test of its connection to a consumer.
+
 ## Start with the observable contract
 
 A request names the root module, requested product (executable or tests), language, target, module configuration and Debug options. The revision supplies the input bytes, logical paths, import mappings and other observations, including absence. A request for tests changes the roots and runner, not the compiler pipeline.

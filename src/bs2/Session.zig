@@ -5,23 +5,29 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-const elf = @import("elf.zig");
+const Atom = @import("atom").Atom;
+const Rel32 = @import("atom").Rel32;
+const elf = @import("elf");
+const ir = @import("ir");
+const scheduler = @import("scheduler");
+
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 const x86 = @import("x86.zig");
 
 const Session = @This();
+const Scheduler = scheduler.Scheduler(ir.Function, x86.Code);
 const Allocator = std.mem.Allocator;
 pub const Source = Files.Source;
 
 gpa: Allocator,
-generation: u64,
+jobs: Scheduler,
 committed: ?Snapshot,
 state: union(enum) { idle, relink, building: Snapshot },
 diagnostic: ?Program.Diagnostic,
 
 pub fn init(gpa: Allocator) Session {
-    return .{ .gpa = gpa, .generation = 0, .committed = null, .state = .idle, .diagnostic = null };
+    return .{ .gpa = gpa, .jobs = .empty, .committed = null, .state = .idle, .diagnostic = null };
 }
 
 const Unit = struct {
@@ -30,9 +36,9 @@ const Unit = struct {
     reads: []const Program.Read,
     line: u32,
     decl_line: u32,
-    call: ?Program.Target,
-    symbol: ?[]const u8,
-    state: union(enum) { ready: x86.Input, issued, done: x86.Code },
+    call: ?struct { target: Program.Target, width: ir.Width },
+    relocation: ?Rel32,
+    state: Scheduler.State,
 
     fn valid(u: Unit, p: *const Program, source: []const u8) bool {
         if (!std.mem.eql(u8, u.source, source)) return false;
@@ -46,7 +52,6 @@ const Snapshot = struct {
     files: Files = .empty,
     units: std.array_hash_map.String(Unit) = .empty,
     entry: []const u8,
-    cursor: usize = 0,
     reused: usize = 0,
 
     fn release(s: *const Snapshot, keep: *const Files) void {
@@ -75,8 +80,29 @@ const Snapshot = struct {
             const decl = p.decls.values()[work.index];
             const source = p.tree.getNodeSource(decl.src_node);
             const old = if (session.committed) |prev| prev.units.get(key) else null;
+            var reuse = old != null and std.mem.eql(u8, old.?.file, work.file.path) and old.?.valid(p, source);
+            var analysis: Program.Analysis = undefined;
+            var target: ?Program.Target = null;
+            if (reuse) {
+                if (old.?.call) |call| target = call.target;
+            } else {
+                analysis = try p.analyze(scratch, name);
+                if (analysis.expr == .call) target = analysis.expr.call.target;
+            }
+            var operand: ?ir.Width = null;
+            var relocation: ?Rel32 = null;
+            if (target) |*call| {
+                const callee = try s.files.bind(work.file, call);
+                operand = (try callee.file.program.function(call.name)).result;
+                if (reuse and old.?.call.?.width != operand.?) {
+                    analysis = try p.analyze(scratch, name);
+                    reuse = false;
+                }
+                relocation = .{ .target = callee.symbol(), .offset = if (reuse) old.?.relocation.?.offset else undefined };
+                try queue.put(scratch, callee.symbol(), callee);
+            }
             var unit: Unit = undefined;
-            if (old != null and std.mem.eql(u8, old.?.file, work.file.path) and old.?.valid(p, source)) {
+            if (reuse) {
                 unit = old.?;
                 unit.source = source;
                 unit.file = work.file.path;
@@ -85,8 +111,16 @@ const Snapshot = struct {
                 unit.decl_line = decl.src_line;
                 s.reused += 1;
             } else {
-                const analysis = p.analyze(scratch, name, &session.diagnostic) catch |err| {
-                    if (session.diagnostic) |*d| d.file = try session.gpa.dupe(u8, work.file.path);
+                const input = analysis.lower(operand) catch |err| {
+                    session.diagnostic = .{
+                        .file = try session.gpa.dupe(u8, work.file.path),
+                        .line = analysis.line,
+                        .column = analysis.column,
+                        .value = switch (analysis.expr) {
+                            .literal => |n| n,
+                            .call => |c| if (err == error.NarrowingReturn) @backingInt(operand.?) else c.arithmetic.?.rhs,
+                        },
+                    };
                     return err;
                 };
                 unit = .{
@@ -95,12 +129,9 @@ const Snapshot = struct {
                     .line = analysis.line,
                     .decl_line = decl.src_line,
                     .reads = analysis.reads.items,
-                    .call = if (analysis.expr == .call) analysis.expr.call.target else null,
-                    .symbol = null,
-                    .state = .{ .ready = switch (analysis.expr) {
-                        .literal => |n| .{ .literal = n },
-                        .call => |call| .{ .call = call.add },
-                    } },
+                    .call = null,
+                    .relocation = null,
+                    .state = .{ .ready = input },
                 };
             }
             const reads = try a.dupe(Program.Read, unit.reads);
@@ -109,21 +140,18 @@ const Snapshot = struct {
                 read.name = try a.dupe(u8, read.name);
             }
             unit.reads = reads;
-            if (unit.call) |*call| {
-                const callee = try s.files.bind(work.file, call);
-                unit.symbol = callee.symbol();
-                try queue.put(scratch, callee.symbol(), callee);
-            }
+            unit.call = if (target) |t| .{ .target = t, .width = operand.? } else null;
+            unit.relocation = relocation;
             try s.units.put(a, key, unit);
         }
     }
 };
 
-const Ticket = struct { generation: u64, index: usize };
+const Ticket = scheduler.Ticket;
 pub const Completion = struct { ticket: Ticket, code: x86.Code };
 pub const Job = struct {
     ticket: Ticket,
-    input: x86.Input,
+    input: ir.Function,
 
     pub fn run(job: Job) Completion {
         return .{ .ticket = job.ticket, .code = x86.emit(job.input) };
@@ -143,7 +171,6 @@ pub fn begin(s: *Session, source: [:0]const u8, entry: []const u8) !void {
 
 pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void {
     if (s.state != .idle) return error.Busy;
-    s.generation = std.math.add(u64, s.generation, 1) catch return error.GenerationExhausted;
     if (s.diagnostic) |d| s.gpa.free(d.file);
     s.diagnostic = null;
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
@@ -166,36 +193,26 @@ pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void
     attempt.entry = try attempt.arena.allocator().dupe(u8, entry);
     try attempt.files.discover(s.gpa, attempt.arena.allocator(), scratch.allocator(), inputs, if (s.committed) |*prev| &prev.files else &.empty);
     try attempt.prepare(s, scratch.allocator());
+    try s.jobs.begin();
 }
 
 pub fn cancel(s: *Session) void {
+    s.jobs.cancel();
     if (s.state == .building) s.state.building.release(if (s.committed) |*prev| &prev.files else &.empty);
     s.state = .idle;
 }
 
 pub fn next(s: *Session) ?Job {
     if (s.state != .building) return null;
-    const attempt = &s.state.building;
-    while (attempt.cursor < attempt.units.count()) {
-        const i = attempt.cursor;
-        attempt.cursor += 1;
-        const u = &attempt.units.values()[i];
-        if (u.state != .ready) continue;
-        const input = u.state.ready;
-        u.state = .issued;
-        return .{ .ticket = .{ .generation = s.generation, .index = i }, .input = input };
-    }
-    return null;
+    const job = s.jobs.next(s.state.building.units.values()) orelse return null;
+    return .{ .ticket = job.ticket, .input = job.input };
 }
 
 pub fn accept(s: *Session, result: Completion) bool {
     if (s.state != .building) return false;
-    const attempt = &s.state.building;
-    const t = result.ticket;
-    if (t.generation != s.generation or t.index >= attempt.units.count()) return false;
-    const u = &attempt.units.values()[t.index];
-    if (u.state != .issued) return false;
-    u.state = .{ .done = result.code };
+    const units = s.state.building.units.values();
+    if (!s.jobs.accept(units, result.ticket, result.code)) return false;
+    if (units[result.ticket.index].relocation) |*r| r.offset = result.code.rel32.?;
     return true;
 }
 
@@ -206,16 +223,16 @@ pub fn finish(s: *Session) ![]u8 {
         .relink => &s.committed.?,
         .building => |*a| a,
     };
-    for (attempt.units.values()) |u| if (u.state != .done) return error.Pending;
+    if (s.state == .building) try s.jobs.finish(attempt.units.values());
     errdefer s.cancel();
-    const atoms = try s.gpa.alloc(elf.Atom, attempt.units.count());
+    const atoms = try s.gpa.alloc(Atom, attempt.units.count());
     defer s.gpa.free(atoms);
     for (atoms, attempt.units.keys(), attempt.units.values()) |*atom, name, *u| {
         const code = &u.state.done;
         atom.* = .{
             .name = name,
             .file = u.file,
-            .call = if (u.symbol) |target| .{ .target = target, .offset = code.rel32.? } else null,
+            .calls = if (u.relocation) |*r| r[0..1] else &.{},
             .line = u.line,
             .code = code.bytes[0..code.len],
         };
