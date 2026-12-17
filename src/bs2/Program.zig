@@ -332,13 +332,26 @@ pub const Result = union(enum) {
 };
 
 pub const Signature = struct {
-    parameters: [ir.max_arguments]Parameter,
+    // Each cached call retains its signature. Separate the pointer column
+    // so a scalar or slice tag doesn't cost a word of padding per slot.
+    records: [ir.max_arguments]?*const Record = undefined,
+    scalars: [ir.max_arguments]Scalar = undefined,
+    slices: [ir.max_arguments]bool = undefined,
     count: u8,
     result: Result,
 
+    pub fn parameter(sig: *const Signature, index: usize) Parameter {
+        return .{
+            .elem = if (sig.records[index]) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
+            .slice = sig.slices[index],
+        };
+    }
+
     pub fn eql(a: *const Signature, b: *const Signature) bool {
         if (a.count != b.count or !std.meta.eql(a.result, b.result)) return false;
-        for (a.parameters[0..a.count], b.parameters[0..b.count]) |x, y| {
+        for (0..a.count) |index| {
+            const x = a.parameter(index);
+            const y = b.parameter(index);
             if (x.slice != y.slice or !x.elem.same(y.elem)) return false;
         }
         return true;
@@ -379,7 +392,7 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
         .u0_type => if (decl.linkage == .normal) .{ .scalar = .{ .integer = zero_bit } } else return error.UnsupportedSignature,
         else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
     };
-    var sig: Signature = .{ .parameters = undefined, .count = @intCast(info.total_params_len), .result = result_type };
+    var sig: Signature = .{ .count = @intCast(info.total_params_len), .result = result_type };
     if (external and !sig.result.scalar.supportsExtern()) return error.UnsupportedSignature;
     var slots = info.total_params_len;
     for (params, 0..) |param, index| {
@@ -402,7 +415,9 @@ pub fn function(p: *const Program, name: []const u8) !struct { signature: Signat
         // Record addresses and pointer/length pairs are private to bs2.
         if (decl.linkage != .normal and (slice or elem == .record)) return error.UnsupportedSignature;
         if (external and !elem.scalar.supportsExtern()) return error.UnsupportedSignature;
-        sig.parameters[index] = .{ .elem = elem, .slice = slice };
+        sig.slices[index] = slice;
+        sig.records[index] = if (elem == .record) elem.record else null;
+        if (elem == .scalar) sig.scalars[index] = elem.scalar;
     }
     return .{ .body = info.body, .params = params, .signature = sig };
 }

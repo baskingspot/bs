@@ -1,8 +1,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
 
 const ir = @import("ir");
 const x86 = @import("x86_64");
+
+const register_args = 6;
 
 pub const Code = struct {
     bytes: []const u8,
@@ -39,6 +42,7 @@ const Frame = struct {
 
     fn plan(f: *Frame, input: ir.Function) !void {
         @memset(f.slots, 0);
+        var outgoing: u32 = 0;
         var start: usize = 0;
         for (input.blocks) |block| {
             // Only trust RAX within a block. A use in a successor will
@@ -46,7 +50,12 @@ const Frame = struct {
             f.rax = null;
             for (f.values[start..block.end], start..) |v, i| {
                 switch (v.kind) {
-                    .constant, .parameter => continue,
+                    .constant => continue,
+                    .parameter => |index| {
+                        // Stack arguments already have stable homes above saved RBP and RIP.
+                        if (index >= register_args) f.slots[i] = 16 + 8 * @as(i32, index - register_args);
+                        continue;
+                    },
                     .merge => {}, // Both predecessors supply RAX.
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
@@ -80,6 +89,7 @@ const Frame = struct {
                         try f.reserve(b.len);
                     },
                     .call => |args| {
+                        outgoing = @max(outgoing, args.len -| register_args);
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.relocations += 1;
                         f.args_intact = false;
@@ -122,6 +132,9 @@ const Frame = struct {
                 },
             }
         }
+        // All calls share the bottom of the frame. Padding goes above the arguments.
+        f.size += outgoing * 8;
+        if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
         f.size = std.mem.alignForward(u32, f.size, 16);
     }
 };
@@ -436,7 +449,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         try e.put(.{ .sub_rsp = e.frame.size });
         // Save incoming arguments before any register shuffles or arithmetic.
         for (input.values, e.frame.slots, 0..) |v, slot, i| {
-            if (slot == 0 or (v.kind != .parameter and v.kind != .constant)) continue;
+            if (slot >= 0 or (v.kind != .parameter and v.kind != .constant)) continue;
             try e.materialize(v);
             try e.store(i);
         }
@@ -498,7 +511,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.ud2);
                 },
                 .call => |args| {
-                    for (input.arguments[args.start..][0..args.len], 0..) |ref, arg| {
+                    const operands = input.arguments[args.start..][0..args.len];
+                    const split = @min(args.len, register_args);
+                    for (operands[0..split], 0..) |ref, arg| {
                         const reg: u8 = @intCast(arg);
                         const value = input.values[ref];
                         const displacement = e.frame.slots[ref];
@@ -521,6 +536,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                 .qword => try e.put(.{ .load_arg64_rbp = .{ .index = reg, .displacement = displacement } }),
                             },
                         }
+                    }
+                    for (operands[split..], 0..) |ref, arg| {
+                        try e.load(ref);
+                        const offset: i32 = @intCast(e.frame.size - arg * 8);
+                        try e.put(.{ .store_rax_rbp = -offset });
                     }
                     try e.put(.{ .call_rel32 = 0 });
                     rel32[relocation] = e.bytes.items.len - 4;
@@ -606,8 +626,49 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     return .{ .bytes = e.bytes.items, .rel32 = rel32 };
 }
 
+test "Debug Zig calls through a SysV wrapper into Debug Zig with three stack arguments" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const high = 0xfedc_ba98_7654_3210;
+    const Callee = struct {
+        fn check(a: u8, b: u16, c: u64, d: u64, e: u64, f: u32, g: u16, h: u8, i: u64) callconv(.c) u64 {
+            if (a != 209 or b != 50000 or c != high or d != 6 or e != 5 or f != 0x80000004 or g != 300 or h != 202) return 0;
+            return i;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const widths = [_]ir.Width{ .qword, .byte, .word, .dword, .qword, .qword, .qword, .word, .byte };
+    var values: [10]ir.Value = undefined;
+    for (widths, 0..) |width, i| values[i] = .{ .width = width, .kind = .{ .parameter = @intCast(i) } };
+    values[9] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 9 } } };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{ 8, 7, 6, 5, 4, 3, 2, 1, 0 },
+        .blocks = &.{.{ .end = 10, .exit = .{ .ret = 9 } }},
+        .result = .qword,
+    };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    // The Zig function can be outside rel32 range. Check the caller's RSP
+    // before jumping to it without disturbing the argument registers or stack.
+    const stub = "\x48\x8d\x44\x24\x08\xa8\x0f" ++ // lea 8(%rsp), %rax; test $15, %al
+        "\x74\x03\x31\xc0\xc3" ++ // jz aligned; xor %eax, %eax; ret
+        "\xff\x25\x00\x00\x00\x00"; // aligned: jmp *0(%rip)
+    const end = code.bytes.len;
+    const page = try std.posix.mmap(null, end + stub.len + 8, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page[0..end], code.bytes);
+    @memcpy(page[end..][0..stub.len], stub);
+    std.mem.writeInt(u64, page[end + stub.len ..][0..8], @intFromPtr(&Callee.check), .little);
+    const at = code.rel32[0];
+    std.mem.writeInt(i32, page[at..][0..4], @intCast(end - at - 4), .little);
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn (u64, u8, u16, u32, u64, u64, u64, u16, u8) callconv(.c) u64 = @ptrCast(page.ptr);
+    try testing.expectEqual(high - 1, run(high - 1, 202, 300, 0x80000004, 5, 6, high, 50000, 209));
+}
+
 test "native scalar copies keep both stack objects and loaded values live across loop calls" {
-    const builtin = @import("builtin");
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     const testing = std.testing;
     const left: u64 = 0xfedc_ba98_7654_3210;

@@ -143,7 +143,7 @@ test "an invalid scalar edit cannot replace committed data and empty arrays rema
     try testing.expectError(error.IndexOutOfBounds, s.compile("const xs = [_]u8{}; export fn main() u8 { return xs[0]; }", "main"));
 }
 
-test "internal aggregate parameters use register slots without exporting a private ABI" {
+test "internal aggregate parameters use scalar slots without exporting a private ABI" {
     var s = Session.init(gpa);
     defer s.deinit();
     const shape = "const Pair = struct { a: u32, b: u16 };";
@@ -154,7 +154,31 @@ test "internal aggregate parameters use register slots without exporting a priva
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 0 });
     const four = "fn n(a: []const u8, b: []const u8, c: []const u8, d: u8) usize { return a.len + b.len + c.len + d; }";
-    try testing.expectError(error.UnsupportedSignature, s.compile(four ++ "export fn main() usize { " ++ empty ++ " return n(&a, &a, &a, 1); }", "main"));
+    const stack = try s.compile(four ++ "export fn main() usize { " ++ empty ++ " return n(&a, &a, &a, 1); }", "main");
+    defer gpa.free(stack);
+    if (native) try execute(stack, .{ .exited = 1 });
+}
+
+test "a constant slice splits across R9 and the stack before mixed signed and unsigned arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const data = [_]u8{99, 17, 42};
+        \\fn check(a:i8,b:u8,c:u16,d:i32,e:u64,xs:[]const u8,f:i8,g:u8,h:i16,i:u16,j:i32,k:u32,l:i64,m:u64,n:i8) u8 {
+        \\    if (a != -7 or b != 210 or c != 500 or d != -40000 or e != 5) unreachable;
+        \\    if (xs.len != 2 or xs[0] != 17) unreachable;
+        \\    if (f != -128 or g != 255 or h != -300 or i != 60000) unreachable;
+        \\    if (j != -70000 or k != 4000000000 or l != -5000000000 or m != 6000000000) unreachable;
+        \\    const sum: i64 = n;
+        \\    if (sum + f != -131) unreachable;
+        \\    return xs[1];
+        \\}
+        \\export fn main() u8 {
+        \\    return check(-7,210,500,-40000,5,data[1..],-128,255,-300,60000,-70000,4000000000,-5000000000,6000000000,-3);
+        \\}
+    , "main");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
 }
 
 test "extern prototypes bind calls without demanding a body" {
@@ -177,7 +201,7 @@ test "extern declarations enforce the supported C signature before linking" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "export fn main() u8 { return f(); }";
-    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i32", "(bool) u8", "() bool", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
+    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i32", "(bool) u8", "() bool", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
         try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f" ++ sig ++ ";" ++ caller, "main"));
     }
     try testing.expectError(error.ArgumentCount, s.begin("extern fn f(u32) u8;" ++ caller, "main"));
@@ -1104,6 +1128,22 @@ test "an imported parameter edit rechecks the argument even with the same result
     defer gpa.free(clean);
     try testing.expectEqualSlices(u8, clean, recovered);
     if (native) try execute(recovered, .{ .exited = 37 });
+}
+
+test "nested calls preserve earlier stack operands and reuse the outgoing area" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn sum(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64) u64 { return a+b+c+d+e+f+g; }
+        \\fn mix(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64) u64 {
+        \\    return sum(h,f,e,d,c,b,a) - g;
+        \\}
+        \\export fn main() u64 {
+        \\    return mix(1,2,3,4,5,6,sum(1,2,3,4,5,6,7),sum(6,5,4,3,2,1,28));
+        \\}
+    , "main");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
 }
 
 test "six arguments survive nested calls, register reversal and a late signature edit" {

@@ -120,7 +120,8 @@ pub const Op = enum {
     }
 };
 pub const Ref = u32;
-pub const max_arguments = 6;
+/// Scalar slots after lowering (a private slice consumes two).
+pub const max_arguments = 16;
 pub const max_loop_values = 16;
 
 /// A definition's index in Function.values is its Ref. All uses point back.
@@ -1434,12 +1435,31 @@ test "six mixed-width parameters replay in operand order at a nonzero offset" {
         values[6].kind.call.start = start;
         try testing.expectError(error.InvalidRef, f.validate());
     }
-    values[6].kind.call = .{ .start = 0, .len = 7 };
-    try testing.expectError(error.InvalidRef, f.validate());
-    values[6].kind = .{ .parameter = 6 };
-    try testing.expectError(error.InvalidRef, f.validate());
     values[6].kind = .{ .constant = 0 };
     values[4].kind = .{ .constant = 0 };
+    try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "stack arguments replay through the last scalar slot and reject one more" {
+    var values: [max_arguments + 1]Value = undefined;
+    var arguments: [max_arguments + 1]Ref = undefined;
+    var inputs: [max_arguments]u64 = undefined;
+    var expected: [max_arguments]u64 = undefined;
+    for (&inputs, 0..) |*input, i| {
+        values[i] = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
+        input.* = 0x100000000 + i;
+        arguments[i] = @intCast(max_arguments - 1 - i);
+        expected[max_arguments - 1 - i] = input.*;
+    }
+    arguments[max_arguments] = 0;
+    const last = &values[max_arguments];
+    last.* = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = max_arguments } } };
+    const f: Function = .{ .values = &values, .arguments = &arguments, .blocks = &.{returns(values.len, max_arguments)}, .result = .qword };
+    var scratch: [values.len]u64 = undefined;
+    try testing.expectEqual(42, try f.execute(&inputs, &.{.{ .arguments = &expected, .result = 42 }}, &scratch, 1));
+    last.kind.call.len += 1;
+    try testing.expectError(error.InvalidRef, f.validate());
+    last.kind = .{ .parameter = max_arguments };
     try testing.expectError(error.InvalidRef, f.validate());
 }
 

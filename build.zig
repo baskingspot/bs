@@ -209,8 +209,24 @@ pub fn build(b: *std.Build) void {
         bs2_step.dependOn(&smoke.step);
         const c_smoke = b.addRunArtifact(driver_exe);
         c_smoke.addArg("run");
-        c_smoke.addFileArg(inputs.add("caller.zig", "extern fn leaf() u8; export fn main() u8 { return leaf(); }"));
-        c_smoke.addFileArg(inputs.add("leaf.c", "unsigned char leaf(void) { volatile int x = 41; return x + 1; }"));
+        c_smoke.addFileArg(inputs.add("caller.zig",
+            \\extern fn leaf(u8,u16,u32,u64,u8,u16,u32,u64,u8,u16,u32,u64,u8,u16,u32,u64) u8;
+            \\export fn main() u8 {
+            \\    return leaf(1,2,3,4,5,6,4000000000,5000000000,209,50000,11,12,13,14,15,6000000000);
+            \\}
+        ));
+        c_smoke.addFileArg(inputs.add("leaf.c",
+            \\#include <stdint.h>
+            \\uint8_t leaf(uint8_t a, uint16_t b, uint32_t c, uint64_t d,
+            \\             uint8_t e, uint16_t f, uint32_t g, uint64_t h,
+            \\             uint8_t i, uint16_t j, uint32_t k, uint64_t l,
+            \\             uint8_t m, uint16_t n, uint32_t o, uint64_t p) {
+            \\    if (a != 1 || b != 2 || c != 3 || d != 4 || e != 5 || f != 6) return 1;
+            \\    if (g != 4000000000U || h != 5000000000ULL || i != 209 || j != 50000) return 2;
+            \\    if (k != 11 || l != 12 || m != 13 || n != 14 || o != 15 || p != 6000000000ULL) return 3;
+            \\    return 42;
+            \\}
+        ));
         c_smoke.expectExitCode(42);
         cc_step.dependOn(&c_smoke.step);
         _ = inputs.add("leaf.h", "extern int NAME(long);\n");

@@ -127,7 +127,7 @@ pub fn analyze(s: *Sema, name: []const u8) !ir.Function {
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
     for (info.params, 0..) |param, index| {
-        const ty = info.signature.parameters[index];
+        const ty = info.signature.parameter(index);
         try s.observeElement(ty.elem);
         const local: Local = if (ty.slice) .{ .sequence = .{
             .elem = ty.elem,
@@ -930,12 +930,12 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
     var inputs: [ir.max_arguments]ir.Ref = undefined;
     var slots: u8 = skip;
     if (receiver) |obj| {
-        const first = sig.parameters[0];
+        const first = sig.parameter(0);
         if (first.slice or first.elem != .record or first.elem.record != obj.ty) return error.TypeMismatch;
         inputs[0] = obj.ptr;
     }
     for (args, skip..) |arg, index| {
-        const ty = sig.parameters[index];
+        const ty = sig.parameter(index);
         if (ty.slice) {
             const seq = try s.sliceArgument(arg, depth + 1);
             if (!std.meta.eql(seq.elem, ty.elem)) return error.TypeMismatch;
