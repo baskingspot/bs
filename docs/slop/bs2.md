@@ -1,0 +1,135 @@
+# bs2: a compiler over revisions
+
+Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the first executable slice. The existing compiler remains the reference.
+
+**A build answers a question about one immutable revision.** Given the same inputs and requested roots, a fresh session, an edited session and a session with a different legal work order must give the same answer. History may change how much work we do. It must never decide which program we compile.
+
+## Start with the observable contract
+
+A request names the root module, requested product (executable or tests), language, target, module configuration and Debug options. The revision supplies the input bytes, logical paths, import mappings and other observations, including absence. A request for tests changes the roots and runner, not the compiler pipeline.
+
+- Success returns an image and its debug information. For fixed paths, options and toolchain, require byte equality across bs2 schedules and histories. Against upstream Zig, compare behavior, safety, ABI and source locations, not identical instruction choices.
+- Invalid source returns current diagnostics, no executable. Preserve semantic order where Zig specifies it. Derive other ordering from source and stable identities, never worker completion order.
+- Cancellation, exhaustion and infrastructure failure return distinct failures. Never report an older image as the result of a failed build. No partial build becomes a reuse baseline.
+- Observe work separately: record which units ran, which results were reused and which atoms changed. A compiler that always rebuilds can produce the right bytes and still fail the reuse contract.
+
+The first build is an edit from an empty snapshot. A command-line invocation can discard the session. An editor or test can retain it. Persistence is optional and comes later; no speed claim for incremental builds across processes follows from an in-memory session.
+
+## A result records three different relationships
+
+The smallest useful reusable unit is a separately answerable question, not an instruction or necessarily an entire declaration. Begin with declarations, function signatures and runtime bodies. Add layout, field defaults, inferred error sets and generic instances when actual programs require them. A file's syntax and import summary are separate inputs to these questions.
+
+| Relationship | Meaning | Example |
+| --- | --- | --- |
+| Read | A fact that justified the answer. A changed fact can invalidate it. | A call reads a signature. `@hasDecl` reads presence of one name, including a negative result. |
+| Demand | Work required if this result is reachable now. | A non-inlined runtime call requires a callee body even if the signature did not change. |
+| Contribution | An observable part of the build owned by this result. | A symbol, diagnostic, export, test, runtime helper request or debug record. |
+
+These are logical distinctions. Store typed slices with each result, not three copies of a graph. A relationship can play more than one role. For example, inlining both reads a body and can change the need for an out-of-line copy. Keep semantic demand distinct from linker liveness: eliminating machine code must not hide a required semantic error.
+
+This separation is the main design decision. **Valid does not mean reachable. Reachable does not mean changed.** Reusing a result must replay its demands and contributions, not just return its value. Recomputing a result replaces its old relationships, even if its value compares equal. Otherwise a later edit can consult a stale dependency.
+
+## One owner advances the revision
+
+`Session` owns the last successful snapshot and at most one mutable attempt. Use direct Zig calls for local evaluation. Only work that crosses an ownership or I/O boundary needs an explicit request and completion. Do not turn each expression, intern lookup or dependency into an event.
+
+1. **Begin.** Pin the input revision and configuration. Give the attempt a fresh generation. Start with an empty reached set, a work queue and a sparse overlay on the last successful snapshot.
+2. **Discover.** Parse and lower the root with the vendored frontend. Resolve imports in language order, retaining required syntax or missing-file diagnostics even for semantically unused declarations. Discover exports, root comptime work and requested tests. A speculative input is not itself a root.
+3. **Demand and validate.** For each required question, compare its own inputs and validate its previously observed facts in order. On the first changed fact, stop following old reads and evaluate the current question. Never publish diagnostics or demands merely because validation visited an old producer. If validation would force a stale branch, encounters an ambiguous identity or cannot establish a dependency, evaluate afresh.
+4. **Evaluate.** The semantic evaluator reads through a recording context. It returns a typed result, its observations, demands and contributions. Compare each exposed fact with its prior value. An unchanged signature can leave callers valid even when the body changed. Replay the accepted result's demands exactly once per question in this attempt.
+5. **Lower.** Pass sealed typed IR and the facts it needs to a backend. Its output is symbolic atoms, debug records and any newly required helpers. Feed new demands back through the same queue. Keep ordered language effects on the owner. Never finalize while runnable work, pending completions or unresolved required questions remain.
+6. **Finish.** Resolve global contributions such as exports and names in canonical order. If a final name contradicts a provisional read, discard the attempt and start a new generation with the resolved names pinned. Never union the two attempts' demands. Detect repeated conflicting resolutions and report an internal failure rather than retrying forever. With no errors, plan layout and fill the output buffer. Commit by swapping the completed snapshot. On error, return owned diagnostics and discard tentative results.
+
+Initially walk the reached results each revision. Use a per-attempt visited table, not a full scan of historical units. This costs a traversal even for a small edit. Measure it before adding reverse edges, retained reach counts or a no-change shortcut. A no-change shortcut must account for previously missing inputs too. The old compiler's lazy replay is a performance baseline, not a second execution mode to reproduce.
+
+### The session coordinates work without owning the algorithms
+
+The first public operation is `compile(request, sources)` on a session. Inside, a small state machine coordinates the frontend, evaluator and code generator. Each domain also runs directly with ordinary data. The synchronous driver runs each issued batch before asking for more. The simulator holds the same jobs and returns completions in a chosen order.
+
+| State | Input | Decision |
+| --- | --- | --- |
+| Idle | Begin | Pin inputs, create attempt, queue roots. |
+| Active | Advance | Do local work, issue a bounded batch, or wait if only outstanding jobs can make progress. |
+| Active | Current completion | Consume its ticket, accept its result and enqueue newly required work. |
+| Active | No work or tickets | Resolve outstanding semantic cycles, then finalize or restart with corrected facts. Never treat blocked questions as success. |
+| Active | Cancellation or fatal failure | Stop issuing, disallow commit and drain borrowed work. |
+| Draining | Last borrow released | Discard attempt, return failure and become idle. If there are no borrows this happens immediately. |
+| Any | Unknown, stale or consumed ticket | Reject it without changing the active build. The submitter retains ownership of rejected data. |
+
+Finalization returns the outcome and leaves the session idle. Semantic errors are data until diagnosis finishes; a worker discovering an error first must not win a race to determine the diagnostic set.
+
+### Cycles and comptime need language rules
+
+Deduplicate runtime demand by key. Mutually recursive functions can each use the other's signature without recursively requesting its body value. A pointer to a named type can use its identity before its layout is known. A by-value layout requesting itself needs a diagnostic. Detect a recursive read on the active evaluation stack and let the semantic question decide what is legal. A validation cycle alone is not proof of a program error.
+
+Keep comptime execution inside semantic evaluation initially. A comptime call reads the body and the facts it observes; its caller inherits them. Do not cache executions that depend on mutable pointer state, escaping allocations, effects or evaluation budget unless those observations and effects can be represented faithfully. Start by rerunning them. Preserve branch quotas and source order. Avoid a second evaluator until measurements justify one.
+
+### Identity and memory are part of correctness
+
+- A declaration key identifies its logical owner and name, not its source offset, ZIR index or content. Specializations include canonical comptime arguments. Keep configuration in the session's reuse domain. If anonymous declarations cannot be matched safely, invalidate the enclosing unit.
+- Distinguish the identity of a question from the version of each answer. Use small typed IDs within the session. Compare actual facts before retaining a version; a hash can accelerate comparison. Never order output by an allocator address, worker ID or discovery race.
+- Source positions are observable. Retain revision-correct spans or regenerate debug and diagnostic records on movement. Start conservatively by invalidating affected results. Do not retain pointers into a replaced parse tree or a worker scratch arena.
+- The driver owns pinned input bytes until the core releases them. The session owns durable identities and accepted result storage. The attempt owns pending work and provisional data. Workers borrow sealed inputs and transfer owned outputs. An escaping result must own or pin everything it references. Reclaim superseded storage after the last borrow, not at the end of an unbounded editor session.
+- Bound outstanding work and scratch memory. At capacity, stop issuing or run ready work locally. Release optional retained data before returning an allocation failure. Allow a session reset between attempts to bound identity growth. A reset must produce the same next answer as a fresh session. Test with limited allocators before choosing production limits.
+
+## Keep the core callable without an operating system
+
+These are ownership boundaries, not a requirement to create a package per row. Start with ordinary Zig files and typed slices. Share value definitions below their users. No domain imports the CLI or needs a fake filesystem to exercise a decision.
+
+| Owner | Takes | Produces | Does not own |
+| --- | --- | --- | --- |
+| Driver | CLI or build protocol, host environment | Frozen request, input observations, delivered diagnostics and executable | Language decisions |
+| Source and frontend | Named bytes, language and module mappings | Syntax, ZIR, declaration index, import requirements and source spans | Filesystem discovery or cache policy |
+| Session | Request, revision, prior results and completions | Required work, accepted results, reached contributions and final outcome | OS handles or worker threads |
+| Semantics | ZIR, question, fact reader and local evaluation state | Typed facts, IR, reads, demands and diagnostics | Cross-build persistence or thread scheduling |
+| Backend | Typed IR, target, sealed facts and scratch | Machine code and data with symbolic relocations, helper demands and debug records | Final addresses or files |
+| Linker | Ordered atoms, target and caller-provided storage | Layout, relocation diagnostics and image bytes | Paths to open, mapping or publication |
+
+Initially the driver passes a complete in-memory source set and runs work synchronously. For external discovery, let the core request missing observations in batches. The driver pins the first answer per input for that attempt, including absence, and restarts if it detects a conflicting observation. Do not imply the OS provides an atomic project snapshot. A read failure is different from an absent path.
+
+Use one writer for shared semantic state. Start parallelism at independent frontend jobs and sealed function lowering. A job ticket identifies the attempt and work item. Accept a completion only once for a live ticket. Drain or discard late results and release their storage before retiring borrowed inputs. A deterministic executor chooses legal completion orders without real threads. Real worker tests still cover synchronization and publication.
+
+Give the linker a checked layout pass and a fill operation over a writable slice. A test can provide memory and the driver can provide a mapped temporary output. This preserves the option to write the executable once. Only the driver publishes it. A publication failure must fail the command even if the in-memory compilation succeeded.
+
+## The first executable should distinguish the designs
+
+Start with Zig 0.17.1, x86_64 Linux, Debug and a static ELF. Use a small explicit startup object that calls an exported C-ABI function and exits with its return value. Keep it outside the language implementation. This tests real calls, relocations and execution without requiring std startup, inline assembly support or a special case for `main`.
+
+```zig
+const Config = struct {};
+fn leaf() u8 { return 7; }
+export fn answer() u8 {
+    return if (@hasDecl(Config, "alt")) Config.alt else leaf();
+}
+```
+
+Upstream Zig 0.17.1 `build-obj -O Debug -target x86_64-linux` and GNU ld supplied the independent baseline. bs2 used its own semantic analysis, x86 emitter and static linker after the vendored frontend. Both produced the following outcomes on Linux. The tests also check reuse and reachability inside bs2.
+
+| Revision | Upstream observation | What bs2 must demonstrate |
+| --- | --- | --- |
+| Empty `Config`, leaf returns 7 | Exit 7 | Discover a negative lookup and a runtime demand. |
+| Change 7 to 9 | Exit 9 | Regenerate the leaf. Reuse the caller's semantic result and symbolic code if its inputs and spans are unchanged. |
+| Add `pub const x = 1;` | Exit 9 | The answer to the `alt` lookup stays absent. Refresh any moved source positions. |
+| Replace `x` with `pub const alt: u8 = 42;` | Exit 42 | Invalidate the negative lookup. Stop demanding the leaf. |
+| Change the unreachable leaf to return 256 | Exit 42 | No semantic overflow diagnostic from the unused body. |
+| Remove `alt` | `u8` cannot represent `256` at line 2, column 23 | Reach the broken leaf. Return no image. |
+| Restore 7 | Exit 7 | Recover without leaking stale errors or state from the failed attempt. |
+
+## The first slice establishes reuse, not a speed advantage
+
+`Session.begin` parses one file and visits reachable declarations. A hit retains the symbolic code and replays its call demand. The driver pulls jobs with `next` only when it has capacity. No separate worker queue is required. Jobs own their inputs. `accept` checks the generation and issued state. Only `finish` can commit, after linking succeeds.
+
+The model generates 128 revisions (seed `0xb52`) of eight functions with two exports. It walks the generated calls independently, predicts the exact set of codegen jobs, shuffles completions and compares each image byte for byte with a fresh build. Separate tests cover cancellation, stale and duplicate results, allocation failures, signature changes, line shifts and syntax errors. Five deliberate mutations failed: dropping demand on a hit, ignoring absence, retaining a stale diagnostic, always rebuilding and accepting a cancelled generation.
+
+On the x86_64 Linux orb the Debug test executable took a median 155 ms over nine uncached executions, including native ELF launches. The 961-byte base image has frame pointers and line records for `answer` and `leaf` at lines 4 and 2. Checked addition traps with `ud2` on overflow; it has no Zig panic trace yet.
+
+Across seven batches of 1,000 in-memory compilations, median time per build was 144 µs fresh, 135 µs unchanged and 136 µs alternating the leaf between 7 and 9. The first build made nine allocator requests and retained 1,162 bytes after freeing the image. These Debug timings overlap across runs. The frontend still reparses everything and the session copies retained data. Measure larger graphs before choosing a finer cache. This slice has no CLI, worker threads, disk persistence or general Zig semantics.
+
+## How to decide whether to continue
+
+1. **One-shot build.** Compile the direct call into an image in memory. Verify exit status, frame and line information, and a Debug safety failure. Reuse the vendored frontend. Admit existing encoders, atom types and ELF routines only where they can run without the old compilation coordinator.
+2. **Revision build.** Run the table through the same production entry point with a retained session and a fresh one. Require identical images or diagnostics, then check work counters. The graph model starts from generated logical operations, never the compiler's edge iterator. Verify edge recording separately from traversal.
+3. **Simulation.** Vary job order, cancel during lowering, deliver duplicate and stale completions, fail allocations and exhaust a bounded queue. Compare the next successful build with a fresh session. Record seeds, reduce failing traces and preserve real regressions. Prove the checks reject a dropped demand, an ignored negative lookup, an obsolete diagnostic and unconditional rebuilding.
+4. **Measure before scaling.** In Debug, time setup, execution, observation and reset separately. Report cases per second, allocations, peak retained bytes and edit-to-result time including recompilation. Separately benchmark production compiler builds on identical inputs against the existing compiler and pinned Zig Debug. Measure cold, no-change, leaf and high-fan-out changes, plus output size and runtime. Compare a simple fresh traversal with retained validation before investing in finer invalidation.
+
+Do not remove the reference compiler or its distinct integration checks at this gate. If the design holds, expand toward `build-exe`, `run`, `test`, std, conformance, persistent reuse and the remaining targets. Restore the rolling two-release contract. Defer disk formats, generic query frameworks, a parallel semantic scheduler and a new build runner until a measured need or a language requirement forces the decision.

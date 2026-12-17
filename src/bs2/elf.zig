@@ -1,0 +1,197 @@
+//! Static x86_64 Linux image. Only the headers and .text are loaded.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Elf = std.elf.Elf64;
+const Io = std.Io;
+const Writer = Io.Writer;
+const Allocator = std.mem.Allocator;
+
+pub const Atom = struct {
+    name: []const u8,
+    code: []const u8,
+    call: ?struct { target: []const u8, offset: usize },
+    line: u32,
+};
+
+const start = "\xe8\x00\x00\x00\x00" ++ // call entry
+    "\x0f\xb6\xf8" ++ // movzbl %al, %edi
+    "\xb8\x3c\x00\x00\x00\x0f\x05"; // exit(edi)
+const base = 0x400000;
+const text = @sizeOf(Elf.Ehdr) + 2 * @sizeOf(Elf.Phdr);
+const first = text + start.len;
+const names = "\x00_start\x00.text\x00.symtab\x00.strtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00";
+const sections = 7;
+
+pub fn link(gpa: Allocator, atoms: []const Atom, entry: []const u8) ![]u8 {
+    // Bound the whole text range so every difference fits a signed rel32.
+    var offsets: std.StringHashMapUnmanaged(i32) = .empty;
+    defer offsets.deinit(gpa);
+    var end: usize = first;
+    var strings: usize = names.len;
+    for (atoms) |atom| {
+        if (atom.line == 0 or atom.code.len == 0 or atom.name.len == 0 or
+            std.mem.findScalar(u8, atom.name, 0) != null) return error.InvalidAtom;
+        if (atom.call) |call| if (atom.code.len < 4 or call.offset > atom.code.len - 4) return error.InvalidCall;
+        if (atom.code.len > std.math.maxInt(i32) - end or
+            atom.name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
+        const slot = try offsets.getOrPut(gpa, atom.name);
+        if (slot.found_existing or std.mem.eql(u8, atom.name, "_start")) return error.DuplicateSymbol;
+        slot.value_ptr.* = @intCast(end);
+        end += atom.code.len;
+        strings += atom.name.len + 1;
+    }
+    const entry_offset = offsets.get(entry) orelse return error.MissingSymbol;
+    const shoff = std.mem.alignForward(usize, end, 8);
+    const sym = shoff + sections * @sizeOf(Elf.Shdr);
+    const str = sym + (atoms.len + 2) * @sizeOf(Elf.Sym);
+    const abbrev = str + strings;
+    const info = abbrev + cu_abbrev.len;
+    const line = info + cu_size;
+    var measure = Writer.Discarding.init(&.{});
+    try writeLines(&measure.writer, atoms);
+    const line_size = measure.fullCount() + 4;
+    if (line_size >= 0xfffffff0) return error.ImageTooLarge;
+
+    const image = try gpa.alloc(u8, line + line_size);
+    errdefer gpa.free(image);
+    var w = Writer.fixed(image);
+    try w.writeStruct(Elf.Ehdr{
+        .ident = .{ .class = .@"64", .data = .@"2LSB", .version = 1, .osabi = .NONE, .abiversion = 0 },
+        .type = .EXEC,
+        .machine = .X86_64,
+        .version = 1,
+        .entry = base + text,
+        .phoff = @sizeOf(Elf.Ehdr),
+        .shoff = shoff,
+        .flags = .{ .int = 0 },
+        .ehsize = @sizeOf(Elf.Ehdr),
+        .phentsize = @sizeOf(Elf.Phdr),
+        .phnum = 2,
+        .shentsize = @sizeOf(Elf.Shdr),
+        .shnum = sections,
+        .shstrndx = 3, // Share .strtab between section and symbol names.
+    }, .little);
+    try w.writeStruct(Elf.Phdr{
+        .type = .LOAD,
+        .flags = .{ .R = true, .X = true },
+        .offset = 0,
+        .vaddr = base,
+        .paddr = base,
+        .filesz = end,
+        .memsz = end,
+        .@"align" = 4096,
+    }, .little);
+    try w.writeStruct(std.mem.zeroInit(Elf.Phdr, .{
+        .type = std.elf.PT.GNU_STACK,
+        .flags = std.elf.PF{ .R = true, .W = true },
+        .@"align" = 16,
+    }), .little);
+
+    try w.writeAll(start);
+    std.mem.writeInt(i32, image[text + 1 ..][0..4], entry_offset - (text + 5), .little);
+    for (atoms) |atom| {
+        const at = w.end;
+        try w.writeAll(atom.code);
+        if (atom.call) |call| {
+            const dest = offsets.get(call.target) orelse return error.MissingSymbol;
+            const next: i32 = @intCast(at + call.offset + 4);
+            std.mem.writeInt(i32, image[at + call.offset ..][0..4], dest - next, .little);
+        }
+    }
+    try w.splatByteAll(0, shoff - end);
+    try w.splatByteAll(0, @sizeOf(Elf.Shdr));
+    var code = section(".text", text, end);
+    code.flags.shf = .{ .ALLOC = true, .EXECINSTR = true };
+    code.addr = base + text;
+    try w.writeStruct(code, .little);
+    var symbols = section(".symtab", sym, str);
+    symbols.type = .SYMTAB;
+    symbols.link = 3;
+    symbols.info = 1; // Only the null symbol is local.
+    symbols.addralign = 8;
+    symbols.entsize = @sizeOf(Elf.Sym);
+    try w.writeStruct(symbols, .little);
+    var table = section(".strtab", str, abbrev);
+    table.type = .STRTAB;
+    try w.writeStruct(table, .little);
+    try w.writeStruct(section(".debug_abbrev", abbrev, info), .little);
+    try w.writeStruct(section(".debug_info", info, line), .little);
+    try w.writeStruct(section(".debug_line", line, image.len), .little);
+
+    try w.splatByteAll(0, @sizeOf(Elf.Sym));
+    try w.writeStruct(function(1, text, start.len), .little);
+    var name: usize = names.len;
+    var pc: usize = first;
+    for (atoms) |atom| {
+        try w.writeStruct(function(name, pc, atom.code.len), .little);
+        name += atom.name.len + 1;
+        pc += atom.code.len;
+    }
+    try w.writeAll(names);
+    for (atoms) |atom| {
+        try w.writeAll(atom.name);
+        try w.writeByte(0);
+    }
+    try w.writeAll(cu_abbrev);
+    try w.writeInt(u32, cu_size - 4, .little);
+    try w.writeInt(u16, 4, .little); // DWARF version
+    try w.writeInt(u32, 0, .little); // abbrev offset
+    try w.writeAll("\x08\x01root.zig\x00"); // address size, abbreviation, name
+    try w.writeInt(u32, 0, .little); // stmt_list
+    try w.writeInt(u64, base + first, .little);
+    try w.writeInt(u64, base + end, .little);
+    try w.writeInt(u32, @intCast(line_size - 4), .little);
+    try writeLines(&w, atoms);
+    assert(w.end == image.len);
+    return image;
+}
+
+fn section(comptime name: []const u8, offset: usize, end: usize) Elf.Shdr {
+    return std.mem.zeroInit(Elf.Shdr, .{
+        .name = comptime std.mem.find(u8, names, name).?,
+        .type = .PROGBITS,
+        .offset = offset,
+        .size = end - offset,
+        .addralign = 1,
+    });
+}
+
+fn function(name: usize, offset: usize, size: usize) Elf.Sym {
+    return .{
+        .name = @intCast(name),
+        .info = .{ .bind = .GLOBAL, .type = .FUNC },
+        .other = .{ .visibility = .DEFAULT },
+        .shndx = 1,
+        .value = base + offset,
+        .size = size,
+    };
+}
+
+// One compilation unit connects the address range to the line program.
+const cu_abbrev = "\x01\x11\x00" ++ // compile_unit, no children
+    "\x03\x08\x10\x17" ++ // name: string, stmt_list: sec_offset
+    "\x11\x01\x12\x01" ++ // low_pc and high_pc: addr
+    "\x00\x00\x00";
+const cu_size = 11 + 1 + "root.zig\x00".len + 4 + 8 + 8;
+
+fn writeLines(w: *Writer, atoms: []const Atom) !void {
+    const header = "\x01\x01\x01\xfb\x0e\x0d" ++ // min instruction, max ops, is_stmt, line base/range, opcode base
+        "\x00\x01\x01\x01\x01\x00\x00\x00\x01\x00\x00\x01" ++ // standard opcode operand counts
+        "\x00root.zig\x00\x00\x00\x00\x00";
+    try w.writeInt(u16, 4, .little);
+    try w.writeInt(u32, header.len, .little);
+    try w.writeAll(header);
+    try w.writeAll("\x00\x09\x02"); // set_address
+    try w.writeInt(u64, base + first, .little);
+    var line: i64 = 1;
+    for (atoms) |atom| {
+        try w.writeByte(3); // advance_line
+        try w.writeLeb128(@as(i64, atom.line) - line);
+        line = atom.line;
+        try w.writeByte(1); // copy
+        try w.writeByte(2); // advance_pc
+        try w.writeLeb128(atom.code.len);
+    }
+    try w.writeAll("\x00\x01\x01"); // end_sequence
+}

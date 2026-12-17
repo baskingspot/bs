@@ -1,0 +1,199 @@
+const std = @import("std");
+const print = std.debug.print;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const gpa = testing.allocator;
+const builtin = @import("builtin");
+
+const Session = @import("Session.zig");
+
+const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+
+fn execute(image: []const u8, expected: std.process.Child.Term) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+    const result = try std.process.run(gpa, testing.io, .{ .argv = &.{"./app"}, .cwd = .{ .dir = tmp.dir } });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try testing.expectEqual(expected, result.term);
+}
+
+fn compareFresh(source: [:0]const u8, entry: []const u8, actual: []const u8) !void {
+    var clean = Session.init(gpa);
+    defer clean.deinit();
+    const image = try clean.compile(source, entry);
+    defer gpa.free(image);
+    try testing.expectEqualSlices(u8, image, actual);
+}
+
+fn revision(comptime config: []const u8, comptime leaf: []const u8) [:0]const u8 {
+    return "const Config = struct { " ++ config ++ " };\nfn leaf() u8 { return " ++ leaf ++ "; }\n" ++
+        \\export fn answer() u8 {
+        \\    return if (@hasDecl(Config, "alt")) Config.alt else leaf();
+        \\}
+    ;
+}
+
+test "incremental and clean builds agree through loss of demand, error and recovery" {
+    const alt = "pub const alt: u8 = 42;";
+    const steps = comptime [_]struct { [:0]const u8, ?u8, usize, bool }{
+        .{ revision("", "7"), 7, 0, true },
+        .{ revision("", "9"), 9, 1, true },
+        .{ revision("pub const x = 1;", "9"), 9, 2, true },
+        .{ revision(alt, "9"), 42, 0, false },
+        .{ revision(alt, "256"), 42, 1, false },
+        .{ revision("", "256"), null, 0, false },
+        .{ revision("", "7"), 7, 0, true },
+        .{ revision("const alt: u8 = 12;", "7"), 7, 2, true },
+        .{ revision(alt, "7"), 42, 0, false },
+        .{ revision("pub const alt: u8 = 23;", "7"), 23, 0, false },
+        .{ "\n\n" ++ revision("pub const alt: u8 = 23;", "7"), 23, 1, false },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (steps, 0..) |step, i| {
+        errdefer print("revision {d}\n", .{i});
+        const source, const exit, const reused, const needs_leaf = step;
+        if (exit == null) {
+            try testing.expectError(error.OutOfRange, s.compile(source, "answer"));
+            var fresh = Session.init(gpa);
+            defer fresh.deinit();
+            try testing.expectError(error.OutOfRange, fresh.compile(source, "answer"));
+            try testing.expectEqualDeep(fresh.diagnostic, s.diagnostic);
+            try testing.expectEqual(2, s.diagnostic.?.line);
+            try testing.expectEqual(23, s.diagnostic.?.column);
+            try testing.expectEqual(256, s.diagnostic.?.value);
+            continue;
+        }
+        const image = try s.compile(source, "answer");
+        defer gpa.free(image);
+        try testing.expectEqual(null, s.diagnostic);
+        try testing.expectEqual(reused, s.committed.?.reused);
+        try testing.expectEqual(needs_leaf, s.committed.?.units.contains("leaf"));
+        try compareFresh(source, "answer", image);
+        if (native) try execute(image, .{ .exited = exit.? });
+    }
+}
+
+test "Debug byte addition traps on overflow only" {
+    if (!native) return error.SkipZigTest;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root = "export fn start() u8 { return number() + 1; }";
+    const safe = try s.compile("fn number() u8 { return 254; } " ++ root, "start");
+    defer gpa.free(safe);
+    try execute(safe, .{ .exited = 255 });
+    const overflow = try s.compile("fn number() u8 { return 255; } " ++ root, "start");
+    defer gpa.free(overflow);
+    try execute(overflow, .{ .signal = .ILL });
+}
+
+test "failed or cancelled revisions cannot publish, and signatures are dependencies" {
+    const root = "export fn start() u8 { return other(); }";
+    const base = root ++ "fn other() u8 { return 5; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const original = try s.compile(base, "start");
+    defer gpa.free(original);
+    try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() u16 { return 5; }", "start"));
+    try testing.expectError(error.Syntax, s.compile(base ++ "fn unused() u8 { return (; }", "start"));
+    try s.begin(root ++ "fn other() u8 { return 2; }", "start");
+    const late = s.next().?;
+    try testing.expectError(error.Pending, s.finish());
+    try testing.expectError(error.Busy, s.begin(base, "start"));
+    s.cancel();
+    try s.begin(root ++ "fn other() u8 { return 3; }", "start");
+    const current = s.next().?;
+    try testing.expect(!s.accept(late.run()));
+    try testing.expect(s.accept(current.run()));
+    try testing.expect(!s.accept(current.run()));
+    s.cancel();
+    const recovered = try s.compile(base, "start");
+    defer gpa.free(recovered);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try testing.expectEqualSlices(u8, original, recovered);
+}
+
+test "every allocation failure releases the attempt" {
+    const Scenario = struct {
+        fn run(allocator: Allocator) !void {
+            var s = Session.init(allocator);
+            defer s.deinit();
+            const initial = try s.compile(revision("", "10"), "answer");
+            defer allocator.free(initial);
+            const edited = s.compile(revision("", "11"), "answer") catch |err| {
+                try testing.expect(s.active == null);
+                s.gpa = gpa;
+                const recovered = try s.compile(revision("", "10"), "answer");
+                defer gpa.free(recovered);
+                try testing.expectEqual(2, s.committed.?.reused);
+                try testing.expectEqualSlices(u8, initial, recovered);
+                return err;
+            };
+            defer allocator.free(edited);
+        }
+    };
+    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{});
+}
+
+test "two exports, shared callees and cycles under reordered completions" {
+    const seed = 0xb52;
+    var rng: std.Random.DefaultPrng = .init(seed);
+    const random = rng.random();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // 0..7 call another function, 8..15 return a literal. Both roots
+    // initially reach the same cycle. Never execute a generated cycle.
+    var bodies = [8]u4{ 2, 2, 3, 2, 9, 10, 11, 12 };
+    var previous: u8 = 0;
+    for (0..128) |step| {
+        const old = bodies;
+        if (step != 0) bodies[random.int(u3)] = random.int(u4);
+        errdefer print("seed {x}, step {d}, bodies {any}\n", .{ seed, step, bodies });
+        var live: u8 = 0;
+        for (0..2) |root| {
+            var id: u4 = @intCast(root);
+            while (id < 8) {
+                const bit = @as(u8, 1) << @as(u3, @intCast(id));
+                if (live & bit != 0) break;
+                live |= bit;
+                id = bodies[id];
+            }
+        }
+        var buf: [512]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        var expected: u8 = live & ~previous;
+        for (bodies, 0..) |body, i| {
+            if (body != old[i]) expected |= live & (@as(u8, 1) << @intCast(i));
+            if (i < 2) try w.writeAll("export ");
+            try w.print("fn f{d}() u8 {{ return ", .{i});
+            if (body < 8) try w.print("f{d}()", .{body}) else try w.print("{d}", .{body});
+            try w.writeAll("; }\n");
+        }
+        buf[w.end] = 0;
+        const source = buf[0..w.end :0];
+        try s.begin(source, "f0");
+        var jobs: [8]Session.Job = undefined;
+        var count: usize = 0;
+        var issued: u8 = 0;
+        while (s.next()) |job| {
+            const name = s.active.?.units.keys()[job.ticket.index];
+            issued |= @as(u8, 1) << @intCast(name[1] - '0');
+            jobs[count] = job;
+            count += 1;
+        }
+        try testing.expectEqual(expected, issued);
+        try testing.expectEqual(@popCount(expected), count);
+        random.shuffle(Session.Job, jobs[0..count]);
+        for (jobs[0..count]) |job| try testing.expect(s.accept(job.run()));
+        const image = try s.finish();
+        defer gpa.free(image);
+        var reached: u8 = 0;
+        for (s.committed.?.units.keys()) |name| reached |= @as(u8, 1) << @intCast(name[1] - '0');
+        try testing.expectEqual(live, reached);
+        try compareFresh(source, "f0", image);
+        previous = live;
+    }
+}

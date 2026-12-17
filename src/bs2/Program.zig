@@ -1,0 +1,228 @@
+//! One parsed revision. Only reached function bodies are analyzed. This slice
+//! supports zero-argument u8 functions and namespaces of integer constants.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const frontend = @import("frontend");
+const Ast = frontend.Ast;
+const Zir = frontend.Zir;
+const Inst = Zir.Inst;
+
+const Program = @This();
+
+tree: Ast,
+zir: Zir,
+decls: std.array_hash_map.String(Inst.Declaration.Unwrapped),
+
+pub fn parse(arena: Allocator, source: [:0]const u8) !Program {
+    const tree = try Ast.parse(arena, source, .{ .language = .newest });
+    if (tree.errors.len != 0) return error.Syntax;
+    const zir = try frontend.AstGen.generate(arena, tree);
+    if (zir.hasCompileErrors()) return error.Lowering;
+    var p: Program = .{ .tree = tree, .zir = zir, .decls = .empty };
+    for (zir.getStructDecl(.main_struct_inst).decls) |i| {
+        const decl = zir.getDeclaration(i);
+        if (decl.kind != .@"const" or decl.name == .empty or decl.linkage == .@"extern" or
+            decl.align_body != null or decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
+        const slot = try p.decls.getOrPut(arena, zir.nullTerminatedString(decl.name));
+        if (slot.found_existing) return error.DuplicateName;
+        slot.value_ptr.* = decl;
+        // AstGen anchors a function declaration at its prototype. Include
+        // the definition in source comparisons or body edits look unchanged.
+        if (decl.value_body) |body| {
+            if ((p.result(body) catch continue).toIndex()) |v| {
+                if (p.tag(v) == .func) slot.value_ptr.src_node = p.data(v).pl_node.src_node.toAbsolute(decl.src_node);
+            }
+        }
+    }
+    return p;
+}
+
+fn tag(p: *const Program, i: Inst.Index) Inst.Tag {
+    return p.zir.instructions.items(.tag)[@backingInt(i)];
+}
+
+fn data(p: *const Program, i: Inst.Index) Inst.Data {
+    return p.zir.instructions.items(.data)[@backingInt(i)];
+}
+
+fn result(p: *const Program, body: []const Inst.Index) !Inst.Ref {
+    const last = body[body.len - 1];
+    return switch (p.tag(last)) {
+        .break_inline, .@"break" => p.data(last).@"break".operand,
+        else => error.UnsupportedExpression,
+    };
+}
+
+pub fn function(p: *const Program, name: []const u8) !Zir.FnInfo {
+    const decl = p.decls.get(name) orelse return error.UnknownFunction;
+    if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
+    const i = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
+    if (p.tag(i) != .func) return error.UnsupportedSignature;
+    const info = p.zir.getFnInfo(i);
+    if (info.total_params_len != 0 or info.ret_ty_ref != .u8_type) return error.UnsupportedSignature;
+    return info;
+}
+
+fn member(p: *const Program, owner: []const u8, name: []const u8) !?Inst.Declaration.Unwrapped {
+    const ns = p.decls.get(owner) orelse return error.UnknownNamespace;
+    const i = (try p.result(ns.value_body orelse return error.ExpectedNamespace)).toIndex() orelse return error.ExpectedNamespace;
+    if (p.tag(i) != .extended or p.data(i).extended.opcode != .struct_decl) return error.ExpectedNamespace;
+    const container = p.zir.getStructDecl(i);
+    if (container.field_names.len != 0) return error.UnsupportedDeclaration;
+    var found: ?Inst.Declaration.Unwrapped = null;
+    for (container.decls) |idx| {
+        const decl = p.zir.getDeclaration(idx);
+        if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedDeclaration;
+        if (!std.mem.eql(u8, p.zir.nullTerminatedString(decl.name), name)) continue;
+        if (found != null) return error.DuplicateName;
+        found = decl;
+    }
+    return found;
+}
+
+fn integer(p: *const Program, ref: Inst.Ref) !u64 {
+    switch (ref) {
+        .zero => return 0,
+        .one => return 1,
+        else => {},
+    }
+    const i = ref.toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(i) != .int) return error.UnsupportedExpression;
+    return p.data(i).int;
+}
+
+pub const Read = struct {
+    owner: []const u8,
+    name: []const u8,
+    fact: union(enum) { present: bool, value: u64 },
+
+    pub fn valid(r: Read, p: *const Program) bool {
+        const decl = p.member(r.owner, r.name) catch return false;
+        return switch (r.fact) {
+            .present => |old| old == (decl != null and decl.?.is_pub),
+            .value => |old| decl != null and old == (p.value(decl.?) catch return false),
+        };
+    }
+};
+
+fn value(p: *const Program, decl: Inst.Declaration.Unwrapped) !u64 {
+    if (decl.type_body) |ty| if (try p.result(ty) != .u8_type) return error.UnsupportedType;
+    return p.integer(try p.result(decl.value_body orelse return error.UnsupportedExpression));
+}
+
+/// A direct call reads the callee's signature, never its body. Its symbol
+/// also names the body that must be demanded even on a cache hit.
+pub const Expr = union(enum) {
+    literal: u8,
+    call: struct { target: []const u8, add: ?u8 = null },
+};
+
+pub const Diagnostic = struct { line: usize, column: usize, value: u64 };
+
+pub const Analysis = struct {
+    reads: std.ArrayList(Read),
+    expr: Expr,
+    line: u32,
+};
+
+pub fn analyze(p: *const Program, arena: Allocator, name: []const u8, diagnostic: *?Diagnostic) !Analysis {
+    const info = try p.function(name);
+    const node = p.decls.get(name).?.src_node;
+    var buf: [2]Ast.Node.Index = undefined;
+    const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
+    if (statements.len != 1 or p.tree.nodeTag(statements[0]) != .@"return") return error.UnsupportedBody;
+    const operand = p.tree.nodeData(statements[0]).opt_node.unwrap() orelse return error.UnsupportedBody;
+    const loc = p.tree.tokenLocation(0, p.tree.firstToken(operand));
+    const last = info.body[info.body.len - 1];
+    if (p.tag(last) != .ret_node) return error.UnsupportedBody;
+    var reads: std.ArrayList(Read) = .empty;
+    const expr = p.expression(arena, p.data(last).un_node.operand, &reads, 0, diagnostic) catch |err| {
+        if (diagnostic.*) |*d| {
+            d.line = loc.line + 1;
+            d.column = loc.column + 1;
+        }
+        return err;
+    };
+    return .{ .reads = reads, .expr = expr, .line = @intCast(loc.line + 1) };
+}
+
+fn byte(n: u64, diagnostic: *?Diagnostic) !u8 {
+    if (n > 255) {
+        diagnostic.* = .{ .line = 0, .column = 0, .value = n };
+        return error.OutOfRange;
+    }
+    return @intCast(n);
+}
+
+fn declName(p: *const Program, ref: Inst.Ref) ![]const u8 {
+    const i = ref.toIndex() orelse return error.ExpectedName;
+    return switch (p.tag(i)) {
+        .decl_val, .decl_ref => p.data(i).str_tok.get(p.zir),
+        else => error.ExpectedName,
+    };
+}
+
+fn condition(p: *const Program, arena: Allocator, ref: Inst.Ref, reads: *std.ArrayList(Read)) !bool {
+    const i = ref.toIndex() orelse return error.UnsupportedCondition;
+    if (p.tag(i) != .has_decl) return error.UnsupportedCondition;
+    const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+    const lhs = bin.lhs.toIndex() orelse return error.ExpectedNamespace;
+    const rhs = bin.rhs.toIndex() orelse return error.ExpectedName;
+    if (p.tag(lhs) != .block_comptime or p.tag(rhs) != .str) return error.UnsupportedCondition;
+    const block = p.zir.extraData(Inst.BlockComptime, p.data(lhs).pl_node.payload_index);
+    const owner = try p.declName(try p.result(p.zir.bodySlice(block.end, block.data.body_len)));
+    const name = p.data(rhs).str.get(p.zir);
+    const decl = try p.member(owner, name);
+    const present = decl != null and decl.?.is_pub;
+    try reads.append(arena, .{ .owner = owner, .name = name, .fact = .{ .present = present } });
+    return present;
+}
+
+fn expression(p: *const Program, arena: Allocator, ref: Inst.Ref, reads: *std.ArrayList(Read), depth: u32, diagnostic: *?Diagnostic) !Expr {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    if (ref == .zero or ref == .one) return .{ .literal = try byte(try p.integer(ref), diagnostic) };
+    const i = ref.toIndex() orelse return error.UnsupportedExpression;
+    const d = p.data(i);
+    switch (p.tag(i)) {
+        .int => return .{ .literal = try byte(d.int, diagnostic) },
+        .call => {
+            const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index).data;
+            if (call.flags.args_len != 0) return error.UnsupportedSignature;
+            const name = try p.declName(call.callee);
+            _ = try p.function(name);
+            return .{ .call = .{ .target = name } };
+        },
+        .add => {
+            const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
+            var lhs = try p.expression(arena, bin.lhs, reads, depth + 1, diagnostic);
+            if (lhs != .call or lhs.call.add != null) return error.UnsupportedExpression;
+            lhs.call.add = try byte(try p.integer(bin.rhs), diagnostic);
+            return lhs;
+        },
+        .field_ptr_load => {
+            const field = p.zir.extraData(Inst.Field, d.pl_node.payload_index).data;
+            const owner = try p.declName(field.lhs);
+            const name = p.zir.nullTerminatedString(field.field_name_start);
+            const n = try p.value(try p.member(owner, name) orelse return error.MissingMember);
+            try reads.append(arena, .{ .owner = owner, .name = name, .fact = .{ .value = n } });
+            return .{ .literal = try byte(n, diagnostic) };
+        },
+        .as_node => {
+            const cast = p.zir.extraData(Inst.As, d.pl_node.payload_index).data;
+            if (cast.dest_type != .u8_type) return error.UnsupportedType;
+            return p.expression(arena, cast.operand, reads, depth + 1, diagnostic);
+        },
+        .block => {
+            const block = p.zir.extraData(Inst.Block, d.pl_node.payload_index);
+            const branch = p.zir.bodySlice(block.end, block.data.body_len)[block.data.body_len - 1];
+            if (p.tag(branch) != .condbr) return error.UnsupportedExpression;
+            const cond = p.zir.extraData(Inst.CondBr, p.data(branch).pl_node.payload_index);
+            const b = cond.data;
+            const body = if (try p.condition(arena, b.condition, reads)) p.zir.bodySlice(cond.end, b.then_body_len) else p.zir.bodySlice(cond.end + b.then_body_len, b.else_body_len);
+            return p.expression(arena, try p.result(body), reads, depth + 1, diagnostic);
+        },
+        else => return error.UnsupportedExpression,
+    }
+}

@@ -109,6 +109,11 @@ pub fn build(b: *std.Build) void {
     // CI runs the parts in parallel (.github/ci.yaml, `just test-steps`).
     const test_step = b.step("test", "Run bs's Debug unit and integration tests");
     const unit_step = b.step("test-unit", "Run bs's unit tests");
+    const bs2_step = b.step("test-bs2", "Check bs2 compilation, edit sequences and static Linux images");
+    const bs2 = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = optimize });
+    bs2.addImport(frontend.name, frontend.module);
+    bs2_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bs2 })).step);
+    unit_step.dependOn(bs2_step);
     const run_step = b.step("test-run", "Build and run test/run's programs and test/language/zig016.zig");
     const edit_step = b.step("test-edit", "Edit and donor builds: test/run's programs with those headers, test/run's scripts, test/diag's edit builds");
     const cache_step = b.step("test-cache", "Link inputs, objects, lint configs and languages through the cache");
