@@ -308,7 +308,7 @@ pub const Element = union(enum) {
     }
 };
 
-fn typeOperand(p: *const Program, ref: Inst.Ref) !Inst.Ref {
+pub fn typeOperand(p: *const Program, ref: Inst.Ref) !Inst.Ref {
     if (ref.toIndex()) |i| if (p.tag(i) == .block_comptime) {
         const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
         return p.result(p.zir.bodySlice(block.end, block.data.body_len));
@@ -321,52 +321,6 @@ pub fn element(p: *const Program, ref: Inst.Ref) !Element {
     if (ty.toIndex() == null) return .{ .scalar = try Scalar.fromRef(ty) };
     const name = try p.declName(ty);
     return .{ .record = p.records.get(name) orelse return error.UnsupportedSignature };
-}
-
-const Shape = struct {
-    layout: Layout,
-    bits: ?u64,
-    record: ?*const Record = null,
-};
-
-fn shape(p: *const Program, ref: Inst.Ref, depth: u32) !Shape {
-    if (depth >= 64) return error.ExpressionTooDeep;
-    const ty = try p.typeOperand(ref);
-    if (ty.toIndex()) |i| if (p.tag(i) == .array_type) {
-        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-        const len = std.math.cast(u64, try p.integer(bin.lhs)) orelse return error.Overflow;
-        const child = try p.shape(bin.rhs, depth + 1);
-        return .{
-            .layout = try child.layout.array(len),
-            .bits = if (child.bits) |bits| bits * len else null,
-            .record = child.record,
-        };
-    };
-    if (ty == .void_type or ty == .u0_type) return .{ .layout = .{ .size = 0, .alignment = 1 }, .bits = 0 };
-    const elem: Element = if (p.countType(ty)) |t| .{ .scalar = .{ .integer = t } } else try p.element(ty);
-    return switch (elem) {
-        .record => |r| .{ .layout = r.layout, .bits = null, .record = r },
-        .scalar => |t| .{ .layout = t.layout(), .bits = if (t == .boolean) 1 else t.integer.bits() },
-    };
-}
-
-pub fn layoutQuery(p: *const Program, i: Inst.Index) !struct { value: u64, record: ?*const Record } {
-    const d = p.data(i);
-    if (p.tag(i) == .offset_of) {
-        const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
-        const elem = try p.element(bin.lhs);
-        const field = bin.rhs.toIndex() orelse return error.ExpectedName;
-        if (elem != .record or p.tag(field) != .str) return error.UnsupportedExpression;
-        const index = try elem.record.fieldIndex(p.data(field).str.get(p.zir));
-        return .{ .value = elem.record.fields[index].offset, .record = elem.record };
-    }
-    const info = try p.shape(d.un_node.operand, 0);
-    return .{ .record = info.record, .value = switch (p.tag(i)) {
-        .size_of => info.layout.size,
-        .align_of => info.layout.alignment,
-        .bit_size_of => info.bits orelse return error.NoBitSize,
-        else => unreachable,
-    } };
 }
 
 pub const Array = struct {

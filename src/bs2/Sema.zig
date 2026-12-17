@@ -865,6 +865,63 @@ const ScalarWalk = struct {
     remaining: usize = 4096,
 };
 
+// A scalar initializer belongs to its declaring file, even when a generic
+// caller asks for it. Replay follows the same names with the same budget.
+const LayoutQuery = struct {
+    sema: *Sema,
+    file: *const Files.File,
+    scalar: ?struct { walk: *ScalarWalk, baseline: Ast.Node.Index } = null,
+
+    const Shape = struct { layout: Layout, bits: ?u64 };
+
+    fn shape(q: LayoutQuery, operand: Inst.Ref, depth: u32) !Shape {
+        if (depth >= 64) return error.ExpressionTooDeep;
+        const p = &q.file.program;
+        const ref = try p.typeOperand(operand);
+        if (ref.toIndex()) |i| switch (p.tag(i)) {
+            .array_type => {
+                const bin = p.storeOperands(i);
+                const len = std.math.cast(u64, try p.integer(bin.lhs)) orelse return error.Overflow;
+                const child = try q.shape(bin.rhs, depth + 1);
+                return .{ .layout = try child.layout.array(len), .bits = if (child.bits) |bits| bits * len else null };
+            },
+            .decl_val => if (p.records.get(try p.declName(ref))) |record| {
+                if (q.scalar == null) try q.sema.observeElement(.{ .record = record });
+                return .{ .layout = record.layout, .bits = null };
+            },
+            else => {},
+        };
+        if (p.countType(ref)) |t| return .{ .layout = (Program.Scalar{ .integer = t }).layout(), .bits = t.bits() };
+        const ty = if (ref.toIndex() == null) ref else if (q.scalar) |ctx| ty: {
+            const value = try q.sema.scalarExpr(q.file, ref, ctx.walk, depth + 1, ctx.baseline);
+            break :ty if (value == .type_value) value.type_value else return error.TypeMismatch;
+        } else try q.sema.boundType(ref);
+        if (ty == .void_type or ty == .u0_type) return .{ .layout = .{ .size = 0, .alignment = 1 }, .bits = 0 };
+        const t = try Program.Scalar.fromRef(ty);
+        return .{ .layout = t.layout(), .bits = if (t == .boolean) 1 else t.integer.bits() };
+    }
+
+    fn valueOf(q: LayoutQuery, i: Inst.Index, depth: u32) !u64 {
+        const p = &q.file.program;
+        if (p.tag(i) == .offset_of) {
+            const bin = p.storeOperands(i);
+            const elem = try p.element(bin.lhs);
+            const field = bin.rhs.toIndex() orelse return error.ExpectedName;
+            if (elem != .record or p.tag(field) != .str) return error.UnsupportedExpression;
+            const index = try elem.record.fieldIndex(p.data(field).str.get(p.zir));
+            if (q.scalar == null) try q.sema.observeElement(elem);
+            return elem.record.fields[index].offset;
+        }
+        const info = try q.shape(p.data(i).un_node.operand, depth);
+        return switch (p.tag(i)) {
+            .size_of => info.layout.size,
+            .align_of => info.layout.alignment,
+            .bit_size_of => info.bits orelse return error.NoBitSize,
+            else => unreachable,
+        };
+    }
+};
+
 fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, walk: *ScalarWalk, depth: u32, expr: ?Ast.Node.Index) anyerror!ScalarValue {
     if (depth >= 64) return error.ExpressionTooDeep;
     var origin: Files.Origin = .empty;
@@ -907,8 +964,8 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     if (Program.Scalar.fromRef(ref)) |_| return .{ .type_value = ref } else |_| {}
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .size_of, .align_of, .bit_size_of, .offset_of => {
-            const query = try p.layoutQuery(i);
-            return .{ .integer = .{ .number = query.value, .ty = null } };
+            const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = baseline } };
+            return .{ .integer = .{ .number = try query.valueOf(i, depth), .ty = null } };
         },
         .decl_val, .field_ptr_load => {
             var fields: [names.max_fields][]const u8 = undefined;
@@ -2681,9 +2738,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     switch (p.tag(i)) {
         .int => return .{ .literal = d.int },
         .size_of, .align_of, .bit_size_of, .offset_of => {
-            const query = try p.layoutQuery(i);
-            if (query.record) |record| try s.observeElement(.{ .record = record });
-            return .{ .literal = query.value };
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            return .{ .literal = try query.valueOf(i, depth) };
         },
         .decl_val, .field_ptr_load => {
             const local = if (p.tag(i) == .decl_val) try s.rootLocal(i) else try s.fieldLocal(i, depth);

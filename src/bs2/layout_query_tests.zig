@@ -13,6 +13,7 @@ fn check(s: *Session, source: [:0]const u8, expected: u64) !void {
     const scratch = try arena.allocator().alloc(u64, job.input.values.len);
     try testing.expectEqual(expected, try job.input.execute(&.{}, &.{}, scratch, 1));
     try testing.expect(try s.accept(try job.run()));
+    while (try s.next(arena.allocator())) |dep| try testing.expect(try s.accept(try dep.run()));
     testing.allocator.free(try s.finish());
 }
 
@@ -61,5 +62,23 @@ test "scalar replay reevaluates record queries without a direct layout read" {
     inline for (.{ u16, u64 }, .{ "u16", "u64" }) |T, name| {
         const R = extern struct { first: T, last: u8 };
         try check(&s, "const R = extern struct { first: " ++ name ++ ", last: u8 };\n" ++ body, @sizeOf([2]R) * 100 + @offsetOf(R, "last"));
+    }
+}
+
+test "layout queries bind generic types, aliases and unevaluated expressions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\inline fn shape(comptime T: type, x: T) usize {
+        \\    const U = @TypeOf(x);
+        \\    return @sizeOf([2][3]T) * 10000 + @alignOf(U) * 100 + @bitSizeOf(@TypeOf(x));
+        \\}
+        \\const stride = @sizeOf(Alias);
+        \\export fn start() usize { return shape(bool, true) + shape(Alias, 1) + stride + @sizeOf(@TypeOf(other())); }
+    ;
+    inline for (.{ u16, u32 }, .{ "u16", "u32" }) |T, name| {
+        const source = "const Alias = " ++ name ++ "; fn other() u64 { unreachable; }\n" ++ body;
+        const expected = 60101 + @sizeOf([2][3]T) * 10000 + @alignOf(T) * 100 + @bitSizeOf(T) + @sizeOf(T) + 8;
+        try check(&s, source, expected);
     }
 }
