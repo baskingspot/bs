@@ -105,6 +105,10 @@ The session requests a root basename and one canonical package path at a time. `
 
 Run `zig build test-elf` to change relocation handling without compiling the frontend. `zig build test-bs2` runs every leaf and the composition tests, and `test-unit` includes that suite. Tests and their tools use Debug. A focused check should need no installed bs, project directory, worker pool or external toolchain beyond the build compiler. Keep a few real OS checks at the boundary where bytes become a running program.
 
+The aggregate step batches domains into seven native runners. A new domain runs on its own until a group exports its module name. With a warm toolchain and empty local caches on one four-core orb, the same 357 native tests and two protocol cases took 23.1 seconds with 37 runners and 12.7 seconds with seven. Running the native binaries directly took 2.29 and 2.10 seconds respectively. Most of the saving comes from compiling fewer copies of the test harness. Use `ZIG_DEBUG_CMD=1` outside the dev shell when invoking Zig directly so Maker itself builds in Debug.
+
+The behavior sweep borrows each root's inventory syntax for all its retries. It shares at most eight standard library inputs of up to 256 KiB each, and only after rereading and comparing their bytes. Each session still owns its indexing, names, diagnostics and code. Three fresh executions of the rebuilt tool took 4.42–4.56 seconds and matched the previous report byte for byte.
+
 For repeated source edits, run `just bs2-live`, open the URL Zig prints and click **Rebuild** after saving. Read failures and source locations in the terminal. Zig keeps the compilers alive and reruns the whole suite, including the driver checks. A fixed seed and one build job keep failure order repeatable. Restart after changing the build graph and verify with `zig build test-bs2` before landing. Zig 0.17.1's `--watch` aborts on the orb's Linux 6.1 kernel because the kernel rejects `AT_HANDLE_FID`.
 
 | Area | Independently testable leaves, in dependency order | Contract between owners |

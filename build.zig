@@ -2,6 +2,11 @@ const std = @import("std");
 
 const zon = @import("build.zig.zon");
 
+const codegen_tests = @import("src/bs2/codegen_tests.zig");
+const component_tests = @import("src/bs2/component_tests.zig");
+const leaf_tests = @import("src/bs2/leaf_tests.zig");
+const syntax_tests = @import("src/bs2/syntax_tests.zig");
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -179,6 +184,21 @@ pub fn build(b: *std.Build) void {
     _ = domains.add("codegen/aarch64");
     bs2.addImport("x86_64", domains.add("codegen/x86_64"));
     bs2.addImport("scheduler", domains.add("session/scheduler"));
+
+    // Only test-bs2 batches tests. Keep the encoders cheap to rebuild and
+    // the frontend out of the other leaf and component tests.
+    const codegen = domains.group("codegen_tests");
+    codegen.addImport("atom", atom);
+    codegen.addImport("import_path", import_path);
+    _ = domains.group("leaf_tests");
+    const components = domains.group("component_tests");
+    for ([_]*std.Build.Module{ diagnostic, ir, cli, cc, elf, relocatable, objects }) |component| {
+        const deps = component.import_table;
+        for (deps.keys(), deps.values()) |name, dep| components.addImport(name, dep);
+    }
+    const syntax = domains.group("syntax_tests");
+    syntax.addImport(frontend.name, frontend.module);
+    syntax.addImport("names", names);
     bs2_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bs2 })).step);
     unit_step.dependOn(bs2_step);
     const coverage = domains.add("tooling/coverage");
@@ -591,7 +611,21 @@ const Bs2Domains = struct {
         });
         const step = d.b.step("test-" ++ name, "Run bs2 " ++ name ++ " tests");
         step.dependOn(&d.b.addRunArtifact(d.b.addTest(.{ .root_module = module })).step);
+        // New domains run independently until a batch imports them.
+        inline for (.{ codegen_tests, component_tests, leaf_tests, syntax_tests }) |batch| if (@hasDecl(batch, name)) return module;
         d.suite.dependOn(step);
+        return module;
+    }
+
+    // Zig only collects tests in the main module. Import domain files by
+    // path there, keeping each named dependency outside its consumer's group.
+    fn group(d: Bs2Domains, comptime name: []const u8) *std.Build.Module {
+        const module = d.b.createModule(.{
+            .root_source_file = d.b.path("src/bs2/" ++ name ++ ".zig"),
+            .target = d.target,
+            .optimize = .debug,
+        });
+        d.suite.dependOn(&d.b.addRunArtifact(d.b.addTest(.{ .name = name, .root_module = module })).step);
         return module;
     }
 };
