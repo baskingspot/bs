@@ -12,9 +12,14 @@ const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
 pub const Loop = struct {
+    /// For a bounded range the iterable is the start, and element binds
+    /// the (possibly offset) counter rather than an element load.
     iterable: Inst.Ref,
+    range_end: ?Inst.Ref,
     element: Inst.Ref,
     index: ?Inst.Ref,
+    continue_block: Inst.Index,
+    ends_break: bool,
     body: []const Inst.Index,
     statements: []const Node,
 };
@@ -25,7 +30,8 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     const syntax = tree.fullFor(stmt) orelse return error.UnsupportedBody;
     if (tree.language != .zig_0_17 or syntax.inline_token != null or syntax.label_token != null or syntax.ast.else_expr != .none) return error.UnsupportedBody;
     const inputs = syntax.ast.inputs;
-    if (inputs.len > 2 or tree.nodeTag(inputs[0]) == .for_range) return error.UnsupportedBody;
+    const range = tree.nodeTag(inputs[0]) == .for_range;
+    if (inputs.len > 2 or (range and inputs.len != 1)) return error.UnsupportedBody;
     const indexed = inputs.len == 2;
     if (indexed and tree.nodeTag(inputs[1]) != .for_range) return error.UnsupportedBody;
 
@@ -46,37 +52,57 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     const lengths = zir.extraData(Inst.MultiOp, z.data(len).pl_node.payload_index);
     if (lengths.data.operands_len != 2 * inputs.len) return error.UnsupportedBody;
     const refs = zir.refSlice(lengths.end, lengths.data.operands_len);
-    // Each input contributes a pair. Only the iterable may constrain length.
-    for (refs[1..]) |ref| if (ref != .none) return error.UnsupportedBody;
+    if (refs[0] == .none or range != (refs[1] != .none)) return error.UnsupportedBody;
+    for (refs[2..]) |ref| if (ref != .none) return error.UnsupportedBody;
 
     const branch = zir.extraData(Inst.CondBr, z.data(check[1]).pl_node.payload_index);
     if (branch.data.condition != check[0].toRef() or branch.data.else_body_len != 1) return error.UnsupportedBody;
     const yes = zir.bodySlice(branch.end, branch.data.then_body_len);
     const no = zir.bodySlice(branch.end + yes.len, 1);
-    if (yes.len < 4 or !z.voidBreak(no[0], loop) or !z.voidBreak(yes[yes.len - 1], steps[1]) or z.tag(yes[yes.len - 2]) != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
-    if (z.tag(yes[0]) != .elem_val) return error.UnsupportedBody;
+    if (yes.len < 3 or !z.voidBreak(no[0], loop) or !z.voidBreak(yes[yes.len - 1], steps[1]) or z.tag(yes[yes.len - 2]) != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
+    var binding: usize = 0;
+    var element = index;
+    if (!range or z.tag(yes[0]) == .add) {
+        if (z.tag(yes[0]) != (if (range) Inst.Tag.add else .elem_val)) return error.UnsupportedBody;
+        const elem = z.bin(yes[0]);
+        if (elem.lhs != refs[0] or elem.rhs != index) return error.UnsupportedBody;
+        element = yes[0].toRef();
+        binding = 1;
+    }
     // AstGen inserts a reference next to the value when a field or method
     // takes its address. The capture still binds the value itself.
-    const binding: usize = if (z.tag(yes[1]) == .ref and z.data(yes[1]).un_tok.operand == yes[0].toRef()) 2 else 1;
+    if (z.tag(yes[binding]) == .ref and z.data(yes[binding]).un_tok.operand == element) binding += 1;
     const prefix = binding + 1 + @as(usize, @intFromBool(indexed));
-    if (yes.len < prefix + 2 or !z.capture(yes[binding], yes[0].toRef())) return error.UnsupportedBody;
-    const elem = z.bin(yes[0]);
-    if (elem.lhs != refs[0] or elem.rhs != index) return error.UnsupportedBody;
+    if (yes.len < prefix + 2 or !z.capture(yes[binding], element)) return error.UnsupportedBody;
     // Only a zero-based counter binds the load directly. Other starts
     // introduce an addition, even when the range has no upper bound.
     if (indexed and !z.capture(yes[binding + 1], index)) return error.UnsupportedBody;
 
-    const body = yes[prefix .. yes.len - 2];
+    // A braced body can end with a debug marker after the explicit exit.
+    var body = yes[prefix .. yes.len - 2];
+    if (body.len >= 2 and z.tag(body[body.len - 2]) == .dbg_stmt and z.tag(body[body.len - 1]) == .extended and z.data(body[body.len - 1]).extended.opcode == .dbg_empty_stmt) body = body[0 .. body.len - 2];
     const expr = syntax.ast.then_expr;
     const statements = tree.blockStatements(buf, expr) orelse blk: {
         buf[0] = expr;
         break :blk buf[0..1];
     };
-    try validateStatements(tree, zir, body, statements, false);
-    return .{ .iterable = elem.lhs, .element = yes[0].toRef(), .index = if (indexed) index else null, .body = body, .statements = statements };
+    const terminal = statements.len != 0 and loopControl(tree, statements[statements.len - 1]);
+    const ends_break = terminal and tree.nodeTag(statements[statements.len - 1]) == .@"break";
+    if (terminal and (body.len == 0 or !z.voidBreak(body[body.len - 1], if (ends_break) loop else steps[1]))) return error.UnsupportedBody;
+    try validateStatements(tree, zir, body, statements[0 .. statements.len - @intFromBool(terminal)], true);
+    return .{
+        .iterable = refs[0],
+        .range_end = if (range) refs[1] else null,
+        .element = element,
+        .index = if (indexed) index else null,
+        .continue_block = steps[1],
+        .ends_break = ends_break,
+        .body = body,
+        .statements = statements,
+    };
 }
 
-pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, while_body: bool) error{UnsupportedBody}!void {
+pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, loop_body: bool) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
     var n: usize = 0;
     for (body) |inst| {
@@ -86,7 +112,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             .store_to_inferred_ptr, .dbg_var_ptr => return error.UnsupportedBody,
             else => continue,
         }
-        if (n == statements.len or !matches(tree, statements[n], tag, while_body)) return error.UnsupportedBody;
+        if (n == statements.len or !matches(tree, statements[n], tag, loop_body)) return error.UnsupportedBody;
         n += 1;
     }
     if (n != statements.len) return error.UnsupportedBody;
@@ -106,7 +132,7 @@ pub fn assignment(tree: Ast, node: Node) bool {
     };
 }
 
-pub fn simpleIf(tree: Ast, node: Node, while_body: bool) bool {
+pub fn simpleIf(tree: Ast, node: Node, loop_body: bool) bool {
     if (tree.nodeTag(node) != .if_simple) return false;
     const branch = tree.ifSimple(node);
     if (branch.payload_token != null) return false;
@@ -117,15 +143,15 @@ pub fn simpleIf(tree: Ast, node: Node, while_body: bool) bool {
     } else branch.ast.then_expr;
     return switch (tree.nodeTag(action)) {
         .@"return", .unreachable_literal => true,
-        .@"break", .@"continue" => while_body and loopControl(tree, action),
+        .@"break", .@"continue" => loop_body and loopControl(tree, action),
         else => assignment(tree, action),
     };
 }
 
-fn matches(tree: Ast, node: Node, tag: Inst.Tag, while_body: bool) bool {
+fn matches(tree: Ast, node: Node, tag: Inst.Tag, loop_body: bool) bool {
     switch (tag) {
         .store_node => return assignment(tree, node),
-        .ensure_result_used => return simpleIf(tree, node, while_body),
+        .ensure_result_used => return simpleIf(tree, node, loop_body),
         .dbg_var_val => {
             if (tree.nodeTag(node) != .simple_var_decl) return false;
             const local = tree.simpleVarDecl(node);
@@ -262,20 +288,28 @@ test "guarded return without braces" {
     try testing.expectEqual(.if_simple, f.tree.nodeTag(loop.statements[0]));
 }
 
+test "range captures and terminal loop control" {
+    inline for (.{ "for (0..4) |i| { s += i; continue; }", "for (2..4) |i| { s += i; break; }" }, .{ false, true }) |stmt, exits| {
+        var f = try Fixture.init("fn sum() usize { var s: usize = 0; " ++ stmt ++ " return s; }");
+        defer f.deinit();
+        const loop = try f.read();
+        try testing.expectEqual(exits, loop.ends_break);
+        try testing.expect(loop.range_end != null);
+    }
+}
+
 test "reject extra inputs, unsupported captures and unaccounted statements" {
     inline for (.{
         "inline for (xs) |x| s += x;",
         "for (xs) |x| { s += x; } else { s += 1; }",
         "for (xs) |*x| s += x.*;",
-        "for (0..3) |i| s += i;",
+        "for (0..3, 0..) |i, j| s += i + j;",
         "for (xs, xs) |x, y| s += x + y;",
         "for (xs, 1..) |x, i| s += x + i;",
         "for (xs, 0..3) |x, i| s += x + i;",
         "for (xs, 0..) |_, i| s += i;",
-        "for (xs) |x| { s += x; break; }",
         "for (xs) |x| { defer touch(x); s += x; }",
         "for (xs) |x| { touch(x); s += x; }",
-        "for (xs) |x| { if (x > 0) continue; s += x; }",
         "for (xs) |x| { var t = x; t += 1; s += t; }",
     }) |stmt| {
         errdefer print("failed fixture: {s}\n", .{stmt});

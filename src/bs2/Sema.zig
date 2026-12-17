@@ -1204,6 +1204,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var buf: [2]Ast.Node.Index = undefined;
     const each = if (p.tree.fullFor(stmt) != null) try iteration.decode(p.tree, p.zir, stmt, block, &buf) else null;
     var seq: Sequence = undefined;
+    var start: ?Operand = null;
+    var limit: ?ir.Ref = null;
     var index: ir.Ref = undefined;
     var condition_ref: Inst.Ref = undefined;
     var parts: [2][]const Inst.Index = undefined;
@@ -1214,9 +1216,20 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var carried: [ir.max_loop_values]*ir.Ref = undefined;
     var len: u8 = 0;
     if (each) |e| {
-        const iterable = try s.localAt(e.iterable, 0) orelse return error.UnsupportedExpression;
-        if (iterable != .sequence) return error.UnsupportedExpression;
-        seq = iterable.sequence;
+        if (e.range_end) |stop| {
+            // Snapshot both bounds before the header. A descending range
+            // overflows usize even if its body would immediately break.
+            start = Operand.typed(usize_type, try s.coerce(try s.expression(e.iterable, 0, usize_type), usize_type));
+            const upper = try s.expression(stop, 0, usize_type);
+            limit = (try s.binary(.sub, usize_type, upper, start.?)).value.ref;
+        } else {
+            const iterable = try s.localAt(e.iterable, 0) orelse return error.UnsupportedExpression;
+            if (iterable != .sequence) return error.UnsupportedExpression;
+            seq = iterable.sequence;
+            limit = seq.len;
+        }
+        continue_block = e.continue_block;
+        ends_break = e.ends_break;
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
@@ -1252,7 +1265,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     // Route breaks through the same parallel copies as every other back
     // edge. A cleared flag skips the entire condition, including calls.
     var active: ir.Ref = undefined;
-    if (has_break) {
+    if (has_break and each == null) {
         if (len == carried.len) {
             s.reason = .{ .loop_limit = carried.len - 1 };
             return error.TooManyLoopValues;
@@ -1270,7 +1283,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
     }
     try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .carry(header, initial, len) } });
-    const edge = if (each != null) try s.compare(.lt, index, seq.len, usize_type) else if (has_break) guard: {
+    const edge = if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break) guard: {
         const zero = try s.coerce(.{ .literal = 0 }, byte);
         const live = try s.compare(.neq, active, zero, byte);
         const yes = try s.endArm(try s.boolValue(condition_ref, 0));
@@ -1280,7 +1293,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     } else try s.branch(condition_ref, 0);
     if (edge != .runtime) return error.UnsupportedCondition;
     if (each) |e| {
-        try s.locals.put(s.arena, e.element, try s.elementValue(seq, index));
+        const element: Local = if (start) |base|
+            .{ .integer = try s.binary(.add, usize_type, base, Operand.typed(usize_type, index)) }
+        else
+            try s.elementValue(seq, index);
+        try s.locals.put(s.arena, e.element, element);
         if (e.index) |capture| try s.locals.put(s.arena, capture, .{ .integer = Operand.typed(usize_type, index) });
     }
     for (parts[0]) |inst| {
@@ -1304,15 +1321,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 // later writes on the guard's false edge.
                 var saved: [ir.max_loop_values]ir.Ref = undefined;
                 for (carried[0..len], 0..) |current, j| saved[j] = current.*;
-                _ = try s.repeatLoop(header, carried[0..len], parts[1], exits, result);
+                _ = try s.repeatLoop(header, carried[0..len], parts[1], limit, exits, result);
                 for (carried[0..len], 0..) |current, j| current.* = saved[j];
                 try s.beginElse(test_edge.runtime);
             },
             else => {},
         }
     }
-    if (each != null) index = (try s.binary(.add, usize_type, Operand.typed(usize_type, index), .{ .literal = 1 })).value.ref;
-    const back = try s.repeatLoop(header, carried[0..len], parts[1], ends_break, result);
+    const back = try s.repeatLoop(header, carried[0..len], parts[1], limit, ends_break, result);
     for (carried[0..len], end..) |current, param| {
         current.* = @intCast(param);
         s.values.items[param].kind.loop_param = .{ .entry = header - 1, .guard = edge.runtime, .back = back };
@@ -1320,9 +1336,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     try s.beginElse(edge.runtime);
 }
 
-fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const Inst.Index, exits: bool, result: Program.Result) !ir.Ref {
+fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const Inst.Index, limit: ?ir.Ref, exits: bool, result: Program.Result) !ir.Ref {
     const p = &s.file.program;
-    if (exits) {
+    if (limit) |n| {
+        // The first carried value is the private for counter. Break can
+        // exhaust it directly; continue and fallthrough both advance it.
+        const index = carried[0];
+        index.* = if (exits) n else (try s.binary(.add, usize_type, Operand.typed(usize_type, index.*), .{ .literal = 1 })).value.ref;
+    } else if (exits) {
         carried[carried.len - 1].* = try s.coerce(.{ .literal = 0 }, byte);
     } else for (step) |inst| switch (p.tag(inst)) {
         .store_node => try s.assign(p.storeOperands(inst), null),

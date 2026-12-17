@@ -1525,6 +1525,77 @@ test "loop guards see the updated value and retain parameters across calls" {
     if (native) try execute(image, .{ .exited = 42 });
 }
 
+test "bounded for checks length and transfers current values on continue and break" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn score(first: usize, last: usize) usize {
+        \\    var sum: usize = 0;
+        \\    for (first..last) |i| {
+        \\        sum += 1;
+        \\        if (i == 4) continue;
+        \\        sum += i;
+        \\        if (i == 7) break;
+        \\        sum += 2;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn answer() u8 { return @intCast(score(3, 11)); }
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    const scratch = try worker.allocator().alloc(u64, job.input.values.len);
+    for (0..12) |first| for (0..12) |last| {
+        const actual = job.input.execute(&.{ first, last }, &.{}, scratch, 64);
+        if (first > last) {
+            try testing.expectError(error.Overflow, actual);
+            continue;
+        }
+        var expected: usize = 0;
+        for (first..last) |i| {
+            expected += switch (i) {
+                4 => 1,
+                7 => 8,
+                else => i + 3,
+            };
+            if (i == 7) break;
+        }
+        try testing.expectEqual(expected, try actual);
+    };
+    try testing.expect(try s.accept(try job.run()));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 32 });
+    try testing.expectError(error.Overflow, s.compile("export fn answer() usize { var n: usize = 0; for (5..3) |i| n += i; return n; }", "answer"));
+}
+
+test "indexed slices advance past skipped elements and array breaks bypass the step" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn pair(xs: []const u8) usize {
+        \\    var sum: usize = 0;
+        \\    for (xs, 0..) |x, i| {
+        \\        if (x == 8) continue;
+        \\        sum += i + x;
+        \\        if (i == 2) break;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn answer() u8 {
+        \\    const xs = [_]u8{3, 8, 5, 90};
+        \\    var sum: usize = 0;
+        \\    for (0..4) |i| { sum += i; continue; }
+        \\    for (xs, 0..) |x, i| { sum += x + i; break; }
+        \\    return @intCast(pair(&xs) + sum);
+        \\}
+    , "answer");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 19 });
+}
+
 test "while control transfers the current locals and runs only the selected calls" {
     var s = Session.init(gpa);
     defer s.deinit();
