@@ -194,11 +194,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?ir.Widt
     for (carried[0..len]) |current| {
         try s.arguments.append(s.arena, current.*);
         const width = s.values.items[current.*].width;
-        current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = .{ .entry = header - 1, .back = undefined } } });
+        current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
     }
     try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .{ .target = header, .start = initial, .len = len } } });
     const edge = try s.branch(loop.condition_ref, 0);
-    if (edge != .runtime or edge.runtime != header) return error.UnsupportedCondition;
+    if (edge != .runtime) return error.UnsupportedCondition;
     for (loop.parts) |part| for (part) |inst| {
         switch (p.tag(inst)) {
             .dbg_var_val => {
@@ -220,11 +220,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: ?ir.Widt
     for (carried[0..len], end..) |current, param| {
         try s.arguments.append(s.arena, current.*);
         current.* = @intCast(param);
-        s.values.items[param].kind.loop_param.back = back;
+        s.values.items[param].kind.loop_param = .{ .entry = header - 1, .guard = edge.runtime, .back = back };
     }
     const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     try s.blocks.append(s.arena, .{ .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = len } } });
-    try s.beginElse(header);
+    try s.beginElse(edge.runtime);
 }
 
 fn endReturn(s: *Sema, result: ir.Ref) !void {

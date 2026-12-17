@@ -716,6 +716,30 @@ test "short-circuit conditions call the right operand only on its live path" {
     }
 }
 
+test "a repeat rechecks the entire short-circuit guard" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn check(x: u8) u8 { return 100 / x; }
+        \\export fn reduce(x: u8) u8 {
+        \\    var i = x;
+        \\    while (i != 0 and (i > 20 or check(i) > 6)) i -= 1;
+        \\    return i;
+        \\}
+        \\export fn answer() u8 { return reduce(25); }
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var scratch: [32]u32 = undefined;
+    try testing.expectEqual(0, try job.input.execute(&.{0}, &.{}, &scratch, 16));
+    try testing.expectEqual(0, try job.input.execute(&.{2}, &.{
+        .{ .arguments = &.{2}, .result = 50 },
+        .{ .arguments = &.{1}, .result = 100 },
+    }, &scratch, 32));
+    try testing.expectEqual(20, try job.input.execute(&.{25}, &.{.{ .arguments = &.{20}, .result = 5 }}, &scratch, 64));
+}
+
 test "a loop guard returns the updated local before the continue expression" {
     var s = Session.init(gpa);
     defer s.deinit();
