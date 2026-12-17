@@ -596,7 +596,8 @@ pub const Function = struct {
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .call => {
                         try budget.chargeBranch();
-                        frame.* = .{ .function = frame.function, .block = index, .next = @intCast(i + 1) };
+                        frame.block = index;
+                        frame.next = @intCast(i + 1);
                         return null;
                     },
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
@@ -665,6 +666,111 @@ pub const Frame = struct {
     function: Ref,
     block: Ref = 0,
     next: ?Ref = null,
+    body: Function = undefined,
+    data: []const u64 = &.{},
+};
+
+fn validateBody(body: Function, data: []const u64) !void {
+    try body.validate();
+    for (body.values) |v| {
+        if (v.kind == .data and v.kind.data >= data.len) return error.InvalidRef;
+    }
+}
+
+fn validateCall(caller: Function, site: Ref, callee: Function) !void {
+    const v = caller.values[site];
+    const call = v.kind.call;
+    try callee.checkArity(call.len);
+    if (callee.result != v.width) return error.WidthMismatch;
+    for (caller.arguments[call.start..][0..call.len], 0..) |ref, slot| {
+        if (caller.values[ref].width != callee.values[slot].width) return error.WidthMismatch;
+    }
+}
+
+/// Borrow immutable bodies and data through each invocation's return, and
+/// parameters, disjoint workspaces and memory through the entire evaluation.
+/// Discard after failure or completion. Memory effects and quota charges survive.
+pub const Machine = struct {
+    parameters: []const u64,
+    frames: []Frame,
+    scratch: []u64,
+    budget: Budget,
+    mem: *memory.Memory,
+    depth: usize = 0,
+    used: usize = 0,
+    state: enum { running, suspended, stopped } = .running,
+
+    pub const Event = union(enum) {
+        done: u64,
+        call: struct {
+            caller: Ref,
+            site: Ref,
+            /// Actual values in operand order, borrowed until enter.
+            arguments: []const u64,
+        },
+    };
+
+    pub fn init(id: Ref, body: Function, data: []const u64, parameters: []const u64, frames: []Frame, scratch: []u64, limit: Budget, mem: *memory.Memory) !Machine {
+        try validateBody(body, data);
+        return start(id, body, data, parameters, frames, scratch, limit, mem);
+    }
+
+    fn start(id: Ref, body: Function, data: []const u64, parameters: []const u64, frames: []Frame, scratch: []u64, limit: Budget, mem: *memory.Memory) !Machine {
+        try body.checkArity(parameters.len);
+        if (frames.len == 0) return error.DepthExceeded;
+        var m: Machine = .{ .parameters = parameters, .frames = frames, .scratch = scratch, .budget = limit, .mem = mem };
+        try m.push(id, body, data);
+        return m;
+    }
+
+    fn push(m: *Machine, id: Ref, body: Function, data: []const u64) !void {
+        if (body.values.len > m.scratch.len - m.used) return error.NoSpaceLeft;
+        body.clearAllocations(m.scratch[m.used..]);
+        m.frames[m.depth] = .{ .function = id, .body = body, .data = data };
+        m.depth += 1;
+        m.used += body.values.len;
+        m.state = .running;
+    }
+
+    /// Supply the body for the last call. IDs are opaque to the machine.
+    pub fn enter(m: *Machine, id: Ref, body: Function, data: []const u64) !void {
+        if (m.state != .suspended) return error.CallMismatch;
+        errdefer m.state = .stopped;
+        const caller = m.frames[m.depth - 1];
+        try validateBody(body, data);
+        try validateCall(caller.body, caller.next.? - 1, body);
+        try m.push(id, body, data);
+    }
+
+    /// Run through nested returns until the next call or the entry's return.
+    pub fn step(m: *Machine) !Event {
+        if (m.state != .running) return error.CallMismatch;
+        m.state = .stopped;
+        while (true) {
+            const frame = &m.frames[m.depth - 1];
+            const f = frame.body;
+            const slots = m.scratch[m.used - f.values.len .. m.used];
+            const args = if (m.depth == 1) m.parameters else slots;
+            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data)) |result| {
+                if (m.depth == 1) return .{ .done = result };
+                m.depth -= 1;
+                m.used -= slots.len;
+                const caller = m.frames[m.depth - 1];
+                m.scratch[m.used - caller.body.values.len + (caller.next.? - 1)] = result;
+                continue;
+            }
+
+            if (m.depth == m.frames.len) return error.DepthExceeded;
+            const site = frame.next.? - 1;
+            const call = f.values[site].kind.call;
+            // Stage directly in the next frame's leading parameter slots.
+            if (call.len > m.scratch.len - m.used) return error.NoSpaceLeft;
+            const actual = m.scratch[m.used..][0..call.len];
+            for (f.arguments[call.start..][0..call.len], actual) |ref, *arg| arg.* = slots[ref];
+            m.state = .suspended;
+            return .{ .call = .{ .caller = frame.function, .site = site, .arguments = actual } };
+        }
+    }
 };
 
 pub const Program = struct {
@@ -676,6 +782,11 @@ pub const Program = struct {
         calls: []const Target = &.{},
         /// Virtual addresses in the Memory supplied to execute, indexed by .data.
         data: []const u64 = &.{},
+
+        pub fn target(def: Definition, site: Ref) !Ref {
+            const index = std.sort.binarySearch(Target, def.calls, site, Target.compare) orelse return error.CallMismatch;
+            return def.calls[index].function;
+        }
     };
 
     pub const Target = struct {
@@ -688,22 +799,15 @@ pub const Program = struct {
     };
 
     fn validate(p: Program) !void {
-        for (p.functions) |def| try def.body.validate();
+        for (p.functions) |def| try validateBody(def.body, def.data);
         for (p.functions) |def| {
             const f = def.body;
             var targets = def.calls;
             for (f.values, 0..) |v, i| {
-                if (v.kind == .data and v.kind.data >= def.data.len) return error.InvalidRef;
                 if (v.kind != .call) continue;
                 if (targets.len == 0 or targets[0].site != i) return error.CallMismatch;
                 if (targets[0].function >= p.functions.len) return error.InvalidRef;
-                const callee = p.functions[targets[0].function].body;
-                const call = v.kind.call;
-                try callee.checkArity(call.len);
-                if (callee.result != v.width) return error.WidthMismatch;
-                for (f.arguments[call.start..][0..call.len], 0..) |ref, slot| {
-                    if (f.values[ref].width != callee.values[slot].width) return error.WidthMismatch;
-                }
+                try validateCall(f, targets[0].site, p.functions[targets[0].function].body);
                 targets = targets[1..];
             }
             if (targets.len != 0) return error.CallMismatch;
@@ -717,44 +821,16 @@ pub const Program = struct {
     pub fn execute(p: Program, entry: Ref, parameters: []const u64, frames: []Frame, scratch: []u64, limit: Budget, mem: *memory.Memory) !u64 {
         if (entry >= p.functions.len) return error.InvalidRef;
         try p.validate();
-        const root = p.functions[entry].body;
-        try root.checkArity(parameters.len);
-        if (frames.len == 0) return error.DepthExceeded;
-        if (scratch.len < root.values.len) return error.NoSpaceLeft;
-        frames[0] = .{ .function = entry };
-        root.clearAllocations(scratch);
-        var depth: usize = 1;
-        var base: usize = 0;
-        var budget = limit;
-        while (true) {
-            const frame = &frames[depth - 1];
-            const def = p.functions[frame.function];
-            const f = def.body;
-            const slots = scratch[base..][0..f.values.len];
-            // Nested arguments already occupy the leading parameter slots.
-            const args = if (depth == 1) parameters else slots;
-            if (try f.runUntilCall(frame, args, slots, &budget, mem, def.data)) |result| {
-                if (depth == 1) return result;
-                depth -= 1;
-                const caller = frames[depth - 1];
-                base -= p.functions[caller.function].body.values.len;
-                scratch[base + (caller.next.? - 1)] = result;
-                continue;
-            }
-
-            if (depth == frames.len) return error.DepthExceeded;
-            const site = frame.next.? - 1;
-            const binding = std.sort.binarySearch(Target, def.calls, site, Target.compare).?;
-            const target = def.calls[binding].function;
-            const callee = p.functions[target].body;
-            base += slots.len;
-            if (callee.values.len > scratch.len - base) return error.NoSpaceLeft;
-            callee.clearAllocations(scratch[base..]);
-            const call = f.values[site].kind.call;
-            for (f.arguments[call.start..][0..call.len], 0..) |ref, slot| scratch[base + slot] = slots[ref];
-            frames[depth] = .{ .function = target };
-            depth += 1;
-        }
+        const root = p.functions[entry];
+        var m = try Machine.start(entry, root.body, root.data, parameters, frames, scratch, limit, mem);
+        while (true) switch (try m.step()) {
+            .done => |result| return result,
+            .call => |call| {
+                const target = try p.functions[call.caller].target(call.site);
+                const def = p.functions[target];
+                try m.push(target, def.body, def.data);
+            },
+        };
     }
 };
 
@@ -899,6 +975,71 @@ test "direct calls bind by site across skipped arms and propagate unused traps" 
     try testing.expectError(error.ReachedUnreachable, p.execute(0, &.{0}, &stack, &words, .{ .blocks = 3 }, &mem));
     param[0].width = .word;
     try testing.expectError(error.WidthMismatch, p.execute(0, &.{17}, &stack, &words, .{ .blocks = 3 }, &mem));
+
+    // Lazy execution never asks for the incompatible arm.
+    var m = try Machine.init(41, choose, &.{}, &.{17}, &stack, &words, .{ .blocks = 3 }, &mem);
+    const call = (try m.step()).call;
+    try testing.expectEqual(41, call.caller);
+    try testing.expectEqual(3, call.site);
+    try testing.expectEqualSlices(u64, &.{17}, call.arguments);
+    try testing.expectError(error.CallMismatch, m.step());
+    try m.enter(97, identity, &.{});
+    try testing.expectEqual(17, (try m.step()).done);
+    try testing.expectError(error.CallMismatch, m.step());
+
+    m = try Machine.init(41, choose, &.{}, &.{0}, &stack, &words, .{ .blocks = 3 }, &mem);
+    try testing.expectEqual(2, (try m.step()).call.site);
+    try testing.expectError(error.WidthMismatch, m.enter(98, fail, &.{}));
+    try testing.expectError(error.CallMismatch, m.step());
+}
+
+test "suspended calls stage ordered arguments and check each frame before execution" {
+    const caller: Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 2 } } },
+        },
+        .arguments = &.{ 1, 0 },
+        .blocks = &.{returns(4, 3)},
+        .result = .qword,
+    };
+    const leaf: Function = .{
+        .values = &.{ caller.values[0], caller.values[1], .{ .width = .qword, .kind = .{ .data = 0 } } },
+        .arguments = &.{},
+        .blocks = &.{returns(3, 2)},
+        .result = .qword,
+    };
+    var mem = memory.Memory.init(&.{});
+    var stack: [3]Frame = undefined;
+    var words: [11]u64 = undefined;
+    const limit: Budget = .{ .blocks = 3 };
+    const args = [_]u64{ 5, 13 };
+    var m = try Machine.init(7, caller, &.{}, &args, &stack, &words, limit, &mem);
+    try testing.expectError(error.CallMismatch, m.enter(9, caller, &.{}));
+    try testing.expectEqualSlices(u64, &.{ 13, 5 }, (try m.step()).call.arguments);
+    try m.enter(9, caller, &.{});
+    const inner = (try m.step()).call;
+    try testing.expectEqual(9, inner.caller);
+    try testing.expectEqualSlices(u64, &args, inner.arguments);
+    try m.enter(11, leaf, &.{24});
+    try testing.expectEqual(42, (try m.step()).done);
+
+    m = try Machine.init(7, caller, &.{}, &args, &stack, &words, limit, &mem);
+    _ = try m.step();
+    try testing.expectError(error.InvalidRef, m.enter(11, leaf, &.{}));
+    m = try Machine.init(7, caller, &.{}, &args, stack[0..1], &words, limit, &mem);
+    try testing.expectError(error.DepthExceeded, m.step());
+    m = try Machine.init(7, caller, &.{}, &args, &stack, words[0..5], limit, &mem);
+    try testing.expectError(error.NoSpaceLeft, m.step());
+    m = try Machine.init(7, caller, &.{}, &args, &stack, words[0..6], limit, &mem);
+    _ = try m.step();
+    try testing.expectError(error.NoSpaceLeft, m.enter(11, leaf, &.{24}));
+    m = try Machine.init(7, caller, &.{}, &args, &stack, &words, .{ .blocks = 1 }, &mem);
+    _ = try m.step();
+    try m.enter(11, leaf, &.{24});
+    try testing.expectError(error.BudgetExceeded, m.step());
 }
 
 test "direct calls share effects and allocate fresh objects on frame reuse" {
@@ -1253,6 +1394,28 @@ test "loop guard rejoins both short circuits and skips calls and division at zer
     var scratch: [values.len]u64 = undefined;
     try testing.expectEqual(0, try f.execute(&.{}, &calls, &scratch, 19));
     try testing.expectError(error.BudgetExceeded, f.execute(&.{}, &calls, &scratch, 18));
+
+    const identity: Function = .{
+        .values = &.{.{ .width = .byte, .kind = .{ .parameter = 0 } }},
+        .arguments = &.{},
+        .blocks = &.{returns(1, 0)},
+        .result = .byte,
+    };
+    var mem = memory.Memory.init(&.{});
+    var stack: [2]Frame = undefined;
+    var words: [10]u64 = undefined;
+    var left: u32 = 4;
+    var m = try Machine.init(8, f, &.{}, &.{}, &stack, &words, .{ .blocks = 21, .branches_left = &left }, &mem);
+    for ([_]u64{ 2, 1 }) |n| {
+        const call = (try m.step()).call;
+        try testing.expectEqual(8, call.caller);
+        try testing.expectEqual(4, call.site);
+        try testing.expectEqualSlices(u64, &.{n}, call.arguments);
+        try m.enter(3, identity, &.{});
+    }
+    try testing.expectEqual(0, (try m.step()).done);
+    try testing.expectEqual(0, left);
+
     for ([_]Ref{ 0, 1, 2, 4, 6, 8, 9, 0xffffffff }) |bad| {
         values[3].kind.loop_param.guard = bad;
         try testing.expectError(error.InvalidRef, f.validate());

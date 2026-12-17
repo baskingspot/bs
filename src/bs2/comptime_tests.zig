@@ -5,6 +5,44 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "changing a comptime argument stops demanding a broken transitive body" {
+    const taken = "export fn main() u8 { const n = comptime @import(\"helper.zig\").pick(1); return n; }";
+    const skipped = "export fn main() u8 { const n = comptime @import(\"helper.zig\").pick(0); return n; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = taken },
+        .{ .path = "helper.zig", .bytes = "pub fn pick(x: u8) u8 { return if (x == 0) 17 else @import(\"leaf.zig\").read(); }" },
+        .{ .path = "leaf.zig", .bytes = "pub fn read() u8 { return 4; }" },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    gpa.free(try s.compileFiles(&files, "main"));
+    files[2].bytes = "pub fn read() u8 { return @import(\"root\").missing(); }";
+    try testing.expectError(error.UnknownFunction, s.beginFiles(&files, "main"));
+    files[0].bytes = skipped;
+    try s.beginFiles(&files, "main");
+    try testing.expectEqual(null, s.diagnostic);
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var slots: [8]u64 = undefined;
+    try testing.expectEqual(17, try job.input.execute(&.{}, &.{}, &slots, 1));
+    try testing.expectEqual(null, try s.next(worker.allocator()));
+}
+
+test "an extern reached through a computed branch fails only when executed" {
+    const source =
+        \\extern fn outside() u8;
+        \\fn calculate(x: u8) u8 { return x + 1; }
+        \\fn choose(x: u8) u8 { return if (calculate(x) == 42) 17 else outside(); }
+        \\
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.ComptimeExtern, s.begin(source ++ "export fn main() u8 { return comptime choose(7); }", "main"));
+    try s.begin(source ++ "export fn main() u8 { return comptime choose(41); }", "main");
+    try testing.expectEqual(0, s.state.building.units.get("main").?.relocations.len);
+}
+
 test "comptime calls fold the transitive body without emitting its code" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const math = @import("math.zig");

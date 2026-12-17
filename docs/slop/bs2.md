@@ -63,7 +63,11 @@ test "increment" { if (increment(41) != 42) return error.Wrong; }
 
 Tests and private `!void` functions can propagate errors through direct `try` calls. Success continues, `error.SkipZigTest` skips the test and any other error fails it. These are the only observable cases for now. General error payloads and nested tests are still out of scope. A selected unsupported body fails compilation.
 
-An explicit `comptime f(args)` builds a temporary call graph and runs the same typed IR interpreter used to check generated code. The argument wrapper can capture known scalars. The graph owns virtual arrays, string data and call frames. Only the result and the order of reached namespaces escape. `comptime try f()` unwraps the error during compilation. `try comptime f()` instead propagates it from the caller, so a failing test can still compile.
+An explicit `comptime f(args)` or local `comptime { ... }` runs the same typed IR interpreter used to check generated code. The argument wrapper can capture known scalars. The graph owns virtual arrays, string data and call frames. Only the result and the order of reached namespaces escape. `comptime try f()` unwraps the error during compilation. `try comptime f()` instead propagates it from the caller, so a failing test can still compile.
+
+The interpreter suspends at each executed call with its caller, site and argument words. Sema supplies a body only on entry. A broken function or an extern behind an untaken edge therefore cannot fail evaluation just because its signature was bound. In a three-file regression, changing the selected leaf to call a missing function failed compilation. Changing only the argument to skip that leaf then produced 17. The eager graph builder reported the missing function again.
+
+Grow frames and scratch at suspension rather than reserving the maximum on every invocation. Building an object with 1,024 exports folding one call each took 200 ms instead of 410 ms with the full reservation (nine interleaved Debug runs, medians, byte-identical output).
 
 Runtime signature checks cannot validate a folded result after an imported helper's body changes. Reanalyze the unit containing the evaluation on edits and retain unrelated units. Removing this check incorrectly reused both functions in a three-file edit instead of just the runtime helper. An identical executable request still takes the relink path.
 
