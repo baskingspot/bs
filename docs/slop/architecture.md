@@ -2498,10 +2498,13 @@ rewrite rules (`src/codegen/unroll.zig`, from `Emit.submit`): a `for`
 loop in the shape Sema gives a loop over comptime-known arrays or a
 constant range (a `usize` counter alloc set to a constant before the
 loop, `i < N` against a constant, `i +% 1`, and no other use of the
-counter) runs at most 8 times and copies at most 256 instructions in
-all, becomes one copy of its body per iteration, each in a block that
+counter) becomes one copy of its body per iteration, each in a block that
 `continue` exits, with the counter's load replaced by the iteration's
-constant. `N` may also be the length of a slice built with a constant
+constant. The loop must run at most 8 times and copy at most 256
+instructions in all. The extra iterations may add at most 4096 bytes
+of locals and call results, counted before copy elision: each copy
+gets its own frame slots even though the iterations run in sequence.
+`N` may also be the length of a slice built with a constant
 length, directly or through a `const` local stored once, as
 `std.mem.swap`'s loop over `@ptrCast` byte slices of `*T`. The copies reuse the inliner's `Copier`. The rewrite rules
 then fold what the constants make constant: elements of the constant

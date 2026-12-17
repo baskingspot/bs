@@ -15,6 +15,7 @@ const InternPool = @import("../InternPool.zig");
 const Index = InternPool.Index;
 const Ir = @import("../Ir.zig");
 const Inst = Ir.Inst;
+const Type = @import("../Type.zig");
 const inline_ir = @import("inline.zig");
 const Ssa = @import("Ssa.zig");
 
@@ -233,8 +234,9 @@ const Nested = struct {
     ir: *const Ir,
     out: *std.ArrayList(Inst.Index),
     gpa: Allocator = undefined,
-    count_only: bool = false,
+    count_only: ?*const InternPool = null,
     n: u32 = 0,
+    stack_bytes: u64 = 0,
     ok: bool = true,
 
     fn body(it: *Nested, insts: []const Inst.Index) Allocator.Error!void {
@@ -242,7 +244,16 @@ const Nested = struct {
         for (insts) |inst| {
             const data = ir.instructions.items(.data)[@backingInt(inst)];
             const tag = ir.instructions.items(.tag)[@backingInt(inst)];
-            if (it.count_only) it.n += 1 else try it.out.append(it.gpa, inst);
+            if (it.count_only) |ip| {
+                it.n += 1;
+                // Each copy gets separate frame slots. Count call results
+                // too: a large return can need storage even without a local.
+                it.stack_bytes +|= switch (tag) {
+                    .alloc => if (data.ty == .none) 0 else Type.abiSize(ip, Type.ptrInfo(ip, data.ty).child),
+                    .call => Type.abiSize(ip, ir.extraData(Ir.Call, data.pl_op.payload).data.ret_ty),
+                    else => 0,
+                };
+            } else try it.out.append(it.gpa, inst);
             switch (tag) {
                 // `Copier` does not copy these.
                 .ret_addr, .frame_addr, .err_return_trace, .set_err_return_trace, .assembly, .c_va_start, .c_va_arg, .c_va_copy, .arg => it.ok = false,
@@ -351,9 +362,11 @@ const Finder = struct {
             return .{ .outer = outer, .counter = counter, .cont = cont, .body_start = x.end, .body_len = x.data.then_body_len, .start = 0, .trips = 0, .swap = sw };
         if (end - start > max_trips) return null;
         const trips: u32 = @intCast(end - start);
-        var n: Nested = .{ .ir = ir, .out = undefined, .count_only = true };
+        var n: Nested = .{ .ir = ir, .out = undefined, .count_only = f.ip };
         n.body(then_body) catch unreachable;
         if (!n.ok or n.n * trips > max_copied) return null;
+        // Allow at most one extra page, excluding the original iteration.
+        if (n.stack_bytes *| (trips - 1) > 4096) return null;
         return .{ .outer = outer, .counter = counter, .cont = cont, .body_start = x.end, .body_len = x.data.then_body_len, .start = start, .trips = trips };
     }
 

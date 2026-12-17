@@ -1,5 +1,5 @@
 //! exit: 0
-//! stderr: "13\nOops 1\n11 7 3\n4 4\n"
+//! stderr: "13 34\nOops 1\n11 7 3\n4 4\n"
 //! Results of a few hundred kilobytes returned through an error union
 //! take no frame copies (docs/slop/architecture.md, "Copy elision"):
 //! the callee builds its result in the caller's memory, even though an
@@ -20,6 +20,15 @@ fn run(out: *u32) void {
     _ = &x;
     out.* = x.a + x.lookup.head[5] + x.lookup.pos + x.b;
 }
+// As in zquic's transport parameter tests, one iteration fits the stack
+// but unrolling the loop gives each iteration its own large result slot.
+fn loop(out: *u32) void {
+    for (0..4) |i| {
+        var x = init(false) catch unreachable;
+        _ = &x;
+        out.* += x.lookup.head[i] + @as(u32, @intCast(i));
+    }
+}
 const Small = struct { a: u64, b: u64, c: u64, pad: [6]u64 };
 noinline fn small(i: u32) error{Stop}!Small {
     if (i == 2) return error.Stop;
@@ -36,7 +45,10 @@ pub fn main() !void {
     var r: u32 = 0;
     const t = try std.Thread.spawn(.{ .stack_size = 640 * 1024 }, run, .{&r});
     t.join();
-    std.debug.print("{d}\n", .{r});
+    var sum: u32 = 0;
+    const u = try std.Thread.spawn(.{ .stack_size = 640 * 1024 }, loop, .{&sum});
+    u.join();
+    std.debug.print("{d} {d}\n", .{ r, sum });
     if (init(true)) |v| {
         std.debug.print("{d}\n", .{v.a});
     } else |e| std.debug.print("{t} {d}\n", .{ e, @intFromBool(e == error.Oops) });
