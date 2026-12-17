@@ -13,6 +13,11 @@ pub const Test = struct {
     decl: Zir.Inst.Index,
     /// Index in the snapshot's file table. ZIR indices are local to this file.
     file_index: u32,
+    container: Zir.Inst.Index = .main_struct_inst,
+
+    pub fn isRoot(t: Test) bool {
+        return t.file_index == 0 and t.container == .main_struct_inst;
+    }
 };
 
 /// Call once per reached main-module file, with its normalized module-relative path.
@@ -24,23 +29,28 @@ pub fn discoverFile(
     path: []const u8,
     filters: []const []const u8,
 ) Allocator.Error![]const Test {
-    const stem = path[0 .. path.len - Io.Dir.path.extension(path).len];
-    if (std.mem.findAny(u8, stem, "/\\") == null) return scan(arena, zir, file_index, stem, filters);
-    const namespace = try arena.dupe(u8, stem);
-    for (namespace) |*byte| {
-        if (byte.* == '/' or byte.* == '\\') byte.* = '.';
-    }
-    return scan(arena, zir, file_index, namespace, filters);
+    return discoverNamespace(arena, zir, file_index, path, .main_struct_inst, null, filters);
 }
 
-fn scan(
+pub fn discoverNamespace(
     arena: Allocator,
     zir: *const Zir,
     file_index: usize,
-    namespace: []const u8,
+    path: []const u8,
+    container: Zir.Inst.Index,
+    owner: ?[]const u8,
     filters: []const []const u8,
 ) Allocator.Error![]const Test {
-    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    var namespace = path[0 .. path.len - Io.Dir.path.extension(path).len];
+    if (std.mem.findAny(u8, namespace, "/\\") != null) {
+        const dotted = try arena.dupe(u8, namespace);
+        for (dotted) |*byte| {
+            if (byte.* == '/' or byte.* == '\\') byte.* = '.';
+        }
+        namespace = dotted;
+    }
+    if (owner) |name| namespace = try arena.print("{s}.{s}", .{ namespace, name });
+    const decls = zir.getStructDecl(container).decls;
     // Explicit names win even when declared after a test. Reserve generated
     // names before filtering so changing filters cannot rename another test.
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -76,7 +86,7 @@ fn scan(
                 if (std.mem.find(u8, name, filter) != null) break;
             } else continue;
         }
-        try selected.append(arena, .{ .name = name, .decl = i, .file_index = @intCast(file_index) });
+        try selected.append(arena, .{ .name = name, .decl = i, .file_index = @intCast(file_index), .container = container });
     }
     return selected.items;
 }

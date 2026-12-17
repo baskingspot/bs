@@ -12,6 +12,43 @@ fn build(s: *Session, source: [:0]const u8, filters: []const []const u8) ![]u8 {
     return s.finish();
 }
 
+test "file comptime reaches named tests once and replay follows edits and filters" {
+    const prefix =
+        \\fn same() void {}
+        \\test "same" {}
+        \\test same {}
+        \\const Cold = struct { test "same" { @compileError("cold"); } };
+        \\const Box = struct { test "same" {
+    ;
+    const base = prefix ++ " return error.SkipZigTest; } };";
+    const check = "\ncomptime { _ = Box; _ = Box; }";
+    const reached = base ++ check;
+    const shifted = "const pad = 1;\n" ++ reached;
+    const names = [_][]const u8{ "root.test.same", "root.decltest.same", "root.Box.test.same" };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, []const []const u8, []const []const u8, usize }{
+        .{ reached, &.{}, &names, 0 },
+        .{ prefix ++ "} };" ++ check, &.{}, &names, 2 },
+        .{ reached, &.{}, &names, 2 },
+        .{ shifted, &.{"Box"}, names[2..], 1 },
+        .{ base, &.{"Box"}, &.{}, 0 },
+        .{ reached, &.{"same"}, &names, 0 },
+    }) |case| {
+        const image = try build(&s, case[0], case[1]);
+        defer gpa.free(image);
+        const selected = s.committed.?.tests.?;
+        try testing.expectEqual(case[2].len, selected.len);
+        for (case[2], selected) |name, t| try testing.expectEqualStrings(name, t.name);
+        try testing.expectEqual(case[3], s.committed.?.reused);
+        var clean = Session.init(gpa);
+        defer clean.deinit();
+        const fresh = try build(&clean, case[0], case[1]);
+        defer gpa.free(fresh);
+        try testing.expectEqualSlices(u8, fresh, image);
+    }
+}
+
 test "local helpers follow test demand, not filtered slots or absolute ZIR indices" {
     const source =
         \\test "first" {

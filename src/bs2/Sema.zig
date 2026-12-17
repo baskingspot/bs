@@ -94,7 +94,7 @@ bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation),
 imports: std.ArrayList(ImportObservation),
 evaluation: *Comptime,
-evaluations: std.ArrayList(struct { order: u32, reached: []const usize }),
+evaluations: std.ArrayList(struct { order: u32, reached: Target }),
 outer: ?*Sema,
 error_file: ?*const Files.File,
 next_order: u32,
@@ -142,13 +142,23 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
     };
 }
 
-pub fn orderedTargets(s: *const Sema, targets: *std.ArrayList([]const usize)) !void {
+pub const Target = union(enum) {
+    files: []const usize,
+    named: struct { file: usize, name: []const u8, container: Inst.Index },
+};
+
+pub fn visit(s: *Sema, target: Target) !void {
+    try s.evaluations.append(s.arena, .{ .order = s.next_order, .reached = target });
+    s.next_order += 1;
+}
+
+pub fn orderedTargets(s: *const Sema, targets: *std.ArrayList(Target)) !void {
     try targets.resize(s.arena, s.queries.items.len + s.bindings.items.len + s.scalars.items.len + s.imports.items.len + s.evaluations.items.len);
-    for (s.queries.items) |binding| targets.items[binding.dependency.order] = binding.reached;
-    for (s.bindings.items) |binding| targets.items[binding.dependency.order] = binding.reached;
-    for (s.scalars.items) |scalar| targets.items[scalar.read.order] = scalar.reached;
-    for (s.imports.items) |imp| targets.items[imp.read.order] = imp.reached;
-    for (s.evaluations.items) |visit| targets.items[visit.order] = visit.reached;
+    for (s.queries.items) |binding| targets.items[binding.dependency.order] = .{ .files = binding.reached };
+    for (s.bindings.items) |binding| targets.items[binding.dependency.order] = .{ .files = binding.reached };
+    for (s.scalars.items) |scalar| targets.items[scalar.read.order] = .{ .files = scalar.reached };
+    for (s.imports.items) |imp| targets.items[imp.read.order] = .{ .files = imp.reached };
+    for (s.evaluations.items) |v| targets.items[v.order] = v.reached;
 }
 
 pub fn checkDeclaration(s: *Sema, i: Inst.Index) !void {
@@ -260,7 +270,9 @@ fn wrapBlock(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.In
             },
             .ensure_result_non_error => {
                 if (tree.nodeTag(stmt) != .assign) return error.UnsupportedBody;
-                try s.bindLocal(p.data(i).un_node.operand);
+                const ref = p.data(i).un_node.operand;
+                if (try s.discardNamespace(ref)) continue;
+                try s.bindLocal(ref);
             },
             .ensure_result_used => {
                 if (tree.nodeTag(stmt) == .@"try") {
@@ -296,6 +308,20 @@ fn wrapBlock(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.In
     if (count != statements.len) return error.UnsupportedBody;
     try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
     return s.finish(.qword);
+}
+
+fn discardNamespace(s: *Sema, ref: Inst.Ref) !bool {
+    const p = &s.file.program;
+    const name = p.declName(ref) catch return false;
+    const decl = p.decls.get(name) orelse return false;
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return false;
+    const body = decl.value_body orelse return false;
+    if (body.len != 2 or (p.result(body) catch return false) != body[0].toRef()) return false;
+    const container = body[0];
+    if (p.tag(container) != .extended or p.data(container).extended.opcode != .struct_decl) return false;
+    try p.checkDecl(decl);
+    try s.visit(.{ .named = .{ .file = s.files.by_path.getIndex(s.file.path).?, .name = name, .container = container } });
+    return true;
 }
 
 fn blockFailure(s: *Sema, i: Inst.Index) !void {
@@ -2004,7 +2030,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
         // machine code. Preserve namespace reachability without a relocation.
         if (s.inline_depth >= 16) return error.DepthExceeded;
         if (s.evaluations.items.len >= 1024) return error.BudgetExceeded;
-        try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
+        try s.evaluations.append(s.arena, .{ .order = order, .reached = .{ .files = reached.items } });
         return .{ .ty = sig.result, .value = try s.expand(decl, info, &sig, inputs[0..slots]) };
     }
     try s.bindings.append(s.arena, .{

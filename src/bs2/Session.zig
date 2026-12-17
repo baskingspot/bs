@@ -112,7 +112,7 @@ const Snapshot = struct {
         functions: std.ArrayList(usize) = .empty,
         tests: std.ArrayList(runner.Test) = .empty,
         symbols: std.ArrayList([]const u8) = .empty,
-        seen: std.AutoHashMapUnmanaged(usize, void) = .empty,
+        seen: std.AutoHashMapUnmanaged(struct { usize, frontend.Zir.Inst.Index }, void) = .empty,
         checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index }) = .empty,
         checked: usize = 0,
 
@@ -125,26 +125,40 @@ const Snapshot = struct {
             }
         }
 
-        fn reach(q: *Queue, s: *Snapshot, index: usize) !void {
-            if ((try q.seen.getOrPut(q.scratch, index)).found_existing) return;
+        fn reach(q: *Queue, s: *Snapshot, index: usize, container: frontend.Zir.Inst.Index, owner: ?[]const u8) !void {
+            if ((try q.seen.getOrPut(q.scratch, .{ index, container })).found_existing) return;
             const file = s.files.by_path.values()[index];
-            for (file.program.checks) |i| try q.checks.append(q.scratch, .{ .file = file, .index = i });
+            const zir = &file.program.zir;
+            if (owner == null) {
+                for (file.program.checks) |i| try q.checks.append(q.scratch, .{ .file = file, .index = i });
+            } else {
+                for (zir.getStructDecl(container).decls) |i| {
+                    const decl = zir.getDeclaration(i);
+                    if (decl.linkage == .@"export") return error.UnsupportedDeclaration;
+                    if (decl.kind == .@"comptime") try q.checks.append(q.scratch, .{ .file = file, .index = i });
+                }
+            }
             const selection = q.selection orelse return;
             if (!import_path.isMain(file.path)) return;
-            try q.exports(file);
+            if (owner == null) try q.exports(file);
             const a = s.arena.allocator();
             const tests = switch (selection) {
                 .none => return,
-                .filters => |filters| try runner.discoverFile(a, &file.program.zir, index, file.path, filters),
+                .filters => |filters| try runner.discoverNamespace(a, zir, index, file.path, container, owner, filters),
                 .root_decl => |decl| blk: {
-                    if (index != 0) return;
-                    const all = try runner.discoverFile(a, &file.program.zir, index, file.path, &.{});
+                    if (index != 0 or owner != null) return;
+                    const all = try runner.discoverFile(a, zir, index, file.path, &.{});
                     for (all, 0..) |t, i| if (t.decl == decl) break :blk all[i..][0..1];
                     return error.TestNotFound;
                 },
             };
             for (tests) |t| {
-                const symbol = try a.print(":test:{s}:{s}", .{ file.path, t.name });
+                // Dots in quoted identifiers and test strings can give two
+                // different namespace boundaries the same display name.
+                const symbol = if (owner) |name|
+                    try a.print(":nested:{s}:{d}:{s}", .{ file.path, name.len, t.name })
+                else
+                    try a.print(":test:{s}:{s}", .{ file.path, t.name });
                 try q.symbols.append(a, symbol);
                 try q.roots.append(q.scratch, q.work.count());
                 try q.work.put(q.scratch, symbol, .{ .test_root = t });
@@ -152,9 +166,12 @@ const Snapshot = struct {
             try q.tests.appendSlice(a, tests);
         }
 
-        fn follow(q: *Queue, s: *Snapshot, sema: *const Sema, targets: *std.ArrayList([]const usize)) !void {
+        fn follow(q: *Queue, s: *Snapshot, sema: *const Sema, targets: *std.ArrayList(Sema.Target)) !void {
             try sema.orderedTargets(targets);
-            for (targets.items) |path| for (path) |index| try q.reach(s, index);
+            for (targets.items) |target| switch (target) {
+                .files => |path| for (path) |index| try q.reach(s, index, .main_struct_inst, null),
+                .named => |ns| try q.reach(s, ns.file, ns.container, ns.name),
+            };
         }
 
         fn next(q: *Queue, i: usize) ?usize {
@@ -175,7 +192,7 @@ const Snapshot = struct {
     fn roots(s: *Snapshot, selection: ?TestSelection) !Queue {
         const scratch = s.pending.allocator();
         var queue: Queue = .{ .scratch = scratch, .selection = selection };
-        try queue.reach(s, 0);
+        try queue.reach(s, 0, .main_struct_inst, null);
         if (selection == null) {
             for (s.files.by_path.values()) |file| try queue.exports(file);
             if (s.entry) |name| {
@@ -206,7 +223,7 @@ const Snapshot = struct {
 
     fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator) !?[]const u8 {
         const a = s.arena.allocator();
-        var targets: std.ArrayList([]const usize) = .empty;
+        var targets: std.ArrayList(Sema.Target) = .empty;
         while (true) {
             // A file check may reach more files, but never emits a unit.
             // Advance only after success so a missing file retries this check.

@@ -72,11 +72,8 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
             try machine.enter(@intCast(slot.index + 1), def.body, def.data);
         },
     };
-    try parent.evaluations.append(parent.arena, .{
-        .order = parent.next_order,
-        .reached = try parent.arena.dupe(usize, graph.reached.items),
-    });
-    parent.next_order += 1;
+    // Even an empty evaluation prevents replay without re-evaluating it.
+    try graph.flush(parent);
     return .{ .ty = ty, .bits = bits };
 }
 
@@ -93,8 +90,13 @@ const Graph = struct {
     decls: std.array_hash_map.String(Files.Decl) = .empty,
     instances: std.array_hash_map.Auto(Key, ir.Program.Definition) = .empty,
     mem: memory.Memory = .init(&.{}),
-    targets: std.ArrayList([]const usize) = .empty,
+    targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(usize) = .empty,
+
+    fn flush(g: *Graph, parent: *Sema) !void {
+        try parent.visit(.{ .files = try parent.arena.dupe(usize, g.reached.items) });
+        g.reached.clearRetainingCapacity();
+    }
 
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
@@ -116,7 +118,14 @@ const Graph = struct {
             return err;
         };
         try sema.orderedTargets(&g.targets);
-        for (g.targets.items) |path| try g.reached.appendSlice(a, path);
+        for (g.targets.items) |target| switch (target) {
+            .files => |path| try g.reached.appendSlice(a, path),
+            .named => {
+                if (g.reached.items.len != 0) try g.flush(parent);
+                // The name and container borrow the file, not the graph.
+                try parent.visit(target);
+            },
+        };
         var calls: std.ArrayList(ir.Program.Target) = .empty;
         var data: []u64 = &.{};
         var cursor: usize = 0;

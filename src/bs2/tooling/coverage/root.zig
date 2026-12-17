@@ -161,15 +161,15 @@ const Root = struct {
         const tests = session.committed.?.tests.?;
         switch (selection) {
             .none => if (tests.len != 0) return error.DiscoveryMismatch,
-            .root_decl => |decl| if (tests.len != 1 or tests[0].file_index != 0 or tests[0].decl != decl) return error.DiscoveryMismatch,
+            .root_decl => |decl| if (tests.len != 1 or !tests[0].isRoot() or tests[0].decl != decl) return error.DiscoveryMismatch,
             .filters => {
                 var roots: usize = 0;
-                for (tests) |t| roots += @intFromBool(t.file_index == 0);
+                for (tests) |t| roots += @intFromBool(t.isRoot());
                 if (roots != count) return error.DiscoveryMismatch;
             },
         }
         if (root.outcomes) |outcomes| {
-            if (tests.len == 1 and tests[0].file_index == 0) outcomes.getPtr(try execute(root.io, image)).* += 1;
+            if (tests.len == 1 and tests[0].isRoot()) outcomes.getPtr(try execute(root.io, image)).* += 1;
         }
         return .linked;
     }
@@ -455,6 +455,8 @@ test "a failed retry preserves syntax; exact selection keeps imported code witho
     defer cache.deinit(testing.allocator);
     const syntax = (try cache.get(testing.allocator,
         \\const dep = @import("dep.zig");
+        \\const Box = struct { test "nested" {} };
+        \\comptime { _ = Box; }
         \\test "bad" { @compileError("blocked"); }
         \\test "one" { if (dep.f() == 1) return error.Fail; }
     )).?;
