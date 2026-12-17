@@ -236,36 +236,26 @@ fn serve(init: std.process.Init, req: *const Request) !void {
         .link_libunwind = false,
         .pie = false,
     } });
-    while (true) {
-        const hdr = server.receiveMessage() catch |err| switch (err) {
-            error.EndOfStream => std.process.exit(0),
-            else => |e| return e,
-        };
-        switch (hdr.tag) {
-            .exit => std.process.exit(0),
-            .update => {
-                try server.in.discardAll(hdr.bytes_len);
-                if (req.unsupported) |msg| {
-                    try main.serveUnsupported(&server, init.gpa, msg);
-                    continue;
-                }
-                const r = try translate(init, req);
-                const prefixed = try main.prefixInputs(arena, io, r.inputs, .{
-                    .zig_lib_dir = req.zig_lib.path,
-                    .trusted_lib = req.zig_lib.trusted,
-                    .cache_dirs = req.cache_dirs,
-                    .build_root = req.build_root,
-                });
-                if (prefixed.len != 0) try server.serveStringMessage(.file_system_inputs, prefixed);
-                if (r.errors) |body| {
-                    try server.serveStringMessage(.error_bundle, body);
-                } else {
-                    try server.serveEmitDigest(&r.digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
-                }
-            },
-            else => main.fatal("unrecognized message from client: 0x{x}", .{@backingInt(hdr.tag)}),
+    while (try main.nextUpdate(&server)) {
+        if (req.unsupported) |msg| {
+            try main.serveUnsupported(&server, init.gpa, msg);
+            continue;
+        }
+        const r = try translate(init, req);
+        const prefixed = try main.prefixInputs(arena, io, r.inputs, .{
+            .zig_lib_dir = req.zig_lib.path,
+            .trusted_lib = req.zig_lib.trusted,
+            .cache_dirs = req.cache_dirs,
+            .build_root = req.build_root,
+        });
+        if (prefixed.len != 0) try server.serveStringMessage(.file_system_inputs, prefixed);
+        if (r.errors) |body| {
+            try server.serveStringMessage(.error_bundle, body);
+        } else {
+            try server.serveEmitDigest(&r.digest, .{ .flags = .{ .cache_hit = r.cache_hit } });
         }
     }
+    std.process.exit(0);
 }
 
 const Result = struct {

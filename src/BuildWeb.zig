@@ -38,23 +38,13 @@ pub fn serve(init: std.process.Init, opts: *const main.Options) !void {
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var server: std.zig.Server = .{ .in = &in.interface, .out = &out.interface };
     try server.serveStringMessage(.zig_version, main.zig_version);
-    while (true) {
-        const hdr = server.receiveMessage() catch |err| switch (err) {
-            error.EndOfStream => std.process.exit(0),
-            else => |e| return e,
-        };
-        switch (hdr.tag) {
-            .exit => std.process.exit(0),
-            .update => {
-                try server.in.discardAll(hdr.bytes_len);
-                var d = try Io.Dir.cwd().createDirPathOpen(io, dir, .{});
-                defer d.close(io);
-                const hit = if (d.access(io, "build-web.wasm", .{})) |_| true else |_| false;
-                if (!hit) try cache.writeReplace(io, d, "build-web.wasm", &.{wasm});
-                try server.serveEmitDigest(&digest, .{ .flags = .{ .cache_hit = hit } });
-                try server.serveErrorBundle(.error_bundle, .empty);
-            },
-            else => main.fatal("unrecognized message from client: 0x{x}", .{@backingInt(hdr.tag)}),
-        }
+    while (try main.nextUpdate(&server)) {
+        var d = try Io.Dir.cwd().createDirPathOpen(io, dir, .{});
+        defer d.close(io);
+        const hit = if (d.access(io, "build-web.wasm", .{})) |_| true else |_| false;
+        if (!hit) try cache.writeReplace(io, d, "build-web.wasm", &.{wasm});
+        try server.serveEmitDigest(&digest, .{ .flags = .{ .cache_hit = hit } });
+        try server.serveErrorBundle(.error_bundle, .empty);
     }
+    std.process.exit(0);
 }

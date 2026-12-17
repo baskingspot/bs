@@ -23,6 +23,7 @@ const Builtin = @import("Builtin.zig");
 const cache = @import("cache.zig");
 const CodeGenA64 = @import("codegen/aarch64/CodeGen.zig");
 const deadblock = @import("codegen/deadblock.zig");
+const Dispatch = @import("codegen/Dispatch.zig");
 const forward = @import("codegen/forward.zig");
 const global_asm = @import("codegen/global_asm.zig");
 const inline_ir = @import("codegen/inline.zig");
@@ -359,11 +360,9 @@ pub const Pool = struct {
     batch_irs: usize = 0,
     /// Where the load being made (`beginLoad`) started in `loads`.
     load_start: Marks = undefined,
-    taken: usize = 0,
+    dispatch: Dispatch = .empty,
     /// Workers waiting for `work`.
     sleeping: usize = 0,
-    finished: usize = 0,
-    stop: bool = false,
     /// A worker's error (out of memory), returned by the next merge.
     err: ?Allocator.Error = null,
     workers: []Emit,
@@ -769,7 +768,7 @@ pub fn deinit(emit: *Emit) void {
 fn stopWorkers(pool: *Pool) void {
     const io = pool.io;
     pool.mutex.lockUncancelable(io);
-    pool.stop = true;
+    pool.dispatch.stopping = true;
     pool.work.broadcast(io);
     pool.mutex.unlock(io);
     pool.group.await(io) catch {}; // ziglint-ignore: Z026 -- bs never cancels this group
@@ -816,18 +815,19 @@ fn workerMain(pool: *Pool, index: usize) void {
     pool.mutex.lockUncancelable(io);
     defer pool.mutex.unlock(io);
     while (true) {
-        while (pool.taken == pool.jobs.items.len and !pool.stop) {
-            pool.sleeping += 1;
-            pool.work.waitUncancelable(io, &pool.mutex);
-            pool.sleeping -= 1;
-        }
-        if (pool.taken == pool.jobs.items.len) return;
-        const i = pool.taken;
-        pool.taken += 1;
+        const i = switch (pool.dispatch.next(pool.jobs.items.len)) {
+            .wait => {
+                pool.sleeping += 1;
+                pool.work.waitUncancelable(io, &pool.mutex);
+                pool.sleeping -= 1;
+                continue;
+            },
+            .exit => return,
+            .run => |i| i,
+        };
         const job = pool.jobs.items[i];
         if (job.done) {
-            pool.finished += 1;
-            if (pool.finished == pool.jobs.items.len) pool.idle.signal(io);
+            if (pool.dispatch.finish(pool.jobs.items.len)) pool.idle.signal(io);
             continue;
         }
         pool.mutex.unlock(io);
@@ -841,8 +841,7 @@ fn workerMain(pool: *Pool, index: usize) void {
             pool.jobs.items[i].out = .{ .start = w.marks(), .end = w.marks(), .failed = false };
         }
         pool.jobs.items[i].worker = @intCast(index);
-        pool.finished += 1;
-        if (pool.finished == pool.jobs.items.len) pool.idle.signal(io);
+        if (pool.dispatch.finish(pool.jobs.items.len)) pool.idle.signal(io);
     }
 }
 
@@ -1430,7 +1429,7 @@ fn mergeJobs(emit: *Emit) Allocator.Error!void {
     };
     if (pool.jobs.items.len != 0) {
         pool.mutex.lockUncancelable(io);
-        while (pool.finished < pool.jobs.items.len) pool.idle.waitUncancelable(io, &pool.mutex);
+        while (pool.dispatch.finished < pool.jobs.items.len) pool.idle.waitUncancelable(io, &pool.mutex);
         pool.mutex.unlock(io);
     }
     if (pool.err) |err| return err;
@@ -1440,8 +1439,7 @@ fn mergeJobs(emit: *Emit) Allocator.Error!void {
     pool.batch_irs = 0;
     pool.mutex.lockUncancelable(io);
     pool.jobs.clearRetainingCapacity();
-    pool.taken = 0;
-    pool.finished = 0;
+    pool.dispatch = .empty;
     pool.mutex.unlock(io);
     // The workers are idle until the Sema thread hands over more.
     for (pool.workers) |*w| {

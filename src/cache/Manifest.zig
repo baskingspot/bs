@@ -844,10 +844,17 @@ fn readLog(m: *Manifest, gpa: Allocator, io: Io, dir: Io.Dir) !void {
     const o = &m.overlay;
     o.buf = try gpa.alignedAlloc(u8, .@"16", len);
     if (try f.readPositionalAll(io, o.buf, 0) != len) return;
-    const lh: *const LogHeader = @ptrCast(o.buf.ptr);
+    try m.replayLog(gpa, o.buf);
+}
+
+/// Apply the intact prefix to a fresh overlay. Its slices borrow `bytes`.
+fn replayLog(m: *Manifest, gpa: Allocator, bytes: []align(16) const u8) !void {
+    if (bytes.len < @sizeOf(LogHeader)) return;
+    const lh: *const LogHeader = @ptrCast(bytes.ptr);
     if (!std.mem.eql(u8, &lh.magic, &log_magic) or lh.base_id != m.id) return;
     var off: usize = @sizeOf(LogHeader);
-    while (try m.applyRecord(gpa, @alignCast(o.buf[off..]))) |rec_len| off += rec_len;
+    while (try m.applyRecord(gpa, @alignCast(bytes[off..]))) |rec_len| off += rec_len;
+    const o = &m.overlay;
     o.len = off;
     o.touched = try .initEmpty(gpa, m.nodeCount());
     inline for (.{ &o.nodes, &o.rdeps, &o.rrefs, &o.flags, &o.sources }) |map| {
@@ -2600,6 +2607,109 @@ pub const Builder = struct {
         dir.deleteFile(io, log_name) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     }
 };
+
+test "manifest log recovery at every byte and replacement of a damaged suffix" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Builder = .{ .gpa = gpa };
+    defer b.deinit();
+    _ = try b.addNode(.{ .key = 100, .result_hash = 1 });
+    try b.write(io, tmp.dir, 42);
+    var base = (try open(gpa, io, tmp.dir)).?;
+    defer base.close(gpa, io);
+
+    // Snapshots at commit boundaries, independent of the record decoder.
+    const State = struct {
+        first: Hash,
+        second: ?Hash,
+        stale: []const u32,
+
+        const Self = @This();
+
+        fn check(want: Self, m: *const Manifest, len: usize, alloc: Allocator) !void {
+            try testing.expectEqual(len, m.overlay.len);
+            try testing.expectEqual(@as(u32, if (want.second == null) 1 else 2), m.nodeCount());
+            try testing.expectEqual(want.first, m.node(0).result_hash);
+            if (want.second) |hash| {
+                try testing.expectEqual(1, m.find(101));
+                try testing.expectEqual(hash, m.node(1).result_hash);
+            } else try testing.expectEqual(null, m.find(101));
+            var stale: std.ArrayList(u32) = .empty;
+            defer stale.deinit(alloc);
+            try m.staleNodes(alloc, &stale);
+            try testing.expectEqualSlices(u32, want.stale, stale.items);
+        }
+    };
+    const states = [_]State{
+        .{ .first = 1, .second = null, .stale = &.{} },
+        .{ .first = 1, .second = 2, .stale = &.{ 0, 1 } },
+        .{ .first = 3, .second = 4, .stale = &.{1} },
+        .{ .first = 3, .second = 4, .stale = &.{} },
+    };
+    // Measure the encoder's actual writes, not the lengths reported by replay.
+    var ends: [states.len]usize = undefined;
+    ends[0] = @sizeOf(LogHeader);
+    for (1..states.len) |step| {
+        var m = (try open(gpa, io, tmp.dir)).?;
+        defer m.close(gpa, io);
+        var d: Delta = .init(gpa, &m);
+        defer d.deinit();
+        switch (step) {
+            1 => {
+                try d.setFlags(0, .{ .stale = true });
+                _ = try d.addNode(.{ .key = 101, .result_hash = 2, .flags = .{ .stale = true } });
+            },
+            2 => {
+                try d.update(0, .{ .key = 100, .result_hash = 3 });
+                try d.update(1, .{ .key = 101, .result_hash = 4, .flags = .{ .stale = true } });
+            },
+            3 => try d.setFlags(1, .{}),
+            else => unreachable,
+        }
+        try d.append(io, tmp.dir);
+        ends[step] = @intCast((try tmp.dir.statFile(io, log_name, .{})).size);
+    }
+    var complete = (try open(gpa, io, tmp.dir)).?;
+    defer complete.close(gpa, io);
+    const bytes = complete.overlay.buf;
+    try states[3].check(&complete, ends[3], gpa);
+
+    // Reopen from the same untouched base after every possible short write.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var committed: usize = 0;
+    for (0..bytes.len + 1) |cut| {
+        defer _ = arena.reset(.retain_capacity);
+        if (committed + 1 < ends.len and cut == ends[committed + 1]) committed += 1;
+        var m = base;
+        try m.replayLog(arena.allocator(), bytes[0..cut]);
+        try states[committed].check(&m, if (cut < ends[0]) 0 else ends[committed], arena.allocator());
+    }
+    var newer = base;
+    newer.id ^= 1;
+    try newer.replayLog(arena.allocator(), bytes);
+    try states[0].check(&newer, 0, arena.allocator());
+
+    // Damage the middle body. Even the intact third record is discarded;
+    // a shorter replacement must truncate the whole suffix before appending.
+    bytes[ends[1] + @sizeOf(RecordHeader)] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = log_name, .data = bytes });
+    var recovered = (try open(gpa, io, tmp.dir)).?;
+    defer recovered.close(gpa, io);
+    try states[1].check(&recovered, ends[1], gpa);
+    var replacement: Delta = .init(gpa, &recovered);
+    defer replacement.deinit();
+    try replacement.setFlags(0, .{});
+    try replacement.append(io, tmp.dir);
+    var reopened = (try open(gpa, io, tmp.dir)).?;
+    defer reopened.close(gpa, io);
+    const expected: State = .{ .first = 1, .second = 2, .stale = &.{1} };
+    const new_len = ends[1] + (ends[3] - ends[2]); // One flags-only record.
+    try expected.check(&reopened, new_len, gpa);
+    try testing.expectEqual(new_len, reopened.overlay.buf.len);
+}
 
 test "manifest round-trip, lookups, reverse edges, log records, and folding" {
     // One offer each for the type with stable hash 0x77 (`results.Names`):

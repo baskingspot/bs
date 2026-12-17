@@ -11,6 +11,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
 
 const cache = @import("cache.zig");
 
@@ -39,6 +40,14 @@ const Entry = extern struct {
 
     fn matches(e: Entry, st: Io.File.Stat) bool {
         return e.mtime != racy_mtime and e.inode == st.inode and e.size == st.size and e.mtime == st.mtime.toNanoseconds();
+    }
+
+    /// A changed timestamp alone need not start Clang. After a content
+    /// hit, the new stamp is trusted only outside this build's racy window.
+    fn refresh(e: *Entry, st: Io.File.Stat, bytes: []const u8, start_ns: i96) bool {
+        if (bytes.len != st.size or cache.hash(0, bytes) != e.hash) return false;
+        e.* = entry(st, e.hash, e.path_len, start_ns);
+        return true;
     }
 };
 
@@ -120,10 +129,8 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
         const st = f.stat(io) catch return .{ .miss = header.output_hash };
         if (e.matches(st)) continue;
         const bytes = try arena.alloc(u8, st.size);
-        _ = f.readPositionalAll(io, bytes, 0) catch return .{ .miss = header.output_hash };
-        const h = cache.hash(0, bytes);
-        if (h != e.hash) return .{ .miss = header.output_hash };
-        e.* = entry(st, h, e.path_len, start_ns);
+        const n = f.readPositionalAll(io, bytes, 0) catch return .{ .miss = header.output_hash };
+        if (!e.refresh(st, bytes[0..n], start_ns)) return .{ .miss = header.output_hash };
         changed = true;
     }
     if (changed) {
@@ -133,6 +140,29 @@ pub fn check(arena: Allocator, stats_gpa: Allocator, io: Io, record_path: []cons
         cache.setTimestamps(io, cwd, record_path, .{ .access_timestamp = .now, .modify_timestamp = .now }) catch {}; // ziglint-ignore: Z026 -- cache upkeep is best effort
     }
     return .{ .hit = inputs.items };
+}
+
+test "header edits: a racy stat needs content verification until a later build" {
+    var st: Io.File.Stat = undefined;
+    st.inode = 12;
+    st.size = 3;
+    st.mtime = .fromNanoseconds(100);
+    const boundary = 100 + Entry.racy_window_ns;
+    for ([_]i96{ boundary - 1, boundary, boundary + 1 }) |start| {
+        var e = entry(st, cache.hash(0, "abc"), 7, start);
+        try testing.expectEqual(start > boundary, e.matches(st));
+        const before = e;
+        try testing.expect(!e.refresh(st, "abd", start));
+        try testing.expect(!e.refresh(st, "ab", start));
+        try testing.expectEqualDeep(before, e);
+        try testing.expect(e.refresh(st, "abc", boundary + 1));
+        try testing.expect(e.matches(st));
+        var replaced = st;
+        replaced.inode += 1;
+        try testing.expect(!e.matches(replaced));
+        try testing.expect(e.refresh(replaced, "abc", boundary + 1));
+        try testing.expect(e.matches(replaced) and !e.matches(st));
+    }
 }
 
 pub const Commit = struct {
