@@ -26,6 +26,7 @@ const Blocker = struct {
 
 const Root = struct {
     gpa: Allocator,
+    session: *Session,
     io: Io,
     dir: Dir,
     path: []const u8,
@@ -46,8 +47,7 @@ const Root = struct {
     const Result = union(enum) { linked, unisolated, blocked: anyerror };
 
     fn link(root: Root, count: ?usize, target: ?[]const u8) !Result {
-        var session = Session.init(root.gpa);
-        defer session.deinit();
+        const session = root.session;
         const filters: []const []const u8 = if (target) |name| &.{name} else &.{};
         _ = session.requestTests(Dir.path.basename(root.path), filters) catch |err| return .{ .blocked = err };
         var next = session.supply(root.bytes) catch |err| return .{ .blocked = err };
@@ -88,13 +88,22 @@ const Individual = struct {
         defer scratch.deinit();
         const tests = try runner.discoverFile(scratch.allocator(), &zir, 0, Dir.path.basename(root.path), &.{});
         if (tests.len != count) return error.DiscoveryMismatch;
-        // Unnamed tests ignore every filter. A full name can still be a
-        // substring of another name. Don't attribute either failure to one test.
+        // Unnamed tests ignore every filter, so no selection is isolated.
+        for (tests) |t| if (zir.getDeclaration(t.decl).kind == .unnamed_test) {
+            r.unisolated += count;
+            return;
+        };
+        // Only successful links retain syntax. NUL cannot occur in a discovered
+        // name, so prime this root with no selected tests. If even that fails,
+        // still run each real filter: only those attempts count.
+        if (count > 1) {
+            const prime = try root.link(count, "\x00");
+            if (prime == .blocked and prime.blocked == error.OutOfMemory) return error.OutOfMemory;
+        }
+        // A full name can still be a substring of another name.
         outer: for (tests) |t| {
             for (tests) |other| {
-                if (zir.getDeclaration(other.decl).kind == .unnamed_test or
-                    (other.decl != t.decl and std.mem.find(u8, other.name, t.name) != null))
-                {
+                if (other.decl != t.decl and std.mem.find(u8, other.name, t.name) != null) {
                     r.unisolated += 1;
                     continue :outer;
                 }
@@ -155,7 +164,9 @@ const Report = struct {
         const n = count orelse 0;
         r.tests += n;
 
-        const root: Root = .{ .gpa = gpa, .io = io, .dir = dir, .path = path, .bytes = bytes };
+        var session = Session.init(gpa);
+        defer session.deinit();
+        const root: Root = .{ .gpa = gpa, .session = &session, .io = io, .dir = dir, .path = path, .bytes = bytes };
         switch (try root.link(count, null)) {
             .linked => {
                 r.compiled += 1;
@@ -286,19 +297,34 @@ test "individual retries keep file totals separate and exclude ambiguous selecti
     try testing.expectEqualStrings("mixed.zig: mixed.test.bad", individual.blockers.get("UnsupportedTest").?.example);
 }
 
-test "a linked image with zero matches or extra dependency tests is not an individual link" {
+test "a failed retry preserves syntax; zero matches and extra dependency tests earn no credit" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.zig", .data = "pub fn f() u8 { return 1; } test {}" });
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
     const root: Root = .{
         .gpa = testing.allocator,
+        .session = &session,
         .io = testing.io,
         .dir = tmp.dir,
         .path = "a.zig",
-        .bytes = "const dep = @import(\"dep.zig\"); test \"one\" { if (dep.f() == 1) return error.Fail; }",
+        .bytes =
+        \\const dep = @import("dep.zig");
+        \\test "bad" { @compileError("blocked"); }
+        \\test "one" { if (dep.f() == 1) return error.Fail; }
+        ,
     };
-    for ([_][]const u8{ "a.test.none", "a.test.one" }) |name| {
-        const result = try root.link(1, name);
-        try testing.expect(result == .unisolated);
-    }
+    var tree = try frontend.Ast.parse(root.gpa, root.bytes, .{ .language = .newest });
+    defer tree.deinit(root.gpa);
+    var arena = std.heap.ArenaAllocator.init(root.gpa);
+    defer arena.deinit();
+    var individual: Individual = .{};
+    try individual.retry(arena.allocator(), root, tree, 2);
+    try testing.expectEqual(1, individual.blocked);
+    try testing.expectEqual(1, individual.unisolated);
+    try testing.expectEqual(0, individual.linked);
+    try testing.expectEqual(2, session.committed.?.tests.?.len);
+    try testing.expectEqual(0, session.committed.?.files.parsed);
+    try testing.expect(try root.link(2, "a.test.none") == .unisolated);
 }
