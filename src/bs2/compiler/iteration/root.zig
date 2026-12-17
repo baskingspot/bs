@@ -72,11 +72,11 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         buf[0] = expr;
         break :blk buf[0..1];
     };
-    try validateStatements(tree, zir, body, statements);
+    try validateStatements(tree, zir, body, statements, false);
     return .{ .iterable = elem.lhs, .element = yes[0].toRef(), .index = if (indexed) index else null, .body = body, .statements = statements };
 }
 
-pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node) error{UnsupportedBody}!void {
+pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, while_body: bool) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
     var n: usize = 0;
     for (body) |inst| {
@@ -86,10 +86,16 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             .store_to_inferred_ptr, .dbg_var_ptr => return error.UnsupportedBody,
             else => continue,
         }
-        if (n == statements.len or !matches(tree, statements[n], tag)) return error.UnsupportedBody;
+        if (n == statements.len or !matches(tree, statements[n], tag, while_body)) return error.UnsupportedBody;
         n += 1;
     }
     if (n != statements.len) return error.UnsupportedBody;
+}
+
+pub fn loopControl(tree: Ast, node: Node) bool {
+    if (tree.nodeTag(node) != .@"break" and tree.nodeTag(node) != .@"continue") return false;
+    const label, const operand = tree.nodeData(node).opt_token_and_opt_node;
+    return label == .none and operand == .none;
 }
 
 pub fn assignment(tree: Ast, node: Node) bool {
@@ -100,24 +106,25 @@ pub fn assignment(tree: Ast, node: Node) bool {
     };
 }
 
-pub fn simpleIf(tree: Ast, node: Node) bool {
+pub fn simpleIf(tree: Ast, node: Node, while_body: bool) bool {
     if (tree.nodeTag(node) != .if_simple) return false;
     const branch = tree.ifSimple(node);
     if (branch.payload_token != null) return false;
     var buf: [2]Node = undefined;
     if (tree.blockStatements(&buf, branch.ast.then_expr)) |stmts| {
-        return stmts.len == 1 and assignment(tree, stmts[0]);
+        return stmts.len == 1 and (assignment(tree, stmts[0]) or (while_body and loopControl(tree, stmts[0])));
     }
     return switch (tree.nodeTag(branch.ast.then_expr)) {
         .@"return", .unreachable_literal => true,
+        .@"break", .@"continue" => while_body and loopControl(tree, branch.ast.then_expr),
         else => assignment(tree, branch.ast.then_expr),
     };
 }
 
-fn matches(tree: Ast, node: Node, tag: Inst.Tag) bool {
+fn matches(tree: Ast, node: Node, tag: Inst.Tag, while_body: bool) bool {
     switch (tag) {
         .store_node => return assignment(tree, node),
-        .ensure_result_used => return simpleIf(tree, node),
+        .ensure_result_used => return simpleIf(tree, node, while_body),
         .dbg_var_val => {
             if (tree.nodeTag(node) != .simple_var_decl) return false;
             const local = tree.simpleVarDecl(node);

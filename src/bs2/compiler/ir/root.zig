@@ -210,7 +210,8 @@ pub const Value = struct {
         constant: u64,
         /// Block indices of the split and each arm's final jump, in branch order.
         merge: struct { branch: Ref, yes: Ref, no: Ref },
-        /// Entry and back supply the initial and next iteration values. Guard
+        /// Entry supplies the initial values. Back is the last repeat, so
+        /// codegen can scan the whole loop for calls, including early edges. Guard
         /// is the final comparison block, the header itself for a simple guard.
         loop_param: struct { entry: Ref, guard: Ref, back: Ref },
         // Signedness belongs to the argument slot, not its source bits.
@@ -334,7 +335,8 @@ pub const Function = struct {
     /// The binding owner checks call signatures. Each incoming edge of a
     /// merge selects how to extend its value to the declared width.
     pub fn validate(f: Function) !void {
-        // Ordinary blocks prove one branch edge, joins and headers two transfers.
+        // Ordinary blocks prove one branch edge, joins two transfers and
+        // headers one entry plus each validated repeat.
         // Matching the total rules out extra edges without a predecessor table.
         var edges: usize = 0;
         var joins: usize = 0;
@@ -357,12 +359,12 @@ pub const Function = struct {
                 .enter => |e| {
                     if (e.target != index + 1 or e.target >= f.blocks.len) return error.InvalidRef;
                     try f.validateTransfer(chain, index, e);
-                    joins += 1;
                     edges += 1;
                 },
                 .repeat => |r| {
                     if (r.target >= index) return error.InvalidRef;
                     try f.validateTransfer(chain, index, r);
+                    joins += 1;
                     // Only now have all joins in the guard been validated.
                     const guard = f.values[f.start(r.target)].kind.loop_param.guard;
                     if (guard >= index) return error.InvalidRef;
@@ -397,8 +399,11 @@ pub const Function = struct {
         for (f.arguments[edge.start..][0..edge.len], f.values[first..][0..edge.len]) |ref, param| {
             if (param.kind != .loop_param) return error.InvalidRef;
             const p = param.kind.loop_param;
-            if (p.guard != f.values[first].kind.loop_param.guard) return error.InvalidRef;
-            if ((if (index < edge.target) p.entry else p.back) != index) return error.InvalidRef;
+            const loop = f.values[first].kind.loop_param;
+            if (p.guard != loop.guard or p.back != loop.back) return error.InvalidRef;
+            if (index < edge.target) {
+                if (p.entry != index) return error.InvalidRef;
+            } else if (index > p.back or edge.len != f.blocks[p.entry].exit.enter.len) return error.InvalidRef;
             if (try f.widthOf(chain, index, f.blocks[index].end, ref) != param.width) return error.WidthMismatch;
         }
     }
@@ -1183,6 +1188,33 @@ test "loop guard rejoins both short circuits and skips calls and division at zer
     values[3].kind.loop_param.guard = 7;
     blocks[7].exit.branch.yes = 9;
     blocks[7].exit.branch.no = 8;
+    try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "an early repeat must supply the full header from inside the body" {
+    var values = [_]Value{
+        .{ .width = .byte, .kind = .{ .constant = 1 } },
+        .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 4 } } },
+        .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 4 } } },
+    };
+    var blocks = [_]Block{
+        .{ .end = 1, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 2 } } },
+        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 1, .op = .eq, .rhs = 0, .yes = 2, .no = 5 } } },
+        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 2, .op = .eq, .rhs = 0, .yes = 3, .no = 4 } } },
+        .{ .end = 3, .exit = .{ .repeat = .{ .target = 1, .start = 2, .len = 2 } } },
+        .{ .end = 3, .exit = .{ .repeat = .{ .target = 1, .start = 2, .len = 2 } } },
+        returns(3, 1),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{ 0, 0, 2, 1 }, .blocks = &blocks, .result = .byte };
+    try f.validate();
+    blocks[3].exit.repeat.len = 1;
+    try testing.expectError(error.InvalidRef, f.validate());
+    blocks[3].exit.repeat.len = 2;
+    for (values[1..]) |*v| v.kind.loop_param.back = 3;
+    try testing.expectError(error.InvalidRef, f.validate());
+    for (values[1..]) |*v| v.kind.loop_param.back = 4;
+    blocks[1].exit.branch.no = 3;
+    blocks[2].exit.branch.yes = 5;
     try testing.expectError(error.InvalidRef, f.validate());
 }
 

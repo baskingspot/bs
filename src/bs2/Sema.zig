@@ -354,8 +354,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 try s.lowerLoop(stmt, block, result);
                 continue;
             }
-            if (!iteration.simpleIf(p.tree, stmt)) return unsupported;
-            if (try s.lowerIf(inst, result)) return true;
+            if (!iteration.simpleIf(p.tree, stmt, false)) return unsupported;
+            if (try s.lowerIf(try p.ifStatement(inst), result)) return true;
             continue;
         }
         if (p.tree.nodeTag(stmt) != .simple_var_decl) return unsupported;
@@ -664,9 +664,8 @@ fn assign(s: *Sema, store: Inst.Bin, split: ?ir.Ref) !void {
     } else current.ref = updated;
 }
 
-fn lowerIf(s: *Sema, inst: Inst.Index, result: Program.Result) !bool {
+fn lowerIf(s: *Sema, cond: Program.IfStatement, result: Program.Result) !bool {
     const p = &s.file.program;
-    const cond = try p.ifStatement(inst);
     const last = cond.action;
     const edge = try s.branch(cond.condition, 0);
     if (edge == .known and !edge.known) return false;
@@ -697,6 +696,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var index: ir.Ref = undefined;
     var condition_ref: Inst.Ref = undefined;
     var parts: [2][]const Inst.Index = undefined;
+    var continue_block: ?Inst.Index = null;
+    var ends_break = false;
     // Only assignments can change the environment in this body. No new
     // variables can invalidate pointers into the table during lowering.
     var carried: [ir.max_loop_values]*ir.Ref = undefined;
@@ -713,9 +714,16 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const loop = try p.loopUpdates(block, stmt);
         condition_ref = loop.condition_ref;
         parts = loop.parts;
+        continue_block = loop.continue_block;
+        ends_break = loop.ends_break;
     }
+    var has_break = ends_break;
     for (parts) |part| for (part) |inst| {
         const action = if (p.tag(inst) == .ensure_result_used) (try p.ifStatement(inst)).action else inst;
+        if (p.tag(inst) == .ensure_result_used and p.tag(action) == .@"break") {
+            const target = try p.voidTarget(action);
+            if (target == block) has_break = true else if (target != continue_block) return error.UnsupportedBody;
+        }
         if (p.tag(action) != .store_node) continue;
         const store = p.storeOperands(action);
         // Element stores update memory, not a loop-carried scalar.
@@ -730,6 +738,18 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         len += 1;
     };
     if (len == 0) return error.UnsupportedBody;
+    // Route breaks through the same parallel copies as every other back
+    // edge. A cleared flag skips the entire condition, including calls.
+    var active: ir.Ref = undefined;
+    if (has_break) {
+        if (len == carried.len) {
+            s.reason = .{ .loop_limit = carried.len - 1 };
+            return error.TooManyLoopValues;
+        }
+        active = try s.coerce(.{ .literal = 1 }, byte);
+        carried[len] = &active;
+        len += 1;
+    }
     const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     const initial = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
@@ -739,33 +759,71 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
     }
     try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .{ .target = header, .start = initial, .len = len } } });
-    const edge = if (each != null) try s.compare(.lt, index, seq.len, usize_type) else try s.branch(condition_ref, 0);
+    const edge = if (each != null) try s.compare(.lt, index, seq.len, usize_type) else if (has_break) guard: {
+        const zero = try s.coerce(.{ .literal = 0 }, byte);
+        const live = try s.compare(.neq, active, zero, byte);
+        const yes = try s.endArm(try s.boolValue(condition_ref, 0));
+        try s.beginElse(live.runtime);
+        const no = try s.endArm(zero);
+        break :guard try s.compare(.neq, try s.merge(live.runtime, yes, no, .byte), zero, byte);
+    } else try s.branch(condition_ref, 0);
     if (edge != .runtime) return error.UnsupportedCondition;
     if (each) |e| {
         try s.locals.put(s.arena, e.element, try s.elementValue(seq, index));
         if (e.index) |capture| try s.locals.put(s.arena, capture, .{ .integer = Operand.typed(usize_type, index) });
     }
-    for (parts) |part| for (part) |inst| {
+    for (parts[0]) |inst| {
         switch (p.tag(inst)) {
             .dbg_var_val => try s.bindLocal(p.data(inst).str_op.operand),
             .store_node => try s.assign(p.storeOperands(inst), null),
-            .ensure_result_used => if (try s.lowerIf(inst, result)) return error.UnsupportedBody,
+            .ensure_result_used => {
+                const cond = try p.ifStatement(inst);
+                if (p.tag(cond.action) != .@"break") {
+                    if (try s.lowerIf(cond, result)) return error.UnsupportedBody;
+                    continue;
+                }
+                const exits = try p.voidTarget(cond.action) == block;
+                const test_edge = try s.branch(cond.condition, 0);
+                if (test_edge == .known) {
+                    if (!test_edge.known) continue;
+                    ends_break = exits;
+                    break;
+                }
+                // The step runs with the values at this continue, not the
+                // later writes on the guard's false edge.
+                var saved: [ir.max_loop_values]ir.Ref = undefined;
+                for (carried[0..len], 0..) |current, j| saved[j] = current.*;
+                _ = try s.repeatLoop(header, carried[0..len], parts[1], exits, result);
+                for (carried[0..len], 0..) |current, j| current.* = saved[j];
+                try s.beginElse(test_edge.runtime);
+            },
             else => {},
         }
-    };
+    }
     if (each != null) index = (try s.binary(.add, usize_type, Operand.typed(usize_type, index), .{ .literal = 1 })).value.ref;
-    // Statements see preceding assignments. Only the back edge transfers
-    // all final values together. The exit sees the guard's definitions.
-    const next = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
-    const back = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
+    const back = try s.repeatLoop(header, carried[0..len], parts[1], ends_break, result);
     for (carried[0..len], end..) |current, param| {
-        try s.arguments.append(s.arena, current.*);
         current.* = @intCast(param);
         s.values.items[param].kind.loop_param = .{ .entry = header - 1, .guard = edge.runtime, .back = back };
     }
-    const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = len } } });
     try s.beginElse(edge.runtime);
+}
+
+fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const Inst.Index, exits: bool, result: Program.Result) !ir.Ref {
+    const p = &s.file.program;
+    if (exits) {
+        carried[carried.len - 1].* = try s.coerce(.{ .literal = 0 }, byte);
+    } else for (step) |inst| switch (p.tag(inst)) {
+        .store_node => try s.assign(p.storeOperands(inst), null),
+        .ensure_result_used => if (try s.lowerIf(try p.ifStatement(inst), result)) return error.UnsupportedBody,
+        else => {},
+    };
+    const next = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+    const back = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
+    for (carried) |current| try s.arguments.append(s.arena, current.*);
+    const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
+    try s.blocks.append(s.arena, .{ .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = @intCast(carried.len) } } });
+    return back;
 }
 
 fn endReturn(s: *Sema, result: ir.Ref) !void {

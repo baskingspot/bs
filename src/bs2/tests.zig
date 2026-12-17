@@ -1422,7 +1422,64 @@ test "loop guards see the updated value and retain parameters across calls" {
     const image = try s.finish();
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 42 });
-    try testing.expectError(error.UnsupportedBody, s.compile("export fn answer() u8 { var n: u8 = 0; while (n < 42) { n += 1; break; } return n; }", "answer"));
+}
+
+test "while control transfers the current locals and runs only the selected calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn check(i: u8) u8 { return i; }
+        \\fn step(i: u8, sum: u16) u8 { if (sum == 0) unreachable; return i + 1; }
+        \\export fn score(n: u8) u16 {
+        \\    var i: u8 = 0;
+        \\    var sum: u16 = 2;
+        \\    while (check(i) < n) : (i = step(i, sum)) {
+        \\        sum += 1;
+        \\        if (i == 1) continue;
+        \\        sum += 3;
+        \\        if (i == 3) { break; }
+        \\        sum += 7;
+        \\    }
+        \\    return sum + i;
+        \\}
+        \\export fn answer() u8 {
+        \\    var i: u8 = 0;
+        \\    while (i < 4) : (i += 1) { i += 1; continue; }
+        \\    while (i < 42) : (i += 100) { i += 1; break; }
+        \\    return @intCast(score(0) + score(2) + score(3) + score(255) + i);
+        \\}
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    var checked = false;
+    while (try s.next(worker.allocator())) |job| {
+        if (std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "score")) {
+            var scratch: [64]u64 = undefined;
+            const calls = [_]ir.Call{
+                .{ .arguments = &.{0}, .result = 0 },
+                .{ .arguments = &.{ 0, 13 }, .result = 1 },
+                .{ .arguments = &.{1}, .result = 1 },
+                .{ .arguments = &.{ 1, 14 }, .result = 2 },
+                .{ .arguments = &.{2}, .result = 2 },
+                .{ .arguments = &.{ 2, 25 }, .result = 3 },
+                .{ .arguments = &.{3}, .result = 3 },
+            };
+            for ([_]usize{ 0, 1, 2, 3, 4, 255 }) |n| {
+                // At most three completed steps. The fourth body adds four
+                // before breaking, with neither a step nor another check.
+                const steps: usize = @min(n, 3);
+                const sum = 2 + 11 * steps - 10 * @as(usize, @intFromBool(n >= 2)) + 4 * @as(usize, @intFromBool(n > 3));
+                try testing.expectEqual(sum + steps, try job.input.execute(&.{n}, calls[0 .. 2 * steps + 1], &scratch, 64));
+            }
+            checked = true;
+        }
+        try testing.expect(try s.accept(try job.run()));
+    }
+    try testing.expect(checked);
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 83 });
+    try testing.expectError(error.UnsupportedBody, s.compile("export fn answer() u8 { var n: u8 = 0; outer: while (n < 42) { n += 1; break :outer; } return n; }", "answer"));
 }
 
 test "boolean locals cannot implicitly convert to or from integers" {

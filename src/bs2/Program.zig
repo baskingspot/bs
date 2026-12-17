@@ -661,24 +661,33 @@ pub fn callStatement(p: *const Program, inst: Inst.Index) bool {
     };
 }
 
-/// An assignment rejoins through a void break. A return guard ends its arm directly.
-pub fn ifStatement(p: *const Program, inst: Inst.Index) !struct { condition: Inst.Ref, action: Inst.Index } {
+pub fn voidTarget(p: *const Program, inst: Inst.Index) !Inst.Index {
+    if (p.tag(inst) != .@"break") return error.UnsupportedBody;
+    const br = p.data(inst).@"break";
+    if (br.operand != .void_value) return error.UnsupportedBody;
+    return p.zir.extraData(Inst.Break, br.payload_index).data.block_inst;
+}
+
+pub const IfStatement = struct { condition: Inst.Ref, action: Inst.Index };
+
+/// Only a break to the if's own block rejoins after an assignment.
+pub fn ifStatement(p: *const Program, inst: Inst.Index) !IfStatement {
     const block = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
     if (p.tag(block) != .block) return error.UnsupportedBody;
     const cond = try p.conditional(block);
     if (cond.no.len != 1 or try p.result(cond.no) != .void_value or cond.yes.len == 0) return error.UnsupportedBody;
     var action = cond.yes[cond.yes.len - 1];
-    if (p.tag(action) == .@"break") {
-        if (cond.yes.len < 2 or try p.result(cond.yes) != .void_value) return error.UnsupportedBody;
+    if (p.tag(action) == .@"break" and try p.voidTarget(action) == block) {
+        if (cond.yes.len < 2) return error.UnsupportedBody;
         action = cond.yes[cond.yes.len - 2];
         if (p.tag(action) != .store_node) return error.UnsupportedBody;
     }
     return .{ .condition = cond.condition, .action = action };
 }
 
-pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !struct { condition_ref: Inst.Ref, parts: [2][]const Inst.Index } {
+pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !struct { condition_ref: Inst.Ref, parts: [2][]const Inst.Index, continue_block: Inst.Index, ends_break: bool } {
     const loop = p.tree.fullWhile(stmt) orelse return error.UnsupportedBody;
-    if (loop.inline_token != null or loop.payload_token != null or loop.ast.else_expr != .none) return error.UnsupportedBody;
+    if (loop.inline_token != null or loop.label_token != null or loop.payload_token != null or loop.ast.else_expr != .none) return error.UnsupportedBody;
     var buf: [2]Ast.Node.Index = undefined;
     const expr = loop.ast.then_expr;
     const cont = loop.ast.cont_expr.unwrap();
@@ -690,11 +699,14 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index) !stru
     // The continue expression appears before the body in source order,
     // but its instructions follow the body block on the true edge.
     const parts = [2][]const Inst.Index{ p.blockBody(cond.yes[0]), cond.yes[1..] };
-    const nodes = [2][]const Ast.Node.Index{ stmts, if (cont) |step| &.{step} else &.{} };
-    for (parts, nodes) |instructions, statements| {
-        try iteration.validateStatements(p.tree, p.zir, instructions, statements);
-    }
-    return .{ .condition_ref = cond.condition, .parts = parts };
+    // Fallthrough and explicit continue both leave the inner block. A
+    // terminal break leaves the loop instead, bypassing the step.
+    const terminal = stmts.len != 0 and iteration.loopControl(p.tree, stmts[stmts.len - 1]);
+    const ends_break = terminal and p.tree.nodeTag(stmts[stmts.len - 1]) == .@"break";
+    if (parts[0].len == 0 or try p.voidTarget(parts[0][parts[0].len - 1]) != (if (ends_break) i else cond.yes[0])) return error.UnsupportedBody;
+    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], true);
+    try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, false);
+    return .{ .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break };
 }
 
 pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {
