@@ -167,7 +167,7 @@ const Scanner = struct {
                     if (!asmCopyable(source)) s.out.inlinable = false;
                     if (!cold) s.out.size +|= asmLines(source) -| 1;
                 },
-                .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect, .comptime_exit => unreachable,
+                .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect, .comptime_exit, .comptime_ref => unreachable,
                 .block, .loop => {
                     const extra = ir.extraData(Ir.Block, data.ty_pl.payload);
                     const loop = tag == .loop;
@@ -486,7 +486,7 @@ pub const Copier = struct {
             .arg => return,
             .alloc, .dbg_stmt, .dbg_inline_end, .extern_ptr, .extern_pcrel, .extern_tls, .tls_ptr, .save_err_return_trace_index, .unreach, .trap, .breakpoint => {},
             .ret_addr, .frame_addr, .err_return_trace, .set_err_return_trace, .c_va_start, .c_va_arg, .c_va_copy => unreachable,
-            .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect, .comptime_exit => unreachable,
+            .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect, .comptime_exit, .comptime_ref => unreachable,
             .assembly => {
                 const extra = from.extraData(Ir.Asm, data.ty_pl.payload);
                 data.ty_pl.payload = try c.payload(Ir.Asm, data.ty_pl.payload);
@@ -887,7 +887,7 @@ const Hasher = struct {
                     at += @typeInfo(Ir.Asm.Operand).@"struct".field_names.len;
                 }
             },
-            .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect, .comptime_exit => unreachable,
+            .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect, .comptime_exit, .comptime_ref => unreachable,
         }
     }
 };

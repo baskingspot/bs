@@ -109,7 +109,7 @@ const Printer = struct {
                 try w.writeAll(", ");
                 try p.ref(data.bin_op.rhs);
             },
-            .c_va_arg, .c_va_copy, .load, .atomic_load, .not, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .ptr_from_int, .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set, .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .tag_name, .clz, .ctz, .popcount, .byte_swap, .bit_reverse => {
+            .c_va_arg, .c_va_copy, .comptime_ref, .load, .atomic_load, .not, .intcast, .trunc, .float_cast, .float_from_int, .int_from_float, .bitcast, .ptr_from_int, .slice_ptr, .slice_len, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set, .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .tag_name, .clz, .ctz, .popcount, .byte_swap, .bit_reverse => {
                 try p.ty(data.ty_op.ty);
                 try w.writeAll(", ");
                 try p.ref(data.ty_op.operand);

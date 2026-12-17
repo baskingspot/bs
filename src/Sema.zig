@@ -5325,6 +5325,8 @@ fn analyzeInst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Re
             };
             var info = Type.ptrInfo(sema.ip, sema.typeOf(ptr));
             info.flags.is_const = true;
+            if (sema.bc != null and ptr.toIndex() != null)
+                break :blk sema.addTyOp(block, .comptime_ref, try sema.ptrType(info), try sema.addTyOp(block, .load, info.child, ptr));
             break :blk sema.coercePtrTo(block, ptr, try sema.ptrType(info));
         },
         .load => sema.analyzeLoad(block, block.nodeSrc(data.un_node.src_node), sema.resolveInst(data.un_node.operand)),
@@ -13677,6 +13679,8 @@ fn zirResolveInferredAlloc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Com
         // Keeping an explicit alignment, as upstream.
         var info = Type.ptrInfo(sema.ip, ptr_ty);
         info.flags.is_const = true;
+        if (sema.bc != null)
+            return sema.addTyOp(block, .comptime_ref, try sema.ptrType(info), try sema.addTyOp(block, .load, ty, ptr));
         return sema.addTyOp(block, .bitcast, try sema.ptrType(info), ptr);
     }
     return ptr;
@@ -14036,6 +14040,9 @@ fn analyzeRef(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileError!R
     // result's type can be used (`[x.len]T` with an array `x`).
     if (block.is_comptime and !block.discards_runtime) return sema.runtimeDummy(ptr_ty);
     try sema.resolveLayout(block, src, ty);
+    // A runtime temporary has a stack slot, but at comptime its address
+    // must outlive the call and must not identify a mutable allocation.
+    if (sema.bc != null) return sema.addTyOp(block, .comptime_ref, ptr_ty, operand);
     const alloc = try sema.addInst(block, .{ .tag = .alloc, .data = .{ .ty = ptr_ty } });
     _ = try sema.addBinOp(block, .store, alloc, operand);
     return alloc;
@@ -22871,6 +22878,7 @@ fn bcInFrame(gpa: Allocator, ir: *const Ir) Allocator.Error!std.bit_set.Dynamic 
         },
         .struct_field_val => s.use(ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand, .overflow),
         .struct_field_ptr => s.escape(ir.extraData(Ir.StructField, data.ty_pl.payload).data.operand),
+        .comptime_ref,
         .bitcast,
         .intcast,
         .trunc,
@@ -23043,6 +23051,7 @@ fn bcLowerBody(sema: *Sema, func_index: Index, args: []const Index, params: *std
 fn bcSupported(tag: Ir.Inst.Tag) bool {
     return switch (tag) {
         .arg,
+        .comptime_ref,
         .alloc,
         .load,
         .store,
@@ -23590,6 +23599,11 @@ fn bcValue(sema: *Sema, f: *BcFrame, tag: Ir.Inst.Tag, data: Ir.Inst.Data) Compi
     const ir = f.ir;
     const abort = error.AnalysisFail;
     switch (tag) {
+        .comptime_ref => {
+            const val = try f.get(data.ty_op.operand);
+            const ty = data.ty_op.ty;
+            return sema.intern(.{ .ptr = .{ .ty = ty, .base = .{ .uav = .{ .val = val, .orig_ty = ty } } } });
+        },
         .alloc => {
             if (data.ty == .none) return abort;
             const child = Type.ptrInfo(ip, data.ty).child;

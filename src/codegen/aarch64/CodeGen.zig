@@ -3055,7 +3055,7 @@ fn genInst(cg: *CodeGen, inst: Inst.Index) Error!void {
     if (vector.lowers(cg, inst)) return vector.gen(cg, inst, tag, data);
     switch (tag) {
         .arg => {},
-        .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect, .comptime_exit => unreachable,
+        .comptime_tick, .comptime_quota, .comptime_dep, .comptime_effect, .comptime_exit, .comptime_ref => unreachable,
         // Vector-only, lowered in vector.zig.
         .cmp_vector, .reduce, .min_int, .max_int, .select, .shuffle => unreachable,
         .dbg_stmt => {

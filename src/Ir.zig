@@ -445,6 +445,8 @@ pub const Inst = struct {
         /// `operand` through the ZIR `break` (or `break_inline`)
         /// instruction `payload`, whose target the walker runs.
         comptime_exit,
+        /// `ty_op`: take an immutable reference to the operand's value.
+        comptime_ref,
     };
 
     pub const Data = union {
@@ -746,6 +748,7 @@ pub fn typeOfIndex(ir: *const Ir, inst: Inst.Index, ip: *const InternPool) Inter
         .alloc, .c_va_start, .err_return_trace => data.ty,
         .c_va_arg,
         .c_va_copy,
+        .comptime_ref,
         .load,
         .not,
         .intcast,

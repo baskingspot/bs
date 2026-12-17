@@ -55,6 +55,28 @@ const counted = blk: {
     break :blk acc;
 };
 
+// A captured reference to a copy outlives the call, even after the
+// evaluator takes over. Coercing a pointer to a var to *const would not.
+fn freeze(value: u32) *const u32 {
+    const frozen = value;
+    return &frozen;
+}
+
+fn snapshots() type {
+    var refs: [12]*const u32 = undefined;
+    for (&refs, 0..) |*p, i| p.* = freeze(@intCast(i));
+    const saved = refs;
+    return struct {
+        const values = saved;
+    };
+}
+
+comptime {
+    for (snapshots().values, 0..) |ptr, i| {
+        if (ptr.* != i) @compileError("wrong snapshot");
+    }
+}
+
 fn fibIter(n: u32) u32 {
     var a: u32 = 0;
     var b: u32 = 1;

@@ -705,7 +705,10 @@ instructions).
 **Comptime memory.** Loads and stores go through Sema's comptime memory
 functions (`comptimeStore`, `comptimeLoadOrNull`, the `MutValue` trees),
 so a pointer argument into the caller's `comptime var` works, and a run's
-allocations are ordinary comptime allocations. Calls from bytecode go
+allocations are ordinary comptime allocations. For `&value` and completed
+`const` locals, `comptime_ref` interns a pointer to the immutable value
+instead. Adding `const` to a pointer to a variable keeps its allocation.
+Calls from bytecode go
 back through `callComptime` (memo, then evaluator, then walker), so
 lowered and walked functions call each other freely.
 
