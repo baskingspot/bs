@@ -29,6 +29,9 @@ pub const Op = enum {
     add_wrap,
     sub_wrap,
     mul_wrap,
+    add_sat,
+    sub_sat,
+    mul_sat,
     bit_and,
     bit_or,
     xor,
@@ -38,9 +41,9 @@ pub const Op = enum {
         const lhs: i128 = left;
         const rhs: i128 = right;
         const result = switch (op) {
-            .add, .add_wrap => lhs + rhs,
-            .sub, .sub_wrap => lhs - rhs,
-            .mul, .mul_wrap => lhs * rhs,
+            .add, .add_wrap, .add_sat => lhs + rhs,
+            .sub, .sub_wrap, .sub_sat => lhs - rhs,
+            .mul, .mul_wrap, .mul_sat => lhs * rhs,
             .div => if (right == 0) return error.DivisionByZero else left / right,
             .mod => if (right == 0) return error.DivisionByZero else left % right,
             .bit_and => lhs & rhs,
@@ -50,6 +53,7 @@ pub const Op = enum {
         const mask: i128 = width.mask();
         switch (op) {
             .add, .sub, .mul => if (result < 0 or result > mask) return error.Overflow,
+            .add_sat, .sub_sat, .mul_sat => return @intCast(std.math.clamp(result, 0, mask)),
             .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         return @intCast(result & mask);
@@ -469,6 +473,9 @@ test "binary operations match native unsigned results and traps before widening"
                         .add_wrap => .{ lhs +% rhs, 0 },
                         .sub_wrap => .{ lhs -% rhs, 0 },
                         .mul_wrap => .{ lhs *% rhs, 0 },
+                        .add_sat => .{ lhs +| rhs, 0 },
+                        .sub_sat => .{ lhs -| rhs, 0 },
+                        .mul_sat => .{ lhs *| rhs, 0 },
                         .bit_and => .{ lhs & rhs, 0 },
                         .bit_or => .{ lhs | rhs, 0 },
                         .xor => .{ lhs ^ rhs, 0 },

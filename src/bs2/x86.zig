@@ -50,7 +50,7 @@ const Frame = struct {
                         f.calls += 1;
                     },
                     .binary => |b| {
-                        if (b.op == .mul or b.op == .mul_wrap or b.op == .div or b.op == .mod) {
+                        if (b.op == .mul or b.op == .mul_wrap or b.op == .mul_sat or b.op == .div or b.op == .mod) {
                             try f.use(b.lhs, false);
                             try f.reserve(b.rhs);
                         } else if (f.values[b.rhs].kind == .constant) {
@@ -138,7 +138,7 @@ const Emitter = struct {
     }
 
     fn binary(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
-        const add = op == .add or op == .add_wrap;
+        const add = op == .add or op == .add_wrap or op == .add_sat;
         const operand = e.frame.values[rhs].kind;
         if (op == .div or op == .mod) {
             try e.load(lhs);
@@ -156,7 +156,7 @@ const Emitter = struct {
             try e.put(.xor_edx_edx);
             try e.put(.div_ecx);
             if (op == .mod) try e.put(.mov_eax_edx);
-        } else if (op == .mul or op == .mul_wrap) {
+        } else if (op == .mul or op == .mul_wrap or op == .mul_sat) {
             try e.load(lhs);
             try e.put(.{ .load_ecx_rbp = e.frame.slots[rhs] });
             try e.put(switch (width) {
@@ -191,14 +191,20 @@ const Emitter = struct {
                 },
             });
         }
+        // MOV preserves the borrow flag and puts the result in EAX before saturation.
+        if ((op == .sub or op == .sub_wrap or op == .sub_sat) and operand != .constant) try e.put(.mov_eax_ecx);
         switch (op) {
             .add, .sub, .mul => {
                 try e.put(.{ .jnc_rel8 = 2 });
                 try e.put(.ud2);
             },
+            .add_sat, .sub_sat, .mul_sat => {
+                // MUL sets carry when the high half of the product is nonzero.
+                try e.put(.{ .jnc_rel8 = 5 });
+                try e.put(.{ .mov_eax = if (op == .sub_sat) 0 else width.mask() });
+            },
             .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
-        if ((op == .sub or op == .sub_wrap) and operand != .constant) try e.put(.mov_eax_ecx);
     }
 };
 

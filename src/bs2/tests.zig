@@ -137,6 +137,22 @@ test "multiplication checks or wraps at operand width before widening" {
     try testing.expectEqual(1, s.committed.?.units.count());
 }
 
+test "saturation clamps before widening and does not borrow the return width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn mix(x: u8, y: u8) u16 {
+        \\    if (x +| y != 255) return 1;
+        \\    if (y -| x != 0) return 2;
+        \\    return x *| 2;
+        \\}
+        \\export fn start() u8 { return if (mix(200, 100) == 255) @as(u8, 250) +| 10 else 0; }
+    , "start");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 255 });
+    try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return 16 *| 16; }", "start"));
+}
+
 test "a narrowing argument follows its imported parameter across revisions" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");

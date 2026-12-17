@@ -335,7 +335,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
             const width = s.values.items[operand.value].width;
             return s.binary(.xor, width, operand, .{ .literal = width.mask() });
         },
-        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .bit_and, .bit_or, .xor, .div, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {
+        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1, null);
             const rhs = try s.expression(bin.rhs, depth + 1, null);
@@ -346,6 +346,9 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
                 .addwrap => .add_wrap,
                 .subwrap => .sub_wrap,
                 .mulwrap => .mul_wrap,
+                .add_sat => .add_sat,
+                .sub_sat => .sub_sat,
+                .mul_sat => .mul_sat,
                 .bit_and => .bit_and,
                 .bit_or => .bit_or,
                 .xor => .xor,
@@ -358,11 +361,11 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
                 return error.DivisionByZero;
             }
             const width = s.commonWidth(lhs, rhs) orelse {
-                // Two comptime integers have no width at which to wrap.
+                // Two comptime integers have no width at which to wrap or saturate.
                 const n = switch (op) {
-                    .add, .add_wrap => try std.math.add(u64, lhs.literal, rhs.literal),
-                    .sub, .sub_wrap => try std.math.sub(u64, lhs.literal, rhs.literal),
-                    .mul, .mul_wrap => try std.math.mul(u64, lhs.literal, rhs.literal),
+                    .add, .add_wrap, .add_sat => try std.math.add(u64, lhs.literal, rhs.literal),
+                    .sub, .sub_wrap, .sub_sat => try std.math.sub(u64, lhs.literal, rhs.literal),
+                    .mul, .mul_wrap, .mul_sat => try std.math.mul(u64, lhs.literal, rhs.literal),
                     .div => lhs.literal / rhs.literal,
                     .mod => lhs.literal % rhs.literal,
                     .bit_and => lhs.literal & rhs.literal,
