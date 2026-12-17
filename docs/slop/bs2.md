@@ -4,7 +4,7 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 `zig build bs2` installs `zig-out/bin/bs2`. On x86_64 Linux, try `bs2 run app.zig` or `bs2 build-exe app.zig` with `export fn main() u8 { return 42; }`. The entry returns the process status directly. This slice has no std startup yet.
 
-Unsigned comparisons support nested `if` expressions and early returns. Both runtime arms demand callees, but only the selected arm runs. For example, `fn count(x: u8) u8 { if (x == 0) return 0; return count(x - 1) + 1; }` stops before the subtraction would underflow.
+Unsigned comparisons support nested `if` expressions and early returns. Both runtime arms demand callees, but only the selected arm runs. An `if` condition can negate comparisons with `!` and short-circuit with `and` or `or`. For example, `x != 0 and 100 / x > 2` skips the division when `x` is zero.
 
 An `if` used as a local initializer or call argument rejoins the two arms. Each arm jumps with one value, zero-extending it to the common width if needed. The merge names the split and the two actual predecessors, so nested expressions can finish in their own join blocks. Only definitions visible at the split and the merged value are available to the continuation. The validator checks this without allocating.
 

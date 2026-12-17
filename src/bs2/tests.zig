@@ -691,6 +691,31 @@ test "loop guards see the updated value and retain parameters across calls" {
     try testing.expectError(error.UnsupportedBody, s.compile("export fn answer() u8 { var n: u8 = 0; while (n < 42) { n += 1; break; } return n; }", "answer"));
 }
 
+test "short-circuit conditions call the right operand only on its live path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn check(x: u8) u8 { return 100 / x; }
+        \\export fn pick(x: u8) u8 {
+        \\    return if (!(x == 0 or (x < 100 and check(x) > 2))) 7 else 2;
+        \\}
+        \\export fn answer() u8 { return pick(0); }
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var scratch: [32]u32 = undefined;
+    for (0..256) |i| {
+        const x: u32 = @intCast(i);
+        const calls: []const ir.Call = switch (x) {
+            1...99 => &.{.{ .arguments = &.{x}, .result = 100 / x }},
+            else => &.{},
+        };
+        const expected: u32 = if (x <= 33) 2 else 7;
+        try testing.expectEqual(expected, try job.input.execute(&.{x}, calls, &scratch, 16));
+    }
+}
+
 test "a loop guard returns the updated local before the continue expression" {
     var s = Session.init(gpa);
     defer s.deinit();

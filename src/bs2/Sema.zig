@@ -300,11 +300,52 @@ fn beginElse(s: *Sema, index: ir.Ref) !void {
     s.blocks.items[index].exit.branch.no = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
 }
 
+const Edge = union(enum) { known: bool, runtime: ir.Ref };
+
+fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
+    const edge = try s.branch(condition, depth);
+    if (edge == .known) return s.coerce(.{ .literal = @intFromBool(edge.known) }, .byte);
+    const yes = try s.endArm(try s.coerce(.{ .literal = 1 }, .byte));
+    try s.beginElse(edge.runtime);
+    const no = try s.endArm(try s.coerce(.{ .literal = 0 }, .byte));
+    return s.merge(edge.runtime, yes, no, .byte);
+}
+
 // Seal the current block. The false edge follows the entire true subtree.
-fn branch(s: *Sema, condition: Inst.Ref, depth: u32) !union(enum) { known: bool, runtime: ir.Ref } {
+fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    if (condition == .bool_true or condition == .bool_false) return .{ .known = condition == .bool_true };
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
+        .bool_not => {
+            const edge = try s.branch(p.data(cmp).un_node.operand, depth + 1);
+            if (edge == .known) return .{ .known = !edge.known };
+            const comparison = &s.blocks.items[edge.runtime].exit.branch.op;
+            comparison.* = switch (comparison.*) {
+                .lt => .gte,
+                .lte => .gt,
+                .eq => .neq,
+                .neq => .eq,
+                .gt => .lte,
+                .gte => .lt,
+            };
+            return edge;
+        },
+        .bool_br_and, .bool_br_or => |tag| {
+            const b = p.zir.extraData(Inst.BoolBr, p.data(cmp).pl_node.payload_index);
+            const lhs = try s.branch(b.data.lhs, depth + 1);
+            const is_and = tag == .bool_br_and;
+            if (lhs == .known and lhs.known != is_and) return lhs;
+            const rhs = try p.result(p.zir.bodySlice(b.end, b.data.body_len));
+            if (lhs == .known) return s.branch(rhs, depth + 1);
+            // Only one arm evaluates the right operand, including its calls.
+            const yes = try s.endArm(if (is_and) try s.boolValue(rhs, depth + 1) else try s.coerce(.{ .literal = 1 }, .byte));
+            try s.beginElse(lhs.runtime);
+            const no = try s.endArm(if (is_and) try s.coerce(.{ .literal = 0 }, .byte) else try s.boolValue(rhs, depth + 1));
+            const value = try s.merge(lhs.runtime, yes, no, .byte);
+            return s.compare(.neq, value, try s.coerce(.{ .literal = 0 }, .byte));
+        },
         .has_decl => return .{ .known = try p.condition(s.arena, condition, &s.reads) },
         .cmp_eq => .eq,
         .cmp_neq => .neq,
@@ -320,6 +361,10 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) !union(enum) { known: bool,
     const width = s.commonWidth(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
     const left = try s.coerce(lhs, width);
     const right = try s.coerce(rhs, width);
+    return s.compare(op, left, right);
+}
+
+fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref) !Edge {
     const l = s.values.items[left].kind;
     const r = s.values.items[right].kind;
     if (l == .constant and r == .constant) return .{ .known = std.math.compare(l.constant, op, r.constant) };
@@ -396,6 +441,13 @@ fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .jump = .{ .value = value, .target = undefined } } });
     return index;
+}
+
+fn merge(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, width: ir.Width) !ir.Ref {
+    const join = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
+    s.blocks.items[yes].exit.jump.target = join;
+    s.blocks.items[no].exit.jump.target = join;
+    return s.add(.{ .width = width, .kind = .{ .merge = .{ .branch = split, .yes = yes, .no = no } } });
 }
 
 fn castWidth(s: *const Sema, ref: Inst.Ref, arg_width: ?ir.Width) !ir.Width {
@@ -551,10 +603,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
             const width = s.commonWidth(left, right) orelse return error.UnsupportedExpression;
             if (left == .literal) s.values.items[first] = try s.constant(left.literal, width);
             const no = try s.endArm(if (right == .value) right.value else try s.coerce(right, width));
-            const join = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
-            s.blocks.items[yes].exit.jump.target = join;
-            s.blocks.items[no].exit.jump.target = join;
-            return .{ .value = try s.add(.{ .width = width, .kind = .{ .merge = .{ .branch = split, .yes = yes, .no = no } } }) };
+            return .{ .value = try s.merge(split, yes, no, width) };
         },
         else => return error.UnsupportedExpression,
     }
