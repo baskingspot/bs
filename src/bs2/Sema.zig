@@ -30,6 +30,18 @@ const Program = @import("Program.zig");
 
 const Sema = @This();
 const RecordValue = struct { ty: *const Program.Record, ptr: ir.Ref };
+// comptime_int has no storage width. Keep these locals in the wrapper's
+// arena as literals, separate from records backed by machine memory.
+const ComptimeRecord = struct {
+    ty: Inst.Ref,
+    fields: []const aggregate.Field,
+    values: ?[]const i128 = null,
+
+    fn fieldIndex(r: ComptimeRecord, name: []const u8) !usize {
+        for (r.fields, 0..) |field, index| if (std.mem.eql(u8, name, field.name)) return index;
+        return error.MissingMember;
+    }
+};
 const Sequence = struct { elem: Program.Element, ptr: ir.Ref, len: ir.Ref, array: bool, sentinel: bool = false, writer: Inst.Ref = .none };
 const byte = ir.Width.byte.integer();
 const usize_type = Int.usize;
@@ -47,6 +59,7 @@ const Local = union(enum) {
     integer: Operand,
     boolean: ir.Ref,
     record: RecordValue,
+    comptime_record: *ComptimeRecord,
     sequence: Sequence,
 
     fn typed(ty: Program.Scalar, ref: ir.Ref) Local {
@@ -233,11 +246,15 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
         // statement at its effect, not at calls computing its operands.
         switch (p.tag(i)) {
             .call, .field_call => if (!p.callStatement(i)) continue,
-            .validate_const, .store_node, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable" => {},
+            .validate_const, .store_node, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota => {},
             else => continue,
         }
         if (count == statements.len) return error.UnsupportedBody;
         const stmt = statements[count];
+        if (p.tag(i) == .store_node and tree.fullFor(stmt) != null) {
+            try s.checkCounter(p.storeOperands(i));
+            continue;
+        }
         count += 1;
         s.location = p.lines.location(tree.tokenStart(tree.firstToken(stmt))).?;
         if (tree.nodeTag(stmt) == .simple_var_decl) {
@@ -245,7 +262,11 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
             if (local.comptime_token != null) return error.UnsupportedBody;
             if (tree.tokenTag(local.ast.mut_token) == .keyword_const) {
                 if (p.tag(i) != .validate_const) return error.UnsupportedBody;
-                try s.bindLocal(p.data(i).un_node.operand);
+                const ref = p.data(i).un_node.operand;
+                if (namespace.structIndex(&p.zir, ref)) |owner| {
+                    if (p.zir.getStructDecl(owner).decls.len != 0) return error.UnsupportedDeclaration;
+                    try s.locals.put(s.arena, ref, .{ .type_value = ref });
+                } else try s.bindLocal(ref);
             } else if (p.tag(i) == .store_to_inferred_ptr) {
                 const store = p.storeOperands(i);
                 const ptr = store.lhs.toIndex() orelse return error.UnsupportedBody;
@@ -260,16 +281,41 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                 const store = p.storeOperands(i);
                 const ptr = store.lhs.toIndex() orelse return error.UnsupportedBody;
                 if (p.tag(ptr) != .alloc_comptime_mut) return error.UnsupportedBody;
-                const ty = try Program.intType(p.data(ptr).un_node.operand);
+                const target = p.data(ptr).un_node.operand;
+                if (namespace.structIndex(&p.zir, target)) |owner| {
+                    const decl = p.zir.getStructDecl(owner);
+                    if (decl.decls.len != 0) return error.UnsupportedDeclaration;
+                    var it = decl.iterateFields();
+                    while (it.next()) |field| if (field.type_body.len != 1) return error.UnsupportedDeclaration;
+                    const fields = try aggregate.fields(&p.zir, owner, try s.arena.alloc(aggregate.Field, decl.field_names.len));
+                    for (fields) |field| if (field.ty != .comptime_int_type) return error.UnsupportedDeclaration;
+                    const record = try s.arena.create(ComptimeRecord);
+                    record.* = .{ .ty = target, .fields = fields };
+                    try s.assignComptimeRecord(record, store.rhs);
+                    try s.locals.put(s.arena, store.lhs, .{ .comptime_record = record });
+                    continue;
+                }
+                const ty = try Program.intType(target);
                 const value = try s.coerce(try s.expression(store.rhs, 0, null), ty);
                 try s.variables.put(s.arena, store.lhs, .{ .ty = ty, .ref = value });
             }
             continue;
         }
         switch (p.tag(i)) {
+            .set_eval_branch_quota => {
+                const data = p.data(i).un_node;
+                // Raising the budget before interpretation is sound only
+                // before any statement could have consumed it.
+                if (count != 1 or data.src_node.toAbsolute(s.baseline) != stmt) return error.UnsupportedBody;
+                s.evaluation.raiseQuota(std.math.cast(u32, try p.integer(data.operand)) orelse return error.OutOfRange);
+            },
             .store_node => {
                 if (!iteration.assignment(tree, stmt)) return error.UnsupportedBody;
-                try s.assign(p.storeOperands(i), null);
+                const store = p.storeOperands(i);
+                if (s.locals.get(store.lhs)) |local| {
+                    if (local != .comptime_record) return error.TypeMismatch;
+                    try s.assignComptimeRecord(local.comptime_record, store.rhs);
+                } else try s.assign(store, null);
             },
             .call, .field_call => {
                 var args: [1]Ast.Node.Index = undefined;
@@ -283,6 +329,11 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                 try s.bindLocal(ref);
             },
             .ensure_result_used => {
+                if (tree.fullFor(stmt) != null) {
+                    const loop = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+                    try s.lowerLoop(stmt, loop, .plain_void);
+                    continue;
+                }
                 if (tree.nodeTag(stmt) == .@"try") {
                     const unwrap = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                     const status = try s.emitCall(try comptime_call.tryCall(tree, p.zir, stmt, unwrap), 0);
@@ -303,6 +354,24 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
     }
     if (count != statements.len) return error.UnsupportedBody;
     return false;
+}
+
+fn assignComptimeRecord(s: *Sema, record: *ComptimeRecord, rhs: Inst.Ref) !void {
+    if (rhs == .undef) {
+        record.values = null;
+        return;
+    }
+    const i = rhs.toIndex() orelse return error.TypeMismatch;
+    const initializer = try aggregate.structInit(&s.file.program.zir, i, try s.arena.alloc(aggregate.InitField, record.fields.len));
+    if (initializer.ty != record.ty and initializer.ty != .none) return error.TypeMismatch;
+    if (initializer.fields.len != record.fields.len) return error.MissingMember;
+    // Evaluate in source order against the old value, then publish together.
+    const values = try s.arena.alloc(i128, record.fields.len);
+    for (initializer.fields) |field| {
+        const index = try record.fieldIndex(field.name);
+        values[index] = s.knownInt(try s.expression(field.operand, 0, null)) orelse return error.RuntimeArgument;
+    }
+    record.values = values;
 }
 
 fn discardNamespace(s: *Sema, ref: Inst.Ref) !bool {
@@ -555,6 +624,15 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     var store: ?Inst.Bin = null;
     for (body) |inst| {
         switch (p.tag(inst)) {
+            .extended => {
+                const ext = p.data(inst).extended;
+                if (ext.opcode != .disable_instrumentation or s.evaluation.depth == 0) continue;
+                // The interpreter emits no instrumentation.
+                const node: Ast.Node.Offset = @fromBackingInt(@bitCast(ext.operand));
+                if (store != null or count >= statements.len or statements[count] != node.toAbsolute(s.baseline)) return unsupported;
+                count += 1;
+                continue;
+            },
             .block => {
                 // AstGen also uses blocks for conditionals. Only a standalone
                 // brace statement owns a body we may execute here.
@@ -676,9 +754,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             }
             if (p.tag(block) == .loop) {
                 if (p.tree.fullFor(stmt) != null) {
-                    const counter = store orelse return unsupported;
-                    const alloc = counter.lhs.toIndex() orelse return unsupported;
-                    if (counter.rhs != .zero_usize or p.tag(alloc) != .alloc or p.data(alloc).un_node.operand != .usize_type) return unsupported;
+                    try s.checkCounter(store orelse return unsupported);
                     store = null;
                 }
                 const pending = s.early_returns.items.len;
@@ -1202,6 +1278,46 @@ fn joinReturns(s: *Sema, pending: usize) !void {
     }
 }
 
+// A discarded prototype needs no ABI or storage, but each parameter and
+// the return expression must still resolve to a type.
+fn checkPrototype(s: *Sema, ref: Inst.Ref) !void {
+    const p = &s.file.program;
+    const block = ref.toIndex() orelse return error.UnsupportedBody;
+    if (p.tag(block) != .block_inline) return error.UnsupportedBody;
+    const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = p.tree.fullFnProto(&buf, node) orelse return error.UnsupportedBody;
+    const func = (try p.result(p.blockBody(block))).toIndex() orelse return error.UnsupportedSignature;
+    if (p.tag(func) != .func) return error.UnsupportedSignature;
+    const info = p.zir.getFnInfo(func);
+    var it = proto.iterate(&p.tree);
+    for (info.param_body[0..info.total_params_len]) |param| {
+        if (p.tag(param) != .param) return error.UnsupportedSignature;
+        const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+        try s.checkType(try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)), it.next().?.type_expr.?);
+    }
+    try s.checkType(info.ret_ty_ref, proto.ast.return_type.unwrap().?);
+}
+
+fn checkType(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index) !void {
+    const p = &s.file.program;
+    if (ref == .void_type or ref == .u0_type or p.countType(ref) != null) return;
+    const message = switch (try s.infer(ref, 0, null)) {
+        .type_value => return,
+        .boolean => "expected type 'type', found 'bool'",
+        .integer => |n| if (n == .literal) "expected type 'type', found 'comptime_int'" else "expected type 'type', found integer",
+        else => "expected type 'type'",
+    };
+    s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = message });
+    return error.TypeMismatch;
+}
+
+fn checkCounter(s: *Sema, counter: Inst.Bin) !void {
+    const p = &s.file.program;
+    const alloc = counter.lhs.toIndex() orelse return error.UnsupportedBody;
+    if (counter.rhs != .zero_usize or p.tag(alloc) != .alloc or p.data(alloc).un_node.operand != .usize_type) return error.UnsupportedBody;
+}
+
 fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result) !void {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
@@ -1224,7 +1340,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             // overflows usize even if its body would immediately break.
             start = Operand.typed(usize_type, try s.coerce(try s.expression(e.iterable, 0, usize_type), usize_type));
             const upper = try s.expression(stop, 0, usize_type);
-            limit = (try s.binary(.sub, usize_type, upper, start.?)).value.ref;
+            const length = try s.binary(.sub, usize_type, upper, start.?);
+            if (s.outer != null and s.knownInt(length) == 0) return;
+            limit = length.value.ref;
         } else {
             const iterable = try s.localAt(e.iterable, 0) orelse return error.UnsupportedExpression;
             if (iterable != .sequence) return error.UnsupportedExpression;
@@ -1295,17 +1413,18 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         break :guard try s.compare(.neq, try s.merge(live.runtime, yes, no, .byte), zero, byte);
     } else try s.branch(condition_ref, 0);
     if (edge != .runtime) return error.UnsupportedCondition;
-    if (each) |e| {
+    if (each) |e| if (e.element != .none) {
         const element: Local = if (start) |base|
             .{ .integer = try s.binary(.add, usize_type, base, Operand.typed(usize_type, index)) }
         else
             try s.elementValue(seq, index);
         try s.locals.put(s.arena, e.element, element);
         if (e.index) |capture| try s.locals.put(s.arena, capture, .{ .integer = Operand.typed(usize_type, index) });
-    }
+    };
     for (parts[0]) |inst| {
         switch (p.tag(inst)) {
             .dbg_var_val => try s.bindLocal(p.data(inst).str_op.operand),
+            .ensure_result_non_error => try s.checkPrototype(p.data(inst).un_node.operand),
             .store_node => try s.assign(p.storeOperands(inst), null),
             .ensure_result_used => {
                 const cond = try p.ifStatement(inst);
@@ -2235,6 +2354,11 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const name = p.zir.nullTerminatedString(field.field_name_start);
     const obj = try s.localAt(field.lhs, depth + 1) orelse return s.rootLocal(i);
     if (obj == .sequence and std.mem.eql(u8, name, "len")) return .{ .integer = Operand.typed(usize_type, obj.sequence.len) };
+    if (obj == .comptime_record) {
+        const record = obj.comptime_record;
+        const values = record.values orelse return error.UndefinedValue;
+        return .{ .integer = .{ .literal = values[try record.fieldIndex(name)] } };
+    }
     if (obj != .record) return error.UnsupportedExpression;
     const record = obj.record;
     const f = record.ty.fields[try record.ty.fieldIndex(name)];

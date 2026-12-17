@@ -15,7 +15,7 @@ pub const Namespace = struct {
     captures: []const Inst.Capture,
 };
 
-fn structIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
+pub fn structIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
     const i = ref.toIndex() orelse return null;
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .extended or inst.data.extended.opcode != .struct_decl) return null;

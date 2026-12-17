@@ -1,4 +1,4 @@
-//! Recover a runtime for statement from AstGen's counter loop. Sema
+//! Recover a for statement from AstGen's counter loop. Sema
 //! resolves the iterable's type and evaluates the expressions in the body.
 
 const std = @import("std");
@@ -59,27 +59,37 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     if (branch.data.condition != check[0].toRef() or branch.data.else_body_len != 1) return error.UnsupportedBody;
     const yes = zir.bodySlice(branch.end, branch.data.then_body_len);
     const no = zir.bodySlice(branch.end + yes.len, 1);
-    if (yes.len < 3 or !z.voidBreak(no[0], loop) or !z.voidBreak(yes[yes.len - 1], steps[1]) or z.tag(yes[yes.len - 2]) != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
-    var binding: usize = 0;
-    var element = index;
-    if (!range or z.tag(yes[0]) == .add) {
-        if (z.tag(yes[0]) != (if (range) Inst.Tag.add else .elem_val)) return error.UnsupportedBody;
-        const elem = z.bin(yes[0]);
-        if (elem.lhs != refs[0] or elem.rhs != index) return error.UnsupportedBody;
-        element = yes[0].toRef();
-        binding = 1;
+    if (yes.len == 0 or !z.voidBreak(no[0], loop) or !z.voidBreak(yes[yes.len - 1], steps[1])) return error.UnsupportedBody;
+    // Comptime scopes have neither a trace restore nor debug bindings.
+    const restore = yes.len >= 2 and z.tag(yes[yes.len - 2]) == .restore_err_ret_index_unconditional;
+    const discarded = range and std.mem.eql(u8, tree.tokenSlice(syntax.payload_token), "_");
+    if (!restore and !discarded) return error.UnsupportedBody;
+    const end = yes.len - 1 - @as(usize, @intFromBool(restore));
+    var prefix: usize = 0;
+    var element: Inst.Ref = .none;
+    if (!discarded) {
+        element = index;
+        if (!range or z.tag(yes[0]) == .add) {
+            if (z.tag(yes[0]) != (if (range) Inst.Tag.add else .elem_val)) return error.UnsupportedBody;
+            const elem = z.bin(yes[0]);
+            if (elem.lhs != refs[0] or elem.rhs != index) return error.UnsupportedBody;
+            element = yes[0].toRef();
+            prefix = 1;
+        }
+        // AstGen inserts a reference next to the value when a field or method
+        // takes its address. The capture still binds the value itself.
+        if (z.tag(yes[prefix]) == .ref and z.data(yes[prefix]).un_tok.operand == element) prefix += 1;
+        if (prefix >= end or !z.capture(yes[prefix], element)) return error.UnsupportedBody;
+        prefix += 1;
+        if (indexed) {
+            // Only a zero-based counter binds the load directly.
+            if (prefix >= end or !z.capture(yes[prefix], index)) return error.UnsupportedBody;
+            prefix += 1;
+        }
     }
-    // AstGen inserts a reference next to the value when a field or method
-    // takes its address. The capture still binds the value itself.
-    if (z.tag(yes[binding]) == .ref and z.data(yes[binding]).un_tok.operand == element) binding += 1;
-    const prefix = binding + 1 + @as(usize, @intFromBool(indexed));
-    if (yes.len < prefix + 2 or !z.capture(yes[binding], element)) return error.UnsupportedBody;
-    // Only a zero-based counter binds the load directly. Other starts
-    // introduce an addition, even when the range has no upper bound.
-    if (indexed and !z.capture(yes[binding + 1], index)) return error.UnsupportedBody;
 
     // A braced body can end with a debug marker after the explicit exit.
-    var body = yes[prefix .. yes.len - 2];
+    var body = yes[prefix..end];
     if (body.len >= 2 and z.tag(body[body.len - 2]) == .dbg_stmt and z.tag(body[body.len - 1]) == .extended and z.data(body[body.len - 1]).extended.opcode == .dbg_empty_stmt) body = body[0 .. body.len - 2];
     const expr = syntax.ast.then_expr;
     const statements = tree.blockStatements(buf, expr) orelse blk: {
@@ -108,7 +118,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
     for (body) |inst| {
         const tag = z.tag(inst);
         switch (tag) {
-            .store_node, .dbg_var_val, .ensure_result_used => {},
+            .store_node, .dbg_var_val, .ensure_result_used, .ensure_result_non_error => {},
             .store_to_inferred_ptr, .dbg_var_ptr => return error.UnsupportedBody,
             else => continue,
         }
@@ -151,6 +161,7 @@ pub fn simpleIf(tree: Ast, node: Node, loop_body: bool) bool {
 fn matches(tree: Ast, node: Node, tag: Inst.Tag, loop_body: bool) bool {
     switch (tag) {
         .store_node => return assignment(tree, node),
+        .ensure_result_non_error => return loop_body and tree.nodeTag(node) == .assign,
         .ensure_result_used => return simpleIf(tree, node, loop_body),
         .dbg_var_val => {
             if (tree.nodeTag(node) != .simple_var_decl) return false;

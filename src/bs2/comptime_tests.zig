@@ -250,6 +250,29 @@ test "statement blocks run on the temporary graph in functions and tests" {
     if (tests.native) try tests.executeOutput(suite, .{ .exited = 0 }, "\x00");
 }
 
+test "comptime record assignment reads the old fields before replacing the value" {
+    const prefix =
+        \\fn check(ok: bool) void {
+        \\    @disableInstrumentation();
+        \\    if (!ok) unreachable;
+        \\}
+        \\comptime {
+        \\    const Pair = struct { x: comptime_int, y: comptime_int };
+        \\    var pair: Pair = undefined;
+        \\    pair = Pair{ .y = 17, .x = 3 };
+        \\    check(pair.x == 3);
+        \\    pair = Pair{ .x = pair.y, .y = pair.x };
+        \\    check(pair.y == 3);
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.ReachedUnreachable, s.supply(prefix ++ "check(pair.x == 3); } test {}"));
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(prefix ++ "check(pair.x == 17); } test {}"));
+    s.cancel();
+}
+
 test "only the executed failure escapes a comptime block" {
     const prefix =
         \\fn n() u8 { return 7; }
@@ -306,6 +329,33 @@ test "comptime refuses runtime captures and bounds recursive work" {
     try s.begin(id ++ "export fn start() u8 { const x = comptime id(42); return x; }", "start");
     s.cancel();
     try testing.expectEqual(null, s.committed);
+}
+
+test "comptime ranges check discarded prototypes and charge each repeat" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const entry = "export fn start() u8 { return 1; }";
+    try s.begin(entry ++
+        \\comptime {
+        \\    for (0..2) |_| _ = fn (void) void;
+        \\    for (2..2) |_| _ = fn (123) void;
+        \\    var n: usize = 0;
+        \\    for (3..8) |_| n += 1;
+        \\    if (n != 5) @compileError("wrong count");
+        \\    for (0..993) |_| _ = fn (u8, bool) usize;
+        \\}
+    , "start");
+    s.cancel();
+    const loop = "for (0..1001) |_| _ = fn (void) void; }";
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(entry ++ "comptime { " ++ loop, "start"));
+    try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
+    try s.begin(entry ++ "comptime { @setEvalBranchQuota(1001); " ++ loop, "start");
+    s.cancel();
+    const prefix = entry ++ "comptime { for (0..2) |_| _ = fn (void, ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "123) void; }", "start"));
+    try testing.expectEqual(prefix.len, s.diagnostic.?.span.start);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "u8) false; }", "start"));
+    try testing.expectEqual(prefix.len + 4, s.diagnostic.?.span.start);
 }
 
 test "a declaration shares the backwards branch quota and can only raise it" {
