@@ -1,8 +1,10 @@
-//! The import closure of root.zig, in discovery order. A file arena can be
+//! The import closure of the requested root, in discovery order. A file arena can be
 //! shared by the committed revision and its one in-flight successor.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
+const Location = @import("source").Location;
 
 const Program = @import("Program.zig");
 
@@ -23,13 +25,13 @@ pub const File = struct {
     program: Program,
     symbols: []const []const u8,
 
-    fn parse(gpa: Allocator, path: []const u8, source: [:0]const u8) !*File {
+    fn parse(gpa: Allocator, path: []const u8, source: [:0]const u8, failure: *Location) !*File {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
         const file = try a.create(File);
         file.path = try a.dupe(u8, path);
-        file.program = try Program.parse(gpa, a, try a.dupeSentinel(u8, source, 0));
+        file.program = try Program.parse(gpa, a, try a.dupeSentinel(u8, source, 0), failure);
         errdefer file.program.deinit(gpa);
         const decls = &file.program.decls;
         const symbols = try a.alloc([]const u8, decls.count());
@@ -67,33 +69,21 @@ pub fn bind(files: *const Files, caller: *const File, call: *Program.Target) !De
     return .{ .file = file, .index = index };
 }
 
-pub fn matches(files: *const Files, inputs: Inputs) bool {
-    for (files.by_path.values()) |file| {
-        const source = inputs.get(file.path) orelse return false;
-        if (!std.mem.eql(u8, source, file.program.tree.source)) return false;
-    }
-    return true;
+pub fn checkPath(path: []const u8) !void {
+    if (std.mem.findAny(u8, path, "/\\:\x00") != null or !std.mem.endsWith(u8, path, ".zig")) return error.UnsupportedImport;
 }
 
-pub fn discover(files: *Files, gpa: Allocator, arena: Allocator, scratch: Allocator, inputs: Inputs, previous: *const Files) !void {
-    var queue: std.array_hash_map.String(void) = .empty;
-    try queue.put(scratch, root, {});
-    var i: usize = 0;
-    while (i < queue.count()) : (i += 1) {
-        const path = queue.keys()[i];
-        if (std.mem.findAny(u8, path, "/\\:\x00") != null or !std.mem.endsWith(u8, path, ".zig")) return error.UnsupportedImport;
-        const source = inputs.get(path) orelse return error.MissingFile;
-        try files.by_path.ensureUnusedCapacity(arena, 1);
-        const file = reuse: {
-            if (previous.by_path.get(path)) |prev| {
-                if (std.mem.eql(u8, source, prev.program.tree.source)) break :reuse prev;
-            }
-            files.parsed += 1;
-            break :reuse try File.parse(gpa, path, source);
-        };
-        files.by_path.putAssumeCapacity(file.path, file);
-        for (file.program.imports) |dep| try queue.put(scratch, dep, {});
-    }
+pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, bytes: [:0]const u8, previous: *const Files, failure: *Location) ![]const []const u8 {
+    try files.by_path.ensureUnusedCapacity(arena, 1);
+    const file = reuse: {
+        if (previous.by_path.get(path)) |prev| {
+            if (std.mem.eql(u8, bytes, prev.program.tree.source)) break :reuse prev;
+        }
+        files.parsed += 1;
+        break :reuse try File.parse(gpa, path, bytes, failure);
+    };
+    files.by_path.putAssumeCapacity(file.path, file);
+    return file.program.imports;
 }
 
 pub fn releaseExcept(files: *const Files, keep: *const Files) void {

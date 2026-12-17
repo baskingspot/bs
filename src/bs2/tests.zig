@@ -69,9 +69,9 @@ test "incremental and clean builds agree through loss of demand, error and recov
             defer fresh.deinit();
             try testing.expectError(error.OutOfRange, fresh.compile(source, "answer"));
             try testing.expectEqualDeep(fresh.diagnostic, s.diagnostic);
-            try testing.expectEqual(2, s.diagnostic.?.line);
-            try testing.expectEqual(23, s.diagnostic.?.column);
-            try testing.expectEqual(256, s.diagnostic.?.value);
+            try testing.expectEqual(2, s.diagnostic.?.location.line);
+            try testing.expectEqual(23, s.diagnostic.?.location.column);
+            try testing.expectEqual(256, s.diagnostic.?.reason.out_of_range.value);
             continue;
         }
         const image = try s.compile(source, "answer");
@@ -90,11 +90,11 @@ test "source locations include the declaration offset only on the first line" {
     const prefix = "\nfn a() u8 { return 1; }  ";
     const header = "export fn b() u8 { return ";
     try testing.expectError(error.OutOfRange, s.compile(prefix ++ header ++ "256; }", "b"));
-    try testing.expectEqual(2, s.diagnostic.?.line);
-    try testing.expectEqual(prefix.len + header.len, s.diagnostic.?.column);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectEqual(prefix.len + header.len, s.diagnostic.?.location.column);
     try testing.expectError(error.OutOfRange, s.compile(prefix ++ header ++ "\n\n   256; }", "b"));
-    try testing.expectEqual(4, s.diagnostic.?.line);
-    try testing.expectEqual(4, s.diagnostic.?.column);
+    try testing.expectEqual(4, s.diagnostic.?.location.line);
+    try testing.expectEqual(4, s.diagnostic.?.location.column);
     const image = try s.compile(prefix ++ header ++ "\n\n   12; }", "b");
     defer gpa.free(image);
     try testing.expectEqual(4, s.committed.?.units.get("b").?.line);
@@ -176,6 +176,64 @@ fn library(bytes: [:0]const u8) Session.Source {
     return .{ .path = "lib.zig", .bytes = bytes };
 }
 
+test "the session requests each reachable sibling once and releases the driver's input" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const cycle = "const root = @import(\"app.zig\"); pub fn leaf() u8 { return 31; }";
+    try testing.expectError(error.NotRequested, s.supply(cycle));
+    var root = "app.zig".*;
+    const first = try s.request(&root, "answer");
+    @memset(&root, 'x');
+    try testing.expectEqualStrings("app.zig", first);
+    var input = importing.bytes[0..importing.bytes.len :0].*;
+    const second = (try s.supply(&input)).?;
+    @memset(&input, ' ');
+    try testing.expectEqualStrings("lib.zig", second);
+    try testing.expectError(error.Busy, s.request("other.zig", "answer"));
+    try testing.expectError(error.Pending, s.finish());
+    try testing.expectEqual(null, s.next());
+    try testing.expectEqual(null, try s.supply(cycle));
+    try testing.expectError(error.NotRequested, s.supply(cycle));
+    while (s.next()) |job| try testing.expect(s.accept(job.run()));
+    const initial = try s.finish();
+    defer gpa.free(initial);
+    try testing.expectEqual(2, s.committed.?.files.parsed);
+    for (0..2) |cut| {
+        _ = try s.request("app.zig", "answer");
+        if (cut == 1) _ = try s.supply(importing.bytes);
+        s.cancel();
+        try testing.expectError(error.NotRequested, s.supply(cycle));
+        _ = try s.request("app.zig", "answer");
+        _ = try s.supply(importing.bytes);
+        try testing.expectEqual(null, try s.supply(cycle));
+        try testing.expect(s.state == .relink);
+        const again = try s.finish();
+        defer gpa.free(again);
+        try testing.expectEqualSlices(u8, initial, again);
+    }
+    _ = try s.request("app.zig", "answer");
+    try testing.expectError(error.UnsupportedImport, s.supply("const bad = @import(\"../outside.zig\");"));
+    try testing.expect(s.state == .idle);
+}
+
+test "frontend diagnostics outlive failed discovery until the next request" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("app.zig", "answer");
+    _ = try s.supply(importing.bytes);
+    try testing.expectError(error.Syntax, s.supply("\npub fn leaf("));
+    try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
+    try testing.expect(s.diagnostic.?.reason == .syntax);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectEqual(13, s.diagnostic.?.location.column);
+    _ = try s.request("app.zig", "answer");
+    try testing.expectEqual(null, s.diagnostic);
+    try testing.expectError(error.Lowering, s.supply("pub fn leaf() u8 { var a = 1; return 1; }"));
+    try testing.expectEqualStrings("app.zig", s.diagnostic.?.file);
+    try testing.expect(s.diagnostic.?.reason == .lowering);
+    try testing.expectEqual(24, s.diagnostic.?.location.column);
+}
+
 test "an import edit reparses one file and validates the cached caller" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -191,7 +249,7 @@ test "an import edit reparses one file and validates the cached caller" {
     try testing.expectError(error.NarrowingReturn, s.compileFiles(&.{ importing, library("pub fn leaf() u16 { return 7; }") }, "answer"));
     try testing.expectError(error.OutOfRange, s.compileFiles(&.{ importing, library("pub fn leaf() u8 { return 256; }") }, "answer"));
     try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
-    try testing.expectEqual(27, s.diagnostic.?.column);
+    try testing.expectEqual(27, s.diagnostic.?.location.column);
     try s.beginFiles(&.{ cycle, importing }, "answer");
     const late = s.next().?;
     try testing.expectEqual(null, s.next());
@@ -256,7 +314,7 @@ test "widened results preserve high bits and subtraction checks borrow" {
         try execute(bad, .{ .signal = .ILL });
     }
     try testing.expectError(error.OutOfRange, s.compile("fn a() u8 { return 0; } export fn answer() u16 { return a() + 256; }", "answer"));
-    try testing.expectEqual(256, s.diagnostic.?.value);
+    try testing.expectEqual(256, s.diagnostic.?.reason.out_of_range.value);
     try testing.expectError(error.OutOfRange, s.compile("export fn answer() u32 { return 4294967296; }", "answer"));
 }
 

@@ -10,6 +10,7 @@ const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 const ir = @import("ir");
 const LineIndex = @import("source").LineIndex;
+const Location = @import("source").Location;
 
 const Program = @This();
 
@@ -21,14 +22,25 @@ imports: []const []const u8,
 
 /// Let the frontend free temporary buffers as it goes. Only the declaration
 /// and import indexes live in the same arena as the source.
-pub fn parse(gpa: Allocator, arena: Allocator, source: [:0]const u8) !Program {
+pub fn parse(gpa: Allocator, arena: Allocator, source: [:0]const u8, failure: *Location) !Program {
+    const lines = try LineIndex.init(arena, source);
     var tree = try Ast.parse(gpa, source, .{ .language = .newest });
     errdefer tree.deinit(gpa);
-    if (tree.errors.len != 0) return error.Syntax;
+    if (tree.errors.len != 0) {
+        const first = tree.errors[0];
+        failure.* = lines.location(tree.tokenStart(first.token) + tree.errorOffset(first)).?;
+        return error.Syntax;
+    }
     var zir = try frontend.AstGen.generate(gpa, tree);
     errdefer zir.deinit(gpa);
-    if (zir.hasCompileErrors()) return error.Lowering;
-    var p: Program = .{ .tree = tree, .lines = try .init(arena, source), .zir = zir, .decls = .empty, .imports = &.{} };
+    if (zir.hasCompileErrors()) {
+        const errors = zir.extraData(Inst.CompileErrors, zir.extra[@backingInt(Zir.ExtraIndex.compile_errors)]);
+        const first = zir.extraData(Inst.CompileErrors.Item, errors.end).data;
+        const token = if (first.node.unwrap()) |node| tree.nodeMainToken(node) else first.token.unwrap().?;
+        failure.* = lines.location(tree.tokenStart(token) + first.byte_offset).?;
+        return error.Lowering;
+    }
+    var p: Program = .{ .tree = tree, .lines = lines, .zir = zir, .decls = .empty, .imports = &.{} };
     const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
     if (index != 0) {
         const header = zir.extraData(Inst.Imports, index);
@@ -148,7 +160,7 @@ pub const Read = struct {
 
 fn value(p: *const Program, decl: Inst.Declaration.Unwrapped) !u64 {
     const n = try p.integer(try p.result(decl.value_body orelse return error.UnsupportedExpression));
-    if (decl.type_body) |ty| if (!(try width(try p.result(ty))).fits(n)) return error.OutOfRange;
+    if (decl.type_body) |ty| if (!(try width(try p.result(ty))).integer().fits(n)) return error.OutOfRange;
     return n;
 }
 
@@ -170,14 +182,11 @@ pub const Expr = union(enum) {
     call: struct { target: Target, arithmetic: ?ir.Arithmetic = null },
 };
 
-pub const Diagnostic = struct { file: []const u8, line: usize, column: usize, value: u64 };
-
 pub const Analysis = struct {
     reads: std.ArrayList(Read),
     expr: Expr,
     result: ir.Width,
-    line: u32,
-    column: usize,
+    location: Location,
 
     pub fn lower(a: Analysis, operand: ?ir.Width) !ir.Function {
         const f: ir.Function = .{ .result = a.result, .body = switch (a.expr) {
@@ -202,7 +211,7 @@ pub fn analyze(p: *const Program, arena: Allocator, name: []const u8) !Analysis 
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     var reads: std.ArrayList(Read) = .empty;
     const expr = try p.expression(arena, p.data(last).un_node.operand, &reads, 0, info.result);
-    return .{ .reads = reads, .expr = expr, .result = info.result, .line = location.line, .column = location.column };
+    return .{ .reads = reads, .expr = expr, .result = info.result, .location = location };
 }
 
 fn declName(p: *const Program, ref: Inst.Ref) ![]const u8 {

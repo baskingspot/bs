@@ -113,8 +113,16 @@ pub fn build(b: *std.Build) void {
     const bs2 = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = .debug });
     bs2.addImport(frontend.name, frontend.module);
     const domains: Bs2Domains = .{ .b = b, .target = target, .suite = bs2_step };
-    bs2.addImport("source", domains.add("common/source"));
-    _ = domains.add("common/target");
+    const source = domains.add("common/source");
+    const diagnostic = domains.add("common/diagnostic");
+    diagnostic.addImport("source", source);
+    bs2.addImport("source", source);
+    bs2.addImport("diagnostic", diagnostic);
+    const platform = domains.add("common/target");
+    const cli = domains.add("driver/cli");
+    const toolchain = domains.add("driver/toolchain");
+    domains.add("interop/cc").addImport("target", platform);
+    _ = domains.add("interop/translate_c");
     _ = domains.add("build/protocol");
     _ = domains.add("link/archive");
     const atom = domains.add("link/atom");
@@ -122,12 +130,37 @@ pub fn build(b: *std.Build) void {
     elf.addImport("atom", atom);
     bs2.addImport("atom", atom);
     bs2.addImport("elf", elf);
-    bs2.addImport("ir", domains.add("compiler/ir"));
+    const ir = domains.add("compiler/ir");
+    ir.addImport("types", domains.add("compiler/types"));
+    bs2.addImport("ir", ir);
     _ = domains.add("codegen/aarch64");
     bs2.addImport("x86_64", domains.add("codegen/x86_64"));
     bs2.addImport("scheduler", domains.add("session/scheduler"));
     bs2_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bs2 })).step);
     unit_step.dependOn(bs2_step);
+    const driver = b.createModule(.{
+        .root_source_file = b.path("src/bs2/driver/main/root.zig"),
+        .target = target,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "session", .module = bs2 },
+            .{ .name = "target", .module = platform },
+            .{ .name = "cli", .module = cli },
+            .{ .name = "toolchain", .module = toolchain },
+        },
+    });
+    const driver_exe = b.addExecutable(.{ .name = "bs2", .root_module = driver });
+    b.step("bs2", "Install the experimental Debug compiler").dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
+    if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
+        const inputs = b.addWriteFiles();
+        _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");
+        const root = inputs.add("app.zig", "const lib = @import(\"lib.zig\"); export fn main() u8 { return lib.leaf() + 2; }");
+        const smoke = b.addRunArtifact(driver_exe);
+        smoke.addArg("run");
+        smoke.addFileArg(root);
+        smoke.expectExitCode(42);
+        bs2_step.dependOn(&smoke.step);
+    }
     const bench_bs2 = b.addExecutable(.{ .name = "bench-bs2", .root_module = b.createModule(.{
         .root_source_file = b.path("src/bs2/bench.zig"),
         .target = target,

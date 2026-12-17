@@ -1,0 +1,105 @@
+//! One Debug translation unit. The driver supplies paths and runs Zig.
+
+const std = @import("std");
+const testing = std.testing;
+
+const target = @import("target");
+
+pub const Option = union(enum) {
+    include: []const u8,
+    /// NAME or NAME=value, without the -D prefix or shell quoting.
+    define: []const u8,
+};
+
+pub const Request = struct {
+    zig: []const u8,
+    triple: []const u8,
+    language: enum { c, cpp },
+    source: []const u8,
+    object: []const u8,
+    depfile: []const u8,
+    options: []const Option,
+};
+
+/// Returns a view into caller storage borrowing the request's strings, not
+/// its options array. Keep both storage and strings intact through spawn.
+/// Reserve 17 slots plus two per option. Use an explicit unversioned triple.
+/// Failure leaves storage unchanged. Prefix ambiguous paths with `./`.
+pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, InvalidArgument, NoSpaceLeft }![]const []const u8 {
+    _ = target.resolve(request.triple, null) catch return error.UnsupportedTarget;
+    try validate(request.zig);
+    for ([_][]const u8{ request.source, request.object, request.depfile }) |path| try validate(path);
+    for (request.options) |option| switch (option) {
+        inline else => |value| try validate(value),
+    };
+
+    const cpp = request.language == .cpp;
+    const prefix = [_][]const u8{ request.zig, if (cpp) "c++" else "cc", "-target", request.triple, "-O0", "-g", "-fno-omit-frame-pointer" };
+    const suffix = [_][]const u8{ "-MD", "-MV", "-MF", request.depfile, "-x", if (cpp) "c++" else "c", "-c", request.source, "-o", request.object };
+    const fixed = prefix.len + suffix.len;
+    if (storage.len < fixed or request.options.len > (storage.len - fixed) / 2) return error.NoSpaceLeft;
+
+    @memcpy(storage[0..prefix.len], &prefix);
+    var i: usize = prefix.len;
+    for (request.options) |option| {
+        storage[i], storage[i + 1] = switch (option) {
+            .include => |path| .{ "-I", path },
+            .define => |macro| .{ "-D", macro },
+        };
+        i += 2;
+    }
+    @memcpy(storage[i..][0..suffix.len], &suffix);
+    return storage[0 .. i + suffix.len];
+}
+
+// Zig expands response files before parsing option operands.
+fn validate(arg: []const u8) error{InvalidArgument}!void {
+    if (arg.len == 0 or arg[0] == '@' or arg[0] == '-' or std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArgument;
+}
+
+test "Debug argv preserves option order, duplicates and argument boundaries" {
+    const request: Request = .{
+        .zig = "my tools/zig",
+        .triple = "aarch64-linux-gnu",
+        .language = .cpp,
+        .source = "src/a file.cpp",
+        .object = "out/a.o",
+        .depfile = "deps/a.d",
+        .options = &.{ .{ .include = "first dir" }, .{ .define = "N=1 + 2" }, .{ .include = "second" }, .{ .define = "N=1 + 2" } },
+    };
+    const expected = [_][]const u8{
+        "my tools/zig", "c++",            "-target", "aarch64-linux-gnu", "-O0",      "-g",     "-fno-omit-frame-pointer",
+        "-I",           "first dir",      "-D",      "N=1 + 2",           "-I",       "second", "-D",
+        "N=1 + 2",      "-MD",            "-MV",     "-MF",               "deps/a.d", "-x",     "c++",
+        "-c",           "src/a file.cpp", "-o",      "out/a.o",
+    };
+    var storage: [expected.len][]const u8 = undefined;
+    @memset(&storage, "unused");
+    try testing.expectError(error.NoSpaceLeft, plan(storage[0 .. expected.len - 1], request));
+    for (storage) |arg| try testing.expectEqualStrings("unused", arg);
+    const argv = try plan(&storage, request);
+    try testing.expectEqual(expected.len, argv.len);
+    for (expected, argv) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "C uses an explicit platform and no implicit options" {
+    var storage: [32][]const u8 = undefined;
+    var request: Request = .{ .zig = "zig", .triple = "native", .language = .c, .source = "x.c", .object = "x.o", .depfile = "x.d", .options = &.{} };
+    for ([_][]const u8{ "native", "x86_64-macos", "aarch64-windows" }) |name| {
+        request.triple = name;
+        try testing.expectError(error.UnsupportedTarget, plan(&storage, request));
+    }
+    for ([_][]const u8{ "x86_64-linux", "aarch64-linux", "aarch64-macos" }) |name| {
+        request.triple = name;
+        const argv = try plan(&storage, request);
+        try testing.expectEqual(17, argv.len);
+        try testing.expectEqualStrings("cc", argv[1]);
+        try testing.expectEqualStrings(name, argv[3]);
+        try testing.expectEqualStrings("c", argv[12]);
+    }
+    try testing.expectError(error.NoSpaceLeft, plan(&.{}, request));
+    for ([_][]const u8{ "", "@args", "-E", "a\x00b" }) |bad| {
+        request.options = &.{.{ .include = bad }};
+        try testing.expectError(error.InvalidArgument, plan(&storage, request));
+    }
+}

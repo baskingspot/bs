@@ -1,0 +1,71 @@
+const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
+
+const Location = @import("source").Location;
+
+pub const Reason = union(enum) {
+    out_of_range: struct { value: u64, bits: u8 },
+    narrowing: struct { from: u8, to: u8 },
+    syntax,
+    lowering,
+};
+
+/// The caller keeps the file path alive and unchanged through write.
+pub const Diagnostic = struct {
+    file: []const u8,
+    location: Location,
+    reason: Reason,
+
+    /// Use Zig string escapes, also escaping the field separator. A failed
+    /// write may leave a prefix in the caller's writer. No allocation or flush.
+    pub fn write(d: Diagnostic, w: *Io.Writer) !void {
+        var parts = std.mem.splitScalar(u8, d.file, ':');
+        try std.zig.stringEscape(parts.first(), w);
+        while (parts.next()) |part| {
+            try w.writeAll("\\x3a");
+            try std.zig.stringEscape(part, w);
+        }
+        try w.print(":{d}:{d}: error: ", .{ d.location.line, d.location.column });
+        switch (d.reason) {
+            .out_of_range => |r| try w.print("value {d} does not fit in u{d}\n", .{ r.value, r.bits }),
+            .narrowing => |r| try w.print("u{d} cannot represent all values of u{d}\n", .{ r.to, r.from }),
+            .syntax => try w.writeAll("syntax error\n"),
+            .lowering => try w.writeAll("failed to lower source to ZIR\n"),
+        }
+    }
+};
+
+test "reasons preserve unsigned values, widths and one-based byte locations" {
+    const cases = [_]struct { Reason, []const u8 }{
+        .{ .{ .out_of_range = .{ .value = std.math.maxInt(u64), .bits = 32 } }, "value 18446744073709551615 does not fit in u32" },
+        .{ .{ .narrowing = .{ .from = 32, .to = 8 } }, "u8 cannot represent all values of u32" },
+        .{ .syntax, "syntax error" },
+        .{ .lowering, "failed to lower source to ZIR" },
+    };
+    for (cases) |case| {
+        const d: Diagnostic = .{ .file = "src/a.zig", .location = .{ .line = 2, .column = 23 }, .reason = case[0] };
+        var buf: [128]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try d.write(&w);
+        try testing.expectFmt(w.buffered(), "src/a.zig:2:23: error: {s}\n", .{case[1]});
+    }
+}
+
+test "escaped path stays in one field and every short writer fails" {
+    const d: Diagnostic = .{
+        .file = "é:\\n\n\r\t\x1b\xff:",
+        .location = .{ .line = 1, .column = 7 },
+        .reason = .syntax,
+    };
+    const expected = "é\\x3a\\\\n\\n\\r\\t\\x1b\\xff\\x3a:1:7: error: syntax error\n";
+    var buf: [expected.len]u8 = undefined;
+    for (0..buf.len) |len| {
+        var short = Io.Writer.fixed(buf[0..len]);
+        try testing.expectError(error.WriteFailed, d.write(&short));
+        try testing.expectEqualStrings(expected[0..short.end], short.buffered());
+    }
+    var exact = Io.Writer.fixed(&buf);
+    try d.write(&exact);
+    try testing.expectEqualStrings(expected, exact.buffered());
+}

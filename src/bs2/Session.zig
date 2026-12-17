@@ -7,9 +7,11 @@ const assert = std.debug.assert;
 
 const Atom = @import("atom").Atom;
 const Rel32 = @import("atom").Rel32;
+const Diagnostic = @import("diagnostic").Diagnostic;
 const elf = @import("elf");
 const ir = @import("ir");
 const scheduler = @import("scheduler");
+const Location = @import("source").Location;
 
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
@@ -23,8 +25,13 @@ pub const Source = Files.Source;
 gpa: Allocator,
 jobs: Scheduler,
 committed: ?Snapshot,
-state: union(enum) { idle, relink, building: Snapshot },
-diagnostic: ?Program.Diagnostic,
+state: union(enum) {
+    idle,
+    discovering: struct { snapshot: Snapshot, paths: std.array_hash_map.String(void) },
+    relink,
+    building: Snapshot,
+},
+diagnostic: ?Diagnostic,
 
 pub fn init(gpa: Allocator) Session {
     return .{ .gpa = gpa, .jobs = .empty, .committed = null, .state = .idle, .diagnostic = null };
@@ -114,19 +121,24 @@ const Snapshot = struct {
                 const input = analysis.lower(operand) catch |err| {
                     session.diagnostic = .{
                         .file = try session.gpa.dupe(u8, work.file.path),
-                        .line = analysis.line,
-                        .column = analysis.column,
-                        .value = switch (analysis.expr) {
-                            .literal => |n| n,
-                            .call => |c| if (err == error.NarrowingReturn) @backingInt(operand.?) else c.arithmetic.?.rhs,
-                        },
+                        .location = analysis.location,
+                        .reason = if (err == error.NarrowingReturn)
+                            .{ .narrowing = .{ .from = @backingInt(operand.?), .to = @backingInt(analysis.result) } }
+                        else
+                            .{ .out_of_range = .{
+                                .value = switch (analysis.expr) {
+                                    .literal => |n| n,
+                                    .call => |c| c.arithmetic.?.rhs,
+                                },
+                                .bits = @backingInt(operand orelse analysis.result),
+                            } },
                     };
                     return err;
                 };
                 unit = .{
                     .file = work.file.path,
                     .source = source,
-                    .line = analysis.line,
+                    .line = analysis.location.line,
                     .decl_line = decl.src_line,
                     .reads = analysis.reads.items,
                     .call = null,
@@ -170,9 +182,8 @@ pub fn begin(s: *Session, source: [:0]const u8, entry: []const u8) !void {
 }
 
 pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void {
-    if (s.state != .idle) return error.Busy;
-    if (s.diagnostic) |d| s.gpa.free(d.file);
-    s.diagnostic = null;
+    var requested: ?[]const u8 = try s.request(Files.root, entry);
+    errdefer s.cancel();
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
     var inputs: Files.Inputs = .empty;
@@ -181,24 +192,75 @@ pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void
         if (slot.found_existing) return error.DuplicateFile;
         slot.value_ptr.* = src.bytes;
     }
-    if (s.committed) |*prev| {
-        if (std.mem.eql(u8, entry, prev.entry) and prev.files.matches(inputs)) {
-            s.state = .relink;
-            return;
-        }
+    while (requested) |path| {
+        requested = try s.supply(inputs.get(path) orelse return error.MissingFile);
     }
-    s.state = .{ .building = .{ .arena = .init(s.gpa), .entry = entry } };
+}
+
+/// One synchronous source request at a time. A path is valid until supply
+/// or cancel. The driver can release the bytes as soon as supply returns.
+pub fn request(s: *Session, root: []const u8, entry: []const u8) ![]const u8 {
+    if (s.state != .idle) return error.Busy;
+    if (s.diagnostic) |d| s.gpa.free(d.file);
+    s.diagnostic = null;
+    try Files.checkPath(root);
+    s.state = .{ .discovering = .{ .snapshot = .{ .arena = .init(s.gpa), .entry = entry }, .paths = .empty } };
     errdefer s.cancel();
-    const attempt = &s.state.building;
-    attempt.entry = try attempt.arena.allocator().dupe(u8, entry);
-    try attempt.files.discover(s.gpa, attempt.arena.allocator(), scratch.allocator(), inputs, if (s.committed) |*prev| &prev.files else &.empty);
-    try attempt.prepare(s, scratch.allocator());
+    const d = &s.state.discovering;
+    const arena = d.snapshot.arena.allocator();
+    d.snapshot.entry = try arena.dupe(u8, entry);
+    const first = try arena.dupe(u8, root);
+    try d.paths.put(arena, first, {});
+    return first;
+}
+
+/// Null means discovery is complete and lowering can start.
+pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
+    if (s.state != .discovering) return error.NotRequested;
+    errdefer s.cancel();
+    const d = &s.state.discovering;
+    const arena = d.snapshot.arena.allocator();
+    const files = &d.snapshot.files;
+    const path = d.paths.keys()[files.by_path.count()];
+    const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
+    var failure: Location = undefined;
+    const imports = files.observe(s.gpa, arena, path, bytes, previous, &failure) catch |err| {
+        if (err == error.Syntax or err == error.Lowering) s.diagnostic = .{
+            .file = try s.gpa.dupe(u8, path),
+            .location = failure,
+            .reason = if (err == error.Syntax) .syntax else .lowering,
+        };
+        return err;
+    };
+    for (imports) |dep| try d.paths.put(arena, dep, {});
+    if (files.by_path.count() < d.paths.count()) {
+        const next_path = d.paths.keys()[files.by_path.count()];
+        try Files.checkPath(next_path);
+        return next_path;
+    }
+    if (files.parsed == 0 and std.mem.eql(u8, d.paths.keys()[0], previous.by_path.keys()[0]) and
+        std.mem.eql(u8, d.snapshot.entry, s.committed.?.entry))
+    {
+        d.snapshot.release(previous);
+        s.state = .relink;
+        return null;
+    }
+    s.state = .{ .building = d.snapshot };
+    var scratch = std.heap.ArenaAllocator.init(s.gpa);
+    defer scratch.deinit();
+    try s.state.building.prepare(s, scratch.allocator());
     try s.jobs.begin();
+    return null;
 }
 
 pub fn cancel(s: *Session) void {
     s.jobs.cancel();
-    if (s.state == .building) s.state.building.release(if (s.committed) |*prev| &prev.files else &.empty);
+    const keep = if (s.committed) |*prev| &prev.files else &Files.empty;
+    switch (s.state) {
+        .discovering => |*d| d.snapshot.release(keep),
+        .building => |*a| a.release(keep),
+        .idle, .relink => {},
+    }
     s.state = .idle;
 }
 
@@ -220,6 +282,7 @@ pub fn accept(s: *Session, result: Completion) bool {
 pub fn finish(s: *Session) ![]u8 {
     const attempt = switch (s.state) {
         .idle => return error.Idle,
+        .discovering => return error.Pending,
         .relink => &s.committed.?,
         .building => |*a| a,
     };

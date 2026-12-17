@@ -4,13 +4,15 @@
 const std = @import("std");
 const testing = std.testing;
 
+const Int = @import("types").Int;
+
 pub const Width = enum(u8) {
     byte = 8,
     word = 16,
     dword = 32,
 
-    pub fn fits(w: Width, n: u64) bool {
-        return n < @as(u64, 1) << @intCast(@backingInt(w));
+    pub fn integer(w: Width) Int {
+        return Int.init(.unsigned, @backingInt(w)) catch unreachable;
     }
 };
 
@@ -26,10 +28,10 @@ pub const Function = struct {
     /// Arithmetic precedes the implicit widening at the return boundary.
     pub fn validate(f: Function) !void {
         switch (f.body) {
-            .literal => |n| if (!f.result.fits(n)) return error.OutOfRange,
+            .literal => |n| if (!f.result.integer().fits(n)) return error.OutOfRange,
             .call => |c| {
-                if (c.arithmetic) |a| if (!c.operand.fits(a.rhs)) return error.OutOfRange;
-                if (@backingInt(c.operand) > @backingInt(f.result)) return error.NarrowingReturn;
+                if (c.arithmetic) |a| if (!c.operand.integer().fits(a.rhs)) return error.OutOfRange;
+                if (!c.operand.integer().canCoerceTo(f.result.integer())) return error.NarrowingReturn;
             },
         }
     }
@@ -39,7 +41,7 @@ test "return width never changes the range of a call operand" {
     const widths = [_]Width{ .byte, .word, .dword };
     const limits = [_]u64{ 255, 65535, 4294967295 };
     for (widths, limits) |operand, max| {
-        try testing.expect(!operand.fits(max + 1));
+        try testing.expect(!operand.integer().fits(max + 1));
         for (widths, limits) |result, ret_max| {
             var f: Function = .{ .result = result, .body = .{ .call = .{
                 .operand = operand,

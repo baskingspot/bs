@@ -2,6 +2,10 @@
 
 Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the first executable slice. The existing compiler remains the reference.
 
+`zig build bs2` installs `zig-out/bin/bs2`. On x86_64 Linux, try `bs2 run app.zig` or `bs2 build-exe app.zig` with `export fn main() u8 { return 42; }`. The entry returns the process status directly. This slice has no std startup or Zig test runner yet.
+
+The session requests a root basename and one sibling at a time. `supply` consumes borrowed bytes and returns the next path or null. A driver that cannot supply a file cancels the revision. A failed supply discards pending work and retains its diagnostic until the next request or deinit. The CLI publishes a complete image by atomic replacement for `build-exe` or a temporary link for `run`. The toolchain probe, C command planner and translation input builder have independent tests but no CLI consumer yet.
+
 **A build answers a question about one immutable revision.** Given the same inputs and requested roots, a fresh session, an edited session and a session with a different legal work order must give the same answer. History may change how much work we do. It must never decide which program we compile.
 
 ## A module is the unit of parallel development
