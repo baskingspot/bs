@@ -1,5 +1,7 @@
 //! ELF64 little-endian x86_64 Linux relocatables. Reader and all functions
-//! borrow the caller's immutable bytes. No allocation or relocation processing.
+//! borrow the caller's immutable bytes. One sorted text RELA table, with
+//! global functions in address order in that section. Only E8 rel32 calls
+//! (PLT32 or PC32, addend -4) to undefined globals. No allocation.
 
 const std = @import("std");
 const elf = std.elf;
@@ -7,7 +9,29 @@ const Elf = elf.Elf64;
 const mem = std.mem;
 const testing = std.testing;
 
-pub const Function = struct { name: []const u8, code: []const u8 };
+pub const Function = struct { name: []const u8, code: []const u8, calls: Calls };
+pub const Call = struct {
+    target: []const u8,
+    /// First byte of the rel32 displacement, relative to Function.code.
+    offset: usize,
+};
+
+pub const Calls = struct {
+    entries: []align(1) const Elf.Rela,
+    symbols: []align(1) const Elf.Sym,
+    strings: []const u8,
+    base: u64,
+
+    pub const empty: Calls = .{ .entries = &.{}, .symbols = &.{}, .strings = &.{}, .base = 0 };
+
+    pub fn next(c: *Calls) ?Call {
+        if (c.entries.len == 0) return null;
+        const rel = c.entries[0];
+        c.entries = c.entries[1..];
+        const sym = c.symbols[rel.info.sym];
+        return .{ .target = mem.sliceTo(c.strings[sym.name..], 0), .offset = rel.offset - c.base };
+    }
+};
 pub const Error = error{ InvalidObject, UnsupportedObject, UnsupportedRelocation };
 
 pub const Reader = struct {
@@ -15,6 +39,10 @@ pub const Reader = struct {
     sections: []align(1) const Elf.Shdr,
     symbols: []align(1) const Elf.Sym,
     strings: []const u8,
+    remaining: []align(1) const Elf.Sym,
+    relocated: u32,
+    relas: []align(1) const Elf.Rela,
+    previous_end: u64,
 
     pub fn init(bytes: []const u8) Error!Reader {
         if (!mem.startsWith(u8, bytes, elf.MAGIC)) return error.InvalidObject;
@@ -30,24 +58,39 @@ pub const Reader = struct {
         if (h.shnum == 0) return error.UnsupportedObject; // Extended numbering.
         const sections = mem.bytesAsSlice(Elf.Shdr, try range(bytes, h.shoff, @as(usize, h.shnum) * @sizeOf(Elf.Shdr)));
         if (sections[0].type != .NULL) return error.InvalidObject;
-        var table: ?Elf.Shdr = null;
-        for (sections) |s| {
+        var table: ?usize = null;
+        var rela: ?Elf.Shdr = null;
+        for (sections, 0..) |s, i| {
             if (s.type != .NOBITS) _ = try range(bytes, s.offset, s.size);
+            if (s.size != 0 and s.flags.shf.ALLOC) {
+                const flags: u64 = @bitCast(s.flags);
+                if (flags == elf.SHF_ALLOC and (s.type == elf.SHT.X86_64_UNWIND or
+                    (s.type == .PROGBITS and try isEhFrame(bytes, sections, h.shstrndx, s.name)))) continue;
+                if (s.type != .PROGBITS or flags != (elf.SHF_ALLOC | elf.SHF_EXECINSTR))
+                    return error.UnsupportedObject;
+            }
             switch (s.type) {
                 .SYMTAB => {
                     if (table != null) return error.InvalidObject;
-                    table = s;
+                    table = i;
                 },
                 .REL, .RELA, .RELR => {
                     // Debug and unwind relocations do not patch the code we copy.
                     if (s.info >= sections.len) return error.InvalidObject;
-                    if (s.size != 0 and (s.info == 0 or sections[s.info].flags.shf.EXECINSTR))
+                    if (s.size == 0) continue;
+                    if (s.info == 0) return error.UnsupportedRelocation;
+                    if (!sections[s.info].flags.shf.EXECINSTR) continue;
+                    if (s.type != .RELA or rela != null or s.flags.shf.COMPRESSED or s.flags.shf.GROUP or
+                        s.entsize != @sizeOf(Elf.Rela) or s.size % @sizeOf(Elf.Rela) != 0)
                         return error.UnsupportedRelocation;
+                    rela = s;
                 },
-                else => {},
+                // Unknown section formats with a target may also patch text.
+                else => if (s.size != 0 and s.flags.shf.INFO_LINK) return error.UnsupportedRelocation,
             }
         }
-        const sym = table orelse return error.UnsupportedObject;
+        const index = table orelse return error.UnsupportedObject;
+        const sym = sections[index];
         if (sym.entsize != @sizeOf(Elf.Sym) or sym.size == 0 or sym.size % @sizeOf(Elf.Sym) != 0 or
             sym.link >= sections.len) return error.InvalidObject;
         const str = sections[sym.link];
@@ -55,21 +98,39 @@ pub const Reader = struct {
         if (sym.flags.shf.COMPRESSED or str.flags.shf.COMPRESSED) return error.UnsupportedObject;
         const strings = try range(bytes, str.offset, str.size);
         if (strings.len == 0 or strings[0] != 0 or strings[strings.len - 1] != 0) return error.InvalidObject;
-        return .{
+        const symbols = mem.bytesAsSlice(Elf.Sym, try range(bytes, sym.offset, sym.size));
+        var reader: Reader = .{
             .bytes = bytes,
             .sections = sections,
-            .symbols = mem.bytesAsSlice(Elf.Sym, try range(bytes, sym.offset, sym.size)),
+            .symbols = symbols,
+            .remaining = symbols,
             .strings = strings,
+            .relocated = 0,
+            .relas = &.{},
+            .previous_end = 0,
         };
+        if (rela) |s| {
+            if (s.link != index) return error.InvalidObject;
+            reader.relocated = s.info;
+            reader.relas = mem.bytesAsSlice(Elf.Rela, try range(bytes, s.offset, s.size));
+            // Reject orphan patches even when a consumer stops at its first match.
+            var check = reader;
+            while (try check.next()) |_| {}
+        }
+        return reader;
     }
 
     /// Defined STB_GLOBAL functions in symbol order. Failure ends iteration
     /// without invalidating earlier slices. Local and weak symbols are skipped.
     pub fn next(r: *Reader) Error!?Function {
-        errdefer r.symbols = &.{};
-        while (r.symbols.len != 0) {
-            const sym = r.symbols[0];
-            r.symbols = r.symbols[1..];
+        errdefer {
+            r.remaining = &.{};
+            r.relas = &.{};
+        }
+        while (r.remaining.len != 0) {
+            const sym = r.remaining[0];
+            r.remaining = r.remaining[1..];
+            if (sym.shndx == elf.SHN_COMMON) return error.UnsupportedObject;
             if (sym.info.bind != .GLOBAL or sym.info.type != .FUNC or sym.shndx == elf.SHN_UNDEF) continue;
             if (sym.shndx >= elf.SHN_LORESERVE or sym.size == 0) return error.UnsupportedObject;
             if (sym.shndx >= r.sections.len or sym.name >= r.strings.len) return error.InvalidObject;
@@ -79,11 +140,49 @@ pub const Reader = struct {
             if (s.type != .PROGBITS or !s.flags.shf.ALLOC or !s.flags.shf.EXECINSTR or
                 s.flags.shf.COMPRESSED) return error.UnsupportedObject;
             const text = try range(r.bytes, s.offset, s.size);
-            return .{ .name = name, .code = try range(text, sym.value, sym.size) };
+            const code = try range(text, sym.value, sym.size);
+            const calls = if (sym.shndx == r.relocated) try r.takeCalls(sym.value, code) else Calls.empty;
+            return .{ .name = name, .code = code, .calls = calls };
         }
+        if (r.relas.len != 0) return error.UnsupportedRelocation;
         return null;
     }
+
+    fn takeCalls(r: *Reader, base: u64, code: []const u8) Error!Calls {
+        if (base < r.previous_end) return error.UnsupportedRelocation;
+        r.previous_end = base + code.len;
+        const entries = r.relas;
+        var end = base;
+        for (entries) |rel| {
+            if (rel.offset >= r.previous_end) break;
+            if (rel.offset <= end or r.previous_end - rel.offset < 4 or
+                code[rel.offset - base - 1] != 0xe8 or rel.addend != -4) return error.UnsupportedRelocation;
+            switch (@as(elf.R_X86_64, @fromBackingInt(rel.info.type))) {
+                .PLT32, .PC32 => {},
+                else => return error.UnsupportedRelocation,
+            }
+            if (rel.info.sym == 0 or rel.info.sym >= r.symbols.len) return error.InvalidObject;
+            const target = r.symbols[rel.info.sym];
+            if (target.shndx != elf.SHN_UNDEF or target.info.bind != .GLOBAL or
+                (target.info.type != .FUNC and target.info.type != .NOTYPE)) return error.UnsupportedRelocation;
+            if (target.name >= r.strings.len or r.strings[target.name] == 0) return error.InvalidObject;
+            end = rel.offset + 4;
+            r.relas = r.relas[1..];
+        }
+        if (entries.len == r.relas.len) return .empty;
+        return .{ .entries = entries[0 .. entries.len - r.relas.len], .symbols = r.symbols, .strings = r.strings, .base = base };
+    }
 };
+
+// GNU as emits .eh_frame as PROGBITS rather than X86_64_UNWIND.
+fn isEhFrame(bytes: []const u8, sections: []align(1) const Elf.Shdr, index: u16, name: u32) Error!bool {
+    if (index == 0) return false;
+    if (index >= sections.len) return error.InvalidObject;
+    const s = sections[index];
+    if (s.type != .STRTAB or s.flags.shf.COMPRESSED or name >= s.size) return error.InvalidObject;
+    const names = try range(bytes, s.offset, s.size);
+    return mem.startsWith(u8, names[name..], ".eh_frame\x00");
+}
 
 fn range(bytes: []const u8, offset: u64, size: u64) Error![]const u8 {
     if (offset > bytes.len or size > bytes.len - offset) return error.InvalidObject;
@@ -138,8 +237,8 @@ test "borrow exact symbol extents, excluding padding and non-definitions" {
     const first = (try r.next()).?;
     const second = (try r.next()).?;
     try testing.expectEqual(null, try r.next());
-    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3" }, first);
-    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3" }, second);
+    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty }, first);
+    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty }, second);
     try testing.expect(second.code.ptr == b[67..].ptr);
     try testing.expect(first.name.ptr == b[71..].ptr);
 }
@@ -165,7 +264,7 @@ test "bad second symbol ends iteration, including a one-byte section overrun" {
     }
 }
 
-test "reject other targets and code relocations, allow metadata relocations" {
+test "reject other targets and unsupported code relocations, allow metadata relocations" {
     for ([_]usize{ 4, 5, 16, 18 }) |i| {
         var b = fixture();
         b[i] = 3;
@@ -181,4 +280,82 @@ test "reject other targets and code relocations, allow metadata relocations" {
     try testing.expectError(error.UnsupportedRelocation, Reader.init(&b));
     b[500] = 4; // SHT_RELA
     try testing.expectError(error.UnsupportedRelocation, Reader.init(&b));
+}
+
+fn callFixture() [637]u8 {
+    var b = fixture() ++ @as([77]u8, @splat(0));
+    mem.writeInt(u64, b[328..336], 560, .little);
+    b[336] = 16;
+    @memcpy(b[560..576], "\x90\xc3\xcc\x55\xe8\x00\x00\x00\x00\xe8\x00\x00\x00\x00\x5d\xc3");
+    b[216] = 13; // second function starts at 3
+    mem.writeInt(u64, b[392..400], 624, .little);
+    b[400] = 13;
+    @memcpy(b[624..], "\x00one\x00two\x00ext\x00");
+    b[152] = 9;
+    b[168] = 0;
+    b[500] = 4;
+    mem.writeInt(u64, b[520..528], 576, .little);
+    b[528] = 48;
+    b[536] = 3;
+    b[540] = 1;
+    b[552] = 24;
+    for ([_]usize{ 576, 600 }, 0..) |at, i| {
+        b[at] = if (i == 0) 5 else 10;
+        b[at + 8] = if (i == 0) 4 else 2;
+        b[at + 12] = 3;
+        mem.writeInt(i64, b[at + 16 ..][0..8], -4, .little);
+    }
+    return b;
+}
+
+test "PLT32 and PC32 displacements borrow undefined FUNC or NOTYPE targets" {
+    for ([_]u8{ 0x12, 0x10 }) |info| {
+        var b = callFixture();
+        b[156] = info;
+        var reader = try Reader.init(&b);
+        var leaf = (try reader.next()).?;
+        var caller = (try reader.next()).?;
+        try testing.expectEqual(null, try reader.next());
+        try testing.expectEqual(null, leaf.calls.next());
+        for ([_]usize{ 2, 7 }) |offset| {
+            const call = caller.calls.next().?;
+            try testing.expectEqualDeep(Call{ .target = "ext", .offset = offset }, call);
+            try testing.expect(call.target.ptr == b[633..].ptr);
+        }
+        try testing.expectEqual(null, caller.calls.next());
+    }
+}
+
+test "reject malformed call tables, unsupported targets and unowned patches" {
+    for ([_]usize{ 536, 540, 588, 152 }) |i| {
+        var b = callFixture();
+        b[i] = 255;
+        try testing.expectError(error.InvalidObject, Reader.init(&b));
+    }
+    for ([_][2]u16{
+        .{ 552, 16 }, .{ 528, 47 }, .{ 505, 8 }, // entry size, truncation, compression
+        .{ 584, 1 }, .{ 592, 0 }, .{ 564, 0xe9 }, // type, addend, jump
+        .{ 156, 0x22 }, .{ 156, 0x11 }, .{ 588, 4 }, // weak, data, defined
+        .{ 576, 3 }, .{ 576, 2 }, .{ 600, 5 }, // missing opcode, padding, duplicate
+        .{ 216, 10 }, .{ 600, 16 }, .{ 607, 255 }, // overrun, orphan, huge offset
+    }) |change| {
+        var b = callFixture();
+        b[change[0]] = @intCast(change[1]);
+        try testing.expectError(error.UnsupportedRelocation, Reader.init(&b));
+    }
+}
+
+test "nonempty allocated data, including NOBITS, cannot be discarded" {
+    var common = fixture();
+    mem.writeInt(u16, common[134..136], elf.SHN_COMMON, .little);
+    var r = try Reader.init(&common);
+    try testing.expectError(error.UnsupportedObject, r.next());
+    for ([_]u8{ 1, 8 }) |kind| {
+        var b = fixture();
+        b[500] = kind;
+        b[504] = 2;
+        try testing.expectError(error.UnsupportedObject, Reader.init(&b));
+        b[528] = 0;
+        _ = try Reader.init(&b);
+    }
 }
