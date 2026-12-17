@@ -411,6 +411,10 @@ fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, reached: *
     const ref = init_value.operand;
     const value: ScalarValue = if (ref == .bool_true or ref == .bool_false) .{ .boolean = ref == .bool_true } else blk: {
         if (ref.toIndex()) |i| switch (p.tag(i)) {
+            .size_of, .align_of, .bit_size_of, .offset_of => {
+                const query = try p.layoutQuery(i);
+                break :blk .{ .integer = .{ .number = query.value, .ty = null } };
+            },
             .decl_val, .field_ptr_load => {
                 var fields: [names.max_fields][]const u8 = undefined;
                 const next = try names.read(&p.zir, ref, null, &fields);
@@ -1446,6 +1450,11 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     const d = p.data(i);
     switch (p.tag(i)) {
         .int => return .{ .literal = d.int },
+        .size_of, .align_of, .bit_size_of, .offset_of => {
+            const query = try p.layoutQuery(i);
+            if (query.record) |record| try s.observeElement(.{ .record = record });
+            return .{ .literal = query.value };
+        },
         .decl_val, .field_ptr_load => {
             const local = if (p.tag(i) == .decl_val) try s.rootLocal(i) else try s.fieldLocal(i, depth);
             if (local != .integer) {

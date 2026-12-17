@@ -522,6 +522,7 @@ test {
     _ = @import("bool_comparison_tests.zig");
     _ = @import("error_tests.zig");
     _ = @import("import_tests.zig");
+    _ = @import("layout_query_tests.zig");
     _ = @import("local_namespace_tests.zig");
     _ = @import("min_max_tests.zig");
     _ = @import("numeric_tests.zig");
