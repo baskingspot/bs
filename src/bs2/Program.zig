@@ -26,6 +26,7 @@ const Program = @This();
 tree: Ast,
 lines: LineIndex,
 zir: Zir,
+borrowed: bool,
 decls: std.array_hash_map.String(Decl),
 records: std.array_hash_map.String(*const Record),
 imports: []const []const u8,
@@ -34,12 +35,22 @@ imports: []const []const u8,
 /// and import indexes live in the same arena as the source.
 /// On Syntax or Lowering the caller owns failure's path and message via gpa.
 pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:0]const u8, failure: *?Diagnostic) !Program {
-    const lines = try LineIndex.init(arena, source);
     var tree = try Ast.parse(gpa, source, .{ .language = .newest });
     errdefer tree.deinit(gpa);
     // AstGen also renders parser errors, including invalid bytes inside tokens.
     var zir = try frontend.AstGen.generate(gpa, tree);
     errdefer zir.deinit(gpa);
+    var p = try borrow(gpa, arena, file_path, &.{ .tree = tree, .zir = zir }, failure);
+    p.borrowed = false;
+    return p;
+}
+
+pub const Syntax = struct { tree: Ast, zir: Zir };
+
+pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *const Syntax, failure: *?Diagnostic) !Program {
+    const tree = parsed.tree;
+    const zir = parsed.zir;
+    const lines = try LineIndex.init(arena, tree.source);
     if (zir.hasCompileErrors()) {
         const errors = zir.extraData(Inst.CompileErrors, zir.extra[@backingInt(Zir.ExtraIndex.compile_errors)]);
         const first = zir.extraData(Inst.CompileErrors.Item, errors.end).data;
@@ -63,7 +74,7 @@ pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:
         };
         return if (syntax) error.Syntax else error.Lowering;
     }
-    var p: Program = .{ .tree = tree, .lines = lines, .zir = zir, .decls = .empty, .records = .empty, .imports = &.{} };
+    var p: Program = .{ .tree = tree, .lines = lines, .zir = zir, .borrowed = true, .decls = .empty, .records = .empty, .imports = &.{} };
     const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
     if (index != 0) {
         const header = zir.extraData(Inst.Imports, index);
@@ -150,8 +161,10 @@ fn indexRecord(p: *Program, arena: Allocator, name: []const u8, value: Inst.Inde
 }
 
 pub fn deinit(p: *Program, gpa: Allocator) void {
-    p.zir.deinit(gpa);
-    p.tree.deinit(gpa);
+    if (!p.borrowed) {
+        p.zir.deinit(gpa);
+        p.tree.deinit(gpa);
+    }
     p.* = undefined;
 }
 

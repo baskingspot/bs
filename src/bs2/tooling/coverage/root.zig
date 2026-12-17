@@ -88,13 +88,47 @@ fn execute(io: Io, image: []const u8) !Outcome {
 
 const Outcomes = std.EnumArray(Outcome, usize);
 
+// One sweep owns these immutable copies. Reread every dependency: only exact
+// bytes can share syntax. Paths, imports and diagnostics stay session-local.
+const StdSyntax = struct {
+    entries: [8]Session.Syntax = undefined,
+    len: usize = 0,
+
+    fn deinit(cache: *StdSyntax, gpa: Allocator) void {
+        for (cache.entries[0..cache.len]) |*entry| {
+            const bytes = entry.tree.source;
+            entry.zir.deinit(gpa);
+            entry.tree.deinit(gpa);
+            gpa.free(bytes);
+        }
+        cache.* = undefined;
+    }
+
+    fn get(cache: *StdSyntax, gpa: Allocator, source: [:0]const u8) !?*const Session.Syntax {
+        for (cache.entries[0..cache.len]) |*entry| {
+            if (std.mem.eql(u8, entry.tree.source, source)) return entry;
+        }
+        // Never evict a live session's input. Fall back to ordinary supply.
+        if (cache.len == cache.entries.len or source.len > 256 * 1024) return null;
+        const bytes = try gpa.dupeSentinel(u8, source, 0);
+        errdefer gpa.free(bytes);
+        var tree = try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
+        errdefer tree.deinit(gpa);
+        const entry = &cache.entries[cache.len];
+        entry.* = .{ .tree = tree, .zir = try frontend.AstGen.generate(gpa, tree) };
+        cache.len += 1;
+        return entry;
+    }
+};
+
 const Root = struct {
     gpa: Allocator,
     session: *Session,
     io: Io,
     dir: Dir,
     path: []const u8,
-    bytes: [:0]const u8,
+    syntax: *const Session.Syntax,
+    std_syntax: *StdSyntax,
     outcomes: ?*Outcomes = null,
 
     fn dependency(root: Root, dep: []const u8) ![:0]u8 {
@@ -114,11 +148,12 @@ const Root = struct {
     fn link(root: Root, count: ?usize, selection: Session.TestSelection) !Result {
         const session = root.session;
         _ = session.requestSelectedTests(Dir.path.basename(root.path), selection) catch |err| return .{ .blocked = err };
-        var next = session.supply(root.bytes) catch |err| return .{ .blocked = err };
+        var next = session.supplySyntax(root.syntax) catch |err| return .{ .blocked = err };
         while (next) |dep| {
             const source = try root.dependency(dep);
             defer root.gpa.free(source);
-            next = session.supply(source) catch |err| return .{ .blocked = err };
+            const parsed = if (Session.stdRelative(dep) != null) try root.std_syntax.get(root.gpa, source) else null;
+            next = (if (parsed) |p| session.supplySyntax(p) else session.supply(source)) catch |err| return .{ .blocked = err };
         }
         session.generate() catch |err| return .{ .blocked = err };
         const image = session.finish() catch |err| return .{ .blocked = err };
@@ -146,18 +181,17 @@ const Individual = struct {
     unisolated: usize = 0,
     blockers: std.array_hash_map.String(struct { count: usize, example: []const u8 }) = .empty,
 
-    fn retry(r: *Individual, arena: Allocator, root: Root, tree: frontend.Ast, count: usize) !void {
-        var zir = try frontend.AstGen.generate(root.gpa, tree);
-        defer zir.deinit(root.gpa);
+    fn retry(r: *Individual, arena: Allocator, root: Root, count: usize) !void {
+        const zir = &root.syntax.zir;
         if (zir.hasCompileErrors()) {
             r.unisolated += count;
             return;
         }
         var scratch = std.heap.ArenaAllocator.init(root.gpa);
         defer scratch.deinit();
-        const tests = try runner.discoverFile(scratch.allocator(), &zir, 0, Dir.path.basename(root.path), &.{});
+        const tests = try runner.discoverFile(scratch.allocator(), zir, 0, Dir.path.basename(root.path), &.{});
         if (tests.len != count) return error.DiscoveryMismatch;
-        // Only successful links retain syntax. Prime once without test bodies.
+        // Only successful links retain indexed files. Prime once without test bodies.
         if (count > 1 and root.session.committed == null) {
             const prime = try root.link(count, .none);
             if (prime == .blocked and prime.blocked == error.OutOfMemory) return error.OutOfMemory;
@@ -188,6 +222,7 @@ const Individual = struct {
 const Mode = enum { files, individual, execute };
 
 const Report = struct {
+    std_syntax: StdSyntax = .{},
     mode: Mode = .files,
     individual: Individual = .{},
     outcomes: Outcomes = .initFill(0),
@@ -224,6 +259,8 @@ const Report = struct {
         const n = count orelse 0;
         r.tests += n;
 
+        var zir = try frontend.AstGen.generate(gpa, tree);
+        defer zir.deinit(gpa);
         var session = Session.init(gpa);
         defer session.deinit();
         const root: Root = .{
@@ -232,7 +269,8 @@ const Report = struct {
             .io = io,
             .dir = dir,
             .path = path,
-            .bytes = bytes,
+            .syntax = &.{ .tree = tree, .zir = zir },
+            .std_syntax = &r.std_syntax,
             .outcomes = if (r.mode == .execute) &r.outcomes else null,
         };
         switch (try root.link(count, .{ .filters = &.{} })) {
@@ -249,7 +287,7 @@ const Report = struct {
             },
             .blocked => |err| try r.block(arena, path, n, err),
         }
-        if (r.mode != .files and count != null) try r.individual.retry(arena, root, tree, n);
+        if (r.mode != .files and count != null) try r.individual.retry(arena, root, n);
     }
 
     fn write(r: *Report, out: *Io.Writer) !void {
@@ -318,6 +356,7 @@ pub fn main(init: std.process.Init) !void {
     if (paths.items.len == 0) return error.NoZigFiles;
     std.mem.sort([]const u8, paths.items, {}, lessThan);
     var report: Report = .{ .mode = mode };
+    defer report.std_syntax.deinit(std.heap.smp_allocator);
     for (paths.items) |path| try report.measure(arena, std.heap.smp_allocator, init.io, dir, path);
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
@@ -331,6 +370,7 @@ test "only linked nonempty roots contribute tests, even when discovery precedes 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var report: Report = .{};
+    defer report.std_syntax.deinit(testing.allocator);
     // This test belongs to the dependency's inventory, not ok.zig's.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.zig", .data = "pub fn f() u8 { return 1; } test {}" });
     const cases = [_]Session.Source{
@@ -358,6 +398,7 @@ test "individual retries keep file totals separate and isolate overlapping and u
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var report: Report = .{ .mode = .individual };
+    defer report.std_syntax.deinit(testing.allocator);
     const cases = [_]Session.Source{
         .{ .path = "whole.zig", .bytes = "test {}" },
         .{ .path = "mixed.zig", .bytes =
@@ -382,10 +423,41 @@ test "individual retries keep file totals separate and isolate overlapping and u
     try testing.expectEqualStrings("mixed.zig: mixed.test.bad", individual.blockers.get("UnsupportedTest").?.example);
 }
 
+test "std syntax owns exact bytes across failed sessions and stops admitting at capacity" {
+    const gpa = testing.allocator;
+    var cache: StdSyntax = .{};
+    defer cache.deinit(gpa);
+    var source = "test {".*;
+    const bad = (try cache.get(gpa, &source)).?;
+    source[5] = '}';
+    try testing.expect(bad != (try cache.get(gpa, &source)).?);
+    for ([_][]const u8{ "a.zig", "b.zig" }) |path| {
+        var session = Session.init(gpa);
+        defer session.deinit();
+        _ = try session.requestTests(path, &.{});
+        try testing.expectError(error.Syntax, session.supplySyntax(bad));
+        try testing.expectEqualStrings(path, session.diagnostic.?.file);
+        try testing.expectEqualStrings("test {", bad.tree.source);
+    }
+    for (0..cache.entries.len - cache.len) |i| {
+        var buf: [32]u8 = undefined;
+        _ = (try cache.get(gpa, try std.mem.printSentinel(&buf, "// {d}", .{i}, 0))).?;
+    }
+    try testing.expect(try cache.get(gpa, "test {}") == null);
+    try testing.expect(bad == (try cache.get(gpa, "test {")).?);
+}
+
 test "a failed retry preserves syntax; exact selection keeps imported code without imported tests" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.zig", .data = "pub fn f() u8 { return 1; } test {}" });
+    var cache: StdSyntax = .{};
+    defer cache.deinit(testing.allocator);
+    const syntax = (try cache.get(testing.allocator,
+        \\const dep = @import("dep.zig");
+        \\test "bad" { @compileError("blocked"); }
+        \\test "one" { if (dep.f() == 1) return error.Fail; }
+    )).?;
     var session = Session.init(testing.allocator);
     defer session.deinit();
     const root: Root = .{
@@ -394,18 +466,13 @@ test "a failed retry preserves syntax; exact selection keeps imported code witho
         .io = testing.io,
         .dir = tmp.dir,
         .path = "a.zig",
-        .bytes =
-        \\const dep = @import("dep.zig");
-        \\test "bad" { @compileError("blocked"); }
-        \\test "one" { if (dep.f() == 1) return error.Fail; }
-        ,
+        .syntax = syntax,
+        .std_syntax = &cache,
     };
-    var tree = try frontend.Ast.parse(root.gpa, root.bytes, .{ .language = .newest });
-    defer tree.deinit(root.gpa);
     var arena = std.heap.ArenaAllocator.init(root.gpa);
     defer arena.deinit();
     var individual: Individual = .{};
-    try individual.retry(arena.allocator(), root, tree, 2);
+    try individual.retry(arena.allocator(), root, 2);
     try testing.expectEqual(1, individual.blocked);
     try testing.expectEqual(0, individual.unisolated);
     try testing.expectEqual(1, individual.linked);
@@ -438,6 +505,7 @@ test "execute isolates linked siblings across traps and retries blocked files" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var report: Report = .{ .mode = .execute };
+    defer report.std_syntax.deinit(testing.allocator);
     const cases = [_]Session.Source{
         .{ .path = "single.zig", .bytes = "pub fn f() u8 { return 42; } test {}" },
         .{ .path = "whole.zig", .bytes =

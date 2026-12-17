@@ -422,6 +422,18 @@ pub fn setModules(s: *Session, modules: import_path.Modules) void {
 
 /// Null means discovery is complete and lowering can start.
 pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
+    return s.supplyInput(.{ .bytes = bytes });
+}
+
+pub const Syntax = Program.Syntax;
+
+/// The caller keeps the newest-language AST, its source and the ZIR generated
+/// from that AST immutable until session deinit, including across rollback.
+pub fn supplySyntax(s: *Session, parsed: *const Syntax) !?[]const u8 {
+    return s.supplyInput(.{ .syntax = parsed });
+}
+
+fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     if (s.state != .discovering) return error.NotRequested;
     errdefer s.rollback();
     const d = &s.state.discovering;
@@ -429,7 +441,7 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     const files = &d.snapshot.files;
     const path = d.paths.keys()[files.by_path.count()];
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
-    const imports = try files.observe(s.gpa, arena, path, bytes, &d.modules, previous, &s.diagnostic);
+    const imports = try files.observe(s.gpa, arena, path, input, &d.modules, previous, &s.diagnostic);
     for (imports) |dep| try d.paths.put(arena, dep, {});
     if (files.by_path.count() < d.paths.count()) return d.paths.keys()[files.by_path.count()];
     if (d.selection == null and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and

@@ -23,6 +23,8 @@ missing: ?[]const u8 = null,
 
 pub const empty: Files = .{ .by_path = .empty, .parsed = 0 };
 
+pub const Input = union(enum) { bytes: [:0]const u8, syntax: *const Program.Syntax };
+
 pub const File = struct {
     arena: std.heap.ArenaAllocator,
     path: []const u8,
@@ -47,13 +49,16 @@ pub const File = struct {
         return true;
     }
 
-    fn parse(gpa: Allocator, path: []const u8, source: [:0]const u8, modules: *const import_path.Modules, failure: *?Diagnostic) !*File {
+    fn parse(gpa: Allocator, path: []const u8, input: Input, modules: *const import_path.Modules, failure: *?Diagnostic) !*File {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
         const file = try a.create(File);
         file.path = try a.dupe(u8, path);
-        file.program = try Program.parse(gpa, a, path, try a.dupeSentinel(u8, source, 0), failure);
+        file.program = switch (input) {
+            .bytes => |source| try Program.parse(gpa, a, path, try a.dupeSentinel(u8, source, 0), failure),
+            .syntax => |parsed| try Program.borrow(gpa, a, path, parsed, failure),
+        };
         errdefer file.program.deinit(gpa);
         file.imports = .empty;
         file.named = .empty;
@@ -217,14 +222,18 @@ pub fn checkPath(path: []const u8) !void {
     if (std.mem.findAny(u8, path, "/\\:\x00") != null or !std.mem.endsWith(u8, path, ".zig")) return error.UnsupportedImport;
 }
 
-pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, bytes: [:0]const u8, modules: *const import_path.Modules, previous: *const Files, failure: *?Diagnostic) ![]const []const u8 {
+pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, input: Input, modules: *const import_path.Modules, previous: *const Files, failure: *?Diagnostic) ![]const []const u8 {
     try files.by_path.ensureUnusedCapacity(arena, 1);
     const file = reuse: {
         if (previous.by_path.get(path)) |prev| {
+            const bytes = switch (input) {
+                .bytes => |source| source,
+                .syntax => |parsed| parsed.tree.source,
+            };
             if (std.mem.eql(u8, bytes, prev.program.tree.source) and prev.sameImports(modules)) break :reuse prev;
         }
         files.parsed += 1;
-        break :reuse try File.parse(gpa, path, bytes, modules, failure);
+        break :reuse try File.parse(gpa, path, input, modules, failure);
     };
     files.by_path.putAssumeCapacity(file.path, file);
     files.missing = null;
