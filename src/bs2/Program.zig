@@ -1,4 +1,4 @@
-//! One parsed revision. Only reached function bodies are analyzed. This slice
+//! One immutable source file. Only reached function bodies are analyzed. This slice
 //! supports zero-argument u8 functions and namespaces of integer constants.
 
 const std = @import("std");
@@ -14,18 +14,39 @@ const Program = @This();
 tree: Ast,
 zir: Zir,
 decls: std.array_hash_map.String(Inst.Declaration.Unwrapped),
+imports: []const []const u8,
 
-pub fn parse(arena: Allocator, source: [:0]const u8) !Program {
-    const tree = try Ast.parse(arena, source, .{ .language = .newest });
+/// Let the frontend free temporary buffers as it goes. Only the declaration
+/// and import indexes live in the same arena as the source.
+pub fn parse(gpa: Allocator, arena: Allocator, source: [:0]const u8) !Program {
+    var tree = try Ast.parse(gpa, source, .{ .language = .newest });
+    errdefer tree.deinit(gpa);
     if (tree.errors.len != 0) return error.Syntax;
-    const zir = try frontend.AstGen.generate(arena, tree);
+    var zir = try frontend.AstGen.generate(gpa, tree);
+    errdefer zir.deinit(gpa);
     if (zir.hasCompileErrors()) return error.Lowering;
-    var p: Program = .{ .tree = tree, .zir = zir, .decls = .empty };
-    for (zir.getStructDecl(.main_struct_inst).decls) |i| {
+    var p: Program = .{ .tree = tree, .zir = zir, .decls = .empty, .imports = &.{} };
+    const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
+    if (index != 0) {
+        const header = zir.extraData(Inst.Imports, index);
+        const imports = try arena.alloc([]const u8, header.data.imports_len);
+        var cursor = header.end;
+        for (imports) |*path| {
+            const item = zir.extraData(Inst.Imports.Item, cursor);
+            path.* = zir.nullTerminatedString(item.data.name);
+            cursor = item.end;
+        }
+        p.imports = imports;
+    }
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    try p.decls.ensureTotalCapacity(arena, decls.len);
+    for (decls) |i| {
         const decl = zir.getDeclaration(i);
         if (decl.kind != .@"const" or decl.name == .empty or decl.linkage == .@"extern" or
             decl.align_body != null or decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
-        const slot = try p.decls.getOrPut(arena, zir.nullTerminatedString(decl.name));
+        const name = zir.nullTerminatedString(decl.name);
+        if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
+        const slot = p.decls.getOrPutAssumeCapacity(name);
         if (slot.found_existing) return error.DuplicateName;
         slot.value_ptr.* = decl;
         // AstGen anchors a function declaration at its prototype. Include
@@ -37,6 +58,12 @@ pub fn parse(arena: Allocator, source: [:0]const u8) !Program {
         }
     }
     return p;
+}
+
+pub fn deinit(p: *Program, gpa: Allocator) void {
+    p.zir.deinit(gpa);
+    p.tree.deinit(gpa);
+    p.* = undefined;
 }
 
 fn tag(p: *const Program, i: Inst.Index) Inst.Tag {
@@ -114,12 +141,23 @@ fn value(p: *const Program, decl: Inst.Declaration.Unwrapped) !u64 {
 
 /// A direct call reads the callee's signature, never its body. Its symbol
 /// also names the body that must be demanded even on a cache hit.
+pub const Target = struct { owner: ?[]const u8, name: []const u8 };
+
+pub fn importPath(p: *const Program, owner: []const u8) ![]const u8 {
+    const decl = p.decls.get(owner) orelse return error.UnknownNamespace;
+    const ref = try p.result(decl.value_body orelse return error.ExpectedNamespace);
+    const i = ref.toIndex() orelse return error.ExpectedNamespace;
+    if (p.tag(i) != .import or decl.type_body != null) return error.ExpectedNamespace;
+    const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
+    return p.zir.nullTerminatedString(imp.path);
+}
+
 pub const Expr = union(enum) {
     literal: u8,
-    call: struct { target: []const u8, add: ?u8 = null },
+    call: struct { target: Target, add: ?u8 = null },
 };
 
-pub const Diagnostic = struct { line: usize, column: usize, value: u64 };
+pub const Diagnostic = struct { file: []const u8, line: usize, column: usize, value: u64 };
 
 pub const Analysis = struct {
     reads: std.ArrayList(Read),
@@ -156,7 +194,7 @@ pub fn analyze(p: *const Program, arena: Allocator, name: []const u8, diagnostic
 
 fn byte(n: u64, diagnostic: *?Diagnostic) !u8 {
     if (n > 255) {
-        diagnostic.* = .{ .line = 0, .column = 0, .value = n };
+        diagnostic.* = .{ .file = "", .line = 0, .column = 0, .value = n };
         return error.OutOfRange;
     }
     return @intCast(n);
@@ -196,9 +234,15 @@ fn expression(p: *const Program, arena: Allocator, ref: Inst.Ref, reads: *std.Ar
         .call => {
             const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index).data;
             if (call.flags.args_len != 0) return error.UnsupportedSignature;
-            const name = try p.declName(call.callee);
-            _ = try p.function(name);
-            return .{ .call = .{ .target = name } };
+            return .{ .call = .{ .target = .{ .owner = null, .name = try p.declName(call.callee) } } };
+        },
+        .field_call => {
+            const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index).data;
+            if (call.flags.args_len != 0) return error.UnsupportedSignature;
+            return .{ .call = .{ .target = .{
+                .owner = try p.declName(call.obj_ptr),
+                .name = p.zir.nullTerminatedString(call.field_name_start),
+            } } };
         },
         .add => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;

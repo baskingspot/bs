@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -10,6 +11,12 @@ const Session = @import("Session.zig");
 
 const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
+// The simulations replay thousands of allocations. Keep Debug's ownership
+// and leak checks without collecting a stack trace per allocation.
+fn simulationHeap() std.heap.SafeAllocator {
+    return .init(std.heap.smp_allocator, .{ .stack_trace_frames = 0 });
+}
+
 fn execute(image: []const u8, expected: std.process.Child.Term) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -20,11 +27,11 @@ fn execute(image: []const u8, expected: std.process.Child.Term) !void {
     try testing.expectEqual(expected, result.term);
 }
 
-fn compareFresh(source: [:0]const u8, entry: []const u8, actual: []const u8) !void {
-    var clean = Session.init(gpa);
+fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u8, actual: []const u8) !void {
+    var clean = Session.init(allocator);
     defer clean.deinit();
     const image = try clean.compile(source, entry);
-    defer gpa.free(image);
+    defer allocator.free(image);
     try testing.expectEqualSlices(u8, image, actual);
 }
 
@@ -71,8 +78,8 @@ test "incremental and clean builds agree through loss of demand, error and recov
         defer gpa.free(image);
         try testing.expectEqual(null, s.diagnostic);
         try testing.expectEqual(reused, s.committed.?.reused);
-        try testing.expectEqual(needs_leaf, s.committed.?.units.contains("leaf"));
-        try compareFresh(source, "answer", image);
+        try testing.expectEqual(needs_leaf, s.committed.?.units.contains("root.zig:leaf"));
+        try compareFresh(gpa, source, "answer", image);
         if (native) try execute(image, .{ .exited = exit.? });
     }
 }
@@ -152,24 +159,124 @@ test "identical inputs relink without borrowing caller storage or changing the b
     const second = try s.compile(src, "b");
     defer gpa.free(second);
     try testing.expect(!std.mem.eql(u8, first, second));
-    try compareFresh(src, "b", second);
+    try compareFresh(gpa, src, "b", second);
     const again = try s.compile(src, "b");
     defer gpa.free(again);
     try testing.expectEqualSlices(u8, second, again);
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+const importing: Session.Source = .{ .path = "root.zig", .bytes =
+    \\const lib = @import("lib.zig");
+    \\export fn answer() u8 { return lib.leaf() + 1; }
+};
+
+fn library(bytes: [:0]const u8) Session.Source {
+    return .{ .path = "lib.zig", .bytes = bytes };
+}
+
+test "an import edit reparses one file and validates the cached caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const first = library("pub fn leaf() u8 { return 7; }");
+    const cycle = library("const root = @import(\"root.zig\"); pub fn leaf() u8 { return 12; }");
+    const initial = try s.compileFiles(&.{ importing, first }, "answer");
+    defer gpa.free(initial);
+    try testing.expectEqual(2, s.committed.?.files.parsed);
+    if (native) try execute(initial, .{ .exited = 8 });
+    try testing.expectError(error.MissingFile, s.compileFiles(&.{importing}, "answer"));
+    try testing.expectError(error.DuplicateFile, s.compileFiles(&.{ importing, first, first }, "answer"));
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&.{ importing, library("fn leaf() u8 { return 7; }") }, "answer"));
+    try testing.expectError(error.UnsupportedSignature, s.compileFiles(&.{ importing, library("pub fn leaf() u16 { return 7; }") }, "answer"));
+    try testing.expectError(error.OutOfRange, s.compileFiles(&.{ importing, library("pub fn leaf() u8 { return 256; }") }, "answer"));
+    try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
+    try testing.expectEqual(27, s.diagnostic.?.column);
+    try s.beginFiles(&.{ cycle, importing }, "answer");
+    const late = s.next().?;
+    try testing.expectEqual(null, s.next());
+    s.cancel();
+    const edited = try s.compileFiles(&.{ cycle, importing }, "answer");
+    defer gpa.free(edited);
+    try testing.expect(!s.accept(late.run()));
+    try testing.expectEqual(1, s.committed.?.files.parsed);
+    try testing.expectEqual(1, s.committed.?.reused);
+    if (native) try execute(edited, .{ .exited = 13 });
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    const clean = try fresh.compileFiles(&.{ importing, cycle }, "answer");
+    defer gpa.free(clean);
+    try testing.expectEqualSlices(u8, clean, edited);
+    const extra: Session.Source = .{ .path = "unused.zig", .bytes = "invalid" };
+    const unchanged = try s.compileFiles(&.{ importing, extra, cycle }, "answer");
+    defer gpa.free(unchanged);
+    try testing.expectEqual(0, s.committed.?.files.parsed);
+    try testing.expectEqualSlices(u8, edited, unchanged);
+}
+
+test "changing an import alias rebinds a reused call and drops the old file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const original = try s.compileFiles(&.{ importing, library("pub fn leaf() u8 { return 7; }") }, "answer");
+    defer gpa.free(original);
+    const renamed: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("other.zig");
+        \\export fn answer() u8 { return lib.leaf() + 1; }
+    };
+    const other: Session.Source = .{ .path = "other.zig", .bytes = "pub fn leaf() u8 { return 23; }" };
+    const edited = try s.compileFiles(&.{ other, renamed }, "answer");
+    defer gpa.free(edited);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expect(!s.committed.?.files.by_path.contains("lib.zig"));
+    try testing.expect(s.committed.?.units.contains("other.zig:leaf"));
+    if (native) try execute(edited, .{ .exited = 24 });
+}
+
+test "imports keep equal local names distinct across a transitive edit" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const left = @import("left.zig");
+        \\const right = @import("right.zig");
+        \\export fn a() u8 { return left.pick(); }
+        \\export fn b() u8 { return right.pick(); }
+    };
+    const left: Session.Source = .{ .path = "left.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\pub fn pick() u8 { return lib.leaf(); }
+    };
+    const right: Session.Source = .{ .path = "right.zig", .bytes = "pub fn pick() u8 { return 12; }" };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const one = library("pub fn leaf() u8 { return 7; }");
+    const two = library("pub fn leaf() u8 { return 8; }");
+    const first = try s.compileFiles(&.{ root, left, right, one }, "a");
+    defer gpa.free(first);
+    try testing.expectEqual(5, s.committed.?.units.count());
+    try testing.expectError(error.Syntax, s.compileFiles(&.{ root, left, right, library("pub fn leaf() u8 { return (; }") }, "a"));
+    const edited = try s.compileFiles(&.{ right, two, left, root }, "a");
+    defer gpa.free(edited);
+    try testing.expectEqual(1, s.committed.?.files.parsed);
+    try testing.expectEqual(4, s.committed.?.reused);
+    const switched = try s.compileFiles(&.{ root, left, right, two }, "b");
+    defer gpa.free(switched);
+    try testing.expectEqual(0, s.committed.?.files.parsed);
+    try testing.expectEqual(5, s.committed.?.reused);
+    if (native) {
+        try execute(first, .{ .exited = 7 });
+        try execute(edited, .{ .exited = 8 });
+        try execute(switched, .{ .exited = 12 });
+    }
+}
+
 test "every allocation failure releases the attempt" {
     const Scenario = struct {
-        fn run(allocator: Allocator) !void {
+        fn run(allocator: Allocator, base: []const Session.Source, edit: []const Session.Source) !void {
             var s = Session.init(allocator);
             defer s.deinit();
-            const initial = try s.compile(revision("", "10"), "answer");
+            const initial = try s.compileFiles(base, "answer");
             defer allocator.free(initial);
-            const edited = s.compile(revision("", "11"), "answer") catch |err| {
+            const edited = s.compileFiles(edit, "answer") catch |err| {
                 try testing.expect(s.state == .idle);
                 s.gpa = gpa;
-                const recovered = try s.compile(revision("", "10"), "answer");
+                const recovered = try s.compileFiles(base, "answer");
                 defer gpa.free(recovered);
                 try testing.expectEqual(2, s.committed.?.reused);
                 try testing.expectEqualSlices(u8, initial, recovered);
@@ -178,14 +285,24 @@ test "every allocation failure releases the attempt" {
             defer allocator.free(edited);
         }
     };
-    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{});
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const base = [_]Session.Source{ importing, library("pub fn leaf() u8 { return 10; }") };
+    const edit = [_]Session.Source{ importing, library("pub fn leaf() u8 { return 11; }") };
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &base, &edit });
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &base, &base });
+    const before = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "10") }};
+    const after = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "11") }};
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &before, &after });
 }
 
 test "two exports, shared callees and cycles under reordered completions" {
     const seed = 0xb52;
     var rng: std.Random.DefaultPrng = .init(seed);
     const random = rng.random();
-    var s = Session.init(gpa);
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     // 0..7 call another function, 8..15 return a literal. Both roots
     // initially reach the same cycle. Never execute a generated cycle.
@@ -223,7 +340,7 @@ test "two exports, shared callees and cycles under reordered completions" {
         var issued: u8 = 0;
         while (s.next()) |job| {
             const name = s.state.building.units.keys()[job.ticket.index];
-            issued |= @as(u8, 1) << @intCast(name[1] - '0');
+            issued |= @as(u8, 1) << @intCast(name[name.len - 1] - '0');
             jobs[count] = job;
             count += 1;
         }
@@ -232,11 +349,11 @@ test "two exports, shared callees and cycles under reordered completions" {
         random.shuffle(Session.Job, jobs[0..count]);
         for (jobs[0..count]) |job| try testing.expect(s.accept(job.run()));
         const image = try s.finish();
-        defer gpa.free(image);
+        defer heap.allocator().free(image);
         var reached: u8 = 0;
-        for (s.committed.?.units.keys()) |name| reached |= @as(u8, 1) << @intCast(name[1] - '0');
+        for (s.committed.?.units.keys()) |name| reached |= @as(u8, 1) << @intCast(name[name.len - 1] - '0');
         try testing.expectEqual(live, reached);
-        try compareFresh(source, "f0", image);
+        try compareFresh(heap.allocator(), source, "f0", image);
         previous = live;
     }
 }

@@ -117,11 +117,11 @@ Upstream Zig 0.17.1 `build-obj -O Debug -target x86_64-linux` and GNU ld supplie
 
 ## Unchanged requests can skip the frontend
 
-`Session.begin` parses one file and visits reachable declarations. A hit retains the symbolic code and replays its call demand. The driver pulls jobs with `next` only when it has capacity. No separate worker queue is required. Jobs own their inputs. `accept` checks the generation and issued state. Only `finish` can commit, after linking succeeds.
+`Session.beginFiles` discovers imports from `root.zig` and visits reachable declarations. A hit retains the symbolic code and replays its call demand. The driver pulls jobs with `next` only when it has capacity. No separate worker queue is required. Jobs own their inputs. `accept` checks the generation and issued state. Only `finish` can commit, after linking succeeds.
 
 The model generates 128 revisions (seed `0xb52`) of eight functions with two exports. It walks the generated calls independently, predicts the exact set of codegen jobs, shuffles completions and compares each image byte for byte with a fresh build. Separate tests cover cancellation, stale and duplicate results, allocation failures, signature changes, line shifts and syntax errors. Five deliberate mutations failed: dropping demand on a hit, ignoring absence, retaining a stale diagnostic, always rebuilding and accepting a cancelled generation.
 
-On the x86_64 Linux orb the Debug test executable took a median 155 ms over nine uncached executions, including native ELF launches. The 961-byte base image has frame pointers and line records for `answer` and `leaf` at lines 4 and 2. Checked addition traps with `ud2` on overflow; it has no Zig panic trace yet.
+The initial single-file Debug test executable took a median 155 ms over nine uncached executions on the x86_64 Linux orb, including native ELF launches. The base image has frame pointers and line records for `answer` and `leaf` at lines 4 and 2. Checked addition traps with `ud2` on overflow; it has no Zig panic trace yet.
 
 The two-function example was too small to distinguish fresh from incremental compilation reliably. `zig build bench-bs2` scales the same example to 4,096 exported callers. Each timing includes producing a caller-owned image. The benchmark checks the image and reuse counts outside the timed region. Median of seven runs in Debug on the x86_64 Linux orb:
 
@@ -132,7 +132,15 @@ The two-function example was too small to distinguish fresh from incremental com
 | Leaf edit | 253 ms | 249 ms | 250 ms |
 | Introduce `alt` | 3,544 ms | 271 ms | 279 ms |
 
-Computing each return location from the start of the file scanned the same lines thousands of times. Start at the declaration's known position instead. The snapshot now owns the whole source, including unused declarations, instead of copying each reached body. Identical source **and** entry permit relinking the committed units without parsing. Cancellation or link failure leaves that snapshot intact. When imports or options arrive, include all of them in this comparison or disable it. Even a one-byte edit still pays for parsing and lowering the whole file. These are verification costs, not production speed estimates.
+Computing each return location from the start of the file scanned the same lines thousands of times. Start at the declaration's known position instead. Identical contents for **every previously imported file**, including the root, and the same entry permit relinking the committed units without parsing. Cancellation or link failure leaves that snapshot intact. Include future options in this comparison or disable it. These are verification costs, not production speed estimates.
+
+## An edit in an imported file skips unchanged files
+
+`compileFiles` accepts a complete set of logical basenames and source bytes. The current subset supports sibling `.zig` imports through top-level constant aliases and zero-argument public function calls. The frontend discovers imports even in unused code. Unimported inputs supply no exports or diagnostics. A visited set terminates import cycles. File discovery order determines export order, independent of how the driver orders the inputs.
+
+Each file owns its source, syntax, ZIR and declaration index. The active and committed snapshots can share the same immutable file. On cancellation, discard only files absent from the committed snapshot; on commit, do the reverse. A cached call still resolves the current alias and checks visibility and signature. Non-exported symbols include their file name so two files can both define `pick`. The linker records the file for each line entry.
+
+With 4,096 callers the same Debug benchmark took 256 ms to edit a leaf in the caller file and 42 ms to edit it in `lib.zig`. Both cases regenerated just the leaf. The split build took 275 ms fresh, 11 ms unchanged and 279 ms when the lookup changed in the root. Holding frontend scratch buffers in the file arenas originally retained 29.8 MB. Letting the frontend free temporaries and reserving declaration and unit tables reduced this to 10.1 MB. `bench-bs2` reports requested bytes still allocated after a fresh build, excluding the output image, in KiB. This is neither peak memory nor process RSS.
 
 ## How to decide whether to continue
 
