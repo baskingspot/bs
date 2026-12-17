@@ -57,6 +57,10 @@ pub fn parse(gpa: Allocator, arena: Allocator, source: [:0]const u8, failure: *L
     try p.decls.ensureTotalCapacity(arena, decls.len);
     for (decls) |i| {
         const decl = zir.getDeclaration(i);
+        switch (decl.kind) {
+            .unnamed_test, .@"test", .decltest => continue,
+            else => {},
+        }
         if (decl.kind != .@"const" or decl.name == .empty or decl.linkage == .@"extern" or
             decl.align_body != null or decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
         const name = zir.nullTerminatedString(decl.name);
@@ -194,6 +198,18 @@ pub fn declName(p: *const Program, ref: Inst.Ref) ![]const u8 {
     return switch (p.tag(i)) {
         .decl_val, .decl_ref => p.data(i).str_tok.get(p.zir),
         else => error.ExpectedName,
+    };
+}
+
+pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {
+    const block = p.zir.extraData(Inst.Block, p.data(i).pl_node.payload_index);
+    const branch = p.zir.bodySlice(block.end, block.data.body_len)[block.data.body_len - 1];
+    if (p.tag(branch) != .condbr) return error.UnsupportedExpression;
+    const cond = p.zir.extraData(Inst.CondBr, p.data(branch).pl_node.payload_index);
+    return .{
+        .condition = cond.data.condition,
+        .yes = p.zir.bodySlice(cond.end, cond.data.then_body_len),
+        .no = p.zir.bodySlice(cond.end + cond.data.then_body_len, cond.data.else_body_len),
     };
 }
 

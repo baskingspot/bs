@@ -4,6 +4,8 @@
 const std = @import("std");
 const testing = std.testing;
 
+pub const Condition = enum { eq, ne, below, above, below_equal, above_equal };
+
 pub const Instruction = union(enum) {
     push_rbp,
     mov_rbp_rsp,
@@ -13,6 +15,8 @@ pub const Instruction = union(enum) {
     ret,
     call_rel32: i32,
     jnc_rel8: i8,
+    jcc_rel32: struct { condition: Condition, displacement: i32 },
+    jmp_rel32: i32,
     ud2,
     mov_al: u8,
     mov_ax: u16,
@@ -41,10 +45,13 @@ pub const Instruction = union(enum) {
     sub_cl_al,
     sub_cx_ax,
     sub_ecx_eax,
+    cmp_al_cl,
+    cmp_ax_cx,
+    cmp_eax_ecx,
 };
 
 /// Writes exactly one instruction to the caller's buffer and returns its
-/// length. A short buffer stays unchanged. The call's last four bytes hold rel32.
+/// length. A short buffer stays unchanged. A rel32 occupies the last four bytes.
 /// RSP adjustments must fit a signed imm32 because the CPU sign-extends it.
 pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange }!usize {
     return switch (inst) {
@@ -56,6 +63,15 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .ret => put(out, "\xc3"),
         .call_rel32 => |d| immediate(out, "\xe8", d),
         .jnc_rel8 => |d| immediate(out, "\x73", d),
+        .jcc_rel32 => |j| switch (j.condition) {
+            .eq => immediate(out, "\x0f\x84", j.displacement),
+            .ne => immediate(out, "\x0f\x85", j.displacement),
+            .below => immediate(out, "\x0f\x82", j.displacement),
+            .above => immediate(out, "\x0f\x87", j.displacement),
+            .below_equal => immediate(out, "\x0f\x86", j.displacement),
+            .above_equal => immediate(out, "\x0f\x83", j.displacement),
+        },
+        .jmp_rel32 => |d| immediate(out, "\xe9", d),
         .ud2 => put(out, "\x0f\x0b"),
         .mov_al => |n| immediate(out, "\xb0", n),
         .mov_ax => |n| immediate(out, "\x66\xb8", n),
@@ -85,6 +101,9 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .sub_cl_al => put(out, "\x28\xc1"),
         .sub_cx_ax => put(out, "\x66\x29\xc1"),
         .sub_ecx_eax => put(out, "\x29\xc1"),
+        .cmp_al_cl => put(out, "\x38\xc8"),
+        .cmp_ax_cx => put(out, "\x66\x39\xc8"),
+        .cmp_eax_ecx => put(out, "\x39\xc8"),
     };
 }
 
@@ -157,6 +176,19 @@ test "GNU as --64 encodings and exact buffer bounds" {
         .{ .{ .call_rel32 = -2147483648 }, "\xe8\x00\x00\x00\x80" },
         .{ .{ .call_rel32 = 2147483647 }, "\xe8\xff\xff\xff\x7f" },
         .{ .{ .call_rel32 = -10 }, "\xe8\xf6\xff\xff\xff" },
+        .{ .cmp_al_cl, "\x38\xc8" },
+        .{ .cmp_ax_cx, "\x66\x39\xc8" },
+        .{ .cmp_eax_ecx, "\x39\xc8" },
+        // Force {disp32} when GNU as would choose a short jump.
+        .{ .{ .jcc_rel32 = .{ .condition = .eq, .displacement = 0 } }, "\x0f\x84\x00\x00\x00\x00" },
+        .{ .{ .jcc_rel32 = .{ .condition = .ne, .displacement = 0x12345678 } }, "\x0f\x85\x78\x56\x34\x12" },
+        .{ .{ .jcc_rel32 = .{ .condition = .below, .displacement = 128 } }, "\x0f\x82\x80\x00\x00\x00" },
+        .{ .{ .jcc_rel32 = .{ .condition = .above, .displacement = -129 } }, "\x0f\x87\x7f\xff\xff\xff" },
+        .{ .{ .jcc_rel32 = .{ .condition = .below_equal, .displacement = 2147483647 } }, "\x0f\x86\xff\xff\xff\x7f" },
+        .{ .{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = -2147483648 } }, "\x0f\x83\x00\x00\x00\x80" },
+        .{ .{ .jmp_rel32 = 0 }, "\xe9\x00\x00\x00\x00" },
+        .{ .{ .jmp_rel32 = 0x12345678 }, "\xe9\x78\x56\x34\x12" },
+        .{ .{ .jmp_rel32 = -2147483648 }, "\xe9\x00\x00\x00\x80" },
     };
     for (cases) |case| {
         const inst, const expected = case;

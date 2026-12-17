@@ -448,6 +448,30 @@ test "every allocation failure releases the attempt" {
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &before, &after });
 }
 
+test "runtime branches demand both arms but skip untaken traps and recursive calls" {
+    const source =
+        \\fn count(x: u8) u8 { return if (x == 0) 0 else count(x - 1) + 1; }
+        \\fn low(x: u8) u8 { return x + 1; }
+        \\fn high(x: u8) u8 { return x - 128; }
+        \\fn pick(x: u8) u8 { return if (x < 128) low(x) else high(x); }
+        \\export fn answer() u8 { return count(pick(0) + pick(169)); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(source, "answer");
+    defer gpa.free(image);
+    try testing.expectEqual(5, s.committed.?.units.count());
+    if (native) try execute(image, .{ .exited = 42 });
+    const edited = try s.compile(source ++
+        \\test { @compileError("test only"); }
+        \\test "named" { @compileError("test only"); }
+        \\test answer {}
+    , "answer");
+    defer gpa.free(edited);
+    try testing.expectEqual(5, s.committed.?.reused);
+    try testing.expectEqualSlices(u8, image, edited);
+}
+
 test "a field width edit changes the operand type without changing its value" {
     const body = " = 10; }; export fn add(x: u8) u16 { return x + C.n; } export fn answer() u16 { return add(250); }";
     const prefix = "const C = struct { pub const n: ";

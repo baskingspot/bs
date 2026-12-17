@@ -125,6 +125,7 @@ pub fn build(b: *std.Build) void {
     _ = domains.add("interop/depfile");
     _ = domains.add("interop/translate_c");
     _ = domains.add("build/protocol");
+    domains.add("tooling/test_runner").addImport(frontend.name, frontend.module);
     _ = domains.add("link/archive");
     _ = domains.add("link/elf_object");
     const atom = domains.add("link/atom");

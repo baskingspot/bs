@@ -34,52 +34,83 @@ pub const Value = struct {
 /// One observed call for execution without a symbol table.
 pub const Call = struct { argument: ?u32, result: u32 };
 
+/// A terminal comparison splits the definitions into a common prefix and
+/// two disjoint arms. Function.ret returns from the false arm.
+pub const Branch = struct {
+    op: std.math.CompareOperator,
+    lhs: Ref,
+    rhs: Ref,
+    then_start: Ref,
+    else_start: Ref,
+    then_ret: Ref,
+};
+
 pub const Function = struct {
     values: []const Value,
     ret: Ref,
     result: Width,
+    branch: ?Branch = null,
 
-    fn widthOf(prior: []const Value, ref: Ref) !Width {
-        if (ref >= prior.len) return error.InvalidRef;
-        return prior[ref].width;
+    fn widthOf(f: Function, end: usize, ref: Ref) !Width {
+        if (ref >= end) return error.InvalidRef;
+        if (f.branch) |b| {
+            if (end >= b.else_start and ref >= b.then_start and ref < b.else_start) return error.InvalidRef;
+        }
+        return f.values[ref].width;
     }
 
     /// The binding owner checks call signatures. All coercions are explicit.
     pub fn validate(f: Function) !void {
+        if (f.branch) |b| {
+            if (b.then_start > b.else_start or b.else_start > f.values.len or b.then_ret >= b.else_start) return error.InvalidRef;
+            if (try f.widthOf(b.then_start, b.lhs) != try f.widthOf(b.then_start, b.rhs)) return error.WidthMismatch;
+            if (f.values[b.then_ret].width != f.result) return error.WidthMismatch;
+        }
         var has_parameter = false;
         for (f.values, 0..) |v, i| {
-            const prior = f.values[0..i];
             switch (v.kind) {
                 .parameter => {
+                    if (f.branch) |b| if (i >= b.then_start) return error.InvalidRef;
                     if (has_parameter) return error.DuplicateParameter;
                     has_parameter = true;
                 },
                 .constant => |n| if (!v.width.integer().fits(n)) return error.OutOfRange,
                 .call => |arg| if (arg) |ref| {
-                    _ = try widthOf(prior, ref);
+                    _ = try f.widthOf(i, ref);
                 },
                 .binary => |b| {
-                    const lhs = try widthOf(prior, b.lhs);
-                    const rhs = try widthOf(prior, b.rhs);
+                    const lhs = try f.widthOf(i, b.lhs);
+                    const rhs = try f.widthOf(i, b.rhs);
                     if (lhs != v.width or rhs != v.width) return error.WidthMismatch;
                 },
                 .widen => |ref| {
-                    const from = try widthOf(prior, ref);
+                    const from = try f.widthOf(i, ref);
                     if (@backingInt(from) >= @backingInt(v.width)) return error.InvalidWiden;
                 },
             }
         }
-        if (try widthOf(f.values, f.ret) != f.result) return error.WidthMismatch;
+        if (try f.widthOf(f.values.len, f.ret) != f.result) return error.WidthMismatch;
     }
 
-    /// Replay every definition, even unused ones, until a trap or return.
+    /// Replay every reached definition, even unused ones, until a trap or return.
     /// Supply one scratch slot per definition, disjoint from the inputs.
     /// On failure scratch may contain a prefix of the intermediate results.
     pub fn execute(f: Function, parameter: ?u32, calls: []const Call, scratch: []u32) !u32 {
         try f.validate();
         if (scratch.len < f.values.len) return error.NoSpaceLeft;
         var remaining = calls;
-        for (f.values, 0..) |v, i| {
+        var ret = f.ret;
+        var end = f.values.len;
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            if (f.branch) |b| if (i == b.then_start) {
+                if (std.math.compare(scratch[b.lhs], b.op, scratch[b.rhs])) {
+                    ret = b.then_ret;
+                    end = b.else_start;
+                } else i = b.else_start;
+            };
+            if (i == end) break;
+            const v = f.values[i];
             const value: i64 = switch (v.kind) {
                 .parameter => parameter orelse return error.MissingParameter,
                 .constant => |n| n,
@@ -104,12 +135,43 @@ pub const Function = struct {
             scratch[i] = @intCast(value);
         }
         if (remaining.len != 0) return error.CallMismatch;
-        return scratch[f.ret];
+        return scratch[ret];
     }
 };
 
 const widths = [_]Width{ .byte, .word, .dword };
 const limits = [_]u32{ 255, 65535, 4294967295 };
+
+test "a branch can return prefix values but cannot read the opposite arm" {
+    var values = [_]Value{
+        .{ .width = .byte, .kind = .parameter },
+        .{ .width = .byte, .kind = .{ .constant = 128 } },
+        .{ .width = .byte, .kind = .{ .call = 0 } },
+        .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = 1 } } },
+    };
+    var f: Function = .{ .values = &values, .ret = 3, .result = .byte, .branch = .{
+        .lhs = 0,
+        .rhs = 1,
+        .op = .lt,
+        .then_start = 2,
+        .else_start = 3,
+        .then_ret = 2,
+    } };
+    var scratch: [4]u32 = undefined;
+    for (0..256) |i| {
+        const n: u32 = @intCast(i);
+        const calls: []const Call = if (n < 128) &.{.{ .argument = n, .result = n }} else &.{};
+        try testing.expectEqual(n % 128, try f.execute(n, calls, &scratch));
+    }
+    values[3].kind.binary.lhs = 2;
+    try testing.expectError(error.InvalidRef, f.validate());
+    f.values = values[0..2];
+    f.branch.?.else_start = 2;
+    f.branch.?.then_ret = 0;
+    f.ret = 1;
+    try testing.expectEqual(9, try f.execute(9, &.{}, &scratch));
+    try testing.expectEqual(128, try f.execute(200, &.{}, &scratch));
+}
 
 test "only earlier definitions are visible and return sees the entire body" {
     const param: Value = .{ .width = .byte, .kind = .parameter };

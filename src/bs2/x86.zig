@@ -34,9 +34,18 @@ const Frame = struct {
         try f.reserve(ref);
     }
 
-    fn plan(f: *Frame, ret: ir.Ref) !void {
+    fn plan(f: *Frame, input: ir.Function) !void {
         @memset(f.slots, 0);
+        if (input.branch) |b| {
+            try f.reserve(b.rhs);
+            try f.reserve(b.lhs);
+            try f.reserve(b.then_ret);
+            try f.reserve(input.ret);
+        }
         for (f.values, 0..) |v, i| {
+            if (input.branch) |b| {
+                if (i == b.then_start or i == b.else_start) f.eax = null;
+            }
             switch (v.kind) {
                 .constant, .parameter => continue,
                 .call => |arg| {
@@ -56,7 +65,7 @@ const Frame = struct {
             }
             f.eax = @intCast(i);
         }
-        try f.use(ret, false);
+        try f.use(input.ret, false);
         f.size = std.mem.alignForward(u32, f.size, 16);
     }
 };
@@ -69,6 +78,31 @@ const Emitter = struct {
     fn put(e: *Emitter, inst: x86.Instruction) !void {
         try e.bytes.ensureUnusedCapacity(e.arena, 15);
         e.bytes.items.len += try x86.encode(e.bytes.unusedCapacitySlice(), inst);
+    }
+
+    fn jumpIfFalse(e: *Emitter, b: ir.Branch) !usize {
+        try e.load(b.lhs);
+        try e.put(.{ .load_ecx_rbp = e.frame.slots[b.rhs] });
+        try e.put(switch (e.frame.values[b.lhs].width) {
+            .byte => .cmp_al_cl,
+            .word => .cmp_ax_cx,
+            .dword => .cmp_eax_ecx,
+        });
+        const inverse: x86.Condition = switch (b.op) {
+            .eq => .ne,
+            .neq => .eq,
+            .gt => .below_equal,
+            .gte => .below,
+            .lt => .above_equal,
+            .lte => .above,
+        };
+        try e.put(.{ .jcc_rel32 = .{ .condition = inverse, .displacement = 0 } });
+        return e.bytes.items.len;
+    }
+
+    fn bind(e: *Emitter, after: usize) !void {
+        const distance = std.math.cast(i32, e.bytes.items.len - after) orelse return error.FunctionTooLarge;
+        std.mem.writeInt(i32, e.bytes.items[after - 4 ..][0..4], distance, .little);
     }
 
     fn load(e: *Emitter, ref: ir.Ref) !void {
@@ -117,7 +151,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         .values = input.values,
         .slots = try arena.alloc(i32, input.values.len),
     } };
-    try e.frame.plan(input.ret);
+    try e.frame.plan(input);
     const rel32 = try arena.alloc(usize, e.frame.calls);
     try e.put(.push_rbp);
     try e.put(.mov_rbp_rsp);
@@ -136,7 +170,21 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     }
 
     var calls: usize = 0;
-    for (input.values, e.frame.slots) |v, slot| {
+    var to_else: usize = undefined;
+    var to_end: usize = undefined;
+    for (0..input.values.len + 1) |i| {
+        if (input.branch) |b| {
+            if (i == b.then_start) to_else = try e.jumpIfFalse(b);
+            if (i == b.else_start) {
+                try e.load(b.then_ret);
+                try e.put(.{ .jmp_rel32 = 0 });
+                to_end = e.bytes.items.len;
+                try e.bind(to_else);
+            }
+        }
+        if (i == input.values.len) break;
+        const v = input.values[i];
+        const slot = e.frame.slots[i];
         switch (v.kind) {
             .parameter, .constant => continue,
             .call => |arg| {
@@ -157,6 +205,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         if (slot != 0) try e.put(.{ .store_eax_rbp = slot });
     }
     try e.load(input.ret);
+    if (input.branch != null) try e.bind(to_end);
     if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });
     try e.put(.pop_rbp);
     try e.put(.ret);

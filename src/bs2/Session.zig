@@ -19,7 +19,7 @@ const Sema = @import("Sema.zig");
 const x86 = @import("x86.zig");
 
 const Session = @This();
-const Scheduler = scheduler.Scheduler(ir.Function, []const u8);
+const Scheduler = scheduler.Scheduler(*const ir.Function, []const u8);
 const Allocator = std.mem.Allocator;
 pub const Source = Files.Source;
 
@@ -101,7 +101,8 @@ const Snapshot = struct {
                 line = decl.src_line + (old.?.line - old.?.decl_line);
                 s.reused += 1;
             } else {
-                var input = sema.analyze(name) catch |err| {
+                const input = try s.pending.allocator().create(ir.Function);
+                input.* = sema.analyze(name) catch |err| {
                     if (sema.reason) |reason| session.diagnostic = .{
                         .file = try session.gpa.dupe(u8, work.file.path),
                         .location = sema.location,
@@ -251,7 +252,7 @@ pub fn next(s: *Session, worker: Allocator) !?Job {
     if (s.state != .building) return null;
     const job = s.jobs.next(s.state.building.units.values()) orelse return null;
     errdefer s.cancel();
-    var input = job.input;
+    var input = job.input.*;
     input.values = try worker.dupe(ir.Value, input.values);
     return .{ .ticket = job.ticket, .input = input, .arena = worker };
 }

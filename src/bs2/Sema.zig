@@ -85,11 +85,51 @@ pub fn analyze(s: *Sema, name: []const u8) !ir.Function {
     };
     if (count != statements.len - 1) return error.UnsupportedBody;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(operand))).?;
-    const value = try s.expression(p.data(last).un_node.operand, 0);
-    const result = try s.coerce(value, info.signature.result);
-    const f: ir.Function = .{ .values = s.values.items, .ret = result, .result = info.signature.result };
+    var ref = p.data(last).un_node.operand;
+    const branch = try s.returnBranch(&ref, info.signature.result);
+    const result = try s.coerce(try s.expression(ref, 0), info.signature.result);
+    const f: ir.Function = .{ .values = s.values.items, .ret = result, .result = info.signature.result, .branch = branch };
     try f.validate();
     return f;
+}
+
+fn commonWidth(s: *const Sema, lhs: Operand, rhs: Operand) ?ir.Width {
+    const left = if (lhs == .value) @backingInt(s.values.items[lhs.value].width) else 0;
+    const right = if (rhs == .value) @backingInt(s.values.items[rhs.value].width) else 0;
+    return if (left == 0 and right == 0) null else @fromBackingInt(@max(left, right));
+}
+
+// Only the outermost return can split control flow. Both arms are checked,
+// but each execution reaches just one. Leave the final arm in ref.
+fn returnBranch(s: *Sema, ref: *Inst.Ref, result: ir.Width) !?ir.Branch {
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .block) return null;
+    const cond = try p.conditional(i);
+    const cmp = cond.condition.toIndex() orelse return error.UnsupportedCondition;
+    const op: std.math.CompareOperator = switch (p.tag(cmp)) {
+        .has_decl => return null,
+        .cmp_eq => .eq,
+        .cmp_neq => .neq,
+        .cmp_lt => .lt,
+        .cmp_lte => .lte,
+        .cmp_gt => .gt,
+        .cmp_gte => .gte,
+        else => return error.UnsupportedCondition,
+    };
+    const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
+    const lhs = try s.expression(bin.lhs, 1);
+    const rhs = try s.expression(bin.rhs, 1);
+    const width = s.commonWidth(lhs, rhs) orelse {
+        ref.* = try p.result(if (std.math.compare(lhs.literal, op, rhs.literal)) cond.yes else cond.no);
+        return null;
+    };
+    const left = try s.coerce(lhs, width);
+    const right = try s.coerce(rhs, width);
+    const start = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
+    const yes = try s.coerce(try s.expression(try p.result(cond.yes), 1), result);
+    ref.* = try p.result(cond.no);
+    return .{ .op = op, .lhs = left, .rhs = right, .then_start = start, .then_ret = yes, .else_start = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge };
 }
 
 fn add(s: *Sema, value: ir.Value) !ir.Ref {
@@ -123,6 +163,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (s.locals.get(ref)) |local| return local;
     if (ref == .zero or ref == .one) return .{ .literal = @intFromBool(ref == .one) };
+    if (ref == .zero_u8 or ref == .one_u8) return .{ .value = try s.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(ref == .one_u8) } }) };
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     const d = p.data(i);
@@ -157,13 +198,10 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
             const lhs = try s.expression(bin.lhs, depth + 1);
             const rhs = try s.expression(bin.rhs, depth + 1);
             const op: ir.Op = if (p.tag(i) == .add) .add else .sub;
-            if (lhs == .literal and rhs == .literal) {
+            const width = s.commonWidth(lhs, rhs) orelse {
                 const n = if (op == .add) try std.math.add(u64, lhs.literal, rhs.literal) else try std.math.sub(u64, lhs.literal, rhs.literal);
                 return .{ .literal = n };
-            }
-            const left_bits = if (lhs == .value) @backingInt(s.values.items[lhs.value].width) else 0;
-            const right_bits = if (rhs == .value) @backingInt(s.values.items[rhs.value].width) else 0;
-            const width: ir.Width = @fromBackingInt(@max(left_bits, right_bits));
+            };
             const l = try s.coerce(lhs, width);
             const r = try s.coerce(rhs, width);
             return .{ .value = try s.add(.{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = l, .rhs = r } } }) };
@@ -183,12 +221,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Operand {
             return .{ .value = try s.coerce(value, try Program.width(cast.dest_type)) };
         },
         .block => {
-            const block = p.zir.extraData(Inst.Block, d.pl_node.payload_index);
-            const branch = p.zir.bodySlice(block.end, block.data.body_len)[block.data.body_len - 1];
-            if (p.tag(branch) != .condbr) return error.UnsupportedExpression;
-            const cond = p.zir.extraData(Inst.CondBr, p.data(branch).pl_node.payload_index);
-            const b = cond.data;
-            const body = if (try p.condition(s.arena, b.condition, &s.reads)) p.zir.bodySlice(cond.end, b.then_body_len) else p.zir.bodySlice(cond.end + b.then_body_len, b.else_body_len);
+            const cond = try p.conditional(i);
+            const body = if (try p.condition(s.arena, cond.condition, &s.reads)) cond.yes else cond.no;
             return s.expression(try p.result(body), depth + 1);
         },
         else => return error.UnsupportedExpression,
