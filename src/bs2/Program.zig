@@ -216,6 +216,12 @@ pub const Record = struct {
         return error.MissingMember;
     }
 
+    pub fn initField(r: *const Record, fields: []const aggregate.InitField, index: usize) !Field {
+        const name = fields[index].name;
+        for (fields[0..index]) |prev| if (std.mem.eql(u8, name, prev.name)) return error.DuplicateName;
+        return r.fields[try r.fieldIndex(name)];
+    }
+
     fn same(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
         if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout) or a.fields.len != b.fields.len) return false;
@@ -229,6 +235,11 @@ pub const Record = struct {
 pub const Element = union(enum) {
     scalar: Scalar,
     record: *const Record,
+
+    pub fn same(a: Element, b: Element) bool {
+        if (a == .record and b == .record) return a.record.same(b.record);
+        return std.meta.eql(a, b);
+    }
 
     pub fn layout(e: Element) Layout {
         return if (e == .record) e.record.layout else e.scalar.layout();
@@ -246,6 +257,54 @@ pub fn element(p: *const Program, ref: Inst.Ref) !Element {
     return .{ .record = p.records.get(name) orelse return error.UnsupportedSignature };
 }
 
+pub const Array = struct {
+    elem: Element,
+    operands: []const Inst.Ref,
+};
+
+pub fn constantArray(p: *const Program, decl: Inst.Declaration.Unwrapped) !?Array {
+    const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
+    switch (p.tag(i)) {
+        .array_init, .struct_init_empty, .struct_init_empty_result => {},
+        else => return null,
+    }
+    const array = try p.arrayInit(i);
+    if (decl.type_body) |body| {
+        const declared = try p.arrayElement(try p.result(body), array.operands.len);
+        if (!std.meta.eql(declared, array.elem)) return error.TypeMismatch;
+    }
+    return array;
+}
+
+pub fn arrayInit(p: *const Program, i: Inst.Index) !Array {
+    const array: aggregate.ArrayInit = switch (p.tag(i)) {
+        .struct_init_empty, .struct_init_empty_result => .{ .ty = p.data(i).un_node.operand, .operands = &.{} },
+        else => try aggregate.arrayInit(&p.zir, i),
+    };
+    // A contextual .{ ... } points back to its declaration for the type.
+    const ref = array.ty.toIndex() orelse return error.UnsupportedExpression;
+    const ty = if (p.tag(ref) == .declaration) try p.result(p.zir.getDeclaration(ref).type_body orelse return error.UnsupportedExpression) else array.ty;
+    return .{ .elem = try p.arrayElement(ty, array.operands.len), .operands = array.operands };
+}
+
+fn arrayElement(p: *const Program, ref: Inst.Ref, len: usize) !Element {
+    const t = ref.toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(t) != .array_type) return error.UnsupportedExpression;
+    const ty = p.zir.extraData(Inst.Bin, p.data(t).pl_node.payload_index).data;
+    if (try p.integer(ty.lhs) != len) return error.ArrayLengthMismatch;
+    return p.element(ty.rhs);
+}
+
+pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields: []aggregate.InitField) ![]const aggregate.InitField {
+    const value = operand.toIndex() orelse return error.UnsupportedExpression;
+    const record = try aggregate.structInit(&p.zir, value, fields);
+    if (record.ty.toIndex()) |ty| {
+        if (p.tag(ty) == .array_init_elem_type) return record.fields;
+    }
+    if (record.ty != .none and !std.meta.eql(try p.element(record.ty), elem)) return error.TypeMismatch;
+    return record.fields;
+}
+
 pub const Parameter = struct {
     elem: Element,
     slice: bool,
@@ -260,10 +319,7 @@ pub const Signature = struct {
     pub fn eql(a: *const Signature, b: *const Signature) bool {
         if (a.count != b.count or !std.meta.eql(a.result, b.result)) return false;
         for (a.parameters[0..a.count], b.parameters[0..b.count]) |x, y| {
-            if (x.slice != y.slice) return false;
-            if (x.elem == .record and y.elem == .record) {
-                if (!x.elem.record.same(y.elem.record)) return false;
-            } else if (!std.meta.eql(x.elem, y.elem)) return false;
+            if (x.slice != y.slice or !x.elem.same(y.elem)) return false;
         }
         return true;
     }

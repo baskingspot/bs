@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const Atom = @import("atom").Atom;
+const Data = @import("atom").Data;
 const Rel32 = @import("atom").Rel32;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const elf = @import("elf");
@@ -15,6 +16,7 @@ const objects = @import("objects");
 const scheduler = @import("scheduler");
 const runner = @import("test_runner");
 
+const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
@@ -64,6 +66,7 @@ const Snapshot = struct {
     pending: std.heap.ArenaAllocator,
     files: Files = .empty,
     units: std.array_hash_map.String(Unit) = .empty,
+    data: std.array_hash_map.String(Data) = .empty,
     entry: ?[]const u8,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
@@ -188,12 +191,25 @@ const Snapshot = struct {
             for (sema.bindings.items, relocations, 0..) |binding, *relocation, index| {
                 bindings[index] = binding.dependency;
                 const symbol = binding.decl.symbol();
-                relocation.* = .{ .target = symbol, .kind = .call, .offset = if (reuse) old.?.relocations[index].offset else undefined };
-                if (binding.decl.isExtern()) continue;
-                const slot = try queue.work.getOrPut(scratch, symbol);
-                if (!slot.found_existing) {
-                    slot.value_ptr.* = .{ .function = binding.decl };
-                    if (filters != null) try queue.functions.append(scratch, slot.index);
+                relocation.* = .{
+                    .target = symbol,
+                    .kind = if (binding.dependency.kind == .call) .call else .data,
+                    .offset = if (reuse) old.?.relocations[index].offset else undefined,
+                };
+                switch (binding.dependency.kind) {
+                    .call => {
+                        if (binding.decl.isExtern()) continue;
+                        const slot = try queue.work.getOrPut(scratch, symbol);
+                        if (!slot.found_existing) {
+                            slot.value_ptr.* = .{ .function = binding.decl };
+                            if (filters != null) try queue.functions.append(scratch, slot.index);
+                        }
+                    },
+                    .data => |array| {
+                        // Code depends on shape alone. Always link this revision's bytes.
+                        const slot = try s.data.getOrPut(a, symbol);
+                        if (!slot.found_existing) slot.value_ptr.* = try constant_data.encode(a, scratch, &binding.decl.file.program, symbol, array);
+                    },
                 }
             }
             const reads = try a.dupe(Program.Read, if (reuse) old.?.reads else sema.reads.items);
@@ -423,11 +439,12 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         const entry = attempt.entry orelse return error.UnsupportedLinkInput;
         var resolved = try objects.resolve(s.gpa, atoms, direct, archives, entry);
         defer resolved.deinit();
-        break :linked try elf.linkWithData(s.gpa, resolved.atoms, resolved.data, entry);
+        const data = try std.mem.concat(resolved.arena.allocator(), Data, &.{ attempt.data.values(), resolved.data });
+        break :linked try elf.linkWithData(s.gpa, resolved.atoms, data, entry);
     } else if (attempt.entry) |entry|
-        try elf.link(s.gpa, atoms, entry)
+        try elf.linkWithData(s.gpa, atoms, attempt.data.values(), entry)
     else
-        try elf_relocatable.link(s.gpa, atoms, &.{});
+        try elf_relocatable.link(s.gpa, atoms, attempt.data.values());
     if (s.state == .building) {
         if (s.committed) |*prev| prev.release(&attempt.files);
         s.committed = attempt.*;

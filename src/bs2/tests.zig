@@ -82,6 +82,67 @@ test "record fields, methods and slice strides survive independent layout and bo
     }
 }
 
+test "one read-only array feeds indexing, iteration and slices across revisions" {
+    const auto = "const Row = struct { x: u8, y: u32 };\n";
+    const external = "const Row = extern struct { x: u8, y: u32 };\n";
+    const first = "const rows = [_]Row{ .{ .y = 5, .x = 2 }, .{ .x = 7, .y = 13 } };\n";
+    const edited = "const rows = [_]Row{ .{ .y = 5, .x = 2 }, .{ .x = 9, .y = 17 } };\n";
+    const short = "const rows = [_]Row{ .{ .y = 5, .x = 2 } };\n";
+    const body =
+        \\fn total() u32 {
+        \\    var n: u32 = 0;
+        \\    for (rows) |row| n += row.x;
+        \\    return n;
+        \\}
+        \\fn tail(xs: []const Row) u32 {
+        \\    var n: u32 = 0;
+        \\    for (xs) |row| n += row.y;
+        \\    return n;
+        \\}
+        \\export fn main() u32 { return total() + rows[0].y + tail(rows[1..]); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const cases = [_]struct { [:0]const u8, u8, usize }{
+        .{ auto ++ first ++ body, 27, 0 },
+        .{ auto ++ edited ++ body, 33, 3 },
+        .{ external ++ edited ++ body, 33, 0 },
+        .{ external ++ short ++ body, 7, 1 },
+    };
+    for (cases) |case| {
+        const image = try s.compile(case[0], "main");
+        defer gpa.free(image);
+        try testing.expectEqual(1, s.committed.?.data.count());
+        try testing.expectEqual(case[2], s.committed.?.reused);
+        try compareFresh(gpa, case[0], "main", image);
+        if (native) try execute(image, .{ .exited = case[1] });
+    }
+}
+
+test "an invalid scalar edit cannot replace committed data and empty arrays remain borrowable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn sum(values: []const u8) u8 {
+        \\    var n: u8 = 0;
+        \\    for (values) |x| n += x;
+        \\    return n;
+        \\}
+        \\export fn main() u8 { return sum(&xs); }
+    ;
+    const good = "const xs = [_]u8{123};" ++ body;
+    const original = try s.compile(good, "main");
+    defer gpa.free(original);
+    try testing.expectError(error.OutOfRange, s.compile("const xs = [_]u8{256};" ++ body, "main"));
+    const again = try s.compile(good, "main");
+    defer gpa.free(again);
+    try testing.expectEqualSlices(u8, original, again);
+    const empty = try s.compile("const xs = [_]u8{};" ++ body, "main");
+    defer gpa.free(empty);
+    if (native) try execute(empty, .{ .exited = 0 });
+    try testing.expectError(error.IndexOutOfBounds, s.compile("const xs = [_]u8{}; export fn main() u8 { return xs[0]; }", "main"));
+}
+
 test "internal aggregate parameters use register slots without exporting a private ABI" {
     var s = Session.init(gpa);
     defer s.deinit();

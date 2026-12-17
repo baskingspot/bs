@@ -44,7 +44,11 @@ const Local = union(enum) {
         return if (ty == .boolean) .{ .boolean = ref } else .{ .integer = Operand.typed(ty.integer, ref) };
     }
 };
-pub const Dependency = struct { target: Program.Target, signature: Program.Signature, order: u32 };
+pub const Dependency = struct {
+    target: Program.Target,
+    order: u32,
+    kind: union(enum) { call: Program.Signature, data: Program.Array },
+};
 const Binding = struct { dependency: Dependency, decl: Files.Decl };
 
 arena: Allocator,
@@ -69,7 +73,21 @@ fn bind(s: *Sema, name: Program.Target, order: u32) !Binding {
     var target = name;
     const decl = try s.files.bind(s.file, &target);
     const sig = (try decl.file.program.function(target.name)).signature;
-    return .{ .dependency = .{ .target = target, .signature = sig, .order = order }, .decl = decl };
+    return .{ .dependency = .{ .target = target, .order = order, .kind = .{ .call = sig } }, .decl = decl };
+}
+
+fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
+    const p = &s.file.program;
+    const index = p.decls.getIndex(name) orelse return null;
+    const array = try p.constantArray(p.decls.values()[index]) orelse return null;
+    return .{
+        .decl = .{ .file = s.file, .index = index },
+        .dependency = .{
+            .target = .{ .owner = null, .name = p.decls.keys()[index] },
+            .order = order,
+            .kind = .{ .data = array },
+        },
+    };
 }
 
 pub fn replay(s: *Sema, previous: []const Dependency) !bool {
@@ -77,8 +95,19 @@ pub fn replay(s: *Sema, previous: []const Dependency) !bool {
     for (previous) |old| {
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
-        const binding = s.bind(old.target, old.order) catch break;
-        if (!old.signature.eql(&binding.dependency.signature)) break;
+        const binding = switch (old.kind) {
+            .call => |sig| blk: {
+                const current = s.bind(old.target, old.order) catch break;
+                if (!sig.eql(&current.dependency.kind.call)) break;
+                break :blk current;
+            },
+            .data => |array| blk: {
+                const current = (s.bindArray(old.target.name, old.order) catch break) orelse break;
+                const next = current.dependency.kind.data;
+                if (array.operands.len != next.operands.len or !array.elem.same(next.elem)) break;
+                break :blk current;
+            },
+        };
         s.bindings.appendAssumeCapacity(binding);
     } else return true;
     s.bindings.clearRetainingCapacity();
@@ -238,6 +267,15 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (s.locals.get(base)) |local| return local;
     const inst = base.toIndex() orelse return null;
     return switch (p.tag(inst)) {
+        .decl_val, .decl_ref => blk: {
+            const binding = try s.bindArray(try p.declName(base), s.next_order) orelse return null;
+            s.next_order += 1;
+            const array = binding.dependency.kind.data;
+            const ptr = try s.add(.{ .width = .qword, .kind = .{ .data = @intCast(s.bindings.items.len) } });
+            try s.bindings.append(s.arena, binding);
+            const len = try s.coerce(.{ .literal = array.operands.len }, usize_type);
+            break :blk .{ .sequence = .{ .elem = array.elem, .ptr = ptr, .len = len, .array = true } };
+        },
         .elem_ptr_node, .slice_start, .slice_end => try s.lowerSubscript(inst, depth),
         .array_init, .array_init_ref, .struct_init_empty => try s.aggregateInit(inst, depth),
         else => null,
@@ -267,15 +305,8 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         try s.initRecord(ptr, 0, elem.record, fields.fields, depth);
         return .{ .record = .{ .ptr = ptr, .ty = elem.record } };
     }
-    const array: aggregate.ArrayInit = if (p.tag(i) == .struct_init_empty)
-        .{ .ty = p.data(i).un_node.operand, .operands = &.{} }
-    else
-        try aggregate.arrayInit(&p.zir, i);
-    const t = array.ty.toIndex() orelse return error.UnsupportedExpression;
-    if (p.tag(t) != .array_type) return error.UnsupportedExpression;
-    const ty = p.zir.extraData(Inst.Bin, p.data(t).pl_node.payload_index).data;
-    if (try p.integer(ty.lhs) != array.operands.len) return error.ArrayLengthMismatch;
-    const elem = try p.element(ty.rhs);
+    const array = try p.arrayInit(i);
+    const elem = array.elem;
     try s.observeElement(elem);
     const layout = elem.layout();
     const ptr = try s.stackSpace(try layout.array(array.operands.len));
@@ -283,12 +314,7 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     for (array.operands, 0..) |operand, index| {
         const offset: u32 = @intCast(layout.size * index);
         switch (elem) {
-            .record => |r| {
-                const value = operand.toIndex() orelse return error.UnsupportedExpression;
-                const record = try aggregate.structInit(&p.zir, value, fields);
-                if (record.ty != .none and !std.meta.eql(try p.element(record.ty), elem)) return error.TypeMismatch;
-                try s.initRecord(ptr, offset, r, record.fields, depth);
-            },
+            .record => |r| try s.initRecord(ptr, offset, r, try p.recordFields(elem, operand, fields), depth),
             .scalar => |scalar| try s.storeScalar(ptr, offset, scalar, operand, depth),
         }
     }
@@ -299,8 +325,7 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
 fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, depth: u32) !void {
     if (fields.len != record.fields.len) return error.MissingMember;
     for (fields, 0..) |init_field, index| {
-        for (fields[0..index]) |prev| if (std.mem.eql(u8, prev.name, init_field.name)) return error.DuplicateName;
-        const field = record.fields[try record.fieldIndex(init_field.name)];
+        const field = try record.initField(fields, index);
         try s.storeScalar(ptr, offset + field.offset, field.ty, init_field.operand, depth);
     }
 }
@@ -794,7 +819,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: ?Program.
     // their calls precede this one in the relocation table.
     const binding = try s.bind(target, s.next_order);
     s.next_order += 1;
-    const sig = binding.dependency.signature;
+    const sig = binding.dependency.kind.call;
     const skip: u8 = @intFromBool(receiver != null);
     if (args.len + skip != sig.count) {
         s.reason = .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len + skip) } };
@@ -841,9 +866,9 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: ?Program.
 fn sliceArgument(s: *Sema, arg: Inst.Ref, depth: u32) !Sequence {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
-    const address = p.tag(i) == .ref;
+    const address = p.tag(i) == .ref or p.tag(i) == .decl_ref;
     var base = arg;
-    if (address) {
+    if (p.tag(i) == .ref) {
         const operand = p.data(i).un_tok.operand.toIndex() orelse return error.TypeMismatch;
         if (p.tag(operand) == .coerce_ptr_elem_ty) base = p.zir.extraData(Inst.Bin, p.data(operand).pl_node.payload_index).data.rhs;
     }
