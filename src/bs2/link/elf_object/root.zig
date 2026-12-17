@@ -1,6 +1,6 @@
 //! ELF64 little-endian x86_64 Linux relocatables. Reader and all functions
 //! borrow the caller's immutable bytes. One sorted text RELA table, with
-//! global functions in address order in that section. E8 rel32 calls
+//! locals and globals each in address order in that section. E8 rel32 calls
 //! (PLT32 or PC32, addend -4), PC32 data references and relaxable GOT loads.
 //! ELF symbols do not describe C signatures. No allocation.
 
@@ -86,6 +86,7 @@ pub const Reader = struct {
     symbols: []align(1) const Elf.Sym,
     strings: []const u8,
     remaining: []align(1) const Elf.Sym,
+    helpers: ?[]align(1) const Elf.Sym = null,
     relocated: u32,
     relas: []align(1) const Elf.Rela,
     previous_end: u64,
@@ -166,6 +167,14 @@ pub const Reader = struct {
             if (s.link != index) return error.InvalidObject;
             reader.relocated = s.info;
             reader.relas = mem.bytesAsSlice(Elf.Rela, try range(bytes, s.offset, s.size));
+        }
+        for (symbols) |fun| {
+            if (fun.info.type == .FUNC and fun.info.bind == .LOCAL and fun.shndx != elf.SHN_UNDEF) {
+                reader.helpers = symbols;
+                break;
+            }
+        }
+        if (rela != null or reader.helpers != null) {
             // Reject orphan patches even when a consumer stops at its first match.
             var check = reader;
             while (try check.next()) |_| {}
@@ -173,22 +182,25 @@ pub const Reader = struct {
         return reader;
     }
 
-    /// Defined STB_GLOBAL functions in symbol order. Failure ends iteration
-    /// without invalidating earlier slices. Weak symbols are skipped.
+    /// Only global entries. With helpers, concatenate the returned code in order
+    /// without padding: it partitions the entire text section at global entries.
+    /// Failure ends iteration without invalidating earlier slices.
     pub fn next(r: *Reader) Error!?Function {
         errdefer {
             r.remaining = &.{};
             r.relas = &.{};
+            r.helpers = null;
         }
         while (r.remaining.len != 0) {
             const sym = r.remaining[0];
             r.remaining = r.remaining[1..];
             if (sym.shndx == elf.SHN_COMMON) return error.UnsupportedObject;
             if (sym.info.type != .FUNC or sym.shndx == elf.SHN_UNDEF) continue;
-            // Calls to static helpers can be assembled without relocations.
-            // Dropping the helper would leave a stale displacement in the caller.
-            if (sym.info.bind == .LOCAL) return error.UnsupportedObject;
-            if (sym.info.bind != .GLOBAL) continue;
+            if (sym.info.bind == .LOCAL) continue;
+            if (sym.info.bind != .GLOBAL) {
+                if (r.helpers != null) return error.UnsupportedObject;
+                continue;
+            }
             if (sym.shndx >= elf.SHN_LORESERVE or sym.size == 0) return error.UnsupportedObject;
             if (sym.shndx >= r.sections.len or sym.name >= r.strings.len) return error.InvalidObject;
             const name = mem.sliceTo(r.strings[sym.name..], 0);
@@ -197,10 +209,21 @@ pub const Reader = struct {
             if (s.type != .PROGBITS or !s.flags.shf.ALLOC or !s.flags.shf.EXECINSTR or
                 s.flags.shf.COMPRESSED) return error.UnsupportedObject;
             const text = try range(r.bytes, s.offset, s.size);
-            const code = try range(text, sym.value, sym.size);
-            const calls = if (sym.shndx == r.relocated) try r.takeCalls(sym.value, code) else Calls.empty;
+            var code = try range(text, sym.value, sym.size);
+            const entries = r.relas;
+            if (r.helpers != null) {
+                code = try r.takeSpan(sym, text);
+            } else if (sym.shndx == r.relocated) try r.takeCalls(sym, text, sym.value);
+            const calls: Calls = if (entries.len == r.relas.len) .empty else .{
+                .entries = entries[0 .. entries.len - r.relas.len],
+                .symbols = r.symbols,
+                .strings = r.strings,
+                .base = sym.value,
+                .code = code,
+            };
             return .{ .name = name, .code = code, .calls = calls };
         }
+        if (r.helpers) |locals| if (locals.len != 0) return error.UnsupportedObject;
         if (r.relas.len != 0) return error.UnsupportedRelocation;
         return null;
     }
@@ -224,12 +247,36 @@ pub const Reader = struct {
         return s;
     }
 
-    fn takeCalls(r: *Reader, base: u64, code: []const u8) Error!Calls {
-        if (base < r.previous_end) return error.UnsupportedRelocation;
-        r.previous_end = base + code.len;
-        const entries = r.relas;
-        var end = base;
-        for (entries) |rel| {
+    // clang resolves calls to static functions in the assembler. Merge the two
+    // symbol streams to keep their distances and validate patches per function.
+    fn takeSpan(r: *Reader, sym: Elf.Sym, text: []const u8) Error![]const u8 {
+        if (sym.value != r.previous_end) return error.UnsupportedObject;
+        if (r.relocated != 0 and r.relocated != sym.shndx) return error.UnsupportedRelocation;
+        const limit = for (r.remaining) |next_sym| {
+            if (next_sym.info.type != .FUNC or next_sym.shndx == elf.SHN_UNDEF or next_sym.info.bind != .GLOBAL) continue;
+            if (next_sym.shndx != sym.shndx) return error.UnsupportedObject;
+            break next_sym.value;
+        } else text.len;
+        if (limit < sym.value + sym.size or limit > text.len) return error.UnsupportedObject;
+        try r.takeCalls(sym, text, sym.value);
+        const locals = &r.helpers.?;
+        while (locals.len != 0) : (locals.* = locals.*[1..]) {
+            const local = locals.*[0];
+            if (local.info.type != .FUNC or local.info.bind != .LOCAL or local.shndx == elf.SHN_UNDEF) continue;
+            if (local.shndx != sym.shndx or local.size == 0 or local.value < r.previous_end) return error.UnsupportedObject;
+            if (local.value >= limit) break;
+            if (local.size > limit - local.value) return error.UnsupportedObject;
+            try r.takeCalls(local, text, sym.value);
+        }
+        r.previous_end = limit;
+        return text[sym.value..limit];
+    }
+
+    fn takeCalls(r: *Reader, sym: Elf.Sym, text: []const u8, base: u64) Error!void {
+        if (sym.value < r.previous_end) return error.UnsupportedRelocation;
+        r.previous_end = sym.value + sym.size;
+        var end = sym.value;
+        for (r.relas) |rel| {
             if (rel.offset >= r.previous_end) break;
             if (rel.offset <= end or r.previous_end - rel.offset < 4) return error.UnsupportedRelocation;
             const kind: elf.R_X86_64 = @fromBackingInt(rel.info.type);
@@ -240,7 +287,7 @@ pub const Reader = struct {
             const gap = rel.offset - end;
             end = rel.offset + 4;
             r.relas = r.relas[1..];
-            const before = code[0 .. rel.offset - base];
+            const before = text[base..rel.offset];
             if (dataTarget(target, before)) {
                 // RIP-relative ModR/M: mod=00, r/m=101, any register.
                 if (gap < 2 or before[before.len - 1] & 0xc7 != 0x05 or kind == .PLT32) return error.UnsupportedRelocation;
@@ -248,6 +295,8 @@ pub const Reader = struct {
                 if (got and (gap < 3 or before[before.len - 3] & 0xfb != 0x48 or
                     before[before.len - 2] != 0x8b or rel.addend != -4)) return error.UnsupportedRelocation;
                 const trailing = immediateSize(before);
+                // A padding byte before a helper cannot be an operand-size prefix.
+                if (trailing == 2 and rel.offset - sym.value == 2) return error.UnsupportedRelocation;
                 if (trailing > r.previous_end - end) return error.UnsupportedRelocation;
                 end += trailing;
                 const at = dataOffset(target, rel, trailing);
@@ -268,8 +317,6 @@ pub const Reader = struct {
             }
             if (target.name >= r.strings.len or r.strings[target.name] == 0) return error.InvalidObject;
         }
-        if (entries.len == r.relas.len) return .empty;
-        return .{ .entries = entries[0 .. entries.len - r.relas.len], .symbols = r.symbols, .strings = r.strings, .base = base, .code = code };
     }
 };
 
@@ -454,11 +501,33 @@ test "zig cc calls a global definition and an external declaration from one func
     try testing.expectError(error.UnsupportedRelocation, Reader.init(&b));
 }
 
-test "reject local helpers even without text relocations" {
+test "local symbol before globals preserves both sides of a section-local call" {
+    var b = callFixture();
+    b[528] = 0; // no relocations
+    b[108] = 2; // local helper at 9, before both globals in the symbol table
+    b[112] = 9;
+    b[120] = 1;
+    b[192] = 6;
+    b[208] = 11;
+    b[216] = 5;
+    @memcpy(b[560..576], "\xe8\x04\x00\x00\x00\xc3\x90\x90\x90\xc3\x90\xe8\xf9\xff\xff\xff");
+    var r = try Reader.init(&b);
+    const first = (try r.next()).?;
+    const second = (try r.next()).?;
+    try testing.expectEqualStrings("one", first.name);
+    try testing.expectEqualStrings("two", second.name);
+    try testing.expectEqualSlices(u8, b[560..571], first.code);
+    try testing.expectEqualSlices(u8, b[571..576], second.code);
+    try testing.expectEqual(null, try r.next());
+    b[112] = 5; // overlapping the caller
+    try testing.expectError(error.UnsupportedObject, Reader.init(&b));
+}
+
+test "reject a helper before the first global entry" {
     var b = fixture();
     b[108] = 2;
-    var r = try Reader.init(&b);
-    try testing.expectError(error.UnsupportedObject, r.next());
+    b[182] = 0;
+    try testing.expectError(error.UnsupportedObject, Reader.init(&b));
 }
 
 test "reject malformed call tables, unsupported targets and unowned patches" {

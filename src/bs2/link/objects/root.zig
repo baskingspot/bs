@@ -121,6 +121,8 @@ const Resolver = struct {
             const index = try r.sectionIndex(&reader, &sections, d.section);
             try r.define(d.name, .{ .data = .{ .index = index, .offset = d.offset } });
         }
+        // Append in reader order without inserting atoms between text spans:
+        // assembler-resolved calls can cross their boundaries in either direction.
         while (try reader.next()) |f| {
             try r.define(f.name, .code);
             var relaxed: ?[]u8 = null;
@@ -235,6 +237,24 @@ fn fixture(first: u8, second: u8, target: u8) [520]u8 {
 
 fn header(comptime name: []const u8) *const [60]u8 {
     return std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ name, "520" });
+}
+
+test "private helpers do not provide archive symbols but their calls pull members" {
+    var a = fixture('a', 'h', 'b');
+    var b = fixture('b', 'h', 'a');
+    a[132] = 2;
+    b[132] = 2;
+    const lib = std.elf.ARMAG ++ header("b.o/") ++ b ++ header("a.o/") ++ a;
+    const archives = [_]Input{.{ .name = "lib.a", .bytes = lib }};
+    try testing.expectError(error.MissingSymbol, resolve(testing.allocator, &.{}, &.{}, &archives, "h"));
+    var result = try resolve(testing.allocator, &.{}, &.{}, &archives, "a");
+    defer result.deinit();
+    try testing.expectEqual(2, result.atoms.len);
+    for (result.atoms, "ab", "ba") |f, name, target| {
+        try testing.expectEqualStrings(&.{name}, f.name);
+        try testing.expectEqualStrings("\xc3\x90\xe8\x00\x00\x00\x00\xc3", f.code);
+        try testing.expectEqualDeep(atom.Rel32{ .kind = .call, .target = &.{target}, .offset = 3 }, f.calls[0]);
+    }
 }
 
 fn checkResolution(gpa: Allocator) !void {
