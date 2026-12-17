@@ -1,4 +1,4 @@
-//! Resolve code symbols before handing the combined atoms to the linker.
+//! Resolve code and data symbols before handing the combined atoms to the linker.
 
 const std = @import("std");
 const Io = std.Io;
@@ -13,7 +13,7 @@ pub const Input = struct { name: []const u8, bytes: []const u8 };
 
 pub const Result = struct {
     atoms: []const atom.Atom,
-    /// Referenced object-local sections for elf.linkWithData, in first-use order.
+    /// Sections containing global definitions or local references for elf.linkWithData.
     data: []const atom.Data,
     arena: std.heap.ArenaAllocator,
 
@@ -28,14 +28,15 @@ pub const Error = elf_object.Error || Allocator.Error || error{
     ThinArchive,
     DuplicateSymbol,
     MissingSymbol,
+    WrongSymbolKind,
 };
 
 /// Include initial atoms and direct objects unconditionally. Resolve entry,
-/// then calls in output order, pulling the first defining member in archive
-/// order, including all its functions. Data references stay for linkWithData.
+/// then references in output order, pulling the first defining member in archive
+/// order. Initial atoms' data references stay for linkWithData.
 /// Reader errors propagate for every inspected member, even a non-match;
 /// unvisited archive tails are not validated. Duplicate selected definitions
-/// and missing code symbols fail. Failure frees all storage and changes no input.
+/// and missing symbols fail. Failure frees all storage and changes no input.
 /// Until Result.deinit keep input bytes, names and initial atoms' referenced
 /// slices intact. The three outer input arrays may be discarded on return.
 pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Input, archives: []const Input, entry: []const u8) Error!Result {
@@ -43,70 +44,112 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     errdefer arena.deinit();
     var r: Resolver = .{ .gpa = gpa, .out = arena.allocator(), .archives = archives };
     defer r.symbols.deinit(gpa);
-    for (initial) |a| try r.define(a);
+    defer r.pending.deinit(gpa);
+    for (initial) |a| try r.define(a.name, .code);
+    try r.atoms.appendSlice(r.out, initial);
     for (objects) |obj| try r.include(obj);
-    try r.require(entry);
-    // Including a member can move the atom list, but never a calls slice.
+    if (try r.require(entry) != .code) return error.WrongSymbolKind;
+    for (initial) |a| for (a.calls) |call| {
+        if (call.kind == .call and try r.require(call.target) != .code) return error.WrongSymbolKind;
+    };
+    // Including a member can grow the queue, but never moves a reference.
     var i: usize = 0;
-    while (i < r.atoms.items.len) : (i += 1) {
-        for (r.atoms.items[i].calls) |call| {
-            if (call.kind == .call) try r.require(call.target);
+    while (i < r.pending.items.len) : (i += 1) {
+        const pending = r.pending.items[i];
+        const ref = pending.ref;
+        const sym = try r.require(ref.target);
+        if (ref.kind == .call) {
+            if (sym != .code) return error.WrongSymbolKind;
+        } else {
+            if (sym != .data) return error.WrongSymbolKind;
+            const d = r.data.items[sym.data.index];
+            const at = @as(i128, sym.data.offset) + pending.delta;
+            if (at < 0 or at >= d.size() or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
+            ref.target = d.name;
+            ref.target_offset = @intCast(at);
         }
     }
     return .{ .atoms = r.atoms.items, .data = r.data.items, .arena = arena };
 }
 
 const Resolver = struct {
+    const Symbol = union(enum) {
+        provider: Input,
+        code,
+        data: struct { index: usize, offset: u64 },
+    };
+    const Sections = std.AutoHashMapUnmanaged(u16, usize);
+
     gpa: Allocator,
     out: Allocator,
     archives: []const Input,
     current: ?archive.Reader = null,
-    // null means defined, otherwise remember the earliest skipped provider
-    // so a later reference can pull it without rescanning the archives.
-    symbols: std.StringHashMapUnmanaged(?Input) = .empty,
+    symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
+    pending: std.ArrayList(struct { ref: *atom.Rel32, delta: i64 }) = .empty,
     atoms: std.ArrayList(atom.Atom) = .empty,
     data: std.ArrayList(atom.Data) = .empty,
 
-    fn define(r: *Resolver, a: atom.Atom) Error!void {
-        const slot = try r.symbols.getOrPut(r.gpa, a.name);
-        if (slot.found_existing and slot.value_ptr.* == null) return error.DuplicateSymbol;
-        slot.value_ptr.* = null;
-        try r.atoms.append(r.out, a);
+    fn define(r: *Resolver, name: []const u8, symbol: Symbol) Error!void {
+        const slot = try r.symbols.getOrPut(r.gpa, name);
+        if (slot.found_existing and slot.value_ptr.* != .provider) return error.DuplicateSymbol;
+        slot.value_ptr.* = symbol;
+    }
+
+    // All labels in a section must address the same storage.
+    fn sectionIndex(r: *Resolver, reader: *const elf_object.Reader, sections: *Sections, index: u16) Error!usize {
+        const slot = try sections.getOrPut(r.gpa, index);
+        if (slot.found_existing) return slot.value_ptr.*;
+        const s = reader.sections[index];
+        const kind: atom.Data.Kind = if (s.type == .NOBITS) .bss else if (s.flags.shf.WRITE) .data else .rodata;
+        slot.value_ptr.* = r.data.items.len;
+        try r.data.append(r.out, .{
+            .name = try r.out.print(":{t}:{d}", .{ kind, r.data.items.len }),
+            .kind = kind,
+            .bytes = if (kind == .bss) &.{} else reader.bytes[s.offset..][0..s.size],
+            .bss_size = if (kind == .bss) s.size else 0,
+            .alignment = @max(1, s.addralign),
+        });
+        return slot.value_ptr.*;
     }
 
     fn include(r: *Resolver, input: Input) Error!void {
         var reader = try elf_object.Reader.init(input.bytes);
-        var sections: std.AutoHashMapUnmanaged(u16, []const u8) = .empty;
+        var sections: Sections = .empty;
         defer sections.deinit(r.gpa);
+        for (reader.symbols) |sym| {
+            const d = try reader.dataSymbol(sym) orelse continue;
+            const index = try r.sectionIndex(&reader, &sections, d.section);
+            try r.define(d.name, .{ .data = .{ .index = index, .offset = d.offset } });
+        }
         while (try reader.next()) |f| {
+            try r.define(f.name, .code);
+            var relaxed: ?[]u8 = null;
             var calls = f.calls;
             const refs = try r.out.alloc(atom.Rel32, calls.entries.len);
             for (refs) |*ref| {
                 const call = calls.next().?;
-                if (call.section == 0) {
-                    ref.* = .{ .kind = .call, .target = call.target, .offset = call.offset };
-                    continue;
+                if (call.relax_mov) {
+                    if (relaxed == null) relaxed = try r.out.dupe(u8, f.code);
+                    relaxed.?[call.offset - 2] = 0x8d; // lea instead of loading a GOT slot
                 }
-                // Preserve pointer identity and alignment even for interior labels.
-                const slot = try sections.getOrPut(r.gpa, call.section);
-                if (!slot.found_existing) {
-                    const s = reader.sections[call.section];
-                    const kind: atom.Data.Kind = if (s.type == .NOBITS) .bss else if (s.flags.shf.WRITE) .data else .rodata;
-                    const name = try r.out.print(":{t}:{d}", .{ kind, r.data.items.len });
-                    try r.data.append(r.out, .{
-                        .name = name,
-                        .kind = kind,
-                        .bytes = if (kind == .bss) &.{} else input.bytes[s.offset..][0..s.size],
-                        .bss_size = if (kind == .bss) s.size else 0,
-                        .alignment = @max(1, s.addralign),
-                    });
-                    slot.value_ptr.* = name;
+                ref.* = .{
+                    .kind = if (call.section == null) .call else .data,
+                    .target = call.target,
+                    .offset = call.offset,
+                    .trailing = call.trailing,
+                };
+                const section = call.section orelse 0;
+                if (section != 0) {
+                    const index = try r.sectionIndex(&reader, &sections, section);
+                    ref.target = r.data.items[index].name;
+                    ref.target_offset = @intCast(call.target_offset);
+                } else {
+                    try r.pending.append(r.gpa, .{ .ref = ref, .delta = call.target_offset });
                 }
-                ref.* = .{ .kind = .data, .target = slot.value_ptr.*, .offset = call.offset, .target_offset = call.target_offset, .trailing = call.trailing };
             }
-            try r.define(.{
+            try r.atoms.append(r.out, .{
                 .name = f.name,
-                .code = f.code,
+                .code = relaxed orelse f.code,
                 .calls = refs,
                 .file = Io.Dir.path.basename(input.name),
                 .line = 1,
@@ -114,8 +157,18 @@ const Resolver = struct {
         }
     }
 
-    fn require(r: *Resolver, name: []const u8) Error!void {
-        while (!r.symbols.contains(name)) {
+    fn remember(r: *Resolver, name: []const u8, member: Input) Error!void {
+        const slot = try r.symbols.getOrPut(r.gpa, name);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .provider = member };
+    }
+
+    fn require(r: *Resolver, name: []const u8) Error!Symbol {
+        while (true) {
+            if (r.symbols.get(name)) |sym| {
+                if (sym != .provider) return sym;
+                try r.include(sym.provider);
+                return r.symbols.get(name).?;
+            }
             if (r.current == null) {
                 if (r.archives.len == 0) return error.MissingSymbol;
                 r.current = try archive.Reader.init(r.archives[0].bytes);
@@ -126,12 +179,13 @@ const Resolver = struct {
                 continue;
             };
             var reader = try elf_object.Reader.init(member.bytes);
-            while (try reader.next()) |f| {
-                const slot = try r.symbols.getOrPut(r.gpa, f.name);
-                if (!slot.found_existing) slot.value_ptr.* = .{ .name = member.name, .bytes = member.bytes };
+            const input: Input = .{ .name = member.name, .bytes = member.bytes };
+            while (try reader.next()) |f| try r.remember(f.name, input);
+            for (reader.symbols) |sym| {
+                const d = try reader.dataSymbol(sym) orelse continue;
+                try r.remember(d.name, input);
             }
         }
-        if (r.symbols.get(name).?) |provider| try r.include(provider);
     }
 };
 
@@ -262,6 +316,114 @@ fn constantFixture(first: u8, second: u8, value: u8) [608]u8 {
     b[568] = 8;
     b[604] = value;
     return b;
+}
+
+fn externalLoad() [520]u8 {
+    var b = fixture('a', 'b', 'x');
+    @memcpy(b[65..72], "\x4c\x8b\x0d...."); // movq x@GOTPCREL(%rip), %r9
+    b[156] = 0x10; // GLOBAL NOTYPE, undefined
+    b[176] = 4;
+    b[184] = 42; // R_X86_64_REX_GOTPCRELX
+    return b;
+}
+
+fn dataOnly() [608]u8 {
+    var b = constantFixture('c', 'd', 41);
+    @memset(b[104..152], 0); // No functions or text relocations.
+    b[488] = 0;
+    b[156] = 0x11; // GLOBAL OBJECT x at section offset 4
+    b[160] = 4;
+    b[168] = 4;
+    return b;
+}
+
+fn checkExternal(gpa: Allocator) !void {
+    var b = dataOnly();
+    b[524] = 8;
+    b[528] = 3;
+    @memcpy(b[592..600], ".bss.x\x00\x00");
+    @memset(b[544..552], 0xff);
+    const lib = std.elf.ARMAG ++ std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ "x.o/", "608" }) ++ b ++
+        header("load.o/") ++ externalLoad() ++ "bad tail";
+    var result = try resolve(gpa, &.{}, &.{}, &.{.{ .name = "lib.a", .bytes = lib }}, "b");
+    defer result.deinit();
+    try testing.expectEqual(1, result.data.len);
+    const d = result.data[0];
+    try testing.expectEqual(.bss, d.kind);
+    try testing.expectEqual(8, d.bss_size);
+    try testing.expectEqual(0, d.bytes.len);
+    const load = result.atoms[1];
+    try testing.expectEqualStrings("\x4c\x8d\x0d....", load.code);
+    try testing.expectEqual(0x8b, lib[8 + 60 + 608 + 60 + 66]);
+    try testing.expectEqualDeep(atom.Rel32{ .kind = .data, .target = d.name, .offset = 3, .target_offset = 4 }, load.calls[0]);
+}
+
+test "PIC load pulls an earlier data-only BSS member without touching the archive" {
+    try testing.checkAllAllocationFailures(testing.allocator, checkExternal, .{});
+}
+
+test "selecting data pulls its member's calls and checks their kind" {
+    var def = constantFixture('c', 'd', 41);
+    def[110] = 0; // undefined c
+    def[156] = 0x11; // global object x
+    @memcpy(def[65..72], "\x90\xe8....\xc3");
+    def[188] = 1; // d calls c
+    std.mem.writeInt(i64, def[192..200], -4, .little);
+    const load = externalLoad();
+    const obj: Input = .{ .name = "load.o", .bytes = &load };
+    const lib = std.elf.ARMAG ++ header("c.o/") ++ fixture('c', 'e', 'b') ++
+        std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ "x.o/", "608" }) ++ def;
+    var result = try resolve(testing.allocator, &.{}, &.{obj}, &.{.{ .name = "lib.a", .bytes = lib }}, "b");
+    defer result.deinit();
+    try testing.expectEqual(5, result.atoms.len);
+    for (result.atoms, "abdce") |a, name| try testing.expectEqualStrings(&.{name}, a.name);
+
+    const call = fixture('a', 'b', 'x');
+    try testing.expectError(error.WrongSymbolKind, resolve(testing.allocator, &.{}, &.{
+        .{ .name = "call.o", .bytes = &call }, .{ .name = "x.o", .bytes = &def },
+    }, &.{}, "b"));
+}
+
+test "external PC32 combines symbol and field offsets and rejects unresolved or conflicting labels" {
+    const gpa = testing.allocator;
+    var b = externalLoad();
+    b[184] = 2;
+    std.mem.writeInt(i64, b[192..200], -2, .little);
+    @memcpy(b[65..68], "\x0f\xb6\x05"); // movzbl x+2(%rip), %eax
+    const def = dataOnly();
+    const obj: Input = .{ .name = "use.o", .bytes = &b };
+    const data: Input = .{ .name = "def.o", .bytes = &def };
+    {
+        var result = try resolve(gpa, &.{}, &.{ obj, data }, &.{}, "b");
+        defer result.deinit();
+        try testing.expectEqual(6, result.atoms[1].calls[0].target_offset);
+        try testing.expectEqual(41, result.data[0].bytes[4]);
+    }
+    try testing.expectError(error.MissingSymbol, resolve(gpa, &.{}, &.{obj}, &.{}, "b"));
+    try testing.expectError(error.DuplicateSymbol, resolve(gpa, &.{}, &.{ obj, data, data }, &.{}, "b"));
+    try testing.expectError(error.WrongSymbolKind, resolve(gpa, &.{}, &.{ obj, data }, &.{}, "x"));
+    b[77] = 'a';
+    try testing.expectError(error.WrongSymbolKind, resolve(gpa, &.{}, &.{obj}, &.{}, "b"));
+    b[77] = 'x';
+    {
+        // Symbol at byte 4, addend -8 and RIP bias 4 address byte zero.
+        std.mem.writeInt(i64, b[192..200], -8, .little);
+        var first = try resolve(gpa, &.{}, &.{ data, obj }, &.{}, "b");
+        defer first.deinit();
+        try testing.expectEqual(0, first.atoms[1].calls[0].target_offset);
+    }
+    for ([_]i64{ std.math.minInt(i64), -9, 0, std.math.maxInt(i64) }) |addend| {
+        std.mem.writeInt(i64, b[192..200], addend, .little);
+        try testing.expectError(error.UnsupportedRelocation, resolve(gpa, &.{}, &.{ data, obj }, &.{}, "b"));
+    }
+}
+
+test "GOT relaxation requires a 64-bit RIP-relative load with addend -4" {
+    for ([_][2]usize{ .{ 65, 0x40 }, .{ 66, 0x89 }, .{ 67, 0x04 }, .{ 192, 0 } }) |change| {
+        var b = externalLoad();
+        b[change[0]] = @intCast(change[1]);
+        try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
+    }
 }
 
 fn checkConstants(gpa: Allocator) !void {

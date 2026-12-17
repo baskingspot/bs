@@ -1,7 +1,7 @@
 //! ELF64 little-endian x86_64 Linux relocatables. Reader and all functions
 //! borrow the caller's immutable bytes. One sorted text RELA table, with
 //! global functions in address order in that section. E8 rel32 calls
-//! (PLT32 or PC32, addend -4) and PC32 references into this object's data.
+//! (PLT32 or PC32, addend -4), PC32 data references and relaxable GOT loads.
 //! ELF symbols do not describe C signatures. No allocation.
 
 const std = @import("std");
@@ -15,9 +15,11 @@ pub const Call = struct {
     target: []const u8,
     /// First byte of the rel32 displacement, relative to Function.code.
     offset: usize,
-    /// Nonzero for data. Section indices are local to the input object.
-    section: u16 = 0,
-    target_offset: u32 = 0,
+    /// Null for calls, SHN_UNDEF for external data, otherwise a local section.
+    section: ?u16 = null,
+    relax_mov: bool = false,
+    /// Section offset for local data, signed displacement from an external symbol otherwise.
+    target_offset: i64 = 0,
     trailing: u3 = 0,
 };
 
@@ -35,12 +37,14 @@ pub const Calls = struct {
         const rel = c.entries[0];
         c.entries = c.entries[1..];
         const sym = c.symbols[rel.info.sym];
-        if (dataTarget(sym)) {
-            const trailing = immediateSize(c.code[0 .. rel.offset - c.base]);
+        const before = c.code[0 .. rel.offset - c.base];
+        if (dataTarget(sym, before)) {
+            const trailing = immediateSize(before);
             return .{
-                .target = "",
+                .target = if (sym.shndx == elf.SHN_UNDEF) mem.sliceTo(c.strings[sym.name..], 0) else "",
                 .offset = rel.offset - c.base,
                 .section = sym.shndx,
+                .relax_mov = rel.info.type != @backingInt(elf.R_X86_64.PC32),
                 .target_offset = @intCast(dataOffset(sym, rel, trailing)),
                 .trailing = trailing,
             };
@@ -50,8 +54,11 @@ pub const Calls = struct {
 };
 pub const Error = error{ InvalidObject, UnsupportedObject, UnsupportedRelocation };
 
-fn dataTarget(sym: Elf.Sym) bool {
-    return sym.shndx != elf.SHN_UNDEF and switch (sym.info.type) {
+fn dataTarget(sym: Elf.Sym, before: []const u8) bool {
+    // Undefined C names are usually NOTYPE. E8 is never a RIP ModR/M.
+    if (sym.shndx == elf.SHN_UNDEF) return sym.info.bind == .GLOBAL and
+        (sym.info.type == .NOTYPE or sym.info.type == .OBJECT) and before[before.len - 1] != 0xe8;
+    return switch (sym.info.type) {
         .OBJECT => sym.info.bind == .LOCAL or sym.info.bind == .GLOBAL,
         .SECTION, .NOTYPE => sym.info.bind == .LOCAL,
         else => false,
@@ -198,6 +205,25 @@ pub const Reader = struct {
         return null;
     }
 
+    pub const DataSymbol = struct { name: []const u8, section: u16, offset: u64 };
+
+    pub fn dataSymbol(r: *const Reader, sym: Elf.Sym) Error!?DataSymbol {
+        if (sym.info.type != .OBJECT or sym.info.bind != .GLOBAL or sym.shndx == elf.SHN_UNDEF) return null;
+        if (sym.shndx >= elf.SHN_LORESERVE) return error.UnsupportedObject;
+        if (sym.name >= r.strings.len or r.strings[sym.name] == 0) return error.InvalidObject;
+        _ = try r.dataSection(sym);
+        return .{ .name = mem.sliceTo(r.strings[sym.name..], 0), .section = sym.shndx, .offset = sym.value };
+    }
+
+    fn dataSection(r: *const Reader, sym: Elf.Sym) Error!Elf.Shdr {
+        if (sym.shndx >= elf.SHN_LORESERVE) return error.UnsupportedRelocation;
+        if (sym.shndx >= r.sections.len) return error.InvalidObject;
+        const s = r.sections[sym.shndx];
+        if (s.size == 0 or !try isData(r.bytes, r.sections, r.shstrndx, s)) return error.UnsupportedRelocation;
+        if (sym.value > s.size or sym.size > s.size - sym.value) return error.InvalidObject;
+        return s;
+    }
+
     fn takeCalls(r: *Reader, base: u64, code: []const u8) Error!Calls {
         if (base < r.previous_end) return error.UnsupportedRelocation;
         r.previous_end = base + code.len;
@@ -207,27 +233,31 @@ pub const Reader = struct {
             if (rel.offset >= r.previous_end) break;
             if (rel.offset <= end or r.previous_end - rel.offset < 4) return error.UnsupportedRelocation;
             const kind: elf.R_X86_64 = @fromBackingInt(rel.info.type);
-            if (kind != .PLT32 and kind != .PC32) return error.UnsupportedRelocation;
+            const got = kind == .REX_GOTPCRELX or kind == .GOTPCREL;
+            if (kind != .PLT32 and kind != .PC32 and !got) return error.UnsupportedRelocation;
             if (rel.info.sym == 0 or rel.info.sym >= r.symbols.len) return error.InvalidObject;
             const target = r.symbols[rel.info.sym];
+            const gap = rel.offset - end;
             end = rel.offset + 4;
             r.relas = r.relas[1..];
-            if (dataTarget(target)) {
+            const before = code[0 .. rel.offset - base];
+            if (dataTarget(target, before)) {
                 // RIP-relative ModR/M: mod=00, r/m=101, any register.
-                if (rel.offset - base < 2 or code[rel.offset - base - 1] & 0xc7 != 0x05 or
-                    kind != .PC32 or target.shndx >= elf.SHN_LORESERVE) return error.UnsupportedRelocation;
-                if (target.shndx >= r.sections.len) return error.InvalidObject;
-                const s = r.sections[target.shndx];
-                if (!try isData(r.bytes, r.sections, r.shstrndx, s)) return error.UnsupportedRelocation;
-                if (target.value > s.size or target.size > s.size - target.value) return error.InvalidObject;
-                const trailing = immediateSize(code[0 .. rel.offset - base]);
+                if (gap < 2 or before[before.len - 1] & 0xc7 != 0x05 or kind == .PLT32) return error.UnsupportedRelocation;
+                // Only movq name@GOTPCREL(%rip), reg can become a direct lea.
+                if (got and (gap < 3 or before[before.len - 3] & 0xfb != 0x48 or
+                    before[before.len - 2] != 0x8b or rel.addend != -4)) return error.UnsupportedRelocation;
+                const trailing = immediateSize(before);
                 if (trailing > r.previous_end - end) return error.UnsupportedRelocation;
                 end += trailing;
                 const at = dataOffset(target, rel, trailing);
-                if (at < 0 or at >= s.size or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
+                if (at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
+                if (target.shndx == elf.SHN_UNDEF) {
+                    if (target.value != 0 or target.name >= r.strings.len or r.strings[target.name] == 0) return error.InvalidObject;
+                } else if (at < 0 or at >= (try r.dataSection(target)).size) return error.UnsupportedRelocation;
                 continue;
             }
-            if (code[rel.offset - base - 1] != 0xe8 or rel.addend != -4) return error.UnsupportedRelocation;
+            if (got or before[before.len - 1] != 0xe8 or rel.addend != -4) return error.UnsupportedRelocation;
             // zig cc emits PLT32 even for calls within the translation unit.
             // init walks every definition, including forward call targets.
             if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
