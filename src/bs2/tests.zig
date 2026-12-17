@@ -203,6 +203,10 @@ test "bitwise masks preserve narrow results through widening" {
     defer s.deinit();
     const image = try s.compile(
         \\fn mix(x: u8, y: u8) u32 {
+        \\    if (@bitReverse(x) != 0x55) return 4;
+        \\    if (@byteSwap(@as(u16, y)) != 0xcc00) return 5;
+        \\    if (@bitReverse(@as(u32, y)) != 0x33000000) return 6;
+        \\    if (@byteSwap(@as(u32, 0x12345678)) != 0x78563412) return 7;
         \\    if (@as(u32, ~x) != 0x55) return 3;
         \\    if ((x & y) != 0x88) return 1;
         \\    if ((x | y) != 0xee) return 2;
@@ -213,6 +217,9 @@ test "bitwise masks preserve narrow results through widening" {
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 42 });
     try testing.expectError(error.UntypedBitNot, s.compile("export fn start() u8 { return ~42; }", "start"));
+    try testing.expectError(error.UntypedReversal, s.compile("export fn start() u8 { return @bitReverse(42); }", "start"));
+    try testing.expectError(error.UntypedReversal, s.compile("export fn start() u8 { return @byteSwap(42); }", "start"));
+    try testing.expectError(error.Overflow, s.compile("export fn start() u8 { return @bitReverse(@as(u8, 1)) + 128; }", "start"));
 }
 
 test "a typed local coerces once before arithmetic" {

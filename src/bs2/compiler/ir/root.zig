@@ -20,6 +20,19 @@ pub const Width = enum(u8) {
     }
 };
 
+pub const Unary = enum {
+    byte_swap,
+    bit_reverse,
+
+    pub fn eval(op: Unary, width: Width, input: u32) u32 {
+        const reversed = switch (op) {
+            .byte_swap => @byteSwap(input),
+            .bit_reverse => @bitReverse(input),
+        };
+        return reversed >> @intCast(32 - @backingInt(width));
+    }
+};
+
 pub const Op = enum {
     add,
     sub,
@@ -74,6 +87,7 @@ pub const Value = struct {
         /// Predecessor blocks supplying the initial and next iteration values.
         loop_param: struct { entry: Ref, back: Ref },
         call: struct { start: Ref, len: u8 },
+        unary: struct { op: Unary, operand: Ref },
         binary: struct { op: Op, lhs: Ref, rhs: Ref },
         widen: Ref,
         narrow: struct { operand: Ref, checked: bool },
@@ -276,6 +290,7 @@ pub const Function = struct {
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
                     for (f.arguments[call.start..][0..call.len]) |ref| _ = try f.widthOf(chain, index, i, ref);
                 },
+                .unary => |u| if (try f.widthOf(chain, index, i, u.operand) != v.width) return error.WidthMismatch,
                 .binary => |b| {
                     const lhs = try f.widthOf(chain, index, i, b.lhs);
                     const rhs = try f.widthOf(chain, index, i, b.rhs);
@@ -325,6 +340,7 @@ pub const Function = struct {
                         remaining = remaining[1..];
                         break :blk result;
                     },
+                    .unary => |u| u.op.eval(v.width, scratch[u.operand]),
                     .binary => |b| try b.op.eval(v.width, scratch[b.lhs], scratch[b.rhs]),
                     .widen => |ref| scratch[ref],
                     .narrow => |n| blk: {
@@ -670,6 +686,8 @@ test "a branch can return prefix values but cannot read the opposite arm" {
     }
     values[3].kind.binary.lhs = 2;
     try testing.expectError(error.InvalidRef, f.validate());
+    values[3].kind = .{ .unary = .{ .op = .bit_reverse, .operand = 2 } };
+    try testing.expectError(error.InvalidRef, f.validate());
     f.values = values[0..2];
     blocks[1] = returns(2, 0);
     blocks[2] = returns(2, 1);
@@ -758,6 +776,7 @@ test "only earlier definitions are visible and return sees the entire body" {
         for ([_]Value{
             .{ .width = .word, .kind = .{ .widen = ref } },
             .{ .width = .byte, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+            .{ .width = .byte, .kind = .{ .unary = .{ .op = .byte_swap, .operand = ref } } },
             .{ .width = .byte, .kind = .{ .binary = .{ .op = .add, .lhs = ref, .rhs = 0 } } },
             .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = ref } } },
         }) |v| {
@@ -849,6 +868,34 @@ test "only reached narrowings trap and their operands must dominate them" {
     for ([_]Ref{ 2, 3, 4 }) |ref| {
         values[3].kind.narrow.operand = ref;
         try testing.expectError(error.InvalidRef, f.validate());
+    }
+}
+
+test "unary operations move each bit within the operand width" {
+    for (widths) |width| {
+        const bits = @backingInt(width);
+        for (std.enums.values(Unary)) |op| {
+            var values = [_]Value{
+                .{ .width = width, .kind = .{ .parameter = 0 } },
+                .{ .width = width, .kind = .{ .unary = .{ .op = op, .operand = 0 } } },
+            };
+            const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(2, 1)}, .result = width };
+            var scratch: [2]u32 = undefined;
+            for (0..bits) |i| {
+                const dest = switch (op) {
+                    .byte_swap => (bits / 8 - 1 - i / 8) * 8 + i % 8,
+                    .bit_reverse => bits - 1 - i,
+                };
+                const input = @as(u32, 1) << @intCast(i);
+                const expected = @as(u32, 1) << @intCast(dest);
+                try testing.expectEqual(expected, try f.execute(&.{input}, &.{}, &scratch, 1));
+            }
+            for (widths) |other| {
+                if (other == width) continue;
+                values[0].width = other;
+                try testing.expectError(error.WidthMismatch, f.validate());
+            }
+        }
     }
 }
 

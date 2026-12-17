@@ -446,14 +446,22 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
             try s.arguments.appendSlice(s.arena, inputs[0..sig.count]);
             return .{ .value = try s.add(.{ .width = sig.result, .kind = .{ .call = .{ .start = start, .len = sig.count } } }) };
         },
-        .bit_not => {
+        .bit_not, .byte_swap, .bit_reverse => |tag| {
             const operand = try s.expression(d.un_node.operand, depth + 1, null);
             if (operand == .literal) {
+                if (tag != .bit_not) {
+                    s.reason = .untyped_reversal;
+                    return error.UntypedReversal;
+                }
                 s.reason = .untyped_bit_not;
                 return error.UntypedBitNot;
             }
-            const width = s.values.items[operand.value].width;
-            return s.binary(.xor, width, operand, .{ .literal = width.mask() });
+            const input = s.values.items[operand.value];
+            const width = input.width;
+            if (tag == .bit_not) return s.binary(.xor, width, operand, .{ .literal = width.mask() });
+            const op: ir.Unary = if (tag == .byte_swap) .byte_swap else .bit_reverse;
+            if (input.kind == .constant) return .{ .value = try s.add(.{ .width = width, .kind = .{ .constant = op.eval(width, input.kind.constant) } }) };
+            return .{ .value = try s.add(.{ .width = width, .kind = .{ .unary = .{ .op = op, .operand = operand.value } } }) };
         },
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;

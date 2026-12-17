@@ -23,6 +23,8 @@ Test requests select roots before semantic analysis and use the same work queue,
 
 Unsigned `+`, `-` and `*` diagnose constant overflow and trap at runtime. Wrapping and saturating forms use the operand width before return coercion. For instance, `@as(u8, 16) *% 16` yields zero and `@as(u8, 16) *| 16` yields 255 even in a `u16` return. Two untyped literals have no width at which to wrap or saturate. Bitwise `&`, `|` and `^` use the same coercions. `~` needs a typed operand and lowers to XOR with that width's mask.
 
+`@byteSwap` and `@bitReverse` also use the operand width. Reversing the bits of `@as(u8, 1)` gives 128 even when the caller expects `u32`. The IR tests track each individual input bit to its expected position, independently of the builtins used for constant folding.
+
 Unsigned `/` and `%` diagnose a known zero divisor even when the dividend is a runtime value. A runtime zero traps. Sema and the IR interpreter share the typed evaluator. Tests compare it against Zig's native operations on 6,048 combinations across `u8`, `u16` and `u32`. Independently, 195,840 nonzero-divisor cases check that the remainder is smaller than the divisor and that multiplying the quotient back and adding the remainder recovers the dividend.
 
 `@intCast` checks that a value fits, while `@truncate` keeps the destination's low bits. A call argument can take its cast width from the callee. Resolve that signature before analyzing arguments, then record the call after its arguments so nested calls still execute in source order. Changing an imported parameter from `u16` to `u8` can turn an unchanged caller's cast of 298 into a trap.

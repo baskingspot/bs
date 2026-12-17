@@ -65,6 +65,7 @@ const Frame = struct {
                         f.calls += 1;
                         f.args_intact = false;
                     },
+                    .unary => |u| try f.use(u.operand, false),
                     .binary => |b| {
                         if (b.op == .mul or b.op == .mul_wrap or b.op == .mul_sat or b.op == .div or b.op == .mod) {
                             try f.use(b.lhs, false);
@@ -203,6 +204,27 @@ const Emitter = struct {
         }
     }
 
+    fn unary(e: *Emitter, width: ir.Width, op: ir.Unary, operand: ir.Ref) !void {
+        try e.load(operand);
+        switch (width) {
+            .byte => {},
+            .word => try e.put(.rol_ax_8),
+            .dword => try e.put(.bswap_eax),
+        }
+        if (op == .byte_swap) return;
+
+        // Swap adjacent groups within each byte. Mask after shifting right
+        // so bits from above a narrow value never enter its top byte.
+        for ([_]u8{ 1, 2, 4 }, [_]u32{ 0x55555555, 0x33333333, 0x0f0f0f0f }) |shift, mask| {
+            try e.put(.mov_ecx_eax);
+            try e.put(.{ .shr_ecx = shift });
+            try e.put(.{ .and_ecx = mask });
+            try e.put(.{ .and_eax = mask });
+            try e.put(.{ .shl_eax = shift });
+            try e.put(.or_eax_ecx);
+        }
+    }
+
     fn binary(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
         const add = op == .add or op == .add_wrap or op == .add_sat;
         const operand = e.frame.values[rhs].kind;
@@ -330,6 +352,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     rel32[calls] = e.bytes.items.len - 4;
                     calls += 1;
                 },
+                .unary => |u| try e.unary(v.width, u.op, u.operand),
                 .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
                 .widen => |ref| {
                     try e.load(ref);
