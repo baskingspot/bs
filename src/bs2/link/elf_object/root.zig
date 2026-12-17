@@ -11,7 +11,7 @@ const Elf = elf.Elf64;
 const mem = std.mem;
 const testing = std.testing;
 
-pub const Function = struct { name: []const u8, code: []const u8, calls: Calls };
+pub const Function = struct { name: []const u8, code: []const u8, calls: Calls, private: bool };
 pub const Call = struct {
     target: []const u8,
     /// First byte of the rel32 displacement, relative to Function.code.
@@ -213,9 +213,9 @@ pub const Reader = struct {
                 }
             }
         }
-        for (symbols) |fun| {
+        for (symbols, 0..) |fun, i| {
             if (fun.info.type == .FUNC and fun.info.bind == .LOCAL and fun.shndx != elf.SHN_UNDEF) {
-                reader.helpers = symbols;
+                reader.helpers = symbols[i..];
                 break;
             }
         }
@@ -227,8 +227,8 @@ pub const Reader = struct {
         return reader;
     }
 
-    /// Only global entries. With helpers, concatenate the returned code in order
-    /// without padding: it partitions the entire text section at global entries.
+    /// Global entries and an optional private span before the first global.
+    /// With helpers, concatenate the spans in order without padding.
     /// Failure ends iteration without invalidating earlier slices.
     pub fn next(r: *Reader) Error!?Function {
         errdefer {
@@ -241,8 +241,13 @@ pub const Reader = struct {
             r.remaining = r.remaining[1..];
             if (sym.shndx == elf.SHN_COMMON) return error.UnsupportedObject;
             if (sym.info.type != .FUNC or sym.shndx == elf.SHN_UNDEF) continue;
-            if (sym.info.bind == .LOCAL) continue;
-            if (sym.info.bind != .GLOBAL) {
+            const private = sym.info.bind == .LOCAL;
+            if (private) {
+                // Only a leading helper needs its own span. All later helpers
+                // travel with the preceding entry, even across padding.
+                if (sym.value != 0 or r.helpers.?.len != r.remaining.len + 1) continue;
+                r.helpers = r.remaining;
+            } else if (sym.info.bind != .GLOBAL) {
                 if (r.helpers != null) return error.UnsupportedObject;
                 continue;
             }
@@ -266,7 +271,7 @@ pub const Reader = struct {
                 .base = sym.value,
                 .code = code,
             };
-            return .{ .name = name, .code = code, .calls = calls };
+            return .{ .name = name, .code = code, .calls = calls, .private = private };
         }
         if (r.helpers) |locals| if (locals.len != 0) return error.UnsupportedObject;
         if (r.relas.len != 0) return error.UnsupportedRelocation;
@@ -298,7 +303,7 @@ pub const Reader = struct {
         for (r.symbols) |f| {
             if (f.shndx != sym.shndx or f.info.type != .FUNC or f.value > at) continue;
             if (f.info.bind == .LOCAL and f.value == at) found = true;
-            if (f.info.bind == .GLOBAL) owner = f;
+            if (f.info.bind == .GLOBAL or (f.info.bind == .LOCAL and f.value == 0 and owner == null)) owner = f;
         }
         const span = owner orelse return error.UnsupportedRelocation;
         if (!found or at - span.value > std.math.maxInt(u32)) return error.UnsupportedRelocation;
@@ -386,7 +391,10 @@ pub const Reader = struct {
             if (got or before[before.len - 1] != 0xe8 or rel.addend != -4) return error.UnsupportedRelocation;
             // zig cc emits PLT32 even for calls within the translation unit.
             // init walks every definition, including forward call targets.
-            if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
+            if (target.info.bind == .LOCAL) {
+                if (kind != .PC32 or target.info.type != .FUNC or target.shndx != sym.shndx or
+                    std.math.cast(i32, @as(i128, target.value) - end) == null) return error.UnsupportedRelocation;
+            } else if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
             switch (target.info.type) {
                 .FUNC => {},
                 .NOTYPE => if (target.shndx != elf.SHN_UNDEF) return error.UnsupportedRelocation,
@@ -475,8 +483,8 @@ test "borrow exact symbol extents, excluding padding and non-definitions" {
     const first = (try r.next()).?;
     const second = (try r.next()).?;
     try testing.expectEqual(null, try r.next());
-    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty }, first);
-    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty }, second);
+    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty, .private = false }, first);
+    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty, .private = false }, second);
     try testing.expect(second.code.ptr == b[67..].ptr);
     try testing.expect(first.name.ptr == b[71..].ptr);
 }
@@ -600,10 +608,14 @@ test "local symbol before globals preserves both sides of a section-local call" 
     try testing.expectError(error.UnsupportedObject, Reader.init(&b));
 }
 
-test "reject a helper before the first global entry" {
+test "a leading helper must not overlap the first global entry" {
     var b = fixture();
     b[108] = 2;
     b[182] = 0;
+    var reader = try Reader.init(&b);
+    try testing.expect((try reader.next()).?.private);
+    try testing.expect(!(try reader.next()).?.private);
+    b[120] = 4;
     try testing.expectError(error.UnsupportedObject, Reader.init(&b));
 }
 

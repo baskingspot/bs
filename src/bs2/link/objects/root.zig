@@ -139,17 +139,27 @@ const Resolver = struct {
         }
         // Append in reader order without inserting atoms between text spans:
         // assembler-resolved calls can cross their boundaries in either direction.
+        const first = r.atoms.items.len;
         while (try reader.next()) |f| {
-            try r.define(f.name, .code, input.bytes.ptr);
+            if (!f.private) try r.define(f.name, .code, input.bytes.ptr);
             var relaxed: ?[]u8 = null;
             var calls = f.calls;
             const refs = try r.out.alloc(atom.Rel32, calls.entries.len);
-            for (refs, f.calls.entries) |*ref, rel| {
+            var count: usize = 0;
+            for (f.calls.entries) |rel| {
                 const call = calls.next().?;
-                if (call.relax_mov) {
-                    if (relaxed == null) relaxed = try r.out.dupe(u8, f.code);
-                    relaxed.?[call.offset - 2] = 0x8d; // lea instead of loading a GOT slot
+                const sym = reader.symbols[rel.info.sym];
+                const local = call.section == null and sym.info.bind == .LOCAL;
+                if ((local or call.relax_mov) and relaxed == null) relaxed = try r.out.dupe(u8, f.code);
+                if (local) {
+                    // Same-section distances survive linking. Never look up a helper by name.
+                    const delta = @as(i128, sym.value) - rel.offset - 4;
+                    std.mem.writeInt(i32, relaxed.?[call.offset..][0..4], @intCast(delta), .little);
+                    continue;
                 }
+                if (call.relax_mov) relaxed.?[call.offset - 2] = 0x8d; // lea instead of loading a GOT slot
+                const ref = &refs[count];
+                count += 1;
                 ref.* = .{
                     .kind = if (call.section == null) .call else .data,
                     .target = call.target,
@@ -162,7 +172,7 @@ const Resolver = struct {
                     const index = try r.sectionIndex(&reader, &sections, section);
                     ref.target = r.data.items[index].name;
                     ref.target_offset = @intCast(call.target_offset);
-                } else if (reader.symbols[rel.info.sym].shndx == std.elf.SHN_UNDEF) {
+                } else if (sym.shndx == std.elf.SHN_UNDEF) {
                     try r.pending.append(r.gpa, .{
                         .target = &ref.target,
                         .offset = &ref.target_offset,
@@ -172,9 +182,9 @@ const Resolver = struct {
                 }
             }
             try r.atoms.append(r.out, .{
-                .name = f.name,
+                .name = if (f.private) try r.out.print(":text:{d}", .{r.atoms.items.len}) else f.name,
                 .code = relaxed orelse f.code,
-                .calls = refs,
+                .calls = refs[0..count],
                 .file = Io.Dir.path.basename(input.name),
                 .line = 1,
             });
@@ -190,7 +200,7 @@ const Resolver = struct {
                 if (try reader.helperPointer(rel)) |helper| {
                     ref.* = .{
                         .offset = rel.offset,
-                        .target = std.mem.sliceTo(reader.strings[helper.owner.name..], 0),
+                        .target = if (helper.owner.info.bind == .LOCAL) r.atoms.items[first].name else std.mem.sliceTo(reader.strings[helper.owner.name..], 0),
                         .target_offset = helper.offset,
                     };
                 } else if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC) {
@@ -243,7 +253,9 @@ const Resolver = struct {
             };
             var reader = try elf_object.Reader.init(member.bytes);
             const input: Input = .{ .name = member.name, .bytes = member.bytes };
-            while (try reader.next()) |f| try r.remember(f.name, input);
+            while (try reader.next()) |f| {
+                if (!f.private) try r.remember(f.name, input);
+            }
             for (reader.symbols) |sym| {
                 const d = try reader.dataSymbol(sym) orelse continue;
                 try r.remember(d.name, input);
@@ -298,6 +310,30 @@ fn fixture(first: u8, second: u8, target: u8) [520]u8 {
 
 fn header(comptime name: []const u8) *const [60]u8 {
     return std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ name, "520" });
+}
+
+test "PC32 calls stay within their object on either side of a private helper" {
+    var a = fixture('h', 'a', 'h');
+    a[108] = 2; // local h at 0, called from a at 1
+    a[184] = 2; // PC32
+    a[188] = 1;
+    var b = a;
+    b[75] = 'b';
+    b[112] = 7; // local h after b
+    b[136] = 0;
+    b[176] = 2;
+    @memcpy(b[64..72], "\x90\xe8....\xc3\xc3");
+    const lib = std.elf.ARMAG ++ header("same.o/") ++ b ++ header("same.o/") ++ a;
+    const archives = [_]Input{.{ .name = "lib.a", .bytes = lib }};
+    try testing.expectError(error.MissingSymbol, resolve(testing.allocator, &.{}, &.{}, &archives, "h"));
+    const main: atom.Atom = .{ .name = "m", .file = "m.zig", .line = 1, .code = "\xe8....\xe8....", .calls = &.{ .call("a", 1), .call("b", 6) } };
+    var result = try resolve(testing.allocator, &.{main}, &.{}, &archives, "m");
+    defer result.deinit();
+    try testing.expectEqual(4, result.atoms.len);
+    try testing.expectEqualStrings("\xc3", result.atoms[1].code);
+    try testing.expectEqualStrings("\x90\xe8\xf9\xff\xff\xff\xc3", result.atoms[2].code);
+    try testing.expectEqualStrings("\x90\xe8\x01\x00\x00\x00\xc3\xc3", result.atoms[3].code);
+    for (result.atoms[1..]) |f| try testing.expectEqual(0, f.calls.len);
 }
 
 test "private helpers do not provide archive symbols but their calls pull members" {
@@ -497,19 +533,39 @@ test "section and function pointers keep same-named helpers private to each obje
     var b = a;
     b[587] = 'e';
     const inputs = [_]Input{ .{ .name = "same.o", .bytes = &a }, .{ .name = "same.o", .bytes = &b } };
-    var result = try resolve(testing.allocator, &.{}, &inputs, &.{}, "d");
-    defer result.deinit();
-    try testing.expectEqual(2, result.atoms.len);
-    try testing.expectEqual(2, result.data.len);
-    for (result.data, "de") |d, name| {
-        try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
-            .{ .target = &.{name}, .offset = 0, .target_offset = 6 },
-            .{ .target = &.{name}, .offset = 8, .target_offset = 6 },
-        }), d.pointers);
+    {
+        var result = try resolve(testing.allocator, &.{}, &inputs, &.{}, "d");
+        defer result.deinit();
+        try testing.expectEqual(2, result.atoms.len);
+        try testing.expectEqual(2, result.data.len);
+        for (result.data, "de") |d, name| {
+            try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
+                .{ .target = &.{name}, .offset = 0, .target_offset = 6 },
+                .{ .target = &.{name}, .offset = 8, .target_offset = 6 },
+            }), d.pointers);
+        }
     }
     for ([_]u8{ 5, 7, 8 }) |at| {
         a[656] = at;
         try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&a));
+    }
+
+    // Move the helper before both globals. Its span must still be private
+    // and the two instances must refer to their own copy of the helper.
+    for ([_]*[664]u8{ &a, &b }) |obj| {
+        obj[112] = 0;
+        obj[136] = 4;
+        obj[656] = 0;
+    }
+    var leading = try resolve(testing.allocator, &.{}, &inputs, &.{}, "d");
+    defer leading.deinit();
+    try testing.expectEqual(4, leading.atoms.len);
+    try testing.expect(!std.mem.eql(u8, leading.atoms[0].name, leading.atoms[2].name));
+    for (leading.data, 0..) |d, i| {
+        for (d.pointers) |pointer| {
+            try testing.expectEqualStrings(leading.atoms[2 * i].name, pointer.target);
+            try testing.expectEqual(0, pointer.target_offset);
+        }
     }
 }
 
