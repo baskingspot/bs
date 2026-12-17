@@ -68,6 +68,8 @@ pub const Value = struct {
     kind: union(enum) {
         parameter: u8,
         constant: u32,
+        /// Block indices of the split and each arm's final jump, in branch order.
+        merge: struct { branch: Ref, yes: Ref, no: Ref },
         call: struct { start: Ref, len: u8 },
         binary: struct { op: Op, lhs: Ref, rhs: Ref },
         widen: Ref,
@@ -90,7 +92,11 @@ pub const Branch = struct {
 /// Definitions run from the previous end (or zero) up to but excluding end.
 pub const Block = struct {
     end: Ref,
-    exit: union(enum) { ret: Ref, branch: Branch },
+    exit: union(enum) {
+        ret: Ref,
+        branch: Branch,
+        jump: struct { target: Ref, value: Ref },
+    },
 };
 
 pub const Function = struct {
@@ -104,19 +110,32 @@ pub const Function = struct {
         return if (block == 0) 0 else f.blocks[block - 1].end;
     }
 
+    fn split(f: Function, block: usize) ?Ref {
+        const first = f.start(block);
+        if (first == f.blocks[block].end) return null;
+        const kind = f.values[first].kind;
+        return if (kind == .merge) kind.merge.branch else null;
+    }
+
     fn parent(f: Function, block: usize) !usize {
+        if (f.split(block)) |branch| return branch;
         var i = block;
         while (i > 0) {
             i -= 1;
             switch (f.blocks[i].exit) {
-                .ret => {},
+                .ret, .jump => {},
                 .branch => |b| if (b.yes == block or b.no == block) return i,
             }
         }
         return error.InvalidRef;
     }
 
-    fn widthOf(f: Function, block: usize, end: usize, ref: Ref) !Width {
+    // Consecutive simple diamonds have a dominating split every three blocks.
+    // Keep just the current run so even repeated uses of a distant merge can
+    // find their owner by binary search without a table of dominators.
+    const Chain = struct { first: usize = 0, last: usize = 0 };
+
+    fn widthOf(f: Function, chain: Chain, block: usize, end: usize, ref: Ref) !Width {
         if (ref >= end) return error.InvalidRef;
         // Entry definitions dominate every block. Walking back to entry
         // for every guard on a parameter makes a chain quadratic.
@@ -125,32 +144,67 @@ pub const Function = struct {
         while (ref < f.start(owner)) {
             owner = try f.parent(owner);
             if (ref >= f.blocks[owner].end) return error.InvalidRef;
+            if (owner <= chain.first or owner > chain.last or ref >= f.start(owner)) continue;
+
+            // Only splits can be parents in this run. Locate the definition
+            // and reject either arm between consecutive splits.
+            var lo = chain.first;
+            var hi = owner;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (ref < f.blocks[mid].end) hi = mid else lo = mid + 1;
+            }
+            if ((lo - chain.first) % 3 != 0) return error.InvalidRef;
+            owner = lo;
         }
         return f.values[ref].width;
     }
 
-    /// The binding owner checks call signatures. All coercions are explicit.
+    /// The binding owner checks call signatures. A merge may zero-extend
+    /// incoming values to its declared width. Other coercions are explicit.
     pub fn validate(f: Function) !void {
-        // One incoming edge per non-entry block on average. Checking that
-        // each has a parent then rules out joins without a predecessor table.
+        // Each ordinary block proves one branch edge, each merge two jumps.
+        // Matching the total rules out extra edges without a predecessor table.
         var edges: usize = 0;
+        var merges: usize = 0;
+        var chain: Chain = .{};
         for (f.blocks, 0..) |block, index| {
             if (block.end < f.start(index) or block.end > f.values.len) return error.InvalidRef;
-            if (index != 0) _ = try f.parent(index);
-            try f.validateValues(index);
+            if (f.split(index)) |branch| {
+                if (index != chain.last + 3 or branch != chain.last) chain.first = index;
+                chain.last = index;
+                merges += 1;
+            } else if (index != 0) _ = try f.parent(index);
+            try f.validateValues(index, chain);
             switch (block.exit) {
-                .ret => |ref| if (try f.widthOf(index, block.end, ref) != f.result) return error.WidthMismatch,
+                .ret => |ref| if (try f.widthOf(chain, index, block.end, ref) != f.result) return error.WidthMismatch,
+                .jump => |j| {
+                    if (j.target <= index or j.target >= f.blocks.len) return error.InvalidRef;
+                    edges += 1;
+                },
                 .branch => |b| {
                     if (b.yes <= index or b.no <= index or b.yes >= f.blocks.len or b.no >= f.blocks.len) return error.InvalidRef;
                     edges += 2;
-                    if (try f.widthOf(index, block.end, b.lhs) != try f.widthOf(index, block.end, b.rhs)) return error.WidthMismatch;
+                    if (try f.widthOf(chain, index, block.end, b.lhs) != try f.widthOf(chain, index, block.end, b.rhs)) return error.WidthMismatch;
                 },
             }
         }
-        if (edges + 1 != f.blocks.len or f.start(f.blocks.len) != f.values.len) return error.InvalidRef;
+        if (edges + 1 != f.blocks.len + merges or f.start(f.blocks.len) != f.values.len) return error.InvalidRef;
     }
 
-    fn validateValues(f: Function, index: usize) !void {
+    fn validateArm(f: Function, chain: Chain, first: Ref, last: Ref, join: usize, width: Width) !void {
+        if (last >= join) return error.InvalidRef;
+        const block = f.blocks[last];
+        if (block.exit != .jump or block.exit.jump.target != join) return error.InvalidRef;
+        // Collapse already validated nested diamonds, never an unjoined fork.
+        var arm = last;
+        while (arm > first) arm = f.split(arm) orelse return error.InvalidRef;
+        if (arm != first) return error.InvalidRef;
+        const from = try f.widthOf(chain, last, block.end, block.exit.jump.value);
+        if (!from.integer().canCoerceTo(width.integer())) return error.WidthMismatch;
+    }
+
+    fn validateValues(f: Function, index: usize, chain: Chain) !void {
         var parameters: u8 = 0;
         for (f.start(index)..f.blocks[index].end) |i| {
             const v = f.values[i];
@@ -160,21 +214,28 @@ pub const Function = struct {
                     parameters += 1;
                 },
                 .constant => |n| if (!v.width.integer().fits(n)) return error.OutOfRange,
+                .merge => |m| {
+                    if (i != f.start(index) or m.branch >= index or m.yes == m.no) return error.InvalidRef;
+                    const exit = f.blocks[m.branch].exit;
+                    if (exit != .branch) return error.InvalidRef;
+                    try f.validateArm(chain, exit.branch.yes, m.yes, index, v.width);
+                    try f.validateArm(chain, exit.branch.no, m.no, index, v.width);
+                },
                 .call => |call| {
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
-                    for (f.arguments[call.start..][0..call.len]) |ref| _ = try f.widthOf(index, i, ref);
+                    for (f.arguments[call.start..][0..call.len]) |ref| _ = try f.widthOf(chain, index, i, ref);
                 },
                 .binary => |b| {
-                    const lhs = try f.widthOf(index, i, b.lhs);
-                    const rhs = try f.widthOf(index, i, b.rhs);
+                    const lhs = try f.widthOf(chain, index, i, b.lhs);
+                    const rhs = try f.widthOf(chain, index, i, b.rhs);
                     if (lhs != v.width or rhs != v.width) return error.WidthMismatch;
                 },
                 .widen => |ref| {
-                    const from = try f.widthOf(index, i, ref);
+                    const from = try f.widthOf(chain, index, i, ref);
                     if (@backingInt(from) >= @backingInt(v.width)) return error.InvalidWiden;
                 },
                 .narrow => |n| {
-                    const from = try f.widthOf(index, i, n.operand);
+                    const from = try f.widthOf(chain, index, i, n.operand);
                     if (@backingInt(from) <= @backingInt(v.width)) return error.InvalidNarrow;
                 },
             }
@@ -193,6 +254,7 @@ pub const Function = struct {
         if (parameters.len > count) return error.ExtraParameter;
         var remaining = calls;
         var index: Ref = 0;
+        var incoming: u32 = undefined;
         while (true) {
             const block = f.blocks[index];
             for (f.start(index)..block.end) |i| {
@@ -200,6 +262,7 @@ pub const Function = struct {
                 const value: u32 = switch (v.kind) {
                     .parameter => |slot| parameters[slot],
                     .constant => |n| n,
+                    .merge => incoming,
                     .call => |call| blk: {
                         if (remaining.len == 0 or remaining[0].arguments.len != call.len) return error.CallMismatch;
                         for (f.arguments[call.start..][0..call.len], remaining[0].arguments) |ref, expected| {
@@ -226,6 +289,10 @@ pub const Function = struct {
                     return scratch[ref];
                 },
                 .branch => |b| index = if (std.math.compare(scratch[b.lhs], b.op, scratch[b.rhs])) b.yes else b.no,
+                .jump => |j| {
+                    incoming = scratch[j.value];
+                    index = j.target;
+                },
             }
         }
     }
@@ -236,6 +303,120 @@ const limits = [_]u32{ 255, 65535, 4294967295 };
 
 fn returns(end: Ref, ref: Ref) Block {
     return .{ .end = end, .exit = .{ .ret = ref } };
+}
+
+fn jumps(end: Ref, target: Ref, value: Ref) Block {
+    return .{ .end = end, .exit = .{ .jump = .{ .target = target, .value = value } } };
+}
+
+test "long diamond chains can reuse distant joins but not their arm values" {
+    const count = 4096;
+    var blocks: [3 * count + 1]Block = undefined;
+    var values: [2 * count + 1]Value = undefined;
+    values[0] = .{ .width = .byte, .kind = .{ .constant = 0 } };
+    for (0..count) |i| {
+        const split: Ref = @intCast(3 * i);
+        const current: Ref = @intCast(2 * i);
+        const earlier: Ref = @intCast(2 * (i / 2));
+        blocks[split] = .{ .end = current + 1, .exit = .{ .branch = .{ .lhs = current, .op = .eq, .rhs = earlier, .yes = split + 1, .no = split + 2 } } };
+        values[current + 1] = .{ .width = .byte, .kind = .{ .constant = 1 } };
+        blocks[split + 1] = jumps(current + 2, split + 3, current + 1);
+        blocks[split + 2] = jumps(current + 2, split + 3, earlier);
+        values[current + 2] = .{ .width = .byte, .kind = .{ .merge = .{ .branch = split, .yes = split + 1, .no = split + 2 } } };
+    }
+    const last = blocks.len - 1;
+    blocks[last] = returns(values.len, 2);
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &blocks, .result = .byte };
+    try f.validate();
+    for ([_]Ref{ 1, 3, count - 1, 2 * count - 3, 2 * count - 1 }) |bad| {
+        blocks[last].exit.ret = bad;
+        try testing.expectError(error.InvalidRef, f.validate());
+    }
+}
+
+test "nested merges carry only the chosen value and skip calls and traps" {
+    var values = [_]Value{
+        .{ .width = .byte, .kind = .{ .parameter = 0 } },
+        .{ .width = .byte, .kind = .{ .constant = 10 } },
+        .{ .width = .byte, .kind = .{ .constant = 1 } },
+        .{ .width = .byte, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        .{ .width = .byte, .kind = .{ .binary = .{ .op = .div, .lhs = 1, .rhs = 0 } } },
+        .{ .width = .byte, .kind = .{ .merge = .{ .branch = 1, .yes = 3, .no = 4 } } },
+        .{ .width = .byte, .kind = .{ .binary = .{ .op = .add, .lhs = 5, .rhs = 2 } } },
+        .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 5, .no = 2 } } },
+        .{ .width = .word, .kind = .{ .widen = 7 } },
+    };
+    var blocks = [_]Block{
+        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .op = .lt, .rhs = 1, .yes = 1, .no = 2 } } },
+        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 0, .op = .eq, .rhs = 2, .yes = 3, .no = 4 } } },
+        jumps(3, 6, 0),
+        jumps(4, 5, 3),
+        jumps(5, 5, 4),
+        jumps(7, 6, 6),
+        returns(9, 8),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{0}, .blocks = &blocks, .result = .word };
+    var scratch: [values.len]u32 = @splat(999);
+    try testing.expectEqual(200, try f.execute(&.{200}, &.{}, &scratch));
+    try testing.expectEqualSlices(u32, &.{ 999, 999, 999, 999, 999 }, scratch[2..7]);
+    try testing.expectEqual(42, try f.execute(&.{1}, &.{.{ .arguments = &.{1}, .result = 41 }}, &scratch));
+    try testing.expectEqual(6, try f.execute(&.{2}, &.{}, &scratch));
+    try testing.expectError(error.DivisionByZero, f.execute(&.{0}, &.{}, &scratch));
+
+    // Neither the outer nor the inner join can see an arm-local definition.
+    for (2..7) |ref| {
+        values[8].kind.widen = @intCast(ref);
+        try testing.expectError(error.InvalidRef, f.validate());
+    }
+    values[8].kind.widen = 7;
+    blocks[5].exit.jump.value = 4;
+    try testing.expectError(error.InvalidRef, f.validate());
+    blocks[5].exit.jump.value = 6;
+    blocks[4].exit.jump.value = 3;
+    try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "a join requires one leading merge and two matching forward jumps in split order" {
+    const constant: Value = .{ .width = .byte, .kind = .{ .constant = 9 } };
+    const merge: Value = .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 2, .no = 1 } } };
+    var values = [_]Value{ constant, .{ .width = .word, .kind = .{ .constant = 9 } }, merge, constant };
+    var blocks = [_]Block{
+        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .op = .eq, .rhs = 0, .yes = 2, .no = 1 } } },
+        jumps(2, 3, 0),
+        jumps(2, 3, 0),
+        returns(4, 2),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &blocks, .result = .byte };
+    try f.validate();
+    for (1..3) |arm| {
+        const saved = blocks[arm];
+        blocks[arm].exit.jump.value = 1;
+        try testing.expectError(error.WidthMismatch, f.validate());
+        for ([_]Block{ returns(2, 0), jumps(2, 3, 2), jumps(2, 1, 0), jumps(2, 2, 0), jumps(2, 4, 0) }) |bad| {
+            blocks[arm] = bad;
+            try testing.expectError(error.InvalidRef, f.validate());
+        }
+        blocks[arm] = saved;
+    }
+    for ([_]Ref{ 1, 2, 3, 0xffffffff }) |bad| {
+        values[2].kind.merge.branch = bad;
+        try testing.expectError(error.InvalidRef, f.validate());
+    }
+    values[2] = merge;
+    for ([_]Ref{ 0, 1, 3, 0xffffffff }) |bad| {
+        values[2].kind.merge.yes = bad;
+        try testing.expectError(error.InvalidRef, f.validate());
+    }
+    values[2].kind.merge.no = 2;
+    values[2].kind.merge.yes = 1;
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[2] = merge;
+    values[3] = merge;
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[2] = constant;
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[3] = constant;
+    try testing.expectError(error.InvalidRef, f.validate());
 }
 
 test "a branch can return prefix values but cannot read the opposite arm" {

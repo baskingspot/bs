@@ -45,6 +45,7 @@ const Frame = struct {
             for (f.values[start..block.end], start..) |v, i| {
                 switch (v.kind) {
                     .constant, .parameter => continue,
+                    .merge => {}, // Both predecessors supply EAX.
                     .call => |args| {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.calls += 1;
@@ -69,6 +70,7 @@ const Frame = struct {
             start = block.end;
             switch (block.exit) {
                 .ret => |ref| try f.use(ref, false),
+                .jump => |j| try f.use(j.value, false),
                 .branch => |b| {
                     try f.use(b.lhs, false);
                     try f.reserve(b.rhs);
@@ -89,7 +91,7 @@ const Emitter = struct {
         e.bytes.items.len += try x86.encode(e.bytes.unusedCapacitySlice(), inst);
     }
 
-    fn branch(e: *Emitter, b: ir.Branch, next: usize, incoming: []usize) !void {
+    fn branch(e: *Emitter, b: ir.Branch, next: usize, patches: []usize) !void {
         try e.load(b.lhs);
         try e.put(.{ .load_ecx_rbp = e.frame.slots[b.rhs] });
         try e.put(switch (e.frame.values[b.lhs].width) {
@@ -107,17 +109,19 @@ const Emitter = struct {
             .lte => if (invert) .above else .below_equal,
         };
         try e.put(.{ .jcc_rel32 = .{ .condition = condition, .displacement = 0 } });
-        incoming[if (invert) b.no else b.yes] = e.bytes.items.len;
+        patches[if (invert) b.no else b.yes] = e.bytes.items.len;
         const other = if (invert) b.yes else b.no;
-        if (other == next) {
-            incoming[other] = 0;
-        } else {
-            try e.put(.{ .jmp_rel32 = 0 });
-            incoming[other] = e.bytes.items.len;
-        }
+        patches[other] = try e.jump(other, next);
+    }
+
+    fn jump(e: *Emitter, target: ir.Ref, next: usize) !usize {
+        if (target == next) return 0;
+        try e.put(.{ .jmp_rel32 = 0 });
+        return e.bytes.items.len;
     }
 
     fn bind(e: *Emitter, after: usize) !void {
+        if (after == 0) return;
         const distance = std.math.cast(i32, e.bytes.items.len - after) orelse return error.FunctionTooLarge;
         std.mem.writeInt(i32, e.bytes.items[after - 4 ..][0..4], distance, .little);
     }
@@ -232,16 +236,21 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     }
 
     var calls: usize = 0;
-    // Each non-entry block has one earlier predecessor. It records the
-    // end of the jump to patch, or zero for fallthrough.
-    const incoming: []usize = if (input.blocks.len == 1) &.{} else try arena.alloc(usize, input.blocks.len);
+    // Branches record the jump end at the destination, zero for fallthrough.
+    // Once bound, reuse that slot for the block's outgoing jump to a merge.
+    const patches: []usize = if (input.blocks.len == 1) &.{} else try arena.alloc(usize, input.blocks.len);
     var start: usize = 0;
     for (input.blocks, 0..) |block, index| {
-        if (index != 0 and incoming[index] != 0) try e.bind(incoming[index]);
+        if (start < block.end and input.values[start].kind == .merge) {
+            const m = input.values[start].kind.merge;
+            try e.bind(patches[m.yes]);
+            try e.bind(patches[m.no]);
+        } else if (index != 0) try e.bind(patches[index]);
         for (input.values[start..block.end], start..) |v, i| {
             const slot = e.frame.slots[i];
             switch (v.kind) {
                 .parameter, .constant => continue,
+                .merge => {},
                 .call => |args| {
                     for (input.arguments[args.start..][0..args.len], 0..) |ref, arg| {
                         const reg: u8 = @intCast(arg);
@@ -273,7 +282,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         }
         start = block.end;
         switch (block.exit) {
-            .branch => |b| try e.branch(b, index + 1, incoming),
+            .branch => |b| try e.branch(b, index + 1, patches),
+            .jump => |j| {
+                try e.load(j.value);
+                const from = input.values[j.value].width;
+                const to = input.values[input.blocks[j.target - 1].end].width;
+                if (from != to) try e.put(if (from == .byte) .movzx_eax_al else .movzx_eax_ax);
+                patches[index] = try e.jump(j.target, index + 1);
+            },
             .ret => |ref| {
                 try e.load(ref);
                 if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });

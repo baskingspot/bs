@@ -4,7 +4,9 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 `zig build bs2` installs `zig-out/bin/bs2`. On x86_64 Linux, try `bs2 run app.zig` or `bs2 build-exe app.zig` with `export fn main() u8 { return 42; }`. The entry returns the process status directly. This slice has no std startup yet.
 
-Unsigned comparisons support nested `return if` expressions and early returns. Both runtime arms demand callees, but only the selected arm runs. For example, `fn count(x: u8) u8 { if (x == 0) return 0; return count(x - 1) + 1; }` stops before the subtraction would underflow. Each block ends in a return or two forward edges. Each non-entry block has one predecessor. The IR validator rejects reads from sibling arms. Joins and loops need a more general graph.
+Unsigned comparisons support nested `if` expressions and early returns. Both runtime arms demand callees, but only the selected arm runs. For example, `fn count(x: u8) u8 { if (x == 0) return 0; return count(x - 1) + 1; }` stops before the subtraction would underflow.
+
+An `if` used as a local initializer or call argument rejoins the two arms. Each arm jumps with one value, zero-extending it to the common width if needed. The merge names the split and the two actual predecessors, so nested expressions can finish in their own join blocks. Only definitions visible at the split and the merged value are available to the continuation. The validator checks this without allocating. All edges still point forward; loops need back edges and an execution budget.
 
 The interpreter checks a nested classifier on all 256 byte inputs in memory. Native checks covered all six comparisons around the high bit of each supported width. A stress test with 8,192 guards reading the same local took 1.18 s because validation traced every read back to the entry block. Entry definitions are visible everywhere. Checking those directly cut the same Debug run to 159 ms. Other ancestor reads still walk the predecessor chain.
 

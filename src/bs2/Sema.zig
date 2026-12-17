@@ -97,7 +97,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             const cond = try p.conditional(block);
             if (cond.no.len != 1 or try p.result(cond.no) != .void_value or cond.yes.len == 0) return unsupported;
             const last = cond.yes[cond.yes.len - 1];
-            const edge = try s.branch(cond.condition);
+            const edge = try s.branch(cond.condition, 0);
             if (edge == .known and !edge.known) continue;
             if (width) |w| {
                 if (p.tag(last) != .ret_node) return unsupported;
@@ -178,7 +178,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: ir.Width, depth: u32) anyerror!vo
     if (ref.toIndex()) |i| {
         if (p.tag(i) == .block and !s.locals.contains(ref)) {
             const cond = try p.conditional(i);
-            switch (try s.branch(cond.condition)) {
+            switch (try s.branch(cond.condition, depth)) {
                 .known => |yes| return s.returnExpr(try p.result(if (yes) cond.yes else cond.no), result, depth + 1),
                 .runtime => |index| {
                     try s.returnExpr(try p.result(cond.yes), result, depth + 1);
@@ -196,7 +196,7 @@ fn beginElse(s: *Sema, index: ir.Ref) !void {
 }
 
 // Seal the current block. The false edge follows the entire true subtree.
-fn branch(s: *Sema, condition: Inst.Ref) !union(enum) { known: bool, runtime: ir.Ref } {
+fn branch(s: *Sema, condition: Inst.Ref, depth: u32) !union(enum) { known: bool, runtime: ir.Ref } {
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
@@ -210,8 +210,8 @@ fn branch(s: *Sema, condition: Inst.Ref) !union(enum) { known: bool, runtime: ir
         else => return error.UnsupportedCondition,
     };
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
-    const lhs = try s.expression(bin.lhs, 1, null);
-    const rhs = try s.expression(bin.rhs, 1, null);
+    const lhs = try s.expression(bin.lhs, depth + 1, null);
+    const rhs = try s.expression(bin.rhs, depth + 1, null);
     const width = s.commonWidth(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
     const left = try s.coerce(lhs, width);
     const right = try s.coerce(rhs, width);
@@ -230,15 +230,17 @@ fn add(s: *Sema, value: ir.Value) !ir.Ref {
     return ref;
 }
 
+fn constant(s: *Sema, n: u64, to: ir.Width) !ir.Value {
+    if (!to.integer().fits(n)) {
+        s.reason = .{ .out_of_range = .{ .value = n, .bits = @backingInt(to) } };
+        return error.OutOfRange;
+    }
+    return .{ .width = to, .kind = .{ .constant = @intCast(n) } };
+}
+
 fn coerce(s: *Sema, operand: Operand, to: ir.Width) !ir.Ref {
     switch (operand) {
-        .literal => |n| {
-            if (!to.integer().fits(n)) {
-                s.reason = .{ .out_of_range = .{ .value = n, .bits = @backingInt(to) } };
-                return error.OutOfRange;
-            }
-            return s.add(.{ .width = to, .kind = .{ .constant = @intCast(n) } });
-        },
+        .literal => |n| return s.add(try s.constant(n, to)),
         .value => |ref| {
             const from = s.values.items[ref].width;
             if (from == to) return ref;
@@ -282,6 +284,21 @@ fn intCast(s: *Sema, input: Operand, to: ir.Width, checked: bool) !ir.Ref {
     if (s.knownInt(input)) |n| return s.coerce(.{ .literal = if (checked) n else n & to.mask() }, to);
     if (s.values.items[input.value].width.integer().canCoerceTo(to.integer())) return s.coerce(input, to);
     return s.add(.{ .width = to, .kind = .{ .narrow = .{ .operand = input.value, .checked = checked } } });
+}
+
+fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {
+    const index = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
+    const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
+    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .jump = .{ .value = value, .target = undefined } } });
+    return index;
+}
+
+fn castWidth(s: *const Sema, ref: Inst.Ref, arg_width: ?ir.Width) !ir.Width {
+    if (ref.toIndex()) |dest| switch (s.file.program.tag(dest)) {
+        .call, .field_call => return arg_width orelse error.UnsupportedExpression,
+        else => return error.UnsupportedExpression,
+    };
+    return Program.width(ref);
 }
 
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerror!Operand {
@@ -387,22 +404,35 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_width: ?ir.Width) anyerro
         },
         .int_cast, .truncate => {
             const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
-            const to = if (cast.lhs.toIndex()) |dest| switch (p.tag(dest)) {
-                .call, .field_call => arg_width orelse return error.UnsupportedExpression,
-                else => return error.UnsupportedExpression,
-            } else try Program.width(cast.lhs);
+            const to = try s.castWidth(cast.lhs, arg_width);
             const value = try s.expression(cast.rhs, depth + 1, null);
             return .{ .value = try s.intCast(value, to, p.tag(i) == .int_cast) };
         },
         .as_node => {
             const cast = p.zir.extraData(Inst.As, d.pl_node.payload_index).data;
             const value = try s.expression(cast.operand, depth + 1, null);
-            return .{ .value = try s.coerce(value, try Program.width(cast.dest_type)) };
+            return .{ .value = try s.coerce(value, try s.castWidth(cast.dest_type, arg_width)) };
         },
         .block => {
             const cond = try p.conditional(i);
-            const body = if (try p.condition(s.arena, cond.condition, &s.reads)) cond.yes else cond.no;
-            return s.expression(try p.result(body), depth + 1, arg_width);
+            const split = switch (try s.branch(cond.condition, depth)) {
+                .known => |yes| return s.expression(try p.result(if (yes) cond.yes else cond.no), depth + 1, arg_width),
+                .runtime => |index| index,
+            };
+            const left = try s.expression(try p.result(cond.yes), depth + 1, arg_width);
+            // An untyped true arm gets its width from the false arm. Reserve
+            // its definition here so it stays inside the correct block.
+            const first = if (left == .value) left.value else try s.add(undefined);
+            const yes = try s.endArm(first);
+            try s.beginElse(split);
+            const right = try s.expression(try p.result(cond.no), depth + 1, arg_width);
+            const width = s.commonWidth(left, right) orelse return error.UnsupportedExpression;
+            if (left == .literal) s.values.items[first] = try s.constant(left.literal, width);
+            const no = try s.endArm(if (right == .value) right.value else try s.coerce(right, width));
+            const join = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
+            s.blocks.items[yes].exit.jump.target = join;
+            s.blocks.items[no].exit.jump.target = join;
+            return .{ .value = try s.add(.{ .width = width, .kind = .{ .merge = .{ .branch = split, .yes = yes, .no = no } } }) };
         },
         else => return error.UnsupportedExpression,
     }

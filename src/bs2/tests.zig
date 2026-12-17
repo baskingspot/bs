@@ -628,6 +628,58 @@ test "test selection changes the roots even with unchanged files" {
     try testing.expectEqual(0, s.committed.?.units.count());
 }
 
+test "either incoming arm can widen a wrapped product at a join" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn mixed(x: u8, y: u16) u16 {
+        \\    const a = if (x == 100) x *% 3 else y;
+        \\    const b = if (x == 100) y else x *% 3;
+        \\    return a + b;
+        \\}
+        \\export fn start() u8 {
+        \\    if (mixed(100, 1000) != 1044) return 1;
+        \\    if (mixed(101, 1000) != 1047) return 2;
+        \\    return 42;
+        \\}
+    , "start");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+}
+
+test "joined locals keep the selected value across calls and skip untaken traps" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\export fn choose(x: u8) u8 {
+        \\    const a: u8 = if (x == 0) 7 else if (x < 10) 100 / x else x - 10;
+        \\    const b = inc(if (x < 10) 2 else 4);
+        \\    return a +% b;
+        \\}
+        \\export fn answer() u8 { return choose(0) + choose(5) + choose(14); }
+    , "answer");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var scratch: [32]u32 = undefined;
+    for (0..256) |i| {
+        const x: u8 = @intCast(i);
+        const expected: u8 = switch (x) {
+            0 => 10,
+            1...9 => 100 / x + 3,
+            else => x - 5,
+        };
+        const arg: u32 = if (x < 10) 2 else 4;
+        try testing.expectEqual(expected, try job.input.execute(&.{x}, &.{.{ .arguments = &.{arg}, .result = arg + 1 }}, &scratch));
+    }
+    try testing.expect(try s.accept(try job.run()));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+}
+
 test "early returns and nested arms preserve shared values across the full byte range" {
     var s = Session.init(gpa);
     defer s.deinit();
