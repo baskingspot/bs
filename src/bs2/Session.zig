@@ -699,6 +699,7 @@ test {
     _ = @import("min_max_tests.zig");
     _ = @import("namespace_import_tests.zig");
     _ = @import("numeric_tests.zig");
+    _ = @import("scalar_arithmetic_tests.zig");
     _ = @import("scalar_import_tests.zig");
     _ = @import("revision_tests.zig");
     _ = @import("shift_tests.zig");

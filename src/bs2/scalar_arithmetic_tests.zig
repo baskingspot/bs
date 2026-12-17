@@ -1,0 +1,69 @@
+const std = @import("std");
+const testing = std.testing;
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+test "root arithmetic replays both imports and recovers the last committed reader" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\pub const score = @import("left.zig").base * 3 + @import("right.zig").offset;
+        \\export fn main() u8 { return score; }
+    ;
+    const steps = [_]struct { base: [:0]const u8, offset: u8, failure: ?anyerror = null, reused: usize = 0 }{
+        .{ .base = "7", .offset = 5 },
+        .{ .base = "7", .offset = 9 },
+        .{ .base = "9", .offset = 3, .reused = 1 },
+        .{ .base = "86", .offset = 3, .failure = error.Overflow },
+        .{ .base = "1 / 0", .offset = 3, .failure = error.DivisionByZero },
+        .{ .base = "true + 1", .offset = 3, .failure = error.TypeMismatch },
+        .{ .base = "@import(\"root.zig\").score - 1", .offset = 3, .failure = error.ExpressionTooDeep },
+        .{ .base = "9", .offset = 3, .reused = 1 },
+        .{ .base = "10", .offset = 3 },
+    };
+    for (steps) |step| {
+        var left: [96]u8 = undefined;
+        var right: [64]u8 = undefined;
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "left.zig", .bytes = try std.mem.printSentinel(&left, "pub const base: u8 = {s};", .{step.base}, 0) },
+            .{ .path = "right.zig", .bytes = try std.mem.printSentinel(&right, "pub const offset = {d};", .{step.offset}, 0) },
+        };
+        var fresh = Session.init(s.gpa);
+        defer fresh.deinit();
+        if (step.failure) |err| {
+            try testing.expectError(err, s.beginFiles(&files, "main"));
+            try testing.expectError(err, fresh.beginFiles(&files, "main"));
+            try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+            continue;
+        }
+        const image = try s.compileFiles(&files, "main");
+        defer s.gpa.free(image);
+        try testing.expectEqual(step.reused, s.committed.?.reused);
+        try fresh.beginFiles(&files, "main");
+        const base = try std.fmt.parseInt(u8, step.base, 10);
+        try tests.checkScalarRevision(&fresh, image, base * 3 + step.offset, null);
+    }
+}
+
+test "root arithmetic preserves the operand width before the final coercion" {
+    const source =
+        \\const start: u8 = 250;
+        \\const delta: i8 = -7;
+        \\const wrapped = start +% (2 * 5);
+        \\const clipped = start +| 10;
+        \\const result: u8 = (wrapped ^ (clipped & 15)) + (start % 7);
+        \\const adjustment: u8 = 10 + delta / 3;
+        \\export fn main() u8 { return result + adjustment; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(source, "main");
+    defer s.gpa.free(image);
+    var fresh = Session.init(s.gpa);
+    defer fresh.deinit();
+    try fresh.begin(source, "main");
+    // 250 + 10 wraps to 4 or saturates at 255. 250 leaves 5 mod 7.
+    try tests.checkScalarRevision(&fresh, image, (4 ^ 15) + 5 + 8, null);
+}

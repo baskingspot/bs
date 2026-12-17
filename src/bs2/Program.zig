@@ -710,6 +710,7 @@ pub fn scalarInit(p: *const Program, decl: Decl) !struct { ty: ?Scalar, operand:
     // A literal result alone does not prove the initializer is pure.
     for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .mod_rem => {},
         .size_of, .align_of, .bit_size_of, .offset_of, .str, .array_type, .int_type => {},
         else => return error.UnsupportedExpression,
     };

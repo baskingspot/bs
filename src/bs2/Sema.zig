@@ -769,10 +769,16 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     return false;
 }
 
-fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, reached: *std.ArrayList(usize), depth: u32, expr: ?Ast.Node.Index) anyerror!ScalarValue {
+const ScalarWalk = struct {
+    reached: std.ArrayList(usize) = .empty,
+    // Depth alone doesn't bound repeated expansion of `next = prev + prev`.
+    remaining: usize = 4096,
+};
+
+fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, walk: *ScalarWalk, depth: u32, expr: ?Ast.Node.Index) anyerror!ScalarValue {
     if (depth >= 64) return error.ExpressionTooDeep;
     var origin: Files.Origin = .empty;
-    const bound = s.files.bind(.scalar, s.arena, file, path, reached, &origin) catch |err| switch (err) {
+    const bound = s.files.bind(.scalar, s.arena, file, path, &walk.reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.MissingMember, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
     };
@@ -784,23 +790,7 @@ fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, reached: *
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
     };
     const init_value = try p.scalarInit(bound.decl);
-    const ref = init_value.operand;
-    const value: ScalarValue = if (ref == .bool_true or ref == .bool_false) .{ .boolean = ref == .bool_true } else blk: {
-        if (Program.Scalar.fromRef(ref)) |_| break :blk .{ .type_value = ref } else |_| {}
-        if (ref.toIndex()) |i| switch (p.tag(i)) {
-            .size_of, .align_of, .bit_size_of, .offset_of => {
-                const query = try p.layoutQuery(i);
-                break :blk .{ .integer = .{ .number = query.value, .ty = null } };
-            },
-            .decl_val, .field_ptr_load => {
-                var fields: [names.max_fields][]const u8 = undefined;
-                const next = try names.read(&p.zir, ref, null, &fields);
-                break :blk try s.resolveScalar(bound.file, next, reached, depth + 1, node);
-            },
-            else => {},
-        };
-        break :blk .{ .integer = .{ .number = try p.integer(ref), .ty = null } };
-    };
+    const value = try s.scalarExpr(bound.file, init_value.operand, walk, depth, bound.decl.src_node);
     const ty = init_value.ty;
     if (value == .type_value) return if (ty == null and !init_value.negated) value else error.TypeMismatch;
     if (value == .boolean) {
@@ -819,10 +809,50 @@ fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, reached: *
     return .{ .integer = .{ .number = value.integer.number, .ty = ty.?.integer } };
 }
 
+fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!ScalarValue {
+    if (depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
+    walk.remaining -= 1;
+    const p = &file.program;
+    if (ref == .bool_true or ref == .bool_false) return .{ .boolean = ref == .bool_true };
+    if (Program.Scalar.fromRef(ref)) |_| return .{ .type_value = ref } else |_| {}
+    if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .size_of, .align_of, .bit_size_of, .offset_of => {
+            const query = try p.layoutQuery(i);
+            return .{ .integer = .{ .number = query.value, .ty = null } };
+        },
+        .decl_val, .field_ptr_load => {
+            var fields: [names.max_fields][]const u8 = undefined;
+            const next = try names.read(&p.zir, ref, null, &fields);
+            const node = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(baseline) else null;
+            return s.resolveScalar(file, next, walk, depth + 1, node);
+        },
+        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .mod_rem => |tag| {
+            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
+            const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
+            if (lhs != .integer or rhs != .integer) return error.TypeMismatch;
+            // The ordinary folder needs typed IR operands. Only the resulting
+            // number and type escape into the observation, never scratch IR.
+            const mark = s.values.items.len;
+            defer s.values.shrinkRetainingCapacity(mark);
+            const result = try s.arithmetic(tag, try s.scalarOperand(lhs), try s.scalarOperand(rhs));
+            return .{ .integer = .{ .number = s.knownInt(result).?, .ty = if (result == .value) result.value.ty else null } };
+        },
+        else => {},
+    };
+    return .{ .integer = .{ .number = try p.integer(ref), .ty = null } };
+}
+
+fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
+    const n = value.integer;
+    const ty = n.ty orelse return .{ .literal = n.number };
+    return Operand.typed(ty, try s.add(try s.constant(n.number, ty)));
+}
+
 fn observe(s: *Sema, target: names.Path, order: u32, expr: ?Ast.Node.Index) !Observation {
-    var reached: std.ArrayList(usize) = .empty;
-    const value = try s.resolveScalar(s.file, target, &reached, 0, expr);
-    return .{ .read = .{ .target = target, .value = value, .order = order }, .reached = reached.items };
+    var walk: ScalarWalk = .{};
+    const value = try s.resolveScalar(s.file, target, &walk, 0, expr);
+    return .{ .read = .{ .target = target, .value = value, .order = order }, .reached = walk.reached.items };
 }
 
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
@@ -846,7 +876,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     return switch (observed.read.value) {
         .type_value => |ty| .{ .type_value = ty },
         .boolean => |b| .{ .boolean = try s.coerce(.{ .literal = @intFromBool(b) }, byte) },
-        .integer => |n| .{ .integer = if (n.ty) |ty| Operand.typed(ty, try s.coerce(.{ .literal = n.number }, ty)) else .{ .literal = n.number } },
+        .integer => .{ .integer = try s.scalarOperand(observed.read.value) },
     };
 }
 
@@ -2407,56 +2437,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1, null);
             const rhs = try s.expression(bin.rhs, depth + 1, null);
-            const peer = try commonType(lhs, rhs);
-            const unsigned = peer != null and peer.?.signedness() == .unsigned;
-            const op: ir.Op = switch (p.tag(i)) {
-                .add => .add,
-                .sub => .sub,
-                .mul => .mul,
-                .addwrap => .add_wrap,
-                .subwrap => .sub_wrap,
-                .mulwrap => .mul_wrap,
-                .add_sat => .add_sat,
-                .sub_sat => .sub_sat,
-                .mul_sat => .mul_sat,
-                .bit_and => .bit_and,
-                .bit_or => .bit_or,
-                .xor => .xor,
-                .div_floor => if (unsigned) .div else .div_floor_signed,
-                .div, .div_trunc => if (unsigned) .div else .div_trunc_signed,
-                .mod => if (unsigned) .mod else .mod_signed,
-                .mod_rem, .rem => if (unsigned) .mod else .rem_signed,
-                else => unreachable,
-            };
-            if ((op == .div or op == .mod or op.signedDivision()) and s.knownInt(rhs) == 0) {
-                s.reason = .division_by_zero;
-                return error.DivisionByZero;
-            }
-            // Zig 0.17.1 truncates signed comptime `/`. For `%` with a
-            // negative operand it additionally requires an exact division.
-            if (!unsigned and (p.tag(i) == .div or p.tag(i) == .mod_rem)) {
-                const a = s.knownInt(lhs) orelse return error.UnsupportedSignedDivision;
-                const b = s.knownInt(rhs) orelse return error.UnsupportedSignedDivision;
-                if (p.tag(i) == .mod_rem and (a < 0 or b < 0) and b != -1 and @rem(a, b) != 0) return error.UnsupportedSignedDivision;
-            }
-            const ty = peer orelse {
-                // Two comptime integers have no width at which to wrap or saturate.
-                const n = switch (op) {
-                    .add, .add_wrap, .add_sat => try std.math.add(i128, lhs.literal, rhs.literal),
-                    .sub, .sub_wrap, .sub_sat => try std.math.sub(i128, lhs.literal, rhs.literal),
-                    .mul, .mul_wrap, .mul_sat => try std.math.mul(i128, lhs.literal, rhs.literal),
-                    .div, .div_trunc_signed => try std.math.divTrunc(i128, lhs.literal, rhs.literal),
-                    .div_floor_signed => try std.math.divFloor(i128, lhs.literal, rhs.literal),
-                    .mod, .rem_signed => if (rhs.literal == -1) 0 else @rem(lhs.literal, rhs.literal),
-                    .mod_signed => if (rhs.literal == -1) 0 else @mod(lhs.literal, rhs.literal),
-                    .add_signed, .sub_signed, .mul_signed, .add_sat_signed, .sub_sat_signed, .mul_sat_signed => unreachable,
-                    .bit_and => lhs.literal & rhs.literal,
-                    .bit_or => lhs.literal | rhs.literal,
-                    .xor => lhs.literal ^ rhs.literal,
-                };
-                return .{ .literal = n };
-            };
-            return s.binary(op, ty, lhs, rhs);
+            return s.arithmetic(p.tag(i), lhs, rhs);
         },
         .int_cast, .truncate, .bitcast => |tag| {
             const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
@@ -2489,6 +2470,59 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         },
         else => return error.UnsupportedExpression,
     }
+}
+
+fn arithmetic(s: *Sema, tag: Inst.Tag, lhs: Operand, rhs: Operand) !Operand {
+    const peer = try commonType(lhs, rhs);
+    const unsigned = peer != null and peer.?.signedness() == .unsigned;
+    const op: ir.Op = switch (tag) {
+        .add => .add,
+        .sub => .sub,
+        .mul => .mul,
+        .addwrap => .add_wrap,
+        .subwrap => .sub_wrap,
+        .mulwrap => .mul_wrap,
+        .add_sat => .add_sat,
+        .sub_sat => .sub_sat,
+        .mul_sat => .mul_sat,
+        .bit_and => .bit_and,
+        .bit_or => .bit_or,
+        .xor => .xor,
+        .div_floor => if (unsigned) .div else .div_floor_signed,
+        .div, .div_trunc => if (unsigned) .div else .div_trunc_signed,
+        .mod => if (unsigned) .mod else .mod_signed,
+        .mod_rem, .rem => if (unsigned) .mod else .rem_signed,
+        else => unreachable,
+    };
+    if ((op == .div or op == .mod or op.signedDivision()) and s.knownInt(rhs) == 0) {
+        s.reason = .division_by_zero;
+        return error.DivisionByZero;
+    }
+    // Zig 0.17.1 truncates signed comptime `/`. For `%` with a
+    // negative operand it additionally requires an exact division.
+    if (!unsigned and (tag == .div or tag == .mod_rem)) {
+        const a = s.knownInt(lhs) orelse return error.UnsupportedSignedDivision;
+        const b = s.knownInt(rhs) orelse return error.UnsupportedSignedDivision;
+        if (tag == .mod_rem and (a < 0 or b < 0) and b != -1 and @rem(a, b) != 0) return error.UnsupportedSignedDivision;
+    }
+    const ty = peer orelse {
+        // Two comptime integers have no width at which to wrap or saturate.
+        const n = switch (op) {
+            .add, .add_wrap, .add_sat => try std.math.add(i128, lhs.literal, rhs.literal),
+            .sub, .sub_wrap, .sub_sat => try std.math.sub(i128, lhs.literal, rhs.literal),
+            .mul, .mul_wrap, .mul_sat => try std.math.mul(i128, lhs.literal, rhs.literal),
+            .div, .div_trunc_signed => try std.math.divTrunc(i128, lhs.literal, rhs.literal),
+            .div_floor_signed => try std.math.divFloor(i128, lhs.literal, rhs.literal),
+            .mod, .rem_signed => if (rhs.literal == -1) 0 else @rem(lhs.literal, rhs.literal),
+            .mod_signed => if (rhs.literal == -1) 0 else @mod(lhs.literal, rhs.literal),
+            .add_signed, .sub_signed, .mul_signed, .add_sat_signed, .sub_sat_signed, .mul_sat_signed => unreachable,
+            .bit_and => lhs.literal & rhs.literal,
+            .bit_or => lhs.literal | rhs.literal,
+            .xor => lhs.literal ^ rhs.literal,
+        };
+        return .{ .literal = n };
+    };
+    return s.binary(op, ty, lhs, rhs);
 }
 
 fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
