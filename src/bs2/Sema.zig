@@ -349,18 +349,26 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
     // AstGen reuses the initializer reference for an alias. Its calls
     // already ran when the original binding was lowered.
     if (s.locals.contains(ref)) return;
+    try s.locals.put(s.arena, ref, try s.infer(ref, 0, null));
+}
+
+// Calls and root reads reveal their type as we lower them. Keep the
+// result rather than probing one type and replaying effects for another.
+fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    if (s.locals.get(ref)) |local| return local;
     const p = &s.file.program;
     const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
-        .decl_val => return s.locals.put(s.arena, ref, try s.rootLocal(i)),
-        .call, .field_call => return s.locals.put(s.arena, ref, try s.lowerCall(i, 0)),
-        .elem_ptr_load, .slice_start, .slice_end => return s.locals.put(s.arena, ref, try s.lowerSubscript(i, 0)),
-        .struct_init, .array_init, .struct_init_empty => return s.locals.put(s.arena, ref, try s.aggregateInit(i, 0)),
+        .decl_val => return s.rootLocal(i),
+        .call, .field_call => return s.lowerCall(i, depth),
+        .elem_ptr_load, .slice_start, .slice_end => return s.lowerSubscript(i, depth),
+        .struct_init, .array_init, .struct_init_empty => return s.aggregateInit(i, depth),
+        .block => return s.conditionalValue(i, depth, arg_type),
         .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => true,
         .as_node => p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type == .bool_type,
         else => false,
     } else ref == .bool_true or ref == .bool_false;
-    const local: Local = if (boolean) .{ .boolean = try s.boolValue(ref, 0) } else .{ .integer = try s.expression(ref, 0, null) };
-    try s.locals.put(s.arena, ref, local);
+    return if (boolean) .{ .boolean = try s.boolValue(ref, depth) } else .{ .integer = try s.expression(ref, depth, arg_type) };
 }
 
 fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
@@ -725,8 +733,8 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (s.locals.get(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
-        .call, .field_call, .elem_ptr_load => {
-            const local = if (s.file.program.tag(i) == .elem_ptr_load) try s.lowerSubscript(i, depth) else try s.lowerCall(i, depth);
+        .call, .field_call, .elem_ptr_load, .block => {
+            const local = try s.infer(condition, depth, null);
             return if (local == .boolean) local.boolean else error.UnsupportedCondition;
         },
         else => {},
@@ -758,7 +766,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             return .{ .known = s.values.items[local.boolean].kind.constant != 0 };
         },
-        .call, .field_call, .elem_ptr_load => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
+        .call, .field_call, .elem_ptr_load, .block => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             if (cast.dest_type != .bool_type) return error.UnsupportedCondition;
@@ -809,8 +817,13 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
         else => return error.UnsupportedCondition,
     };
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
-    const lhs = try s.expression(bin.lhs, depth + 1, null);
-    const rhs = try s.expression(bin.rhs, depth + 1, null);
+    const left = try s.infer(bin.lhs, depth + 1, null);
+    const right = try s.infer(bin.rhs, depth + 1, null);
+    if (left == .boolean and right == .boolean and (op == .eq or op == .neq))
+        return s.compare(op, left.boolean, right.boolean, byte);
+    if (left != .integer or right != .integer) return error.TypeMismatch;
+    const lhs = left.integer;
+    const rhs = right.integer;
     const ty = try commonType(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
     return s.compare(op, try s.coerce(lhs, ty), try s.coerce(rhs, ty), ty);
 }
@@ -1271,26 +1284,40 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             return Operand.typed(to, try s.coerce(value, to));
         },
         .block => {
-            const cond = try p.conditional(i);
-            const split = switch (try s.branch(cond.condition, depth)) {
-                .known => |yes| return s.expression(try p.result(if (yes) cond.yes else cond.no), depth + 1, arg_type),
-                .runtime => |index| index,
-            };
-            const left = try s.expression(try p.result(cond.yes), depth + 1, arg_type);
-            // An untyped true arm gets its width from the false arm. Reserve
-            // its definition here so it stays inside the correct block.
-            const first = if (left == .value) left.value.ref else try s.add(undefined);
-            const yes = try s.endArm(first);
-            try s.beginElse(split);
-            const right = try s.expression(try p.result(cond.no), depth + 1, arg_type);
-            const ty = try commonType(left, right) orelse return error.UnsupportedExpression;
-            if (left == .literal) s.values.items[first] = try s.constant(left.literal, ty);
-            const no = try s.endArm(if (right == .value) right.value.ref else try s.coerce(right, ty));
-            for ([_]Operand{ left, right }, [_]ir.Ref{ yes, no }) |arm, block| {
-                if (arm == .value and arm.value.ty != ty and arm.value.ty.signedness() == .signed) s.blocks.items[block].exit.jump.sign_extend = true;
-            }
-            return Operand.typed(ty, try s.merge(split, yes, no, Program.storageWidth(ty)));
+            const local = try s.conditionalValue(i, depth, arg_type);
+            return if (local == .integer) local.integer else error.TypeMismatch;
         },
         else => return error.UnsupportedExpression,
     }
+}
+
+fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int) anyerror!Local {
+    const p = &s.file.program;
+    const cond = try p.conditional(i);
+    const split = switch (try s.branch(cond.condition, depth)) {
+        .known => |yes| return s.infer(try p.result(if (yes) cond.yes else cond.no), depth + 1, arg_type),
+        .runtime => |index| index,
+    };
+    const arm_value = try s.infer(try p.result(cond.yes), depth + 1, arg_type);
+    if (arm_value == .boolean) {
+        const yes = try s.endArm(arm_value.boolean);
+        try s.beginElse(split);
+        const no = try s.endArm(try s.boolValue(try p.result(cond.no), depth + 1));
+        return .{ .boolean = try s.merge(split, yes, no, .byte) };
+    }
+    if (arm_value != .integer) return error.UnsupportedExpression;
+    const left = arm_value.integer;
+    // An untyped true arm gets its width from the false arm. Reserve
+    // its definition here so it stays inside the correct block.
+    const first = if (left == .value) left.value.ref else try s.add(undefined);
+    const yes = try s.endArm(first);
+    try s.beginElse(split);
+    const right = try s.expression(try p.result(cond.no), depth + 1, arg_type);
+    const ty = try commonType(left, right) orelse return error.UnsupportedExpression;
+    if (left == .literal) s.values.items[first] = try s.constant(left.literal, ty);
+    const no = try s.endArm(if (right == .value) right.value.ref else try s.coerce(right, ty));
+    for ([_]Operand{ left, right }, [_]ir.Ref{ yes, no }) |arm, block| {
+        if (arm == .value and arm.value.ty != ty and arm.value.ty.signedness() == .signed) s.blocks.items[block].exit.jump.sign_extend = true;
+    }
+    return .{ .integer = Operand.typed(ty, try s.merge(split, yes, no, Program.storageWidth(ty))) };
 }
