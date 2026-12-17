@@ -2,6 +2,7 @@
 //! shared by the committed revision and its one in-flight successor.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const Diagnostic = @import("diagnostic").Diagnostic;
@@ -35,7 +36,7 @@ pub const File = struct {
     symbols: []const []const u8,
 
     pub fn declaration(file: *const File, index: usize) Decl {
-        return .{ .file = file, .decl = file.program.decls.values()[index], .symbol = file.symbols[index] };
+        return .init(file, file.program.decls.values()[index], file.symbols[index]);
     }
 
     fn sameImports(file: *const File, modules: *const import_path.Modules) bool {
@@ -94,11 +95,15 @@ pub const Decl = struct {
     file: *const File,
     decl: Program.Decl,
     symbol: []const u8,
-    enclosing: ?[]const u8 = null,
-    instance: []const Program.Argument = &.{},
+    enclosing: ?[]const u8,
+    instance: []const Program.Argument,
+
+    pub fn init(file: *const File, decl: Program.Decl, symbol: []const u8) Decl {
+        return .{ .file = file, .decl = decl, .symbol = symbol, .enclosing = null, .instance = &.{} };
+    }
 
     pub fn instantiate(d: *Decl, arena: Allocator, args: []const Program.Argument) !void {
-        var name: std.Io.Writer.Allocating = .init(arena);
+        var name: Io.Writer.Allocating = .init(arena);
         try name.writer.print(":generic:{d}:{s}", .{ d.symbol.len, d.symbol });
         for (args) |arg| switch (arg) {
             .fixed => try name.writer.writeByte('f'),
@@ -120,9 +125,10 @@ pub const Decl = struct {
 /// The failing segment belongs to the call or an alias initializer. Count
 /// fields to its right in that expression, before any alias expansion.
 pub const Origin = struct {
-    alias: ?Alias = null,
-    trailing: usize = 0,
+    alias: ?Alias,
+    trailing: usize,
 
+    pub const empty: Origin = .{ .alias = null, .trailing = 0 };
     const Alias = struct { file: *const File, index: usize };
 
     fn path(alias: ?Alias, fields: []Origin) Origin {

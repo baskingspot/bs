@@ -439,12 +439,16 @@ fn resolveType(ty: generic.Type, args: []const Argument, sig: *const Signature) 
 pub const Signature = struct {
     // Each cached call retains its signature. Separate the pointer column
     // so a scalar or slice tag doesn't cost a word of padding per slot.
-    records: [ir.max_arguments]?*const Record = undefined,
-    scalars: [ir.max_arguments]Scalar = undefined,
-    slices: [ir.max_arguments]bool = undefined,
+    records: [ir.max_arguments]?*const Record,
+    scalars: [ir.max_arguments]Scalar,
+    slices: [ir.max_arguments]bool,
     count: u8,
     result: Result,
-    instance: []const Argument = &.{},
+    instance: []const Argument,
+
+    pub fn init(count: usize, result_type: Result, instance: []const Argument) Signature {
+        return .{ .records = undefined, .scalars = undefined, .slices = undefined, .count = @intCast(count), .result = result_type, .instance = instance };
+    }
 
     // Resolve from left to right, both while emitting arguments and when
     // replaying their saved type choices against a new declaration.
@@ -523,7 +527,7 @@ pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !stru
         var buf: [ir.max_arguments]generic.Parameter = undefined;
         const spec = try p.genericSignature(decl, &buf) orelse return error.UnsupportedSignature;
         if (params.len != instance.len) return error.UnsupportedSignature;
-        var sig: Signature = .{ .count = @intCast(params.len), .result = undefined, .instance = instance };
+        var sig: Signature = .init(params.len, undefined, instance);
         for (spec.params, instance, 0..) |param, arg, index| {
             try sig.specialize(param, index);
             // A changed parameter type requires coercing the original expression again.
@@ -546,7 +550,7 @@ pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !stru
         .u0_type => if (decl.linkage == .normal) .{ .scalar = .{ .integer = zero_bit } } else return error.UnsupportedSignature,
         else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
     };
-    var sig: Signature = .{ .count = @intCast(info.total_params_len), .result = result_type };
+    var sig: Signature = .init(info.total_params_len, result_type, &.{});
     if (external and sig.result.scalar != .integer) return error.UnsupportedSignature;
     var slots = info.total_params_len;
     for (params, 0..) |param, index| {

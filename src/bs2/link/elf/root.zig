@@ -67,7 +67,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     const Location = struct { start: i32, size: u32 };
     var offsets: std.StringHashMapUnmanaged(Location) = .empty;
     defer offsets.deinit(gpa);
-    var dwarf: Dwarf = .{};
+    var dwarf: Dwarf = .empty;
     defer dwarf.deinit(gpa);
     var entry_file: ?[]const u8 = null;
     var end: usize = first;
@@ -309,8 +309,8 @@ test "forward and backward calls use the end of each displacement" {
     const atoms = [_]Atom{
         .{ .name = "before", .file = "a.zig", .line = 1, .code = "\x90\xc3", .calls = &.{} },
         .{ .name = "main", .file = "a.zig", .line = 2, .code = caller, .calls = &.{
-            .{ .target = "after", .offset = 1, .kind = .call },
-            .{ .target = "before", .offset = 6, .kind = .call },
+            .call("after", 1),
+            .call("before", 6),
         } },
         .{ .name = "after", .file = "b.zig", .line = 3, .code = "\xc3", .calls = &.{} },
     };
@@ -349,7 +349,7 @@ test "generated calls reach the named function in shuffled ELF layouts" {
                 };
                 try w.splatByteAll(0x90, random.int(u3));
                 try w.writeByte(0xe8);
-                edge.* = .{ .offset = w.end, .target = labels[target], .kind = .call };
+                edge.* = .call(labels[target], w.end);
                 try w.splatByteAll(0xcc, 4);
             }
             try w.writeByte(0xc3);
@@ -401,37 +401,37 @@ const load_atom: Atom = .{
     .file = "a.zig",
     .line = 1,
     .code = "\x8a\x05\xcc\xcc\xcc\xcc\xc3", // mov data(%rip), %al; ret
-    .calls = &.{.{ .target = "answer", .offset = 2, .kind = .data }},
+    .calls = &.{.data("answer", 2, 0, 0)},
 };
 
 test "code and data share one namespace but have distinct uses" {
     const a = testing.allocator;
-    const d: Data = .{ .name = "answer", .bytes = "x", .alignment = 1 };
+    const d: Data = .rodata("answer", "x", 1);
     try testing.expectError(error.MissingSymbol, link(a, &.{load_atom}, "main"));
     try testing.expectError(error.WrongSymbolKind, linkWithData(a, &.{load_atom}, &.{d}, "answer"));
     try testing.expectError(error.DuplicateSymbol, linkWithData(a, &.{load_atom}, &.{ d, d }, "main"));
     for ([_][]const u8{ "_start", "main" }) |name| {
-        try testing.expectError(error.DuplicateSymbol, linkWithData(a, &.{load_atom}, &.{.{ .name = name, .bytes = "x", .alignment = 1 }}, "main"));
+        try testing.expectError(error.DuplicateSymbol, linkWithData(a, &.{load_atom}, &.{.rodata(name, "x", 1)}, "main"));
     }
     for ([_]usize{ 0, 3, 12 }) |alignment| {
-        try testing.expectError(error.InvalidAtom, linkWithData(a, &.{load_atom}, &.{.{ .name = "answer", .bytes = "x", .alignment = alignment }}, "main"));
+        try testing.expectError(error.InvalidAtom, linkWithData(a, &.{load_atom}, &.{.rodata("answer", "x", alignment)}, "main"));
     }
     var bad = load_atom;
-    bad.calls = &.{.{ .target = "answer", .offset = 2, .kind = .call }};
+    bad.calls = &.{.call("answer", 2)};
     try testing.expectError(error.WrongSymbolKind, linkWithData(a, &.{bad}, &.{d}, "main"));
-    bad.calls = &.{.{ .target = "main", .offset = 2, .kind = .data }};
+    bad.calls = &.{.data("main", 2, 0, 0)};
     try testing.expectError(error.WrongSymbolKind, link(a, &.{bad}, "main"));
-    bad.calls = &.{.{ .target = "answer", .offset = 2, .kind = .data, .target_offset = 1 }};
-    try testing.expectError(error.InvalidCall, linkWithData(a, &.{bad}, &.{ d, .{ .name = "next", .bytes = "y", .alignment = 1 } }, "main"));
+    bad.calls = &.{.data("answer", 2, 1, 0)};
+    try testing.expectError(error.InvalidCall, linkWithData(a, &.{bad}, &.{ d, .rodata("next", "y", 1) }, "main"));
 }
 
 test "decoded RIP target matches the aligned object and read-only mapping" {
     for ([_]usize{ 1, 2, 16, 4096, 8192 }) |alignment| {
         var load = load_atom;
-        load.calls = &.{.{ .target = "answer", .offset = 2, .kind = .data, .target_offset = 1 }};
+        load.calls = &.{.data("answer", 2, 1, 0)};
         const image = try linkWithData(testing.allocator, &.{load}, &.{
-            .{ .name = "pad", .bytes = "abc", .alignment = 1 },
-            .{ .name = "answer", .bytes = "\xad\x01", .alignment = alignment },
+            .rodata("pad", "abc", 1),
+            .rodata("answer", "\xad\x01", alignment),
         }, "main");
         defer testing.allocator.free(image);
         const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
@@ -480,11 +480,11 @@ test "decoded RIP target matches the aligned object and read-only mapping" {
 test "interleaved input groups by permission; only memory pays for BSS alignment and size" {
     const a = testing.allocator;
     const image = try linkWithData(a, &.{load_atom}, &.{
-        .{ .name = "answer", .kind = .bss, .bss_size = 5, .alignment = 8192 },
-        .{ .name = "x", .kind = .data, .bytes = "abc", .alignment = 1 },
-        .{ .name = "constant", .bytes = "z", .alignment = 1 },
-        .{ .name = "large", .kind = .bss, .bss_size = 1 << 24, .alignment = 16 },
-        .{ .name = "y", .kind = .data, .bytes = "de", .alignment = 8 },
+        .bss("answer", 5, 8192),
+        .initialized("x", .data, "abc", 1, &.{}),
+        .rodata("constant", "z", 1),
+        .bss("large", 1 << 24, 16),
+        .initialized("y", .data, "de", 8, &.{}),
     }, "main");
     defer a.free(image);
     try testing.expect(image.len < 12288);
@@ -520,7 +520,7 @@ test "interleaved input groups by permission; only memory pays for BSS alignment
     const disp = std.mem.readInt(i32, image[pc + 2 ..][0..4], .little);
     try testing.expectEqual(0x404000, @as(i64, @intCast(0x400000 + pc + 6)) + disp);
     try testing.expectError(error.ImageTooLarge, linkWithData(a, &.{load_atom}, &.{
-        .{ .name = "answer", .kind = .bss, .bss_size = std.math.maxInt(usize), .alignment = 1 },
+        .bss("answer", std.math.maxInt(usize), 1),
     }, "main"));
 }
 
@@ -528,15 +528,15 @@ test "absolute slots use final virtual addresses across RX, R, RW and zero fill"
     const gpa = testing.allocator;
     const slots = "!................";
     const image = try linkWithData(gpa, &.{load_atom}, &.{
-        .{ .name = "zero", .kind = .bss, .alignment = 32, .bss_size = 8 },
-        .{ .name = "table", .kind = .data, .alignment = 8, .bytes = slots, .pointers = &.{
-            .{ .offset = 1, .target = "main" },
+        .bss("zero", 8, 32),
+        .initialized("table", .data, slots, 8, &.{
+            .{ .offset = 1, .target = "main", .target_offset = 0 },
             .{ .offset = 9, .target = "answer", .target_offset = 12 },
-        } },
-        .{ .name = "answer", .alignment = 1, .bytes = slots, .pointers = &.{
-            .{ .offset = 0, .target = "table" },
+        }),
+        .initialized("answer", .rodata, slots, 1, &.{
+            .{ .offset = 0, .target = "table", .target_offset = 0 },
             .{ .offset = 8, .target = "zero", .target_offset = 7 },
-        } },
+        }),
     }, "main");
     defer gpa.free(image);
     // Four program headers follow the ELF header, then the 15-byte startup.
@@ -553,8 +553,8 @@ test "Linux zeroes and permits stores in BSS with and without initialized data" 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const data = [_]Data{
-        .{ .name = "answer", .kind = .bss, .bss_size = 8193, .alignment = 1 },
-        .{ .name = "prefix", .kind = .data, .bytes = "abc", .alignment = 1 },
+        .bss("answer", 8193, 1),
+        .initialized("prefix", .data, "abc", 1, &.{}),
     };
     for (1..3) |count| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -564,9 +564,9 @@ test "Linux zeroes and permits stores in BSS with and without initialized data" 
         // Read the first byte, store 42 at the far end, add it back.
         f.code = "\x8a\x05....\xc6\x05....\x2a\x02\x05....\xc3";
         f.calls = &.{
-            .{ .kind = .data, .target = "answer", .offset = 2 },
-            .{ .kind = .data, .target = "answer", .offset = 8, .target_offset = 8192, .trailing = 1 },
-            .{ .kind = .data, .target = "answer", .offset = 15, .target_offset = 8192 },
+            .data("answer", 2, 0, 0),
+            .data("answer", 8, 8192, 1),
+            .data("answer", 15, 8192, 0),
         };
         const image = try linkWithData(a, &.{f}, data[0..count], "main");
         try testing.expect(image.len < 8192);
@@ -590,9 +590,9 @@ test "Linux loads through a function call and a RIP-relative byte read" {
             .file = "a.zig",
             .line = 2,
             .code = "\xe8\x00\x00\x00\x00\x02\x05\x00\x00\x00\x00\xc3", // call main; add delta(%rip), %al; ret
-            .calls = &.{ .{ .target = "main", .offset = 1, .kind = .call }, .{ .target = "delta", .offset = 7, .kind = .data } },
+            .calls = &.{ .call("main", 1), .data("delta", 7, 0, 0) },
         },
-    }, &.{ .{ .name = "delta", .bytes = "\x07", .alignment = 1 }, .{ .name = "answer", .bytes = "\xad", .alignment = 64 } }, "caller");
+    }, &.{ .rodata("delta", "\x07", 1), .rodata("answer", "\xad", 64) }, "caller");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
     const result = try std.process.run(a, testing.io, .{ .argv = &.{"./app"}, .cwd = .{ .dir = tmp.dir } });
     try testing.expectEqual(std.process.Child.Term{ .exited = 180 }, result.term);

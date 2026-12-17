@@ -33,7 +33,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
             },
         }
     }
-    return .{ .name = symbol, .bytes = bytes, .alignment = layout.alignment };
+    return .rodata(symbol, bytes, layout.alignment);
 }
 
 fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !void {

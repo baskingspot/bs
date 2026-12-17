@@ -38,7 +38,11 @@ pub const Diagnostic = struct {
     file: []const u8,
     location: Location,
     reason: Reason,
-    span: struct { start: u32, main: u32, end: u32 } = .{ .start = 0, .main = 0, .end = 0 },
+    span: struct { start: u32, main: u32, end: u32 },
+
+    pub fn at(file: []const u8, location: Location, reason: Reason) Diagnostic {
+        return .{ .file = file, .location = location, .reason = reason, .span = .{ .start = 0, .main = 0, .end = 0 } };
+    }
 
     /// Use Zig string escapes, also escaping the field separator. A failed
     /// write may leave a prefix in the caller's writer. No allocation or flush.
@@ -100,7 +104,7 @@ test "reasons preserve unsigned values, widths and one-based byte locations" {
         .{ .{ .lowering = "unused local variable" }, "unused local variable" },
     };
     for (cases) |case| {
-        const d: Diagnostic = .{ .file = "src/a.zig", .location = .{ .line = 2, .column = 23 }, .reason = case[0] };
+        const d: Diagnostic = .at("src/a.zig", .{ .line = 2, .column = 23 }, case[0]);
         var buf: [128]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
         try d.write(&w);
@@ -109,11 +113,7 @@ test "reasons preserve unsigned values, widths and one-based byte locations" {
 }
 
 test "escaped path stays in one field and every short writer fails" {
-    const d: Diagnostic = .{
-        .file = "é:\\n\n\r\t\x1b\xff:",
-        .location = .{ .line = 1, .column = 7 },
-        .reason = .{ .syntax = "syntax error" },
-    };
+    const d: Diagnostic = .at("é:\\n\n\r\t\x1b\xff:", .{ .line = 1, .column = 7 }, .{ .syntax = "syntax error" });
     const expected = "é\\x3a\\\\n\\n\\r\\t\\x1b\\xff\\x3a:1:7: error: syntax error\n";
     var buf: [expected.len]u8 = undefined;
     for (0..buf.len) |len| {

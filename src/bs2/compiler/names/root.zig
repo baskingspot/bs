@@ -2,6 +2,7 @@
 //! whether a declaration names a namespace or a runtime value.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const frontend = @import("frontend");
@@ -10,10 +11,14 @@ const Inst = Zir.Inst;
 
 pub const Path = struct {
     start: union(enum) { decl: []const u8, import: []const u8 },
-    fields: []const []const u8 = &.{},
+    fields: []const []const u8,
+
+    pub fn decl(name: []const u8) Path {
+        return .{ .start = .{ .decl = name }, .fields = &.{} };
+    }
 
     /// Replay needs the original spelling even after the source ZIR is gone.
-    pub fn clone(path: Path, arena: std.mem.Allocator) !Path {
+    pub fn clone(path: Path, arena: Allocator) !Path {
         const fields = try arena.alloc([]const u8, path.fields.len);
         for (fields, path.fields) |*dst, src| dst.* = try arena.dupe(u8, src);
         return .{ .fields = fields, .start = switch (path.start) {

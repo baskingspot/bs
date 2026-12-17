@@ -19,10 +19,15 @@ const Comptime = @This();
 pub const Value = struct { ty: Program.Result, bits: u64 };
 
 gpa: Allocator,
-depth: usize = 0,
-remaining: usize = 1024,
-quota: u32 = 1000,
-branches_left: u32 = 1000,
+depth: usize,
+remaining: usize,
+quota: u32,
+branches_left: u32,
+
+pub fn init(gpa: Allocator) Comptime {
+    const quota = 1000;
+    return .{ .gpa = gpa, .depth = 0, .remaining = 1024, .quota = quota, .branches_left = quota };
+}
 
 pub fn raiseQuota(ctx: *Comptime, requested: u32) void {
     if (requested <= ctx.quota) return;

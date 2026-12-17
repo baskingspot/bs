@@ -55,7 +55,7 @@ fn local(name: []const u8) bool {
 
 const Layout = struct {
     symbols: std.array_hash_map.String(Symbol) = .empty,
-    dwarf: Dwarf = .{},
+    dwarf: Dwarf = .empty,
     sections: [rela_line + 1]Elf.Shdr = @splat(std.mem.zeroes(Elf.Shdr)),
     shnum: u16 = stack + 1,
     size: usize = 0,
@@ -251,16 +251,16 @@ const Layout = struct {
 test "relocations follow local-first symbols and use section-relative offsets" {
     const image = try link(testing.allocator, &.{
         .{ .name = "f", .file = "a", .line = 1, .code = "\xe8....\xe8....\xc3", .calls = &.{
-            .{ .kind = .call, .target = "a:g", .offset = 1 },
-            .{ .kind = .call, .target = "ext", .offset = 6 },
+            .call("a:g", 1),
+            .call("ext", 6),
         } },
         .{ .name = "a:g", .file = "a", .line = 2, .code = "\xe8....\x8b\x05....\xc3", .calls = &.{
-            .{ .kind = .call, .target = "ext", .offset = 1 },
-            .{ .kind = .data, .target = "a:d", .offset = 7, .target_offset = 2 },
+            .call("ext", 1),
+            .data("a:d", 7, 2, 0),
         } },
     }, &.{
-        .{ .name = "first", .bytes = "x", .alignment = 1 },
-        .{ .name = "a:d", .bytes = "abcd", .alignment = 16 },
+        .rodata("first", "x", 1),
+        .rodata("a:d", "abcd", 16),
     });
     defer testing.allocator.free(image);
     const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
@@ -326,7 +326,7 @@ test "DWARF relocates both section offsets and the full text range" {
 }
 
 test "data alone needs no compilation unit or section symbols" {
-    const image = try link(testing.allocator, &.{}, &.{.{ .name = "x", .bytes = "data", .alignment = 8 }});
+    const image = try link(testing.allocator, &.{}, &.{.rodata("x", "data", 8)});
     defer testing.allocator.free(image);
     const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
     const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
@@ -336,7 +336,7 @@ test "data alone needs no compilation unit or section symbols" {
 }
 
 test "only external calls may remain unresolved" {
-    var ref: atom.Rel32 = .{ .kind = .call, .target = "a:g", .offset = 1 };
+    var ref: atom.Rel32 = .call("a:g", 1);
     const a: atom.Atom = .{ .name = "f", .file = "a", .line = 1, .code = "\xe8....", .calls = (&ref)[0..1] };
     const gpa = testing.allocator;
     try testing.expectError(error.MissingSymbol, link(gpa, &.{a}, &.{}));
@@ -347,6 +347,6 @@ test "only external calls may remain unresolved" {
     try testing.expectError(error.MissingSymbol, link(gpa, &.{a}, &.{}));
     ref.target = "f";
     try testing.expectError(error.WrongSymbolKind, link(gpa, &.{a}, &.{}));
-    try testing.expectError(error.DuplicateSymbol, link(gpa, &.{a}, &.{.{ .name = "f", .bytes = "x", .alignment = 1 }}));
-    try testing.expectError(error.ImageTooLarge, link(gpa, &.{}, &.{.{ .name = "d", .bytes = "x", .alignment = 1 << 63 }}));
+    try testing.expectError(error.DuplicateSymbol, link(gpa, &.{a}, &.{.rodata("f", "x", 1)}));
+    try testing.expectError(error.ImageTooLarge, link(gpa, &.{}, &.{.rodata("d", "x", 1 << 63)}));
 }

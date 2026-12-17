@@ -54,8 +54,10 @@ pub const Command = union(enum) {
 pub const Listen = struct { name: []const u8, cache_dir: []const u8 };
 
 pub const Graph = struct {
-    modules: import_path.Modules = .empty,
-    roots: std.ArrayList([]const u8) = .empty,
+    modules: import_path.Modules,
+    roots: std.ArrayList([]const u8),
+
+    pub const empty: Graph = .{ .modules = .empty, .roots = .empty };
 
     fn add(g: *Graph, arena: Allocator, spec: []const u8, deps: import_path.Deps) !void {
         const id, const file = std.mem.cutScalar(u8, spec, '=') orelse return error.InvalidRoot;
@@ -183,7 +185,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var target: ?[]const u8 = null;
     var debug = false;
     var listen = false;
-    var graph: Graph = .{};
+    var graph: Graph = .empty;
     var deps: import_path.Deps = .empty;
     // Maker supplies all five. Only --zig-lib-dir also applies outside listen mode.
     const MakerOption = enum { @"--name", @"--cache-dir", @"--global-cache-dir", @"--build-root", @"--zig-lib-dir" };

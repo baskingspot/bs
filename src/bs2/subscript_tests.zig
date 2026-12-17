@@ -1,4 +1,5 @@
 const std = @import("std");
+const Io = std.Io;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -109,7 +110,7 @@ test "mutable array overwrites match every cell of a seeded trace" {
     const random = rng.random();
     var model = [_]i16{ -7, 301, 53, -4096 };
     var buf: [8192]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
+    var w = Io.Writer.fixed(&buf);
     try w.writeAll("fn trace(i: usize) u8 { var a = [_]i16{-7, 301, 53, -4096}; const view = a[0..];\n");
     for (1..25) |step| {
         const dst = random.int(u2);

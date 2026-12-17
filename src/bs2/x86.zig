@@ -795,7 +795,8 @@ test "Debug Zig calls through a SysV wrapper into Debug Zig with three stack arg
 }
 
 pub fn testWrapper(code: Code, callee: usize) ![]align(std.heap.page_size_min) u8 {
-    try std.testing.expectEqual(1, code.rel32.len);
+    const testing = std.testing;
+    try testing.expectEqual(1, code.rel32.len);
     // The Zig function can be outside rel32 range. Check the caller's RSP
     // before jumping to it without disturbing the argument registers or stack.
     const stub = "\x48\x8d\x44\x24\x08\xa8\x0f" ++ // lea 8(%rsp), %rax; test $15, %al
@@ -851,9 +852,9 @@ test "native scalar copies keep both stack objects and loaded values live across
             },
             .arguments = &.{ 8, 2, 3, 18 },
             .blocks = &.{
-                .{ .end = 11, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 1 } } },
-                .{ .end = 12, .exit = .{ .branch = .{ .op = .lt, .lhs = 11, .rhs = 10, .yes = 2, .no = 3 } } },
-                .{ .end = 19, .exit = .{ .repeat = .{ .target = 1, .start = 3, .len = 1 } } },
+                .{ .end = 11, .exit = .{ .enter = .carry(1, 0, 1) } },
+                .{ .end = 12, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 11, .rhs = 10, .yes = 2, .no = 3 } } },
+                .{ .end = 19, .exit = .{ .repeat = .carry(1, 3, 1) } },
                 .{ .end = 22, .exit = .{ .ret = 21 } },
             },
             .result = .qword,

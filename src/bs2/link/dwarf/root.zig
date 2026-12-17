@@ -1,7 +1,8 @@
 //! DWARF 4 for contiguous text, one row per atom. File names stay borrowed.
 
 const std = @import("std");
-const Writer = std.Io.Writer;
+const Io = std.Io;
+const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -9,10 +10,17 @@ const Atom = @import("atom").Atom;
 const import_path = @import("import_path");
 
 pub const Dwarf = struct {
-    files: Files = .empty,
-    header_size: u32 = line_header.len + 1, // file table terminator
-    info_size: u32 = 0,
-    line_size: u32 = 0,
+    files: Files,
+    header_size: u32,
+    info_size: u32,
+    line_size: u32,
+
+    pub const empty: Dwarf = .{
+        .files = .empty,
+        .header_size = line_header.len + 1, // file table terminator
+        .info_size = 0,
+        .line_size = 0,
+    };
 
     pub fn deinit(d: *Dwarf, gpa: Allocator) void {
         d.files.deinit(gpa);
@@ -115,7 +123,7 @@ test "line rows switch files, move backwards and end at the text boundary" {
         .{ .name = "b", .file = "b.zig", .line = 2, .code = "xy", .calls = &.{} },
         .{ .name = "c", .file = "a.zig", .line = 3, .code = "z", .calls = &.{} },
     };
-    var d: Dwarf = .{};
+    var d: Dwarf = .empty;
     defer d.deinit(testing.allocator);
     for (atoms) |a| try d.addFile(testing.allocator, a.file);
     try d.measure(&atoms, "a.zig");

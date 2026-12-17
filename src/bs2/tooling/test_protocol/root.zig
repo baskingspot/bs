@@ -3,6 +3,7 @@
 //! after a restart. Send started before calling the test, then its result.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 /// Compare a complete little-endian header as one word (tag, body length).
@@ -25,7 +26,7 @@ fn le(n: u32) [4]u8 {
 
 /// The caller owns the complete response. Tests supply only their display
 /// names, in the same order as the startup dispatch table.
-pub fn metadata(gpa: std.mem.Allocator, tests: anytype) ![]u8 {
+pub fn metadata(gpa: Allocator, tests: anytype) ![]u8 {
     const limit = std.math.maxInt(u32);
     if (tests.len > (limit - 9) / 8) return error.ImageTooLarge;
     const fixed = 8 + 8 * tests.len;

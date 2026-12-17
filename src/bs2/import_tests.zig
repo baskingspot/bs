@@ -1,4 +1,5 @@
 const std = @import("std");
+const Io = std.Io;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -38,10 +39,10 @@ test "failed conversions belong to the innermost operand in the current imported
         }
         const d = s.diagnostic orelse return error.ExpectedDiagnostic;
         var buf: [128]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
+        var w = Io.Writer.fixed(&buf);
         try d.write(&w);
         try testing.expectFmt(w.buffered(), "lib.zig:4:{d}: error: {s}\n", .{ case[3], case[4] });
-        w = std.Io.Writer.fixed(&buf);
+        w = Io.Writer.fixed(&buf);
         try d.writeMessage(&w);
         try testing.expectFmt(w.buffered(), "{s}\n", .{case[4]});
         const start = prefix.len + case[3] - 16;
@@ -80,7 +81,7 @@ test "a member initializer owns its range error, the caller owns a rejected call
     try testing.expectEqualStrings("lib.flag()", root.bytes[call.span.start..call.span.end]);
     try testing.expectEqual(call.span.start + "lib.flag".len, call.span.main);
     var buf: [128]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
+    var w = Io.Writer.fixed(&buf);
     try call.write(&w);
     try testing.expectEqualStrings("root.zig:3:45: error: expected type 'bool', found 'i8'\n", w.buffered());
 }
@@ -114,7 +115,7 @@ test "failed scalar edits point to the leaf, typed alias or argument that reject
         try testing.expectEqualStrings(case[4], owner.bytes[d.span.start..d.span.end]);
         try testing.expectEqual(d.span.start + (std.mem.findScalar(u8, case[4], '.') orelse 0), d.span.main);
         var buf: [128]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
+        var w = Io.Writer.fixed(&buf);
         try d.write(&w);
         try testing.expectEqualStrings(case[5], w.buffered());
     }
@@ -213,7 +214,7 @@ test "a redirected alias diagnoses the failing segment after library demand and 
             } else try testing.expectError(case[2], session.supply(case[0]));
             const d = session.diagnostic orelse return error.ExpectedDiagnostic;
             var buf: [128]u8 = undefined;
-            var w = std.Io.Writer.fixed(&buf);
+            var w = Io.Writer.fixed(&buf);
             try d.write(&w);
             try testing.expectEqualStrings(case[3], w.buffered());
             const source = if (std.mem.eql(u8, d.file, "root.zig")) root else case[0];

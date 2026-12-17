@@ -78,32 +78,59 @@ const ImportObservation = struct { read: ImportRead, reached: []const usize };
 arena: Allocator,
 symbols: Allocator,
 caller: Files.Decl,
-instance_params: []const Inst.Index = &.{},
-namespaces: std.ArrayList(namespace.Namespace) = .empty,
+instance_params: []const Inst.Index,
+namespaces: std.ArrayList(namespace.Namespace),
 files: *Files,
 file: *const Files.File,
 values: std.ArrayList(ir.Value),
 arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 bindings: std.ArrayList(Binding),
-scalars: std.ArrayList(Observation) = .empty,
-imports: std.ArrayList(ImportObservation) = .empty,
+scalars: std.ArrayList(Observation),
+imports: std.ArrayList(ImportObservation),
 evaluation: *Comptime,
-evaluations: std.ArrayList(struct { order: u32, reached: []const usize }) = .empty,
-outer: ?*Sema = null,
-error_file: ?*const Files.File = null,
-next_order: u32 = 0,
+evaluations: std.ArrayList(struct { order: u32, reached: []const usize }),
+outer: ?*Sema,
+error_file: ?*const Files.File,
+next_order: u32,
 reads: std.ArrayList(Program.Read),
 locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
 variables: std.AutoHashMapUnmanaged(Inst.Ref, Typed),
 location: Location,
 reason: ?Reason,
-baseline: Ast.Node.Index = undefined,
-diagnostic: ?Diagnostic = null,
-rejected: ?struct { ref: Inst.Ref, value: Local } = null,
+baseline: Ast.Node.Index,
+diagnostic: ?Diagnostic,
+rejected: ?struct { ref: Inst.Ref, value: Local },
 
 pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.Decl, evaluation: *Comptime) Sema {
-    return .{ .arena = arena, .symbols = symbols, .caller = caller, .files = files, .file = caller.file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .variables = .empty, .location = undefined, .reason = null, .evaluation = evaluation };
+    return .{
+        .arena = arena,
+        .symbols = symbols,
+        .caller = caller,
+        .instance_params = &.{},
+        .namespaces = .empty,
+        .files = files,
+        .file = caller.file,
+        .values = .empty,
+        .arguments = .empty,
+        .blocks = .empty,
+        .bindings = .empty,
+        .scalars = .empty,
+        .imports = .empty,
+        .evaluation = evaluation,
+        .evaluations = .empty,
+        .outer = null,
+        .error_file = null,
+        .next_order = 0,
+        .reads = .empty,
+        .locals = .empty,
+        .variables = .empty,
+        .location = undefined,
+        .reason = null,
+        .baseline = undefined,
+        .diagnostic = null,
+        .rejected = null,
+    };
 }
 
 pub fn orderedTargets(s: *const Sema, targets: *std.ArrayList([]const usize)) !void {
@@ -276,6 +303,7 @@ fn localMethod(s: *Sema, ordinal: usize, member: []const u8) !Files.Decl {
         .decl = method.decl,
         .symbol = try s.symbols.print(":local:{d}:{s}:{d}:{s}", .{ parent.len, parent, ordinal, member }),
         .enclosing = s.caller.enclosing orelse p.tree.getNodeSource(s.caller.decl.src_node),
+        .instance = &.{},
     };
 }
 
@@ -292,7 +320,7 @@ fn bindData(s: *Sema, name: []const u8, order: u32) !?Binding {
     return .{
         .decl = s.file.declaration(index),
         .dependency = .{
-            .target = .{ .start = .{ .decl = p.decls.keys()[index] } },
+            .target = names.Path.decl(p.decls.keys()[index]),
             .order = order,
             .kind = if (try p.constantString(decl)) |bytes| .{ .string = bytes } else .{ .data = try p.constantArray(decl) orelse return null },
         },
@@ -343,7 +371,7 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
         // diagnose an invalid binding in source evaluation order.
         const binding = switch (old.kind) {
             .call => |sig| blk: {
-                var origin: Files.Origin = .{};
+                var origin: Files.Origin = .empty;
                 var reached: std.ArrayList(usize) = .empty;
                 var decl = s.resolve(old.target.?, old.local, &reached, &origin) catch |err| switch (err) {
                     error.OutOfMemory => return err,
@@ -632,7 +660,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
 
 fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, reached: *std.ArrayList(usize), depth: u32, expr: ?Ast.Node.Index) anyerror!ScalarValue {
     if (depth >= 64) return error.ExpressionTooDeep;
-    var origin: Files.Origin = .{};
+    var origin: Files.Origin = .empty;
     const bound = s.files.bind(.scalar, s.arena, file, path, reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.MissingMember, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
@@ -709,7 +737,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
 
 fn observeImport(s: *Sema, read: ImportRead) !void {
     var reached: std.ArrayList(usize) = .empty;
-    var origin: Files.Origin = .{};
+    var origin: Files.Origin = .empty;
     try s.files.bind(.namespace, s.arena, s.file, read.target, &reached, &origin);
     try s.imports.append(s.arena, .{ .read = read, .reached = reached.items });
 }
@@ -1064,7 +1092,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const width = s.values.items[current.*].width;
         current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
     }
-    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .{ .target = header, .start = initial, .len = len } } });
+    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .carry(header, initial, len) } });
     const edge = if (each != null) try s.compare(.lt, index, seq.len, usize_type) else if (has_break) guard: {
         const zero = try s.coerce(.{ .literal = 0 }, byte);
         const live = try s.compare(.neq, active, zero, byte);
@@ -1630,18 +1658,18 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
         const member = p.zir.nullTerminatedString(call.data.field_name_start);
         if (namespace.callOwner(&p.zir, call.data.obj_ptr)) |owner| {
             local = try s.localOrdinal(owner);
-            target = .{ .start = .{ .decl = member } };
+            target = .decl(member);
         } else if (try s.localAt(call.data.obj_ptr, depth + 1)) |obj| {
             if (obj != .record) return error.UnsupportedExpression;
             receiver = obj.record;
-            target = .{ .start = .{ .decl = try s.arena.print("{s}:{s}", .{ obj.record.ty.name, member }) } };
+            target = .decl(try s.arena.print("{s}:{s}", .{ obj.record.ty.name, member }));
         } else target = try names.read(&p.zir, call.data.obj_ptr, member, &fields);
         break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
     };
     target.fields = try s.arena.dupe([]const u8, target.fields);
     // The callee's namespace is reached before its arguments, even though
     // their calls precede this one in the relocation table.
-    var origin: Files.Origin = .{};
+    var origin: Files.Origin = .empty;
     var reached: std.ArrayList(usize) = .empty;
     var decl = s.resolve(target, local, &reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| {
@@ -1659,7 +1687,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
     if (spec != null and receiver != null) return error.UnsupportedSignature;
     const instance = try s.symbols.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
     var sig: Program.Signature = if (spec != null)
-        .{ .count = @intCast(instance.len), .result = undefined, .instance = instance }
+        .init(instance.len, undefined, instance)
     else
         (try callee.function(decl.decl, &.{})).signature;
     const skip: u8 = @intFromBool(receiver != null);

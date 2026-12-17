@@ -1,4 +1,6 @@
 const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
 const testing = std.testing;
 
 const relocatable = @import("elf_relocatable");
@@ -23,7 +25,7 @@ const Revision = struct {
 
 test "import revision demand survives cancellation, failed links and replacement objects" {
     var heap = std.heap.SafeAllocator.init(std.heap.smp_allocator, .{ .stack_trace_frames = 0 });
-    defer std.debug.assert(heap.deinit() == 0);
+    defer assert(heap.deinit() == 0);
     const gpa = heap.allocator();
     // Cross both signature directions with delivery before or after link failure.
     for (0..4) |case| {
@@ -50,7 +52,7 @@ test "import revision demand survives cancellation, failed links and replacement
         var late: ?Session.Job = null;
         var committed: ?Revision = null;
         for (edits, 0..) |r, step| {
-            errdefer std.debug.print("seed {x}, step {d}: {any}\n", .{ seed, step, r });
+            errdefer print("seed {x}, step {d}: {any}\n", .{ seed, step, r });
             const path = if (r.right) "b.zig" else "a.zig";
             var root: [192]u8 = undefined;
             var leaf: [64]u8 = undefined;

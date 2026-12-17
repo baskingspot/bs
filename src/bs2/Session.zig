@@ -207,13 +207,13 @@ const Snapshot = struct {
             const p = &file.program;
             const caller: Files.Decl = switch (work) {
                 .function => |f| f,
-                .test_root => |t| .{ .file = file, .decl = p.zir.getDeclaration(t.decl), .symbol = key },
+                .test_root => |t| .init(file, p.zir.getDeclaration(t.decl), key),
             };
             const decl = caller.decl;
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.enclosing orelse p.tree.getNodeSource(decl.src_node);
             const old = if (session.committed) |prev| prev.units.get(key) else null;
-            var evaluation: Comptime = .{ .gpa = session.gpa };
+            var evaluation = Comptime.init(session.gpa);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings, old.?.scalars, old.?.imports);
             var state: Scheduler.State = undefined;
@@ -239,7 +239,7 @@ const Snapshot = struct {
                     if (sema.diagnostic) |d| {
                         try session.saveDiagnostic(d);
                     } else if (sema.reason) |reason| {
-                        try session.saveDiagnostic(.{ .file = (sema.error_file orelse file).path, .location = sema.location, .reason = reason });
+                        try session.saveDiagnostic(.at((sema.error_file orelse file).path, sema.location, reason));
                     }
                     return err;
                 };
@@ -274,6 +274,8 @@ const Snapshot = struct {
                     .target = symbol,
                     .kind = if (binding.dependency.kind == .call) .call else .data,
                     .offset = if (reuse) old.?.relocations[index].offset else undefined,
+                    .trailing = 0,
+                    .target_offset = 0,
                 };
                 switch (binding.dependency.kind) {
                     .call => {
@@ -290,7 +292,7 @@ const Snapshot = struct {
                         const slot = try s.data.getOrPut(a, symbol);
                         if (!slot.found_existing) {
                             const storage = try a.dupeSentinel(u8, bytes, 0);
-                            slot.value_ptr.* = .{ .name = symbol, .bytes = storage[0 .. bytes.len + 1], .alignment = 1 };
+                            slot.value_ptr.* = .rodata(symbol, storage[0 .. bytes.len + 1], 1);
                         }
                         bindings[index].kind = .{ .string = slot.value_ptr.bytes[0..bytes.len] };
                     },

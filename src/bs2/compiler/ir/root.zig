@@ -242,7 +242,7 @@ pub const Call = struct { arguments: []const u64, result: u64 };
 /// Both successors are forward indices in Function.blocks.
 pub const Branch = struct {
     op: std.math.CompareOperator,
-    signed: bool = false,
+    signed: bool,
     lhs: Ref,
     rhs: Ref,
     yes: Ref,
@@ -255,7 +255,11 @@ pub const LoopTransfer = struct {
     start: Ref,
     len: u8,
     /// A break returns through the header without executing a Zig repeat.
-    exits: bool = false,
+    exits: bool,
+
+    pub fn carry(target: Ref, start: Ref, len: u8) LoopTransfer {
+        return .{ .target = target, .start = start, .len = len, .exits = false };
+    }
 };
 
 /// Definitions run from the previous end (or zero) up to but excluding end.
@@ -528,7 +532,7 @@ pub const Function = struct {
         if (scratch.len < f.values.len) return error.NoSpaceLeft;
         try f.checkArity(parameters.len);
         f.clearAllocations(scratch);
-        var frame: Frame = .{ .function = 0 };
+        var frame: Frame = .init(0, f, data);
         var budget: Budget = .{ .blocks = fuel };
         var remaining = calls;
         while (true) {
@@ -664,10 +668,14 @@ pub const Budget = struct {
 
 pub const Frame = struct {
     function: Ref,
-    block: Ref = 0,
-    next: ?Ref = null,
-    body: Function = undefined,
-    data: []const u64 = &.{},
+    block: Ref,
+    next: ?Ref,
+    body: Function,
+    data: []const u64,
+
+    fn init(function: Ref, body: Function, data: []const u64) Frame {
+        return .{ .function = function, .block = 0, .next = null, .body = body, .data = data };
+    }
 };
 
 fn validateBody(body: Function, data: []const u64) !void {
@@ -696,9 +704,9 @@ pub const Machine = struct {
     scratch: []u64,
     budget: Budget,
     mem: *memory.Memory,
-    depth: usize = 0,
-    used: usize = 0,
-    state: enum { running, suspended, stopped } = .running,
+    depth: usize,
+    used: usize,
+    state: enum { running, suspended, stopped },
 
     pub const Event = union(enum) {
         done: u64,
@@ -718,7 +726,16 @@ pub const Machine = struct {
     fn start(id: Ref, body: Function, data: []const u64, parameters: []const u64, frames: []Frame, scratch: []u64, limit: Budget, mem: *memory.Memory) !Machine {
         try body.checkArity(parameters.len);
         if (frames.len == 0) return error.DepthExceeded;
-        var m: Machine = .{ .parameters = parameters, .frames = frames, .scratch = scratch, .budget = limit, .mem = mem };
+        var m: Machine = .{
+            .parameters = parameters,
+            .frames = frames,
+            .scratch = scratch,
+            .budget = limit,
+            .mem = mem,
+            .depth = 0,
+            .used = 0,
+            .state = .running,
+        };
         try m.push(id, body, data);
         return m;
     }
@@ -726,7 +743,7 @@ pub const Machine = struct {
     fn push(m: *Machine, id: Ref, body: Function, data: []const u64) !void {
         if (body.values.len > m.scratch.len - m.used) return error.NoSpaceLeft;
         body.clearAllocations(m.scratch[m.used..]);
-        m.frames[m.depth] = .{ .function = id, .body = body, .data = data };
+        m.frames[m.depth] = Frame.init(id, body, data);
         m.depth += 1;
         m.used += body.values.len;
         m.state = .running;
@@ -779,9 +796,9 @@ pub const Program = struct {
     pub const Definition = struct {
         body: Function,
         /// One binding per static call in definition order, even in skipped arms.
-        calls: []const Target = &.{},
+        calls: []const Target,
         /// Virtual addresses in the Memory supplied to execute, indexed by .data.
-        data: []const u64 = &.{},
+        data: []const u64,
 
         pub fn target(def: Definition, site: Ref) !Ref {
             const index = std.sort.binarySearch(Target, def.calls, site, Target.compare) orelse return error.CallMismatch;
@@ -845,6 +862,14 @@ fn jumps(end: Ref, target: Ref, value: Ref) Block {
     return .{ .end = end, .exit = .{ .jump = .{ .target = target, .value = value } } };
 }
 
+fn branches(end: Ref, lhs: Ref, op: std.math.CompareOperator, rhs: Ref, yes: Ref, no: Ref) Block {
+    return .{ .end = end, .exit = .{ .branch = .{ .signed = false, .lhs = lhs, .op = op, .rhs = rhs, .yes = yes, .no = no } } };
+}
+
+fn definition(body: Function, calls: []const Program.Target) Program.Definition {
+    return .{ .body = body, .calls = calls, .data = &.{} };
+}
+
 test "direct calls match a triangular sum at exact stack and block limits" {
     const sum: Function = .{
         .values = &.{
@@ -857,7 +882,7 @@ test "direct calls match a triangular sum at exact stack and block limits" {
         },
         .arguments = &.{ 3, 4, 0 },
         .blocks = &.{
-            .{ .end = 2, .exit = .{ .branch = .{ .op = .eq, .lhs = 0, .rhs = 1, .yes = 1, .no = 2 } } },
+            branches(2, 0, .eq, 1, 1, 2),
             returns(2, 1),
             returns(6, 5),
         },
@@ -874,8 +899,8 @@ test "direct calls match a triangular sum at exact stack and block limits" {
         .result = .byte,
     };
     const p: Program = .{ .functions = &.{
-        .{ .body = subtract },
-        .{ .body = sum, .calls = &.{ .{ .site = 4, .function = 1 }, .{ .site = 5, .function = 0 } } },
+        definition(subtract, &.{}),
+        definition(sum, &.{ .{ .site = 4, .function = 1 }, .{ .site = 5, .function = 0 } }),
     } };
     var mem = memory.Memory.init(&.{});
     var stack: [256]Frame = undefined;
@@ -916,16 +941,16 @@ test "identical calls each charge the call and its repeats, independently of blo
         },
         .arguments = &.{ 0, 3 },
         .blocks = &.{
-            .{ .end = 2, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 1 } } },
-            .{ .end = 3, .exit = .{ .branch = .{ .lhs = 2, .op = .gte, .rhs = 1, .yes = 2, .no = 3 } } },
-            .{ .end = 4, .exit = .{ .repeat = .{ .target = 1, .start = 1, .len = 1 } } },
+            .{ .end = 2, .exit = .{ .enter = .carry(1, 0, 1) } },
+            branches(3, 2, .gte, 1, 2, 3),
+            .{ .end = 4, .exit = .{ .repeat = .carry(1, 1, 1) } },
             returns(4, 2),
         },
         .result = .word,
     };
     const p: Program = .{ .functions = &.{
-        .{ .body = twice, .calls = &.{ .{ .site = 1, .function = 1 }, .{ .site = 2, .function = 1 } } },
-        .{ .body = countdown },
+        definition(twice, &.{ .{ .site = 1, .function = 1 }, .{ .site = 2, .function = 1 } }),
+        definition(countdown, &.{}),
     } };
     var mem = memory.Memory.init(&.{});
     var stack: [2]Frame = undefined;
@@ -954,7 +979,7 @@ test "direct calls bind by site across skipped arms and propagate unused traps" 
         },
         .arguments = &.{0},
         .blocks = &.{
-            .{ .end = 2, .exit = .{ .branch = .{ .op = .eq, .lhs = 0, .rhs = 1, .yes = 1, .no = 2 } } },
+            branches(2, 0, .eq, 1, 1, 2),
             returns(3, 1),
             returns(4, 3),
         },
@@ -964,9 +989,9 @@ test "direct calls bind by site across skipped arms and propagate unused traps" 
     const fail: Function = .{ .values = &param, .arguments = &.{}, .blocks = &.{.{ .end = 1, .exit = .trap }}, .result = .byte };
     const identity: Function = .{ .values = choose.values[0..1], .arguments = &.{}, .blocks = &.{returns(1, 0)}, .result = .byte };
     const p: Program = .{ .functions = &.{
-        .{ .body = choose, .calls = &.{ .{ .site = 2, .function = 1 }, .{ .site = 3, .function = 2 } } },
-        .{ .body = fail },
-        .{ .body = identity },
+        definition(choose, &.{ .{ .site = 2, .function = 1 }, .{ .site = 3, .function = 2 } }),
+        definition(fail, &.{}),
+        definition(identity, &.{}),
     } };
     var mem = memory.Memory.init(&.{});
     var stack: [2]Frame = undefined;
@@ -1070,7 +1095,7 @@ test "direct calls share effects and allocate fresh objects on frame reuse" {
     var mem = memory.Memory.init(&cells);
     const input = try mem.input("x", 1);
     var targets = [_]Program.Target{ .{ .site = 1, .function = 1 }, .{ .site = 2, .function = 1 } };
-    var defs = [_]Program.Definition{ .{ .body = caller, .calls = &targets }, .{ .body = write, .data = &.{input} } };
+    var defs = [_]Program.Definition{ definition(caller, &targets), .{ .body = write, .calls = &.{}, .data = &.{input} } };
     const p: Program = .{ .functions = &defs };
     var stack: [2]Frame = undefined;
     var words: [9]u64 = undefined;
@@ -1206,9 +1231,9 @@ test "loop allocations consume one object per reached definition per invocation"
         .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 2, .rhs = 1 } } },
     };
     const blocks = [_]Block{
-        .{ .end = 2, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 1 } } },
-        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 2, .op = .gte, .rhs = 1, .yes = 2, .no = 3 } } },
-        .{ .end = 7, .exit = .{ .repeat = .{ .target = 1, .start = 1, .len = 1 } } },
+        .{ .end = 2, .exit = .{ .enter = .carry(1, 0, 1) } },
+        branches(3, 2, .gte, 1, 2, 3),
+        .{ .end = 7, .exit = .{ .repeat = .carry(1, 1, 1) } },
         returns(7, 2),
     };
     const f: Function = .{ .values = &values, .arguments = &.{ 0, 6 }, .blocks = &blocks, .result = .byte };
@@ -1235,9 +1260,9 @@ test "loop charges entry, every guard and body, and the exit before writing scra
             .{ .width = width, .kind = .{ .binary = .{ .op = .add, .lhs = 2, .rhs = 1 } } },
         };
         const blocks = [_]Block{
-            .{ .end = 2, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 1 } } },
-            .{ .end = 3, .exit = .{ .branch = .{ .lhs = 2, .op = .gte, .rhs = 1, .yes = 2, .no = 3 } } },
-            .{ .end = 4, .exit = .{ .repeat = .{ .target = 1, .start = 1, .len = 1 } } },
+            .{ .end = 2, .exit = .{ .enter = .carry(1, 0, 1) } },
+            branches(3, 2, .gte, 1, 2, 3),
+            .{ .end = 4, .exit = .{ .repeat = .carry(1, 1, 1) } },
             returns(5, 4),
         };
         var arguments = [_]Ref{ 0, 3 };
@@ -1278,9 +1303,9 @@ test "loop rotates one to fifteen qwords alongside a byte countdown" {
         }
         values[next] = .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 18, .rhs = 1 } } };
         const blocks = [_]Block{
-            .{ .end = 18, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = len } } },
-            .{ .end = next, .exit = .{ .branch = .{ .lhs = 18, .op = .gte, .rhs = 1, .yes = 2, .no = 3 } } },
-            .{ .end = next + 1, .exit = .{ .repeat = .{ .target = 1, .start = len, .len = len } } },
+            .{ .end = 18, .exit = .{ .enter = .carry(1, 0, len) } },
+            branches(next, 18, .gte, 1, 2, 3),
+            .{ .end = next + 1, .exit = .{ .repeat = .carry(1, len, len) } },
             returns(next + 1, 19),
         };
         const f: Function = .{ .values = values[0 .. next + 1], .arguments = arguments[0 .. 2 * len], .blocks = &blocks, .result = .qword };
@@ -1310,9 +1335,9 @@ test "loop requires matching predecessors, exact widths and a dominating exit va
         .{ .width = .word, .kind = .{ .constant = 0 } },
     };
     var blocks = [_]Block{
-        .{ .end = 2, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 2 } } },
-        .{ .end = 4, .exit = .{ .branch = .{ .lhs = 3, .op = .eq, .rhs = 1, .yes = 2, .no = 3 } } },
-        .{ .end = 5, .exit = .{ .repeat = .{ .target = 1, .start = 2, .len = 2 } } },
+        .{ .end = 2, .exit = .{ .enter = .carry(1, 0, 2) } },
+        branches(4, 3, .eq, 1, 2, 3),
+        .{ .end = 5, .exit = .{ .repeat = .carry(1, 2, 2) } },
         returns(5, 3),
     };
     var arguments = [_]Ref{ 0, 1, 2, 4 };
@@ -1378,15 +1403,15 @@ test "loop guard rejoins both short circuits and skips calls and division at zer
         .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 3, .rhs = 1 } } },
     };
     var blocks = [_]Block{
-        .{ .end = 3, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 1 } } },
-        .{ .end = 4, .exit = .{ .branch = .{ .lhs = 3, .op = .gt, .rhs = 2, .yes = 2, .no = 3 } } },
+        .{ .end = 3, .exit = .{ .enter = .carry(1, 0, 1) } },
+        branches(4, 3, .gt, 2, 2, 3),
         jumps(5, 4, 4),
         jumps(5, 4, 2),
-        .{ .end = 6, .exit = .{ .branch = .{ .lhs = 5, .op = .gt, .rhs = 2, .yes = 5, .no = 6 } } },
+        branches(6, 5, .gt, 2, 5, 6),
         jumps(7, 7, 6),
         jumps(7, 7, 2),
-        .{ .end = 8, .exit = .{ .branch = .{ .lhs = 7, .op = .gt, .rhs = 2, .yes = 8, .no = 9 } } },
-        .{ .end = 9, .exit = .{ .repeat = .{ .target = 1, .start = 1, .len = 1 } } },
+        branches(8, 7, .gt, 2, 8, 9),
+        .{ .end = 9, .exit = .{ .repeat = .carry(1, 1, 1) } },
         returns(9, 3),
     };
     const f: Function = .{ .values = &values, .arguments = &.{ 0, 8, 3 }, .blocks = &blocks, .result = .byte };
@@ -1433,11 +1458,11 @@ test "an early repeat must supply the full header from inside the body" {
         .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 4 } } },
     };
     var blocks = [_]Block{
-        .{ .end = 1, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 2 } } },
-        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 1, .op = .eq, .rhs = 0, .yes = 2, .no = 5 } } },
-        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 2, .op = .eq, .rhs = 0, .yes = 3, .no = 4 } } },
-        .{ .end = 3, .exit = .{ .repeat = .{ .target = 1, .start = 2, .len = 2 } } },
-        .{ .end = 3, .exit = .{ .repeat = .{ .target = 1, .start = 2, .len = 2 } } },
+        .{ .end = 1, .exit = .{ .enter = .carry(1, 0, 2) } },
+        branches(3, 1, .eq, 0, 2, 5),
+        branches(3, 2, .eq, 0, 3, 4),
+        .{ .end = 3, .exit = .{ .repeat = .carry(1, 2, 2) } },
+        .{ .end = 3, .exit = .{ .repeat = .carry(1, 2, 2) } },
         returns(3, 1),
     };
     const f: Function = .{ .values = &values, .arguments = &.{ 0, 0, 2, 1 }, .blocks = &blocks, .result = .byte };
@@ -1459,10 +1484,10 @@ test "loop guard cannot bypass an unjoined fork even when its true arm repeats" 
         .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 0, .guard = 2, .back = 3 } } },
     };
     const blocks = [_]Block{
-        .{ .end = 1, .exit = .{ .enter = .{ .target = 1, .start = 0, .len = 1 } } },
-        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 1, .op = .eq, .rhs = 0, .yes = 2, .no = 5 } } },
-        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 1, .op = .eq, .rhs = 0, .yes = 3, .no = 4 } } },
-        .{ .end = 2, .exit = .{ .repeat = .{ .target = 1, .start = 0, .len = 1 } } },
+        .{ .end = 1, .exit = .{ .enter = .carry(1, 0, 1) } },
+        branches(2, 1, .eq, 0, 2, 5),
+        branches(2, 1, .eq, 0, 3, 4),
+        .{ .end = 2, .exit = .{ .repeat = .carry(1, 0, 1) } },
         returns(2, 1),
         returns(2, 1),
     };
@@ -1481,15 +1506,15 @@ test "loop closes nested diamonds and carries only values visible at repeat" {
         .{ .width = .byte, .kind = .{ .merge = .{ .branch = 2, .yes = 7, .no = 4 } } },
     };
     const blocks = [_]Block{
-        .{ .end = 3, .exit = .{ .enter = .{ .target = 1, .start = 1, .len = 1 } } },
-        .{ .end = 4, .exit = .{ .branch = .{ .lhs = 3, .op = .gt, .rhs = 2, .yes = 2, .no = 9 } } },
-        .{ .end = 4, .exit = .{ .branch = .{ .lhs = 3, .op = .gt, .rhs = 1, .yes = 3, .no = 4 } } },
-        .{ .end = 4, .exit = .{ .branch = .{ .lhs = 3, .op = .eq, .rhs = 0, .yes = 5, .no = 6 } } },
+        .{ .end = 3, .exit = .{ .enter = .carry(1, 1, 1) } },
+        branches(4, 3, .gt, 2, 2, 9),
+        branches(4, 3, .gt, 1, 3, 4),
+        branches(4, 3, .eq, 0, 5, 6),
         jumps(4, 8, 2),
         jumps(5, 7, 4),
         jumps(5, 7, 1),
         jumps(6, 8, 5),
-        .{ .end = 7, .exit = .{ .repeat = .{ .target = 1, .start = 2, .len = 1 } } },
+        .{ .end = 7, .exit = .{ .repeat = .carry(1, 2, 1) } },
         returns(7, 3),
     };
     var arguments = [_]Ref{ 3, 0, 6 };
@@ -1513,7 +1538,7 @@ test "long diamond chains can reuse distant joins but not their arm values" {
         const split: Ref = @intCast(3 * i);
         const current: Ref = @intCast(2 * i);
         const earlier: Ref = @intCast(2 * (i / 2));
-        blocks[split] = .{ .end = current + 1, .exit = .{ .branch = .{ .lhs = current, .op = .eq, .rhs = earlier, .yes = split + 1, .no = split + 2 } } };
+        blocks[split] = branches(current + 1, current, .eq, earlier, split + 1, split + 2);
         values[current + 1] = .{ .width = .byte, .kind = .{ .constant = 1 } };
         blocks[split + 1] = jumps(current + 2, split + 3, current + 1);
         blocks[split + 2] = jumps(current + 2, split + 3, earlier);
@@ -1542,8 +1567,8 @@ test "nested merges carry only the chosen value and skip calls and traps" {
         .{ .width = .word, .kind = .{ .widen = 7 } },
     };
     var blocks = [_]Block{
-        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .op = .lt, .rhs = 1, .yes = 1, .no = 2 } } },
-        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 0, .op = .eq, .rhs = 2, .yes = 3, .no = 4 } } },
+        branches(2, 0, .lt, 1, 1, 2),
+        branches(3, 0, .eq, 2, 3, 4),
         jumps(3, 6, 0),
         jumps(4, 5, 3),
         jumps(5, 5, 4),
@@ -1576,7 +1601,7 @@ test "a join requires one leading merge and two matching forward jumps in split 
     const merge: Value = .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 2, .no = 1 } } };
     var values = [_]Value{ constant, .{ .width = .word, .kind = .{ .constant = 9 } }, merge, constant };
     var blocks = [_]Block{
-        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .op = .eq, .rhs = 0, .yes = 2, .no = 1 } } },
+        branches(2, 0, .eq, 0, 2, 1),
         jumps(2, 3, 0),
         jumps(2, 3, 0),
         returns(4, 2),
@@ -1622,7 +1647,7 @@ test "a branch can return prefix values but cannot read the opposite arm" {
         .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 0, .rhs = 1 } } },
     };
     var blocks = [_]Block{
-        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 1, .op = .lt, .yes = 1, .no = 2 } } },
+        branches(2, 0, .lt, 1, 1, 2),
         returns(3, 2),
         returns(4, 3),
     };
@@ -1653,8 +1678,8 @@ test "nested exits see ancestors across intervening siblings and replay only rea
         .{ .width = .byte, .kind = .{ .call = .{ .start = 2, .len = 2 } } },
     };
     var blocks = [_]Block{
-        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 1, .op = .lt, .yes = 1, .no = 2 } } },
-        .{ .end = 3, .exit = .{ .branch = .{ .lhs = 2, .rhs = 1, .op = .gt, .yes = 4, .no = 3 } } },
+        branches(2, 0, .lt, 1, 1, 2),
+        branches(3, 2, .gt, 1, 4, 3),
         returns(4, 3),
         returns(4, 2),
         returns(5, 4),
@@ -1681,9 +1706,9 @@ test "empty branches still check scope, forward edges, unique parents and comple
         .{ .width = .byte, .kind = .{ .constant = 1 } },
     };
     var blocks = [_]Block{
-        .{ .end = 1, .exit = .{ .branch = .{ .lhs = 0, .rhs = 0, .op = .neq, .yes = 1, .no = 2 } } },
+        branches(1, 0, .neq, 0, 1, 2),
         returns(2, 1),
-        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 0, .op = .eq, .yes = 3, .no = 4 } } },
+        branches(2, 0, .eq, 0, 3, 4),
         returns(2, 0),
         returns(2, 0),
     };
@@ -1867,7 +1892,7 @@ test "only reached narrowings trap and their operands must dominate them" {
         .{ .width = .byte, .kind = .{ .narrow = .{ .operand = 0, .bits = 8, .checked = true } } },
     };
     const blocks = [_]Block{
-        .{ .end = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 1, .op = .eq, .yes = 1, .no = 2 } } },
+        branches(2, 0, .eq, 1, 1, 2),
         returns(3, 2),
         returns(4, 0),
     };

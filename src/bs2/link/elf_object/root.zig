@@ -17,11 +17,15 @@ pub const Call = struct {
     /// First byte of the rel32 displacement, relative to Function.code.
     offset: usize,
     /// Null for calls, SHN_UNDEF for external data, otherwise a local section.
-    section: ?u16 = null,
-    relax_mov: bool = false,
+    section: ?u16,
+    relax_mov: bool,
     /// Section offset for local data, signed displacement from an external symbol otherwise.
-    target_offset: i64 = 0,
-    trailing: u3 = 0,
+    target_offset: i64,
+    trailing: u3,
+
+    fn direct(target: []const u8, offset: usize) Call {
+        return .{ .target = target, .offset = offset, .section = null, .relax_mov = false, .target_offset = 0, .trailing = 0 };
+    }
 };
 
 pub const Calls = struct {
@@ -29,9 +33,9 @@ pub const Calls = struct {
     symbols: []align(1) const Elf.Sym,
     strings: []const u8,
     base: u64,
-    code: []const u8 = &.{},
+    code: []const u8,
 
-    pub const empty: Calls = .{ .entries = &.{}, .symbols = &.{}, .strings = &.{}, .base = 0 };
+    pub const empty: Calls = .{ .entries = &.{}, .symbols = &.{}, .strings = &.{}, .base = 0, .code = &.{} };
 
     pub fn next(c: *Calls) ?Call {
         if (c.entries.len == 0) return null;
@@ -50,7 +54,7 @@ pub const Calls = struct {
                 .trailing = trailing,
             };
         }
-        return .{ .target = mem.sliceTo(c.strings[sym.name..], 0), .offset = rel.offset - c.base };
+        return Call.direct(mem.sliceTo(c.strings[sym.name..], 0), rel.offset - c.base);
     }
 };
 pub const Error = error{ InvalidObject, UnsupportedObject, UnsupportedRelocation };
@@ -91,7 +95,7 @@ pub const Reader = struct {
     symbols: []align(1) const Elf.Sym,
     strings: []const u8,
     remaining: []align(1) const Elf.Sym,
-    helpers: ?[]align(1) const Elf.Sym = null,
+    helpers: ?[]align(1) const Elf.Sym,
     relocated: u32,
     relas: []align(1) const Elf.Rela,
     previous_end: u64,
@@ -168,6 +172,7 @@ pub const Reader = struct {
             .sections = sections,
             .symbols = symbols,
             .remaining = symbols,
+            .helpers = null,
             .strings = strings,
             .relocated = 0,
             .relas = &.{},
@@ -525,7 +530,7 @@ test "PLT32 and PC32 displacements borrow undefined FUNC or NOTYPE targets" {
         try testing.expectEqual(null, leaf.calls.next());
         for ([_]usize{ 2, 7 }) |offset| {
             const call = caller.calls.next().?;
-            try testing.expectEqualDeep(Call{ .target = "ext", .offset = offset }, call);
+            try testing.expectEqualDeep(Call.direct("ext", offset), call);
             try testing.expect(call.target.ptr == b[633..].ptr);
         }
         try testing.expectEqual(null, caller.calls.next());
@@ -539,8 +544,8 @@ test "zig cc calls a global definition and an external declaration from one func
     var r = try Reader.init(&b);
     _ = try r.next();
     var caller = (try r.next()).?;
-    try testing.expectEqualDeep(Call{ .target = "one", .offset = 2 }, caller.calls.next().?);
-    try testing.expectEqualDeep(Call{ .target = "ext", .offset = 7 }, caller.calls.next().?);
+    try testing.expectEqualDeep(Call.direct("one", 2), caller.calls.next().?);
+    try testing.expectEqualDeep(Call.direct("ext", 7), caller.calls.next().?);
     try testing.expectEqual(null, caller.calls.next());
     b[180] = 0x10; // A defined NOTYPE symbol would not produce a function.
     try testing.expectError(error.UnsupportedRelocation, Reader.init(&b));

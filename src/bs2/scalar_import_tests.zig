@@ -1,4 +1,6 @@
 const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -42,12 +44,12 @@ test "imported scalars replay the selected facts after redirects, failures and d
         .{},
     };
     var heap = tests.simulationHeap();
-    defer std.debug.assert(heap.deinit() == 0);
+    defer assert(heap.deinit() == 0);
     var s = Session.init(heap.allocator());
     defer s.deinit();
     var previous: ?Edit = null;
     for (edits, 0..) |edit, i| {
-        errdefer std.debug.print("edit {d}: {any}\n", .{ i, edit });
+        errdefer print("edit {d}: {any}\n", .{ i, edit });
         const path = if (edit.right) "b.zig" else "a.zig";
         var lib: [160]u8 = undefined;
         var leaf: [80]u8 = undefined;

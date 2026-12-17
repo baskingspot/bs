@@ -1,6 +1,7 @@
 //! SysV entry for the static x86_64 Linux test executable.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const builtin = @import("builtin");
@@ -18,7 +19,7 @@ const frames = protocol.exit ++ protocol.query_test_metadata ++ protocol.run_tes
 
 /// The arena owns the code and relocations. File and symbol names are borrowed.
 pub fn make(arena: Allocator, file: []const u8, tests: []const Test, symbols: []const []const u8) !Atom {
-    std.debug.assert(tests.len == symbols.len);
+    assert(tests.len == symbols.len);
     const metadata = try protocol.metadata(arena, tests);
     const table = startup.len + frames.len + metadata.len;
     if (table + symbols.len * 5 > std.math.maxInt(i32)) return error.ImageTooLarge;
@@ -30,7 +31,7 @@ pub fn make(arena: Allocator, file: []const u8, tests: []const Test, symbols: []
     for (symbols, calls, 0..) |symbol, *call, i| {
         const at = table + 5 * i;
         @memcpy(code[at..][0..5], "\xe9\x00\x00\x00\x00"); // jmp rel32
-        call.* = .{ .target = symbol, .offset = at + 1, .kind = .call };
+        call.* = .call(symbol, at + 1);
     }
     return .{ .name = ":tests", .file = file, .line = 1, .code = code, .calls = calls };
 }
@@ -51,7 +52,7 @@ test "ELF runner reports every status in order and distinguishes test and write 
         .{ &.{ "fail", "close" }, "\x01", 2 },
     }) |case| {
         const tests = try a.alloc(Test, case[0].len);
-        for (tests, case[0]) |*t, name| t.* = .{ .name = name, .decl = .main_struct_inst };
+        for (tests, case[0]) |*t, name| t.* = .{ .name = name, .decl = .main_struct_inst, .file_index = 0 };
         const image = try elf.link(a, &.{
             try make(a, "t.zig", tests, case[0]),
             // Return (rsp & 15) ^ 8: zero only on a SysV-aligned call.
@@ -77,7 +78,7 @@ test "listen accepts run before metadata and after failure, rejects incomplete o
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const tests = [_]Test{ .{ .name = "ok", .decl = .main_struct_inst }, .{ .name = "bad", .decl = .main_struct_inst } };
+    const tests = [_]Test{ .{ .name = "ok", .decl = .main_struct_inst, .file_index = 0 }, .{ .name = "bad", .decl = .main_struct_inst, .file_index = 0 } };
     const image = try elf.link(a, &.{
         try make(a, "t.zig", &tests, &.{ "a", "b" }),
         .{ .name = "a", .code = "\x31\xc0\xc3", .calls = &.{}, .file = "t.zig", .line = 1 },

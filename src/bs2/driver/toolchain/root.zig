@@ -1,6 +1,7 @@
 //! Select an upstream Zig executable and library from host observations.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 pub const version = "0.17.1";
@@ -20,7 +21,7 @@ pub const Env = struct { version: []const u8, lib_dir: []const u8, global_cache_
 
 /// Decode the selected compiler's `zig env` in the revision arena. Check
 /// the release again in case a shim changed since the version probe.
-pub fn parseEnv(arena: std.mem.Allocator, output: [:0]const u8) !Env {
+pub fn parseEnv(arena: Allocator, output: [:0]const u8) !Env {
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const env = std.zon.parse.fromSlice(Env, .{
         .gpa = arena,

@@ -3,6 +3,7 @@
 //! operand type and lowers each arm.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const frontend = @import("frontend");
@@ -32,7 +33,7 @@ pub const Arm = struct {
 
 /// Cases and ranges live in arena (including partial allocations on error).
 /// Bodies and refs borrow zir. AstGen groups scalar cases before multi cases.
-pub fn decode(arena: std.mem.Allocator, zir: Zir, i: Inst.Index, max_items: u32) !Switch {
+pub fn decode(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32) !Switch {
     if (zir.instructions.items(.tag)[@backingInt(i)] != .switch_block) return error.UnsupportedExpression;
     const block = zir.getSwitchBlock(i);
     if (block.has_continue or block.has_under) return error.UnsupportedExpression;
@@ -138,7 +139,7 @@ const Fixture = struct {
     zir: Zir,
     index: Inst.Index,
 
-    fn init(arena: std.mem.Allocator, source: [:0]const u8) !Fixture {
+    fn init(arena: Allocator, source: [:0]const u8) !Fixture {
         const tree = try frontend.Ast.parse(arena, source, .{ .language = .zig_0_17 });
         const zir = try frontend.AstGen.generate(arena, tree);
         try testing.expect(!zir.hasCompileErrors());

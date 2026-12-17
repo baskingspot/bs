@@ -12,7 +12,7 @@ pub const Test = struct {
     name: []const u8,
     decl: Zir.Inst.Index,
     /// Index in the snapshot's file table. ZIR indices are local to this file.
-    file_index: u32 = 0,
+    file_index: u32,
 };
 
 /// Call once per reached main-module file, with its normalized module-relative path.
@@ -109,7 +109,7 @@ pub fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8) !bool 
 }
 
 test "all passing includes an empty selection" {
-    const tests = [_]Test{.{ .name = "t", .decl = .main_struct_inst }};
+    const tests = [_]Test{.{ .name = "t", .decl = .main_struct_inst, .file_index = 0 }};
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
     try testing.expect(try report(&out, &.{}, ""));
@@ -118,7 +118,7 @@ test "all passing includes an empty selection" {
 }
 
 test "only a complete report without failures succeeds" {
-    const tests: [2]Test = @splat(.{ .name = "t", .decl = .main_struct_inst });
+    const tests: [2]Test = @splat(.{ .name = "t", .decl = .main_struct_inst, .file_index = 0 });
     var out = Io.Writer.Discarding.init(&.{});
     try testing.expect(try report(&out.writer, &tests, "\x00\x02"));
     try testing.expect(!try report(&out.writer, &tests, "\x01\x00"));
@@ -148,12 +148,12 @@ test "Zig 0.17.1 Debug names, source order and --test-filter selection" {
     try testing.expect(!zir.hasCompileErrors());
     const decls = zir.getStructDecl(.main_struct_inst).decls;
     const expected = [_]Test{
-        .{ .name = "sample.test.zebra_0", .decl = decls[0] },
-        .{ .name = "sample.test_0_0_1", .decl = decls[1] },
-        .{ .name = "sample.decltest.Item", .decl = decls[3] },
-        .{ .name = "sample.test.a b", .decl = decls[4] },
-        .{ .name = "sample.test_1", .decl = decls[5] },
-        .{ .name = "sample.test.zebra_0_0", .decl = decls[9] },
+        .{ .name = "sample.test.zebra_0", .decl = decls[0], .file_index = 0 },
+        .{ .name = "sample.test_0_0_1", .decl = decls[1], .file_index = 0 },
+        .{ .name = "sample.decltest.Item", .decl = decls[3], .file_index = 0 },
+        .{ .name = "sample.test.a b", .decl = decls[4], .file_index = 0 },
+        .{ .name = "sample.test_1", .decl = decls[5], .file_index = 0 },
+        .{ .name = "sample.test.zebra_0_0", .decl = decls[9], .file_index = 0 },
     };
     const Case = struct { filters: []const []const u8, indices: []const usize };
     for ([_]Case{
@@ -195,8 +195,8 @@ test "reached files filter on dotted paths and keep their own ZIR indices" {
     const dep = try discoverFile(arena.allocator(), &zir, 3, "sub/a.b.zig", filters);
     const decls = zir.getStructDecl(.main_struct_inst).decls;
     try testing.expectEqualDeep(@as([]const Test, &.{
-        .{ .name = "root.test.two words", .decl = decls[2] },
-        .{ .name = "root.test_0", .decl = decls[3] },
+        .{ .name = "root.test.two words", .decl = decls[2], .file_index = 0 },
+        .{ .name = "root.test_0", .decl = decls[3], .file_index = 0 },
     }), root);
     try testing.expectEqualDeep(@as([]const Test, &.{
         .{ .name = "sub.a.b.decltest.two words", .decl = decls[1], .file_index = 3 },

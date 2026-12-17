@@ -1,10 +1,11 @@
 const std = @import("std");
+const print = std.debug.print;
 const testing = std.testing;
 
 const Session = @import("Session.zig");
 
 fn check(s: *Session, source: [:0]const u8, expected: u64) !void {
-    errdefer std.debug.print("{s}\n", .{source});
+    errdefer print("{s}\n", .{source});
     try s.begin(source, "start");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

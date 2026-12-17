@@ -113,6 +113,7 @@ const Resolver = struct {
             .bytes = if (kind == .bss) &.{} else reader.bytes[s.offset..][0..s.size],
             .bss_size = if (kind == .bss) s.size else 0,
             .alignment = @max(1, s.addralign),
+            .pointers = &.{},
         });
         return slot.value_ptr.*;
     }
@@ -144,6 +145,7 @@ const Resolver = struct {
                     .target = call.target,
                     .offset = call.offset,
                     .trailing = call.trailing,
+                    .target_offset = 0,
                 };
                 const section = call.section orelse 0;
                 if (section != 0) {
@@ -183,7 +185,7 @@ const Resolver = struct {
                         .target_offset = @intCast(@as(i128, sym.value) + rel.addend),
                     };
                 } else {
-                    ref.* = .{ .offset = rel.offset, .target = std.mem.sliceTo(reader.strings[sym.name..], 0) };
+                    ref.* = .{ .offset = rel.offset, .target = std.mem.sliceTo(reader.strings[sym.name..], 0), .target_offset = 0 };
                     try r.pending.append(r.gpa, .{
                         .target = &ref.target,
                         .offset = &ref.target_offset,
@@ -294,7 +296,7 @@ test "private helpers do not provide archive symbols but their calls pull member
     for (result.atoms, "ab", "ba") |f, name, target| {
         try testing.expectEqualStrings(&.{name}, f.name);
         try testing.expectEqualStrings("\xc3\x90\xe8\x00\x00\x00\x00\xc3", f.code);
-        try testing.expectEqualDeep(atom.Rel32{ .kind = .call, .target = &.{target}, .offset = 3 }, f.calls[0]);
+        try testing.expectEqualDeep(atom.Rel32.call(&.{target}, 3), f.calls[0]);
     }
 }
 
@@ -317,7 +319,7 @@ fn checkResolution(gpa: Allocator) !void {
     try testing.expectEqualStrings("early.o", result.atoms[4].file);
     try testing.expect(result.atoms[1].code.ptr == main[65..].ptr);
     try testing.expect(result.atoms[1].calls[0].target.ptr == main[77..].ptr);
-    try testing.expectEqualDeep(atom.Rel32{ .kind = .call, .offset = 2, .target = "c" }, result.atoms[1].calls[0]);
+    try testing.expectEqualDeep(atom.Rel32.call("c", 2), result.atoms[1].calls[0]);
 }
 
 test "whole members, backward dependencies, first provider, cycles and allocation failures" {
@@ -331,7 +333,7 @@ test "entry can pull a member and call back into initial code; data stays symbol
         .file = "z.zig",
         .line = 7,
         .code = "\x8b\x05\x00\x00\x00\x00\xc3",
-        .calls = &.{.{ .kind = .data, .offset = 2, .target = "x" }},
+        .calls = &.{.data("x", 2, 0, 0)},
     };
     var result = try resolve(testing.allocator, &.{initial}, &.{}, &.{.{ .name = "lib.a", .bytes = lib }}, "b");
     defer result.deinit();
@@ -437,7 +439,7 @@ fn checkPointers(gpa: Allocator) !void {
     try testing.expectEqual(4, result.atoms.len);
     try testing.expectEqual(2, result.data.len);
     try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
-        .{ .target = "c", .offset = 0 },
+        .{ .target = "c", .offset = 0, .target_offset = 0 },
         .{ .target = result.data[1].name, .offset = 8, .target_offset = 1 },
     }), result.data[0].pointers);
 }
@@ -463,7 +465,7 @@ test "section and local object pointers can refer back to their own storage" {
     const d = result.data[0];
     try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
         .{ .target = d.name, .offset = 0, .target_offset = 15 },
-        .{ .target = d.name, .offset = 8 },
+        .{ .target = d.name, .offset = 8, .target_offset = 0 },
     }), d.pointers);
     b[632] = 16;
     try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
@@ -510,7 +512,7 @@ fn checkExternal(gpa: Allocator) !void {
     const load = result.atoms[1];
     try testing.expectEqualStrings("\x4c\x8d\x0d....", load.code);
     try testing.expectEqual(0x8b, lib[8 + 60 + 608 + 60 + 66]);
-    try testing.expectEqualDeep(atom.Rel32{ .kind = .data, .target = d.name, .offset = 3, .target_offset = 4 }, load.calls[0]);
+    try testing.expectEqualDeep(atom.Rel32.data(d.name, 3, 4, 0), load.calls[0]);
 }
 
 test "PIC load pulls an earlier data-only BSS member without touching the archive" {
@@ -598,7 +600,7 @@ fn checkConstants(gpa: Allocator) !void {
         try testing.expectEqual(8, d.alignment);
         try testing.expectEqual(expected, d.bytes[4]);
         const ref = result.atoms[i].calls[0];
-        try testing.expectEqualDeep(atom.Rel32{ .kind = .data, .target = d.name, .offset = 2, .target_offset = 4 }, ref);
+        try testing.expectEqualDeep(atom.Rel32.data(d.name, 2, 4, 0), ref);
     }
 }
 
@@ -686,7 +688,7 @@ test "archive member stores an immediate in object-local data or NOBITS" {
             try testing.expectEqual(0, d.bytes.len);
             try testing.expectEqual(1 << 24, d.bss_size);
         } else try testing.expectEqual(42, d.bytes[4]);
-        try testing.expectEqualDeep(atom.Rel32{ .target = d.name, .kind = .data, .offset = 2, .trailing = 1 }, result.atoms[1].calls[0]);
+        try testing.expectEqualDeep(atom.Rel32.data(d.name, 2, 0, 1), result.atoms[1].calls[0]);
 
         b[500] = 5;
         try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));

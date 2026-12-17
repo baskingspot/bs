@@ -16,8 +16,12 @@ const Field = union(enum) { zig_backend, optimize, object_format, arch, os, endi
 pub const Comparison = struct {
     namespace: @FieldType(names.Path, "start"),
     field: Field,
-    member: []const u8 = "",
-    unequal: bool = false,
+    member: []const u8,
+    unequal: bool,
+
+    fn boolean(path: names.Path, value: bool) Comparison {
+        return .{ .namespace = path.start, .field = .{ .boolean = value }, .member = "", .unequal = false };
+    }
 
     /// The caller resolves the namespace and records dependencies. Only a
     /// proven builtin import gives the literal its enum type.
@@ -76,7 +80,7 @@ pub fn read(zir: *const Zir, index: Inst.Index) ?Comparison {
     if (inst.tag == .field_ptr_load) {
         const path = names.read(zir, index.toRef(), null, &scratch) catch return null;
         if (!pathIs(path.fields, &.{"link_libc"})) return null;
-        return .{ .namespace = path.start, .field = .{ .boolean = false } };
+        return Comparison.boolean(path, false);
     }
     if (inst.tag == .field_call) {
         const call = zir.extraData(Inst.FieldCall, inst.data.pl_node.payload_index).data;
@@ -88,7 +92,7 @@ pub fn read(zir: *const Zir, index: Inst.Index) ?Comparison {
             .os => predicate(os, method),
             else => null,
         };
-        return .{ .namespace = path.start, .field = .{ .boolean = result orelse return null } };
+        return Comparison.boolean(path, result orelse return null);
     }
     if (inst.tag != .cmp_eq and inst.tag != .cmp_neq) return null;
     const bin = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;

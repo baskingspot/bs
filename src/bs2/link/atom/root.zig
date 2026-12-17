@@ -10,10 +10,18 @@ pub const Rel32 = struct {
     /// Both kinds are relative to the end of the instruction.
     offset: usize,
     /// Immediate bytes following a RIP-relative displacement.
-    trailing: u3 = 0,
+    trailing: u3,
     /// Byte within the target data atom. Calls always target the entry.
-    target_offset: u32 = 0,
+    target_offset: u32,
     kind: enum { call, data },
+
+    pub fn call(target: []const u8, offset: usize) Rel32 {
+        return .{ .kind = .call, .target = target, .offset = offset, .trailing = 0, .target_offset = 0 };
+    }
+
+    pub fn data(target: []const u8, offset: usize, target_offset: u32, trailing: u3) Rel32 {
+        return .{ .kind = .data, .target = target, .offset = offset, .target_offset = target_offset, .trailing = trailing };
+    }
 };
 
 /// An absolute 64-bit address in initialized data. Offsets are byte offsets
@@ -21,18 +29,30 @@ pub const Rel32 = struct {
 pub const Pointer = struct {
     offset: usize,
     target: []const u8,
-    target_offset: u32 = 0,
+    target_offset: u32,
 };
 
 pub const Data = struct {
     pub const Kind = enum { rodata, data, bss };
 
     name: []const u8,
-    bytes: []const u8 = &.{},
-    kind: Kind = .rodata,
-    bss_size: usize = 0,
+    bytes: []const u8,
+    kind: Kind,
+    bss_size: usize,
     alignment: usize,
-    pointers: []const Pointer = &.{},
+    pointers: []const Pointer,
+
+    pub fn initialized(name: []const u8, kind: Kind, bytes: []const u8, alignment: usize, pointers: []const Pointer) Data {
+        return .{ .name = name, .kind = kind, .bytes = bytes, .alignment = alignment, .pointers = pointers, .bss_size = 0 };
+    }
+
+    pub fn rodata(name: []const u8, bytes: []const u8, alignment: usize) Data {
+        return initialized(name, .rodata, bytes, alignment, &.{});
+    }
+
+    pub fn bss(name: []const u8, bss_size: usize, alignment: usize) Data {
+        return .{ .name = name, .kind = .bss, .bytes = &.{}, .alignment = alignment, .pointers = &.{}, .bss_size = bss_size };
+    }
 
     pub fn size(d: Data) usize {
         return if (d.kind == .bss) d.bss_size else d.bytes.len;
@@ -79,7 +99,7 @@ test "ordered displacement fields fit without overlap" {
     const offsets = [_]usize{ 0, 1, 3, 4, 5, 6, 7, 8, std.math.maxInt(usize) };
     for (offsets) |i| for (offsets) |j| {
         const a: Atom = .{ .name = "f", .code = &@as([10]u8, @splat(0)), .file = "a.zig", .line = 1, .calls = &.{
-            .{ .offset = i, .target = "g", .kind = .call }, .{ .offset = j, .target = "f", .kind = .call },
+            .call("g", i), .call("f", j),
         } };
         if (i <= 2 and j >= i + 4 and j <= 6) try a.validate() else try testing.expectError(error.InvalidCall, a.validate());
     };
@@ -88,9 +108,9 @@ test "ordered displacement fields fit without overlap" {
 test "absolute addresses occupy eight disjoint file bytes each" {
     const offsets = [_]usize{ 0, 1, 7, 8, 9, 10, std.math.maxInt(usize) };
     for (offsets) |i| for (offsets) |j| {
-        const d: Data = .{ .name = "p", .alignment = 1, .bytes = &@as([17]u8, @splat(0)), .pointers = &.{
-            .{ .offset = i, .target = "g" }, .{ .offset = j, .target = "p" },
-        } };
+        const d: Data = .initialized("p", .rodata, &@as([17]u8, @splat(0)), 1, &.{
+            .{ .offset = i, .target = "g", .target_offset = 0 }, .{ .offset = j, .target = "p", .target_offset = 0 },
+        });
         if (i <= 1 and j >= i + 8 and j <= 9) try d.validate() else try testing.expectError(error.InvalidAtom, d.validate());
     };
 }

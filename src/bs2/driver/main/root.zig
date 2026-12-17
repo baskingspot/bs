@@ -191,7 +191,7 @@ fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, 
 const Revision = struct {
     arena: Allocator,
     root: []const u8,
-    graph: cli.Graph = .{},
+    graph: cli.Graph = .empty,
     compiler: ?[]const u8 = null,
     zig_lib_dir: ?[]const u8 = null,
     reading: ?[]const u8,

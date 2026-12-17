@@ -1,4 +1,5 @@
 const std = @import("std");
+const Io = std.Io;
 const testing = std.testing;
 
 const Session = @import("Session.zig");
@@ -8,7 +9,7 @@ test "string bytes match every hex escape, embedded zero and UTF-8 before codege
     var s = Session.init(testing.allocator);
     defer s.deinit();
     var buf: [1200]u8 = undefined;
-    var out = std.Io.Writer.fixed(&buf);
+    var out = Io.Writer.fixed(&buf);
     try out.writeAll("export fn main() usize { return \"");
     var expected: [256]u8 = undefined;
     for (&expected, 0..) |*byte, i| {
