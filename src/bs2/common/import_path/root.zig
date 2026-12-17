@@ -10,6 +10,24 @@ const testing = std.testing;
 
 pub const Error = mem.Allocator.Error || error{ OutsidePackage, NamedModule, ForbiddenSeparator, UnsupportedZon };
 
+// A package-relative name cannot contain ':'. A user file named std.zig
+// therefore cannot shadow a file from the standard library.
+pub const std_prefix = "std:";
+
+pub fn stdRelative(name: []const u8) ?[]const u8 {
+    return mem.cutPrefix(u8, name, std_prefix);
+}
+
+pub fn canonical(name: []const u8) bool {
+    const relative = stdRelative(name) orelse name;
+    if (mem.findAny(u8, relative, "\x00:") != null) return false;
+    var components = mem.splitScalar(u8, relative, '/');
+    while (components.next()) |part| {
+        if (part.len == 0 or mem.eql(u8, part, ".") or mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
 /// `importer` is a canonical package-relative file name. The result borrows
 /// `literal` or lives in `arena`; keep both alive and do not free it separately.
 pub fn resolve(arena: mem.Allocator, importer: []const u8, literal: []const u8) Error![]const u8 {

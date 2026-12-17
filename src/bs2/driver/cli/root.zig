@@ -20,6 +20,7 @@ pub const usage =
     \\       bs2 help | version
     \\Tests run by default. -fno-emit-bin checks only. --test-no-exec builds without running.
     \\Objects contain all exports and default to <root>.o. No entry point is required.
+    \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Executable options: [file.c | file.o | lib.a]... -fentry=<name> (default main), -target <triple> (default native), -O Debug
     \\Currently supports static x86_64-linux Debug executables with an
     \\export fn main() u8 entry point and imports of sibling Zig files.
@@ -40,6 +41,7 @@ pub const Test = struct {
     const Emit = union(enum) { none, temporary, path: []const u8 };
 
     root: []const u8,
+    zig_lib_dir: ?[]const u8,
     target: []const u8,
     filters: []const []const u8,
     emit: Emit,
@@ -48,6 +50,7 @@ pub const Test = struct {
 
 pub const Build = struct {
     root: []const u8,
+    zig_lib_dir: ?[]const u8,
     c_sources: []const []const u8,
     objects: []const []const u8,
     archives: []const []const u8,
@@ -95,7 +98,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var debug = false;
     var listen = false;
     var module_root = false;
-    // Maker supplies all five. Sibling imports don't use the library or global cache.
+    // Maker supplies all five. Only --zig-lib-dir also applies outside listen mode.
     const MakerOption = enum { @"--name", @"--cache-dir", @"--global-cache-dir", @"--build-root", @"--zig-lib-dir" };
     var maker: std.EnumMap(MakerOption, []const u8) = .{};
     var i: usize = 1;
@@ -190,6 +193,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     const file = root orelse return error.MissingRoot;
     const triple = target orelse "native";
     if (translate) return .{ .translate_c = .{ .header = file, .target = triple, .options = options.items } };
+    const zig_lib_dir = maker.fetchRemove(.@"--zig-lib-dir");
     if (!listen and (module_root or maker.count() != 0)) return error.UnsupportedOption;
     if (listen and output != null) return error.ListenWithExplicitOutput;
     const name = maker.get(.@"--name") orelse Io.Dir.path.stem(file);
@@ -197,6 +201,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
     if (is_test) return .{ .@"test" = .{
         .root = file,
+        .zig_lib_dir = zig_lib_dir,
         .target = triple,
         .filters = filters.items,
         .emit = emit,
@@ -204,6 +209,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     } };
     const build: Build = .{
         .root = file,
+        .zig_lib_dir = zig_lib_dir,
         .c_sources = c_sources.items,
         .objects = objects.items,
         .archives = archives.items,
@@ -255,6 +261,20 @@ test "build-obj accepts a destination but no executable entry or listener" {
     for ([_][]const u8{ "-fentry=start", "--listen=-" }) |arg| {
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-obj", "math.zig", arg }));
     }
+}
+
+test "Zig source commands retain --zig-lib-dir without enabling Maker options" {
+    const a = testing.allocator;
+    for ([_][]const u8{ "build-exe", "build-obj", "run", "test" }) |cmd| {
+        const parsed = try parse(a, &.{ cmd, "--zig-lib-dir", "my lib", "app.zig" });
+        switch (parsed) {
+            inline .build_exe, .build_obj, .run, .@"test" => |b| try testing.expectEqualStrings("my lib", b.zig_lib_dir.?),
+            else => unreachable,
+        }
+    }
+    try testing.expectError(error.DuplicateOption, parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "a", "--zig-lib-dir", "b" }));
+    try testing.expectError(error.MissingArgument, parse(a, &.{ "test", "a.zig", "--zig-lib-dir" }));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "lib", "--name", "app" }));
 }
 
 test "listen accepts one Maker root and confines output to its digest directory" {

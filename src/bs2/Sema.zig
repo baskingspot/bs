@@ -12,6 +12,7 @@ const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
 const ir = @import("ir");
 const iteration = @import("iteration");
+const names = @import("names");
 const Location = @import("source").Location;
 const subscript = @import("subscript");
 const Int = @import("types").Int;
@@ -45,14 +46,14 @@ const Local = union(enum) {
     }
 };
 pub const Dependency = struct {
-    target: Program.Target,
+    target: names.Path,
     order: u32,
     kind: union(enum) { call: Program.Signature, data: Program.Array },
 };
-const Binding = struct { dependency: Dependency, decl: Files.Decl };
+const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: []const usize = &.{} };
 
 arena: Allocator,
-files: *const Files,
+files: *Files,
 file: *const Files.File,
 values: std.ArrayList(ir.Value),
 arguments: std.ArrayList(ir.Ref),
@@ -65,15 +66,16 @@ variables: std.AutoHashMapUnmanaged(Inst.Ref, Typed),
 location: Location,
 reason: ?Reason,
 
-pub fn init(arena: Allocator, files: *const Files, file: *const Files.File) Sema {
+pub fn init(arena: Allocator, files: *Files, file: *const Files.File) Sema {
     return .{ .arena = arena, .files = files, .file = file, .values = .empty, .arguments = .empty, .blocks = .empty, .bindings = .empty, .reads = .empty, .locals = .empty, .variables = .empty, .location = undefined, .reason = null };
 }
 
-fn bind(s: *Sema, name: Program.Target, order: u32) !Binding {
-    var target = name;
-    const decl = try s.files.bind(s.file, &target);
-    const sig = (try decl.file.program.function(target.name)).signature;
-    return .{ .dependency = .{ .target = target, .order = order, .kind = .{ .call = sig } }, .decl = decl };
+fn bind(s: *Sema, target: names.Path, order: u32) !Binding {
+    var reached: std.ArrayList(usize) = .empty;
+    const decl = try s.files.bind(s.arena, s.file, target, &reached);
+    const p = &decl.file.program;
+    const sig = (try p.function(p.decls.keys()[decl.index])).signature;
+    return .{ .dependency = .{ .target = target, .order = order, .kind = .{ .call = sig } }, .decl = decl, .reached = reached.items };
 }
 
 fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
@@ -83,7 +85,7 @@ fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
     return .{
         .decl = .{ .file = s.file, .index = index },
         .dependency = .{
-            .target = .{ .owner = null, .name = p.decls.keys()[index] },
+            .target = .{ .start = .{ .decl = p.decls.keys()[index] } },
             .order = order,
             .kind = .{ .data = array },
         },
@@ -97,12 +99,15 @@ pub fn replay(s: *Sema, previous: []const Dependency) !bool {
         // diagnose an invalid binding in source evaluation order.
         const binding = switch (old.kind) {
             .call => |sig| blk: {
-                const current = s.bind(old.target, old.order) catch break;
+                const current = s.bind(old.target, old.order) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => break,
+                };
                 if (!sig.eql(&current.dependency.kind.call)) break;
                 break :blk current;
             },
             .data => |array| blk: {
-                const current = (s.bindArray(old.target.name, old.order) catch break) orelse break;
+                const current = (s.bindArray(old.target.start.decl, old.order) catch break) orelse break;
                 const next = current.dependency.kind.data;
                 if (array.operands.len != next.operands.len or !array.elem.same(next.elem)) break;
                 break :blk current;
@@ -798,12 +803,13 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
 fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: ?Program.Scalar, value: ir.Ref } {
     const p = &s.file.program;
     const d = p.data(i);
-    var target: Program.Target = undefined;
+    var target: names.Path = undefined;
+    var fields: [names.max_fields][]const u8 = undefined;
     var receiver: ?RecordValue = null;
     var buf: [ir.max_arguments]Inst.Ref = undefined;
     const args = if (p.tag(i) == .call) direct: {
         const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index);
-        target = .{ .owner = null, .name = try p.declName(call.data.callee) };
+        target = try names.read(&p.zir, call.data.callee, null, &fields);
         break :direct try p.arguments(call.end, call.data.flags.args_len, &buf);
     } else field: {
         const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
@@ -811,10 +817,11 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: ?Program.
         if (try s.localAt(call.data.obj_ptr, depth + 1)) |obj| {
             if (obj != .record) return error.UnsupportedExpression;
             receiver = obj.record;
-            target = .{ .owner = null, .name = try s.arena.print("{s}:{s}", .{ obj.record.ty.name, member }) };
-        } else target = .{ .owner = try p.declName(call.data.obj_ptr), .name = member };
+            target = .{ .start = .{ .decl = try s.arena.print("{s}:{s}", .{ obj.record.ty.name, member }) } };
+        } else target = try names.read(&p.zir, call.data.obj_ptr, member, &fields);
         break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
     };
+    target.fields = try s.arena.dupe([]const u8, target.fields);
     // The callee's namespace is reached before its arguments, even though
     // their calls precede this one in the relocation table.
     const binding = try s.bind(target, s.next_order);

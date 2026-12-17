@@ -1,9 +1,59 @@
-//! Select an upstream Zig executable from a caller-owned discovery snapshot.
+//! Select an upstream Zig executable and library from host observations.
 
 const std = @import("std");
 const testing = std.testing;
 
 pub const version = "0.17.1";
+
+/// Borrow the winning override. Only an absent override permits discovery.
+pub fn libraryOverride(flag: ?[]const u8, env: ?[]const u8) !?[]const u8 {
+    const path = try libraryPath(flag orelse env orelse return null);
+    return path;
+}
+
+fn libraryPath(dir: []const u8) ![]const u8 {
+    if (dir.len == 0 or std.mem.findScalar(u8, dir, 0) != null) return error.InvalidZigLibDir;
+    return dir;
+}
+
+/// Decode the selected compiler's `zig env` in the revision arena. Check
+/// the release again in case a shim changed since the version probe.
+pub fn libraryFromEnv(arena: std.mem.Allocator, output: [:0]const u8) ![]const u8 {
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const env = std.zon.parse.fromSlice(struct { version: []const u8, lib_dir: []const u8 }, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = output,
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.ParseZon => return error.InvalidZigEnv,
+        error.OutOfMemory => return err,
+    };
+    if (!std.mem.eql(u8, env.version, version)) return error.InvalidZigEnv;
+    return libraryPath(env.lib_dir);
+}
+
+test "library overrides are authoritative even when invalid" {
+    try testing.expectEqualStrings("flag", (try libraryOverride("flag", "env")).?);
+    try testing.expectEqualStrings("env", (try libraryOverride(null, "env")).?);
+    try testing.expectError(error.InvalidZigLibDir, libraryOverride(null, ""));
+    try testing.expect(try libraryOverride(null, null) == null);
+}
+
+test "zig env requires the selected release and decodes the library path" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][:0]const u8{
+        "bad output",
+        ".{ .version = \"0.17.1\" }",
+        ".{ .version = \"0.17.10\", .lib_dir = \"lib\" }",
+    }) |bad| try testing.expectError(error.InvalidZigEnv, libraryFromEnv(arena.allocator(), bad));
+    const good =
+        \\.{ .extra = .{}, .lib_dir = "a\"b/lib", .version = "0.17.1" }
+    ;
+    try testing.expectEqualStrings("a\"b/lib", try libraryFromEnv(arena.allocator(), good));
+}
 
 pub const Candidate = struct {
     path: []const u8,

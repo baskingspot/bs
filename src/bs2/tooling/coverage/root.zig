@@ -1,4 +1,5 @@
 //! Compile each behavior file as a separate test root. Never run the images.
+//! zig build coverage-bs2 -- [--individual] [behavior-directory]
 
 const std = @import("std");
 const Io = std.Io;
@@ -8,12 +9,9 @@ const testing = std.testing;
 
 const frontend = @import("frontend");
 const Session = @import("session");
+const runner = @import("test_runner");
 
-// Session may reject a declaration or import before it reaches discovery.
-// Count independently so those files' tests stay in the denominator.
-fn inventory(gpa: Allocator, bytes: [:0]const u8) !?usize {
-    var tree = try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
-    defer tree.deinit(gpa);
+fn inventory(tree: frontend.Ast) ?usize {
     if (tree.errors.len != 0) return null;
     var count: usize = 0;
     for (tree.rootDecls()) |node| count += @intFromBool(tree.nodeTag(node) == .test_decl);
@@ -26,7 +24,105 @@ const Blocker = struct {
     example: []const u8,
 };
 
+const Root = struct {
+    gpa: Allocator,
+    io: Io,
+    dir: Dir,
+    path: []const u8,
+    bytes: [:0]const u8,
+
+    fn dependency(root: Root, dep: []const u8) ![:0]u8 {
+        const relative = Session.stdRelative(dep);
+        const dir = if (relative != null) Dir.cwd() else root.dir;
+        const file = try Dir.path.join(root.gpa, if (relative) |name|
+            &.{ "upstream/lib/std", name }
+        else
+            &.{ Dir.path.dirname(root.path) orelse ".", dep });
+        defer root.gpa.free(file);
+        return dir.readFileAllocOptions(root.io, file, root.gpa, .limited(1 << 28), .of(u8), 0);
+    }
+
+    // I/O failures invalidate the measurement. Only compiler errors rank as blockers.
+    const Result = union(enum) { linked, unisolated, blocked: anyerror };
+
+    fn link(root: Root, count: ?usize, target: ?[]const u8) !Result {
+        var session = Session.init(root.gpa);
+        defer session.deinit();
+        const filters: []const []const u8 = if (target) |name| &.{name} else &.{};
+        _ = session.requestTests(Dir.path.basename(root.path), filters) catch |err| return .{ .blocked = err };
+        var next = session.supply(root.bytes) catch |err| return .{ .blocked = err };
+        while (next) |dep| {
+            const source = try root.dependency(dep);
+            defer root.gpa.free(source);
+            next = session.supply(source) catch |err| return .{ .blocked = err };
+        }
+        session.generate() catch |err| return .{ .blocked = err };
+        const image = session.finish() catch |err| return .{ .blocked = err };
+        defer root.gpa.free(image);
+        const tests = session.committed.?.tests.?;
+        if (target) |name| {
+            if (tests.len != 1 or tests[0].file_index != 0 or !std.mem.eql(u8, tests[0].name, name)) return .unisolated;
+        } else {
+            var roots: usize = 0;
+            for (tests) |t| roots += @intFromBool(t.file_index == 0);
+            if (roots != count) return error.DiscoveryMismatch;
+        }
+        return .linked;
+    }
+};
+
+const Individual = struct {
+    linked: usize = 0,
+    blocked: usize = 0,
+    unisolated: usize = 0,
+    blockers: std.array_hash_map.String(struct { count: usize, example: []const u8 }) = .empty,
+
+    fn retry(r: *Individual, arena: Allocator, root: Root, tree: frontend.Ast, count: usize) !void {
+        var zir = try frontend.AstGen.generate(root.gpa, tree);
+        defer zir.deinit(root.gpa);
+        if (zir.hasCompileErrors()) {
+            r.unisolated += count;
+            return;
+        }
+        var scratch = std.heap.ArenaAllocator.init(root.gpa);
+        defer scratch.deinit();
+        const tests = try runner.discoverFile(scratch.allocator(), &zir, 0, Dir.path.basename(root.path), &.{});
+        if (tests.len != count) return error.DiscoveryMismatch;
+        // Unnamed tests ignore every filter. A full name can still be a
+        // substring of another name. Don't attribute either failure to one test.
+        outer: for (tests) |t| {
+            for (tests) |other| {
+                if (zir.getDeclaration(other.decl).kind == .unnamed_test or
+                    (other.decl != t.decl and std.mem.find(u8, other.name, t.name) != null))
+                {
+                    r.unisolated += 1;
+                    continue :outer;
+                }
+            }
+            switch (try root.link(count, t.name)) {
+                .linked => r.linked += 1,
+                .unisolated => r.unisolated += 1,
+                .blocked => |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    r.blocked += 1;
+                    const entry = try r.blockers.getOrPut(arena, @errorName(err));
+                    if (!entry.found_existing) entry.value_ptr.* = .{
+                        .count = 0,
+                        .example = try arena.print("{s}: {s}", .{ root.path, t.name }),
+                    };
+                    entry.value_ptr.count += 1;
+                },
+            }
+        }
+    }
+
+    pub fn lessThan(r: *const Individual, a: usize, b: usize) bool {
+        return r.blockers.values()[a].count > r.blockers.values()[b].count;
+    }
+};
+
 const Report = struct {
+    individual: ?Individual = null,
     empty: usize = 0,
     unknown: usize = 0,
     compiled: usize = 0,
@@ -45,10 +141,12 @@ const Report = struct {
     }
 
     fn measure(r: *Report, arena: Allocator, gpa: Allocator, io: Io, dir: Dir, path: []const u8) !void {
-        const name = Dir.path.basename(path);
         const bytes = try dir.readFileAllocOptions(io, path, gpa, .limited(1 << 28), .of(u8), 0);
         defer gpa.free(bytes);
-        const count = try inventory(gpa, bytes);
+        // Session may reject declarations and imports before discovery.
+        var tree = try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
+        defer tree.deinit(gpa);
+        const count = inventory(tree);
         if (count == 0) {
             r.empty += 1;
             return;
@@ -57,28 +155,23 @@ const Report = struct {
         const n = count orelse 0;
         r.tests += n;
 
-        var session = Session.init(gpa);
-        defer session.deinit();
-        _ = session.requestTests(name, &.{}) catch |err| return r.block(arena, path, n, err);
-        var next = session.supply(bytes) catch |err| return r.block(arena, path, n, err);
-        while (next) |dep| {
-            const file = try Dir.path.join(gpa, &.{ Dir.path.dirname(path) orelse ".", dep });
-            defer gpa.free(file);
-            const source = try dir.readFileAllocOptions(io, file, gpa, .limited(1 << 28), .of(u8), 0);
-            defer gpa.free(source);
-            next = session.supply(source) catch |err| return r.block(arena, path, n, err);
+        const root: Root = .{ .gpa = gpa, .io = io, .dir = dir, .path = path, .bytes = bytes };
+        switch (try root.link(count, null)) {
+            .linked => {
+                r.compiled += 1;
+                r.linked += n;
+            },
+            .unisolated => unreachable,
+            .blocked => |err| {
+                try r.block(arena, path, n, err);
+                if (r.individual) |*individual| {
+                    if (count) |known| try individual.retry(arena, root, tree, known);
+                }
+            },
         }
-        session.generate() catch |err| return r.block(arena, path, n, err);
-        const image = session.finish() catch |err| return r.block(arena, path, n, err);
-        defer gpa.free(image);
-        var roots: usize = 0;
-        for (session.committed.?.tests.?) |t| roots += @intFromBool(t.file_index == 0);
-        if (roots != count) return error.DiscoveryMismatch;
-        r.compiled += 1;
-        r.linked += n;
     }
 
-    fn write(r: Report, out: *Io.Writer) !void {
+    fn write(r: *Report, out: *Io.Writer) !void {
         try out.print("Recursive .zig files as independent roots (compile + link only, no execution)\n" ++
             "{d} files: {d} without top-level tests (excluded)\n" ++
             "{d}/{d} attempted files compiled, {d} blocked ({d} with unknown test count)\n" ++
@@ -88,8 +181,21 @@ const Report = struct {
         if (r.blocked == 0) return;
         try out.writeAll("First blocker per file (tests count the whole file):\n");
         for (r.blockers.keys(), r.blockers.values(), 0..) |reason, b, i| {
-            if (i == 10) return out.print("  {d} other blocker kinds omitted\n", .{r.blockers.count() - i});
+            if (i == 10) {
+                try out.print("  {d} other blocker kinds omitted\n", .{r.blockers.count() - i});
+                break;
+            }
             try out.print("  {s}: {d} files, {d} tests (e.g. {f})\n", .{ reason, b.files, b.tests, std.zig.fmtString(b.example) });
+        }
+        if (r.individual) |*individual| {
+            try out.print("Blocked files: {d} tests linked individually, {d} blocked, {d} not isolated\n" ++
+                "{d}/{d} discovered tests linked in total (no execution)\n", .{
+                individual.linked, individual.blocked, individual.unisolated, r.linked + individual.linked, r.tests,
+            });
+            individual.blockers.sort(individual);
+            for (individual.blockers.keys(), individual.blockers.values()) |reason, b| {
+                try out.print("  {s}: {d} individual attempts (e.g. {f})\n", .{ reason, b.count, std.zig.fmtString(b.example) });
+            }
         }
     }
 };
@@ -101,8 +207,10 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len > 2) return error.ExpectedBehaviorDirectory;
-    const dir = try Dir.cwd().openDir(init.io, if (args.len == 2) args[1] else "upstream/test/behavior", .{ .iterate = true });
+    const individual = args.len > 1 and std.mem.eql(u8, args[1], "--individual");
+    const rest = args[1 + @as(usize, @intFromBool(individual)) ..];
+    if (rest.len > 1) return error.ExpectedBehaviorDirectory;
+    const dir = try Dir.cwd().openDir(init.io, if (rest.len == 1) rest[0] else "upstream/test/behavior", .{ .iterate = true });
     defer dir.close(init.io);
     var paths: std.ArrayList([]const u8) = .empty;
     var walker = try dir.walk(init.gpa);
@@ -113,7 +221,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (paths.items.len == 0) return error.NoZigFiles;
     std.mem.sort([]const u8, paths.items, {}, lessThan);
-    var report: Report = .{};
+    var report: Report = .{ .individual = if (individual) .{} else null };
     for (paths.items) |path| try report.measure(arena, std.heap.smp_allocator, init.io, dir, path);
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
@@ -146,4 +254,51 @@ test "only linked nonempty roots contribute tests, even when discovery precedes 
     try testing.expectEqual(3, report.tests);
     try testing.expectEqual(1, report.linked);
     try testing.expectEqual(2, report.blockers.get("UnsupportedImport").?.tests);
+}
+
+test "individual retries keep file totals separate and exclude ambiguous selections" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var report: Report = .{ .individual = .{} };
+    const cases = [_]Session.Source{
+        .{ .path = "whole.zig", .bytes = "test {}" },
+        .{ .path = "mixed.zig", .bytes =
+        \\test "prefix" {}
+        \\test "prefix longer" { return error.SkipZigTest; }
+        \\test "bad" { @compileError("blocked"); }
+        },
+        .{ .path = "unnamed.zig", .bytes = "test {} test \"bad\" { @compileError(\"blocked\"); }" },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = case.path, .data = case.bytes });
+        try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, case.path);
+    }
+    try testing.expectEqual(1, report.compiled);
+    try testing.expectEqual(2, report.blocked);
+    try testing.expectEqual(6, report.tests);
+    try testing.expectEqual(1, report.linked);
+    const individual = report.individual.?;
+    try testing.expectEqual(1, individual.linked);
+    try testing.expectEqual(3, individual.unisolated);
+    try testing.expectEqual(1, individual.blocked);
+    try testing.expectEqualStrings("mixed.zig: mixed.test.bad", individual.blockers.get("UnsupportedTest").?.example);
+}
+
+test "a linked image with zero matches or extra dependency tests is not an individual link" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.zig", .data = "pub fn f() u8 { return 1; } test {}" });
+    const root: Root = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .dir = tmp.dir,
+        .path = "a.zig",
+        .bytes = "const dep = @import(\"dep.zig\"); test \"one\" { if (dep.f() == 1) return error.Fail; }",
+    };
+    for ([_][]const u8{ "a.test.none", "a.test.one" }) |name| {
+        const result = try root.link(1, name);
+        try testing.expect(result == .unisolated);
+    }
 }

@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
 const Rel32 = @import("atom").Rel32;
+const import_path = @import("import_path");
 
 const start = "\xe8\x00\x00\x00\x00" ++ // call entry
     "\x0f\xb6\xf8" ++ // movzbl %al, %edi
@@ -65,11 +66,7 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
         slot.value_ptr.* = .{ .start = @intCast(end), .size = @intCast(atom.code.len) };
         if (std.mem.eql(u8, atom.name, entry)) entry_file = atom.file;
         if (!(try files.getOrPut(gpa, atom.file)).found_existing) {
-            if (std.mem.findAny(u8, atom.file, "\x00:") != null) return error.InvalidAtom;
-            var components = std.mem.splitScalar(u8, atom.file, '/');
-            while (components.next()) |part| {
-                if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidAtom;
-            }
+            if (!import_path.canonical(atom.file)) return error.InvalidAtom;
             header_size += atom.file.len + 4; // NUL, directory, timestamp, size
             if (header_size >= 0xfffffff0) return error.ImageTooLarge;
         }
@@ -112,7 +109,9 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
     const abbrev = str + strings;
     const info = abbrev + cu_abbrev.len;
     const line = info + cu_size;
-    var measure = Writer.Discarding.init(&.{});
+    // Avoid a virtual drain for every opcode and LEB128 byte while sizing.
+    var scratch: [256]u8 = undefined;
+    var measure = Writer.Discarding.init(&scratch);
     try writeLines(&measure.writer, atoms, &files, @intCast(header_size), first);
     const line_size = measure.fullCount() + 4;
     if (line_size >= 0xfffffff0) return error.ImageTooLarge;
@@ -341,7 +340,7 @@ test "DWARF file names preserve canonical package paths" {
     const image = try link(a, &.{main}, "main");
     defer a.free(image);
     try testing.expect(std.mem.find(u8, image, "a/.../b\\c.zig\x00\x00\x00\x00") != null);
-    for ([_][]const u8{ "", ".", "..", "/a", "a/", "a//b", "a/./b", "a/../b", "a/..", "a\x00b", "a:b" }) |bad| {
+    for ([_][]const u8{ "", ".", "..", "/a", "a/", "a//b", "a/./b", "a/../b", "a/..", "a\x00b", "a:b", "std:", "std:../x", "std:std:x" }) |bad| {
         main.file = bad;
         try testing.expectError(error.InvalidAtom, link(a, &.{main}, "main"));
     }

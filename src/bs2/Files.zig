@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const Diagnostic = @import("diagnostic").Diagnostic;
 const import_path = @import("import_path");
+const names = @import("names");
 
 const Program = @import("Program.zig");
 
@@ -17,6 +18,8 @@ pub const root = "root.zig";
 
 by_path: std.array_hash_map.String(*File),
 parsed: usize,
+/// Borrowed from the importing file until the next observation or rollback.
+missing: ?[]const u8 = null,
 
 pub const empty: Files = .{ .by_path = .empty, .parsed = 0 };
 
@@ -38,14 +41,15 @@ pub const File = struct {
         errdefer file.program.deinit(gpa);
         file.imports = .empty;
         try file.imports.ensureTotalCapacity(a, file.program.imports.len);
+        const std_file = import_path.stdRelative(path);
         for (file.program.imports) |literal| {
-            // The package supplies builtin, but we cannot bind its members yet.
-            if (std.mem.eql(u8, literal, "builtin")) continue;
-            const resolved = import_path.resolve(a, file.path, literal) catch |err| switch (err) {
+            if (std.mem.eql(u8, literal, "builtin") or std.mem.eql(u8, literal, "std")) continue;
+            const resolved = import_path.resolve(a, std_file orelse file.path, literal) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.NamedModule => if (std_file != null) continue else return error.UnsupportedImport,
                 else => return error.UnsupportedImport,
             };
-            file.imports.putAssumeCapacity(literal, resolved);
+            file.imports.putAssumeCapacity(literal, if (std_file != null) try std.mem.concat(a, u8, &.{ import_path.std_prefix, resolved }) else resolved);
         }
         const decls = &file.program.decls;
         const symbols = try a.alloc([]const u8, decls.count());
@@ -71,21 +75,45 @@ pub const Decl = struct {
     }
 };
 
-/// Resolve again on a hit: an edit outside the caller can redirect its
-/// import or hide a previously public declaration. Rebase both names onto
-/// the current files before the previous snapshot is released.
-pub fn bind(files: *const Files, caller: *const File, call: *Program.Target) !Decl {
-    const file = if (call.owner) |owner| imported: {
-        const literal = try caller.program.importPath(owner);
-        const path = caller.imports.get(literal) orelse return error.UnsupportedImport;
-        call.owner = caller.program.decls.getEntry(owner).?.key_ptr.*;
-        break :imported files.by_path.get(path) orelse return error.MissingFile;
-    } else caller;
-    const decls = &file.program.decls;
-    const index = decls.getIndex(call.name) orelse return error.UnknownFunction;
-    if (file != caller and !decls.values()[index].is_pub) return error.PrivateFunction;
-    call.name = decls.keys()[index];
-    return .{ .file = file, .index = index };
+/// Re-resolve the original name on every revision. The guide to the next
+/// namespace is its current alias initializer, not the previous callee.
+pub fn bind(files: *Files, scratch: Allocator, caller: *const File, call: names.Path, reached: *std.ArrayList(usize)) !Decl {
+    var file = caller;
+    var start = call.start;
+    var fields: [names.max_fields][]const u8 = undefined;
+    var rest = fields.len - call.fields.len;
+    @memcpy(fields[rest..], call.fields);
+    var public = false;
+    for (0..64) |_| switch (start) {
+        .import => |literal| {
+            const path = if (std.mem.eql(u8, literal, "std")) import_path.std_prefix ++ "std.zig" else file.imports.get(literal) orelse return error.UnsupportedImport;
+            const index = files.by_path.getIndex(path) orelse {
+                files.missing = path;
+                return error.MissingFile;
+            };
+            const imported = files.by_path.values()[index];
+            public = imported != file;
+            if (public and import_path.stdRelative(path) == null) try reached.append(scratch, index);
+            file = imported;
+            if (rest == fields.len) return error.ExpectedFunction;
+            start = .{ .decl = fields[rest] };
+            rest += 1;
+        },
+        .decl => |name| {
+            const p = &file.program;
+            const index = p.decls.getIndex(name) orelse return if (rest == fields.len) error.UnknownFunction else error.UnknownNamespace;
+            const decl = p.decls.values()[index];
+            if (public and !decl.is_pub) return error.PrivateFunction;
+            public = false;
+            if (rest == fields.len and (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl)) return .{ .file = file, .index = index };
+            if (decl.kind != .@"const" or decl.type_body != null) return error.ExpectedNamespace;
+            const body = decl.value_body orelse return error.ExpectedNamespace;
+            const alias = names.read(&p.zir, try p.result(body), null, fields[0..rest]) catch return error.ExpectedNamespace;
+            start = alias.start;
+            rest -= alias.fields.len;
+        },
+    };
+    return error.NameTooDeep;
 }
 
 pub fn checkPath(path: []const u8) !void {
@@ -102,6 +130,10 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8
         break :reuse try File.parse(gpa, path, bytes, failure);
     };
     files.by_path.putAssumeCapacity(file.path, file);
+    files.missing = null;
+    // Only demand pulls files from library namespaces. Loading std.zig
+    // must not read every std module or register their tests.
+    if (import_path.stdRelative(path) != null) return &.{};
     return file.imports.values();
 }
 

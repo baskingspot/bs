@@ -11,6 +11,7 @@ const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+const import_path = @import("import_path");
 const ir = @import("ir");
 const iteration = @import("iteration");
 const LineIndex = @import("source").LineIndex;
@@ -78,7 +79,16 @@ pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:
         const decl = zir.getDeclaration(i);
         switch (decl.kind) {
             .unnamed_test, .@"test", .decltest => continue,
-            else => {},
+            // bs2 owns startup. Loading a library namespace does not run
+            // the standard library's startup or test registration blocks.
+            .@"comptime" => if (std.mem.eql(u8, file_path, import_path.std_prefix ++ "std.zig")) continue else return error.UnsupportedDeclaration,
+            .@"var" => if (decl.linkage == .normal) {
+                const name = zir.nullTerminatedString(decl.name);
+                if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
+                _ = try p.indexDecl(arena, name, decl);
+                continue;
+            },
+            .@"const" => {},
         }
         if (decl.kind != .@"const" or decl.name == .empty or decl.lib_name != .empty or
             decl.align_body != null or decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
@@ -263,6 +273,7 @@ pub const Array = struct {
 };
 
 pub fn constantArray(p: *const Program, decl: Inst.Declaration.Unwrapped) !?Array {
+    if (decl.kind != .@"const") return null;
     const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
     switch (p.tag(i)) {
         .array_init, .struct_init_empty, .struct_init_empty_result => {},
@@ -444,19 +455,6 @@ pub fn constantValue(p: *const Program, decl: Inst.Declaration.Unwrapped) !Const
     const ty = if (decl.type_body) |body| try intType(try p.result(body)) else null;
     if (ty) |t| if (!t.fits(n)) return error.OutOfRange;
     return .{ .number = n, .ty = ty };
-}
-
-/// A direct call reads the callee's signature, never its body. Rebind on
-/// cache hits too: the same signature can now name an external symbol.
-pub const Target = struct { owner: ?[]const u8, name: []const u8 };
-
-pub fn importPath(p: *const Program, owner: []const u8) ![]const u8 {
-    const decl = p.decls.get(owner) orelse return error.UnknownNamespace;
-    const ref = try p.result(decl.value_body orelse return error.ExpectedNamespace);
-    const i = ref.toIndex() orelse return error.ExpectedNamespace;
-    if (p.tag(i) != .import or decl.type_body != null) return error.ExpectedNamespace;
-    const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
-    return p.zir.nullTerminatedString(imp.path);
 }
 
 pub fn declName(p: *const Program, ref: Inst.Ref) ![]const u8 {

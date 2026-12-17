@@ -14,6 +14,8 @@ Both commands also accept `.c` sources. The driver selects Zig 0.17.1 via `BS_ZI
 
 `zig build coverage-bs2` compiles and links each Zig 0.17.1 behavior file as an independent test root. It inventories top-level tests before asking the session to compile. A failed file contributes no linked tests. The baseline was 0 of 122 roots, with 2,258 tests and 11 additional files without top-level tests. Nested imports brought that to 1 root and 1 test. This is a measure of reach, not a count of passing tests. It runs no images and stays out of the edit loop. Separately, `bs2 test upstream/test/behavior/decltest.zig` runs that first root unmodified.
 
+`zig build coverage-bs2 -- --individual` also retries unambiguous filters in blocked files. A retry must select exactly one test with the expected name from the root. Unnamed tests, overlapping names and other ambiguous selections do not earn credit. With namespace aliases, 5 additional tests linked, 2,055 failed to link and 197 could not be isolated. The largest blocker was namespace resolution in 1,131 attempts, including checks of `builtin.zig_backend`.
+
 Unsigned operations support `u8`, `u16`, `u32`, `u64` and pointer-sized `usize` on x86_64. A separate generated grid compared 2,899 checks with upstream Zig in Debug. The composition suite checks the high bit across calls, loop transfers, saturation, division, reversal and checked narrowing.
 
 The corresponding signed types support comparisons, checked and wrapping arithmetic, widening and checked casts. A native comparison with Zig matched 256 cases, including 82 traps. Signed division, shifts, saturation and signed `extern` declarations are still unsupported. Unsigned shifts check the count before x86 can mask it. The interpreter exercises all 65,536 pairs of `u8` operands and `i8` counts, including negative counts.
@@ -41,7 +43,11 @@ fn increment(x: u8) u8 { return x + 1; }
 test "increment" { if (increment(41) != 42) return error.Wrong; }
 ```
 
-Tests and private `!void` functions can propagate errors through direct `try` calls. Success continues, `error.SkipZigTest` skips the test and any other error fails it. These are the only observable cases for now. General error payloads, nested tests and `std.testing` are still out of scope for this slice. A selected unsupported body fails compilation.
+Tests and private `!void` functions can propagate errors through direct `try` calls. Success continues, `error.SkipZigTest` skips the test and any other error fails it. These are the only observable cases for now. General error payloads and nested tests are still out of scope. A selected unsupported body fails compilation.
+
+`try std.testing.expect(condition)` compiles the actual function in Zig 0.17.1's `testing.zig`. A call through a direct import, a namespace or a function alias records the spelling used by the caller. Each revision resolves that path again to check visibility, signature and demand. An unchanged caller can redirect its relocation without regenerating code. Only reached project namespaces register tests.
+
+The driver locates std through `--zig-lib-dir`, `ZIG_LIB_DIR` or the selected compiler's `zig env`, in that order. `std:std.zig` and the project's `std.zig` have distinct identities. A missing library source suspends analysis at the current declaration. The session retains earlier units and asks the driver for just that file. Cancellation discards the attempt. The compiler still supplies its own startup and skips the standard library root's startup and import checks. Most standard library functions, including generic assertions, still need more language support.
 
 Unsigned `+`, `-` and `*` diagnose constant overflow and trap at runtime. Wrapping and saturating forms use the operand width before return coercion. For instance, `@as(u8, 16) *% 16` yields zero and `@as(u8, 16) *| 16` yields 255 even in a `u16` return. Two untyped literals have no width at which to wrap or saturate. Bitwise `&`, `|` and `^` use the same coercions. `~` needs a typed operand and lowers to XOR with that width's mask.
 

@@ -13,7 +13,7 @@ test "canonical requests collapse aliases and cycles without admitting package e
         \\const b = @import("sub/x/../lib.zig");
         \\export fn answer() u8 { return a.leaf() + b.leaf(); }
     ;
-    for ([_][:0]const u8{ "../../outside.zig", "/abs.zig", "std", "unknown" }) |bad| {
+    for ([_][:0]const u8{ "../../outside.zig", "/abs.zig", "std:std.zig", "unknown" }) |bad| {
         _ = try s.request("app.zig", "answer");
         try testing.expectEqualStrings("sub/lib.zig", (try s.supply(root)).?);
         const src = try gpa.printSentinel("const bad = @import(\"{s}\");", .{bad}, 0);
@@ -128,5 +128,90 @@ test "test discovery follows selected callers and replays nested calls in namesp
         try testing.expectEqual(case[1].len, tests.len);
         for (case[1], tests) |expected, actual| try testing.expectEqualStrings(expected, actual.name);
         try testing.expectEqual(case[2], s.committed.?.reused);
+    }
+}
+
+test "library demand suspends one declaration and rebinds aliases after cancellation and redirects" {
+    const root =
+        \\const lib = @import("std");
+        \\const local = @import("std.zig");
+        \\const get = lib.api.pick;
+        \\export fn first() u8 { return local.pick(); }
+        \\export fn answer() u16 { return get(); }
+    ;
+    const local = "pub fn pick() u8 { return 17; }";
+    const left = "pub const api = @import(\"lib/a.zig\"); const unused = @import(\"no.zig\");";
+    const right = "pub const api = @import(\"b.zig\");";
+    const narrow = "pub fn pick() u8 { return 42; }";
+    const wide = "pub fn pick() u16 { return 999; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, []const u8, [:0]const u8, usize }{
+        .{ left, "std:lib/a.zig", narrow, 0 },
+        .{ right, "std:b.zig", narrow, 3 },
+        .{ right, "std:b.zig", wide, 2 },
+        .{ right, "std:b.zig", wide, 4 },
+        .{ left, "std:lib/a.zig", narrow, 2 },
+    }) |edit| {
+        const sources = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "std.zig", .bytes = local },
+            .{ .path = "std:std.zig", .bytes = edit[0] },
+            .{ .path = edit[1], .bytes = edit[2] },
+        };
+        try testing.expectError(error.MissingFile, s.beginFiles(sources[0..3], "answer"));
+        _ = try s.request("root.zig", "answer");
+        try testing.expectEqualStrings("std.zig", (try s.supply(root)).?);
+        try testing.expectEqualStrings("std:std.zig", (try s.supply(local)).?);
+        try testing.expectEqualStrings(edit[1], (try s.supply(edit[0])).?);
+        try testing.expectError(error.Pending, s.finish());
+        try testing.expectEqual(null, try s.next(gpa));
+        s.cancel();
+        const image = try s.compileFiles(&sources, "answer");
+        defer gpa.free(image);
+        try testing.expectEqual(edit[3], s.committed.?.reused);
+        try testing.expectEqual(4, s.committed.?.files.by_path.count());
+        try testing.expectEqualStrings(edit[1], s.committed.?.files.by_path.keys()[3]);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        const clean = try fresh.compileFiles(&sources, "answer");
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+    }
+    _ = try s.request("root.zig", "answer");
+    _ = try s.supply(root);
+    _ = try s.supply(local);
+    try testing.expectError(error.PrivateFunction, s.supply("const api = @import(\"lib/a.zig\");"));
+    const unused = "const lib = @import(\"std\"); export fn answer() u8 { return 17; }";
+    gpa.free(try s.compile(unused, "answer"));
+    try testing.expectEqual(1, s.committed.?.files.by_path.count());
+}
+
+test "test discovery visits intermediate aliases in the project and excludes library tests" {
+    const sources = std.StaticStringMap([:0]const u8).initComptime(.{
+        .{
+            "root.zig",
+            \\const choose = @import("facade.zig").api.choose;
+            \\test "first" { if (choose() != 7) return error.Bad; }
+            \\test "second" { try @import("std").testing.expect(choose() == 7); }
+        },
+        .{ "facade.zig", "pub const api = @import(\"leaf.zig\"); test \"middle\" {}" },
+        .{ "leaf.zig", "pub fn choose() u8 { return 7; } test \"last\" {}" },
+        .{ "std:std.zig", "pub const testing = @import(\"testing.zig\"); test { @compileError(\"library\"); }" },
+        .{ "std:testing.zig", "pub fn expect(ok: bool) !void { if (!ok) return error.Bad; } test \"never\" {}" },
+    });
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]usize{ 0, 6 }) |expected_reuse| {
+        var requested: ?[]const u8 = try s.requestTests("root.zig", &.{});
+        while (requested) |path| requested = try s.supply(sources.get(path).?);
+        try s.generate();
+        gpa.free(try s.finish());
+        const tests = s.committed.?.tests.?;
+        try testing.expectEqual(4, tests.len);
+        for ([_][]const u8{ "root.test.first", "root.test.second", "facade.test.middle", "leaf.test.last" }, tests) |name, t| {
+            try testing.expectEqualStrings(name, t.name);
+        }
+        try testing.expectEqual(expected_reuse, s.committed.?.reused);
     }
 }

@@ -117,7 +117,8 @@ pub fn build(b: *std.Build) void {
     const diagnostic = domains.add("common/diagnostic");
     diagnostic.addImport("source", source);
     bs2.addImport("source", source);
-    bs2.addImport("import_path", domains.add("common/import_path"));
+    const import_path = domains.add("common/import_path");
+    bs2.addImport("import_path", import_path);
     bs2.addImport("diagnostic", diagnostic);
     const platform = domains.add("common/target");
     const cli = domains.add("driver/cli");
@@ -139,6 +140,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("objects", objects);
     const elf = domains.add("link/elf");
     elf.addImport("atom", atom);
+    elf.addImport("import_path", import_path);
     bs2.addImport("atom", atom);
     bs2.addImport("elf", elf);
     const relocatable = domains.add("link/elf_relocatable");
@@ -146,7 +148,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("elf_relocatable", relocatable);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
-    inline for (.{ "aggregate", "iteration", "subscript", "error_flow" }) |name| {
+    inline for (.{ "aggregate", "iteration", "subscript", "error_flow", "names" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport(frontend.name, frontend.module);
         bs2.addImport(name, module);
@@ -162,6 +164,7 @@ pub fn build(b: *std.Build) void {
     unit_step.dependOn(bs2_step);
     const coverage = domains.add("tooling/coverage");
     coverage.addImport("session", bs2);
+    coverage.addImport("test_runner", runner);
     coverage.addImport(frontend.name, frontend.module);
     const measure = b.addRunArtifact(b.addExecutable(.{ .name = "coverage-bs2", .root_module = coverage }));
     measure.addPassthruArgs();
@@ -226,21 +229,22 @@ pub fn build(b: *std.Build) void {
         cc_step.dependOn(&invalid.step);
         const suite = inputs.add("suite.zig",
             \\const lib = @import("lib.zig");
+            \\const expect = @import("std").testing.expect;
             \\fn next(x: u8) u8 { return x + 1; }
             \\test "selected pass" {
             \\    const x = lib.leaf();
             \\    if (x != 40) return error.Wrong;
-            \\    if (next(x) != 41) return error.Wrong;
+            \\    try expect(next(x) == 41);
             \\}
             \\test "other" { @compileError("filtered"); }
             \\test "selected fail" {
-            \\    if (lib.leaf() != 41) return error.Wrong;
+            \\    try expect(lib.leaf() == 41);
             \\    if (next(255) == 0) return error.SkipZigTest;
             \\}
             \\test { return error.SkipZigTest; }
         );
         const check = b.addRunArtifact(driver_exe);
-        check.addArgs(&.{ "test", "--test-filter", "selected" });
+        check.addArgs(&.{ "test", "--test-filter", "selected", "--zig-lib-dir", zig_lib_dir });
         check.addFileArg(suite);
         check.expectExitCode(1);
         check.expectStdErrEqual("1/3 suite.test.selected pass...OK\n2/3 suite.test.selected fail...FAIL\n3/3 suite.test_0...SKIP\n1 passed; 1 skipped; 1 failed.\n");

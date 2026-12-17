@@ -147,6 +147,8 @@ fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, 
 const Revision = struct {
     arena: Allocator,
     root: []const u8,
+    compiler: ?[]const u8 = null,
+    zig_lib_dir: ?[]const u8 = null,
     reading: ?[]const u8,
     inputs: std.ArrayList(u8),
     cc_errors: Io.Writer.Allocating,
@@ -158,8 +160,32 @@ const Revision = struct {
     }
 
     fn path(r: *Revision, name: []const u8) ![]const u8 {
+        if (Session.stdRelative(name)) |relative| return Dir.path.join(r.arena, &.{ r.zig_lib_dir.?, "std", relative });
         const parent = Dir.path.dirname(r.root) orelse return r.arena.dupe(u8, name);
         return Dir.path.join(r.arena, &.{ parent, name });
+    }
+
+    fn upstream(r: *Revision, process: std.process.Init) ![]const u8 {
+        if (r.compiler) |zig| return zig;
+        const zig = try c_sources.discover(r.arena, process.io, process.environ_map);
+        r.compiler = zig;
+        return zig;
+    }
+
+    fn library(r: *Revision, process: std.process.Init, command: cli.Command) ![]const u8 {
+        const flag = switch (command) {
+            .build_exe, .build_obj, .run => |b| b.zig_lib_dir,
+            .@"test" => |t| t.zig_lib_dir,
+            else => unreachable,
+        };
+        if (try toolchain.libraryOverride(flag, process.environ_map.get("ZIG_LIB_DIR"))) |lib| return lib;
+        const result = try std.process.run(r.arena, process.io, .{
+            .argv = &.{ try r.upstream(process), "env" },
+            .stdout_limit = .limited(64 * 1024),
+            .stderr_limit = .limited(4096),
+        });
+        if (!result.term.success()) return error.ZigEnvFailed;
+        return toolchain.libraryFromEnv(r.arena, try r.arena.dupeSentinel(u8, result.stdout, 0));
     }
 
     fn watch(r: *Revision, input: []const u8) !void {
@@ -191,6 +217,9 @@ const Revision = struct {
         const listen = command == .build_exe and command.build_exe.listen != null;
         if (listen) for (command.build_exe.c_sources) |source| try r.watch(source);
         while (requested) |name| {
+            if (r.zig_lib_dir == null and Session.stdRelative(name) != null) {
+                r.zig_lib_dir = try r.library(process, command);
+            }
             const input = try r.path(name);
             if (listen) try r.watch(input);
             r.reading = input;
@@ -206,7 +235,7 @@ const Revision = struct {
                 try r.readInputs(io, b.objects, objects[0..b.objects.len], listen);
                 try r.readInputs(io, b.archives, archives, listen);
                 if (b.c_sources.len != 0) {
-                    const zig = try c_sources.discover(r.arena, io, process.environ_map);
+                    const zig = try r.upstream(process);
                     const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
                     const cache = if (b.listen) |opts| opts.cache_dir else ".zig-cache/bs2";
                     var headers: std.ArrayList([]const u8) = .empty;
