@@ -167,7 +167,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, namespace }, scra
             };
             const imported = files.by_path.values()[index];
             public = imported != file;
-            if (public and import_path.isMain(path)) try reached.append(scratch, index);
+            if (public) try reached.append(scratch, index);
             file = imported;
             if (kind == .namespace and rest == fields.len) return;
             if (rest == fields.len) return error.ExpectedFunction;

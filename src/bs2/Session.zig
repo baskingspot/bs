@@ -104,6 +104,7 @@ const Snapshot = struct {
     const Work = union(enum) { function: Files.Decl, test_root: runner.Test };
     const Queue = struct {
         scratch: Allocator,
+        selection: ?TestSelection,
         work: std.array_hash_map.String(Work) = .empty,
         roots: std.ArrayList(usize) = .empty,
         ready_root: ?usize = null,
@@ -111,21 +112,25 @@ const Snapshot = struct {
         functions: std.ArrayList(usize) = .empty,
         tests: std.ArrayList(runner.Test) = .empty,
         symbols: std.ArrayList([]const u8) = .empty,
-        seen: []bool = &.{},
+        seen: std.AutoHashMapUnmanaged(usize, void) = .empty,
+        checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index }) = .empty,
+        checked: usize = 0,
 
         fn exports(q: *Queue, file: *const Files.File) !void {
             for (file.program.decls.keys(), file.program.decls.values(), 0..) |name, decl, index| {
                 if (decl.linkage != .@"export") continue;
                 if (q.work.contains(name)) return error.DuplicateSymbol;
-                if (q.seen.len != 0) try q.roots.append(q.scratch, q.work.count());
+                if (q.selection != null) try q.roots.append(q.scratch, q.work.count());
                 try q.work.put(q.scratch, name, .{ .function = file.declaration(index) });
             }
         }
 
-        fn reach(q: *Queue, s: *Snapshot, index: usize, selection: TestSelection) !void {
-            if (q.seen[index]) return;
-            q.seen[index] = true;
+        fn reach(q: *Queue, s: *Snapshot, index: usize) !void {
+            if ((try q.seen.getOrPut(q.scratch, index)).found_existing) return;
             const file = s.files.by_path.values()[index];
+            for (file.program.checks) |i| try q.checks.append(q.scratch, .{ .file = file, .index = i });
+            const selection = q.selection orelse return;
+            if (!import_path.isMain(file.path)) return;
             try q.exports(file);
             const a = s.arena.allocator();
             const tests = switch (selection) {
@@ -147,12 +152,17 @@ const Snapshot = struct {
             try q.tests.appendSlice(a, tests);
         }
 
+        fn follow(q: *Queue, s: *Snapshot, sema: *const Sema, targets: *std.ArrayList([]const usize)) !void {
+            try sema.orderedTargets(targets);
+            for (targets.items) |path| for (path) |index| try q.reach(s, index);
+        }
+
         fn next(q: *Queue, i: usize) ?usize {
             if (q.retry) |index| {
                 q.retry = null;
                 return index;
             }
-            if (q.seen.len == 0) return if (i < q.work.count()) i else null;
+            if (q.selection == null) return if (i < q.work.count()) i else null;
             // Zig 0.17 swap-removes the first ready function. The next
             // declaration is already at the head when this body adds roots.
             if (q.functions.items.len != 0) return q.functions.swapRemove(0);
@@ -164,12 +174,9 @@ const Snapshot = struct {
 
     fn roots(s: *Snapshot, selection: ?TestSelection) !Queue {
         const scratch = s.pending.allocator();
-        var queue: Queue = .{ .scratch = scratch };
-        if (selection) |tests| {
-            queue.seen = try scratch.alloc(bool, s.files.by_path.count());
-            @memset(queue.seen, false);
-            try queue.reach(s, 0, tests);
-        } else {
+        var queue: Queue = .{ .scratch = scratch, .selection = selection };
+        try queue.reach(s, 0);
+        if (selection == null) {
             for (s.files.by_path.values()) |file| try queue.exports(file);
             if (s.entry) |name| {
                 if (queue.work.get(name)) |entry| {
@@ -197,10 +204,25 @@ const Snapshot = struct {
         return queue;
     }
 
-    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator, selection: ?TestSelection) !?[]const u8 {
+    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator) !?[]const u8 {
         const a = s.arena.allocator();
         var targets: std.ArrayList([]const usize) = .empty;
-        while (queue.next(s.units.count())) |i| {
+        while (true) {
+            // A file check may reach more files, but never emits a unit.
+            // Advance only after success so a missing file retries this check.
+            while (queue.checked < queue.checks.items.len) : (queue.checked += 1) {
+                const check = queue.checks.items[queue.checked];
+                const caller: Files.Decl = .init(check.file, check.file.program.zir.getDeclaration(check.index), "");
+                var evaluation = Comptime.init(session.gpa);
+                var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
+                sema.checkDeclaration(check.index) catch |err| {
+                    if (err == error.MissingFile) return s.files.missing.?;
+                    try session.saveFailure(&sema);
+                    return err;
+                };
+                try queue.follow(s, &sema, &targets);
+            }
+            const i = queue.next(s.units.count()) orelse break;
             const key = queue.work.keys()[i];
             const work = queue.work.values()[i];
             const file = if (work == .function) work.function.file else s.files.by_path.values()[work.test_root.file_index];
@@ -236,11 +258,7 @@ const Snapshot = struct {
                         return s.files.missing.?;
                     }
                     if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
-                    if (sema.diagnostic) |d| {
-                        try session.saveDiagnostic(d);
-                    } else if (sema.reason) |reason| {
-                        try session.saveDiagnostic(.at((sema.error_file orelse file).path, sema.location, reason));
-                    }
+                    try session.saveFailure(&sema);
                     return err;
                 };
                 const input = try s.pending.allocator().create(ir.Function);
@@ -248,10 +266,7 @@ const Snapshot = struct {
                 state = .{ .ready = input };
                 line = sema.location.line;
             }
-            if (selection) |tests| {
-                try sema.orderedTargets(&targets);
-                for (targets.items) |path| for (path) |index| try queue.reach(s, index, tests);
-            }
+            try queue.follow(s, &sema, &targets);
             const imports = try a.alloc(Sema.ImportRead, sema.imports.items.len);
             for (sema.imports.items, imports) |imp, *read| {
                 read.* = imp.read;
@@ -283,7 +298,7 @@ const Snapshot = struct {
                         const slot = try queue.work.getOrPut(queue.scratch, symbol);
                         if (!slot.found_existing) {
                             slot.value_ptr.* = .{ .function = binding.decl };
-                            if (selection != null) try queue.functions.append(queue.scratch, slot.index);
+                            if (queue.selection != null) try queue.functions.append(queue.scratch, slot.index);
                         }
                     },
                     .string => |bytes| {
@@ -326,7 +341,7 @@ const Snapshot = struct {
                 .state = state,
             });
         }
-        if (selection != null) {
+        if (queue.selection != null) {
             s.tests = queue.tests.items;
             s.test_symbols = queue.symbols.items;
         }
@@ -457,7 +472,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     if (d.queue == null) d.queue = try d.snapshot.roots(d.selection);
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
-    if (try d.snapshot.prepare(s, &d.queue.?, scratch.allocator(), d.selection)) |needed| {
+    if (try d.snapshot.prepare(s, &d.queue.?, scratch.allocator())) |needed| {
         try d.paths.put(arena, needed, {});
         return needed;
     }
@@ -476,6 +491,14 @@ fn sameEntry(a: *const Snapshot, b: *const Snapshot) bool {
 pub fn cancel(s: *Session) void {
     s.clearDiagnostic();
     s.rollback();
+}
+
+fn saveFailure(s: *Session, sema: *const Sema) !void {
+    if (sema.diagnostic) |d| {
+        try s.saveDiagnostic(d);
+    } else if (sema.reason) |reason| {
+        try s.saveDiagnostic(.at((sema.error_file orelse sema.file).path, sema.location, reason));
+    }
 }
 
 fn saveDiagnostic(s: *Session, borrowed: Diagnostic) !void {

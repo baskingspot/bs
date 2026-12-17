@@ -5,6 +5,76 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "file comptime follows reached namespaces through cycles and failed edits" {
+    const root =
+        \\const unused = @import("bad.zig");
+        \\comptime {}
+        \\comptime {
+        \\    if (@import("lib.zig").read() != 42) @compileError("wrong answer");
+        \\}
+        \\export fn main() u8 { return 17; }
+        \\test "root" {}
+    ;
+    const lib = "pub fn read() u8 { return 42; } comptime { _ = @import(\"leaf.zig\"); } test \"library\" {}";
+    const leaf = "comptime { _ = @import(\"lib.zig\"); } test \"leaf\" {}";
+    var sources = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+        .{ .path = "leaf.zig", .bytes = leaf },
+        .{ .path = "bad.zig", .bytes = "comptime { @compileError(\"unreached\"); }" },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compileFiles(&sources, "main");
+    defer gpa.free(image);
+    try testing.expectEqual(1, s.committed.?.units.count());
+    sources[1].bytes = "pub fn read() u8 { return 41; }";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&sources, "main"));
+    try testing.expectEqualStrings("wrong answer", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(4, s.diagnostic.?.location.line);
+    sources[1].bytes = lib;
+    sources[2].bytes = "comptime { @compileError(\"reached\"); }";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&sources, "main"));
+    try testing.expectEqualStrings("leaf.zig", s.diagnostic.?.file);
+    try testing.expectEqualStrings("reached", s.diagnostic.?.reason.lowering);
+    sources[2].bytes = leaf ++ "\n";
+    const recovered = try s.compileFiles(&sources, "main");
+    defer gpa.free(recovered);
+    try testing.expectEqual(null, s.diagnostic);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqualSlices(u8, image, recovered);
+
+    const names = [_][]const u8{ "root.test.root", "lib.test.library", "leaf.test.leaf" };
+    for ([_][]const []const u8{ &.{}, &.{"leaf"} }, 0..) |filters, i| {
+        var next: ?[]const u8 = try s.requestTests("root.zig", filters);
+        while (next) |path| {
+            for (sources) |src| {
+                if (std.mem.eql(u8, src.path, path)) {
+                    next = try s.supply(src.bytes);
+                    break;
+                }
+            } else return error.UnexpectedFile;
+        }
+        const expected = if (i == 0) &names else names[2..];
+        const selected = s.state.building.tests.?;
+        try testing.expectEqual(expected.len, selected.len);
+        for (expected, selected) |name, t| try testing.expectEqualStrings(name, t.name);
+        s.cancel();
+    }
+}
+
+test "a file comptime block can suspend for a library without registering its tests" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqualStrings("std:std.zig", (try s.supply("comptime { _ = @import(\"std\").lib; } test {}")).?);
+    try testing.expectEqualStrings("std:lib.zig", (try s.supply("pub const lib = @import(\"lib.zig\");")).?);
+    try testing.expectEqualStrings("std:check.zig", (try s.supply("test {} comptime { _ = @import(\"check.zig\"); }")).?);
+    try testing.expectEqual(null, try s.supply("test {}"));
+    try testing.expectEqual(1, s.state.building.tests.?.len);
+    try testing.expectEqual(1, s.state.building.units.count());
+}
+
 test "changing a comptime argument stops demanding a broken transitive body" {
     const taken = "export fn main() u8 { const n = comptime @import(\"helper.zig\").pick(1); return n; }";
     const skipped = "export fn main() u8 { const n = comptime @import(\"helper.zig\").pick(0); return n; }";

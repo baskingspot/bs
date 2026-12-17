@@ -30,6 +30,7 @@ borrowed: bool,
 decls: std.array_hash_map.String(Decl),
 records: std.array_hash_map.String(*const Record),
 imports: []const []const u8,
+checks: []const Inst.Index,
 
 /// Let the frontend free temporary buffers as it goes. Only the declaration
 /// and import indexes live in the same arena as the source.
@@ -74,7 +75,7 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         };
         return if (syntax) error.Syntax else error.Lowering;
     }
-    var p: Program = .{ .tree = tree, .lines = lines, .zir = zir, .borrowed = true, .decls = .empty, .records = .empty, .imports = &.{} };
+    var p: Program = .{ .tree = tree, .lines = lines, .zir = zir, .borrowed = true, .decls = .empty, .records = .empty, .imports = &.{}, .checks = &.{} };
     const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
     if (index != 0) {
         const header = zir.extraData(Inst.Imports, index);
@@ -89,13 +90,17 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
     }
     const decls = zir.getStructDecl(.main_struct_inst).decls;
     try p.decls.ensureTotalCapacity(arena, decls.len);
+    var checks: std.ArrayList(Inst.Index) = .empty;
     for (decls) |i| {
         const decl = zir.getDeclaration(i);
         switch (decl.kind) {
             .unnamed_test, .@"test", .decltest => continue,
             // bs2 owns startup. Loading a library namespace does not run
             // the standard library's startup or test registration blocks.
-            .@"comptime" => if (std.mem.eql(u8, file_path, import_path.std_prefix ++ "std.zig")) continue else return error.UnsupportedDeclaration,
+            .@"comptime" => {
+                if (!std.mem.eql(u8, file_path, import_path.std_prefix ++ "std.zig")) try checks.append(arena, i);
+                continue;
+            },
             .@"var", .@"const" => {},
         }
         if (decl.name == .empty) return error.UnsupportedDeclaration;
@@ -104,6 +109,7 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         const value = try p.indexDecl(arena, name, decl) orelse continue;
         if (p.tag(value) == .extended and p.data(value).extended.opcode == .struct_decl) try p.indexRecord(arena, name, value);
     }
+    p.checks = checks.items;
     return p;
 }
 

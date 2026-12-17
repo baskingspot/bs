@@ -1,4 +1,5 @@
-//! Direct explicit comptime calls in successful Zig 0.17 AstGen output.
+//! File-level comptime declarations and direct explicit comptime calls in
+//! successful Zig 0.17 AstGen output.
 //! Sema owns name resolution, argument bodies, execution and result types.
 
 const testing = @import("std").testing;
@@ -7,6 +8,32 @@ const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+
+pub const Declaration = struct {
+    baseline: Ast.Node.Index,
+    statements: []const Ast.Node.Index,
+    body: []const Inst.Index,
+};
+
+/// Pass an index from the main struct's decls. Statements borrow the tree
+/// or buf; body borrows ZIR and excludes only the declaration's void exit.
+/// Sema must account for every statement, including unsupported effects.
+pub fn decodeDeclaration(tree: Ast, zir: Zir, i: Inst.Index, buf: *[2]Ast.Node.Index) error{UnsupportedBody}!Declaration {
+    if (tree.language != .zig_0_17 or zir.instructions.items(.tag)[@backingInt(i)] != .declaration) return error.UnsupportedBody;
+    const decl = zir.getDeclaration(i);
+    const node = decl.src_node;
+    if (decl.kind != .@"comptime" or tree.nodeTag(node) != .@"comptime") return error.UnsupportedBody;
+    const statements = tree.blockStatements(buf, tree.nodeData(node).node) orelse return error.UnsupportedBody;
+
+    // AstGen.comptimeDecl lowers the block directly, relative to the
+    // comptime keyword. There is no block_comptime instruction to unwrap.
+    const body = decl.value_body orelse return error.UnsupportedBody;
+    if (body.len == 0) return error.UnsupportedBody;
+    const end = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (end.tag != .break_inline or end.data.@"break".operand != .void_value or
+        zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != i) return error.UnsupportedBody;
+    return .{ .baseline = node, .statements = statements, .body = body[0 .. body.len - 1] };
+}
 
 pub const Call = struct {
     /// The original call or field_call, valid for the lifetime of this ZIR.
@@ -148,4 +175,53 @@ test "never skip wrapper effects or replay a saved result" {
     }) |stmt| {
         try testing.expectError(error.UnsupportedBody, read("fn f() !void {} fn g() void {} fn get() fn () void { return g; } test { " ++ stmt ++ " }", false));
     }
+}
+
+test "file comptime declarations retain source statements and ZIR effects in order" {
+    const source =
+        \\fn g() u8 { return 3; }
+        \\comptime {}
+        \\fn f(_: u8) void {}
+        \\comptime { f(g()); f(2); }
+        \\comptime { f(1); f(2); @compileError("boom"); }
+    ;
+    var tree = try Ast.parse(testing.allocator, source, .{ .language = .zig_0_17 });
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(0, tree.errors.len);
+    var zir = try frontend.AstGen.generate(testing.allocator, tree);
+    defer zir.deinit(testing.allocator);
+    try testing.expect(!zir.hasCompileErrors());
+
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    var buf: [2]Ast.Node.Index = undefined;
+    try testing.expectError(error.UnsupportedBody, decodeDeclaration(tree, zir, decls[0], &buf));
+    const empty = try decodeDeclaration(tree, zir, decls[1], &buf);
+    try testing.expectEqual(tree.rootDecls()[1], empty.baseline);
+    try testing.expectEqual(0, empty.statements.len);
+    try testing.expectEqual(0, empty.body.len);
+
+    const calls = try decodeDeclaration(tree, zir, decls[3], &buf);
+    try testing.expectEqual(2, calls.statements.len);
+    try testing.expectEqualStrings("f(g())", tree.getNodeSource(calls.statements[0]));
+    try testing.expectEqualStrings("f(2)", tree.getNodeSource(calls.statements[1]));
+    var count: usize = 0;
+    for (calls.body) |i| {
+        const inst = zir.instructions.get(@backingInt(i));
+        if (inst.tag != .call) continue;
+        try testing.expectEqual(calls.statements[count], inst.data.pl_node.src_node.toAbsolute(calls.baseline));
+        count += 1;
+    }
+    try testing.expectEqual(2, count);
+
+    const failure = try decodeDeclaration(tree, zir, decls[4], &buf);
+    try testing.expectEqual(3, failure.statements.len);
+    const last = zir.instructions.get(@backingInt(failure.body[failure.body.len - 1]));
+    try testing.expectEqual(.compile_error, last.tag);
+    try testing.expectEqual(failure.statements[2], last.data.un_node.src_node.toAbsolute(failure.baseline));
+}
+
+test "non-block comptime calls are not file declarations in Zig 0.17" {
+    var tree = try Ast.parse(testing.allocator, "comptime f();", .{ .language = .zig_0_17 });
+    defer tree.deinit(testing.allocator);
+    try testing.expect(tree.errors.len != 0);
 }

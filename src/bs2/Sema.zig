@@ -141,6 +141,29 @@ pub fn orderedTargets(s: *const Sema, targets: *std.ArrayList([]const usize)) !v
     for (s.evaluations.items) |visit| targets.items[visit.order] = visit.reached;
 }
 
+pub fn checkDeclaration(s: *Sema, i: Inst.Index) !void {
+    const p = &s.file.program;
+    s.baseline = s.caller.decl.src_node;
+    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
+    try s.checkBlock(i, s.baseline);
+}
+
+fn checkBlock(s: *Sema, block: Inst.Index, node: Ast.Node.Index) !void {
+    const status = (try s.evaluate(block, node)).bits;
+    if (status == 0) return;
+    const p = &s.file.program;
+    const ref: Inst.Ref = @fromBackingInt(@intCast(status));
+    const failure = ref.toIndex().?;
+    if (p.tag(failure) == .@"try") {
+        s.report(s.file, p.tree.nodeToSpan(p.data(failure).pl_node.src_node.toAbsolute(s.baseline)), .comptime_error);
+    } else {
+        const data = p.data(failure).un_node;
+        const message = p.data(data.operand.toIndex().?).str.get(p.zir);
+        s.report(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = message });
+    }
+    return error.ComptimeError;
+}
+
 /// Lower a call or statement block without emitting its calls, storage or
 /// relocations into the caller's runtime body.
 pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Program.Result) !ir.Function {
@@ -149,9 +172,22 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Program.
     s.location = parent.location;
     s.namespaces = parent.namespaces;
     s.instance_params = parent.instance_params;
-    if (s.file.program.tag(root) == .block_comptime) {
-        result.* = .plain_void;
-        return s.wrapBlock(root);
+    const p = &s.file.program;
+    var buf: [2]Ast.Node.Index = undefined;
+    switch (p.tag(root)) {
+        .declaration => {
+            const decl = try comptime_call.decodeDeclaration(p.tree, p.zir, root, &buf);
+            result.* = .plain_void;
+            return s.wrapBlock(decl.statements, decl.body);
+        },
+        .block_comptime => {
+            const node = p.data(root).pl_node.src_node.toAbsolute(s.baseline);
+            const body = try comptime_call.blockBody(p.tree, p.zir, node, root);
+            const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node) orelse return error.UnsupportedBody;
+            result.* = .plain_void;
+            return s.wrapBlock(statements, body);
+        },
+        else => {},
     }
     const emitted = try s.emitCall(root, 0);
     result.* = emitted.ty;
@@ -161,13 +197,9 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Program.
 
 // Return zero on success or the ZIR reference of the failed try or
 // @compileError. Only the interpreter knows which edge was taken.
-fn wrapBlock(s: *Sema, root: Inst.Index) !ir.Function {
+fn wrapBlock(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index) !ir.Function {
     const p = &s.file.program;
     const tree = p.tree;
-    const node = p.data(root).pl_node.src_node.toAbsolute(s.baseline);
-    const body = try comptime_call.blockBody(tree, p.zir, node, root);
-    var buf: [2]Ast.Node.Index = undefined;
-    const statements = tree.blockStatements(&buf, tree.nodeData(node).node) orelse return error.UnsupportedBody;
     var count: usize = 0;
     for (body, 0..) |i, index| {
         // AstGen suppresses dbg_var_* in a comptime scope. Match each
@@ -557,18 +589,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 var buf: [2]Ast.Node.Index = undefined;
                 if (stmt == node and p.tree.blockStatements(&buf, p.tree.nodeData(node).node) != null) {
                     if (p.tag(block) != .block_comptime or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != node) return unsupported;
-                    const status = (try s.evaluate(block, node)).bits;
-                    if (status == 0) continue;
-                    const ref: Inst.Ref = @fromBackingInt(@intCast(status));
-                    const failure = ref.toIndex().?;
-                    if (p.tag(failure) == .@"try") {
-                        s.report(s.file, p.tree.nodeToSpan(p.data(failure).pl_node.src_node.toAbsolute(s.baseline)), .comptime_error);
-                    } else {
-                        const data = p.data(failure).un_node;
-                        const message = p.data(data.operand.toIndex().?).str.get(p.zir);
-                        s.report(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = message });
-                    }
-                    return error.ComptimeError;
+                    try s.checkBlock(block, node);
+                    continue;
                 }
                 const call = try comptime_call.decode(p.tree, p.zir, stmt, block);
                 const value = try s.evaluate(call.call, node);
