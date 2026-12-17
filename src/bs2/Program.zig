@@ -19,6 +19,7 @@ const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
 pub const Decl = Inst.Declaration.Unwrapped;
+pub const generic = @import("generic");
 
 const Program = @This();
 
@@ -379,6 +380,36 @@ pub const Result = union(enum) {
     error_void,
 };
 
+// One entry per source parameter. Only builtin refs survive a revision;
+// instruction indices are local to the file that supplied the argument.
+pub const Argument = union(enum) {
+    fixed,
+    type_arg: Inst.Ref,
+    inferred: Scalar,
+};
+
+pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter) !?generic.Signature {
+    if (decl.linkage != .normal or p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
+    const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
+    if (p.tag(func) != .func and p.tag(func) != .func_inferred) return null;
+    const info = p.zir.getFnInfo(func);
+    for (info.param_body[0..info.total_params_len]) |param| {
+        if (p.tag(param) == .param) continue;
+        const signature = try generic.decode(p.zir, func, buf);
+        return signature;
+    }
+    return null;
+}
+
+fn resolveType(ty: generic.Type, args: []const Argument, sig: *const Signature) !Scalar {
+    return switch (ty) {
+        .ref => |ref| Scalar.fromRef(ref),
+        .parameter => |i| if (args[i] == .type_arg) Scalar.fromRef(args[i].type_arg) else error.UnsupportedSignature,
+        .type_of => |i| if (args[i] != .type_arg) sig.scalars[i] else error.UnsupportedSignature,
+        .any_type => error.UnsupportedSignature,
+    };
+}
+
 pub const Signature = struct {
     // Each cached call retains its signature. Separate the pointer column
     // so a scalar or slice tag doesn't cost a word of padding per slot.
@@ -387,6 +418,34 @@ pub const Signature = struct {
     slices: [ir.max_arguments]bool = undefined,
     count: u8,
     result: Result,
+    instance: []const Argument = &.{},
+
+    // Resolve from left to right, both while emitting arguments and when
+    // replaying their saved type choices against a new declaration.
+    pub fn specialize(sig: *Signature, param: generic.Parameter, index: usize) !void {
+        const arg = sig.instance[index];
+        sig.records[index] = null;
+        sig.slices[index] = false;
+        sig.scalars[index] = if (param.is_comptime) blk: {
+            if (param.ty != .ref or param.ty.ref != .type_type or arg != .type_arg) return error.UnsupportedSignature;
+            break :blk try Scalar.fromRef(arg.type_arg);
+        } else if (param.ty == .any_type) blk: {
+            if (arg != .inferred) return error.UnsupportedSignature;
+            break :blk arg.inferred;
+        } else blk: {
+            if (arg != .fixed) return error.UnsupportedSignature;
+            break :blk try resolveType(param.ty, sig.instance, sig);
+        };
+    }
+
+    pub fn specializeResult(sig: *Signature, spec: generic.Signature) !void {
+        if (spec.result == .ref and spec.result.ref == .void_type) {
+            sig.result = if (spec.inferred_error_set) .error_void else .plain_void;
+            return;
+        }
+        if (spec.inferred_error_set) return error.UnsupportedSignature;
+        sig.result = .{ .scalar = try resolveType(spec.result, sig.instance, sig) };
+    }
 
     pub fn parameter(sig: *const Signature, index: usize) Parameter {
         return .{
@@ -396,7 +455,7 @@ pub const Signature = struct {
     }
 
     pub fn eql(a: *const Signature, b: *const Signature) bool {
-        if (a.count != b.count or !std.meta.eql(a.result, b.result)) return false;
+        if (a.count != b.count or a.instance.len != b.instance.len or !std.meta.eql(a.result, b.result)) return false;
         for (0..a.count) |index| {
             const x = a.parameter(index);
             const y = b.parameter(index);
@@ -420,7 +479,7 @@ fn externPrototype(p: *const Program, decl: Decl) !Inst.Index {
     return i;
 }
 
-pub fn function(p: *const Program, decl: Decl) !struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index } {
+pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index } {
     const external = decl.linkage == .@"extern";
     const i = if (external) try p.externPrototype(decl) else blk: {
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
@@ -431,6 +490,15 @@ pub fn function(p: *const Program, decl: Decl) !struct { signature: Signature, p
     const info = p.zir.getFnInfo(i);
     if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
+    if (instance.len != 0) {
+        var buf: [ir.max_arguments]generic.Parameter = undefined;
+        const spec = try p.genericSignature(decl, &buf) orelse return error.UnsupportedSignature;
+        if (params.len != instance.len) return error.UnsupportedSignature;
+        var sig: Signature = .{ .count = @intCast(params.len), .result = undefined, .instance = instance };
+        for (spec.params, 0..) |param, index| try sig.specialize(param, index);
+        try sig.specializeResult(spec);
+        return .{ .body = info.body, .params = params, .signature = sig };
+    }
     // AstGen emits an int_type and a break for u2 through u7, but a direct ref for u1.
     const body = info.ret_ty_body;
     const result_ref = if (body.len == 2 and p.tag(body[0]) == .int_type and try p.result(body) == body[0].toRef()) body[0].toRef() else info.ret_ty_ref;

@@ -49,6 +49,14 @@ const Local = union(enum) {
     fn typed(ty: Program.Scalar, ref: ir.Ref) Local {
         return if (ty == .boolean) .{ .boolean = ref } else .{ .integer = Operand.typed(ty.integer, ref) };
     }
+
+    fn scalarArgument(value: Local) !struct { Program.Scalar, ir.Ref } {
+        return switch (value) {
+            .boolean => |ref| .{ .boolean, ref },
+            .integer => |op| if (op == .value) .{ .{ .integer = op.value.ty }, op.value.ref } else error.UnsupportedSignature,
+            else => error.UnsupportedSignature,
+        };
+    }
 };
 pub const Dependency = struct {
     target: names.Path,
@@ -65,6 +73,7 @@ const Observation = struct { read: ScalarRead, reached: []const usize };
 arena: Allocator,
 symbols: Allocator,
 caller: Files.Decl,
+instance_params: []const Inst.Index = &.{},
 namespaces: std.ArrayList(namespace.Namespace) = .empty,
 files: *Files,
 file: *const Files.File,
@@ -121,12 +130,9 @@ fn localMethod(s: *Sema, ordinal: usize, member: []const u8) !Files.Decl {
     };
 }
 
-fn bind(s: *Sema, target: names.Path, local: ?usize, order: u32, origin: *Files.Origin) !Binding {
-    var reached: std.ArrayList(usize) = .empty;
-    const decl = if (local) |ordinal| try s.localMethod(ordinal, target.start.decl) else try s.files.bind(.call, s.arena, s.file, target, &reached, origin);
-    const p = &decl.file.program;
-    const sig = (try p.function(decl.decl)).signature;
-    return .{ .dependency = .{ .target = target, .local = local, .order = order, .kind = .{ .call = sig } }, .decl = decl, .reached = reached.items };
+fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(usize), origin: *Files.Origin) !Files.Decl {
+    if (local) |ordinal| return s.localMethod(ordinal, target.start.decl);
+    return s.files.bind(.call, s.arena, s.file, target, reached, origin);
 }
 
 fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
@@ -182,12 +188,18 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
         const binding = switch (old.kind) {
             .call => |sig| blk: {
                 var origin: Files.Origin = .{};
-                const current = s.bind(old.target, old.local, old.order, &origin) catch |err| switch (err) {
+                var reached: std.ArrayList(usize) = .empty;
+                var decl = s.resolve(old.target, old.local, &reached, &origin) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => break,
                 };
-                if (!sig.eql(&current.dependency.kind.call)) break;
-                break :blk current;
+                const instance = try s.symbols.dupe(Program.Argument, sig.instance);
+                const current = decl.file.program.function(decl.decl, instance) catch break;
+                if (!sig.eql(&current.signature)) break;
+                if (instance.len != 0) decl.instantiate(s.symbols, instance) catch return error.OutOfMemory;
+                var dep = old;
+                dep.kind = .{ .call = current.signature };
+                break :blk Binding{ .dependency = dep, .decl = decl, .reached = reached.items };
             },
             .data => |array| blk: {
                 const current = (s.bindArray(old.target.start.decl, old.order) catch break) orelse break;
@@ -204,13 +216,15 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
 pub fn analyze(s: *Sema) !ir.Function {
     const p = &s.file.program;
     const decl = s.caller.decl;
-    const info = try p.function(decl);
+    const info = try p.function(decl, s.caller.instance);
+    if (s.caller.instance.len != 0) s.instance_params = info.params;
     const node = decl.src_node;
     s.baseline = p.tree.nodeData(node).node_and_node[0];
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
     for (info.params, 0..) |param, index| {
+        if (p.tag(param) == .param_comptime) continue;
         const ty = info.signature.parameter(index);
         try s.observeElement(ty.elem);
         const local: Local = if (ty.slice) .{ .sequence = .{
@@ -490,7 +504,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
         .struct_init, .array_init, .struct_init_empty => return s.aggregateInit(i, depth),
         .block => return s.conditionalValue(i, depth, arg_type),
         .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => true,
-        .as_node => p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type == .bool_type,
+        .as_node => s.boundType(p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type) == .bool_type,
         else => false,
     } else ref == .bool_true or ref == .bool_false;
     return if (boolean) .{ .boolean = try s.boolValue(ref, depth) } else .{ .integer = try s.expression(ref, depth, arg_type) };
@@ -928,7 +942,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
         .call, .field_call, .elem_ptr_load, .block => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
-            if (cast.dest_type != .bool_type) return error.UnsupportedCondition;
+            if (s.boundType(cast.dest_type) != .bool_type) return error.UnsupportedCondition;
             return s.branch(cast.operand, depth + 1);
         },
         .bool_not => {
@@ -1120,7 +1134,15 @@ fn merge(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, width: ir.Width) !ir.
     return s.add(.{ .width = width, .kind = .{ .merge = .{ .branch = split, .yes = yes, .no = no } } });
 }
 
-fn castType(s: *const Sema, ref: Inst.Ref, arg_type: ?Int) !Int {
+fn boundType(s: *const Sema, ref: Inst.Ref) Inst.Ref {
+    if (s.instance_params.len == 0) return ref;
+    const i = Program.generic.typeParameter(s.file.program.zir, ref, s.instance_params) orelse return ref;
+    const arg = s.caller.instance[i];
+    return if (arg == .type_arg) arg.type_arg else ref;
+}
+
+fn castType(s: *const Sema, dest_type: Inst.Ref, arg_type: ?Int) !Int {
+    const ref = s.boundType(dest_type);
     if (ref == .u0_type) return Program.zero_bit;
     if (s.file.program.countType(ref)) |ty| return ty;
     if (ref.toIndex()) |dest| switch (s.file.program.tag(dest)) {
@@ -1235,7 +1257,8 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
     // The callee's namespace is reached before its arguments, even though
     // their calls precede this one in the relocation table.
     var origin: Files.Origin = .{};
-    const binding = s.bind(target, local, s.next_order, &origin) catch |err| switch (err) {
+    var reached: std.ArrayList(usize) = .empty;
+    var decl = s.resolve(target, local, &reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| {
             var call_buf: [1]Ast.Node.Index = undefined;
             const call = p.tree.fullCall(&call_buf, d.pl_node.src_node.toAbsolute(s.baseline)).?;
@@ -1243,14 +1266,24 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
         },
         else => return err,
     };
+    const order = s.next_order;
     s.next_order += 1;
-    const sig = binding.dependency.kind.call;
+    const callee = &decl.file.program;
+    var params: [ir.max_arguments]Program.generic.Parameter = undefined;
+    const spec = try callee.genericSignature(decl.decl, &params);
+    if (spec != null and receiver != null) return error.UnsupportedSignature;
+    const instance = try s.symbols.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
+    var sig: Program.Signature = if (spec != null)
+        .{ .count = @intCast(instance.len), .result = undefined, .instance = instance }
+    else
+        (try callee.function(decl.decl, &.{})).signature;
     const skip: u8 = @intFromBool(receiver != null);
     if (args.len + skip != sig.count) {
         s.reason = .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len + skip) } };
         return error.ArgumentCount;
     }
-    // Resolve parameter types first, but emit the outer call last.
+    // Infer and emit each argument once. Nested calls precede the outer
+    // relocation, even when their result determines the instance.
     var inputs: [ir.max_arguments]ir.Ref = undefined;
     var signed: std.bit_set.Static(ir.max_arguments) = .empty;
     var slots: u8 = skip;
@@ -1260,6 +1293,18 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
         inputs[0] = obj.ptr;
     }
     for (args, skip..) |arg, index| {
+        var inferred: ?ir.Ref = null;
+        if (spec) |g| {
+            const param = g.params[index];
+            instance[index] = if (param.is_comptime) .{ .type_arg = s.boundType(arg) } else if (param.ty == .any_type) blk: {
+                const value = try s.infer(arg, depth + 1, null);
+                const ty, const ref = try value.scalarArgument();
+                inferred = ref;
+                break :blk .{ .inferred = ty };
+            } else .fixed;
+            try sig.specialize(param, index);
+            if (param.is_comptime) continue;
+        }
         const ty = sig.parameter(index);
         if (ty.slice) {
             const seq = try s.sliceArgument(arg, depth + 1);
@@ -1278,7 +1323,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
         } else {
             const scalar = ty.elem.scalar;
             if (scalar == .integer and scalar.integer.signedness() == .signed) signed.set(slots);
-            inputs[slots] = s.scalarValue(scalar, arg, depth + 1) catch |err| {
+            inputs[slots] = inferred orelse s.scalarValue(scalar, arg, depth + 1) catch |err| {
                 if (err == error.UnsupportedCondition or err == error.UnsupportedExpression or err == error.TypeMismatch) {
                     if (s.argumentMismatch(scalar, arg)) |reason| s.reason = reason;
                 }
@@ -1291,7 +1336,15 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
         }
         slots += 1;
     }
-    try s.bindings.append(s.arena, binding);
+    if (spec) |g| {
+        try sig.specializeResult(g);
+        decl.instantiate(s.symbols, instance) catch return error.OutOfMemory;
+    }
+    try s.bindings.append(s.arena, .{
+        .dependency = .{ .target = target, .local = local, .order = order, .kind = .{ .call = sig } },
+        .decl = decl,
+        .reached = reached.items,
+    });
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs[0..slots]);
     const width = if (sig.result == .scalar) sig.result.scalar.storage() else .byte;

@@ -1,0 +1,187 @@
+//! Read signatures from successful Zig 0.17 AstGen output. Sema checks
+//! that a parameter used as a type actually supplies a comptime type.
+
+const std = @import("std");
+const testing = std.testing;
+
+const frontend = @import("frontend");
+const Zir = frontend.Zir;
+const Inst = Zir.Inst;
+
+/// Indices count source parameters, including comptime arguments.
+pub const Type = union(enum) {
+    ref: Inst.Ref,
+    any_type,
+    parameter: usize,
+    type_of: usize,
+};
+
+pub const Parameter = struct {
+    inst: Inst.Index,
+    is_comptime: bool,
+    ty: Type,
+};
+
+pub const Signature = struct {
+    params: []const Parameter,
+    result: Type,
+    inferred_error_set: bool,
+};
+
+pub const Error = error{UnsupportedSignature};
+
+/// Pass a function declaration's value instruction. Parameters borrow buf
+/// (unspecified on failure); instruction references belong to zir.
+pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
+    const tags = zir.instructions.items(.tag);
+    switch (tags[@backingInt(func)]) {
+        .func, .func_inferred => {},
+        else => return error.UnsupportedSignature,
+    }
+    const info = zir.getFnInfo(func);
+    if (info.body.len == 0 or info.total_params_len > buf.len) return error.UnsupportedSignature;
+    const params = info.param_body[0..info.total_params_len];
+    for (params, 0..) |param, i| {
+        const inst = zir.instructions.get(@backingInt(param));
+        const ty: Type = switch (inst.tag) {
+            .param_anytype, .param_anytype_comptime => .any_type,
+            .param, .param_comptime => blk: {
+                const p = zir.extraData(Inst.Param, inst.data.pl_tok.payload_index);
+                break :blk try typeBody(zir, param, zir.bodySlice(p.end, p.data.type.body_len), params[0..i]);
+            },
+            else => return error.UnsupportedSignature,
+        };
+        buf[i] = .{
+            .inst = param,
+            .is_comptime = inst.tag == .param_comptime or inst.tag == .param_anytype_comptime,
+            .ty = ty,
+        };
+    }
+    return .{
+        .params = buf[0..params.len],
+        .result = if (info.ret_ty_body.len == 0) try direct(info.ret_ty_ref, params) else try typeBody(zir, func, info.ret_ty_body, params),
+        .inferred_error_set = info.inferred_error_set,
+    };
+}
+
+fn direct(ref: Inst.Ref, params: []const Inst.Index) Error!Type {
+    const index = ref.toIndex() orelse return .{ .ref = ref };
+    return .{ .parameter = std.mem.findScalar(Inst.Index, params, index) orelse return error.UnsupportedSignature };
+}
+
+fn typeBody(zir: Zir, owner: Inst.Index, body: []const Inst.Index, params: []const Inst.Index) Error!Type {
+    if (body.len == 1) return direct(try operand(zir, owner, body[0]), params);
+    if (body.len != 2 or try operand(zir, owner, body[1]) != body[0].toRef()) return error.UnsupportedSignature;
+    const inst = zir.instructions.get(@backingInt(body[0]));
+    switch (inst.tag) {
+        .int_type, .decl_val => return .{ .ref = body[0].toRef() },
+        .typeof_builtin => {
+            // @TypeOf evaluates a separate block. Only a bare parameter
+            // exits it without any computation before the break.
+            const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+            if (block.data.body_len != 1) return error.UnsupportedSignature;
+            const ref = try operand(zir, body[0], zir.bodySlice(block.end, 1)[0]);
+            return switch (try direct(ref, params)) {
+                .parameter => |i| .{ .type_of = i },
+                else => error.UnsupportedSignature,
+            };
+        },
+        else => return error.UnsupportedSignature,
+    }
+}
+
+/// A type used by @as can be wrapped in a comptime block. Only unwrap
+/// a single break to the parameter, never another computation.
+pub fn typeParameter(zir: Zir, ref: Inst.Ref, params: []const Inst.Index) ?usize {
+    var index = ref.toIndex() orelse return null;
+    const inst = zir.instructions.get(@backingInt(index));
+    if (inst.tag == .block_comptime) {
+        const block = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
+        if (block.data.body_len != 1) return null;
+        const inner = operand(zir, index, zir.bodySlice(block.end, 1)[0]) catch return null;
+        index = inner.toIndex() orelse return null;
+    }
+    return std.mem.findScalar(Inst.Index, params, index);
+}
+
+fn operand(zir: Zir, owner: Inst.Index, end: Inst.Index) Error!Inst.Ref {
+    const inst = zir.instructions.get(@backingInt(end));
+    if (inst.tag != .break_inline) return error.UnsupportedSignature;
+    const br = inst.data.@"break";
+    if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != owner) return error.UnsupportedSignature;
+    return br.operand;
+}
+
+fn lower(source: [:0]const u8) !Zir {
+    var tree = try frontend.Ast.parse(testing.allocator, source, .{ .language = .zig_0_17 });
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(0, tree.errors.len);
+    var zir = try frontend.AstGen.generate(testing.allocator, tree);
+    errdefer zir.deinit(testing.allocator);
+    try testing.expect(!zir.hasCompileErrors());
+    return zir;
+}
+
+fn function(zir: Zir) Inst.Index {
+    for (zir.instructions.items(.tag), 0..) |tag, i| switch (tag) {
+        .func, .func_inferred, .func_fancy => return @fromBackingInt(@intCast(i)),
+        else => {},
+    };
+    unreachable;
+}
+
+test "type argument supplies both parameter and return type" {
+    var zir = try lower("fn id(comptime T: type, x: T) T { return x; }");
+    defer zir.deinit(testing.allocator);
+    var buf: [2]Parameter = undefined;
+    const func = function(zir);
+    try testing.expectError(error.UnsupportedSignature, decode(zir, func, buf[0..1]));
+    const sig = try decode(zir, func, &buf);
+    try testing.expectEqual(2, sig.params.len);
+    try testing.expect(sig.params[0].is_comptime);
+    try testing.expectEqual(.type_type, sig.params[0].ty.ref);
+    try testing.expect(!sig.params[1].is_comptime);
+    try testing.expectEqual(0, sig.params[1].ty.parameter);
+    try testing.expectEqual(0, sig.result.parameter);
+    try testing.expect(!sig.inferred_error_set);
+}
+
+test "anytype and TypeOf bind by source position" {
+    var zir = try lower("fn add(comptime _: anytype, x: anytype, y: @TypeOf(x)) !@TypeOf(y) { return x + y; }");
+    defer zir.deinit(testing.allocator);
+    var buf: [3]Parameter = undefined;
+    const sig = try decode(zir, function(zir), &buf);
+    try testing.expect(sig.params[0].is_comptime and sig.params[0].ty == .any_type);
+    try testing.expect(!sig.params[1].is_comptime and sig.params[1].ty == .any_type);
+    try testing.expectEqual(1, sig.params[2].ty.type_of);
+    try testing.expectEqual(2, sig.result.type_of);
+    try testing.expect(sig.inferred_error_set);
+}
+
+test "concrete references survive alongside comptime values" {
+    var zir = try lower("const A = u7; fn f(comptime _: u8, _: A, _: u7) A { return 1; }");
+    defer zir.deinit(testing.allocator);
+    var buf: [3]Parameter = undefined;
+    const sig = try decode(zir, function(zir), &buf);
+    try testing.expect(sig.params[0].is_comptime);
+    try testing.expectEqual(.u8_type, sig.params[0].ty.ref);
+    const tags = zir.instructions.items(.tag);
+    try testing.expectEqual(.decl_val, tags[@backingInt(sig.params[1].ty.ref.toIndex().?)]);
+    try testing.expectEqual(.int_type, tags[@backingInt(sig.params[2].ty.ref.toIndex().?)]);
+    try testing.expectEqual(.decl_val, tags[@backingInt(sig.result.ref.toIndex().?)]);
+}
+
+test "do not erase work in type bodies or calling conventions" {
+    for ([_][:0]const u8{
+        "fn f(x: anytype, _: @TypeOf(x + 1)) void {}",
+        "fn f(x: anytype) @TypeOf(x, x) { return x; }",
+        "fn f(x: anytype) @TypeOf(1) { return x; }",
+        "fn f(comptime T: type) *T { unreachable; }",
+        "fn f(_: anytype) callconv(.c) void {}",
+    }) |source| {
+        var zir = try lower(source);
+        defer zir.deinit(testing.allocator);
+        var buf: [2]Parameter = undefined;
+        try testing.expectError(error.UnsupportedSignature, decode(zir, function(zir), &buf));
+    }
+}

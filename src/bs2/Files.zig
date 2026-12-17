@@ -71,6 +71,22 @@ pub const Decl = struct {
     decl: Program.Decl,
     symbol: []const u8,
     enclosing: ?[]const u8 = null,
+    instance: []const Program.Argument = &.{},
+
+    pub fn instantiate(d: *Decl, arena: Allocator, args: []const Program.Argument) !void {
+        var name: std.Io.Writer.Allocating = .init(arena);
+        try name.writer.print(":generic:{d}:{s}", .{ d.symbol.len, d.symbol });
+        for (args) |arg| switch (arg) {
+            .fixed => try name.writer.writeByte('f'),
+            .type_arg => |ref| try name.writer.print("t{d}", .{@backingInt(ref)}),
+            .inferred => |ty| switch (ty) {
+                .boolean => try name.writer.writeByte('b'),
+                .integer => |int| try name.writer.print("i{d}", .{@backingInt(int)}),
+            },
+        };
+        d.symbol = name.written();
+        d.instance = args;
+    }
 };
 
 /// The failing segment belongs to the call or an alias initializer. Count

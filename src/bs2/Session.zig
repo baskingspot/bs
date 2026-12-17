@@ -166,7 +166,7 @@ const Snapshot = struct {
             for (s.files.by_path.values()) |file| try queue.exports(file);
             if (s.entry) |name| {
                 const entry = queue.work.get(name) orelse return error.MissingEntry;
-                const signature = (try entry.function.file.program.function(entry.function.decl)).signature;
+                const signature = (try entry.function.file.program.function(entry.function.decl, &.{})).signature;
                 if (signature.count != 0 or signature.result != .scalar or signature.result.scalar == .boolean) return error.UnsupportedEntry;
             }
         }
@@ -544,6 +544,7 @@ test {
     _ = @import("bit_count_tests.zig");
     _ = @import("bool_comparison_tests.zig");
     _ = @import("error_tests.zig");
+    _ = @import("generic_tests.zig");
     _ = @import("import_tests.zig");
     _ = @import("layout_query_tests.zig");
     _ = @import("local_namespace_tests.zig");
