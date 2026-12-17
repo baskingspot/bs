@@ -11,6 +11,7 @@ const Rel32 = @import("atom").Rel32;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const elf = @import("elf");
 const elf_relocatable = @import("elf_relocatable");
+const frontend = @import("frontend");
 const import_path = @import("import_path");
 const ir = @import("ir");
 const objects = @import("objects");
@@ -30,6 +31,13 @@ const Allocator = std.mem.Allocator;
 pub const Source = Files.Source;
 pub const stdRelative = import_path.stdRelative;
 
+pub const TestSelection = union(enum) {
+    filters: []const []const u8,
+    /// Valid only for the same root source and language that produced this ZIR.
+    root_decl: frontend.Zir.Inst.Index,
+    none,
+};
+
 gpa: Allocator,
 jobs: Scheduler,
 committed: ?Snapshot,
@@ -38,7 +46,7 @@ state: union(enum) {
     discovering: struct {
         snapshot: Snapshot,
         paths: std.array_hash_map.String(void),
-        filters: ?[]const []const u8 = null,
+        selection: ?TestSelection = null,
         queue: ?Snapshot.Queue = null,
     },
     relink,
@@ -107,13 +115,22 @@ const Snapshot = struct {
             }
         }
 
-        fn reach(q: *Queue, s: *Snapshot, index: usize, filters: []const []const u8) !void {
+        fn reach(q: *Queue, s: *Snapshot, index: usize, selection: TestSelection) !void {
             if (q.seen[index]) return;
             q.seen[index] = true;
             const file = s.files.by_path.values()[index];
             try q.exports(file);
             const a = s.arena.allocator();
-            const tests = try runner.discoverFile(a, &file.program.zir, index, file.path, filters);
+            const tests = switch (selection) {
+                .none => return,
+                .filters => |filters| try runner.discoverFile(a, &file.program.zir, index, file.path, filters),
+                .root_decl => |decl| blk: {
+                    if (index != 0) return;
+                    const all = try runner.discoverFile(a, &file.program.zir, index, file.path, &.{});
+                    for (all, 0..) |t, i| if (t.decl == decl) break :blk all[i..][0..1];
+                    return error.TestNotFound;
+                },
+            };
             for (tests) |t| {
                 const symbol = try a.print(":test:{s}:{s}", .{ file.path, t.name });
                 try q.symbols.append(a, symbol);
@@ -138,13 +155,13 @@ const Snapshot = struct {
         }
     };
 
-    fn roots(s: *Snapshot, filters: ?[]const []const u8) !Queue {
+    fn roots(s: *Snapshot, selection: ?TestSelection) !Queue {
         const scratch = s.pending.allocator();
         var queue: Queue = .{ .scratch = scratch };
-        if (filters) |selection| {
+        if (selection) |tests| {
             queue.seen = try scratch.alloc(bool, s.files.by_path.count());
             @memset(queue.seen, false);
-            try queue.reach(s, 0, selection);
+            try queue.reach(s, 0, tests);
         } else {
             for (s.files.by_path.values()) |file| try queue.exports(file);
             if (s.entry) |name| {
@@ -157,7 +174,7 @@ const Snapshot = struct {
         return queue;
     }
 
-    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator, filters: ?[]const []const u8) !?[]const u8 {
+    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator, selection: ?TestSelection) !?[]const u8 {
         const a = s.arena.allocator();
         var targets: std.ArrayList([]const usize) = .empty;
         while (queue.next(s.units.count())) |i| {
@@ -207,11 +224,11 @@ const Snapshot = struct {
                 state = .{ .ready = input };
                 line = sema.location.line;
             }
-            if (filters) |selection| {
+            if (selection) |tests| {
                 try targets.resize(scratch, sema.bindings.items.len + sema.scalars.items.len);
                 for (sema.bindings.items) |binding| targets.items[binding.dependency.order] = binding.reached;
                 for (sema.scalars.items) |scalar| targets.items[scalar.read.order] = scalar.reached;
-                for (targets.items) |path| for (path) |index| try queue.reach(s, index, selection);
+                for (targets.items) |path| for (path) |index| try queue.reach(s, index, tests);
             }
             const scalars = try a.alloc(Sema.ScalarRead, sema.scalars.items.len);
             for (sema.scalars.items, scalars) |scalar, *read| {
@@ -235,7 +252,7 @@ const Snapshot = struct {
                         const slot = try queue.work.getOrPut(queue.scratch, symbol);
                         if (!slot.found_existing) {
                             slot.value_ptr.* = .{ .function = binding.decl };
-                            if (filters != null) try queue.functions.append(queue.scratch, slot.index);
+                            if (selection != null) try queue.functions.append(queue.scratch, slot.index);
                         }
                     },
                     .data => |array| {
@@ -266,7 +283,7 @@ const Snapshot = struct {
                 .state = state,
             });
         }
-        if (filters != null) {
+        if (selection != null) {
             s.tests = queue.tests.items;
             s.test_symbols = queue.symbols.items;
         }
@@ -330,13 +347,20 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
 }
 
 pub fn requestTests(s: *Session, root: []const u8, filters: []const []const u8) ![]const u8 {
+    return s.requestSelectedTests(root, .{ .filters = filters });
+}
+
+pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelection) ![]const u8 {
     const path = try s.request(root, ":tests");
     errdefer s.cancel();
     const d = &s.state.discovering;
-    const arena = d.snapshot.pending.allocator();
-    const owned = try arena.alloc([]const u8, filters.len);
-    for (owned, filters) |*dest, filter| dest.* = try arena.dupe(u8, filter);
-    d.filters = owned;
+    d.selection = selection;
+    if (selection == .filters) {
+        const arena = d.snapshot.pending.allocator();
+        const owned = try arena.alloc([]const u8, selection.filters.len);
+        for (owned, selection.filters) |*dest, filter| dest.* = try arena.dupe(u8, filter);
+        d.selection = .{ .filters = owned };
+    }
     return path;
 }
 
@@ -352,8 +376,7 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     const imports = try files.observe(s.gpa, arena, path, bytes, previous, &s.diagnostic);
     for (imports) |dep| try d.paths.put(arena, dep, {});
     if (files.by_path.count() < d.paths.count()) return d.paths.keys()[files.by_path.count()];
-    const filters = d.filters;
-    if (filters == null and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
+    if (d.selection == null and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
         s.committed.?.tests == null and std.mem.eql(u8, d.paths.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(d.snapshot.entry, s.committed.?.entry))
     {
@@ -361,10 +384,10 @@ pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
         s.state = .relink;
         return null;
     }
-    if (d.queue == null) d.queue = try d.snapshot.roots(filters);
+    if (d.queue == null) d.queue = try d.snapshot.roots(d.selection);
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
-    if (try d.snapshot.prepare(s, &d.queue.?, scratch.allocator(), filters)) |needed| {
+    if (try d.snapshot.prepare(s, &d.queue.?, scratch.allocator(), d.selection)) |needed| {
         try d.paths.put(arena, needed, {});
         return needed;
     }

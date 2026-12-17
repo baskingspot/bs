@@ -109,12 +109,11 @@ const Root = struct {
     }
 
     // I/O failures invalidate the measurement. Only compiler errors rank as blockers.
-    const Result = union(enum) { linked, unisolated, blocked: anyerror };
+    const Result = union(enum) { linked, blocked: anyerror };
 
-    fn link(root: Root, count: ?usize, target: ?[]const u8) !Result {
+    fn link(root: Root, count: ?usize, selection: Session.TestSelection) !Result {
         const session = root.session;
-        const filters: []const []const u8 = if (target) |name| &.{name} else &.{};
-        _ = session.requestTests(Dir.path.basename(root.path), filters) catch |err| return .{ .blocked = err };
+        _ = session.requestSelectedTests(Dir.path.basename(root.path), selection) catch |err| return .{ .blocked = err };
         var next = session.supply(root.bytes) catch |err| return .{ .blocked = err };
         while (next) |dep| {
             const source = try root.dependency(dep);
@@ -125,12 +124,14 @@ const Root = struct {
         const image = session.finish() catch |err| return .{ .blocked = err };
         defer root.gpa.free(image);
         const tests = session.committed.?.tests.?;
-        if (target) |name| {
-            if (tests.len != 1 or tests[0].file_index != 0 or !std.mem.eql(u8, tests[0].name, name)) return .unisolated;
-        } else {
-            var roots: usize = 0;
-            for (tests) |t| roots += @intFromBool(t.file_index == 0);
-            if (roots != count) return error.DiscoveryMismatch;
+        switch (selection) {
+            .none => if (tests.len != 0) return error.DiscoveryMismatch,
+            .root_decl => |decl| if (tests.len != 1 or tests[0].file_index != 0 or tests[0].decl != decl) return error.DiscoveryMismatch,
+            .filters => {
+                var roots: usize = 0;
+                for (tests) |t| roots += @intFromBool(t.file_index == 0);
+                if (roots != count) return error.DiscoveryMismatch;
+            },
         }
         if (root.outcomes) |outcomes| {
             if (tests.len == 1 and tests[0].file_index == 0) outcomes.getPtr(try execute(root.io, image)).* += 1;
@@ -156,30 +157,16 @@ const Individual = struct {
         defer scratch.deinit();
         const tests = try runner.discoverFile(scratch.allocator(), &zir, 0, Dir.path.basename(root.path), &.{});
         if (tests.len != count) return error.DiscoveryMismatch;
-        // Unnamed tests ignore every filter, so no selection is isolated.
-        for (tests) |t| if (zir.getDeclaration(t.decl).kind == .unnamed_test) {
-            r.unisolated += count;
-            return;
-        };
-        // Only successful links retain syntax. NUL cannot occur in a discovered
-        // name, so prime this root with no selected tests. If even that fails,
-        // still run each real filter: only those attempts count.
-        if (count > 1) {
-            const prime = try root.link(count, "\x00");
+        // Only successful links retain syntax. Prime once without test bodies.
+        if (count > 1 and root.session.committed == null) {
+            const prime = try root.link(count, .none);
             if (prime == .blocked and prime.blocked == error.OutOfMemory) return error.OutOfMemory;
         }
-        // A full name can still be a substring of another name.
-        outer: for (tests) |t| {
-            for (tests) |other| {
-                if (other.decl != t.decl and std.mem.find(u8, other.name, t.name) != null) {
-                    r.unisolated += 1;
-                    continue :outer;
-                }
-            }
-            switch (try root.link(count, t.name)) {
+        for (tests) |t| {
+            switch (try root.link(count, .{ .root_decl = t.decl })) {
                 .linked => r.linked += 1,
-                .unisolated => r.unisolated += 1,
                 .blocked => |err| {
+                    if (err == error.TestNotFound) return error.DiscoveryMismatch;
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     r.blocked += 1;
                     const entry = try r.blockers.getOrPut(arena, @errorName(err));
@@ -210,6 +197,7 @@ const Report = struct {
     blocked: usize = 0,
     tests: usize = 0,
     linked: usize = 0,
+    singletons: usize = 0,
     blockers: std.array_hash_map.String(Blocker) = .empty,
 
     fn block(r: *Report, arena: Allocator, path: []const u8, count: usize, err: anyerror) !void {
@@ -247,15 +235,18 @@ const Report = struct {
             .bytes = bytes,
             .outcomes = if (r.mode == .execute) &r.outcomes else null,
         };
-        switch (try root.link(count, null)) {
+        switch (try root.link(count, .{ .filters = &.{} })) {
             .linked => {
                 r.compiled += 1;
                 r.linked += n;
                 // A singleton already ran, even if unnamed. Never run a batch:
                 // one trap would hide the outcomes of every later test.
-                if (r.mode != .execute or session.committed.?.tests.?.len == 1) return;
+                if (r.mode != .execute) return;
+                if (session.committed.?.tests.?.len == 1) {
+                    r.singletons += 1;
+                    return;
+                }
             },
-            .unisolated => unreachable,
             .blocked => |err| try r.block(arena, path, n, err),
         }
         if (r.mode != .files and count != null) try r.individual.retry(arena, root, tree, n);
@@ -272,8 +263,10 @@ const Report = struct {
             r.compiled + r.blocked + r.empty, r.empty, r.compiled, r.compiled + r.blocked, r.blocked, r.unknown, r.linked, r.tests,
         });
         const individual = &r.individual;
+        if (r.mode != .files) try out.writeAll("Exact retries select one root declaration. Imported tests count only in their own files.\n");
         if (r.mode == .execute) {
             const o = r.outcomes;
+            try out.print("Executed from whole-file singletons: {d}; from exact retries: {d}\n", .{ r.singletons, individual.linked });
             try out.print("Isolated tests: {d}/{d} passed, {d} failed, {d} skipped, {d} trapped, {d} timed out, {d} invalid results\n" ++
                 "Not run: {d} blocked, {d} not isolated\n", .{
                 o.get(.pass),       r.tests,               o.get(.fail), o.get(.skip), o.get(.trap), o.get(.timeout), o.get(.invalid),
@@ -359,7 +352,7 @@ test "only linked nonempty roots contribute tests, even when discovery precedes 
     try testing.expectEqual(2, report.blockers.get("UnsupportedImport").?.tests);
 }
 
-test "individual retries keep file totals separate and exclude ambiguous selections" {
+test "individual retries keep file totals separate and isolate overlapping and unnamed tests" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -383,13 +376,13 @@ test "individual retries keep file totals separate and exclude ambiguous selecti
     try testing.expectEqual(6, report.tests);
     try testing.expectEqual(1, report.linked);
     const individual = report.individual;
-    try testing.expectEqual(1, individual.linked);
-    try testing.expectEqual(3, individual.unisolated);
-    try testing.expectEqual(1, individual.blocked);
+    try testing.expectEqual(3, individual.linked);
+    try testing.expectEqual(0, individual.unisolated);
+    try testing.expectEqual(2, individual.blocked);
     try testing.expectEqualStrings("mixed.zig: mixed.test.bad", individual.blockers.get("UnsupportedTest").?.example);
 }
 
-test "a failed retry preserves syntax; zero matches and extra dependency tests earn no credit" {
+test "a failed retry preserves syntax; exact selection keeps imported code without imported tests" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.zig", .data = "pub fn f() u8 { return 1; } test {}" });
@@ -414,11 +407,12 @@ test "a failed retry preserves syntax; zero matches and extra dependency tests e
     var individual: Individual = .{};
     try individual.retry(arena.allocator(), root, tree, 2);
     try testing.expectEqual(1, individual.blocked);
-    try testing.expectEqual(1, individual.unisolated);
-    try testing.expectEqual(0, individual.linked);
-    try testing.expectEqual(2, session.committed.?.tests.?.len);
+    try testing.expectEqual(0, individual.unisolated);
+    try testing.expectEqual(1, individual.linked);
+    try testing.expectEqual(1, session.committed.?.tests.?.len);
+    try testing.expectEqualStrings("a.test.one", session.committed.?.tests.?[0].name);
     try testing.expectEqual(0, session.committed.?.files.parsed);
-    try testing.expect(try root.link(2, "a.test.none") == .unisolated);
+    try testing.expectEqual(error.TestNotFound, (try root.link(2, .{ .root_decl = .main_struct_inst })).blocked);
 }
 
 test "only an exact standalone status and matching exit code count" {
@@ -445,14 +439,15 @@ test "execute isolates linked siblings across traps and retries blocked files" {
     defer arena.deinit();
     var report: Report = .{ .mode = .execute };
     const cases = [_]Session.Source{
-        .{ .path = "single.zig", .bytes = "test {}" },
+        .{ .path = "single.zig", .bytes = "pub fn f() u8 { return 42; } test {}" },
         .{ .path = "whole.zig", .bytes =
-        \\test "trap" { unreachable; }
-        \\test "skip" { return error.SkipZigTest; }
+        \\test { unreachable; }
+        \\test { return error.SkipZigTest; }
         \\test "fail" { return error.Fail; }
         },
         .{ .path = "mixed.zig", .bytes =
-        \\test "prefix" {}
+        \\const dep = @import("single.zig");
+        \\test "prefix" { if (dep.f() != 42) return error.Fail; }
         \\test "prefix longer" {}
         \\test "blocked" { @compileError("blocked"); }
         },
@@ -463,5 +458,6 @@ test "execute isolates linked siblings across traps and retries blocked files" {
     }
     var out = Io.Writer.Allocating.init(arena.allocator());
     try report.write(&out.writer);
-    try testing.expect(std.mem.find(u8, out.written(), "2/7 passed, 1 failed, 1 skipped, 1 trapped, 0 timed out, 0 invalid results\nNot run: 1 blocked, 1 not isolated\n") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "Executed from whole-file singletons: 1; from exact retries: 5\n") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "3/7 passed, 1 failed, 1 skipped, 1 trapped, 0 timed out, 0 invalid results\nNot run: 1 blocked, 0 not isolated\n") != null);
 }
