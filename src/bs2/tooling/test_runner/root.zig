@@ -91,7 +91,8 @@ pub fn discoverNamespace(
     return selected.items;
 }
 
-pub fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8) !bool {
+pub fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8, exit_code: u8, diagnostics: []const u8) !void {
+    if (exit_code == 1) try out.writeAll(diagnostics);
     if (statuses.len != tests.len) return error.InvalidTestResults;
     var failed: usize = 0;
     var skipped: usize = 0;
@@ -115,7 +116,7 @@ pub fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8) !bool 
     } else {
         try out.print("{d} passed; {d} skipped; {d} failed.\n", .{ tests.len - failed - skipped, skipped, failed });
     }
-    return failed == 0;
+    if (exit_code != @intFromBool(failed != 0)) return error.InvalidTestResults;
 }
 
 fn topLevel(name: []const u8, decl: Zir.Inst.Index, file: u32) Test {
@@ -126,18 +127,28 @@ test "all passing includes an empty selection" {
     const tests = [_]Test{topLevel("t", .main_struct_inst, 0)};
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try testing.expect(try report(&out, &.{}, ""));
-    try testing.expect(try report(&out, &tests, "\x00"));
+    try report(&out, &.{}, "", 0, "");
+    try report(&out, &tests, "\x00", 0, "quiet");
     try testing.expectEqualStrings("All 0 tests passed.\n1/1 t...OK\nAll 1 tests passed.\n", out.buffered());
 }
 
-test "only a complete report without failures succeeds" {
+test "normal failure includes child diagnostics once before the report" {
+    const tests = [_]Test{topLevel("t", .main_struct_inst, 0)};
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try report(&out, &tests, "\x01", 1, "detail\n");
+    try testing.expectEqualStrings("detail\n1/1 t...FAIL\n0 passed; 0 skipped; 1 failed.\n", out.buffered());
+}
+
+test "only a complete report consistent with the exit code is valid" {
     const tests: [2]Test = @splat(topLevel("t", .main_struct_inst, 0));
     var out = Io.Writer.Discarding.init(&.{});
-    try testing.expect(try report(&out.writer, &tests, "\x00\x02"));
-    try testing.expect(!try report(&out.writer, &tests, "\x01\x00"));
+    try report(&out.writer, &tests, "\x00\x02", 0, "");
+    try report(&out.writer, &tests, "\x01\x00", 1, "");
+    try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, "\x00\x02", 1, ""));
+    try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, "\x01\x00", 0, ""));
     for ([_][]const u8{ "", "\x00", "\x00\x00\x00", "\x00\x03" }) |bytes| {
-        try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, bytes));
+        try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, bytes, 0, ""));
     }
 }
 

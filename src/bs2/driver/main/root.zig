@@ -164,8 +164,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             try errors.print("test runner terminated: {any}\n{s}", .{ result.term, result.stderr });
             return 1;
         }
-        const passed = try runner.report(errors, tests, result.stdout);
-        if (passed != (result.term.exited == 0)) return error.InvalidTestResults;
+        try runner.report(errors, tests, result.stdout, result.term.exited, result.stderr);
         return result.term.exited;
     }
     var child = try std.process.spawn(io, .{ .argv = &.{path} });
