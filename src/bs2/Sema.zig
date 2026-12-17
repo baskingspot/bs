@@ -54,14 +54,14 @@ fn bind(s: *Sema, name: Program.Target) !Binding {
 pub fn replay(s: *Sema, previous: []const Dependency) !bool {
     try s.bindings.ensureTotalCapacityPrecise(s.arena, previous.len);
     for (previous) |old| {
-        const binding = try s.bind(old.target);
-        if (!std.meta.eql(old.signature, binding.dependency.signature)) {
-            s.bindings.clearRetainingCapacity();
-            return false;
-        }
+        // Relocations put nested calls first. Only fresh analysis can
+        // diagnose an invalid binding in source evaluation order.
+        const binding = s.bind(old.target) catch break;
+        if (!std.meta.eql(old.signature, binding.dependency.signature)) break;
         s.bindings.appendAssumeCapacity(binding);
-    }
-    return true;
+    } else return true;
+    s.bindings.clearRetainingCapacity();
+    return false;
 }
 
 pub fn analyze(s: *Sema, name: []const u8) !ir.Function {

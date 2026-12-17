@@ -514,6 +514,31 @@ test "a signature edit changes checked arithmetic before a widening return" {
     }
 }
 
+test "a failed replay diagnoses the outer call before its arguments" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig"); export fn answer() u8 { return lib.outer(lib.inner()); }
+    };
+    const before = library("pub fn outer(x: u8) u8 { return x; } pub fn inner() u8 { return 3; }");
+    const after = library("pub fn outer() u8 { return 4; } fn inner() u8 { return 3; }");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    const initial = try s.compileFiles(&.{ root, before }, "answer");
+    defer gpa.free(initial);
+    for ([_]*Session{ &fresh, &s }) |session| {
+        try testing.expectError(error.ArgumentCount, session.beginFiles(&.{ root, after }, "answer"));
+        const diag = session.diagnostic.?;
+        try testing.expectEqualStrings("root.zig", diag.file);
+        try testing.expectEqual(64, diag.location.column);
+        try testing.expectEqual(0, diag.reason.argument_count.expected);
+        try testing.expectEqual(1, diag.reason.argument_count.found);
+    }
+    const recovered = try s.compileFiles(&.{ root, before }, "answer");
+    defer gpa.free(recovered);
+    try testing.expectEqualSlices(u8, initial, recovered);
+}
+
 test "an imported parameter edit rechecks the argument even with the same result type" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
