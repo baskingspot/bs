@@ -2532,7 +2532,7 @@
   },
   {
    "name": "XirAsm",
-   "url": "https://github.com/xir-kuku/XirAsm",
+   "url": "https://github.com/lo-ferris/XirAsm",
    "commit": "3ee8a439f5ba3ca9d9dae562a2074b2bd53a021b",
    "ref": "main",
    "license": "Apache-2.0",

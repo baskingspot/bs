@@ -250,7 +250,8 @@ def translate(compiler, words, cmds, cache_dir, src):
     translated siv.h."""
     by_stem = {}
     for key, tc in cmds.items():
-        if key.startswith("translate-c:"):
+        # A build-exe of the translator itself can also be named translate-c:<root file>.
+        if tc[1] == "translate-c":
             stem = os.path.splitext(os.path.basename(key[len("translate-c:") :]))[0] + ".zig"
             if stem in by_stem:
                 sys.exit(f"two translated headers are named {stem}")
