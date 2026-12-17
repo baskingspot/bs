@@ -53,7 +53,7 @@ fn probe(arena: Allocator, io: Io, path: []const u8) !toolchain.Candidate {
 
 /// Return one ELF image per source. Keep headers and diagnostics even when
 /// compilation fails so Maker can watch the files needed to fix the error.
-pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, sources: []const []const u8, cache_dir: []const u8, errors: *Io.Writer, headers: *std.ArrayList([]const u8)) ![]const []const u8 {
+pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, sources: []const []const u8, options: []const cc.Option, cache_dir: []const u8, errors: *Io.Writer, headers: *std.ArrayList([]const u8)) ![]const []const u8 {
     const cwd = Dir.cwd();
     try cwd.createDirPath(io, cache_dir);
     var nonce: [16]u8 = undefined;
@@ -63,18 +63,18 @@ pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, so
     defer cwd.deleteTree(io, scratch) catch |err| std.log.warn("cannot remove {s}: {t}", .{ scratch, err });
 
     const objects = try arena.alloc([]const u8, sources.len);
+    const storage = try arena.alloc([]const u8, 19 + 2 * options.len);
     for (sources, objects, 0..) |source, *bytes, i| {
         const object = try arena.print("{s}/{d}.o", .{ scratch, i });
         const deps = try arena.print("{s}/{d}.d", .{ scratch, i });
-        var storage: [19][]const u8 = undefined;
-        const argv = try cc.plan(&storage, .{
+        const argv = try cc.plan(storage, .{
             .zig = zig,
             .triple = triple,
             .language = .c,
             .source = source,
             .object = object,
             .depfile = deps,
-            .options = &.{},
+            .options = options,
         });
         const result = try std.process.run(arena, io, .{
             .argv = argv,
@@ -114,18 +114,21 @@ test "zig cc observes header edits and cleans a failed batch before retry" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const cache = try Dir.path.join(arena, &.{ root, "cache" });
-    const header = try Dir.path.join(arena, &.{ root, "local value.h" });
+    try tmp.dir.createDirPath(io, "include");
+    const include = try Dir.path.join(arena, &.{ root, "include" });
+    const header = try Dir.path.join(arena, &.{ include, "local value.h" });
+    const options = [_]cc.Option{ .{ .include = include }, .{ .define = "FIRST=first" }, .{ .define = "EXTRA=7" } };
     const sources = [_][]const u8{
         try Dir.path.join(arena, &.{ root, "first.c" }),
         try Dir.path.join(arena, &.{ root, "second.c" }),
     };
-    try tmp.dir.writeFile(io, .{ .sub_path = "first.c", .data = "int first(void) { return 1; }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "second.c", .data = "#include \"local value.h\"\nint NAME(void) { return VALUE; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "first.c", .data = "int FIRST(void) { return 1; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second.c", .data = "#include <local value.h>\nint NAME(void) { return VALUE + EXTRA; }\n" });
     var diagnostics: Io.Writer.Allocating = .init(arena);
     for ([_][]const u8{ "#define NAME before\n#define VALUE 3\n", "#error broken_header\n", "#define NAME after\n#define VALUE 42\n" }, 0..) |contents, i| {
-        try tmp.dir.writeFile(io, .{ .sub_path = "local value.h", .data = contents });
+        try tmp.dir.writeFile(io, .{ .sub_path = "include/local value.h", .data = contents });
         var headers: std.ArrayList([]const u8) = .empty;
-        const result = compile(arena, io, zig, "x86_64-linux", &sources, cache, &diagnostics.writer, &headers);
+        const result = compile(arena, io, zig, "x86_64-linux", &sources, &options, cache, &diagnostics.writer, &headers);
         try testing.expectEqualDeep(@as([]const []const u8, &.{header}), headers.items);
         if (i == 1) {
             try testing.expectError(error.CCompilationFailed, result);

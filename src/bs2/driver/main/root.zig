@@ -290,7 +290,7 @@ const Revision = struct {
                     const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
                     const cache = if (b.listen) |opts| opts.cache_dir else ".zig-cache/bs2";
                     var headers: std.ArrayList([]const u8) = .empty;
-                    const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, cache, &r.cc_errors.writer, &headers);
+                    const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers);
                     if (listen) for (headers.items) |header| try r.watch(header);
                     for (objects[b.objects.len..], b.c_sources, try batch) |*input, name, bytes| {
                         input.* = .{ .name = name, .bytes = bytes };

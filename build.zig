@@ -131,6 +131,7 @@ pub fn build(b: *std.Build) void {
     const toolchain = domains.add("driver/toolchain");
     const cc = domains.add("interop/cc");
     cc.addImport("target", platform);
+    cli.addImport("cc", cc);
     const depfile = domains.add("interop/depfile");
     cli.addImport("translate_c", domains.add("interop/translate_c"));
     const protocol = domains.add("build/protocol");
@@ -188,11 +189,12 @@ pub fn build(b: *std.Build) void {
     // Only test-bs2 batches tests. Keep the encoders cheap to rebuild and
     // the frontend out of the other leaf and component tests.
     const codegen = domains.group("codegen_tests");
+    codegen.addImport("target", platform);
     codegen.addImport("atom", atom);
     codegen.addImport("import_path", import_path);
     _ = domains.group("leaf_tests");
     const components = domains.group("component_tests");
-    for ([_]*std.Build.Module{ diagnostic, ir, cli, cc, elf, relocatable, objects }) |component| {
+    for ([_]*std.Build.Module{ diagnostic, ir, cli, elf, relocatable, objects }) |component| {
         const deps = component.import_table;
         for (deps.keys(), deps.values()) |name, dep| components.addImport(name, dep);
     }
@@ -249,7 +251,10 @@ pub fn build(b: *std.Build) void {
 
         const project = b.addWriteFiles();
         _ = project.add("offset.zig", "export fn offset() u8 { return 3; }");
-        _ = project.add("caller.zig", "extern fn offset() u8; export fn main() u8 { return 40 + offset(); }");
+        _ = project.add("caller.zig", "extern fn offset() u8; extern fn base() u8; export fn main() u8 { return base() + offset(); }");
+        _ = project.add("delta.h", "#define BASE 31\n");
+        _ = project.add("include/base.h", "#error expected the object's header first\n");
+        _ = project.add("base.c", "#include <base.h>\nunsigned char base(void) { return BASE + EXTRA; }\n");
         _ = project.add("lib/app.zig", "pub fn answer() u8 { return @import(\"leaf.zig\").value(); } test { @compileError(\"dependency test\"); }");
         _ = project.add("lib/leaf.zig", "pub fn value() u8 { return 42; }");
         _ = project.add("app.zig",
@@ -269,7 +274,11 @@ pub fn build(b: *std.Build) void {
             \\    run.expectExitCode(42);
             \\    const obj = b.addObject(.{ .name = "delta", .root_module = b.createModule(.{ .root_source_file = b.path("offset.zig"), .target = b.graph.host, .optimize = .debug }) });
             \\    const caller = b.createModule(.{ .root_source_file = b.path("caller.zig"), .target = b.graph.host, .optimize = .debug });
+            \\    obj.installHeader(b.path("delta.h"), "base.h");
             \\    caller.addObject(obj);
+            \\    caller.addIncludePath(b.path("include"));
+            \\    caller.addCMacro("EXTRA", "9");
+            \\    caller.addCSourceFile(.{ .file = b.path("base.c") });
             \\    const linked = b.addRunArtifact(b.addExecutable(.{ .name = "linked", .root_module = caller }));
             \\    linked.expectExitCode(43);
             \\    const check = b.step("check", "Run all artifacts");

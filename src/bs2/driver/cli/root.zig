@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const cc = @import("cc");
 const import_path = @import("import_path");
 const translate_c = @import("translate_c");
 
@@ -26,6 +27,7 @@ pub const usage =
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file.zig)...; the first module is main.
     \\Executable options: [file.c | file.o | lib.a]... -fentry=<export>, -target <triple> (default native), -O Debug
+    \\For all C sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
     \\Static x86_64-linux Debug: export fn main or pub fn main() void, u8 or !void.
     \\Errors from main exit with status 1 without std logging or a stack trace.
     \\
@@ -108,6 +110,7 @@ pub const Build = struct {
     graph: Graph,
     zig_lib_dir: ?[]const u8,
     c_sources: []const []const u8,
+    c_options: []const cc.Option,
     objects: []const []const u8,
     archives: []const []const u8,
     entry: ?[]const u8,
@@ -185,7 +188,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var target: ?[]const u8 = null;
     var debug = false;
     var listen = false;
-    var include_dir = false;
+    var c_options: std.ArrayList(cc.Option) = .empty;
     var graph: Graph = .empty;
     var deps: import_path.Deps = .empty;
     // Maker supplies all five. Only --zig-lib-dir also applies outside listen mode.
@@ -225,10 +228,13 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             if (run) return error.UnsupportedOption;
             if (listen) return error.DuplicateOption;
             listen = true;
-        } else if (std.mem.eql(u8, arg, "-I")) {
-            i += 1;
-            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
-            include_dir = true;
+        } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
+            if (is_test or object) return error.UnsupportedOption;
+            if (arg.len == 2) i += 1;
+            if (i == args.len) return error.MissingArgument;
+            const value = if (arg.len == 2) args[i] else arg[2..];
+            if (value.len == 0 or value[0] == '-' or value[0] == '@') return error.MissingArgument;
+            try c_options.append(arena, if (arg[1] == 'I') .{ .include = value } else .{ .define = value });
         } else if (std.meta.stringToEnum(MakerOption, arg)) |key| {
             if (maker.contains(key)) return error.DuplicateOption;
             i += 1;
@@ -301,12 +307,12 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     const zig_lib_dir = maker.fetchRemove(.@"--zig-lib-dir");
     if (deps.count() != 0) return error.MissingModule;
     try graph.validate(arena);
-    // Module.addObject also adds the object's header directory. It has no
-    // effect on a Zig-only link, but ignoring it for C could pick a wrong header.
-    if (include_dir and (!listen or objects.items.len == 0 or c_sources.items.len != 0)) {
-        invalid_arg.* = "-I";
+    // Module.addObject adds an include directory even for a Zig-only link.
+    if (c_sources.items.len == 0) for (c_options.items) |option| {
+        if (option == .include and listen and objects.items.len != 0) continue;
+        invalid_arg.* = if (option == .include) "-I" else "-D";
         return error.UnsupportedOption;
-    }
+    };
     if (!listen and maker.count() != 0) return error.UnsupportedOption;
     if (listen and (output != null or emit == .path)) return error.ListenWithExplicitOutput;
     const default_name = if (!is_test) Io.Dir.path.stem(file) else if (graph.modules.count() != 0) graph.modules.keys()[0] else "test";
@@ -332,6 +338,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .graph = graph,
         .zig_lib_dir = zig_lib_dir,
         .c_sources = c_sources.items,
+        .c_options = c_options.items,
         .objects = objects.items,
         .archives = archives.items,
         .output = output,
@@ -375,7 +382,23 @@ test "only executables accept C, object and archive paths, in input order" {
     try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.o" }));
     const linked = (try parse(a, &.{ "build-exe", "lib.o", "-I", "generated headers", "root.zig", "--listen=-" })).build_exe;
     try testing.expectEqualStrings("lib.o", linked.objects[0]);
-    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "lib.o", "-I", "headers", "root.zig", "a.c", "--listen=-" }));
+    const mixed = (try parse(a, &.{ "build-exe", "lib.o", "-I", "generated headers", "root.zig", "a.c", "-DEXTRA=9", "--listen=-" })).build_exe;
+    try testing.expectEqualDeep(@as([]const cc.Option, &.{ .{ .include = "generated headers" }, .{ .define = "EXTRA=9" } }), mixed.c_options);
+}
+
+test "C options keep order and duplicates across source arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = (try parse(a, &.{ "run", "-Ifirst", "a.c", "-D", "N=1 + 2", "root.zig", "-I", "next dir", "b.c", "-DFLAG", "-Ifirst" })).run;
+    try testing.expectEqualDeep(@as([]const cc.Option, &.{ .{ .include = "first" }, .{ .define = "N=1 + 2" }, .{ .include = "next dir" }, .{ .define = "FLAG" }, .{ .include = "first" } }), b.c_options);
+    for ([_][]const u8{ "-I", "-D" }) |flag| {
+        try testing.expectError(error.MissingArgument, parse(a, &.{ "run", "root.zig", "a.c", flag }));
+        for ([_][]const u8{ "", "-Odebug", "@args" }) |bad| try testing.expectError(error.MissingArgument, parse(a, &.{ "run", "root.zig", "a.c", flag, bad }));
+        for ([_][]const u8{ "run", "build-exe", "test", "build-obj" }) |cmd| try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "root.zig", flag, "value" }));
+    }
+    try testing.expectError(error.MissingArgument, parse(a, &.{ "run", "root.zig", "a.c", "-I@args" }));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "lib.o", "-Iheaders", "root.zig", "-DX", "--listen=-" }));
 }
 
 test "build-obj accepts a direct destination or a Maker listener but no entry" {
