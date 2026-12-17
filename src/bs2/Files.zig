@@ -98,6 +98,10 @@ pub const Decl = struct {
         for (args) |arg| switch (arg) {
             .fixed => try name.writer.writeByte('f'),
             .type_arg => |ref| try name.writer.print("t{d}", .{@backingInt(ref)}),
+            .value_arg => |v| switch (v.ty) {
+                .boolean => try name.writer.print("vb{d}", .{v.bits}),
+                .integer => |int| try name.writer.print("vi{d}:{d}", .{ @backingInt(int), v.bits }),
+            },
             .inferred => |ty| switch (ty) {
                 .boolean => try name.writer.writeByte('b'),
                 .integer => |int| try name.writer.print("i{d}", .{@backingInt(int)}),

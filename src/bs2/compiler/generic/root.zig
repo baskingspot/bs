@@ -20,6 +20,10 @@ pub const Parameter = struct {
     inst: Inst.Index,
     is_comptime: bool,
     ty: Type,
+
+    pub fn isTypeArgument(param: Parameter) bool {
+        return param.is_comptime and param.ty == .ref and param.ty.ref == .type_type;
+    }
 };
 
 pub const Signature = struct {
@@ -138,7 +142,7 @@ test "type argument supplies both parameter and return type" {
     try testing.expectError(error.UnsupportedSignature, decode(zir, func, buf[0..1]));
     const sig = try decode(zir, func, &buf);
     try testing.expectEqual(2, sig.params.len);
-    try testing.expect(sig.params[0].is_comptime);
+    try testing.expect(sig.params[0].isTypeArgument());
     try testing.expectEqual(.type_type, sig.params[0].ty.ref);
     try testing.expect(!sig.params[1].is_comptime);
     try testing.expectEqual(0, sig.params[1].ty.parameter);
@@ -164,6 +168,7 @@ test "concrete references survive alongside comptime values" {
     var buf: [3]Parameter = undefined;
     const sig = try decode(zir, function(zir), &buf);
     try testing.expect(sig.params[0].is_comptime);
+    try testing.expect(!sig.params[0].isTypeArgument());
     try testing.expectEqual(.u8_type, sig.params[0].ty.ref);
     const tags = zir.instructions.items(.tag);
     try testing.expectEqual(.decl_val, tags[@backingInt(sig.params[1].ty.ref.toIndex().?)]);

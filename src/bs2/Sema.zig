@@ -238,6 +238,14 @@ pub fn analyze(s: *Sema) !ir.Function {
         };
         try s.locals.put(s.arena, param.toRef(), local);
     }
+    // IR numbers parameters by value index. Emit constants only after
+    // all runtime parameters, even when the source interleaves them.
+    for (s.caller.instance, 0..) |arg, index| {
+        if (arg != .value_arg) continue;
+        const v = arg.value_arg;
+        const ref = try s.add(.{ .width = v.ty.storage(), .kind = .{ .constant = v.bits } });
+        try s.locals.put(s.arena, info.params[index].toRef(), Local.typed(v.ty, ref));
+    }
 
     const result = info.signature.result;
     var input = s.lowerBody(statements, info.body, result) catch |err| return switch (err) {
@@ -952,7 +960,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Scalar, node: Ast.Node.In
         }
     }
     errdefer s.conversionFailure(s.file, node);
-    try s.endReturn(if (result == .boolean) try s.boolValue(ref, depth) else try s.coerce(try s.expression(ref, depth, null), result.integer));
+    try s.endReturn(try s.scalarValue(result, ref, depth));
 }
 
 fn beginElse(s: *Sema, index: ir.Ref) !void {
@@ -1017,7 +1025,9 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
         .call, .field_call, .elem_ptr_load, .block => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
-            if (s.boundType(cast.dest_type) != .bool_type) return error.UnsupportedCondition;
+            // AstGen wraps arms of a generic boolean return in @as(ret_type, ...).
+            const dest = s.boundType(cast.dest_type);
+            if (dest != .bool_type and p.tag(dest.toIndex() orelse return error.UnsupportedCondition) != .ret_type) return error.UnsupportedCondition;
             return s.branch(cast.operand, depth + 1);
         },
         .bool_not => {
@@ -1212,7 +1222,7 @@ fn castType(s: *const Sema, dest_type: Inst.Ref, arg_type: ?Int) !Int {
     if (ref == .u0_type) return Program.zero_bit;
     if (s.file.program.countType(ref)) |ty| return ty;
     if (ref.toIndex()) |dest| switch (s.file.program.tag(dest)) {
-        .call, .field_call, .typeof_log2_int_type => return arg_type orelse error.UnsupportedExpression,
+        .call, .field_call, .typeof_log2_int_type, .ret_type => return arg_type orelse error.UnsupportedExpression,
         .elem_type => {
             // A store supplies the element type of @TypeOf(&variable), even
             // for the initializer before the variable has a current value.
@@ -1362,14 +1372,18 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
         var inferred: ?ir.Ref = null;
         if (spec) |g| {
             const param = g.params[index];
-            instance[index] = if (param.is_comptime) .{ .type_arg = s.boundType(arg) } else if (param.ty == .any_type) blk: {
+            instance[index] = if (param.isTypeArgument())
+                .{ .type_arg = s.boundType(arg) }
+            else if (param.is_comptime)
+                .{ .value_arg = undefined }
+            else if (param.ty == .any_type) blk: {
                 const value = try s.infer(arg, depth + 1, null);
                 const ty, const ref = try value.scalarArgument();
                 inferred = ref;
                 break :blk .{ .inferred = ty };
             } else .fixed;
             try sig.specialize(param, index);
-            if (param.is_comptime) continue;
+            if (param.isTypeArgument()) continue;
         }
         const ty = sig.parameter(index);
         if (ty.slice) {
@@ -1388,8 +1402,8 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
             inputs[slots] = obj.record.ptr;
         } else {
             const scalar = ty.elem.scalar;
-            if (scalar == .integer and scalar.integer.signedness() == .signed) signed.set(slots);
-            inputs[slots] = inferred orelse s.scalarValue(scalar, arg, depth + 1) catch |err| {
+            const start_value = s.values.items.len;
+            const input = inferred orelse s.scalarValue(scalar, arg, depth + 1) catch |err| {
                 if (err == error.UnsupportedCondition or err == error.UnsupportedExpression or err == error.TypeMismatch) {
                     if (s.argumentMismatch(scalar, arg)) |reason| s.reason = reason;
                 }
@@ -1399,6 +1413,17 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
                 if (err == error.OutOfRange) return error.ArgumentOutOfRange;
                 return err;
             };
+            if (spec != null and instance[index] == .value_arg) {
+                const kind = s.values.items[input].kind;
+                if (kind != .constant) return error.RuntimeArgument;
+                // A folded result must not hide runtime work in its operands.
+                for (s.values.items[start_value..]) |v| if (v.kind != .constant) return error.RuntimeArgument;
+                instance[index].value_arg = .{ .ty = scalar, .bits = kind.constant };
+                s.values.shrinkRetainingCapacity(start_value);
+                continue;
+            }
+            if (scalar == .integer and scalar.integer.signedness() == .signed) signed.set(slots);
+            inputs[slots] = input;
         }
         slots += 1;
     }

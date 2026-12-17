@@ -385,6 +385,7 @@ pub const Result = union(enum) {
 pub const Argument = union(enum) {
     fixed,
     type_arg: Inst.Ref,
+    value_arg: struct { ty: Scalar, bits: u64 },
     inferred: Scalar,
 };
 
@@ -426,9 +427,12 @@ pub const Signature = struct {
         const arg = sig.instance[index];
         sig.records[index] = null;
         sig.slices[index] = false;
-        sig.scalars[index] = if (param.is_comptime) blk: {
-            if (param.ty != .ref or param.ty.ref != .type_type or arg != .type_arg) return error.UnsupportedSignature;
+        sig.scalars[index] = if (param.isTypeArgument()) blk: {
+            if (arg != .type_arg) return error.UnsupportedSignature;
             break :blk try Scalar.fromRef(arg.type_arg);
+        } else if (param.is_comptime) blk: {
+            if (arg != .value_arg) return error.UnsupportedSignature;
+            break :blk try resolveType(param.ty, sig.instance, sig);
         } else if (param.ty == .any_type) blk: {
             if (arg != .inferred) return error.UnsupportedSignature;
             break :blk arg.inferred;
@@ -495,7 +499,11 @@ pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !stru
         const spec = try p.genericSignature(decl, &buf) orelse return error.UnsupportedSignature;
         if (params.len != instance.len) return error.UnsupportedSignature;
         var sig: Signature = .{ .count = @intCast(params.len), .result = undefined, .instance = instance };
-        for (spec.params, 0..) |param, index| try sig.specialize(param, index);
+        for (spec.params, instance, 0..) |param, arg, index| {
+            try sig.specialize(param, index);
+            // A changed parameter type requires coercing the original expression again.
+            if (arg == .value_arg and !std.meta.eql(arg.value_arg.ty, sig.scalars[index])) return error.UnsupportedSignature;
+        }
         try sig.specializeResult(spec);
         return .{ .body = info.body, .params = params, .signature = sig };
     }

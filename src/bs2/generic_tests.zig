@@ -5,6 +5,40 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime values follow constant edits and parameter type changes" {
+    const narrow = "fn adjust(x: i16, comptime n: i8, comptime plus: bool, y: i16) i16 { return if (plus) x + n + y else x - n + y; }\n";
+    const wide = "fn adjust(x: i16, comptime n: i16, comptime plus: bool, y: i16) i16 { return if (plus) x + n + y else x - n + y; }\n";
+    const calls = "export fn start() i16 { return adjust(8, k, true, 2) + adjust(9, 3, false, 1) + adjust(7, 5, true, 3) + adjust(6, 1 + 2, true, 4); }";
+    try checkRevisions(&.{
+        .{ narrow ++ "const k = 3;\n" ++ calls, 48, 4, 0 },
+        .{ "const cold = false;\n" ++ narrow ++ "const k = 3;\n" ++ calls, 48, 4, 4 },
+        .{ narrow ++ "const k = 4;\n" ++ calls, 49, 5, 3 },
+        .{ wide ++ "const k = 4;\n" ++ calls, 49, 5, 0 },
+        .{ wide ++ "const k = 5;\n" ++ calls, 50, 4, 3 },
+    });
+}
+
+test "forward typed constants but reject runtime values" {
+    const helpers =
+        \\fn take(comptime T: type, comptime n: T, x: @TypeOf(n), comptime add: bool) T { return if (add) x + n else x - n; }
+        \\fn wrap(comptime n: i8, comptime add: bool, x: i8) i8 { return take(i8, n, x, !add); }
+        \\fn choose(comptime T: type, comptime a: T, comptime b: bool, x: T) T { return if (b) a else x; }
+        \\
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(helpers ++ "export fn start() i8 { return if (choose(bool, true, true, false)) wrap(-12, true, 30) else 0; }", "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.ArgumentOutOfRange, session.compile(helpers ++ "export fn start() i8 { return wrap(128, true, 0); }", "start"));
+    inline for (.{
+        "fn run(x: i8) i8 { return wrap(x, false, 1); }",
+        "fn run(x: i8) i8 { return wrap(1, x == 0, 1); }",
+    }) |run| {
+        try testing.expectError(error.RuntimeArgument, session.compile(helpers ++ run ++ "export fn start() i8 { return run(1); }", "start"));
+    }
+}
+
 test "generic instances follow demand, signatures and body edits" {
     const id = "fn id(comptime T: type, x: T) T { return x; }\n";
     const inc = "fn id(comptime T: type, x: T) T { return x + 1; }\n";
@@ -12,16 +46,20 @@ test "generic instances follow demand, signatures and body edits" {
     const both = "export fn start() u32 { return id(u8, 3) + id(u16, 530) - 500 + id(u8, 9); }";
     const one = "export fn start() u32 { return id(u16, 530) - 500; }";
     const pad = "fn cold(comptime T: type) T { @compileError(\"cold\"); }\n";
-    var session = Session.init(gpa);
-    defer session.deinit();
-    for ([_]struct { [:0]const u8, u8, usize, usize }{
+    try checkRevisions(&.{
         .{ id ++ both, 42, 3, 0 },
         .{ pad ++ id ++ both, 42, 3, 3 },
         .{ inc ++ both, 45, 3, 1 },
         .{ wide ++ both, 45, 3, 0 },
         .{ wide ++ one, 31, 2, 1 },
         .{ wide ++ both, 45, 3, 1 },
-    }) |case| {
+    });
+}
+
+fn checkRevisions(cases: []const struct { [:0]const u8, u8, usize, usize }) !void {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    for (cases) |case| {
         const image = try session.compile(case[0], "start");
         defer gpa.free(image);
         try testing.expectEqual(case[2], session.committed.?.units.count());
