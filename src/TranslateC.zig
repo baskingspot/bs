@@ -476,10 +476,8 @@ fn ensureBinary(init: std.process.Init, lib: []const u8, lang: language.Language
     const use = cache.useTool(io, dir) catch null;
     errdefer if (use) |f| f.close(io);
     if (trusted and BuildRunner.toolUnchanged(io, exe, stamp)) if (readHash(io, hash_path)) |h| return .{ exe, h, use };
-    // In ReleaseSafe, as the build runner: std's ReleaseSafe paths, so the
-    // allocator records no stack trace per allocation, which took more
-    // than half of a Debug build's time translating a header. `-O` sets
-    // the modules that follow it.
+    // Use the build runner's mode for both modules. `-O` applies to the
+    // module that follows it.
     const compile_args: []const []const u8 = &.{
         "bs",
         "build-exe",
@@ -491,11 +489,11 @@ fn ensureBinary(init: std.process.Init, lib: []const u8, lang: language.Language
         global,
         "--global-cache-dir",
         global,
-        "-OReleaseSafe",
+        BuildRunner.tool_mode,
         "--dep",
         "aro",
         try arena.print("-Mroot={s}/compiler/translate-c/main.zig", .{lib}),
-        "-OReleaseSafe",
+        BuildRunner.tool_mode,
         try arena.print("-Maro={s}/compiler/aro/aro.zig", .{lib}),
     };
     const root = try arena.print("{s}/compiler/translate-c/main.zig", .{lib});

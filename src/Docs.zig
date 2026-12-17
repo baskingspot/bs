@@ -5,7 +5,7 @@
 //! in the compilation's graph, and `main.wasm`, the viewer.
 //!
 //! The viewer is the same for every project: lib/docs/wasm compiled for
-//! wasm32 in ReleaseSmall. bs has no wasm backend, so bs's build compiles
+//! wasm32. bs has no wasm backend, so bs's build compiles
 //! it with the upstream zig that builds bs, from bs's default zig lib
 //! directory, and embeds it (`docs_wasm`). With another lib directory
 //! (`--zig-lib-dir`), the html and js come from that directory and the

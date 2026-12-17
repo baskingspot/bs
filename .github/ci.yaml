@@ -1,7 +1,6 @@
 # x86_64 Linux is first class: tests, lint, and ziglint block. The tests run
 # as parallel jobs, one or more of build.zig's test-* steps each, which
-# together are `zig build test` (test-nightly aside, which
-# workflows/nightly.yml runs). The macOS job runs every test step and both
+# together are `zig build test`. The macOS job runs every test step and both
 # conformance measures on a real Apple Silicon Mac in one job, and does not
 # block until it passes: it is one job because GitHub-hosted macOS runners are
 # scarce and each job is another chance to wait out the queue. The conformance

@@ -25,11 +25,6 @@ test *ARGS:
 test-steps +STEPS:
     zig build {{ STEPS }} --summary failures
 
-[doc("The checks CI runs nightly, not on every push (.github/workflows/nightly.yml); `just test` runs them too")]
-[group("test")]
-nightly:
-    zig build test-nightly --summary failures
-
 [doc("The conformance measure: upstream's test/behavior compiled by bs, or its std tests with --std (tools/conformance/run.py). Fails when bs passes fewer tests than upstream's baseline")]
 [group("test")]
 conformance *ARGS:

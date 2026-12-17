@@ -1,13 +1,10 @@
 //! exit: 1
-//! flags: -OReleaseSafe
-//! stdout: "mode safe, error tracing false, valgrind false, safety true\ncatch: no trace\ncfn: no trace\n"
+//! flags: -fno-error-tracing -fno-valgrind
+//! stdout: "mode debug, error tracing false, valgrind false, safety true\ncatch: no trace\ncfn: no trace\n"
 //! stderr: "error: TooBig\n"
 
-// -OReleaseSafe, as upstream's: `builtin.mode == .safe` with safety on,
-// and neither error return traces nor Valgrind client requests unless
-// asked for, so an error returned from main prints no trace. A
-// `callconv(.c)` function calling `.auto` ones sets up no trace when no
-// module traces.
+// Disabling tracing leaves safety checks on. Neither main nor a
+// `callconv(.c)` function calling `.auto` ones sets up a trace.
 const std = @import("std");
 const builtin = @import("builtin");
 

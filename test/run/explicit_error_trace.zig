@@ -1,12 +1,11 @@
 //! exit: 1
-//! flags: -OReleaseSafe -ferror-tracing
-//! stdout: "mode safe, error tracing true, valgrind false\n"
+//! flags: -ferror-tracing -fno-valgrind
+//! stdout: "mode debug, error tracing true, valgrind false\n"
 //! stderr-contains: "error: TooBig\n"
-//! stderr-contains: " in fail (release_safe_trace.zig)\n    if (x > 3) return error.TooBig;\n               ^\n"
-//! stderr-contains: " in main (release_safe_trace.zig)\n    _ = try twice(10);\n        ^\n"
+//! stderr-contains: " in fail (explicit_error_trace.zig)\n    if (x > 3) return error.TooBig;\n               ^\n"
+//! stderr-contains: " in main (explicit_error_trace.zig)\n    _ = try twice(10);\n        ^\n"
 
-// -OReleaseSafe with -ferror-tracing keeps error return traces, as
-// upstream's.
+// Error tracing is independent of Valgrind client requests.
 const std = @import("std");
 const builtin = @import("builtin");
 

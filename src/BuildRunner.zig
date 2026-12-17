@@ -5,15 +5,15 @@
 //! with `--listen=-` (`main.serve`).
 //!
 //! Upstream compiles the runner once per global cache in ReleaseSafe with
-//! LLVM (75 s on the bench orb); bs compiles it in ReleaseSafe too (its
-//! one code generation, but std's ReleaseSafe paths: no allocation stack
-//! traces, no error return traces, `.info` logging), once per bs binary
+//! LLVM (75 s on the bench orb). Debug bs builds its tools in Debug;
+//! release binaries use ReleaseSafe. The runner is built once per bs binary
 //! and zig lib directory, into `<global cache>/bs/o/<hash>/maker`, and a
 //! build with nothing changed reuses it without relinking.
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
 
 const Build16 = @import("Build16.zig");
 const cache = @import("cache.zig");
@@ -22,6 +22,8 @@ const Incremental = @import("Incremental.zig");
 const language = @import("language.zig");
 const main = @import("main.zig");
 const toolchain = @import("toolchain.zig");
+
+pub const tool_mode = if (builtin.mode == .debug) "-ODebug" else "-OReleaseSafe";
 
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const arena = init.arena.allocator();
@@ -57,9 +59,8 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const zig_lib_dir = try Io.Dir.path.resolveAlloc(arena, &.{ cwd, lib.path });
 
     // One runner per bs binary, zig lib directory and mode.
-    const mode = "-OReleaseSafe";
     const seed, _ = try Incremental.compilationKey(arena, io, &.{}, zig_lib_dir, choice.language, "x86_64-linux");
-    const runner_hash = cache.hash(2, try std.mem.concat(arena, u8, &.{ std.mem.asBytes(&seed), zig_lib_dir, mode }));
+    const runner_hash = cache.hash(2, try std.mem.concat(arena, u8, &.{ std.mem.asBytes(&seed), zig_lib_dir, tool_mode }));
     const runner_dir = try arena.print("{s}/bs/o/{x:0>32}", .{ global, runner_hash });
     try Io.Dir.cwd().createDirPath(io, runner_dir);
     const runner_path = try Io.Dir.path.join(arena, &.{ runner_dir, "maker" });
@@ -78,7 +79,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         defer prog.end();
         try compileTool(init, runner_dir, &.{
             "bs",                 "build-exe",
-            mode,                 try arena.print("-Mroot={s}/compiler/Maker.zig", .{zig_lib_dir}),
+            tool_mode,            try arena.print("-Mroot={s}/compiler/Maker.zig", .{zig_lib_dir}),
             "--name",             "maker",
             "--zig-lib-dir",      zig_lib_dir,
             "--cache-dir",        global,

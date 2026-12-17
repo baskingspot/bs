@@ -1062,7 +1062,7 @@ def upstream_target(zig, cfg, args, workdir):
 
 def build_bs(workdir, zig):
     prefix = workdir / "bs"
-    argv = [zig, "build", "-Doptimize=safe", "-p", str(prefix)]
+    argv = [zig, "build", "-Doptimize=debug", "-p", str(prefix)]
     proc = subprocess.run(argv, cwd=REPO, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         sys.exit(f"error: building bs failed:\n{proc.stderr}")
@@ -1914,9 +1914,11 @@ def parse_langref(src):
 
 def langref_argv(compiler, path, kind, opts, name, cfg):
     """The command upstream's doctest runs for an example, from its
-    directory, for target cfg; None for an example that names another
-    target. Off the host, the target is passed and a test is only built
+    directory, for target cfg; None for an example that requires a release
+    mode or another target. Off the host, a test is only built
     (`--test-no-exec`), to run under the emulator."""
+    if opts.get("optimize", "Debug") != "Debug":
+        return None
     target = opts.get("target")
     if target and not target.startswith(cfg["name"]):
         return None
@@ -1932,8 +1934,6 @@ def langref_argv(compiler, path, kind, opts, name, cfg):
         argv.append(f"-femit-bin={name}{'.o' if sub == 'build-obj' else '.a'}")
     elif exec_prefix:
         argv += ["--test-no-exec", f"-femit-bin={name}"]
-    if "optimize" in opts:
-        argv += ["-O", opts["optimize"]]
     if "link_libc" in opts:
         argv.append("-lc")
     if target:
@@ -2411,7 +2411,7 @@ def main():
     p.add_argument(
         "--target", action="append", choices=sorted(TARGETS), help="target to run (repeatable; default: all)"
     )
-    p.add_argument("--bs", type=Path, help="bs executable (default: build bs with -Doptimize=safe)")
+    p.add_argument("--bs", type=Path, help="Debug bs executable (default: build one)")
     p.add_argument(
         "--zig",
         default="zig",

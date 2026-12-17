@@ -481,8 +481,7 @@ pub fn main(init_std: std.process.Init) !void {
     } else fatal("unknown command: {s}", .{cmd});
 
     const opts = try parseOptions(arena, init.io, init.environ_map, command, args[2..]);
-    // The build runner's web client, a ReleaseFast wasm build, is bs's
-    // embedded copy.
+    // Answer the build runner's request with the embedded web client.
     if (opts.listen and BuildWeb.matches(&opts)) return BuildWeb.serve(init, &opts);
     if (opts.handOff()) |why| if (!std.mem.eql(u8, init.environ_map.get("BS_FALLBACK") orelse "", "off")) try handToZig(init, args[1..], &opts, why);
     if (opts.link_error) |msg| fatal("{s}", .{msg});
@@ -3703,6 +3702,22 @@ test {
     _ = Emit;
     _ = Linter;
     _ = @import("lint/rules.zig");
+}
+
+test "release requests hand off to upstream even when only a dependency requests release" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: std.process.Environ.Map = .init(a);
+    const debug = try parseOptions(a, testing.io, &env, .build_exe, &.{"main.zig"});
+    try testing.expectEqual(null, debug.handOff());
+    for ([_][]const u8{ "-OReleaseSafe", "-OReleaseFast", "-OReleaseSmall" }) |flag| {
+        const root = try parseOptions(a, testing.io, &env, .build_exe, &.{ flag, "main.zig" });
+        try testing.expectEqualStrings(flag, root.handOff().?);
+        const dep = try parseOptions(a, testing.io, &env, .build_exe, &.{ "--dep", "dep", "-Mroot=main.zig", flag, "-Mdep=dep.zig" });
+        try testing.expectEqual(.debug, dep.optimize);
+        try testing.expectEqualStrings(flag, dep.handOff().?);
+    }
 }
 
 test "a stub's re-exports are found by name in -F and -L directories first" {
