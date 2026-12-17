@@ -32,8 +32,9 @@ pub const Error = elf_object.Error || Allocator.Error || error{
 };
 
 /// Include initial atoms and direct objects unconditionally. Resolve entry,
-/// then references in output order, pulling the first defining member in archive
-/// order. Initial atoms' data references stay for linkWithData.
+/// then undefined references in output order. Each selects the first provider
+/// in archive order, even if a later member was pulled for another symbol.
+/// Initial atoms' data references stay for linkWithData.
 /// Reader errors propagate for every inspected member, even a non-match;
 /// unvisited archive tails are not validated. Duplicate selected definitions
 /// and missing symbols fail. Failure frees all storage and changes no input.
@@ -45,7 +46,7 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     var r: Resolver = .{ .gpa = gpa, .out = arena.allocator(), .archives = archives };
     defer r.symbols.deinit(gpa);
     defer r.pending.deinit(gpa);
-    for (initial) |a| try r.define(a.name, .code);
+    for (initial) |a| try r.define(a.name, .code, null);
     try r.atoms.appendSlice(r.out, initial);
     for (objects) |obj| try r.include(obj);
     if (try r.require(entry) != .code) return error.WrongSymbolKind;
@@ -75,6 +76,7 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
 const Resolver = struct {
     const Symbol = union(enum) {
         provider: Input,
+        shadowed,
         code,
         data: struct { index: usize, offset: u64 },
     };
@@ -94,9 +96,17 @@ const Resolver = struct {
     atoms: std.ArrayList(atom.Atom) = .empty,
     data: std.ArrayList(atom.Data) = .empty,
 
-    fn define(r: *Resolver, name: []const u8, symbol: Symbol) Error!void {
+    fn define(r: *Resolver, name: []const u8, symbol: Symbol, source: ?[*]const u8) Error!void {
         const slot = try r.symbols.getOrPut(r.gpa, name);
-        if (slot.found_existing and slot.value_ptr.* != .provider) return error.DuplicateSymbol;
+        if (slot.found_existing) {
+            if (slot.value_ptr.* != .provider) return error.DuplicateSymbol;
+            // An external demand would also select the earlier member, but
+            // references within this member alone do not cause a conflict.
+            if (slot.value_ptr.provider.bytes.ptr != source) {
+                slot.value_ptr.* = .shadowed;
+                return;
+            }
+        }
         slot.value_ptr.* = symbol;
     }
 
@@ -125,16 +135,16 @@ const Resolver = struct {
         for (reader.symbols) |sym| {
             const d = try reader.dataSymbol(sym) orelse continue;
             const index = try r.sectionIndex(&reader, &sections, d.section);
-            try r.define(d.name, .{ .data = .{ .index = index, .offset = d.offset } });
+            try r.define(d.name, .{ .data = .{ .index = index, .offset = d.offset } }, input.bytes.ptr);
         }
         // Append in reader order without inserting atoms between text spans:
         // assembler-resolved calls can cross their boundaries in either direction.
         while (try reader.next()) |f| {
-            try r.define(f.name, .code);
+            try r.define(f.name, .code, input.bytes.ptr);
             var relaxed: ?[]u8 = null;
             var calls = f.calls;
             const refs = try r.out.alloc(atom.Rel32, calls.entries.len);
-            for (refs) |*ref| {
+            for (refs, f.calls.entries) |*ref, rel| {
                 const call = calls.next().?;
                 if (call.relax_mov) {
                     if (relaxed == null) relaxed = try r.out.dupe(u8, f.code);
@@ -152,7 +162,7 @@ const Resolver = struct {
                     const index = try r.sectionIndex(&reader, &sections, section);
                     ref.target = r.data.items[index].name;
                     ref.target_offset = @intCast(call.target_offset);
-                } else {
+                } else if (reader.symbols[rel.info.sym].shndx == std.elf.SHN_UNDEF) {
                     try r.pending.append(r.gpa, .{
                         .target = &ref.target,
                         .offset = &ref.target_offset,
@@ -186,6 +196,7 @@ const Resolver = struct {
                     };
                 } else {
                     ref.* = .{ .offset = rel.offset, .target = std.mem.sliceTo(reader.strings[sym.name..], 0), .target_offset = 0 };
+                    if (sym.shndx != std.elf.SHN_UNDEF) continue;
                     try r.pending.append(r.gpa, .{
                         .target = &ref.target,
                         .offset = &ref.target_offset,
@@ -210,6 +221,7 @@ const Resolver = struct {
     fn require(r: *Resolver, name: []const u8) Error!Symbol {
         while (true) {
             if (r.symbols.get(name)) |sym| {
+                if (sym == .shadowed) return error.DuplicateSymbol;
                 if (sym != .provider) return sym;
                 try r.include(sym.provider);
                 return r.symbols.get(name).?;
@@ -324,6 +336,20 @@ fn checkResolution(gpa: Allocator) !void {
 
 test "whole members, backward dependencies, first provider, cycles and allocation failures" {
     try testing.checkAllAllocationFailures(testing.allocator, checkResolution, .{});
+}
+
+test "pulling a later member does not replace the first provider for external references" {
+    const early = std.elf.ARMAG ++ header("early.o/") ++ fixture('x', 'u', 'y');
+    var late = fixture('x', 'y', 'z');
+    late[188] = 1; // y calls its own x, not an undefined symbol.
+    const lib = std.elf.ARMAG ++ header("late.o/") ++ late;
+    const archives = [_]Input{ .{ .name = "early.a", .bytes = early }, .{ .name = "late.a", .bytes = lib } };
+    var result = try resolve(testing.allocator, &.{}, &.{}, &archives, "y");
+    defer result.deinit();
+    try testing.expectEqual(2, result.atoms.len);
+
+    const direct = fixture('a', 'b', 'x');
+    try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{}, &.{.{ .name = "direct.o", .bytes = &direct }}, &archives, "y"));
 }
 
 test "entry can pull a member and call back into initial code; data stays symbolic" {
