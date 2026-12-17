@@ -19,6 +19,7 @@ const namespace = @import("local_namespace");
 const names = @import("names");
 const Location = @import("source").Location;
 const subscript = @import("subscript");
+const switch_cases = @import("switch_cases");
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
@@ -141,6 +142,19 @@ fn bindArray(s: *Sema, name: []const u8, order: u32) !?Binding {
     };
 }
 
+fn replayNamespaces(s: *Sema, body: []const Inst.Index, depth: u32) !void {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
+    for (body) |i| {
+        if (namespace.binding(&p.zir, i)) |ns| try s.namespaces.append(s.arena, ns);
+        if (p.tag(i) == .block) {
+            var buf: [2]Ast.Node.Index = undefined;
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            if (p.tree.blockStatements(&buf, node) != null) try s.replayNamespaces(p.blockBody(i), depth + 1);
+        }
+    }
+}
+
 pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRead) !bool {
     // Rebind even equal values: another namespace may now supply the
     // constant and contribute its tests. Never publish a partial replay.
@@ -158,9 +172,9 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
         if (old.local != null and s.namespaces.items.len == 0) {
             const p = &s.file.program;
             const func = (try p.result(s.caller.decl.value_body.?)).toIndex().?;
-            for (p.zir.getFnInfo(func).body) |i| {
-                if (namespace.binding(&p.zir, i)) |ns| try s.namespaces.append(s.arena, ns);
-            }
+            const node = s.caller.decl.src_node;
+            s.baseline = if (p.tree.nodeTag(node) == .test_decl) node else p.tree.nodeData(node).node_and_node[0];
+            try s.replayNamespaces(p.zir.getFnInfo(func).body, 0);
         }
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
@@ -232,13 +246,31 @@ fn observeElement(s: *Sema, elem: Program.Element) !void {
 
 // Pair each source statement with its ZIR result. A comptime-true guard
 // terminates the body; a runtime guard leaves the false arm open.
-fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result) !bool {
+fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !bool {
     const p = &s.file.program;
     const unsupported = if (result == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     var count: usize = 0;
     var store: ?Inst.Bin = null;
-    if (statements.len != 0) for (body) |inst| {
+    for (body) |inst| {
         switch (p.tag(inst)) {
+            .block => {
+                // AstGen also uses blocks for conditionals. Only a standalone
+                // brace statement owns a body we may execute here.
+                const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+                var buf: [2]Ast.Node.Index = undefined;
+                const nested = p.tree.blockStatements(&buf, node) orelse continue;
+                if (store != null or count >= statements.len or statements[count] != node) return unsupported;
+                if (p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon })) return unsupported;
+                // AstGen scopes locals by ZIR reference. Keep outer writes and
+                // emit nested effects directly into the current control flow.
+                const inner = p.blockBody(inst);
+                const falls_through = inner.len != 0 and p.tag(inner[inner.len - 1]) == .@"break";
+                if (falls_through and try p.result(inner) != .void_value) return unsupported;
+                if (try s.lowerStatements(nested, inner, result, depth + 1)) return true;
+                if (!falls_through) return unsupported;
+                count += 1;
+                continue;
+            },
             .store_node, .store_to_inferred_ptr => {
                 if (store != null or count >= statements.len) return unsupported;
                 const stmt = statements[count];
@@ -355,7 +387,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             continue;
         }
         try s.bindLocal(ref);
-    };
+    }
     if (count != statements.len or store != null) return unsupported;
     return false;
 }
@@ -743,16 +775,23 @@ fn lowerBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Ind
     // Tests can have an implicit return even after an explicit one.
     const implicit = all.len >= 2 and p.tag(all[all.len - 1]) == .ret_implicit and p.tag(all[all.len - 2]) == .restore_err_ret_index_unconditional;
     const body = if (implicit) all[0 .. all.len - 2] else all;
+    if (!try s.lowerStatements(statements, body, result, 0)) {
+        if (!implicit or result == .scalar) return error.UnsupportedTest;
+        try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
+    }
+    return s.finish(width);
+}
+
+fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!bool {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
     const tail = if (statements.len > 0) statements[statements.len - 1] else null;
     const explicit = if (tail) |node| switch (p.tree.nodeTag(node)) {
         .@"return", .unreachable_literal => true,
         else => false,
     } else false;
-    if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], body, result)) return s.finish(width);
-    if (!explicit) {
-        if (!implicit or result == .scalar) return error.UnsupportedTest;
-        try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
-    } else {
+    if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth)) return true;
+    if (explicit) {
         if (body.len == 0) return error.UnsupportedTest;
         const last = body[body.len - 1];
         if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
@@ -765,7 +804,7 @@ fn lowerBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Ind
             try s.returnExpr(p.data(last).un_node.operand, result.scalar, 0);
         } else try s.voidReturn(last, result);
     }
-    return s.finish(width);
+    return explicit;
 }
 
 fn voidReturn(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
@@ -1514,12 +1553,90 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const value = try s.expression(cast.operand, depth + 1, to);
             return Operand.typed(to, try s.coerce(value, to));
         },
+        .switch_block => return s.switchValue(i, depth, arg_type),
         .block => {
             const local = try s.conditionalValue(i, depth, arg_type);
             return if (local == .integer) local.integer else error.TypeMismatch;
         },
         else => return error.UnsupportedExpression,
     }
+}
+
+fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int) anyerror!Operand {
+    const sw = try switch_cases.decode(s.arena, s.file.program.zir, i, 63 - depth);
+    const key = try s.expression(sw.operand, depth + 1, null);
+    if (key != .value) return error.UnsupportedExpression;
+    const ty = key.value.ty;
+    const known = s.knownInt(key);
+    var selected = sw.fallback.result;
+    var covered: i128 = 0;
+    for (sw.cases) |case| for (case.ranges) |range| {
+        _ = try s.constant(range.first, ty);
+        _ = try s.constant(range.last, ty);
+        covered += range.last - range.first + 1;
+        if (known) |n| {
+            if (n >= range.first and n <= range.last) selected = case.arm.result;
+        }
+    };
+    // Disjoint intervals covering the type make the required else unreachable.
+    if (covered == @as(i128, 1) << @intCast(ty.bits())) return error.UnsupportedExpression;
+    if (known != null or sw.cases.len == 0) return s.expression(selected, depth + 1, arg_type);
+
+    // As for an if expression, reserve literal definitions in their own arms.
+    // Any prong (including else) may supply the first concrete peer type.
+    const Arm = struct { split: ir.Ref, yes: ir.Ref, value: Operand };
+    const arms = try s.arena.alloc(Arm, sw.cases.len);
+    var peer: Operand = .{ .literal = 0 };
+    for (sw.cases, arms) |case, *arm| {
+        const split = try s.switchBranch(key.value, case.ranges);
+        const value = try s.expression(case.arm.result, depth + 1, arg_type);
+        if (try commonType(peer, value)) |t| {
+            if (value == .value and value.value.ty == t) peer = value;
+        }
+        const ref = if (value == .literal) try s.add(undefined) else value.value.ref;
+        arm.* = .{ .split = split, .yes = try s.endArm(ref), .value = value };
+        try s.beginElse(split);
+    }
+    const other = try s.expression(sw.fallback.result, depth + 1, arg_type);
+    const result = try commonType(peer, other) orelse return error.UnsupportedExpression;
+    var ref = try s.coerce(other, result);
+    var it = std.mem.reverseIterator(arms);
+    while (it.next()) |arm| {
+        const jump = &s.blocks.items[arm.yes].exit.jump;
+        switch (arm.value) {
+            .literal => |n| s.values.items[jump.value] = try s.constant(n, result),
+            .value => |v| jump.sign_extend = v.ty != result and v.ty.signedness() == .signed,
+        }
+        ref = try s.merge(arm.split, arm.yes, try s.endArm(ref), Program.storageWidth(result));
+    }
+    return Operand.typed(result, ref);
+}
+
+// The reader bounds the total number of tests. Short-circuit a list of
+// labels through boolean joins so each arm (and its calls) is emitted once.
+fn switchBranch(s: *Sema, key: Typed, ranges: []const switch_cases.Range) !ir.Ref {
+    if (ranges.len == 1) return s.switchRange(key, ranges[0]);
+    const value = try s.switchList(key, ranges);
+    return (try s.compare(.neq, value, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
+}
+
+fn switchList(s: *Sema, key: Typed, ranges: []const switch_cases.Range) !ir.Ref {
+    if (ranges.len == 0) return s.coerce(.{ .literal = 0 }, byte);
+    const split = try s.switchRange(key, ranges[0]);
+    const yes = try s.endArm(try s.coerce(.{ .literal = 1 }, byte));
+    try s.beginElse(split);
+    const no = try s.endArm(try s.switchList(key, ranges[1..]));
+    return s.merge(split, yes, no, .byte);
+}
+
+fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
+    const first: Operand = .{ .literal = range.first };
+    if (range.first == range.last) return (try s.compare(.eq, key.ref, try s.coerce(first, key.ty), key.ty)).runtime;
+    // Unsigned modular distance works across zero and at both extrema.
+    const distance = try s.binary(.sub_wrap, key.ty, .{ .value = key }, first);
+    const unsigned = Program.storageWidth(key.ty).integer();
+    const span = try s.coerce(.{ .literal = range.last - range.first }, unsigned);
+    return (try s.compare(.lte, distance.value.ref, span, unsigned)).runtime;
 }
 
 fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int) anyerror!Local {

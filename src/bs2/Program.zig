@@ -523,7 +523,7 @@ pub fn declName(p: *const Program, ref: Inst.Ref) ![]const u8 {
     };
 }
 
-fn blockBody(p: *const Program, i: Inst.Index) []const Inst.Index {
+pub fn blockBody(p: *const Program, i: Inst.Index) []const Inst.Index {
     const block = p.zir.extraData(Inst.Block, p.data(i).pl_node.payload_index);
     return p.zir.bodySlice(block.end, block.data.body_len);
 }

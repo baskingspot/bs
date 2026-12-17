@@ -21,8 +21,10 @@ test "local helpers follow test demand, not filtered slots or absolute ZIR indic
         \\    try S.run();
         \\}
         \\test "second" {
-        \\    const S = struct { fn run() !void { return error.SkipZigTest; } };
-        \\    try S.run();
+        \\    {
+        \\        const S = struct { fn run() !void { return error.SkipZigTest; } };
+        \\        try S.run();
+        \\    }
         \\}
     ;
     const shifted = "fn pad() u8 { return 42; }\n" ++ source;

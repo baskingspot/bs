@@ -18,6 +18,7 @@ pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 test {
     _ = @import("conditional_assignment_tests.zig");
     _ = @import("subscript_tests.zig");
+    _ = @import("switch_tests.zig");
 }
 
 // The simulations replay thousands of allocations. Keep Debug's ownership
