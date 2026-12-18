@@ -150,6 +150,49 @@ test "comptime enum switches select imported generic functions across replay" {
     try testing.expectEqual(4, s.committed.?.reused);
 }
 
+test "a result alias selects the factory for a declaration literal across edits" {
+    const prefix =
+        \\const builtin = @import("builtin");
+        \\const os = builtin.os.tag;
+        \\const Mode = Options.ModeAlias;
+        \\const Options = struct {
+        \\    const ModeAlias = Choice;
+        \\    const Choice = enum(u8) { left = 4 + 5, right = 1 };
+        \\};
+        \\fn Box(comptime mode: Mode, comptime T: type) type {
+        \\    return struct {
+        \\        data: []const T,
+        \\        const Self = @This();
+        \\        fn wrap(data: []const T) Self { return .{ .data = data }; }
+        \\        fn read(self: Self) T {
+        \\            return switch (mode) { .left => self.data[0], .right => self.data[1] };
+        \\        }
+        \\    };
+        \\}
+        \\fn make(data: []const u8) Native { return .wrap(data); }
+        \\fn checked(comptime T: type, data: []const T) !Native {
+        \\    if (data.len < 2) return error.Short;
+        \\    return .wrap(data);
+        \\}
+        \\export fn start() u8 {
+        \\    const box = make("ab");
+        \\    const other = checked(u8, "ab") catch return 0;
+        \\    if (other.read() != box.read()) return 1;
+        \\    return box.read();
+        \\}
+        \\const Native = Box(switch (os) { .windows => @compileError("inactive"), else => .
+    ;
+    const suffix = " }, u8);";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "left" ++ suffix, "start", 'a');
+    try tests.checkSource(&s, prefix ++ "right" ++ suffix, "start", 'b');
+    try testing.expectError(error.MissingMember, s.compile(prefix ++ "missing" ++ suffix, "start"));
+    try tests.checkSource(&s, "const pad = 42;\n" ++ prefix ++ "left" ++ suffix, "start", 'a');
+}
+
 test "free constructor preserves the returned factory's captures across method calls" {
     const root =
         \\const lib = @import("lib.zig");

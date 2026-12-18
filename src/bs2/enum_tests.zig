@@ -6,6 +6,100 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested aliases share computed tags and method scope with the defining enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Alias = Item.Kind;
+        \\fn read(x: Alias) u8 { return @backingInt(x); }
+        \\export fn start() u8 {
+        \\    const v = Item{ .kind = .next };
+        \\    const k = Item.Kind.base;
+        \\    if (k.number() != Item.Kind.base.number()) return 0;
+        \\    return read(v.kind) + k.number() + read(.make(3));
+        \\}
+        \\pub const Item = struct {
+        \\    kind: Kind,
+        \\    pub const Kind = Code;
+        \\    const Code = enum(u8) {
+        \\        base = @import("config.zig").value, next, _,
+        \\        pub fn number(comptime self: Alias) u8 { return @backingInt(self); }
+        \\        pub fn make(n: u8) Alias { return @fromBackingInt(n); }
+        \\    };
+        \\};
+        },
+        .{ .path = "config.zig", .bytes = "pub const value = 19;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const value = 21;";
+    try tests.checkFiles(&s, &files, "start", 46);
+}
+
+test "a returned record borrows its input and uses its own enum tags across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn parse(input: []const u8) Piece {
+        \\    return Piece{ .kind = Piece.Kind.word, .text = input[1..3] };
+        \\}
+        \\export fn start() u8 {
+        \\    const part = parse("abcd");
+        \\    if (part.text.len != 2) return 0;
+        \\    return part.text[0] + @intFromEnum(part.kind);
+        \\}
+        \\const Piece = struct { kind: Kind, text: []const u8, pub const Kind = enum {
+    ;
+    try tests.checkSource(&s, body ++ "blank, word, end }; };", "start", 99);
+    try tests.checkSource(&s, body ++ "blank, end, word }; };", "start", 100);
+}
+
+test "a nested field alias can change enum owner without changing width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Outer = enum { first, second };
+        \\const Root = Outer;
+        \\export fn start() u8 {
+        \\    const v = Item{ .kind = .first };
+        \\    return @intFromEnum(v.kind);
+        \\}
+        \\const Item = struct {
+        \\    kind: Kind,
+        \\    const Inner = enum { second, first };
+        \\    const Kind =
+    ;
+    try tests.checkSource(&s, source ++ " Root; };", "start", 0);
+    try tests.checkSource(&s, source ++ " Inner; };", "start", 1);
+    try tests.checkSource(&s, source ++ " Root; };", "start", 0);
+}
+
+test "direct and bound enum tags select methods inside a type switch with an early return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Mode = enum {
+        \\    add, sub,
+        \\    inline fn apply(comptime mode: Mode, x: u8) u8 {
+        \\        return switch (mode) { .add => x + 3, .sub => x - 2 };
+        \\    }
+        \\};
+        \\fn adjust(comptime T: type, n: T) u8 {
+        \\    const result: u8 = switch (T) {
+        \\        u8 => blk: {
+        \\            const mode = Mode.sub;
+        \\            if (n < 2) return 30;
+        \\            break :blk mode.apply(n);
+        \\        },
+        \\        else => @compileError("unused"),
+        \\    };
+        \\    return Mode.add.apply(result);
+        \\}
+        \\export fn start() u8 { return adjust(u8, 11) + adjust(u8, 1); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "integer switch rechecks translated enumerators used only as labels" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -393,6 +487,62 @@ test "all named members do not cover non-exhaustive enum holes" {
     try testing.expectError(error.MissingSwitchCase, s.compile(prefix ++ " }; }", "start"));
 }
 
+test "enum field calls preserve comptime integers above maxInt(i64)" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(usize) {
+        \\    high = top(usize), _,
+        \\    fn top(comptime T: type) comptime_int { return (1 << @typeInfo(T).int.bits) - 1; }
+        \\};
+        \\fn read(e: E) usize { return @backingInt(e); }
+        \\export fn start() usize { return read(.high); }
+    , "start", 18446744073709551615);
+}
+
+test "computed enum tags follow edits in their declaring file's imports" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Alias = @import("api.zig").Code;
+        \\fn read(c: Alias) u8 { return @backingInt(c); }
+        \\export fn start() u8 { return read(.next) + read(.make(7)); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const config = @import("config.zig");
+        \\pub const Code = enum(u8) {
+        \\    zero = 0, base = config.number(2), next, _,
+        \\    pub fn make(n: u8) Code { return @fromBackingInt(n); }
+        \\};
+        },
+        .{ .path = "config.zig", .bytes = undefined },
+    };
+    const prefix = "pub fn number(n: u16) u16 { return n * ";
+    files[2].bytes = prefix ++ "17; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = prefix ++ "21; }";
+    try tests.checkFiles(&s, &files, "start", 50);
+    files[2].bytes = prefix ++ "128; }";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+    files[2].bytes = prefix ++ "0; }";
+    try testing.expectError(error.DuplicateEnumTag, s.compileFiles(&files, "start"));
+    files[2].bytes = prefix ++ "17; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "contextual enum calls check the result declaration even for identical computed tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const A = enum(u8) { a = 1 + 2, _, pub fn make(n: u8) B { return @fromBackingInt(n); } };
+        \\const B = enum(u8) { a = 1 + 2, _ };
+        \\fn read(value: A) u8 { return @backingInt(value); }
+        \\export fn start() u8 { return read(.make(3)); }
+    , "start"));
+    try testing.expectEqualStrings("incompatible enum types from distinct declarations", s.diagnostic.?.reason.lowering);
+}
+
 test "enum identity, invalid tags and unsupported declarations" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -403,7 +553,7 @@ test "enum identity, invalid tags and unsupported declarations" {
         .{ "enum(u8){a,a}", error.Lowering },
         .{ "enum{a=1}", error.Lowering },
         .{ "enum(u1){a,b,_}", error.InvalidEnumTag },
-        .{ "enum(u8){a=1+2}", error.UnsupportedEnum },
+        .{ "enum(u8){a=254+2}", error.OutOfRange },
         .{ "enum{b}", error.MissingMember },
     }) |case| try testing.expectError(case[1], s.compile("export fn start() u8 { const E = " ++ case[0] ++ "; return @backingInt(E.a); }", "start"));
     const prefix = "export fn start() u8 { const A = enum{a}; const B = enum{a}; ";

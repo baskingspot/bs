@@ -205,40 +205,60 @@ fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Reco
 fn fieldBody(p: *const Program, decl: Decl) ![]const Inst.Index {
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.type_body != null) return error.UnsupportedSignature;
-    const body = decl.value_body orelse return error.UnsupportedSignature;
+    // Cached file layouts survive ABI changes. Only fold invariant facts.
+    return p.selectedSwitch(decl.value_body orelse return error.UnsupportedSignature, null);
+}
+
+fn selectedSwitch(p: *const Program, body: []const Inst.Index, abi: ?std.Target.Abi) ![]const Inst.Index {
     const i = (try p.result(body)).toIndex() orelse return body;
     if (p.tag(i) != .switch_block) return body;
     try p.checkSelector(body, i);
-    // Cached file layouts survive ABI changes. Only fold invariant facts.
-    return p.targetArm(null, i);
+    return p.targetArm(abi, i);
 }
 
 // Resolve aliases inside the declaring container, not in the file namespace.
 // The selected declaration, rather than the alias, owns the method symbols.
-fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8, name: []const u8) anyerror!?Record.FieldType {
-    var member = try p.findMember(.local, decls, name) orelse return null;
-    if (std.mem.countScalar(u8, prefix, ':') >= alias_limit) return error.NameTooDeep;
+pub fn nestedAlias(p: *const Program, decls: []const Inst.Index, first: Decl, abi: ?std.Target.Abi) !Decl {
+    var decl = first;
     for (0..alias_limit) |_| {
-        const decl = p.zir.getDeclaration(member);
-        const body = try p.fieldBody(decl);
-        if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.UnsupportedSignature;
-        const child = body[0];
-        if (p.tag(child) == .decl_val) {
-            member = try p.findMember(.local, decls, try p.declName(child.toRef())) orelse return error.UnsupportedSignature;
-            continue;
-        }
-        if (p.tag(child) != .extended or p.data(child).extended.opcode != .struct_decl) return error.UnsupportedSignature;
-        const cache = p.local_records;
-        if (cache.types.get(child)) |r| return .{ .record = r orelse return error.UnsupportedSignature };
-        const child_name = p.zir.nullTerminatedString(decl.name);
-        if (std.mem.findScalar(u8, child_name, ':') != null) return error.UnsupportedName;
-        const qualified = try cache.arena.print("{s}:{s}", .{ prefix, child_name });
-        const record = try p.makeRecord(cache.arena, qualified, child, null) orelse return error.UnsupportedSignature;
-        try cache.types.put(cache.arena, child, record);
-        try cache.nested.put(cache.arena, qualified, record);
-        return .{ .record = record };
+        try p.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.UnsupportedSignature;
+        const body = try p.selectedSwitch(decl.value_body orelse return error.UnsupportedSignature, abi);
+        decl.value_body = body;
+        if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return decl;
+        const member = try p.findMember(.local, decls, try p.declName(body[0].toRef())) orelse return decl;
+        decl = p.zir.getDeclaration(member);
     }
-    return error.UnsupportedSignature;
+    return error.NameTooDeep;
+}
+
+fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8, name: []const u8) anyerror!?Record.FieldType {
+    const member = try p.findMember(.local, decls, name) orelse return null;
+    if (std.mem.countScalar(u8, prefix, ':') >= alias_limit) return error.NameTooDeep;
+    const decl = try p.nestedAlias(decls, p.zir.getDeclaration(member), null);
+    const body = decl.value_body.?;
+    if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.UnsupportedSignature;
+    const child = body[0];
+    if (p.tag(child) == .decl_val) {
+        const owner = try p.enumDecl(child.toRef());
+        const field = try p.enumField(owner.name, owner.inst);
+        return field;
+    }
+    if (p.tag(child) != .extended) return error.UnsupportedSignature;
+    const cache = p.local_records;
+    if (cache.types.get(child)) |r| return .{ .record = r orelse return error.UnsupportedSignature };
+    const child_name = p.zir.nullTerminatedString(decl.name);
+    if (std.mem.findScalar(u8, child_name, ':') != null) return error.UnsupportedName;
+    const qualified = try cache.arena.print("{s}:{s}", .{ prefix, child_name });
+    if (p.data(child).extended.opcode == .enum_decl) {
+        const field = try p.enumField(qualified, child);
+        return field;
+    }
+    if (p.data(child).extended.opcode != .struct_decl) return error.UnsupportedSignature;
+    const record = try p.makeRecord(cache.arena, qualified, child, null) orelse return error.UnsupportedSignature;
+    try cache.types.put(cache.arena, child, record);
+    try cache.nested.put(cache.arena, qualified, record);
+    return .{ .record = record };
 }
 
 // A pointer field can name a later declaration. Reserve its slot before
@@ -284,10 +304,14 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
     const body = try p.fieldBody(p.decls.get(name) orelse return error.UnsupportedSignature);
     if (f.default_body == null) if (try p.sliceField(body, try p.result(body))) |slice| return slice;
     const owner = try p.enumDecl(f.ty);
-    const e = try enum_decl.read(&p.zir, owner.inst);
+    return p.enumField(owner.name, owner.inst);
+}
+
+fn enumField(p: *const Program, name: []const u8, inst: Inst.Index) !Record.FieldType {
+    const e = try enum_decl.read(&p.zir, inst);
     const backing = if (e.tag) |ref| try intType(ref) else try Int.init(.unsigned, std.math.log2_int_ceil(u32, @intCast(e.fields.names.len)));
     if (backing.bits() == 0) return error.UnsupportedSignature;
-    return .{ .tag = .{ .name = owner.name, .ty = backing, .inst = owner.inst } };
+    return .{ .tag = .{ .name = name, .ty = backing, .inst = inst } };
 }
 
 // Keep the defining name in the layout so retargeting an alias to a
@@ -1332,22 +1356,12 @@ pub const Factory = struct {
         return r;
     }
 
-    pub fn enumArm(f: *const Factory, p: *const Program, arena: Allocator, block: Zir.UnwrappedSwitchBlock, slot: u16) !?switch_cases.Selection {
-        const arg = try f.capture(p, slot);
-        if (arg != .enum_arg) return null;
-        const item = p.zir.getStructDecl(f.owner).captures[slot].unwrap();
-        if (item == .nested) return f.parent.?.enumArm(p, arena, block, item.nested);
-        const param = item.instruction;
-        const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
-        const ref = try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len));
+    fn enumArm(f: *const Factory, p: *const Program, arena: Allocator, block: Zir.UnwrappedSwitchBlock, slot: u16) !?switch_cases.Selection {
+        const binding = try f.captureBinding(p, slot);
+        if (binding.arg != .enum_arg) return null;
+        const ref = try p.enumParameterType(binding.param);
         if (ref.toIndex() == null or p.tag(ref.toIndex().?) != .decl_val) return null;
-        const e = p.zir.getEnumDecl((try p.enumDecl(ref)).inst);
-        if (e.nonexhaustive) return null;
-        // An exhaustive enum has the same labels as a union of void fields.
-        var fields: switch_cases.UnionFields = .empty;
-        for (e.field_names) |name| try fields.put(arena, p.zir.nullTerminatedString(name), .void_type);
-        const selected = try switch_cases.selectUnion(arena, p.zir, block, &fields, fields.getIndex(arg.enum_arg) orelse return error.MissingMember);
-        return selected;
+        return p.selectCapturedEnum(arena, block, p, (try p.enumDecl(ref)).inst, binding.arg.enum_arg);
     }
 
     fn capturedSlice(f: *const Factory, p: *const Program, elem: Inst.Index, ref: Inst.Ref) !Result.Slice {
@@ -1431,16 +1445,37 @@ pub const Factory = struct {
     }
 
     pub fn capture(f: *const Factory, p: *const Program, slot: u16) !Argument {
+        return (try f.captureBinding(p, slot)).arg;
+    }
+
+    pub fn captureBinding(f: *const Factory, p: *const Program, slot: u16) !struct { param: Inst.Index, arg: Argument } {
         const item = p.zir.getStructDecl(f.owner).captures[slot].unwrap();
-        if (item == .nested) return (f.parent orelse return error.UnsupportedCapture).capture(p, item.nested);
+        if (item == .nested) return (f.parent orelse return error.UnsupportedCapture).captureBinding(p, item.nested);
         if (item != .instruction) return error.UnsupportedCapture;
-        return f.args[std.mem.findScalar(Inst.Index, f.params, item.instruction) orelse return error.UnsupportedCapture];
+        const index = std.mem.findScalar(Inst.Index, f.params, item.instruction) orelse return error.UnsupportedCapture;
+        return .{ .param = item.instruction, .arg = f.args[index] };
     }
 };
 
-/// Only a direct call with literal arguments and an unconditional struct
-/// return. Inspect the whole bodies so no comptime work gets dropped.
-pub fn factory(p: *const Program, arena: Allocator, body: []const Inst.Index) !?Factory {
+pub fn enumParameterType(p: *const Program, param: Inst.Index) !Inst.Ref {
+    const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+    return p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len));
+}
+
+// An exhaustive enum has the same labels as a union of void fields. The
+// enum and switch can belong to different files, each with its own ZIR.
+pub fn selectCapturedEnum(p: *const Program, arena: Allocator, block: Zir.UnwrappedSwitchBlock, owner: *const Program, inst: Inst.Index, member: []const u8) !?switch_cases.Selection {
+    const e = owner.zir.getEnumDecl(inst);
+    if (e.nonexhaustive) return null;
+    var fields: switch_cases.UnionFields = .empty;
+    for (e.field_names) |name| try fields.put(arena, owner.zir.nullTerminatedString(name), .void_type);
+    const selected = try switch_cases.selectUnion(arena, p.zir, block, &fields, fields.getIndex(member) orelse return error.MissingMember);
+    return selected;
+}
+
+/// A direct call with literal arguments (including target-selected enum
+/// tags) and an unconditional struct return. Check whole bodies for effects.
+pub fn factory(p: *const Program, arena: Allocator, body: []const Inst.Index, abi: ?std.Target.Abi) !?Factory {
     if (body.len != 4) return null;
     const call = generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
     const index = p.decls.getIndex(call.name) orelse return null;
@@ -1454,6 +1489,15 @@ pub fn factory(p: *const Program, arena: Allocator, body: []const Inst.Index) !?
     if (call.count != spec.params.len) return error.ArgumentCount;
     for (spec.params, args, 0..) |param, *arg, pos| {
         const expr = call.argument(p.zir, pos);
+        if (Signature.namedComptime(p, param)) {
+            const arm = try p.selectedSwitch(expr, abi);
+            if (arm.len != 2 or try p.result(arm) != arm[0].toRef() or p.tag(arm[0]) != .decl_literal) return null;
+            const field = p.zir.extraData(Inst.Field, p.data(arm[0]).pl_node.payload_index).data;
+            if (field.lhs != call.inst.toRef()) return null;
+            // Sema validates the name and all computed tags in the parameter's scope.
+            arg.* = .{ .enum_arg = p.zir.nullTerminatedString(field.field_name_start) };
+            continue;
+        }
         const ref = try p.result(expr);
         if (!param.is_comptime or (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef()))) return null;
         if (param.isTypeArgument()) {
@@ -1954,8 +1998,13 @@ pub const Signature = struct {
             if (spec.wrapper != .plain) return error.UnsupportedSignature;
             resolver.result = e;
         };
-        if (spec.result == .ref and spec.wrapper != .fallible) {
-            if (try p.namedResult(spec.result.ref, spec.wrapper == .optional, resolver, context)) |ty| {
+        if (spec.result == .ref) {
+            if (spec.wrapper == .fallible) {
+                if (try p.resultRecord(spec.result.ref, resolver, context)) |record| {
+                    sig.result = .{ .error_record = .{ .payload = record, .errors = set } };
+                    return;
+                }
+            } else if (try p.namedResult(spec.result.ref, spec.wrapper == .optional, resolver, context)) |ty| {
                 sig.result = ty;
                 return;
             }
@@ -2251,6 +2300,7 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
                 if (try resolver.selfType(ref, false)) |r| return r;
             }
             if (try p.recordType(i)) |r| return r;
+            if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.factoryResult(ref)) |r| return r;
         },
         .field_ptr_load, .import => {},
         else => return null,

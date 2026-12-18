@@ -415,7 +415,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                 }
             }
             if (kind != .alias and rest + 1 == fields.len) {
-                const factory = if (kind == .call and decl.linkage == .normal) try p.factory(scratch, body) else null;
+                const factory = if (kind == .call and decl.linkage == .normal) try p.factory(scratch, body, files.abi) else null;
                 const owner = if (factory) |f| f.owner else if (body.len == 2 and ref == body[0].toRef()) blk: {
                     if (kind == .call and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
                     break :blk namespace.structIndex(&p.zir, ref);

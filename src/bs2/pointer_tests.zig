@@ -379,6 +379,15 @@ test "replay rechecks many pointer access and the number of words passed" {
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "a borrowed empty array has Zig Debug's aligned undefined address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn address(xs: []const u32) usize { return @intFromPtr(xs.ptr); }
+        \\export fn probe() usize { return address(&[_]u32{}); }
+    , "probe", 0xaaaa_aaaa_aaaa_aaac);
+}
+
 test "empty arrays and contextual slice borrows have no elements" {
     const prefix =
         \\fn count(xs: []const u8) usize {
