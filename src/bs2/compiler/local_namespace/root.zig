@@ -2,6 +2,7 @@
 //! the ZIR. Instruction identities are local to one lowering of one file.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const frontend = @import("frontend");
@@ -46,6 +47,42 @@ pub fn containerIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
         .struct_decl, .union_decl, .enum_decl, .opaque_decl => i,
         else => null,
     };
+}
+
+// Use a declaration-relative site: unrelated edits can renumber every
+// instruction and AST node in the file without invalidating the caller.
+pub fn localName(zir: *const Zir, arena: Allocator, prefix: []const u8, decl: Inst.Declaration.Unwrapped, func: Inst.Index, owner: Inst.Index) ![]const u8 {
+    const scope = switch (decl.kind) {
+        .@"test" => "test.",
+        .@"const" => "",
+        else => return error.UnsupportedExpression,
+    };
+    const parent = zir.nullTerminatedString(decl.name);
+    const op = zir.instructions.items(.data)[@backingInt(owner)].extended.opcode;
+    switch (op) {
+        inline .struct_decl, .union_decl, .enum_decl, .opaque_decl => |kind| {
+            const schema = switch (kind) {
+                .struct_decl => zir.getStructDecl(owner),
+                .union_decl => zir.getUnionDecl(owner),
+                .enum_decl => zir.getEnumDecl(owner),
+                .opaque_decl => zir.getOpaqueDecl(owner),
+                else => unreachable,
+            };
+            if (schema.name_strategy == .anon) {
+                const suffix = std.mem.cutSuffix(u8, @tagName(kind), "_decl").?;
+                const site = @abs(@backingInt(decl.src_node.toOffset(schema.src_node)));
+                return arena.print("{s}.{s}{s}__{s}_{d}", .{ prefix, scope, parent, suffix, site });
+            }
+        },
+        else => unreachable,
+    }
+    for (zir.getFnInfo(func).body) |step| {
+        const inst = zir.instructions.get(@backingInt(step));
+        if (inst.tag != .dbg_var_val) continue;
+        const local = inst.data.str_op;
+        if (local.operand == owner.toRef()) return arena.print("{s}.{s}{s}.{s}", .{ prefix, scope, parent, local.getStr(zir.*) });
+    }
+    return error.UnsupportedExpression;
 }
 
 pub fn captures(zir: *const Zir, owner: Inst.Index) []const Inst.Capture {
@@ -199,6 +236,33 @@ fn testBody(zir: *const Zir) []const Inst.Index {
     const body = zir.getDeclaration(decl).value_body.?;
     const last = zir.instructions.get(@backingInt(body[body.len - 1]));
     return zir.getFnInfo(last.data.@"break".operand.toIndex().?).body;
+}
+
+test "anonymous sites keep their test scope and stay distinct across unrelated edits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = "test \"local types\" { const v = .{ .a = struct {}, .b = struct {}, .c = union { x: u8 }, .d = enum { x } }; _ = v; }";
+    const kinds = [_][]const u8{ "struct", "struct", "union", "enum" };
+    var before: [kinds.len][]const u8 = undefined;
+    for ([_][:0]const u8{ body, "const pad = 123; " ++ body }, 0..) |src, edit| {
+        var zir = try lower(src);
+        defer zir.deinit(testing.allocator);
+        const decl = zir.getDeclaration(zir.typeDecls(.main_struct_inst)[edit]);
+        const steps = decl.value_body.?;
+        const func = zir.instructions.get(@backingInt(steps[steps.len - 1])).data.@"break".operand.toIndex().?;
+        var n: usize = 0;
+        for (zir.getFnInfo(func).body) |i| {
+            const owner = containerIndex(&zir, i.toRef()) orelse continue;
+            const name = try localName(&zir, arena.allocator(), "a.b", decl, func, owner);
+            const prefix = try arena.allocator().print("a.b.test.local types__{s}_", .{kinds[n]});
+            try testing.expectStringStartsWith(name, prefix);
+            _ = try std.fmt.parseInt(u32, name[prefix.len..], 10);
+            if (edit == 0) before[n] = name else try testing.expectEqualStrings(before[n], name);
+            n += 1;
+        }
+        try testing.expectEqual(kinds.len, n);
+    }
+    try testing.expect(!std.mem.eql(u8, before[0], before[1]));
 }
 
 test "qualified and bare type names stay with the selected owner" {

@@ -845,7 +845,7 @@ const Local = union(enum) {
     union_value: UnionValue,
     enum_literal: []const u8,
     error_set: error_flow.Set,
-    inferred_set: Inst.Index,
+    inferred_set: *const ErrorUnionType.Inferred,
     error_union_type: ErrorUnionType,
     optional_union_type: ErrorUnionType,
     error_union_info: ErrorUnionType,
@@ -1320,13 +1320,23 @@ pub const ScalarRead = struct {
 };
 const Observation = struct { read: ScalarRead, reached: Target };
 const ErrorUnionType = struct {
-    set: union(enum) { explicit: error_flow.Set, inferred: Inst.Index },
+    const Inferred = struct {
+        file: *const Files.File,
+        owner: ?Inst.Index,
+        func: Inst.Index,
+        name: []const u8,
+
+        fn same(a: *const Inferred, b: *const Inferred) bool {
+            return a.file == b.file and a.func == b.func;
+        }
+    };
+    set: union(enum) { explicit: error_flow.Set, inferred: *const Inferred },
     payload: *const Local,
 
     fn sameSet(a: ErrorUnionType, b: ErrorUnionType) bool {
         return switch (a.set) {
             .explicit => |set| b.set == .explicit and set.eql(b.set.explicit),
-            .inferred => |func| b.set == .inferred and func == b.set.inferred,
+            .inferred => |f| b.set == .inferred and f.same(b.set.inferred),
         };
     }
 };
@@ -2474,6 +2484,8 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
         return switch (binding.arg) {
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
+            .inline_enum => |e| .{ .enum_type = e },
+            .inline_union => |u| .{ .union_type = try s.namedUnion(u.file, u.index) },
             .literal => |n| .{ .integer = .{ .literal = n } },
             .enum_arg => |name| try s.parameterEnum(binding.param, name),
             .null_enum => try s.parameterEnum(binding.param, null),
@@ -4206,6 +4218,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_error => |arg_error| .{ .captured_error = .{ .names = arg_error.names, .ref = arg_error.status } },
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |ty| .{ .enum_type = ty },
+            .inline_union => unreachable, // Only a factory name borrows the declaration.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -14794,71 +14807,94 @@ fn lexicalTypePrefix(s: *Sema) ![]const u8 {
     return s.arena.print("{s}.{s}", .{ prefix, try s.methodOwnerName() });
 }
 
-fn localTypeName(s: *Sema, ref: Inst.Ref) ![]const u8 {
+fn localTypeName(s: *Sema, owner: Inst.Index) ![]const u8 {
     const p = &s.file.program;
     const decl = s.caller.decl;
     if (s.caller.instance.len != 0 or s.caller.file != s.file) return error.UnsupportedExpression;
     const func = (try p.result(decl.value_body orelse return error.UnsupportedExpression)).toIndex() orelse return error.UnsupportedExpression;
     if (!Program.generic.isRegular(p.zir, func)) return error.UnsupportedExpression;
-    const scope = switch (decl.kind) {
-        .@"test" => "test.",
-        .@"const" => "",
-        else => return error.UnsupportedExpression,
-    };
-    for (p.zir.getFnInfo(func).body) |step| {
-        if (p.tag(step) != .dbg_var_val) continue;
-        const local = p.data(step).str_op;
-        if (local.operand == ref) return s.arena.print("{s}.{s}{s}.{s}", .{ try s.lexicalTypePrefix(), scope, p.zir.nullTerminatedString(decl.name), local.getStr(p.zir) });
-    }
-    return error.UnsupportedExpression;
+    return namespace.localName(&p.zir, s.arena, try s.lexicalTypePrefix(), decl, func, owner);
 }
 
-fn recordTypeName(s: *Sema, r: *const Program.Record) ![]const u8 {
-    if (r.factory != null or r.reified != null) return error.UnsupportedExpression;
-    const file = s.files.by_path.get(r.file).?;
-    if (!r.fileOwned()) {
-        if (file != s.file) return error.UnsupportedExpression;
-        return s.localTypeName(r.inst.toRef());
-    }
+fn containerName(s: *Sema, file: *const Files.File, owner: Inst.Index) ![]const u8 {
     const prefix = try file.typePrefix(s.arena);
-    if (r.inst == .main_struct_inst) return prefix;
-    return s.arena.print("{s}.{s}", .{ prefix, try fileContainerName(file, r.inst) });
+    if (owner == .main_struct_inst) return prefix;
+    if (namespace.containerIndex(&file.program.zir, owner.toRef()) == null) return error.UnsupportedExpression;
+    const name = fileContainerName(file, owner) catch {
+        if (file != s.file) return error.UnsupportedExpression;
+        return s.localTypeName(owner);
+    };
+    return s.arena.print("{s}.{s}", .{ prefix, name });
 }
 
 fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
-    if (ref.toIndex()) |i| {
-        if (p.tag(i) == .block_inline) return s.prototypeName(i, depth);
-        if (names.isThis(&p.zir, ref)) return s.lexicalTypePrefix();
-        if (try s.typeNamePath(ref)) |path| if (try s.declaredName(path, s.next_order)) |name| {
-            s.next_order += 1;
-            return name;
-        };
-        if (namespace.containerIndex(&p.zir, ref) != null) return s.localTypeName(ref);
-    }
-    return switch (try s.infer(ref, depth, null)) {
+    const value = resolve: {
+        if (ref.toIndex()) |i| {
+            if (p.tag(i) == .block_inline) return s.prototypeName(i, depth);
+            if (names.isThis(&p.zir, ref)) return s.lexicalTypePrefix();
+            if (try s.typeNamePath(ref)) |path| if (try s.declaredName(path, s.next_order)) |name| {
+                s.next_order += 1;
+                return name;
+            };
+            if (namespace.containerIndex(&p.zir, ref)) |owner| return s.localTypeName(owner);
+            if ((p.tag(i) == .call or p.tag(i) == .field_call) and !s.locals.contains(ref))
+                break :resolve try s.contextualCall(i, depth, .{ .name_only = true });
+        }
+        break :resolve try s.infer(ref, depth, null);
+    };
+    if (s.nominalIdentity(value)) |t| if (t.pointer_mutable == null) return s.containerName(t.file, t.index);
+    return switch (value) {
+        .union_type => |u| s.containerName(u.file, u.owner),
+        .function_type => |f| s.functionName(f),
         .type_value => |t| s.typeSpelling(t),
         .factory => |scope| blk: {
             const file = scope.factory_file orelse return error.UnsupportedExpression;
             const factory = scope.factory orelse return error.UnsupportedExpression;
             if (factory.origin != .file or factory.parent != null) return error.UnsupportedExpression;
-            var out: Io.Writer.Allocating = .init(s.arena);
-            try out.writer.print("{s}.{s}(", .{ try file.typePrefix(s.arena), file.program.decls.keys()[factory.origin.file] });
-            for (factory.args, 0..) |arg, n| {
-                if (n != 0) try out.writer.writeByte(',');
-                try out.writer.writeAll(switch (arg) {
-                    .type_arg => |ty| try s.typeSpelling(ty),
-                    .record_type => |ty| try s.recordTypeName(ty.record),
-                    else => return error.UnsupportedExpression,
-                });
-            }
-            try out.writer.writeByte(')');
-            break :blk out.written();
+            const args = try s.arena.alloc([]const u8, factory.args.len);
+            for (factory.args, args) |arg, *name| name.* = switch (arg) {
+                .type_arg => |ty| try s.typeSpelling(ty),
+                .record_type => |ty| record: {
+                    const r = ty.record;
+                    if (r.factory != null or r.reified != null) return error.UnsupportedExpression;
+                    break :record try s.containerName(s.files.by_path.get(r.file).?, r.inst);
+                },
+                .inline_enum => |e| try s.containerName(e.key.file, e.key.index),
+                .inline_union => |u| try s.containerName(u.file, u.index),
+                else => return error.UnsupportedExpression,
+            };
+            break :blk names.factoryName(s.arena, try file.typePrefix(s.arena), file.program.decls.keys()[factory.origin.file], args);
         },
         .error_set => |set| if (set.members == null) "anyerror" else error.UnsupportedExpression,
         else => error.TypeMismatch,
     };
+}
+
+fn functionName(s: *Sema, f: *const FunctionType) ![]const u8 {
+    const params = try s.arena.alloc(names.Function.Param, f.params.len);
+    for (f.params, params) |param, *slot| {
+        const ty = param.ty orelse return error.UnsupportedExpression;
+        if (ty.* != .type_value) return error.UnsupportedExpression;
+        slot.* = .{ .ty = try s.typeSpelling(ty.type_value), .is_comptime = param.is_comptime, .is_noalias = param.is_noalias };
+    }
+    var inferred_from: ?[]const u8 = null;
+    var result = f.result orelse return error.UnsupportedExpression;
+    if (result.* == .error_union_type and result.error_union_type.set == .inferred) {
+        const source = result.error_union_type.set.inferred;
+        const prefix = try s.containerName(source.file, source.owner orelse .main_struct_inst);
+        inferred_from = try s.arena.print("{s}.{s}", .{ prefix, source.name });
+        result = result.error_union_type.payload;
+    }
+    if (result.* != .type_value) return error.UnsupportedExpression;
+    return names.Function.spell(.{
+        .params = params,
+        .variadic = f.varargs,
+        .convention = if (f.convention == .auto) null else @tagName(f.convention),
+        .inferred_from = inferred_from,
+        .result = try s.typeSpelling(result.type_value),
+    }, s.arena);
 }
 
 fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
@@ -14868,7 +14904,7 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
     if (p.tag(func) != .func and p.tag(func) != .func_fancy) return error.UnsupportedExpression;
     const info = p.zir.getFnInfo(func);
     if (info.param_body_inst != block or info.body.len != 0 or info.inferred_error_set or info.ret_ty_ref == .none) return error.UnsupportedExpression;
-    var cc: []const u8 = "";
+    var cc: ?[]const u8 = null;
     var variadic = false;
     if (p.tag(func) == .func_fancy) {
         const extra = p.zir.extraData(Inst.FuncFancy, p.data(func).pl_node.payload_index);
@@ -14877,26 +14913,23 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
         if (bits.has_cc_ref) {
             const conv = try p.typeOperand(p.zir.refSlice(extra.end, 1)[0]);
             if (!std.mem.eql(u8, try literalName(p, conv), "c")) return error.UnsupportedExpression;
-            cc = "callconv(.c) ";
+            cc = "c";
         }
         variadic = bits.is_var_args;
     }
     const noalias_bits = Program.generic.noaliasBits(p.zir, func, info);
-    var out: Io.Writer.Allocating = .init(s.arena);
-    const w = &out.writer;
-    try w.writeAll("fn (");
-    for (body[0..info.total_params_len], 0..) |param, n| {
-        if (n != 0) try w.writeAll(", ");
+    const params = try s.arena.alloc(names.Function.Param, info.total_params_len);
+    for (body[0..info.total_params_len], params, 0..) |param, *slot, n| {
         if (p.tag(param) != .param and p.tag(param) != .param_comptime) return error.UnsupportedExpression;
-        if (p.tag(param) == .param_comptime) try w.writeAll("comptime ");
-        if (n < 32 and noalias_bits >> @intCast(n) & 1 != 0) try w.writeAll("noalias ");
         const data = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
         const ty = try p.result(p.zir.bodySlice(data.end, data.data.type.body_len));
-        try w.writeAll(try s.typeNameBytes(ty, depth + 1));
+        slot.* = .{
+            .ty = try s.typeNameBytes(ty, depth + 1),
+            .is_comptime = p.tag(param) == .param_comptime,
+            .is_noalias = n < 32 and noalias_bits >> @intCast(n) & 1 != 0,
+        };
     }
-    if (variadic) try w.writeAll(if (info.total_params_len == 0) "..." else ", ...");
-    try w.print(") {s}{s}", .{ cc, try s.typeNameBytes(info.ret_ty_ref, depth + 1) });
-    return out.written();
+    return names.Function.spell(.{ .params = params, .variadic = variadic, .convention = cc, .result = try s.typeNameBytes(info.ret_ty_ref, depth + 1) }, s.arena);
 }
 
 fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
@@ -29641,7 +29674,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left == .inferred_set or right == .inferred_set) {
             _ = try typeId(left);
             _ = try typeId(right);
-            const equal = left == .inferred_set and right == .inferred_set and left.inferred_set == right.inferred_set;
+            const equal = left == .inferred_set and right == .inferred_set and left.inferred_set.same(right.inferred_set);
             return .{ .known = equal == (op == .eq) };
         }
         if (left == .error_set or right == .error_set) {
@@ -31038,8 +31071,8 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     const ty = try s.typeBinding(arg);
     return switch (ty) {
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
-        // Expansion can construct the union, so retain its layout and identity
-        // rather than reducing the argument to its reflection fields.
+        // Rebuilding a declared union in an expanded body would give its
+        // generated tag a different identity from the caller's tag.
         .union_type => blk: {
             const local = try s.arena.create(Local);
             local.* = ty;
@@ -31151,7 +31184,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
         }
         if (p.tag(i) == .extended) if (s.opaqueType(i)) |ty| return ty;
         const inline_type = p.tag(i) == .extended and switch (p.data(i).extended.opcode) {
-            .union_decl, .reify_union, .reify_pointer, .reify_fn, .reify_struct, .reify_enum => true,
+            .enum_decl, .union_decl, .reify_union, .reify_pointer, .reify_fn, .reify_struct, .reify_enum => true,
             else => false,
         };
         switch (p.tag(i)) {
@@ -32442,6 +32475,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Emitted {
 }
 
 const CallContext = struct {
+    name_only: bool = false,
     forward_error: bool = false,
     field_owner: ?Inst.Index = null,
     record: ?*const Program.Record = null,
@@ -34731,13 +34765,35 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         expansion = callee.zir.getFnInfo(func);
     }
     if (action == .keep_frame and (expansion != null or kind != .emitted)) return error.UnsupportedSignature;
-    if (kind == .type_value and decl.enclosing == null and slots == 0 and !inline_only) factory_call: {
+    if (kind == .type_value and decl.enclosing == null and slots == 0 and (!inline_only or call_context.name_only)) factory_call: {
         const index = callee.decls.getIndex(callee.zir.nullTerminatedString(decl.decl.name)) orelse break :factory_call;
         const returned = try callee.returnedStruct(index, instance) orelse break :factory_call;
-        try checkFactoryArgs(instance);
         if (s.query_depth == 0) try s.chargeBranch(i);
-        const e = try s.symbols.create(Files.Decl.Enclosing);
-        e.* = try s.factoryScope(decl.file, returned);
+        const e = try (if (inline_only) s.arena else s.symbols).create(Files.Decl.Enclosing);
+        if (inline_only) {
+            // These arguments borrow analysis state. Check the namespace
+            // here, without instantiating a persistent linkage symbol.
+            for (instance, 0..) |*arg, n| switch (arg.*) {
+                .type_arg, .record_type, .inline_enum => {},
+                .inline_local => {
+                    const local = named.inline_locals[n].*;
+                    if (local != .union_type) return error.UnsupportedSignature;
+                    const u = local.union_type;
+                    if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
+                    arg.* = .{ .inline_union = .{ .file = u.file, .index = u.owner } };
+                },
+                else => return error.UnsupportedSignature,
+            };
+            const f = try s.arena.create(Program.Factory);
+            f.* = returned;
+            f.scope = .checked;
+            const prefix = try s.arena.print(":name:{s}:{d}", .{ s.caller.symbol, @backingInt(i) });
+            e.* = .{ .source = decl.source(), .prefix = prefix, .owner = f.owner, .factory = f, .factory_file = decl.file };
+            try s.checkNamespace(decl.file, e.*);
+        } else {
+            try checkFactoryArgs(instance);
+            e.* = try s.factoryScope(decl.file, returned);
+        }
         // Like an inline call, the returned namespace depends on the whole
         // body. Rebuild it on each revision before replaying its methods.
         if (s.evaluations.items.len >= 1024) return error.BudgetExceeded;
@@ -36374,7 +36430,9 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
         const result = try s.prototypeSlot(if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body));
         if (info.inferred_error_set) {
             const wrapped = try s.arena.create(Local);
-            wrapped.* = .{ .error_union_type = .{ .payload = result, .set = .{ .inferred = func } } };
+            const source = try s.arena.create(ErrorUnionType.Inferred);
+            source.* = .{ .file = s.file, .owner = if (s.caller.enclosing) |e| e.owner else null, .func = func, .name = p.zir.nullTerminatedString(s.caller.decl.name) };
+            wrapped.* = .{ .error_union_type = .{ .payload = result, .set = .{ .inferred = source } } };
             f.result = wrapped;
         } else f.result = result;
     }
@@ -36521,7 +36579,7 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
 }
 
 fn infoPayload(s: *Sema, binding: Local) !Local {
-    if (binding == .inferred_set) return .{ .error_set_info = try Program.ErrorSet.inferredNames(&s.file.program, binding.inferred_set, s.arena) };
+    if (binding == .inferred_set) return .{ .error_set_info = try Program.ErrorSet.inferredNames(&binding.inferred_set.file.program, binding.inferred_set.func, s.arena) };
     if (binding == .pair_array_type) return binding;
     if (binding == .type_value and binding.type_value.is(.void_type)) return .void_value;
     if (binding == .union_type) return .{ .union_info = binding.union_type.info() };

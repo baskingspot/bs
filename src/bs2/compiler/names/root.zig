@@ -2,6 +2,7 @@
 //! declaration before deciding whether it names a type, value or function.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -179,6 +180,66 @@ pub fn readLexical(zir: *const Zir, ref: Inst.Ref, field_name: ?[]const u8, scra
         }
     }
     return error.ExpectedName;
+}
+
+pub fn factoryName(arena: Allocator, prefix: []const u8, name: []const u8, args: []const []const u8) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    try out.writer.print("{s}.{s}(", .{ prefix, name });
+    for (args, 0..) |arg, n| {
+        if (n != 0) try out.writer.writeByte(',');
+        try out.writer.writeAll(arg);
+    }
+    try out.writer.writeByte(')');
+    return out.written();
+}
+
+test "factory arguments keep their own paths in parameter order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const name = try factoryName(arena.allocator(), "lib.math", "Pair", &.{ "root.Point", "other.Tag" });
+    try testing.expectEqualStrings("lib.math.Pair(root.Point,other.Tag)", name);
+}
+
+/// A declaration and a bare prototype use the same source spelling, even
+/// when the runtime signature has dropped all the comptime parameters.
+pub const Function = struct {
+    pub const Param = struct { ty: []const u8, is_comptime: bool, is_noalias: bool };
+    params: []const Param,
+    variadic: bool,
+    convention: ?[]const u8,
+    inferred_from: ?[]const u8 = null,
+    result: []const u8,
+
+    pub fn spell(f: Function, arena: Allocator) ![]const u8 {
+        var out: Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        try w.writeAll("fn (");
+        for (f.params, 0..) |param, n| {
+            if (n != 0) try w.writeAll(", ");
+            if (param.is_comptime) try w.writeAll("comptime ");
+            if (param.is_noalias) try w.writeAll("noalias ");
+            try w.writeAll(param.ty);
+        }
+        if (f.variadic) try w.writeAll(if (f.params.len == 0) "..." else ", ...");
+        try w.writeAll(") ");
+        if (f.convention) |cc| try w.print("callconv(.{s}) ", .{cc});
+        if (f.inferred_from) |path| try w.print("@typeInfo(@typeInfo(@TypeOf({s})).@\"fn\".return_type.?).error_union.error_set!", .{path});
+        try w.writeAll(f.result);
+        return out.written();
+    }
+};
+
+test "function type spelling keeps the source of the inferred error set" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f: Function = .{
+        .params = &.{.{ .ty = "u16", .is_comptime = true, .is_noalias = false }},
+        .variadic = false,
+        .convention = null,
+        .inferred_from = "pkg.Reader.next",
+        .result = "bool",
+    };
+    try testing.expectEqualStrings("fn (comptime u16) @typeInfo(@typeInfo(@TypeOf(pkg.Reader.next)).@\"fn\".return_type.?).error_union.error_set!bool", try f.spell(arena.allocator()));
 }
 
 fn lower(source: [:0]const u8) !Zir {

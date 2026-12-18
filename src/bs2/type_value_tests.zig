@@ -429,6 +429,28 @@ test "type name follows the defining file and invalidates a retargeted alias" {
     }
 }
 
+test "type names follow retargeted method and factory arguments after an edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Alpha = struct { fn run() !void {} };
+        \\const Bravo = struct { fn run() !void {} };
+        \\const A = union { n: u8 };
+        \\const B = enum { n };
+        \\fn Wrap(comptime T: type) type { return struct { comptime { _ = T; } }; }
+        \\fn read(method: []const u8, wrapper: []const u8) u8 {
+        \\    if (method.len != 98 or wrapper.len != 17) return 1;
+        \\    if (method[39] != wrapper[15]) return 2;
+        \\    return method[39];
+        \\}
+        \\export fn start() u8 { return read(@typeName(@TypeOf(Owner.run)), @typeName(Wrap(Item))); }
+        \\
+    ;
+    try tests.checkSource(&s, prefix ++ "const Owner = Alpha; const Item = A;", "start", 'A');
+    try tests.checkSource(&s, prefix ++ "const Owner = Bravo; const Item = B;", "start", 'B');
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "type names use the declaring method and each factory argument's own file" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -443,11 +465,20 @@ test "type names use the declaring method and each factory argument's own file" 
     const root: Session.Source = .{ .path = "root.zig", .bytes = same ++
         \\const model = @import("sub/model.zig");
         \\const Alias = model.Outer;
+        \\fn starts(name: []const u8, prefix: []const u8) bool {
+        \\    if (name.len <= prefix.len) return false;
+        \\    for (prefix, 0..) |c, i| if (name[i] != c) return false;
+        \\    return true;
+        \\}
         \\export fn start() u8 {
         \\    const Local = struct {};
         \\    if (!same(@typeName(@This()), "root")) return 1;
         \\    if (!same(@typeName(model.Wrap(Local)), "sub.model.Wrap(root.start.Local)")) return 2;
         \\    if (!same(@typeName(model.Wrap(Alias)), "sub.model.Wrap(sub.model.Outer)")) return 3;
+        \\    const types = .{ .item = union { x: u8 } };
+        \\    if (!starts(@typeName(types.item), "root.start__union_")) return 8;
+        \\    if (!starts(@typeName(model.Wrap(enum { x })), "sub.model.Wrap(root.start__enum_")) return 9;
+        \\    if (!same(@typeName(@TypeOf(model.Wrap)), "fn (comptime type) type")) return 10;
         \\    return Alias.check();
         \\}
     };
@@ -2211,6 +2242,28 @@ const reflect_tag =
     \\    };
     \\}
 ;
+
+test "generic tag queries preserve a union argument's identity during expansion" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\const Tag = @import("tag.zig").Tag;
+        \\const U = union(enum(u8)) { a, b: u8 = 42 };
+        \\fn read(x: U) !void {
+        \\    if (@backingInt(@as(Tag(U), x)) != 42) return error.Bad;
+        \\}
+        \\fn probe() !u8 {
+        \\    try read(U{ .b = 1 });
+        \\    try comptime read(U{ .b = 7 });
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return probe() catch 0; }
+    ;
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "tag.zig", .bytes = "pub " ++ reflect_tag },
+    }, "start", 42);
+}
 
 test "singleton storage omits the tag without losing its type or value" {
     var session = Session.init(gpa);
