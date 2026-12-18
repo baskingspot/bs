@@ -1836,7 +1836,7 @@ pub const Parameter = struct {
     tagged_optional: bool,
 
     pub fn singleType(param: Parameter) Result.OptionalSingle {
-        return .{ .child = param.elem, .passing = param.passing, .alignment = param.alignment };
+        return .{ .child = param.elem, .passing = param.passing, .alignment = param.alignment, .nested = param.tagged_optional and !param.passing.acceptsZero() };
     }
 
     pub fn wideInteger(param: Parameter) ?Int {
@@ -2154,13 +2154,14 @@ pub const Result = union(enum) {
         child: Element,
         passing: pointer.Passing,
         alignment: ?std.mem.Alignment = null,
+        nested: bool,
 
         pub fn writable(ty: OptionalSingle) bool {
             return ty.passing.writableSingle() or ty.passing.isMutableMany();
         }
 
         pub fn tagged(ty: OptionalSingle) bool {
-            return ty.passing.acceptsZero();
+            return ty.nested or ty.passing.acceptsZero();
         }
 
         pub fn layout(ty: OptionalSingle) Layout {
@@ -3713,6 +3714,7 @@ pub const Signature = struct {
     void_params: std.bit_set.Static(max_parameters),
     error_params: std.bit_set.Static(max_parameters),
     optional_pointers: std.bit_set.Static(max_parameters),
+    nested_optional_pointers: std.bit_set.Static(max_parameters),
     optional_records: std.bit_set.Static(max_parameters),
     discarded: std.bit_set.Static(max_parameters),
     type_slices: std.bit_set.Static(max_parameters),
@@ -3751,6 +3753,7 @@ pub const Signature = struct {
             .void_params = .empty,
             .error_params = .empty,
             .optional_pointers = .empty,
+            .nested_optional_pointers = .empty,
             .optional_records = .empty,
             .discarded = .empty,
             .type_slices = .empty,
@@ -4550,7 +4553,7 @@ pub const Signature = struct {
         return .{
             .elem = if (sig.error_params.isSet(index)) .{ .scalar = sig.scalars[index] } else if (sig.incomplete.isSet(index)) .{ .incomplete = info.incomplete } else if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
-            .tagged_optional = sig.optional_pointers.isSet(index) and sig.passing[index].acceptsZero(),
+            .tagged_optional = sig.nested_optional_pointers.isSet(index) or (sig.optional_pointers.isSet(index) and sig.passing[index].acceptsZero()),
             .alignment = sig.alignments[index],
             .array_len = 0,
         };
@@ -4597,6 +4600,7 @@ pub const Signature = struct {
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
         if (!a.optional_pointers.eql(b.optional_pointers)) return false;
+        if (!a.nested_optional_pointers.eql(b.nested_optional_pointers)) return false;
         if (!a.optional_records.eql(b.optional_records)) return false;
         if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
@@ -4912,7 +4916,9 @@ fn optionalChild(p: *const Program, ref: Inst.Ref) !Element {
 pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
-    const child = p.data(i).un_node.operand;
+    var child = p.data(i).un_node.operand;
+    const nested = if (child.toIndex()) |idx| p.tag(idx) == .optional_type else false;
+    if (nested) child = p.data(child.toIndex().?).un_node.operand;
     var alignment: ?std.mem.Alignment = null;
     const ptr: pointer.Type = blk: {
         if (child.toIndex()) |index| if (p.tag(index) == .ptr_type and p.data(index).ptr_type.flags.has_align) {
@@ -4922,6 +4928,8 @@ pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
         };
         break :blk try pointer.decode(&p.zir, child) orelse return null;
     };
+    // Only a niche-encoded inner optional fits in the address word.
+    if (nested and (ptr.passing.isSlice() or ptr.passing.acceptsZero())) return error.UnsupportedSignature;
     if (ptr.passing.isSlice()) {
         // Optional slices use a null address as the niche, not the length.
         if (ptr.passing.allowZero()) return error.UnsupportedSignature;
@@ -4932,7 +4940,7 @@ pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
         .{ .scalar = .{ .integer = try intType(ptr.elem) } }
     else
         try p.optionalChild(try p.typeOperand(ptr.elem));
-    return .{ .optional_single = .{ .child = elem, .passing = ptr.passing, .alignment = alignment } };
+    return .{ .optional_single = .{ .child = elem, .passing = ptr.passing, .alignment = alignment, .nested = nested } };
 }
 
 pub fn optionalSlice(p: *const Program, ref: Inst.Ref) !?Result.Slice {
@@ -5015,8 +5023,16 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             const ty = try p.optionalResult(last, resolver, context);
-            if (ty == .optional_single or ty == .optional_slice)
-                try error_flow.optionalChild(p.zir, body[0 .. body.len - 2], p.data(last).un_node.operand);
+            if (ty == .optional_single or ty == .optional_slice) {
+                var prefix = body[0 .. body.len - 2];
+                var child = p.data(last).un_node.operand;
+                if (ty == .optional_single and ty.optional_single.nested) {
+                    if (prefix.len == 0 or prefix[prefix.len - 1].toRef() != child) return error.UnsupportedSignature;
+                    child = p.data(prefix[prefix.len - 1]).un_node.operand;
+                    prefix = prefix[0 .. prefix.len - 1];
+                }
+                try error_flow.optionalChild(p.zir, prefix, child);
+            }
             return ty;
         }
     }
@@ -5383,6 +5399,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             sig.optional_pointers.set(index);
             switch (opt) {
                 .optional_single => |single| {
+                    if (single.nested) sig.nested_optional_pointers.set(index);
                     sig.passing[index] = single.passing;
                     sig.alignments[index] = single.alignment;
                     sig.setElement(index, single.child);

@@ -415,6 +415,36 @@ test "orelse continue in a slice argument skips the call on null" {
     , "start", 2);
 }
 
+test "nested pointer optionals preserve all three states across stores and calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn wrap(p: ?[*]u8) ??[*]u8 { return p; }
+        \\fn copy(p: ??[*]u8) ??[*]const u8 { return p; }
+        \\fn state(p: ??[*]const u8) u8 {
+        \\    if (p == null) return 1;
+        \\    if (p.? == null) return 2;
+        \\    return p.?.?[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 17, 42 };
+        \\    var p: ??[*]u8 = null;
+        \\    if (state(copy(p)) != 1) return 3;
+        \\    p = wrap(null);
+        \\    if (state(copy(p)) != 2) return 4;
+        \\    p = wrap(&a);
+        \\    const saved = copy(p);
+        \\    p = null;
+        \\    if (state(p) != 1) return 5;
+        \\    return state(saved);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn drop(p: ??*u8) ?*u8 { return p; }
+        \\export fn start() u8 { return drop(null).?.*; }
+    , "start"));
+}
+
 test "C null is absent in ?*T but a present payload in ?[*c]T" {
     var s = Session.init(gpa);
     defer s.deinit();

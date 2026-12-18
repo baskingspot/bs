@@ -6282,6 +6282,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
             const ty: Program.Result.OptionalSingle = .{
                 .child = spec.child.?,
                 .passing = .forSingle(spec.access.writable, false),
+                .nested = false,
             };
             return .{ .optional_single = try s.optionalSingleValue(ty, .null_value, 0) };
         }
@@ -10754,7 +10755,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (value == .optional_identity) return .{ .error_identity = value.optional_identity };
             if (value == .optional_slice) return .{ .sequence = value.optional_slice };
             if (value == .optional_single) {
-                const ptr = value.optional_single;
+                var ptr = value.optional_single;
+                if (ptr.ty.nested) {
+                    ptr.ty.nested = false;
+                    ptr.present = null;
+                    return .{ .optional_single = ptr };
+                }
                 const passing = ptr.ty.passing;
                 if (passing.isMany()) return .{ .slice_ptr = .{ .elem = ptr.ty.child, .ptr = ptr.ptr, .is_c = passing.isC(), .allow_zero = passing.allowZero(), .alignment = ptr.ty.alignment, .writable = ptr.ty.writable(), .local_storage = ptr.local_storage } };
                 if (ptr.ty.child == .incomplete) return .{ .incomplete_pointer = .{ .ptr = ptr.ptr, .identity = ptr.ty.child.incomplete, .writable = ptr.ty.writable(), .local = ptr.local_storage } };
@@ -12723,15 +12729,16 @@ const OptionalSingle = struct {
     fn fromLocal(value: Local) !OptionalSingle {
         return switch (value) {
             .optional_single => |v| v,
-            .slice_ptr => |v| if (v.is_c) .{ .ty = .{ .child = v.elem, .passing = .forSingle(v.writable, false), .alignment = v.alignment }, .ptr = v.ptr, .local_storage = v.local_storage } else error.TypeMismatch,
-            .pointer => |v| if (!v.is_volatile) .{ .ty = .{ .child = .{ .scalar = .{ .integer = v.ty } }, .passing = try pointer.Passing.forSingle(v.writable, false).qualified(v.allow_zero), .alignment = v.field_alignment }, .ptr = v.ptr, .local_storage = v.local_storage } else error.TypeMismatch,
-            .incomplete_pointer => |v| if (v.base == null) .{ .ty = .{ .child = .{ .incomplete = v.identity }, .passing = .forSingle(v.writable, false) }, .ptr = v.ptr, .local_storage = v.local } else error.TypeMismatch,
+            .slice_ptr => |v| if (v.is_c) .{ .ty = .{ .child = v.elem, .passing = .forSingle(v.writable, false), .alignment = v.alignment, .nested = false }, .ptr = v.ptr, .local_storage = v.local_storage } else error.TypeMismatch,
+            .pointer => |v| if (!v.is_volatile) .{ .ty = .{ .child = v.element(), .passing = try pointer.Passing.forSingle(v.writable, false).qualified(v.allow_zero), .alignment = v.field_alignment, .nested = false }, .ptr = v.ptr, .local_storage = v.local_storage } else error.TypeMismatch,
+            .incomplete_pointer => |v| if (v.base == null) .{ .ty = .{ .child = .{ .incomplete = v.identity }, .passing = .forSingle(v.writable, false), .nested = false }, .ptr = v.ptr, .local_storage = v.local } else error.TypeMismatch,
             else => error.TypeMismatch,
         };
     }
 };
 
 fn checkOptionalPointer(src: Program.Result.OptionalSingle, dest: Program.Result.OptionalSingle) !void {
+    if (src.nested != dest.nested) return error.TypeMismatch;
     if (src.passing.isMany() != dest.passing.isMany() or src.passing.isC() != dest.passing.isC()) return error.TypeMismatch;
     if (src.tagged() != dest.tagged() or (dest.writable() and !src.writable())) return error.TypeMismatch;
     if (dest.child == .incomplete and dest.child.incomplete == null) return;
@@ -12745,16 +12752,29 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
         return .{ .ty = ty, .ptr = zero, .present = if (ty.tagged()) zero else null };
     }
     if (ref.toIndex()) |i| if (s.file.program.tag(i) == .ptr_from_int) {
-        if (ty.child != .scalar) return error.UnsupportedSignature;
+        if (ty.nested or ty.child != .scalar) return error.UnsupportedSignature;
         const ptr = try s.addressFromInt(i, alignmentBytes(ty.child, ty.alignment), depth, true);
         // @ptrFromInt targets the optional directly: zero means null even for allowzero.
         return .{ .ty = ty, .ptr = ptr, .present = if (ty.tagged()) ptr else null, .local_storage = s.mayBorrowLocal(ptr) };
     };
     const operand = PointerCast.alignOperand(&s.file.program, ref) orelse ref;
     const value = try s.infer(operand, depth + 1, null);
+    if (ty.nested and !(value == .optional_single and value.optional_single.ty.nested)) {
+        // Coerce the payload once. Even a null inner address is present.
+        var inner = ty;
+        inner.nested = false;
+        var result = try s.coerceOptionalPointer(inner, value, operand != ref);
+        result.ty = ty;
+        result.present = try s.coerce(.{ .literal = 1 }, usize_type);
+        return result;
+    }
+    return s.coerceOptionalPointer(ty, value, operand != ref);
+}
+
+fn coerceOptionalPointer(s: *Sema, ty: Program.Result.OptionalSingle, value: Local, aligned: bool) !OptionalSingle {
     const erased = ty.child == .incomplete and ty.child.incomplete == null;
-    if (ty.passing.isMany() and value == .slice_ptr) {
-        const ptr = value.slice_ptr;
+    if (ty.passing.isMany() and (value == .slice_ptr or (value == .sequence and value.sequence.array_ptr and !aligned))) {
+        const ptr = if (value == .sequence) value.sequence.many(s) else value.slice_ptr;
         if (!ptr.elem.same(ty.child) or (ty.writable() and !ptr.writable)) return error.TypeMismatch;
         if (ptr.allow_zero and !ty.tagged()) return error.TypeMismatch;
         try checkAlignment(ty.child, ptr.alignment, ty.alignment);
@@ -17469,7 +17489,7 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
         const yes = try s.endArm(try s.coerce(.{ .literal = 0 }, usize_type));
         try s.beginElse(split);
         return .{ .optional_single = .{
-            .ty = .{ .child = cursor.elem, .passing = .forSingle(writable, false) },
+            .ty = .{ .child = cursor.elem, .passing = .forSingle(writable, false), .nested = false },
             .ptr = try s.merge(split, yes, try s.endArm(old), .qword),
             .local_storage = local,
         } };
@@ -18624,7 +18644,7 @@ fn loadOptionalRecordPointer(s: *Sema, owner: Files.Namespace, field: @FieldType
     } else owner;
     return .{ .optional_single = .{
         .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } }),
-        .ty = .{ .child = try params.incompleteType(ns), .passing = .forSingle(field.writable, false) },
+        .ty = .{ .child = try params.incompleteType(ns), .passing = .forSingle(field.writable, false), .nested = false },
         .local_storage = local,
     } };
 }
