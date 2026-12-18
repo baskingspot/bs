@@ -1383,6 +1383,33 @@ test "aligned slice result edits update callers without extending a borrow" {
     , "main"));
 }
 
+test "aligned slice parameters check callers and narrow subslices after edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head = "fn read(b: []align(";
+    const tail =
+        \\) const u8) usize {
+        \\    return @typeInfo(@TypeOf(b)).pointer.attrs.@"align".? + b[0];
+        \\}
+        \\fn edit(b: []align(4) u8) usize {
+        \\    const tail = b[2..];
+        \\    if (@TypeOf(b) != []align(4) u8 or @TypeOf(tail) != []align(2) u8) return 99;
+        \\    tail[0] = 40;
+        \\    return read(tail);
+        \\}
+        \\export fn main() usize {
+        \\    var words = [_]u32{ 1, 2 };
+        \\    const xs: []u32 = &words;
+        \\    return edit(@ptrCast(xs));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "2" ++ tail, "main", 42);
+    try tests.checkSource(&s, head ++ "1" ++ tail, "main", 41);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "4" ++ tail, "main"));
+}
+
 test "aligned slice coercion checks the offset and preserves aliases" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -1431,6 +1458,40 @@ test "reslicing a cast many pointer preserves the source lifetime through calls"
         \\    const xs: []const i32 = &a;
         \\    const p: [*]const u8 = @ptrCast(xs);
         \\    return wrap(p, 4);
+        \\}
+        \\export fn main() u8 { return bad()[0]; }
+    , "main"));
+}
+
+test "composed casts scale returned slices and preserve their storage and bounds" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const pass = "fn pass(xs: []const u32) []const u32 { return xs; } ";
+    try tests.checkSource(&s, pass ++
+        \\fn bytes(xs: []const u32) []align(4) u8 { return @ptrCast(@constCast(pass(xs))); }
+        \\fn last(b: []u8) u8 { return b[b.len - 1]; }
+        \\export fn main() u8 {
+        \\    var words = [_]u32{ 1, 2, 3 };
+        \\    const b: []u8 = @ptrCast(@constCast(pass(&words)));
+        \\    const c = bytes(&words);
+        \\    const p: [*]align(4) u8 = @constCast(@ptrCast(pass(&words)));
+        \\    if (b.len != 12 or c.len != 12) return 1;
+        \\    p[11] = 42;
+        \\    if (words[2] != 0x2a000003 or c[11] != 42 or b[11] != 42) return 2;
+        \\    return last(@ptrCast(@constCast(pass(&words))));
+        \\}
+    , "main", 42);
+    const head = "export fn main() u8 { var a = [_]u32{42}; const xs: []const u32 = &a; const b: ";
+    inline for (.{ "[]", "[*]" }) |size| {
+        try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ size ++ "u8 = @ptrCast(@constCast(xs)); return b[4]; }", "main"));
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ size ++ "align(8) u8 = @ptrCast(@constCast(xs)); return b[0]; }", "main"));
+    }
+    try testing.expectError(error.UnsupportedBody, s.begin(pass ++
+        \\fn bad() []u8 {
+        \\    var a = [_]u32{42};
+        \\    return @ptrCast(@constCast(pass(&a)));
         \\}
         \\export fn main() u8 { return bad()[0]; }
     , "main"));

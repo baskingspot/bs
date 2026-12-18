@@ -688,6 +688,48 @@ test "type functions in generic results preserve slices and follow helper edits"
     }
 }
 
+test "nested result calls track both helpers across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const caller =
+        \\fn value(x: anytype) Outer(u16, Inner(@TypeOf(x))) { return x; }
+        \\export fn start() usize { return @sizeOf(@TypeOf(value(@as(u8, 7)))); }
+    ;
+    const identity = "\nfn Inner(comptime T: type) type { return T; }";
+    const widen = "\nfn Inner(comptime _: type) type { return u32; }";
+    const second = "\nfn Outer(comptime _: type, comptime T: type) type { return T; }";
+    const first = "\nfn Outer(comptime T: type, comptime _: type) type { return T; }";
+    try tests.checkSource(&s, caller ++ identity ++ second, "start", 1);
+    try tests.checkSource(&s, caller ++ widen ++ second, "start", 4);
+    try tests.checkSource(&s, caller ++ widen ++ first, "start", 2);
+    try tests.checkSource(&s, caller ++ widen ++ first, "start", 2);
+    try testing.expect(s.committed.?.reused > 0);
+}
+
+test "nested aliases preserve the error set and slice payload" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const caller =
+        \\const Error = error{Fail};
+        \\const Outer = Pick;
+        \\const Inner = Identity;
+        \\fn Pick(comptime T: type) type { return T; }
+        \\fn tail(n: usize, xs: anytype) Error!Outer(Inner(@TypeOf(xs))) { return xs[n..]; }
+        \\export fn start() u16 {
+        \\    var a = [_]u16{ 13, 521, 9 };
+        \\    const xs: []u16 = &a;
+        \\    const t = tail(1, xs) catch return 1;
+        \\    return t[0];
+        \\}
+    ;
+    try tests.checkSource(&s, caller ++ "\nfn Identity(comptime T: type) type { return T; }", "start", 521);
+    try testing.expectError(error.UnsupportedSignature, s.begin(caller ++ "\nfn Identity(comptime _: type) type { return u32; }", "start"));
+}
+
 test "anonymous comptime enum members select distinct instances across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

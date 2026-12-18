@@ -185,7 +185,6 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                     const expr = body[0 .. body.len - 1];
                     const last = expr[expr.len - 1];
                     const result = try operand(zir, param, body[body.len - 1]);
-                    if (tags[@backingInt(last)] == .call) break :blk .{ .type_call = try directCall(zir, expr, result, params[0..i]) };
                     if (tags[@backingInt(last)] == .field_call and result == last.toRef() and tags[@backingInt(expr[expr.len - 2])] == .dbg_stmt) {
                         for (expr[0 .. expr.len - 2]) |step| switch (tags[@backingInt(step)]) {
                             .decl_ref, .field_ptr => {},
@@ -201,7 +200,9 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                     .enum_decl => break :blk .{ .enum_decl = body[0] },
                     else => {},
                 };
-                break :blk try typeBody(zir, param, body, params[0..i]);
+                const ty = try typeBody(zir, param, body, params[0..i]);
+                if (ty == .type_call and inst.tag != .param_comptime) return error.UnsupportedSignature;
+                break :blk ty;
             },
             else => return error.UnsupportedSignature,
         };
@@ -230,10 +231,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         var payload = body[0 .. body.len - 2];
         if (inst.tag == .optional_type) return .{
             .params = buf[0..params.len],
-            .result = if (payload.len == 3 and tags[@backingInt(payload[2])] == .call)
-                .{ .type_call = try directCall(zir, payload, inst.data.un_node.operand, params) }
-            else
-                try typeExpr(zir, payload, inst.data.un_node.operand, params),
+            .result = try typeExpr(zir, payload, inst.data.un_node.operand, params),
             .wrapper = .optional,
             .error_set = .none,
             .optional_payload = false,
@@ -267,8 +265,6 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         }
         if (body.len == 2 and (captureSlot(zir, body[0]) != null or tags[@backingInt(body[0])] == .vector_type) and
             try operand(zir, func, body[1]) == body[0].toRef()) break :result .{ .ref = body[0].toRef() };
-        if (body.len == 4 and tags[@backingInt(body[2])] == .call)
-            break :result .{ .type_call = try directCall(zir, body[0..3], try operand(zir, func, body[3]), params) };
         break :result try typeBody(zir, func, body, params);
     };
     if (result == .pointer or (result == .array and result.array.mode != .value)) return error.UnsupportedSignature;
@@ -417,6 +413,8 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     if (body.len == 0) return direct(result, params);
     if (try fixedArray(zir, body, result, params)) |array| return .{ .array = array };
     const last = body[body.len - 1];
+    if (zir.instructions.items(.tag)[@backingInt(last)] == .call)
+        return .{ .type_call = try directCall(zir, body, result, params) };
     // Leave qualified names to the declaring file's resolver.
     if (result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .field_ptr_load) {
         for (body[0 .. body.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {

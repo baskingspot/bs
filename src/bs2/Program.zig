@@ -1529,7 +1529,10 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
         if (context) |c| if (try c.factory.capturedType(p, info.ret_ty_body)) |ref| {
             signature.result = .{ .ref = ref };
         };
-        if (signature.result == .type_call and signature.wrapper != .optional) signature.result = try p.helperResult(signature, resolver, context);
+        if (signature.result == .type_call and signature.wrapper != .optional) {
+            var budget: usize = 16;
+            signature.result = try p.helperResult(signature, resolver, if (context) |c| c.factory else null, signature.result.type_call, null, &budget) orelse signature.result;
+        }
         return signature;
     }
     return null;
@@ -1537,62 +1540,63 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
 
 // Keep every substitution relative to the original signature. In particular,
 // a forwarded @TypeOf still names the caller's parameter, not the helper's.
-fn helperResult(p: *const Program, signature: generic.Signature, resolver: anytype, context: ?Context) !generic.Type {
-    var call = signature.result.type_call;
-    var scope: ?*const Factory = if (context) |c| c.factory else null;
-    var args: [2][ir.max_arguments]generic.Type = undefined;
+fn helperResult(p: *const Program, signature: generic.Signature, resolver: anytype, scope: ?*const Factory, call: generic.Call, bindings: ?[]const generic.Type, budget: *usize) anyerror!?generic.Type {
+    if (budget.* == 0) return error.UnsupportedSignature;
+    budget.* -= 1;
+    var args: [ir.max_arguments]generic.Type = undefined;
     var buf: [ir.max_arguments]generic.Parameter = undefined;
-    for (0..16) |depth| {
-        if (call.count > buf.len) return error.UnsupportedSignature;
-        // Siblings share the enclosing source read. Once the chain enters
-        // a file declaration, further names resolve only in that file.
-        const sibling = if (scope) |f| try p.findMember(.local, p.zir.getStructDecl(f.owner).decls, call.name) else null;
-        const helper = if (sibling) |member| (namespace.method(&p.zir, member) orelse return error.UnsupportedSignature).decl else blk: {
-            const position = p.decls.getIndex(call.name) orelse return error.UnsupportedSignature;
-            if (@TypeOf(resolver) != @TypeOf(null)) try resolver.observeHelper(position);
-            break :blk p.decls.values()[position];
+    if (call.count > buf.len) return error.UnsupportedSignature;
+    // Siblings share the enclosing source read. Once the chain enters
+    // a file declaration, further names resolve only in that file.
+    const sibling = if (scope) |f| try p.findMember(.local, p.zir.getStructDecl(f.owner).decls, call.name) else null;
+    const helper = if (sibling) |member| (namespace.method(&p.zir, member) orelse return error.UnsupportedSignature).decl else blk: {
+        const position = p.decls.getIndex(call.name) orelse return error.UnsupportedSignature;
+        if (@TypeOf(resolver) != @TypeOf(null)) try resolver.observeHelper(position);
+        break :blk p.decls.values()[position];
+    };
+    if (helper.linkage != .normal) return error.UnsupportedSignature;
+    if (p.tree.nodeTag(helper.src_node) != .fn_decl) return if (scope == null) null else error.UnsupportedSignature;
+    try p.checkDecl(helper);
+    const index = (try p.result(helper.value_body.?)).toIndex() orelse return error.UnsupportedSignature;
+    const output = generic.typeFunction(p.zir, index, buf[0..call.count]) catch |err| {
+        // A helper with a body needs the concrete argument type. Leave
+        // the original call intact for Sema after argument inference.
+        const original = signature.result.type_call;
+        if (scope == null and call.inst == original.inst and generic.isRegular(p.zir, index) and returnedOwner(p, p.zir.getFnInfo(index)) != null) return null;
+        if (scope == null and original.count > 0) switch (try original.typeArgument(p.zir, 0)) {
+            .type_of, .type_call => return null,
+            else => {},
         };
-        if (helper.linkage != .normal or p.tree.nodeTag(helper.src_node) != .fn_decl) return error.UnsupportedSignature;
-        try p.checkDecl(helper);
-        const index = (try p.result(helper.value_body.?)).toIndex() orelse return error.UnsupportedSignature;
-        const output = generic.typeFunction(p.zir, index, buf[0..call.count]) catch |err| {
-            // A helper with a body needs the concrete argument type. Leave
-            // the original call intact for Sema after argument inference.
-            const original = signature.result.type_call;
-            if (context == null and depth == 0 and generic.isRegular(p.zir, index) and returnedOwner(p, p.zir.getFnInfo(index)) != null) return signature.result;
-            if (context == null and original.count > 0 and try original.typeArgument(p.zir, 0) == .type_of) return signature.result;
-            return err;
+        return err;
+    };
+    const current = args[0..call.count];
+    for (current, 0..) |*arg, i| {
+        if (scope) |f| if (try f.capturedType(p, call.argument(p.zir, i))) |ref| {
+            arg.* = .{ .ref = ref };
+            continue;
         };
-        const current = args[depth % 2][0..call.count];
-        for (current, 0..) |*arg, i| {
-            if (scope) |f| if (try f.capturedType(p, call.argument(p.zir, i))) |ref| {
-                arg.* = .{ .ref = ref };
-                continue;
-            };
-            const ty = try call.typeArgument(p.zir, i);
-            arg.* = switch (ty) {
-                .parameter => |slot| blk: {
-                    if (depth != 0) break :blk args[(depth - 1) % 2][slot];
-                    if (!signature.params[slot].isTypeArgument()) return error.UnsupportedSignature;
-                    break :blk ty;
-                },
-                .type_of => if (depth == 0) ty else return error.UnsupportedSignature,
-                .ref => |ref| blk: {
-                    _ = try p.typeValue(ref).scalar();
-                    break :blk ty;
-                },
-                .slice => |slice| if (slice.parameter == null) ty else return error.UnsupportedSignature,
-                else => return error.UnsupportedSignature,
-            };
-        }
-        if (sibling == null) scope = null;
-        switch (output) {
-            .type_call => |next| call = next,
-            .parameter => |i| return current[i],
-            else => return output,
-        }
+        const ty = try call.typeArgument(p.zir, i);
+        arg.* = switch (ty) {
+            .parameter => |slot| blk: {
+                if (bindings) |bound| break :blk bound[slot];
+                if (!signature.params[slot].isTypeArgument()) return error.UnsupportedSignature;
+                break :blk ty;
+            },
+            .type_call => |inner| try p.helperResult(signature, resolver, scope, inner, bindings, budget) orelse return null,
+            .type_of => if (bindings == null) ty else return error.UnsupportedSignature,
+            .ref => |ref| blk: {
+                _ = try p.typeValue(ref).scalar();
+                break :blk ty;
+            },
+            .slice => |slice| if (slice.parameter == null) ty else return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
     }
-    return error.UnsupportedSignature;
+    return switch (output) {
+        .type_call => |next| p.helperResult(signature, resolver, if (sibling == null) null else scope, next, current, budget),
+        .parameter => |i| current[i],
+        else => output,
+    };
 }
 
 pub const Factory = struct {
@@ -2390,13 +2394,23 @@ pub const Signature = struct {
             sig.result = .{ .array = try fixedArray(sig.instance, p, spec.result.array) };
             return;
         }
-        if (spec.result == .type_call) {
-            if (@TypeOf(resolver) == @TypeOf(null) or spec.wrapper != .plain) return error.UnsupportedSignature;
-            const call = spec.result.type_call;
-            sig.result = try resolver.computedResult(decl, call, sig.instance);
+        const set = try p.errorSet(spec.error_set, resolver);
+        if (spec.result == .type_call or (spec.result == .type_of and sig.instance[spec.result.type_of] == .inferred_pointer)) {
+            const payload: Result = if (spec.result == .type_call) blk: {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                break :blk try resolver.computedResult(decl, spec.result.type_call, sig.instance);
+            } else blk: {
+                const slice = sig.instance[spec.result.type_of].inferred_pointer;
+                if (slice.size != .slice) return error.UnsupportedSignature;
+                break :blk .fromSlice(slice);
+            };
+            sig.result = switch (spec.wrapper) {
+                .plain => payload,
+                .fallible => if (payload == .slice) .{ .error_slice = .{ .payload = payload.slice, .errors = set, .optional = spec.optional_payload } } else return error.UnsupportedSignature,
+                .optional => return error.UnsupportedSignature,
+            };
             return;
         }
-        const set = try p.errorSet(spec.error_set, resolver);
         if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(spec.result)) |e| {
             if (spec.wrapper != .plain) return error.UnsupportedSignature;
             resolver.result = e;
@@ -2415,13 +2429,6 @@ pub const Signature = struct {
                 sig.result = ty;
                 return;
             }
-        }
-        if (spec.result == .type_of and sig.instance[spec.result.type_of] == .inferred_pointer) {
-            if (spec.wrapper != .plain) return error.UnsupportedSignature;
-            const slice = sig.instance[spec.result.type_of].inferred_pointer;
-            if (slice.size != .slice) return error.UnsupportedSignature;
-            sig.result = .fromSlice(slice);
-            return;
         }
         if (spec.result == .slice) {
             var slice: Result.Slice = .{
@@ -3021,7 +3028,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             const last = param_body[param_body.len - 2];
             if (p.tag(last) == .ptr_type and p.data(last).ptr_type.flags.has_align and ref == last.toRef()) {
                 const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
-                if (ptr.size != .many or (param_body.len == 3 and ptr.alignment != param_body[0].toRef())) return error.UnsupportedSignature;
+                if (param_body.len == 3 and ptr.alignment != param_body[0].toRef()) return error.UnsupportedSignature;
                 const aligned = try ptr.resolve(try intType(ptr.child), try pointer.byteAlignment(try p.integer(ptr.alignment)));
                 sig.alignments[index] = aligned.attrs.alignment;
                 passing = aligned.passing();

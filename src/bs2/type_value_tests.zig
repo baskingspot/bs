@@ -189,6 +189,38 @@ test "computed slice results evaluate type helpers" {
     , "start", 42);
 }
 
+test "an imported result helper removes the sentinel without copying the slice" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const View = @import("types.zig").Plain;
+        \\fn view(s: anytype) View(@TypeOf(s)) {
+        \\    if (@typeInfo(@TypeOf(s)).pointer.sentinel_ptr == null) return s;
+        \\    return s.ptr[0 .. s.len + 1];
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_:0]u16{1, 2};
+        \\    const a: [:0]u16 = &buf;
+        \\    const b: []const u16 = &buf;
+        \\    const x = view(a);
+        \\    const y = view(b);
+        \\    if (@TypeOf(x) != []u16 or @TypeOf(y) != []const u16) return 1;
+        \\    if (x.len != 3 or y.len != 2 or x[2] != 0) return 2;
+        \\    x[1] = 42;
+        \\    return @intCast(y[1]);
+        \\}
+        },
+        .{ .path = "types.zig", .bytes =
+        \\pub fn Plain(comptime P: type) type {
+        \\    const info = @typeInfo(P).pointer;
+        \\    return @Pointer(.slice, info.attrs, info.child, null);
+        \\}
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+}
+
 test "forwarded slice attributes follow helper edits without extending local borrows" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

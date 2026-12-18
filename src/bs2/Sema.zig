@@ -274,6 +274,7 @@ const Local = union(enum) {
     comptime_element: struct { lane: Int, value: *?u8 },
     selected_lanes: struct { lane: Int, mask: ir.Ref, selection: vector_scan.Selection },
     pointer_info: pointer.Info,
+    sentinel_ptr: bool,
     pointer_attrs: pointer.Attributes,
     pointer_size: pointer.Size,
     pointer_alignment: ?std.mem.Alignment,
@@ -1313,7 +1314,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     }
     if (local == .struct_type or local == .struct_info or local == .field_names) return local;
     if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
-    if (local == .pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment) return local;
+    if (local == .pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (s.query_depth != 0 and local == .sequence) {
         // Type queries can see the descriptor shape but cannot use the
@@ -4105,16 +4106,33 @@ const NamedParams = struct {
             .value_arg => |v| try child.locals.put(s.arena, call.params[i].toRef(), .typed(v.ty, try child.add(.{ .width = v.ty.storage(), .kind = .{ .constant = v.bits } }))),
             else => {},
         };
-        for (0..call.count) |i| {
-            const body = call.argument(p.zir, i);
-            if (body.len != 2 or p.tag(body[0]) != .typeof_builtin) continue;
-            const ty = try call.typeArgument(p.zir, i);
-            if (ty != .type_of or instance[ty.type_of] != .inferred_pointer) return error.UnsupportedSignature;
-            try child.locals.put(s.arena, body[0].toRef(), .{ .type_value = .{ .pointer = instance[ty.type_of].inferred_pointer } });
-        }
+        try bindTypeArguments(&child, call, instance, 0);
         const result = try child.callResult(call.inst, 0, .{});
         try child.discardComptimeArgument(start);
         return result;
+    }
+
+    fn bindTypeArguments(child: *Sema, call: Program.generic.Call, instance: []const Program.Argument, depth: usize) anyerror!void {
+        if (depth >= 16 or call.count > ir.max_arguments) return error.UnsupportedSignature;
+        const p = &child.file.program;
+        for (0..call.count) |i| {
+            const body = call.argument(p.zir, i);
+            if (body.len < 2) continue;
+            const last = body[body.len - 2];
+            switch (p.tag(last)) {
+                .call => {
+                    const inner = (try call.typeArgument(p.zir, i)).type_call;
+                    try bindTypeArguments(child, inner, instance, depth + 1);
+                    try child.bindLocal(inner.inst.toRef());
+                },
+                .typeof_builtin => {
+                    const ty = try call.typeArgument(p.zir, i);
+                    if (ty != .type_of or instance[ty.type_of] != .inferred_pointer) return error.UnsupportedSignature;
+                    try child.locals.put(child.arena, last.toRef(), .{ .type_value = .{ .pointer = instance[ty.type_of].inferred_pointer } });
+                },
+                else => {},
+            }
+        }
     }
 
     pub fn resultAlignment(params: *NamedParams, decl: Program.Decl, index: Inst.Index, instance: []const Program.Argument) anyerror!std.mem.Alignment {
@@ -5102,16 +5120,19 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     if (args.parent_ptr_type != cast.dest_type) return error.TypeMismatch;
                     return s.infer(cast.operand, depth + 1, null);
                 },
-                .ptr_cast_full => return s.contextCast(i, cast.dest_type, p.data(op).extended, depth),
                 else => {},
             };
-            if (cast.operand.toIndex()) |op| if (p.tag(op) == .ptr_cast) {
-                const bin = p.storeOperands(op);
-                if (bin.lhs != cast.dest_type) return error.UnsupportedExpression;
-                const dest = try s.boundType(bin.lhs);
+            if (PointerCast.read(p, cast.operand)) |ptr| {
+                if (ptr.dest != cast.dest_type) return error.UnsupportedExpression;
+                const source = try s.infer(ptr.source, depth + 1, null);
+                if (source == .incomplete_pointer) {
+                    if (!ptr.flags.align_cast or ptr.flags.const_cast) return error.UnsupportedExpression;
+                    return s.contextCast(i, ptr.dest, source);
+                }
+                const dest = try s.boundType(ptr.dest);
                 if (dest != .pointer) return error.UnsupportedExpression;
-                return s.pointerCast(ref, dest.pointer, try s.infer(bin.rhs, depth + 1, null));
-            };
+                return s.pointerCast(ref, dest.pointer, source, ptr.flags);
+            }
             if (try s.enumTarget(cast.dest_type)) |ty| return s.enumValue(i, ty, try s.infer(cast.operand, depth + 1, null));
             if (try s.optionalEnumTarget(cast.dest_type)) |ty| return s.optionalEnum(i, ty, if (cast.operand == .null_value) null else try s.infer(cast.operand, depth + 1, null));
             const target = try s.boundType(cast.dest_type);
@@ -5876,7 +5897,38 @@ fn underaligned(elem: Program.Element, alignment: ?std.mem.Alignment) bool {
     return if (alignment) |a| a.toByteUnits() < elem.layout().alignment else false;
 }
 
-fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local) !Local {
+const PointerCast = struct {
+    dest: Inst.Ref,
+    source: Inst.Ref,
+    flags: Inst.FullPtrCastFlags,
+
+    fn read(p: *const Program, ref: Inst.Ref) ?PointerCast {
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) == .ptr_cast) {
+            const bin = p.storeOperands(i);
+            return .{ .dest = bin.lhs, .source = bin.rhs, .flags = .{ .ptr_cast = true } };
+        }
+        if (p.tag(i) != .extended) return null;
+        const ext = p.data(i).extended;
+        if (ext.opcode != .ptr_cast_full) return null;
+        const flags: Inst.FullPtrCastFlags = @bitCast(@as(u5, @intCast(ext.small)));
+        if (!flags.ptr_cast or flags.volatile_cast or flags.addrspace_cast) return null;
+        const bin = p.zir.extraData(Inst.BinNode, ext.operand).data;
+        return .{ .dest = bin.lhs, .source = bin.rhs, .flags = flags };
+    }
+
+    fn contextual(cast: PointerCast, s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.Passing, alignment: ?std.mem.Alignment, depth: u32) !Local {
+        switch (s.file.program.tag(cast.dest.toIndex() orelse return error.UnsupportedExpression)) {
+            .ret_type, .call, .field_call => {},
+            else => return error.UnsupportedExpression,
+        }
+        if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedExpression;
+        const target = try pointer.Info.fromPassing(elem.scalar.integer, passing, alignment);
+        return s.pointerCast(arg, target, try s.infer(cast.source, depth + 1, null), cast.flags);
+    }
+};
+
+fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, flags: Inst.FullPtrCastFlags) !Local {
     if (target.terminated or (target.size == .slice and target.child != byte)) return error.UnsupportedExpression;
     var view: Many = switch (source) {
         .sequence => |seq| blk: {
@@ -5896,8 +5948,11 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local) !
         else => return error.TypeMismatch,
     };
     const from = try view.info();
-    if (!target.attrs.is_const and from.attrs.is_const) return error.TypeMismatch;
-    if (target.alignment() > from.alignment()) return error.TypeMismatch;
+    if (!target.attrs.is_const and from.attrs.is_const and !flags.const_cast) return error.TypeMismatch;
+    if (target.alignment() > from.alignment()) {
+        if (!flags.align_cast) return error.TypeMismatch;
+        try s.requireAlignment(view.ptr, target.alignment());
+    }
     const elem: Program.Element = .{ .scalar = .{ .integer = target.child } };
     // Bounds count whole destination elements, excluding any source sentinel.
     if (view.extent) |n| {
@@ -10320,6 +10375,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
 
 fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
     if (local == .null_value) return .{ .known = op == .eq };
+    if (local == .sentinel_ptr) return .{ .known = local.sentinel_ptr == (op == .neq) };
     if (local == .pointer_alignment) return .{ .known = (local.pointer_alignment == null) == (op == .eq) };
     if (local == .optional_literal) return .{ .known = (local.optional_literal == null) == (op == .eq) };
     if (local == .optional_string) return s.compare(op, local.optional_string, try s.coerce(.{ .literal = 0 }, usize_type), usize_type);
@@ -11327,15 +11383,10 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, inputs: [
     } } });
 }
 
-fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, ext: @FieldType(Inst.Data, "extended"), depth: u32) !Local {
+fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
     const p = &s.file.program;
-    const flags: Inst.FullPtrCastFlags = .{ .ptr_cast = true, .align_cast = true };
-    if (ext.small != @as(u5, @bitCast(flags))) return error.UnsupportedExpression;
-    const cast = p.zir.extraData(Inst.BinNode, ext.operand).data;
-    if (cast.lhs != dest) return error.UnsupportedExpression;
-    const obj = try s.infer(cast.rhs, depth + 1, null);
-    if (obj != .incomplete_pointer or obj.incomplete_pointer.identity != null) return error.TypeMismatch;
     const ctx = obj.incomplete_pointer;
+    if (ctx.identity != null) return error.TypeMismatch;
     const ptr = try pointer.decode(&p.zir, dest) orelse return error.TypeMismatch;
     if (ptr.passing != .read_only and !(ptr.passing == .writable and ctx.writable)) return error.TypeMismatch;
     const elem = try s.recordElement(ptr.elem);
@@ -12035,7 +12086,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const seq = inferred_sequence orelse if (ty.passing == .array_value)
                 try s.arraySource(i, arg, ty.elem, ty.array_len, depth + 1)
             else
-                try s.sequenceArgument(arg, ty.elem, ty.passing, depth + 1);
+                try s.sequenceAs(arg, ty.elem, ty.passing, ty.alignment, depth + 1);
             // A call may return a view of any sequence argument. This keeps
             // caller validity independent of which arm the callee takes.
             borrows_local = borrows_local or seq.local_storage;
@@ -12515,6 +12566,7 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer
     const writable = passing.isMutableMany();
     const terminated = passing.terminated();
     const p = &s.file.program;
+    if (PointerCast.read(p, arg)) |cast| return cast.contextual(s, arg, elem, passing, alignment, depth);
     const i = arg.toIndex() orelse return error.TypeMismatch;
     const required = if (alignment) |a| a.toByteUnits() else elem.layout().alignment;
     if (p.tag(i) == .ptr_from_int) {
@@ -12631,13 +12683,7 @@ fn sequenceAs(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.P
         if (value != .sequence or value.sequence.array) return error.TypeMismatch;
         return coerceSequence(value.sequence, elem, passing, alignment);
     };
-    if (arg.toIndex()) |i| if (p.tag(i) == .ptr_cast) {
-        const cast = p.storeOperands(i);
-        if (p.tag(cast.lhs.toIndex() orelse return error.UnsupportedExpression) != .ret_type or !passing.isSlice() or passing.terminated() or
-            !elem.same(.{ .scalar = .{ .integer = byte } })) return error.UnsupportedExpression;
-        const target = try pointer.Info.init(byte, .slice, .{ .is_const = !passing.isMutableSlice(), .alignment = alignment });
-        return (try s.pointerCast(arg, target, try s.infer(cast.rhs, depth + 1, null))).sequence;
-    };
+    if (PointerCast.read(p, arg)) |cast| return (try cast.contextual(s, arg, elem, passing, alignment, depth)).sequence;
     const value = try s.borrowSource(arg, elem, depth);
     if (value != .sequence) return error.TypeMismatch;
     const writable = passing.isWritableSequence();
@@ -12828,6 +12874,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const ptr = info.pointer_info;
             if (std.mem.eql(u8, name, "child")) return integerTypeValue(ptr.child);
             if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = ptr.size };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = ptr.terminated };
             if (std.mem.eql(u8, name, "attrs")) return .{ .pointer_attrs = ptr.attrs };
             return error.UnsupportedExpression;
         }
