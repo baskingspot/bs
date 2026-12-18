@@ -2547,15 +2547,13 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         }
         return .{ .wide_vector = .{ .len = local.wide_vector.len, .lanes = lanes } };
     }
-    if (local == .bool_lanes) {
-        const refs = try s.arena.alloc(ir.Ref, local.bool_lanes.len);
-        for (refs, local.bool_lanes) |*dest, src| dest.* = try s.captureWord(outer.values.items[src]);
-        return .{ .bool_lanes = refs };
-    }
-    if (local == .int_vector) {
-        const refs = try s.arena.alloc(ir.Ref, local.int_vector.refs.len);
-        for (refs, local.int_vector.refs) |*dest, src| dest.* = try s.captureWord(outer.values.items[src]);
-        return .{ .int_vector = .{ .lane = local.int_vector.lane, .refs = refs } };
+    if (local.hasLanes() and local != .byte_vector) {
+        const refs = try s.arena.alloc(ir.Ref, vectorLen(local));
+        for (refs, 0..) |*dest, i| {
+            const src = try outer.vectorLane(local, @intCast(i));
+            dest.* = try s.captureWord(outer.values.items[src]);
+        }
+        return .lanes(outer.vectorElement(local).scalar, refs);
     }
     if (local == .byte_vector and local.byte_vector.operand.kind == .splat) {
         var v = local.byte_vector;
@@ -12242,7 +12240,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return s.arrayCopy(local.sequence);
                 }
             } else if (s.outer) |outer| {
-                if (outer.locals.get(ptr)) |local| if (destructurable(local) or local == .comptime_integer or local == .comptime_optional) return s.loadVariable(ptr);
+                if (outer.locals.get(ptr)) |local| {
+                    if (local.hasLanes()) return (try s.findLocal(ptr)).?;
+                    if (destructurable(local) or local == .comptime_integer or local == .comptime_optional) return s.loadVariable(ptr);
+                }
                 if (outer.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
             }
             break :blk false;
@@ -27364,6 +27365,15 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             return .{ .known = equal == (op == .eq) };
         }
     }
+    if (left == .integer or right == .integer) {
+        const other = if (left == .integer) right else left;
+        if (s.knownFloat(other)) |x| {
+            const int = if (left == .integer) left.integer else right.integer;
+            const pred = if (left == .integer) op else op.reverse();
+            if (!std.math.isFinite(x)) return .{ .known = std.math.compare(0, pred, x) };
+            if (int == .value) return s.compareFloatBound(int.value, pred, x);
+        }
+    }
     if (left == .extended_pair or right == .extended_pair) return s.compareExtended(op, left, right);
     if (left == .extended_float or right == .extended_float) {
         const x = if (left == .extended_float) left.extended_float else right.extended_float;
@@ -27642,30 +27652,15 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         }
         return s.compare(op, try s.optionalOperand(payload, left), try s.optionalOperand(payload, right), ir.Width.qword.integer());
     }
-    if (left == .integer or right == .integer) {
-        const other = if (left == .integer) right else left;
-        const number: ?f128 = switch (other) {
-            .float_literal => other.float_literal,
-            .float => |ref| blk: {
-                const v = s.values.items[ref];
-                break :blk if (v.kind == .constant) ir.floatValue(v.width, v.kind.constant) else null;
-            },
-            else => null,
-        };
-        if (number) |x| {
-            const int = if (left == .integer) left.integer else right.integer;
-            const pred = if (left == .integer) op else op.reverse();
-            if (int == .value) return s.compareFloatBound(int.value, pred, x);
-            if (!std.math.isFinite(x)) return .{ .known = std.math.compare(0, pred, x) };
-        }
-    }
     if (s.floatPeer(left, right)) |width| {
         var l = try s.coerceFloat(left, width);
         var r = try s.coerceFloat(right, width);
+        const a = s.values.items[l].kind;
+        const b = s.values.items[r].kind;
+        if (a == .constant and b == .constant) return .{ .known = ir.evalFloat(width, op, a.constant, b.constant, true) != 0 };
+        if ((a == .constant and std.math.isNan(ir.floatValue(width, a.constant))) or
+            (b == .constant and std.math.isNan(ir.floatValue(width, b.constant)))) return .{ .known = op == .neq };
         if (width == .word) {
-            const a = s.values.items[l].kind;
-            const b = s.values.items[r].kind;
-            if (a == .constant and b == .constant) return .{ .known = ir.evalFloat(.word, op, a.constant, b.constant, true) != 0 };
             l = try s.coerceFloat(.{ .float = l }, .dword);
             r = try s.coerceFloat(.{ .float = r }, .dword);
         }
@@ -27712,7 +27707,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
 // before requiring an integral bound for a runtime integer comparison.
 fn compareFloatBound(s: *Sema, int: Typed, op: std.math.CompareOperator, x: f128) !Edge {
     if (s.knownInt(.{ .value = int })) |n| return .{ .known = std.math.compare(@as(f128, @floatFromInt(n)), op, x) };
-    if (!std.math.isFinite(x) or (x < 0 and int.ty.signedness() == .unsigned)) return .{ .known = std.math.compare(0, op, x) };
+    if (x < 0 and int.ty.signedness() == .unsigned) return .{ .known = std.math.compare(0, op, x) };
     if (x != @trunc(x)) {
         if (op == .eq or op == .neq) return .{ .known = op == .neq };
         return error.TypeMismatch;
@@ -32295,9 +32290,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         return err;
     };
     const result_borrow = output.borrow;
-    // The interpreter gives inline calls their own frame. A nested call
-    // can still decide whether a try returns before a compile error.
-    if (expansion != null and (forward_error or codes != null or kind != .emitted or inline_only or s.evaluation.depth == 0 or s.query_depth != 0)) {
+    // Keep inline float constructors in this frame: their constant bits can
+    // decide a branch before the interpreter runs. Expansion retains effects.
+    const float_constructor = runtime_result and slots == 0 and sig.result == .scalar and sig.result.scalar == .float;
+    if (expansion != null and (forward_error or codes != null or kind != .emitted or inline_only or float_constructor or s.evaluation.depth == 0 or s.query_depth != 0)) {
         if (s.retention.check_expanded == null) s.retention.check_expanded = result_borrow.check;
         // As for comptime, a signature alone cannot validate the caller's
         // machine code. Preserve namespace reachability without a relocation.

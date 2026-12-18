@@ -1039,6 +1039,43 @@ test "nonfinite comparisons preserve unordered results and both operand orders" 
     , "start", 42);
 }
 
+test "nonfinite facts prune branches without dropping runtime operands" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, from_bits ++
+        \\fn bump(n: *u8) f32 { n.* += 1; return 2; }
+        \\fn probe(i: i32, x: f32) u8 {
+        \\    const nan = fromBits(f32, 0xffc00001);
+        \\    const neg = fromBits(f128, 0xffff000000000000_0000000000000000);
+        \\    var count: u8 = 40;
+        \\    if (bump(&count) <= nan) comptime unreachable;
+        \\    if (!(nan != bump(&count))) comptime unreachable;
+        \\    if (neg >= i) comptime unreachable;
+        \\    if (!(i > neg)) comptime unreachable;
+        \\    if (x == fromBits(f32, 0x7f800000)) return count;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const finite = comptime probe(1, 2);
+        \\    return finite + probe(-1, fromBits(f32, 0x7f800000));
+        \\}
+    , "start", 42);
+}
+
+test "comptime float vector captures preserve distinct lanes and unordered results" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, from_bits ++
+        \\fn check(x: f32, y: f32) void { if (x == x or y != 6) unreachable; }
+        \\export fn start() u8 {
+        \\    const a: @Vector(2, f32) = .{ 0, 3 };
+        \\    const b: @Vector(2, f32) = .{ fromBits(f32, 0x7fc00001), 2 };
+        \\    comptime check(@divFloor(a, b)[0], (a * b)[1]);
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "scalar math coerces before rounding and preserves folded and runtime bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
