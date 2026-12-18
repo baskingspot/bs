@@ -262,7 +262,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                     while (tags[@backingInt(parent)] == .field_ptr) {
                         const field = zir.extraData(Inst.Field, data[@backingInt(parent)].pl_node.payload_index).data;
                         const entry = try result.getOrPut(arena, field.lhs);
-                        if (entry.found_existing) break;
+                        if (entry.found_existing and entry.value_ptr.* == .explicit) break;
                         entry.value_ptr.* = .explicit;
                         parent = field.lhs.toIndex() orelse break;
                     }

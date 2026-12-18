@@ -175,6 +175,41 @@ test "a wide child copied across word boundaries owns its snapshot" {
     , "probe", 0x8123456789abcdef);
 }
 
+test "packed parent pointers restore the enclosing bit range on the original host" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u16 {
+        \\    const P = packed struct(u16) { lo: u3, mid: packed struct { a: u5, z: u0, b: u4 }, hi: u4 };
+        \\    var p: P = .{ .lo = 5, .mid = .{ .a = 17, .z = 0, .b = 11 }, .hi = 13 };
+        \\    const f = &p.mid.z;
+        \\    var m: @TypeOf(&p.mid) = undefined;
+        \\    m = @fieldParentPtr("z", f);
+        \\    m.a = 7;
+        \\    const r: *P = @fieldParentPtr("mid", m);
+        \\    r.hi = 4;
+        \\    return @backingInt(p);
+        \\}
+    , "probe", 0x4b3d);
+
+    const prefix =
+        \\export fn probe() u8 {
+        \\    const P = packed struct { a: u4, b: u4 };
+        \\    const p: P = .{ .a = 2, .b = 11 };
+        \\    var f: @TypeOf(&p.b) = undefined;
+        \\    f = &p.b;
+    ;
+    const end = "return @intFromBool(r == &p); }";
+    try tests.checkSource(&s, prefix ++ "var r: *const P = undefined; r = @fieldParentPtr(\"b\", f);" ++ end, "probe", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const r: *const P = @fieldParentPtr(\"a\", f);" ++ end, "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const r: *P = @fieldParentPtr(\"b\", f);" ++ end, "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\const Q = packed struct { a: u4, b: u4, c: u8 };
+        \\const r: *const Q = @alignCast(@fieldParentPtr("b", f));
+        \\return r.a; }
+    , "probe"));
+}
+
 test "typed packed pointers retain the declaration of their pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
