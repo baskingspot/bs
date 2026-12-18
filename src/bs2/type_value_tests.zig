@@ -3,6 +3,8 @@ const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const ir = @import("ir");
+const memory = @import("memory");
 const Int = @import("types").Int;
 
 const Program = @import("Program.zig");
@@ -332,6 +334,54 @@ test "type name follows the defining file and invalidates a retargeted alias" {
         try tests.checkFiles(&s, &.{ root, .{ .path = "dir/lib.zig", .bytes = dep } }, "start", if (i == 2) 'B' else 'A');
         try testing.expectEqual(([_]usize{ 0, 2, 1 })[i], s.committed.?.reused);
     }
+}
+
+test "type names use the declaring method and each factory argument's own file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const same =
+        \\fn same(a: []const u8, b: []const u8) bool {
+        \\    if (a.len != b.len) return false;
+        \\    for (a, b) |x, y| if (x != y) return false;
+        \\    return true;
+        \\}
+        \\
+    ;
+    const root: Session.Source = .{ .path = "root.zig", .bytes = same ++
+        \\const model = @import("sub/model.zig");
+        \\const Alias = model.Outer;
+        \\export fn start() u8 {
+        \\    const Local = struct {};
+        \\    if (!same(@typeName(@This()), "root")) return 1;
+        \\    if (!same(@typeName(model.Wrap(Local)), "sub.model.Wrap(root.start.Local)")) return 2;
+        \\    if (!same(@typeName(model.Wrap(Alias)), "sub.model.Wrap(sub.model.Outer)")) return 3;
+        \\    return Alias.check();
+        \\}
+    };
+    const dep: Session.Source = .{ .path = "sub/model.zig", .bytes = same ++
+        \\pub fn Wrap(comptime T: type) type {
+        \\    return struct { comptime { _ = T; } };
+        \\}
+        \\pub const Outer = struct {
+        \\    const Kind = enum { a, b };
+        \\    const Self = @This();
+        \\    pub fn check() u8 {
+        \\        const Local = union { a: u8 };
+        \\        if (!same(@typeName(@This()), "sub.model.Outer")) return 4;
+        \\        if (!same(@typeName(Self), "sub.model.Outer")) return 5;
+        \\        if (!same(@typeName(Kind), "sub.model.Outer.Kind")) return 6;
+        \\        if (!same(@typeName(Local), "sub.model.Outer.check.Local")) return 7;
+        \\        return 0;
+        \\    }
+        \\};
+    };
+    try s.beginFiles(&.{ root, dep }, "start");
+    var frames: [3]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [4096]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    try testing.expectEqual(0, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 2048 }, &mem));
 }
 
 test "type name borrows immutable scalar, pointer and prototype spellings" {

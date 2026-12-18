@@ -13992,32 +13992,86 @@ fn declaredName(s: *Sema, target: names.Path, order: u32) !?[]const u8 {
     return name;
 }
 
+// Linkage symbols can include instantiation details. Recover the direct
+// declaration from the defining file instead of parsing a symbol.
+fn fileContainerName(file: *const Files.File, owner: Inst.Index) ![]const u8 {
+    const zir = &file.program.zir;
+    const name = namespace.declaringName(zir, zir.typeDecls(.main_struct_inst), owner) orelse return error.UnsupportedExpression;
+    return zir.nullTerminatedString(name);
+}
+
+fn methodOwnerName(s: *Sema) ![]const u8 {
+    const e = s.caller.enclosing.?;
+    if (s.file != s.caller.file or e.source != null or e.factory != null) return error.UnsupportedExpression;
+    return fileContainerName(s.file, e.owner);
+}
+
+fn typeNamePath(s: *Sema, ref: Inst.Ref) !?names.Path {
+    if (try s.importPath(ref)) |path| return path;
+    if (s.caller.enclosing == null) return null;
+    switch (s.file.program.tag(ref.toIndex().?)) {
+        .decl_val, .field_ptr_load => {},
+        else => return null,
+    }
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = names.readLexical(&s.file.program.zir, ref, null, &fields) catch return null;
+    if (path.start != .decl or path.fields.len == fields.len) return null;
+    if (!path.explicit_container and try s.caller.lookup(path.start.decl) != .sibling) return null;
+    const members = try s.arena.alloc([]const u8, path.fields.len + 1);
+    members[0] = path.start.decl;
+    @memcpy(members[1..], path.fields);
+    return .init(.{ .decl = try s.methodOwnerName() }, members);
+}
+
+fn lexicalTypePrefix(s: *Sema) ![]const u8 {
+    if (s.file != s.caller.file) return error.UnsupportedExpression;
+    const prefix = try s.file.typePrefix(s.arena);
+    if (s.caller.enclosing == null) return prefix;
+    return s.arena.print("{s}.{s}", .{ prefix, try s.methodOwnerName() });
+}
+
+fn localTypeName(s: *Sema, ref: Inst.Ref) ![]const u8 {
+    const p = &s.file.program;
+    const decl = s.caller.decl;
+    if (s.caller.instance.len != 0 or s.caller.file != s.file) return error.UnsupportedExpression;
+    const func = (try p.result(decl.value_body orelse return error.UnsupportedExpression)).toIndex() orelse return error.UnsupportedExpression;
+    if (!Program.generic.isRegular(p.zir, func)) return error.UnsupportedExpression;
+    const scope = switch (decl.kind) {
+        .@"test" => "test.",
+        .@"const" => "",
+        else => return error.UnsupportedExpression,
+    };
+    for (p.zir.getFnInfo(func).body) |step| {
+        if (p.tag(step) != .dbg_var_val) continue;
+        const local = p.data(step).str_op;
+        if (local.operand == ref) return s.arena.print("{s}.{s}{s}.{s}", .{ try s.lexicalTypePrefix(), scope, p.zir.nullTerminatedString(decl.name), local.getStr(p.zir) });
+    }
+    return error.UnsupportedExpression;
+}
+
+fn recordTypeName(s: *Sema, r: *const Program.Record) ![]const u8 {
+    if (r.factory != null or r.reified != null) return error.UnsupportedExpression;
+    const file = s.files.by_path.get(r.file).?;
+    if (!r.fileOwned()) {
+        if (file != s.file) return error.UnsupportedExpression;
+        return s.localTypeName(r.inst.toRef());
+    }
+    const prefix = try file.typePrefix(s.arena);
+    if (r.inst == .main_struct_inst) return prefix;
+    return s.arena.print("{s}.{s}", .{ prefix, try fileContainerName(file, r.inst) });
+}
+
 fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     if (ref.toIndex()) |i| {
         if (p.tag(i) == .block_inline) return s.prototypeName(i, depth);
-        if (try s.importPath(ref)) |path| if (try s.declaredName(path, s.next_order)) |name| {
+        if (names.isThis(&p.zir, ref)) return s.lexicalTypePrefix();
+        if (try s.typeNamePath(ref)) |path| if (try s.declaredName(path, s.next_order)) |name| {
             s.next_order += 1;
             return name;
         };
-        if (namespace.containerIndex(&p.zir, ref) != null) {
-            const decl = s.caller.decl;
-            if (s.caller.enclosing != null or s.caller.instance.len != 0 or s.caller.file != s.file) return error.UnsupportedExpression;
-            const func = (try p.result(decl.value_body orelse return error.UnsupportedExpression)).toIndex() orelse return error.UnsupportedExpression;
-            if (!Program.generic.isRegular(p.zir, func)) return error.UnsupportedExpression;
-            const scope = switch (decl.kind) {
-                .@"test" => "test.",
-                .@"const" => "",
-                else => return error.UnsupportedExpression,
-            };
-            for (p.zir.getFnInfo(func).body) |step| {
-                if (p.tag(step) != .dbg_var_val) continue;
-                const local = p.data(step).str_op;
-                if (local.operand == ref) return s.arena.print("{s}.{s}{s}.{s}", .{ try s.file.typePrefix(s.arena), scope, p.zir.nullTerminatedString(decl.name), local.getStr(p.zir) });
-            }
-            return error.UnsupportedExpression;
-        }
+        if (namespace.containerIndex(&p.zir, ref) != null) return s.localTypeName(ref);
     }
     return switch (try s.infer(ref, depth, null)) {
         .type_value => |t| s.typeSpelling(t),
@@ -14028,9 +14082,12 @@ fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
             var out: Io.Writer.Allocating = .init(s.arena);
             try out.writer.print("{s}.{s}(", .{ try file.typePrefix(s.arena), file.program.decls.keys()[factory.origin.file] });
             for (factory.args, 0..) |arg, n| {
-                if (arg != .type_arg) return error.UnsupportedExpression;
                 if (n != 0) try out.writer.writeByte(',');
-                try out.writer.writeAll(try s.typeSpelling(arg.type_arg));
+                try out.writer.writeAll(switch (arg) {
+                    .type_arg => |ty| try s.typeSpelling(ty),
+                    .record_type => |ty| try s.recordTypeName(ty.record),
+                    else => return error.UnsupportedExpression,
+                });
             }
             try out.writer.writeByte(')');
             break :blk out.written();
