@@ -250,6 +250,90 @@ test "half type and typed value specializations stay distinct across edits" {
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "repeated closed calls fit both expansion and graph budgets" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    // Each scalar demand expands two bodies, and each vector lane needs
+    // a wrapper and its callees. Either path alone used to exhaust 1024.
+    const source =
+        \\inline fn make(comptime T: type) T { return inner(T); }
+        \\inline fn inner(comptime T: type) T { return 7; }
+        \\fn score(comptime T: type, comptime v: T) u8 { return @intFromFloat(v[0]); }
+        \\export fn start() u8 {
+        \\    @setEvalBranchQuota(5000);
+        \\    inline for (0..513) |_| {
+        \\        if (make(f32) != 7) return 1;
+        \\        if (score(@Vector(1, f32), .{make(f32)}) != 7) return 2;
+        \\    }
+        \\    return 42;
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "closed calls keep imported dependencies, float bits and evaluation mode" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const value = @import("lib.zig").value;
+        \\fn score(comptime T: type, comptime v: T) u8 { return @intFromFloat(v[0]); }
+        \\export fn start() u8 {
+        \\    const a: u32 = @bitCast(value(f32));
+        \\    const b: u32 = @bitCast(value(f32));
+        \\    if (a != b or value(f16) != 3) return 99;
+        \\    const x = score(@Vector(1, f32), .{value(f32)});
+        \\    return @as(u8, @truncate(b >> 31)) + x;
+        \\}
+    };
+    const lib =
+        \\pub inline fn value(comptime T: type) T {
+        \\    if (@inComptime()) return 7;
+        \\    if (T == f16) return 3;
+        \\    return
+    ;
+    for ([_][:0]const u8{ lib ++ " -0.0; }", lib ++ " 0.0; }", lib ++ " -0.0; }" }, [_]u8{ 8, 7, 8 }) |bytes, expected| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = bytes } }, "start", expected);
+        try testing.expect(s.committed.?.units.get("start").?.evaluated);
+    }
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&.{ root, .{ .path = "lib.zig", .bytes = "inline fn value(comptime T: type) T { return 0; }" } }, "start"));
+}
+
+test "a constant float result cannot hide a runtime store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var count: u8 = 0;
+        \\inline fn bump(comptime T: type) T { count += 1; return 7; }
+        \\export fn start() u8 {
+        \\    const a = bump(f32);
+        \\    const b = bump(f32);
+        \\    return @as(u8, @intFromFloat(a + b)) + count;
+        \\}
+    , "start", 16);
+}
+
+test "closed calls still charge each expansion's branches" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "inline fn make(comptime T: type) T { inline for (0..";
+    const suffix =
+        \\) |_| {} return 7; }
+        \\export fn start() u8 {
+        \\    const a = make(f32);
+        \\    const b = make(f32);
+        \\    inline for (0..1) |_| {}
+        \\    return @intFromFloat(a + b);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "499" ++ suffix, "start", 14);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "500" ++ suffix, "start"));
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "501" ++ suffix, "start"));
+}
+
 test "inferred comptime float arguments share the caller's quota" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -775,6 +775,7 @@ pointer_layouts: std.AutoHashMapUnmanaged(*const Inst.Data, ?PointerLayout),
 arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Program.Array),
 comptime_argument: bool,
 evaluations: std.ArrayList(struct { order: u32, reached: Target }),
+closed_calls: std.AutoHashMapUnmanaged(ClosedCall, ClosedCall.Result) = .empty,
 outer: ?*Sema,
 captured_literals: std.AutoHashMapUnmanaged(ir.Ref, ir.Ref),
 error_file: ?*const Files.File,
@@ -16952,8 +16953,56 @@ fn optionalConstant(s: *Sema, opt: Comptime.OptionalInt) !Local {
     return .{ .optional = .{ .ty = payload, .ref = try s.add(.{ .width = .qword, .kind = .{ .constant = packed_bits } }) } };
 }
 
+// A single lexical frame fixes the file, its aliases and the specialization.
+// Never share entries with another expansion, interpreter frame or revision.
+const ClosedCall = struct {
+    declaration: usize,
+    argument: Inst.Ref,
+    comptime_argument: bool,
+
+    const Result = struct { bits: u64, width: ir.Width, branches: u32 };
+
+    fn key(s: *const Sema, i: Inst.Index) ?ClosedCall {
+        const p = &s.file.program;
+        if (p.tag(i) != .call or s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0) return null;
+        const call = p.zir.extraData(Inst.Call, p.data(i).pl_node.payload_index);
+        const callee = call.data.callee.toIndex() orelse return null;
+        if (p.tag(callee) != .decl_val or s.locals.contains(call.data.callee)) return null;
+        // One end offset followed by just the break carrying a builtin type.
+        // Looking only at the result would skip effects in an argument block.
+        if (call.data.flags.args_len != 1 or p.zir.extra[call.end] != 2) return null;
+        const arg = p.result(p.zir.bodySlice(call.end + 1, 1)) catch return null;
+        if (Program.floatWidth(arg) == null) return null;
+        const name = p.data(callee).str_tok.get(p.zir);
+        return .{ .declaration = p.decls.getIndex(name) orelse return null, .argument = arg, .comptime_argument = s.comptime_argument };
+    }
+};
+
 fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
-    return s.contextualCall(i, depth, .{});
+    const key = ClosedCall.key(s, i) orelse return s.contextualCall(i, depth, .{});
+    const ctx = s.evaluation;
+    const before = ctx.branches_left;
+    if (s.closed_calls.get(key)) |hit| {
+        // Let ordinary evaluation diagnose the exact branch that runs out.
+        if (before < hit.branches) return s.contextualCall(i, depth, .{});
+        ctx.branches_left -= hit.branches;
+        return .{ .float = try s.add(.{ .width = hit.width, .kind = .{ .constant = hit.bits } }) };
+    }
+    if (s.closed_calls.count() >= 32) return s.contextualCall(i, depth, .{});
+
+    const quota = ctx.quota;
+    const start = s.values.items.len;
+    const blocks = s.blocks.items.len;
+    const visits = s.evaluations.items.len;
+    const result = try s.contextualCall(i, depth, .{});
+    // The first evaluation retains its ordered dependencies and prevents
+    // replay. A constant return alone doesn't rule out a store or a call.
+    if (result != .float or result.float < start or ctx.quota != quota or
+        s.evaluations.items.len == visits or s.blocks.items.len != blocks) return result;
+    for (s.values.items[start..]) |v| if (v.kind != .constant) return result;
+    const value = s.values.items[result.float];
+    try s.closed_calls.put(s.arena, key, .{ .bits = value.kind.constant, .width = value.width, .branches = before - ctx.branches_left });
+    return result;
 }
 
 fn wideResult(s: *Sema, call: Emitted) !Local {
