@@ -1119,7 +1119,7 @@ pub const Argument = union(enum) {
 
     // Keep the declared type and mathematical value without an IR carrier.
     pub const WideInt = struct { ty: Int, number: Int.Literal };
-    pub const Field = union(enum) { literal: Int.Literal, runtime: Scalar };
+    pub const Field = union(enum) { literal: Int.Literal, runtime: Scalar, slice: pointer.Info, string_ptr: u32 };
     // A factory identifies its returned method by the outer declaration
     // and its type argument. Re-read the member from this revision's ZIR.
     pub const Callback = struct { file: []const u8, name: []const u8, factory_type: ?TypeValue = null };
@@ -1520,6 +1520,26 @@ pub fn typeInfoOperand(p: *const Program, field: Inst.Field) ?Inst.Ref {
     const info = p.data(ptr).un_tok.operand.toIndex() orelse return null;
     if (p.tag(info) != .type_info) return null;
     return p.data(info).un_node.operand;
+}
+
+/// @field(object, names[index]) wraps the subscript in a comptime block
+/// outside comptime contexts. Never skip statements in that block.
+pub fn indexedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, names: Inst.Bin } {
+    const field = p.zir.extraData(Inst.FieldNamed, p.data(i).pl_node.payload_index).data;
+    var name = field.field_name.toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(name) == .block_comptime) {
+        const block = p.zir.extraData(Inst.BlockComptime, p.data(name).pl_node.payload_index);
+        const body = p.zir.bodySlice(block.end, block.data.body_len);
+        if (body.len < 2) return error.UnsupportedExpression;
+        name = body[body.len - 2];
+        if (try p.result(body) != name.toRef()) return error.UnsupportedExpression;
+        for (body[0 .. body.len - 2]) |inst| switch (p.tag(inst)) {
+            .ref, .int, .dbg_stmt => {},
+            else => return error.UnsupportedExpression,
+        };
+    }
+    if (p.tag(name) != .elem_ptr_load) return error.UnsupportedExpression;
+    return .{ .object = field.lhs, .names = p.storeOperands(name) };
 }
 
 pub const Signature = struct {
@@ -2101,9 +2121,11 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
             errdefer site.* = .{ .parameter = index };
             try sig.specialize(p, decl, param, index, resolver);
             if (arg == .tuple) {
-                for (arg.tuple) |field| if (field == .runtime) {
-                    slots = try afterWords(slots, 1);
-                };
+                for (arg.tuple) |field| slots = try afterWords(slots, switch (field) {
+                    .literal => 0,
+                    .runtime, .string_ptr => 1,
+                    .slice => 2,
+                });
             }
             if (sig.runtime(index)) slots = try afterWords(slots, sig.parameter(index).words());
             // A changed parameter type requires coercing the original expression again.

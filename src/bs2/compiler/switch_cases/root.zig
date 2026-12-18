@@ -119,7 +119,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             } else {
                 if (members.values()[index] != key) continue;
                 if (info.has_tag_capture) return error.UnsupportedExpression;
-                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer) or
+                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer and key != .@"struct") or
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
             selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .captures_payload = info.capture == .by_val };

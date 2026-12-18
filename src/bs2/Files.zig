@@ -173,6 +173,8 @@ pub const Decl = struct {
                 for (fields) |field| switch (field) {
                     .literal => |n| try name.writer.print("l{d}", .{n}),
                     .runtime => |ty| try writeScalar(&name.writer, ty),
+                    .slice => |slice| try writeType(&name.writer, .{ .pointer = slice }),
+                    .string_ptr => |len| try name.writer.print("s{d}", .{len}),
                 };
                 try name.writer.writeByte(')');
             },

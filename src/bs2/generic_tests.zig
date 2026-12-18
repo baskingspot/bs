@@ -1309,6 +1309,61 @@ test "private tuples forward runtime slots and specialize by shape, type and lit
     });
 }
 
+test "private tuples forward byte slices and reuse code across length edits" {
+    const body =
+        \\fn pick(xs: anytype, i: usize) usize { return xs[0] + xs[1].len + xs[1][i] + xs[2]; }
+        \\fn pass(xs: anytype) usize { return pick(xs, 1); }
+        \\fn run(s: []const u8) usize { return pass(.{ @as(usize, 2), s, 7 }); }
+        \\export fn start() usize { return run(
+    ;
+    const a = body ++ "\"cat\"); }";
+    const b = body ++ "\"horse\"); }";
+    try checkRevisions(&.{
+        .{ a, 109, 4, 0 },
+        .{ b, 125, 4, 3 },
+        .{ b, 125, 4, 4 },
+    });
+}
+
+test "inline tuple forwarding keeps mutable and const slice instances distinct" {
+    try checkRevisions(&.{.{
+        \\fn head(s: []const u8) usize { return s[0] + s.len; }
+        \\fn forward(xs: anytype) usize { return head(xs[0]); }
+        \\inline fn bridge(xs: anytype) usize { return forward(xs); }
+        \\fn mix(s: []u8, t: []const u8) usize { return bridge(.{s}) + bridge(.{t}); }
+        \\export fn start() usize { var a = [_]u8{9, 23}; return mix(&a, "ok"); }
+        ,
+        124,
+        5,
+        0,
+    }});
+}
+
+test "tuple slices count both words and preserve caller borrows through forwarding" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\fn read(n: usize, xs: anytype) usize { return n + xs[7].len + xs[7][0]; }
+        \\fn run(a: []const u8, b: []const u8) usize { return read(4, .{ a, a, a, a, a, a, true,
+    ;
+    const suffix = " }); } export fn start() usize { return run(\"xx\", \"cat\"); }";
+    try tests.checkSource(&s, prefix ++ "b" ++ suffix, "start", 106);
+    try tests.checkSource(&s, prefix ++ "b }); } export fn start() usize { return run(\"xx\", \"\"); }", "start", error.OutOfBounds);
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "b, true" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "true, b" ++ suffix, "start"));
+
+    const get =
+        \\fn read(xs: anytype) []const u8 { return xs[0]; }
+        \\inline fn pass(xs: anytype) []const u8 { return read(xs); }
+        \\fn get() []const u8 { const a = [_]u8{9}; const xs: []const u8 = &a; return
+    ;
+    inline for (.{ "read", "pass" }) |callee| {
+        try testing.expectError(error.UnsupportedBody, s.begin(get ++ " " ++ callee ++ "(.{xs}); } export fn start() usize { return get().len; }", "start"));
+    }
+}
+
 test "comptime forwarding binds tuple words after all parameters" {
     try checkRevisions(&.{.{
         \\fn pick(xs: anytype, n: u8) u8 {
@@ -1360,6 +1415,105 @@ test "private tuple slots include adjacent parameters and evaluate unused fields
     try testing.expectError(error.UnsupportedSignature, session.compile(prefix ++ "x, x" ++ suffix, "start"));
 }
 
+test "tuple reflection keeps two independent arities across edits" {
+    const body =
+        \\fn count(args: anytype, other: anytype) usize {
+        \\    const ArgsType = @TypeOf(args);
+        \\    const info = @typeInfo(ArgsType);
+        \\    if (info != .@"struct") @compileError("expected struct");
+        \\    const field_names = info.@"struct".field_names;
+        \\    if (!info.@"struct".is_tuple) return 99;
+        \\    return field_names.len * 10 + @typeInfo(@TypeOf(other)).@"struct".field_names.len;
+        \\}
+        \\export fn start() usize { return count(
+    ;
+    const pair = body ++ ".{ @as(i16, 7), true }, .{ 4 }); }";
+    try checkRevisions(&.{
+        .{ body ++ ".{}, .{ 4 }); }", 1, 2, 0 },
+        .{ pair, 21, 2, 0 },
+        .{ pair, 21, 2, 2 },
+        .{ body ++ ".{ @as(i16, 7), true }, .{ 4, 5, 6 }); }", 23, 2, 0 },
+    });
+}
+
+test "tuple field names are decimal and select the corresponding runtime argument" {
+    const body =
+        \\fn pick(args: anytype) u8 {
+        \\    const names = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        \\    if (@field(args, names[0])) return 99;
+        \\    return @field(args, names[1]);
+        \\}
+        \\fn digit(args: anytype) u8 {
+        \\    const names = switch (@typeInfo(@TypeOf(args))) {
+        \\        .@"struct" => |info| info.field_names,
+        \\        else => @compileError("expected struct"),
+        \\    };
+        \\    const name = names[10];
+        \\    if (name.len != 2 or name[0] != '1') return 99;
+        \\    return name[1];
+        \\}
+        \\export fn start() u8 {
+        \\    return digit(.{0,1,2,3,4,5,6,7,8,9,10}) + pick(.{false, @as(u8, 17)});
+        \\}
+    ;
+    try checkRevisions(&.{.{ body, 65, 3, 0 }});
+}
+
+test "reflected tuple fields forward runtime words across string edits" {
+    const body =
+        \\fn pick(args: anytype, comptime i: usize, comptime j: usize) usize {
+        \\    const names = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        \\    const n = @field(args, names[i]);
+        \\    if (@field(args, names[j]).len == 0) return n;
+        \\    return n + @field(args, names[j])[0] + @field(args, names[j]).len;
+        \\}
+        \\fn pass(xs: anytype) usize { return pick(xs, 1, 0); }
+        \\fn run(n: usize, s: []const u8) usize { return pass(.{ s, n }); }
+        \\export fn start() usize { return run(
+    ;
+    const empty = body ++ "13, \"\"); }";
+    try checkRevisions(&.{
+        .{ body ++ "7, \"cat\"); }", 109, 4, 0 },
+        .{ empty, 13, 4, 3 },
+        .{ empty, 13, 4, 4 },
+    });
+}
+
+test "reflected string pointers specialize by extent and forward their address" {
+    const body =
+        \\fn pick(args: anytype, bias: usize) usize {
+        \\    const names = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        \\    const text = @field(args, names[0]);
+        \\    return text.len + text[0] + @field(args, names[1]) + bias;
+        \\}
+        \\fn pass(xs: anytype) usize { return pick(xs, 2); }
+        \\export fn start() usize { return pass(.{
+    ;
+    try checkRevisions(&.{
+        .{ body ++ "\"ab\", @as(usize, 5) }); }", 106, 3, 0 },
+        .{ body ++ "\"xy\", @as(usize, 7) }); }", 131, 3, 2 },
+        .{ body ++ "\"xyz\", @as(usize, 7) }); }", 132, 3, 0 },
+    });
+}
+
+test "reflected tuple slices alias the same bytes" {
+    try checkRevisions(&.{.{
+        \\fn edit(args: anytype) usize {
+        \\    const names = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        \\    const dst = @field(args, names[0]);
+        \\    const src = @field(args, names[1]);
+        \\    dst[1] = @field(args, names[2]);
+        \\    return src[1] + src.len;
+        \\}
+        \\fn run(a: []u8, b: []const u8, n: u8) usize { return edit(.{ a, b, n }); }
+        \\export fn start() usize { var a = [_]u8{ 7, 9 }; return run(&a, &a, 31); }
+        ,
+        33,
+        3,
+        0,
+    }});
+}
+
 test "tuple reads require static in-range indices" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -1370,7 +1524,25 @@ test "tuple reads require static in-range indices" {
     const call = "fn index() usize { return 1; } export fn start() u8 { return pick(.{ 7, 9 }, index()); }";
     try testing.expectError(error.RuntimeArgument, session.compile("inline " ++ body ++ call, "start"));
     try testing.expectError(error.RuntimeArgument, session.compile(body ++ call, "start"));
+    try testing.expectError(error.RuntimeArgument, session.compile(
+        \\fn pick(xs: anytype, i: usize) u8 {
+        \\    const names = @typeInfo(@TypeOf(xs)).@"struct".field_names;
+        \\    return @field(xs, names[i]);
+        \\}
+    ++ call, "start"));
     try testing.expectError(error.IndexOutOfBounds, session.compile("inline " ++ body ++ "export fn start() u8 { return pick(.{ 7, 9 }, 2); }", "start"));
+    const named =
+        \\fn pick(xs: anytype, other: anytype) u8 {
+        \\    const names = @typeInfo(@TypeOf(other)).@"struct".field_names;
+        \\    return @field(xs, names[1]);
+        \\}
+    ;
+    try testing.expectError(error.IndexOutOfBounds, session.compile(named ++ "export fn start() u8 { return pick(.{7}, .{8,9}); }", "start"));
+    try testing.expectError(error.IndexOutOfBounds, session.compile(named ++ "export fn start() u8 { return pick(.{7,8}, .{9}); }", "start"));
+    try testing.expectError(error.UnsupportedExpression, session.compile(
+        \\fn same(x: anytype, y: anytype) bool { return @TypeOf(x) == @TypeOf(y); }
+        \\export fn start() u8 { return @intFromBool(same(.{true}, .{7})); }
+    , "start"));
 }
 
 test "inline calls rejoin the caller and follow body and convention edits" {

@@ -231,6 +231,11 @@ const Local = union(enum) {
     captured_error: struct { names: *const ErrorNames, ref: ir.Ref },
     enum_value: EnumValue,
     type_info: std.lang.TypeId,
+    // Arity suffices for reflection, never for type identity. Keep it
+    // separate from TypeValue and from the tuple's executable operands.
+    tuple_type: usize,
+    tuple_info: usize,
+    tuple_names: usize,
     numeric_info: NumericInfo,
     vector_info: Program.Vector,
     byte_vector: struct { mask_width: ir.Width, lane: Int = byte, operand: ir.ByteVector },
@@ -1083,6 +1088,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     };
     const outer = s.outer orelse return null;
     const local = try outer.findLocal(ref) orelse return null;
+    if (local == .tuple_type or local == .tuple_info or local == .tuple_names) return local;
     if (local == .void_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
     if (local == .pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
@@ -1696,6 +1702,19 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             for (fields, tuples[index]) |field, *element| element.* = switch (field) {
                 .literal => |n| .{ .integer = .{ .literal = n } },
                 .runtime => |ty| .typed(ty, try s.parameter(ty.storage())),
+                .string_ptr => .{ .sequence = .{
+                    .elem = .{ .scalar = .{ .integer = byte } },
+                    .ptr = try s.parameter(.qword),
+                    .len = undefined,
+                    .array = false,
+                    .array_ptr = true,
+                    .sentinel = .zero,
+                } },
+                .slice => |slice| .{ .sequence = .sliceValue(.{
+                    .elem = .{ .scalar = .{ .integer = slice.child } },
+                    .passing = slice.passing(),
+                    .alignment = slice.attrs.alignment,
+                }, param.toRef(), try s.parameter(.qword), try s.parameter(.qword)) },
             };
             continue;
         }
@@ -1750,6 +1769,11 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         }
     }
     for (info.params, 0..) |param, index| {
+        if (s.caller.instance.len != 0 and s.caller.instance[index] == .tuple) {
+            for (s.caller.instance[index].tuple, tuples[index]) |field, *element| {
+                if (field == .string_ptr) element.sequence.len = try s.coerce(.{ .literal = field.string_ptr }, usize_type);
+            }
+        }
         if (info.signature.runtime(index) and info.signature.passing[index].isArray()) {
             s.locals.getPtr(param.toRef()).?.sequence.len = try s.coerce(.{ .literal = info.signature.parameter(index).array_len }, usize_type);
         }
@@ -4040,6 +4064,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return s.rootLocal(i);
         },
         .field_ptr_load => return s.fieldLocal(i, depth),
+        .field_ptr_named_load => return s.tupleField(i, depth),
         .call, .field_call, .builtin_call => {
             if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
             return s.lowerCall(i, depth);
@@ -4411,11 +4436,18 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             break :blk local;
         },
         .array_init_anon, .as_node, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
+        .field_ptr_named, .field_ptr_named_load => try s.tupleField(inst, depth),
         .field_ptr, .field_ptr_load => blk: {
             if (depth >= 64) return error.ExpressionTooDeep;
             const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
             if (try s.localMemberValue(inst, field)) |value| break :blk value;
             if (p.tag(inst) == .field_ptr_load) break :blk try s.importedString(base);
+            if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "field_names")) {
+                if (try s.infoOwner(field.lhs)) |info| {
+                    if (info != .tuple_info) return error.TypeMismatch;
+                    break :blk .{ .tuple_names = info.tuple_info };
+                }
+            }
             if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "attrs")) {
                 if (try s.infoOwner(field.lhs)) |info| {
                     if (info != .pointer_info) return error.TypeMismatch;
@@ -5512,6 +5544,23 @@ fn stringAt(s: *Sema, table: ir.Ref, index: ir.Ref, nullable: bool) !Local {
     return if (nullable) .{ .optional_string = ptr } else .terminatedString(ptr);
 }
 
+fn tupleField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const field = try s.file.program.indexedField(i);
+    const obj = try s.localAt(field.object, depth + 1) orelse return error.UnsupportedExpression;
+    const list = try s.localAt(field.names.lhs, depth + 1) orelse return error.UnsupportedExpression;
+    if (obj != .tuple or list != .tuple_names) return error.UnsupportedExpression;
+    // The names may come from a different tuple. Check both bounds.
+    const index = try s.tupleIndex(field.names.rhs, depth, @min(obj.tuple.len, list.tuple_names));
+    return obj.tuple[index];
+}
+
+fn tupleIndex(s: *Sema, ref: Inst.Ref, depth: u32, len: usize) !usize {
+    const index = s.knownInt(try s.expression(ref, depth + 1, usize_type)) orelse return error.RuntimeArgument;
+    if (index < 0 or index >= len) return error.IndexOutOfBounds;
+    return @intCast(index);
+}
+
 fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const op = subscript.read(&s.file.program.zir, i) orelse return error.UnsupportedExpression;
@@ -5530,9 +5579,13 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         } };
     }
     if (base == .tuple and (op == .elem_ptr_load or op == .elem_ptr_node)) {
-        const index = s.knownInt(try s.expression(start_ref, depth + 1, usize_type)) orelse return error.RuntimeArgument;
-        if (index < 0 or index >= base.tuple.len) return error.IndexOutOfBounds;
-        return base.tuple[@intCast(index)];
+        return base.tuple[try s.tupleIndex(start_ref, depth, base.tuple.len)];
+    }
+    if (base == .tuple_names and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+        const index = try s.tupleIndex(start_ref, depth, base.tuple_names);
+        var name = try s.inlineString(.{ .literal = try s.symbols.print("{d}", .{index}) });
+        name.sequence.array_ptr = false;
+        return name;
     }
     if (base == .process and base.process.field == .vector and op == .slice_start) {
         var view = base.process;
@@ -7927,7 +7980,7 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
-        .reduce, .@"try", .call, .field_call, .builtin_call, .elem_ptr_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => {
+        .reduce, .@"try", .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => {
             const local = try s.infer(condition, depth, null);
             if (local == .boolean) return local.boolean;
             s.rejected = .{ .ref = condition, .value = local };
@@ -8111,7 +8164,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             return s.compare(.neq, local.boolean, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
-        .@"try", .reduce, .call, .field_call, .builtin_call, .elem_ptr_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
+        .@"try", .reduce, .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             // AstGen wraps arms of a generic boolean return in @as(ret_type, ...).
@@ -8234,6 +8287,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             };
             return .{ .known = (opt.optional_literal == other) == (op == .eq) };
         }
+        if (left == .tuple_type or right == .tuple_type) return error.UnsupportedExpression;
         if (left == .type_value and right == .type_value) return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
         if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
@@ -8573,6 +8627,10 @@ fn typeQuery(s: *Sema, i: Inst.Index) anyerror!Local {
     var optional_peer = false;
     for (args, 0..) |arg, index| {
         const local = try s.infer(arg, 0, null);
+        if (args.len == 1 and local == .tuple) {
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .tuple_type = local.tuple.len };
+        }
         if (local == .bool_vector and args.len == 1) {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             const len = @backingInt(s.values.items[local.bool_vector].width);
@@ -8878,6 +8936,11 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
     const elements = try s.arena.alloc(Local, operands.len);
     for (operands, elements) |operand, *element| {
         element.* = try s.infer(operand, depth + 1, null);
+        if (element.* == .sequence) {
+            const seq = element.sequence;
+            if (seq.array_ptr and seq.sentinel == .zero and seq.writer == .none and seq.alignment == null and seq.elem.same(.{ .scalar = .{ .integer = byte } })) continue;
+            if ((try seq.sliceInfo()).child == byte) continue;
+        }
         if (element.* != .integer and element.* != .boolean) return error.UnsupportedExpression;
     }
     return .{ .tuple = elements };
@@ -9455,6 +9518,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (value == .tuple) {
                     tuples[index] = value.tuple;
+                    for (value.tuple) |element| {
+                        if (element == .sequence and element.sequence.local_storage) borrows_local = true;
+                    }
                     if (expansion != null) {
                         inline_only = true;
                         break :blk .inline_tuple;
@@ -9463,6 +9529,21 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     for (value.tuple, shape) |element, *field| {
                         if (element == .integer and element.integer == .literal) {
                             field.* = .{ .literal = element.integer.literal };
+                            continue;
+                        }
+                        if (element == .sequence) {
+                            const seq = element.sequence;
+                            if (seq.array_ptr) {
+                                const next = try Program.afterWords(slots, 1);
+                                field.* = .{ .string_ptr = try seq.fixedLen(s) };
+                                inputs[slots] = seq.ptr;
+                                slots = next;
+                                continue;
+                            }
+                            const next = try Program.afterWords(slots, 2);
+                            field.* = .{ .slice = try seq.sliceInfo() };
+                            inputs[slots..][0..2].* = .{ seq.ptr, seq.len };
+                            slots = next;
                             continue;
                         }
                         const next = try Program.afterWords(slots, 1);
@@ -10151,6 +10232,10 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
     const name = p.zir.nullTerminatedString(field.field_name_start);
     const vector = std.mem.eql(u8, name, "vector");
     const ptr = std.mem.eql(u8, name, "pointer");
+    if (std.mem.eql(u8, name, "struct")) {
+        const ty = try s.typeBinding(p.typeInfoOperand(field) orelse return null);
+        return if (ty == .tuple_type) .{ .tuple_info = ty.tuple_type } else error.TypeMismatch;
+    }
     if (!ptr and !vector and !std.mem.eql(u8, name, "float") and !std.mem.eql(u8, name, "int")) return null;
     const operand = p.typeInfoOperand(field) orelse return null;
     const ty = try s.boundType(operand);
@@ -10166,7 +10251,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ptr) == .field_ptr) return s.typeInfoField(p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data);
     if (p.tag(ptr) != .ref) return null;
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
-    return if (value == .numeric_info or value == .vector_info or value == .pointer_info) value else null;
+    return if (value == .numeric_info or value == .vector_info or value == .pointer_info or value == .tuple_info) value else null;
 }
 
 // Startup passes the table in two words. Only a method call needs its
@@ -10235,6 +10320,11 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (std.mem.eql(u8, name, "cpu") and try s.targetCpu(i.toRef(), .value)) return .target_cpu;
     if (try s.typeInfoField(field)) |info| return info;
     if (try s.infoOwner(field.lhs)) |info| {
+        if (info == .tuple_info) {
+            if (std.mem.eql(u8, name, "is_tuple")) return .{ .boolean = try s.add(try s.constant(1, byte)) };
+            if (std.mem.eql(u8, name, "field_names")) return .{ .tuple_names = info.tuple_info };
+            return error.UnsupportedExpression;
+        }
         if (info == .pointer_info) {
             const ptr = info.pointer_info;
             if (std.mem.eql(u8, name, "child")) return integerTypeValue(ptr.child);
@@ -10262,7 +10352,10 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return error.UnsupportedExpression;
     }
     if (obj == .process) return processField(obj, name);
-    if (obj == .tuple and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.tuple.len, usize_type)));
+    if ((obj == .tuple or obj == .tuple_names) and std.mem.eql(u8, name, "len")) {
+        const len = if (obj == .tuple) obj.tuple.len else obj.tuple_names;
+        return .typed(.{ .integer = usize_type }, try s.add(try s.constant(len, usize_type)));
+    }
     if (obj == .enum_type) return s.enumValue(i, obj.enum_type, .{ .enum_literal = name });
     if (obj == .sequence) {
         const seq = obj.sequence;
@@ -10479,7 +10572,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     const d = p.data(i);
     switch (p.tag(i)) {
         .compile_error => return s.compileError(i),
-        .reduce, .@"try", .optional_payload_safe, .optional_payload_unsafe => {
+        .reduce, .@"try", .optional_payload_safe, .optional_payload_unsafe, .field_ptr_named_load => {
             const value = try s.infer(ref, depth, null);
             return if (value == .integer) value.integer else error.TypeMismatch;
         },
@@ -10910,11 +11003,10 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         const n: usize = @intFromBool(selected.body.len != 0 and p.tag(selected.body[0]) == .ref);
         if (selected.body.len > n and p.tag(selected.body[n]) == .dbg_var_val and
             p.data(selected.body[n]).str_op.operand == capture.toRef()) selected.body = selected.body[n + 1 ..];
-        const value = ty.type_value;
-        try s.locals.put(s.arena, capture.toRef(), switch (value) {
+        try s.locals.put(s.arena, capture.toRef(), if (ty == .tuple_type) .{ .tuple_info = ty.tuple_type } else switch (ty.type_value) {
             .vector => |v| .{ .vector_info = v },
             .pointer => |ptr| .{ .pointer_info = ptr },
-            else => .{ .numeric_info = try NumericInfo.init(value) },
+            else => .{ .numeric_info = try NumericInfo.init(ty.type_value) },
         });
     }
     return selected;
@@ -10922,6 +11014,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
 
 fn typeId(local: Local) !std.lang.TypeId {
     const ty = switch (local) {
+        .tuple_type => return .@"struct",
         .union_type => return .@"union",
         .type_value => |value| value,
         else => return error.TypeMismatch,
