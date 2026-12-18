@@ -21,10 +21,15 @@ pub const Type = union(enum) {
     slice: Slice,
     array: Array,
     reify_int: struct { params: []const Inst.Index, inst: Inst.Index },
-    pointer: struct { child: union(enum) { parameter: usize, named: Inst.Index, ref: Inst.Ref }, writable: bool, many_sentinel: ?usize = null },
+    pointer: struct {
+        child: union(enum) { parameter: usize, type_of: usize, named: Inst.Index, capture: u16, ref: Inst.Ref },
+        writable: bool,
+        many_sentinel: ?usize = null,
+    },
     type_of: usize,
     type_call: Call,
     prototype: Prototype,
+    callback: struct { ptr: Inst.Index, outer: []const Inst.Index },
     peers: Peers,
 };
 
@@ -519,6 +524,14 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             if (body.len != 1) {
                 if (body.len != 2 or ptr.size != .one or elem != body[0].toRef()) return error.UnsupportedSignature;
                 const child = zir.instructions.get(@backingInt(body[0]));
+                if (child.tag == .block_inline and !ptr.flags.is_mutable)
+                    return .{ .callback = .{ .ptr = last, .outer = params } };
+                if (child.tag == .typeof_builtin) {
+                    const ty = try typeExpr(zir, body[0..1], elem, params);
+                    return .{ .pointer = .{ .child = .{ .type_of = ty.type_of }, .writable = ptr.flags.is_mutable } };
+                }
+                if (captureSlot(zir, body[0])) |slot|
+                    return .{ .pointer = .{ .child = .{ .capture = slot }, .writable = ptr.flags.is_mutable } };
                 if (child.tag != .decl_val and !(child.tag == .extended and child.data.extended.opcode == .this)) return error.UnsupportedSignature;
                 return .{ .pointer = .{ .child = .{ .named = body[0] }, .writable = ptr.flags.is_mutable } };
             }

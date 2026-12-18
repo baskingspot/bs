@@ -2424,6 +2424,74 @@ test "returned method must match both prototypes without discarding factory work
     try testing.expectError(error.UnsupportedBody, s.begin(factory ++ "guard(); return struct { fn f(x: T) bool { return x != 0; } }.f; } fn guard() void { @compileError(\"stop\"); }", "start"));
 }
 
+test "callback pointer parameters use the enclosing value type and preserve const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn use(x: anytype, comptime _: fn (*@TypeOf(x)) void) u8 { return x; }
+        \\export fn start() u8 { return use(@as(u8, 41), fill); }
+    ;
+    try tests.checkSource(&s, source ++ "fn fill(_: *const u8) void {}", "start", 41);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "fn fill(_: *i8) void {}", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn use(x: anytype, comptime _: fn (*const @TypeOf(x)) void) u8 { return x; }
+        \\fn fill(_: *u8) void {}
+        \\export fn start() u8 { return use(@as(u8, 41), fill); }
+    , "start"));
+}
+
+test "runtime callback parameter and return types specialize independently at one declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn apply(comptime T: type, f: *const fn (T) T, x: T) T { return f(x); }
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\export fn start() u8 {
+        \\    if (apply(u16, wide, 512) != 515) return 1;
+        \\    return apply(u8, inc, 41);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn wide(x: u16) u16 { return x + 3; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "fn wide(x: u8) u16 { return x; }", "start"));
+}
+
+test "generic indirect calls propagate open error status without inventing names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn check(x: u16) anyerror!void { if (x != 512) return error.Bad; }
+        \\fn apply(comptime T: type, f: *const fn (T) anyerror!void, x: T) anyerror!void {
+    ;
+    const suffix =
+        \\}
+        \\export fn start() u8 {
+        \\    apply(u16, check, 512) catch return 1;
+        \\    apply(u16, check, 513) catch return 42;
+        \\    return 2;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "try f(x);" ++ suffix, "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.compile(prefix ++ "f(x) catch |err| return err;" ++ suffix, "start"));
+}
+
+test "void parameters leave captured record pointers in the first runtime slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const R = struct { x: u8 };
+        \\    const N = struct {
+        \\        fn read(v: void, r: *R, comptime T: type) T {
+        \\            _ = @as(void, v);
+        \\            return r.x;
+        \\        }
+        \\    };
+        \\    var r: R = .{ .x = 43 };
+        \\    return N.read({}, &r, u8);
+        \\}
+    , "start", 43);
+}
+
 test "callback parameter and result types are checked even when unused" {
     const body =
         \\fn apply(comptime _: fn (void, u8) bool) u8 { return 42; }

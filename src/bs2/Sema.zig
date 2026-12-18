@@ -6644,6 +6644,15 @@ const NamedParams = struct {
         return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
     }
 
+    pub fn capturedRecord(params: *NamedParams, slot: u16) !?*const Program.Record {
+        const scope = params.enclosing orelse return null;
+        if (scope.factory != null) return null;
+        const p = &params.file.program;
+        const capture = namespace.captures(&p.zir, scope.owner)[slot].unwrap();
+        if (capture != .instruction) return null;
+        return p.recordType(namespace.structIndex(&p.zir, capture.instruction.toRef()) orelse return null);
+    }
+
     pub fn selfType(params: *NamedParams, operand: Inst.Ref, first: bool) !?*const Program.Record {
         const owner: Inst.Index = if (params.enclosing) |scope| scope.owner else .main_struct_inst;
         const p = &params.file.program;
@@ -9039,6 +9048,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            if (cast.dest_type == .void_type) {
+                if (try s.infer(cast.operand, depth + 1, null) != .void_value) return error.TypeMismatch;
+                return .void_value;
+            }
             // resolveScalar coerces the selected result to the declaration type.
             if (try s.unionTarget(cast.dest_type)) |ty| return s.convertUnion(ty, cast.operand, depth + 1, .implicit);
             if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .declaration)
@@ -20731,6 +20744,8 @@ const CallArguments = struct {
 fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *CallOperands, depth: u32, ctx: CallContext) !CallResult {
     const params = try s.callbackParams(callee.signature);
     const sig = params.signature;
+    // An open set carries success/failure but no name table to remap.
+    if (sig.result == .error_void and sig.result.error_void == null and (ctx.names != null or ctx.dest != null)) return error.UnsupportedSignature;
     try args.prepare(s, call, sig.count, 0, depth);
     var frame: CallArguments = .{};
     for (0..sig.count) |index| {

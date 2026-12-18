@@ -24,15 +24,17 @@ pub fn decode(zir: Zir, body: []const Inst.Index, buf: []Parameter) !?Callback {
     const end = body[body.len - 1];
     if (tags[@backingInt(end)] != .break_inline) return error.UnsupportedSignature;
     const index = data[@backingInt(end)].@"break".operand.toIndex() orelse return null;
-    const proto = try decodePointer(zir, index, buf) orelse return null;
+    const proto = try decodePointer(zir, index, buf, &.{}) orelse return null;
     const ptr = data[@backingInt(index)].ptr_type;
     const elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
     if (body.len != 3 or body[0].toRef() != elem or body[1] != index) return error.UnsupportedSignature;
     return proto;
 }
 
-/// Local annotations have a type operand in the surrounding function body.
-pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter) !?Callback {
+pub const Binding = struct { param: Inst.Index, ty: Inst.Ref };
+
+/// Only direct references to preceding type parameters can be substituted.
+pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter, outer: []const Binding) !?Callback {
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
     if (tags[@backingInt(index)] != .ptr_type) return null;
@@ -59,7 +61,7 @@ pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter) !?Callback {
     const info = zir.getFnInfo(func);
     const n = info.total_params_len;
     if (info.param_body_inst != block or info.body.len != 0 or inner[inner.len - 2] != func) return error.UnsupportedSignature;
-    try checkType(zir, inner[n .. inner.len - 2], info.ret_ty_ref);
+    const result = try checkType(zir, inner[n .. inner.len - 2], info.ret_ty_ref, outer);
     if (n > buf.len) return error.NoSpaceLeft;
     for (inner[0..n], buf[0..n]) |param, *out| {
         if (tags[@backingInt(param)] != .param) return error.UnsupportedSignature;
@@ -70,22 +72,23 @@ pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter) !?Callback {
         if (try generic.fixedArray(zir, body, ref, &.{})) |array| {
             out.* = .{ .array = array };
         } else {
-            try checkType(zir, body, ref);
-            out.* = .{ .ref = ref };
+            out.* = .{ .ref = try checkType(zir, body, ref, outer) };
         }
     }
-    return .{ .params = buf[0..n], .result = info.ret_ty_ref, .noalias_bits = generic.noaliasBits(zir, func, info) };
+    return .{ .params = buf[0..n], .result = result, .noalias_bits = generic.noaliasBits(zir, func, info) };
 }
 
 // Do not drop comptime work when handing just the final operand to Program.
-fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) !void {
+fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, outer: []const Binding) !Inst.Ref {
     if (body.len == 0) {
-        if (ref.toIndex() != null) return error.UnsupportedSignature;
-        return;
+        const index = ref.toIndex() orelse return ref;
+        for (outer) |binding| if (binding.param == index) return binding.ty;
+        return error.UnsupportedSignature;
     }
     if (body[body.len - 1].toRef() != ref) return error.UnsupportedSignature;
     for (body) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .import, .ref, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .ptr_type, .int_type, .optional_type, .error_union_type, .error_set_decl => {},
         else => return error.UnsupportedSignature,
     };
+    return ref;
 }
