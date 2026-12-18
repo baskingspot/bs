@@ -194,6 +194,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
     const data = zir.instructions.items(.data);
     for (tags, 0..) |tag, i| {
         const refs: []const Inst.Ref = switch (tag) {
+            .field_call => &.{zir.extraData(Inst.FieldCall, data[i].pl_node.payload_index).data.obj_ptr},
             .atomic_load => &.{zir.extraData(Inst.AtomicLoad, data[i].pl_node.payload_index).data.ptr},
             .atomic_store => &.{zir.extraData(Inst.AtomicStore, data[i].pl_node.payload_index).data.ptr},
             .atomic_rmw => &.{zir.extraData(Inst.AtomicRmw, data[i].pl_node.payload_index).data.ptr},

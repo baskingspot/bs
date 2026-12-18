@@ -480,6 +480,67 @@ test "optional enum returns reject another declaration with the same tags" {
     try testing.expectError(error.TypeMismatch, s.begin(fallible ++ "fn forward() !?B { return pick(); }", "start"));
 }
 
+test "nested enum methods borrow the caller's tag at runtime and comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Mode = enum(u16) {
+        \\            cold = 11, hot = 513,
+        \\            fn heat(self: *Mode) void { self.* = Mode.hot; }
+        \\            fn reset(self: *Mode, T: anytype) bool {
+        \\                if (self.* != .hot or T != bool) return false;
+        \\                self.* = .cold;
+        \\                return true;
+        \\            }
+        \\            fn hotNow(self: *const @This()) bool { return self.* == .hot; }
+        \\        };
+        \\        fn run() u8 {
+        \\            var m = Mode.cold;
+        \\            const snapshot = m;
+        \\            m.heat();
+        \\            if (!m.hotNow() or snapshot != .cold) return 1;
+        \\            if (m.reset(u8) or !m.reset(bool)) return 2;
+        \\            if (m != .cold) return 3;
+        \\            return 42;
+        \\        }
+        \\    };
+        \\    if (comptime S.run() != 42) return 4;
+        \\    return S.run();
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, "const unrelated = 1;" ++ source, "start", 42);
+}
+
+test "nested enum borrows require the declared type and writable storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Mode = enum { cold, hot,
+        \\            fn heat(self: *
+    ;
+    const middle =
+        \\Mode) void { self.* = .hot; }
+        \\        };
+        \\        fn run() u8 {
+    ;
+    const suffix =
+        \\            return 42;
+        \\        }
+        \\    };
+        \\    return S.run();
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ middle ++ "const m = Mode.cold; m.heat();" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const " ++ middle ++ "var m = Mode.cold; m.heat();" ++ suffix, "start"));
+    const other = "const Other = enum { cold, hot }; var m = Other.cold; Mode.heat(&m);";
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ middle ++ other ++ suffix, "start"));
+}
+
 test "enum method @This() follows the declaring enum across same-width tag edits" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -2746,6 +2746,7 @@ pub const Enclosing = struct {
     source: ?[]const u8,
     prefix: []const u8,
     owner: Inst.Index,
+    parent: ?Inst.Index = null,
     factory: ?*Factory,
     factory_file: ?*const Files.File = null,
 
@@ -4323,6 +4324,7 @@ pub const Signature = struct {
             const ptr = param.ty.pointer;
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             sig.passing[index] = if (ptr.writable) .writable else .read_only;
+            if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumPointer(index, ptr.child)) |elem| return sig.setElement(index, elem);
             if (ptr.child == .capture) {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 sig.aggregate_info[index] = .{ .record = try resolver.capturedRecord(ptr.child.capture) orelse return error.UnsupportedSignature };
@@ -5616,6 +5618,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (floatWidth(ref)) |width| break :blk .{ .scalar = .{ .float = width } };
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
+            if (try resolver.enumPointer(index, if (generic.captureSlot(p.zir, i)) |slot| .{ .capture = slot } else .{ .named = i })) |elem| break :blk elem;
             if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
             if (index == 0 and passing == .writable and resolver.packedSelf(ref))
                 break :blk try resolver.resolve(&sig, index, ref, &passing);

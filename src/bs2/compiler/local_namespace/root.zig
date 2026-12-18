@@ -126,11 +126,15 @@ pub fn capturedSelf(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Inde
         .decl_val, .decl_ref => |name| name,
         else => return false,
     };
+    return declaringName(zir, decls, owner) == name;
+}
+
+pub fn declaringName(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Index) ?Zir.NullTerminatedString {
     for (decls) |index| {
         const decl = zir.getDeclaration(index);
-        if (decl.kind == .@"const" and decl.name == name and container(zir, decl) == owner) return true;
+        if (container(zir, decl) == owner) return decl.name;
     }
-    return false;
+    return null;
 }
 
 pub const Method = struct {
