@@ -6660,7 +6660,7 @@ pub const LoopUpdates = struct {
 
 pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, baseline: Ast.Node.Index, produces_value: bool) !LoopUpdates {
     const loop = p.tree.fullWhile(stmt) orelse return error.UnsupportedBody;
-    if (loop.inline_token != null and (loop.label_token != null or loop.payload_token != null)) return error.UnsupportedBody;
+    if (loop.inline_token != null and loop.payload_token != null) return error.UnsupportedBody;
     const unroll = loop.inline_token != null;
     const block_tag: Inst.Tag = if (unroll) .block_inline else .block;
     const repeat_tag: Inst.Tag = if (unroll) .repeat_inline else .repeat;
@@ -6678,10 +6678,9 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     var exhaustion: []const Inst.Index = &.{};
     const exit = cond.no[cond.no.len - 1];
     if (loop.ast.else_expr.unwrap()) |other| {
-        if (unroll) return error.UnsupportedBody;
         if (produces_value and p.tree.nodeTag(iteration.ungroup(p.tree, other)) != .@"return") {
             fallback = iteration.valueFallback(p.tree, p.zir, other, i, exit) orelse return error.UnsupportedBody;
-        } else exhaustion = cond.no;
+        } else if (unroll and !produces_value) return error.UnsupportedBody else exhaustion = cond.no;
     } else {
         if (poll != null or try p.exitTarget(exit, exit_tag) != i) return error.UnsupportedBody;
         // With an explicit result type AstGen can coerce even the implicit
@@ -6704,7 +6703,6 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     } else if (tail.statements.len == stmts.len) {
         if (try p.exitTarget(last, exit_tag) != cond.yes[0] or p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
     }
-    if (unroll and produces_value) return error.UnsupportedBody;
     const scope: iteration.Scope = if (unroll) .{ .inline_body = baseline } else .{ .runtime_body = baseline };
     const skip = @intFromBool(terminates);
     try iteration.validateStatements(p.tree, p.zir, parts[0][0 .. parts[0].len - skip], tail.statements[0 .. tail.statements.len - skip], scope);

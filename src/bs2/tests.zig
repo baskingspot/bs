@@ -3522,7 +3522,7 @@ test "inline ranges rebind captures and locals, carrying only outer effects" {
     }
 }
 
-test "inline ranges charge only taken back edges and reject runtime control" {
+test "inline ranges charge expanded back edges and require comptime continue" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
     var s = Session.init(heap.allocator());
@@ -3535,6 +3535,11 @@ test "inline ranges charge only taken back edges and reject runtime control" {
     const runtime = "export fn answer() usize { return run(1); } fn run(n: usize) usize { ";
     try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..n) |_| {} return n; }", "answer"));
     try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..2) |i| { comptime if (n == i) break; } return n; }", "answer"));
+    try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..2) |i| { if (n == i) continue; } return n; }", "answer"));
+    const guarded = "inline for (0..2) |i| { if (n == i) break; } return n; }";
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(runtime ++ "inline for (0..999) |_| {} " ++ guarded, "answer"));
+    try s.begin(runtime ++ "inline for (0..998) |_| {} " ++ guarded, "answer");
+    s.cancel();
     try s.begin(prefix ++
         \\    var x: usize = 1;
         \\    inline for (2..2) |_| @compileError("empty");
@@ -3573,6 +3578,118 @@ test "inline while needs a known condition and charges the backwards branch quot
     ;
     try testing.expectError(error.UnsupportedCondition, s.begin(prefix ++ "j < total" ++ suffix, "answer"));
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "j < 1001" ++ suffix, "answer"));
+}
+
+test "inline exits keep the effects before the selected break and skip later trips" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn scan(x: u8) u32 {
+        \\    var n: u32 = 0;
+        \\    outer: inline for ([_]u8{1, 2}) |a| {
+        \\        inline for ([_]u8{3, 4}) |b| {
+        \\            n = n * 10 + b;
+        \\            if (a * 10 + b == x) { n += 1; break :outer; }
+        \\        }
+        \\        n += 2;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn answer() u32 { return scan(23); }
+    , "answer", 364);
+    try checkSource(&s,
+        \\fn scan(x: u8) u32 {
+        \\    var n: u32 = 0;
+        \\    const y = inline for ([_]u8{1, 2, 3}) |a| {
+        \\        n = n * 10 + a;
+        \\        switch (x) { a => { n += 1; break x; }, else => {} }
+        \\    } else 9;
+        \\    return n * 10 + y;
+        \\}
+        \\export fn answer() u32 { return scan(2) * 10000 + scan(0); }
+    , "answer", 1321239);
+    try checkSource(&s,
+        \\fn scan(x: u8) u32 {
+        \\    var n: u32 = 0;
+        \\    inline for ([_]u8{1, 2}) |v| {
+        \\        defer n += 5;
+        \\        switch (x) {
+        \\            v => { n += 1; break; },
+        \\            else => { n += 3; break; },
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn answer() u32 { return scan(1) * 10 + scan(0); }
+    , "answer", 68);
+}
+
+test "inline break decisions match a runtime traversal for every pair of destinations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn visit(skip: usize, stop: usize) usize {
+        \\    var trace: usize = 0;
+        \\    outer: inline for (1..4) |row| {
+        \\        inline for (1..4) |col| {
+        \\            trace = trace * 10 + col;
+        \\            if (col == skip) break;
+        \\            if (row == stop) { if (col == 2) break :outer; }
+        \\        }
+        \\        trace += 5;
+        \\    }
+        \\    return trace;
+        \\}
+        \\export fn answer() usize { return visit(0, 0); }
+    , "answer");
+    const replay = try s.state.building.units.get("visit").?.state.ready.prepareReplay();
+    var scratch: [512]u64 = undefined;
+    for (0..4) |skip| for (0..4) |stop| {
+        var expected: usize = 0;
+        for (1..4) |row| {
+            if (skip == 1) {
+                expected = expected * 10 + 6;
+            } else if (skip == 2) {
+                expected = expected * 100 + 17;
+            } else if (row == stop) {
+                expected = expected * 100 + 12;
+                break;
+            } else expected = expected * 1000 + 128;
+        }
+        try testing.expectEqual(expected, try replay.execute(&.{ skip, stop }, &.{}, &scratch, 512));
+    };
+}
+
+test "inline break bypasses a later return but exhaustion takes it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn scan(x: u8) u32 {
+        \\    var n: u32 = 0;
+        \\    inline for ([_]u8{1, 2}) |v| {
+        \\        n += 1;
+        \\        if (x == v) break;
+        \\        if (v == 2) return 99;
+        \\        n += 4;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn answer() u32 { return scan(1) * 10000 + scan(2) * 100 + scan(0); }
+    , "answer", 10699);
+    try checkSource(&s,
+        \\fn scan(x: u8) u32 {
+        \\    const hit = blk: {
+        \\        inline for ([_]u8{0, 2, 4}) |v| {
+        \\            if (x == v) break :blk v;
+        \\        }
+        \\        return 99;
+        \\    };
+        \\    return hit;
+        \\}
+        \\export fn answer() u32 { return scan(0) * 10000 + scan(2) * 100 + scan(1); }
+    , "answer", 299);
 }
 
 test "nested inline loops step on continue and preserve the break index" {

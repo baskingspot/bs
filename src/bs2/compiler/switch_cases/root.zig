@@ -723,15 +723,12 @@ const Reader = struct {
             body = nested;
         }
         if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
-        if (r.mode == .inline_loop) if (directExit(r.zir, body, .break_inline)) |exit| {
-            return .init(body, exit.toRef(), index);
-        };
         // Sema validates the target against the enclosing loop and visits
         // the entire arm, including any statements before an exit.
-        if (r.mode == .loop_statement and body.len != 0)
+        if ((r.mode == .loop_statement or r.mode == .inline_loop) and body.len != 0)
             return .init(body, .void_value, index);
         // Statement lowering visits the whole body, including its stores.
-        if (r.mode == .statement or r.mode == .inline_loop) return r.statementArm(body, index);
+        if (r.mode == .statement) return r.statementArm(body, index);
         if (body.len != 0) {
             const last = body[body.len - 1];
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error) return .init(body, last.toRef(), index);

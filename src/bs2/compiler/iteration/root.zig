@@ -85,7 +85,7 @@ pub const Loop = struct {
 /// borrow the frontend data and, for short bodies, the caller's buffer.
 /// Write analysis only needs the body and passes null for the inputs.
 pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: Inst.Index, buf: *[2]Node, out: ?[]Input) error{UnsupportedBody}!Loop {
-    if (tree.language != .zig_0_17 or (syntax.label_token != null and syntax.inline_token != null)) return error.UnsupportedBody;
+    if (tree.language != .zig_0_17) return error.UnsupportedBody;
     const inputs = syntax.ast.inputs;
     const unroll = syntax.inline_token != null;
 
@@ -125,8 +125,8 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
     var fallback: ?Inst.Ref = null;
     var exhaustion: []const Inst.Index = &.{};
     if (syntax.ast.else_expr.unwrap()) |other| {
-        if (unroll) return error.UnsupportedBody;
         fallback = valueFallback(tree, zir, other, loop, exit);
+        if (unroll and fallback == null and tree.nodeTag(ungroup(tree, other)) != .@"return") return error.UnsupportedBody;
         exhaustion = no;
     } else if (no.len != 1 or !z.voidBreak(exit, loop)) return error.UnsupportedBody;
     // Comptime scopes have neither a trace restore nor debug bindings.
@@ -348,7 +348,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .ret_node, .ret_err_value, .condbr => {
-                if (scope != .runtime_body or pos + 1 != body.len or n + 1 != statements.len or tree.nodeTag(ungroup(tree, statements[n])) != .@"return") return error.UnsupportedBody;
+                if (scope == .step or pos + 1 != body.len or n + 1 != statements.len or tree.nodeTag(ungroup(tree, statements[n])) != .@"return") return error.UnsupportedBody;
                 n += 1;
                 continue;
             },
@@ -424,7 +424,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const inner = z.data(inst).str_op.operand.toIndex() orelse return error.UnsupportedBody;
             if (tree.nodeTag(stmt) != .simple_var_decl or z.tag(inner) != .loop or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != tree.simpleVarDecl(stmt).ast.init_node.unwrap()) return error.UnsupportedBody;
             counter = false;
-        } else if (tag == .store_node and scope == .runtime_body and tree.fullFor(stmt) != null) {
+        } else if (tag == .store_node and scope != .step and tree.fullFor(stmt) != null) {
             // AstGen initializes the private index before evaluating the inputs.
             if (counter or !isCounter(zir, z.bin(inst))) return error.UnsupportedBody;
             counter = true;
