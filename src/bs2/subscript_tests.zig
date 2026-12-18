@@ -85,9 +85,20 @@ test "slice callbacks read captured words after their slots change" {
     try testing.expectError(error.TypeMismatch, s.begin(body ++ "fn length(word: []u8) usize { return word.len; }", "main"));
 }
 
-test "a descriptor from another table cannot escape through a swap" {
+test "a conditional descriptor can return to its own table only" {
     var s = Session.init(gpa);
     defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(rows: [][]const u8, i: usize) usize {
+        \\    const pick = if (i == 0) rows[0] else rows[1];
+        \\    rows[0] = pick;
+        \\    return rows[0].len;
+        \\}
+        \\export fn main() usize {
+        \\    var rows = [_][]const u8{ "a", "bbb" };
+        \\    return choose(&rows, 0) * 10 + choose(&rows, 1);
+        \\}
+    , "main", 13);
     try testing.expectError(error.UnsupportedBody, s.begin(
         \\fn publish(dst: [][]const u8, src: []const []const u8, i: usize) void {
         \\    const word = if (i == 0) dst[0] else src[0];

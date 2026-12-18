@@ -11862,6 +11862,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             .sentinel = if (a.sentinel == .zero and b.sentinel == .zero) .zero else .none,
             .writer = if (a.writer != .none and b.writer != .none) i.toRef() else .none,
             .local_storage = a.local_storage or b.local_storage,
+            .table = if (a.table == b.table) a.table else null,
         } };
     }
     if (arg_type != null and arg_type.? == .float) arm_value = .{ .float = try s.coerceFloat(arm_value, arg_type.?.float) };
@@ -11870,29 +11871,6 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         if (ty.storage() == .qword) return error.UnsupportedSignature;
         const payload: Program.Payload = if (ty == .boolean) .boolean else .{ .integer = ty.integer };
         arm_value = .typed(.{ .optional = payload }, try s.packPayload(ref));
-    }
-    if (arm_value == .sequence and !arm_value.sequence.array) {
-        var seq = arm_value.sequence;
-        const yes = try s.endArm(seq.ptr);
-        try s.beginElse(split);
-        const other = try s.infer(else_ref, depth + 1, null);
-        if (other != .sequence or other.sequence.array or other.sequence.array_ptr != seq.array_ptr) return error.TypeMismatch;
-        const peer = other.sequence;
-        if (!seq.elem.same(peer.elem) or seq.sentinel != peer.sentinel or seq.sentinel == .other or seq.alignment != peer.alignment) return error.UnsupportedExpression;
-        if (seq.array_ptr) {
-            const len = try seq.fixedLen(s);
-            if (seq.writer != .none or peer.writer != .none or try peer.fixedLen(s) != len) return error.UnsupportedExpression;
-            seq.ptr = try s.merge(split, yes, try s.endArm(peer.ptr), .qword);
-            seq.len = try s.coerce(.{ .literal = len }, usize_type);
-        } else {
-            const pair = try s.mergePair(split, yes, try s.endArm(peer.ptr), .{ seq.ptr, seq.len }, .{ peer.ptr, peer.len });
-            seq.ptr = pair[0];
-            seq.len = pair[1];
-            if (peer.writer == .none) seq.writer = .none;
-        }
-        seq.local_storage = seq.local_storage or peer.local_storage;
-        if (seq.table != peer.table) seq.table = null;
-        return .{ .sequence = seq };
     }
     if (arm_value == .enum_value) {
         const ty = arm_value.enum_value.ty;
