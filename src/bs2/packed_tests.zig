@@ -8,6 +8,153 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "only the written nested field is readable across a word boundary" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn probe() u64 {
+        \\    const Child = packed struct { x: u64, y: u1 };
+        \\    const P = packed struct { lo: u63, child: Child, hi: u1 };
+        \\    var p: P = undefined;
+        \\    const ptr = &p.child.x;
+        \\    ptr.* = 0x8123456789abcdef;
+    ;
+    try tests.checkSource(&s, prefix ++ "return p.child.x; }", "probe", 0x8123456789abcdef);
+    inline for (.{ "return p.lo;", "return p.child.y;", "return p.hi;", "const c = p.child; return c.x;", "p.child.y +%= 1; return ptr.*;" }) |read| {
+        try testing.expectError(error.Uninitialized, s.begin(prefix ++ read ++ " }", "probe"));
+    }
+    try tests.checkSource(&s, prefix ++
+        \\    p.child.y = 1;
+        \\    const c = p.child;
+        \\    p.lo = 17;
+        \\    p.hi = 1;
+        \\    const copy = p;
+        \\    if (c.y != 1 or copy.lo != 17 or copy.hi != 1) return 0;
+        \\    return copy.child.x;
+        \\}
+    , "probe", 0x8123456789abcdef);
+}
+
+test "a trailing zero bit field needs no initialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u8 {
+        \\    const P = packed struct { lo: u64, hi: u64, end: u0 };
+        \\    var p: P = undefined;
+        \\    p.hi = 42;
+        \\    return p.end;
+        \\}
+    , "probe", 0);
+}
+
+test "nested compound updates use the leaf width and preserve both neighbors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Child = packed struct { x: i5, y: u6 };
+        \\const P = packed struct { lo: u3, a: Child, b: Child, hi: u7 };
+        \\export fn probe() u32 {
+        \\    var p: P = .{ .lo = 5, .a = .{ .x = 7, .y = 13 }, .b = .{ .x = -9, .y = 60 }, .hi = 91 };
+    ;
+    const expected = 5 | (7 << 3) | (13 << 8) | (16 << 14) | (9 << 19) | (91 << 25);
+    try tests.checkSource(&s, prefix ++
+        \\    p.b.x -= p.a.x;
+        \\    p.b.y +%= p.a.y;
+        \\    return @bitCast(p);
+        \\}
+    , "probe", expected);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\    const Other = packed struct { x: i5, y: u6 };
+        \\    p.b = Other{ .x = 1, .y = 2 };
+        \\    return @bitCast(p);
+        \\}
+    , "probe"));
+}
+
+test "static loads check only the selected bits of the selected declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn probe() u8 {
+        \\    const P = packed struct {
+        \\        lo: u63, x: u8, hi: u1,
+        \\        var a: @This() = undefined;
+        \\        var b: @This() = undefined;
+        \\    };
+        \\    P.a.x = 213;
+    ;
+    try tests.checkSource(&s, prefix ++ "return P.a.x; }", "probe", 213);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return P.a.hi; }", "probe"));
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return P.b.x; }", "probe"));
+    try testing.expectError(error.Uninitialized, s.begin(
+        \\export fn probe() u8 { return read(0); }
+        \\fn read(n: u8) u8 {
+        \\    const P = packed struct { x: u8, var a: @This() = undefined; };
+        \\    if (n != 0) P.a.x = n;
+        \\    return P.a.x;
+        \\}
+    , "probe"));
+}
+
+test "a static packed child straddles a word and retains its high bit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u16 {
+        \\    const Child = packed struct(u12) { a: u4, b: u8 };
+        \\    const P = packed struct {
+        \\        pad: u53, child: Child, tail: u3,
+        \\        var p: @This() = .{ .pad = 17, .child = .{ .a = 9, .b = 213 }, .tail = 7 };
+        \\    };
+        \\    const old = P.p.child;
+        \\    P.p.child.b -= 101;
+        \\    if (@backingInt(old) != 0xd59 or P.p.pad != 17 or P.p.tail != 7) return 0;
+        \\    return @backingInt(P.p.child);
+        \\}
+    , "probe", 0x709);
+}
+
+test "a wide child copied across word boundaries owns its snapshot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u64 {
+        \\    const Child = packed struct { a: u64, b: u9 };
+        \\    const P = packed struct { lo: u61, child: Child, hi: u4 };
+        \\    var p: P = .{ .lo = 123, .child = .{ .a = 0x8123456789abcdef, .b = 420 }, .hi = 13 };
+        \\    const old = p.child;
+        \\    p.child = Child{ .a = 0, .b = 7 };
+        \\    if (p.lo != 123 or p.hi != 13 or p.child.a != 0 or p.child.b != 7) return 1;
+        \\    if (old.b != 420) return 2;
+        \\    return old.a;
+        \\}
+    , "probe", 0x8123456789abcdef);
+}
+
+test "typed packed pointers retain the declaration of their pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn probe() u16 {
+        \\    const P = packed struct(u16) { a: u5, b: u11 };
+        \\    var p: P = undefined;
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    const ptr: *P = &p;
+        \\    ptr.* = P{ .a = 23, .b = 1037 };
+        \\    return @backingInt(p);
+        \\}
+    , "probe", 23 | (1037 << 5));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\    const Other = packed struct(u16) { a: u5, b: u11 };
+        \\    const ptr: *Other = &p;
+        \\    _ = ptr;
+        \\    return 0;
+        \\}
+    , "probe"));
+}
+
 test "a fully undefined packed literal has a type but no backing bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

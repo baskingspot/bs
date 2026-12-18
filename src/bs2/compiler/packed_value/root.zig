@@ -3,6 +3,7 @@
 //! The backing integer constrains the total, never the individual offsets.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const Int = @import("types").Int;
@@ -28,6 +29,117 @@ pub const Layout = struct {
         return Int.init(.unsigned, bits);
     }
 };
+
+/// Split a projection at word boundaries in both the backing and the field.
+/// Reads and writes use the same pieces in opposite directions.
+pub const Pieces = struct {
+    offset: u16,
+    bits: u16,
+    done: u16,
+
+    pub fn init(offset: u16, bits: u16) Pieces {
+        return .{ .offset = offset, .bits = bits, .done = 0 };
+    }
+
+    pub const Piece = struct {
+        host: u16,
+        field: u16,
+        mask: u64,
+
+        pub fn hostMask(piece: Piece) u64 {
+            return piece.mask << @as(u6, @truncate(piece.host));
+        }
+    };
+
+    pub fn next(it: *Pieces) ?Piece {
+        if (it.done == it.bits) return null;
+        const host = it.offset + it.done;
+        const n = @min(it.bits - it.done, 64 - host % 64, 64 - it.done % 64);
+        const piece: Piece = .{ .host = host, .field = it.done, .mask = ~@as(u64, 0) >> @intCast(64 - n) };
+        it.done += n;
+        return piece;
+    }
+};
+
+test "word pieces map every field bit once and leave neighbors alone" {
+    for (0..64) |start| for (0..130) |width| {
+        var pieces: Pieces = .init(@intCast(start), @intCast(width));
+        var seen: u256 = 0;
+        while (pieces.next()) |piece| {
+            const n = @popCount(piece.mask);
+            try testing.expect(n != 0 and piece.host % 64 + n <= 64 and piece.field % 64 + n <= 64);
+            for (0..64) |bit| {
+                if (piece.mask & (@as(u64, 1) << @intCast(bit)) == 0) continue;
+                try testing.expectEqual(start + piece.field + bit, piece.host + bit);
+                const flag = @as(u256, 1) << @intCast(piece.host + bit);
+                try testing.expect(seen & flag == 0);
+                seen |= flag;
+            }
+        }
+        try testing.expectEqual(((@as(u256, 1) << @intCast(width)) - 1) << @intCast(start), seen);
+    };
+}
+
+/// Aliases share one proof for the lifetime of the lowering arena. Debug
+/// fill defines no bits. Only real writes in the allocation block dominate
+/// every subsequent use; inspecting an expression's type emits no write.
+pub const Initialization = struct {
+    block: usize,
+    written: []u64,
+
+    pub fn create(arena: Allocator, carrier: Int, block: usize) !*Initialization {
+        const state = try arena.create(Initialization);
+        state.* = .{ .block = block, .written = try arena.alloc(u64, @divCeil(@as(u32, carrier.bits()), 64)) };
+        @memset(state.written, 0);
+        return state;
+    }
+
+    pub fn write(state: *Initialization, offset: u16, bits: u16, block: usize, query: bool) void {
+        if (state.block != block or query) return;
+        var pieces: Pieces = .init(offset, bits);
+        while (pieces.next()) |piece| state.written[piece.host / 64] |= piece.hostMask();
+    }
+
+    pub fn contains(state: Initialization, offset: u16, bits: u16) bool {
+        var pieces: Pieces = .init(offset, bits);
+        while (pieces.next()) |piece| {
+            if (piece.hostMask() & ~state.written[piece.host / 64] != 0) return false;
+        }
+        return true;
+    }
+
+    pub fn empty(state: Initialization) bool {
+        return std.mem.allEqual(u64, state.written, 0);
+    }
+};
+
+test "overlapping writes prove only the bits written on every path" {
+    const Event = struct { start: u16, end: u16, kind: enum { write, branch, query } };
+    const events = [_]Event{
+        .{ .start = 0, .end = 64, .kind = .write },
+        .{ .start = 61, .end = 129, .kind = .write },
+        .{ .start = 129, .end = 131, .kind = .write },
+        .{ .start = 0, .end = 131, .kind = .branch },
+        .{ .start = 63, .end = 65, .kind = .query },
+        .{ .start = 131, .end = 131, .kind = .write },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (events) |a| for (events) |b| for (events) |c| {
+        _ = arena.reset(.retain_capacity);
+        const state = try Initialization.create(arena.allocator(), try Int.init(.unsigned, 131), 4);
+        var known: [131]bool = @splat(false);
+        for ([_]Event{ a, b, c }) |event| {
+            state.write(event.start, event.end - event.start, if (event.kind == .branch) 5 else 4, event.kind == .query);
+            if (event.kind == .write) @memset(known[event.start..event.end], true);
+            try testing.expectEqual(std.mem.allEqual(bool, &known, false), state.empty());
+            for (events) |read| {
+                const expected = std.mem.allEqual(bool, known[read.start..read.end], true);
+                try testing.expectEqual(expected, state.contains(read.start, read.end - read.start));
+            }
+        }
+    };
+}
 
 pub const Value = struct {
     bits: u16,

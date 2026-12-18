@@ -4356,7 +4356,8 @@ pub fn optionalPayload(p: *const Program, ref: Inst.Ref) !?Payload {
     if (child == .noreturn_type) return .never;
     if (child == .u0_type) return .{ .integer = zero_bit };
     if (child == .void_type) return .void_value;
-    return try Payload.fromScalar(try p.typeValue(child).scalar());
+    const payload = try Payload.fromScalar(try p.typeValue(child).scalar());
+    return payload;
 }
 
 pub fn floatWidth(ref: Inst.Ref) ?ir.Width {
