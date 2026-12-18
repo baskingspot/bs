@@ -106,6 +106,28 @@ pub const Shift = enum {
     }
 };
 
+pub const FloatOp = enum { add, sub, mul, div };
+
+fn evalFloat(width: Width, op: anytype, left: u64, right: u64) u64 {
+    switch (width) {
+        inline .dword, .qword => |w| {
+            const U = if (w == .dword) u32 else u64;
+            const F = if (w == .dword) f32 else f64;
+            const lhs: F = @bitCast(@as(U, @truncate(left)));
+            const rhs: F = @bitCast(@as(U, @truncate(right)));
+            if (@TypeOf(op) == std.math.CompareOperator) return @intFromBool(std.math.compare(lhs, op, rhs));
+            const result: F = switch (op) {
+                .add => lhs + rhs,
+                .sub => lhs - rhs,
+                .mul => lhs * rhs,
+                .div => lhs / rhs,
+            };
+            return @as(U, @bitCast(result));
+        },
+        else => unreachable,
+    }
+}
+
 pub const Op = enum {
     add,
     sub,
@@ -137,6 +159,20 @@ pub const Op = enum {
             .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => true,
             else => false,
         };
+    }
+
+    pub fn overflowed(op: Op, sign: std.lang.Signedness, width: Width, left: u64, right: u64) bool {
+        const checked: Op = switch (op) {
+            .add_wrap => if (sign == .signed) .add_signed else .add,
+            .sub_wrap => if (sign == .signed) .sub_signed else .sub,
+            .mul_wrap => if (sign == .signed) .mul_signed else .mul,
+            else => unreachable,
+        };
+        _ = checked.eval(width, left, right) catch |err| switch (err) {
+            error.Overflow => return true,
+            error.DivisionByZero => unreachable,
+        };
+        return false;
     }
 
     pub fn eval(op: Op, width: Width, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
@@ -222,12 +258,17 @@ pub const Value = struct {
         data: u32,
         load: struct { ptr: Ref, offset: u32 },
         store: struct { ptr: Ref, offset: u32, value: Ref },
+        float_binary: struct { op: FloatOp, lhs: Ref, rhs: Ref },
+        float_compare: struct { op: std.math.CompareOperator, lhs: Ref, rhs: Ref },
+        float_cast: Ref,
         bounds: struct { index: Ref, len: Ref, inclusive: bool = false },
         copy: Ref,
         unary: struct { op: Unary, operand: Ref },
         bit_count: BitCount,
         shift: struct { op: Shift, operand: Ref, count: Ref },
         binary: struct { op: Op, lhs: Ref, rhs: Ref },
+        /// Second result of the immediately preceding wrapping binary in this block.
+        overflow: std.lang.Signedness,
         widen: Ref,
         widen_signed: Ref,
         /// Changing signedness at equal width requires a clear sign bit.
@@ -423,9 +464,19 @@ pub const Function = struct {
     }
 
     fn validatePath(f: Function, first: Ref, last: usize) !void {
-        // Collapse already validated nested diamonds, never an unjoined fork.
+        // Collapse nested diamonds and safety checks. A checked unwrap
+        // branches to an immediate trap; only its other edge can continue.
         var arm = last;
-        while (arm > first) arm = f.split(arm) orelse return error.InvalidRef;
+        while (arm > first) {
+            if (f.split(arm)) |branch| {
+                arm = branch;
+                continue;
+            }
+            if (arm < 2 or f.blocks[arm - 1].exit != .trap) return error.InvalidRef;
+            const guard = f.blocks[arm - 2].exit;
+            if (guard != .branch or guard.branch.yes != arm - 1 or guard.branch.no != arm) return error.InvalidRef;
+            arm -= 2;
+        }
         if (arm != first) return error.InvalidRef;
     }
 
@@ -500,10 +551,23 @@ pub const Function = struct {
                     const count = f.values[s.count].kind;
                     if (count == .constant and count.constant >= @backingInt(v.width)) return error.InvalidShiftCount;
                 },
-                .binary => |b| {
+                inline .binary, .float_binary, .float_compare => |b, tag| {
                     const lhs = try f.widthOf(chain, index, i, b.lhs);
                     const rhs = try f.widthOf(chain, index, i, b.rhs);
-                    if (lhs != v.width or rhs != v.width) return error.WidthMismatch;
+                    if (tag != .binary and lhs != .dword and lhs != .qword) return error.WidthMismatch;
+                    if (lhs != rhs or v.width != (if (tag == .float_compare) .byte else lhs)) return error.WidthMismatch;
+                },
+                .float_cast => |ref| {
+                    const from = try f.widthOf(chain, index, i, ref);
+                    if (!(from == .dword and v.width == .qword) and !(from == .qword and v.width == .dword)) return error.WidthMismatch;
+                },
+                .overflow => {
+                    if (v.width != .byte) return error.WidthMismatch;
+                    if (i == f.start(index) or f.values[i - 1].kind != .binary) return error.InvalidRef;
+                    switch (f.values[i - 1].kind.binary.op) {
+                        .add_wrap, .sub_wrap, .mul_wrap => {},
+                        else => return error.InvalidRef,
+                    }
                 },
                 .widen, .widen_signed => |ref| {
                     const from = try f.widthOf(chain, index, i, ref);
@@ -626,10 +690,24 @@ pub const Function = struct {
                         frame.next = @intCast(i + 1);
                         return null;
                     },
+                    inline .float_binary, .float_compare => |b| evalFloat(f.values[b.lhs].width, b.op, scratch[b.lhs], scratch[b.rhs]),
+                    .float_cast => |ref| blk: {
+                        if (v.width == .dword) {
+                            const wide: f64 = @bitCast(scratch[ref]);
+                            break :blk @as(u32, @bitCast(@as(f32, @floatCast(wide))));
+                        }
+                        const n: f32 = @bitCast(@as(u32, @truncate(scratch[ref])));
+                        break :blk @bitCast(@as(f64, n));
+                    },
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
                     .bit_count => |c| c.eval(scratch[c.operand]),
                     .shift => |s| try s.op.eval(v.width, scratch[s.operand], scratch[s.count]),
                     .binary => |b| try b.op.eval(v.width, scratch[b.lhs], scratch[b.rhs]),
+                    .overflow => |sign| blk: {
+                        const prev = f.values[i - 1];
+                        const b = prev.kind.binary;
+                        break :blk @intFromBool(b.op.overflowed(sign, prev.width, scratch[b.lhs], scratch[b.rhs]));
+                    },
                     .copy, .widen => |ref| scratch[ref],
                     .nonnegative => |ref| if (v.width.signedValue(scratch[ref]) < 0) return error.OutOfRange else scratch[ref],
                     .widen_signed, .narrow_signed => |ref| blk: {
@@ -891,12 +969,58 @@ pub const Program = struct {
 const widths = [_]Width{ .byte, .word, .dword, .qword };
 const limits = [_]u64{ 255, 65535, 4294967295, 0xffff_ffff_ffff_ffff };
 
+test "float operands and results require exact carriers and earlier definitions" {
+    var values = [_]Value{
+        .{ .width = .dword, .kind = .{ .parameter = 0 } },
+        .{ .width = .dword, .kind = .{ .parameter = 1 } },
+        .{ .width = .dword, .kind = .{ .float_binary = .{ .op = .add, .lhs = 0, .rhs = 1 } } },
+    };
+    var f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(3, 2)}, .result = .dword };
+    var scratch: [3]u64 = undefined;
+    try testing.expectError(error.OutOfRange, f.execute(&.{ 0x100000000, 0 }, &.{}, &scratch, 1));
+    values[2].kind.float_binary.rhs = 2;
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[2].kind.float_binary.rhs = 1;
+    for (widths) |a| for (widths) |b| for (widths) |result| {
+        values[0].width = a;
+        values[1].width = b;
+        values[2].width = result;
+        f.result = result;
+        const pair = (a == .dword or a == .qword) and a == b;
+        values[2].kind = .{ .float_binary = .{ .op = .div, .lhs = 0, .rhs = 1 } };
+        if (pair and result == a) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
+        values[2].kind = .{ .float_compare = .{ .op = .lt, .lhs = 0, .rhs = 1 } };
+        if (pair and result == .byte) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
+        values[2].kind = .{ .float_cast = 0 };
+        if ((a == .dword and result == .qword) or (a == .qword and result == .dword)) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
+    };
+}
+
 fn returns(end: Ref, ref: Ref) Block {
     return .{ .end = end, .exit = .{ .ret = ref } };
 }
 
 fn jumps(end: Ref, target: Ref, value: Ref) Block {
     return .{ .end = end, .exit = .{ .jump = .{ .target = target, .value = value } } };
+}
+
+test "overflow flags only follow a wrapping operation in the same block" {
+    var values = [_]Value{
+        .{ .width = .byte, .kind = .{ .parameter = 0 } },
+        .{ .width = .byte, .kind = .{ .binary = .{ .op = .mul_wrap, .lhs = 0, .rhs = 0 } } },
+        .{ .width = .byte, .kind = .{ .overflow = .signed } },
+    };
+    var f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(3, 2)}, .result = .byte };
+    try f.validate();
+    values[1].kind.binary.op = .mul_signed;
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[1].kind.binary.op = .mul_wrap;
+    f.blocks = &.{
+        branches(2, 0, .eq, 1, 1, 2),
+        returns(3, 2),
+        returns(3, 0),
+    };
+    try testing.expectError(error.InvalidRef, f.validate());
 }
 
 fn branches(end: Ref, lhs: Ref, op: std.math.CompareOperator, rhs: Ref, yes: Ref, no: Ref) Block {

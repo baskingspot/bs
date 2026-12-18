@@ -5,6 +5,209 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mutable optional booleans and bytes preserve false and zero through a conditional" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn row(keep: bool, flag: bool, byte: u8) u8 {
+        \\    var b: ?bool = flag;
+        \\    var n = @as(?u8, byte);
+        \\    b = if (keep) b else null;
+        \\    n = if (keep) n else null;
+        \\    const reversed = if (keep) null else flag;
+        \\    const selected = if (keep) false else reversed;
+        \\    if (selected != (if (keep) false else flag)) unreachable;
+        \\    const other = if (!keep) null else n;
+        \\    if (other != n) unreachable;
+        \\    var mask: u8 = 0;
+        \\    if (b == false) mask += 1;
+        \\    if (true == b) mask += 2;
+        \\    if (b != @as(?bool, flag)) mask += 4;
+        \\    if (n == 0) mask += 8;
+        \\    if (byte != n) mask += 16;
+        \\    return mask;
+        \\}
+        \\export fn start() u8 { return row(true, false, 0); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const input = (try s.next(arena.allocator())).?.input;
+    const run = try input.prepareReplay();
+    const scratch = try arena.allocator().alloc(u64, input.values.len);
+    for (0..2) |keep| for (0..2) |flag| for (0..256) |byte| {
+        const expected: u64 = if (keep == 0) 20 else 1 + flag + 8 * @as(u64, @intFromBool(byte == 0));
+        try testing.expectEqual(expected, try run.execute(&.{ keep, flag, byte }, &.{}, scratch, 64));
+    };
+}
+
+test "optional bindings, conditional arms and equality distinguish bool from u8" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn choose(flag: bool, b: ?bool, n: ?u8) bool { ";
+    const suffix = " } export fn start() u8 { return if (choose(true, false, 0)) 1 else 0; }";
+    inline for (.{
+        "var x: ?bool = n; x = b; return x == flag;",
+        "var x = n; x = b; return x == 0 and flag;",
+        "const x = if (flag) b else n; return x == null;",
+        "const x = if (flag) n else b; return x == null;",
+        "return flag and b == n;",
+        "return flag or n != b;",
+    }) |body| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ body ++ suffix, "start"));
+    }
+}
+
+// Zig 0.17.1 test/behavior/null.zig: optional type, maybe return and null with default unwrap.
+test "optional booleans keep false distinct from null through returns, captures and unwraps" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn foo(x: ?i32) ?bool {
+        \\    const value = x orelse return null;
+        \\    return value > 1234;
+        \\}
+        \\fn classify(x: ?bool) u8 {
+        \\    if (x) |y| return if (y) 7 else 3;
+        \\    return 9;
+        \\}
+        \\fn fallback(x: ?bool) bool { return x orelse true; }
+        \\fn check() bool {
+        \\    const x: ?bool = true;
+        \\    const n: i32 = null orelse 1;
+        \\    if (foo(null) != null or !foo(1235).? or foo(1234).?) return false;
+        \\    if (fallback(false) or !fallback(null)) return false;
+        \\    return n == 1 and classify(x) == 7 and classify(false) == 3 and classify(null) == 9;
+        \\}
+        \\export fn start() u8 {
+        \\    const ok = comptime check();
+        \\    if (!ok) @compileError("wrong optional");
+        \\    return if (check()) 1 else 0;
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var checked: usize = 0;
+    while (try s.next(a)) |job| {
+        const name = s.state.building.units.keys()[job.ticket.index];
+        const scratch = try a.alloc(u64, job.input.values.len);
+        // The private word keeps the status in the low byte.
+        if (std.mem.eql(u8, name, "root.zig:foo")) {
+            try testing.expectEqual(1, try job.input.execute(&.{1}, &.{}, scratch, 8));
+            try testing.expectEqual(0, try job.input.execute(&.{1234 << 8}, &.{}, scratch, 8));
+            try testing.expectEqual(256, try job.input.execute(&.{1235 << 8}, &.{}, scratch, 8));
+        } else if (std.mem.eql(u8, name, "root.zig:classify")) {
+            try testing.expectEqual(9, try job.input.execute(&.{1}, &.{}, scratch, 8));
+            try testing.expectEqual(3, try job.input.execute(&.{0}, &.{}, scratch, 8));
+            try testing.expectEqual(7, try job.input.execute(&.{256}, &.{}, scratch, 8));
+        } else continue;
+        checked += 1;
+    }
+    try testing.expectEqual(2, checked);
+}
+
+test "short circuit guards a checked boolean unwrap" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn check(skip: bool, x: ?bool) bool { return skip or x.?; }
+        \\export fn start() u8 { return if (check(true, null)) 1 else 0; }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try s.next(a); // start
+    const check = (try s.next(a)).?.input;
+    const scratch = try a.alloc(u64, check.values.len);
+    try testing.expectEqual(1, try check.execute(&.{ 1, 1 }, &.{}, scratch, 6));
+    try testing.expectError(error.ReachedUnreachable, check.execute(&.{ 0, 1 }, &.{}, scratch, 6));
+    try testing.expectEqual(0, try check.execute(&.{ 0, 0 }, &.{}, scratch, 6));
+    try testing.expectEqual(1, try check.execute(&.{ 0, 256 }, &.{}, scratch, 6));
+}
+
+test "mutable optional comparisons agree with Zig across null and signed boundaries" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn row(a: i32, b: i32, keep: bool, set: bool) u8 {
+        \\    var x: ?i32 = a;
+        \\    x = if (keep) x else null;
+        \\    var y = @as(?i32, null);
+        \\    if (set) y = b;
+        \\    var mask: u8 = 0;
+        \\    if (x == y) mask += 1;
+        \\    if (y != x) mask += 2;
+        \\    if (x == b) mask += 4;
+        \\    if (b != x) mask += 8;
+        \\    if (a == y) mask += 16;
+        \\    if (y != a) mask += 32;
+        \\    if (x == -2147483648) mask += 64;
+        \\    if (0 != y) mask += 128;
+        \\    return mask;
+        \\}
+        \\export fn start() u8 { return row(0, 0, true, false); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const input = (try s.next(arena.allocator())).?.input;
+    const run = try input.prepareReplay();
+    const scratch = try arena.allocator().alloc(u64, input.values.len);
+    const numbers = [_]i32{ std.math.minInt(i32), -1, 0, 1, std.math.maxInt(i32) };
+    for (numbers) |a| for (numbers) |b| for (0..4) |flags| {
+        const x: ?i32 = if (flags & 1 != 0) a else null;
+        const y: ?i32 = if (flags & 2 != 0) b else null;
+        var expected: u8 = if (x == y) 1 else 2;
+        expected += if (x == b) @as(u8, 4) else 8;
+        expected += if (a == y) @as(u8, 16) else 32;
+        if (x == std.math.minInt(i32)) expected += 64;
+        if (y != 0) expected += 128;
+        const args = [_]u64{ @as(u32, @bitCast(a)), @as(u32, @bitCast(b)), flags & 1, flags >> 1 };
+        try testing.expectEqual(expected, try run.execute(&args, &.{}, scratch, 64));
+    };
+}
+
+test "optional comparison calls run once in source order across body and type edits" {
+    const body =
+        \\var calls: u8 = 0;
+        \\fn tick(n: u8) void { calls += 1; if (calls != n) unreachable; }
+        \\fn opt(n: u8) ?i8 { tick(n); return -128; }
+        \\export fn start() u8 {
+        \\    var x: ?i8 = undefined;
+        \\    x = opt(1);
+        \\    if (x != -128) unreachable;
+        \\    const a = opt(2) == other(3);
+        \\    const b = other(4) != opt(5);
+        \\    if (a == b or calls != 5) unreachable;
+        \\    return if (a) 7 else 13;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ body ++ "fn other(n: u8) i8 { tick(n); return -128; }", 7, 0 },
+        .{ body ++ "fn other(n: u8) i8 { tick(n); return 127; }", 13, 3 },
+        .{ body ++ "fn other(n: u8) ?i8 { tick(n); return null; }", 13, 2 },
+    }) |edit| {
+        const image = try s.compile(edit[0], "start");
+        defer gpa.free(image);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+        try tests.compareFresh(gpa, edit[0], "start", image);
+        if (tests.native) try tests.execute(image, .{ .exited = edit[1] });
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "fn other(n: u8) ?u8 { tick(n); return null; }", "start"));
+}
+
+test "optional comparisons reject incompatible peers and ordering" {
+    const prefix = "export fn start() u8 { var x: ?i32 = null; x = 0; return if (";
+    const suffix = ") 1 else 0; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "false != x", "x == @as(?u32, 0)", "@as(?i16, 0) != x", "x < x" }) |expr| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ expr ++ suffix, "start"));
+    }
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "x == 2147483648" ++ suffix, "start"));
+}
+
 test "nested orelse and catch stay lazy across payload and error edits" {
     const callers =
         \\export fn main() u8 { return @intCast(choose(0) + choose(1) + choose(2)); }

@@ -711,6 +711,7 @@ test {
     _ = @import("comptime_tests.zig");
     _ = @import("entry_tests.zig");
     _ = @import("error_tests.zig");
+    _ = @import("float_tests.zig");
     _ = @import("generic_tests.zig");
     _ = @import("import_tests.zig");
     _ = @import("in_comptime_tests.zig");
@@ -720,6 +721,7 @@ test {
     _ = @import("optional_tests.zig");
     _ = @import("namespace_import_tests.zig");
     _ = @import("numeric_tests.zig");
+    _ = @import("overflow_tests.zig");
     _ = @import("scalar_arithmetic_tests.zig");
     _ = @import("scalar_import_tests.zig");
     _ = @import("revision_tests.zig");

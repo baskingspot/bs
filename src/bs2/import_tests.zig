@@ -7,6 +7,7 @@ const gpa = testing.allocator;
 const paths = @import("import_path");
 
 const Session = @import("Session.zig");
+const helpers = @import("tests.zig");
 
 test "failed conversions belong to the innermost operand in the current imported source" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
@@ -57,6 +58,52 @@ test "failed conversions belong to the innermost operand in the current imported
     defer gpa.free(restored);
     try testing.expectEqual(null, s.diagnostic);
     try testing.expectEqualSlices(u8, initial, restored);
+}
+
+test "failed imported scalar edits use the current initializer, store or return span" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes = "export fn main() u8 { return if (@import(\"lib.zig\").flag()) 1 else 0; }" };
+    const prefix = "pub fn flag() bool { return run(3) == 7; }\nfn run(v: i8) u8 {\n    var x: u3 = @intCast(v);\n";
+    const suffix = "; return x; }";
+    const good: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "    x = 7" ++ suffix };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const initial = try s.compileFiles(&.{ root, good }, "main");
+    defer gpa.free(initial);
+    for ([_]struct { [:0]const u8, anyerror, []const u8, []const u8 }{
+        .{ "pub fn flag() bool { return @addWithOverflow(@as(u3, 7), 8)[1] == 0; }", error.OutOfRange, "8", "lib.zig:1:58: error: type 'u3' cannot represent integer value '8'\n" },
+        .{ "pub fn flag() bool { const bit = @subWithOverflow(@as(u3, 0), 1)[1]; return bit; }", error.UnsupportedCondition, "bit", "lib.zig:1:77: error: expected type 'bool', found 'u1'\n" },
+        .{ prefix ++ "    x = 8" ++ suffix, error.OutOfRange, "8", "lib.zig:4:9: error: type 'u3' cannot represent integer value '8'\n" },
+        .{ prefix ++ "\n    x = v" ++ suffix, error.NarrowingReturn, "v", "lib.zig:5:9: error: expected type 'u3', found 'i8'\n" },
+        .{ "pub fn flag() bool { return run(3) == 7; }\nfn run(v: i8) u16 {\n    var x: u16 = 7;\n    x = v" ++ suffix, error.NarrowingReturn, "v", "lib.zig:4:9: error: expected type 'u16', found 'i8'\n" },
+        .{ prefix ++ " x = true" ++ suffix, error.UnsupportedExpression, "true", "lib.zig:4:6: error: expected type 'u3', found 'bool'\n" },
+        .{ "pub fn flag() bool {\n    const n: i8 = -129; return n == 0; }", error.OutOfRange, "-129", "lib.zig:2:19: error: type 'i8' cannot represent integer value '-129'\n" },
+        .{ "fn bad() u8 { return true; }\npub fn flag() bool { return bad() == 0; }", error.UnsupportedExpression, "true", "lib.zig:1:22: error: expected type 'u8', found 'bool'\n" },
+        .{ "pub fn flag() bool {\n    const n: u8 = false; return n == 0; }", error.UnsupportedExpression, "false", "lib.zig:2:19: error: expected type 'u8', found 'bool'\n" },
+        .{ "pub fn flag() bool { var n: u8 = false; n += 1; return n == 0; }", error.UnsupportedExpression, "false", "lib.zig:1:34: error: expected type 'u8', found 'bool'\n" },
+        .{ "\npub fn flag() bool {\n    return -7; }", error.UnsupportedCondition, "-7", "lib.zig:3:12: error: expected type 'bool', found 'comptime_int'\n" },
+        .{ "\npub fn flag() bool {\n    const n: i16 = -3;\n    return n; }", error.UnsupportedCondition, "n", "lib.zig:4:12: error: expected type 'bool', found 'i16'\n" },
+    }) |case| {
+        const files = [_]Session.Source{ root, .{ .path = good.path, .bytes = case[0] } };
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        for ([_]*Session{ &s, &fresh }) |session| {
+            try testing.expectError(case[1], session.beginFiles(&files, "main"));
+            const d = session.diagnostic orelse return error.ExpectedDiagnostic;
+            const start = std.mem.findLast(u8, case[0], case[2]).?;
+            try testing.expectEqual(start, d.span.start);
+            try testing.expectEqual(start, d.span.main);
+            try testing.expectEqual(start + case[2].len, d.span.end);
+            var buf: [128]u8 = undefined;
+            var w = Io.Writer.fixed(&buf);
+            try d.write(&w);
+            try testing.expectEqualStrings(case[3], w.buffered());
+        }
+    }
+    const restored = try s.compileFiles(&.{ root, good }, "main");
+    defer gpa.free(restored);
+    try testing.expectEqualSlices(u8, initial, restored);
+    try testing.expectEqual(null, s.diagnostic);
+    try testing.expectEqual(3, s.committed.?.reused);
 }
 
 test "a member initializer owns its range error, the caller owns a rejected call result" {
@@ -127,7 +174,6 @@ test "failed scalar edits point to the leaf, typed alias or argument that reject
 }
 
 test "module-local aliases and same-named siblings rebind across edits and rollback" {
-    const tests = @import("tests.zig");
     const root =
         \\const unused = @import("unused");
         \\export fn answer() u8 { return @import("api").pick() + @import("std").pick(); }
@@ -139,7 +185,7 @@ test "module-local aliases and same-named siblings rebind across edits and rollb
     const sibling = "pub fn pick() u8 { return @import(\"api\").pick(); }";
     const one = "pub fn pick() u8 { return 1; }";
     const two = "pub fn pick() u8 { return 2; }";
-    var heap = tests.simulationHeap();
+    var heap = helpers.simulationHeap();
     defer assert(heap.deinit() == 0);
     var retained = Session.init(heap.allocator());
     defer retained.deinit();
@@ -396,7 +442,6 @@ test "backend guards read the builtin namespace through aliases, never its spell
 }
 
 test "platform guards follow a redirected import even when a user namespace has the same field" {
-    const tests = @import("tests.zig");
     var s = Session.init(gpa);
     defer s.deinit();
     const body =
@@ -416,7 +461,7 @@ test "platform guards follow a redirected import even when a user namespace has 
         const image = try s.compile(source, "answer");
         defer gpa.free(image);
         try testing.expectEqual(reused, s.committed.?.reused);
-        if (tests.native) try tests.execute(image, .{ .exited = expected });
+        if (helpers.native) try helpers.execute(image, .{ .exited = expected });
     }
 }
 

@@ -140,6 +140,16 @@ test "integer bit casts require equal logical widths and abs returns unsigned" {
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: i8) i8 { return @abs(x); } export fn start() i8 { return f(1); }", "start"));
 }
 
+test "sub-byte locals do not inherit byte ranges or arithmetic" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { var x: u5 = 32; _ = &x; return x; }", "start"));
+    try testing.expectError(error.NarrowingReturn, s.begin("fn f(a: u8) u8 { var x: u3 = a; _ = &x; return x; } export fn start() u8 { return f(1); }", "start"));
+    inline for (.{ "x + 1", "x +% 1", "x +| 1", "x << 1", "~x", "@bitReverse(x)" }) |expr| {
+        try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { var x: u3 = 7; _ = &x; return " ++ expr ++ "; }", "start"));
+    }
+}
+
 test "signed operations agree with Zig on every byte pair and wider boundaries" {
     inline for (.{ i8, i16, i32, i64 }) |T| try checkSigned(T);
 }

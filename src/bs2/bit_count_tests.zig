@@ -44,7 +44,18 @@ test "nested counts use logical widths and typed constants fold before narrowing
     const image = try s.compile(
         \\fn count(x: u64) u7 { return @popCount(x); }
         \\fn zero() u0 { return 0; }
+        \\fn low(a: u5) u3 {
+        \\    var x: u5 = a;
+        \\    _ = &x;
+        \\    return @truncate(@abs(x));
+        \\}
+        \\comptime {
+        \\    var a: u5 = 29;
+        \\    a = low(a);
+        \\    if (a != 5) @compileError("wrong low bits");
+        \\}
         \\export fn start() u8 {
+        \\    if (@clz(low(25)) != 2) return 10;
         \\    const z: u0 = @ctz(@clz(@popCount(zero())));
         \\    if (z != 0) return 5;
         \\    if (@rem(@as(i8,-128),-1) != 0 or @mod(@as(i8,-128),-1) != 0) return 7;
@@ -75,19 +86,26 @@ fn checkCounts(comptime bits: usize) !void {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try s.begin(comptime std.fmt.comptimePrint(
-        \\export fn f(input: u8) u16 {{
-        \\    const x: u{d} = @truncate(input);
+        \\export fn f(input: u8, next: u8) u16 {{
+        \\    var x: u{d} = @truncate(input);
+        \\    const first = @abs(x);
+        \\    x = @intCast(next);
+        \\    if (first < x) return @as(u16, first) + 1000;
+        \\    if (first != x) return @as(u16, x) + 2000;
         \\    return @as(u16, @clz(x)) * 100 + @as(u16, @ctz(x)) * 10 + @as(u16, @popCount(x));
         \\}}
-        \\export fn start() u16 {{ return f(0); }}
+        \\export fn start() u16 {{ return f(0, 0); }}
     , .{bits}), "start");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const job = (try s.next(arena.allocator())).?;
     const page = try mapLeaf(job);
     defer std.posix.munmap(page);
-    const run: *const fn (u8) callconv(.c) u16 = @ptrCast(page.ptr);
+    const run: *const fn (u8, u8) callconv(.c) u16 = @ptrCast(page.ptr);
     const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const replay = try job.input.prepareReplay();
+    const limit = 1 << bits;
+    for (limit..256) |n| try testing.expectError(error.OutOfRange, replay.execute(&.{ 0, n }, &.{}, scratch, 3));
     for (0..256) |x| {
         var left: usize = bits;
         var right: usize = bits;
@@ -98,8 +116,11 @@ fn checkCounts(comptime bits: usize) !void {
             right = @min(right, i);
             ones += 1;
         }
-        const expected = left * 100 + right * 10 + ones;
-        try testing.expectEqual(expected, try job.input.execute(&.{x}, &.{}, scratch, 1));
-        try testing.expectEqual(expected, run(@intCast(x)));
+        const first = x % limit;
+        for ([_]usize{ first, first ^ 1 }) |next| {
+            const expected = if (first < next) first + 1000 else if (first > next) next + 2000 else left * 100 + right * 10 + ones;
+            try testing.expectEqual(expected, try replay.execute(&.{ x, next }, &.{}, scratch, 3));
+            try testing.expectEqual(expected, run(@intCast(x), @intCast(next)));
+        }
     }
 }

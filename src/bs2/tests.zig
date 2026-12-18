@@ -672,7 +672,9 @@ test "root constant checks survive failed edits and reject effects" {
     try testing.expectError(error.UnsupportedExpression, s.compile(body ++ "const value: i8 = blk: { @compileLog(42); break :blk -128; };", "main"));
     try testing.expect(s.diagnostic.?.reason == .unsupported_constant);
     try testing.expectError(error.TypeMismatch, s.compile(body ++ "const value = true;", "main"));
-    try testing.expect(s.diagnostic.?.reason == .constant_type_mismatch);
+    try testing.expectEqual(8, s.diagnostic.?.reason.found_bool.bits);
+    try testing.expect(s.diagnostic.?.reason.found_bool.signed);
+    try testing.expectEqualStrings("value", body[s.diagnostic.?.span.start..s.diagnostic.?.span.end]);
     try testing.expectError(error.Lowering, s.compile(body, "main"));
     try testing.expect(s.diagnostic.?.reason == .lowering);
     try testing.expectError(error.ExpressionTooDeep, s.compile(body ++ "const value = !flag; const flag = !value;", "main"));

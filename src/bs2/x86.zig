@@ -79,6 +79,7 @@ const Frame = struct {
                         continue;
                     },
                     .merge => {}, // Both predecessors supply RAX.
+                    .overflow => {}, // The preceding binary supplies flags.
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
@@ -134,7 +135,12 @@ const Frame = struct {
                             try f.use(b.rhs, false);
                         }
                     },
-                    .copy, .widen, .widen_signed, .narrow_signed, .nonnegative => |ref| try f.use(ref, false),
+                    inline .float_binary, .float_compare => |b| {
+                        try f.use(b.lhs, false);
+                        f.rax = null; // Loading lhs can overwrite a live rhs.
+                        try f.use(b.rhs, false);
+                    },
+                    .copy, .widen, .widen_signed, .narrow_signed, .nonnegative, .float_cast => |ref| try f.use(ref, false),
                     .narrow => |n| try f.use(n.operand, false),
                 }
                 f.rax = @intCast(i);
@@ -487,7 +493,24 @@ const Emitter = struct {
         }
     }
 
-    fn binary(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
+    fn floatOperands(e: *Emitter, lhs: ir.Ref, rhs: ir.Ref, swap: bool) !x86.Scalar {
+        const wide = e.frame.values[lhs].width == .qword;
+        const first: x86.Xmm = if (swap) .xmm1 else .xmm0;
+        const second: x86.Xmm = if (swap) .xmm0 else .xmm1;
+        try e.load(lhs);
+        try e.put(if (wide) .{ .movq_xmm_rax = first } else .{ .movd_xmm_eax = first });
+        try e.load(rhs);
+        try e.put(if (wide) .{ .movq_xmm_rax = second } else .{ .movd_xmm_eax = second });
+        return if (wide) .double else .single;
+    }
+
+    fn binary(e: *Emitter, index: usize) !void {
+        const value = e.frame.values[index];
+        const width = value.width;
+        const b = value.kind.binary;
+        const op = b.op;
+        const lhs = b.lhs;
+        const rhs = b.rhs;
         if (op.signedDivision()) return e.signedDivision(width, op, lhs, rhs);
         const wide = width == .qword;
         const add = op == .add or op == .add_signed or op == .add_wrap or op == .add_sat or op == .add_sat_signed;
@@ -511,7 +534,10 @@ const Emitter = struct {
         } else if (isMultiply(op)) {
             try e.load(lhs);
             try e.loadRcx(rhs);
-            const signed = op == .mul_signed or op == .mul_sat_signed;
+            // MUL and IMUL agree on the low bits, but not on overflow.
+            const next = index + 1;
+            const signed = op == .mul_signed or op == .mul_sat_signed or
+                (next < e.frame.values.len and e.frame.values[next].kind == .overflow and e.frame.values[next].kind.overflow == .signed);
             try e.put(switch (width) {
                 .byte => if (signed) .imul_cl else .mul_cl,
                 .word => if (signed) .imul_cx else .mul_cx,
@@ -711,10 +737,46 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     rel32[relocation] = e.bytes.items.len - 4;
                     relocation += 1;
                 },
+                .float_binary => |b| {
+                    const size = try e.floatOperands(b.lhs, b.rhs, false);
+                    try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = size, .op = switch (b.op) {
+                        .add => .add,
+                        .sub => .sub,
+                        .mul => .mul,
+                        .div => .div,
+                    } } });
+                    try e.put(if (size == .double) .movq_rax_xmm0 else .movd_eax_xmm0);
+                },
+                .float_compare => |b| {
+                    // Swap rather than negate: unordered operands satisfy neither < nor >=.
+                    const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte);
+                    try e.put(.{ .cmp_scalar_xmm0_xmm1 = .{ .size = size, .predicate = switch (b.op) {
+                        .eq => .eq,
+                        .neq => .neq,
+                        .lt, .gt => .lt,
+                        .lte, .gte => .lte,
+                    } } });
+                    try e.put(.movd_eax_xmm0);
+                    try e.put(.{ .shr_eax = 31 });
+                },
+                .float_cast => |ref| {
+                    try e.load(ref);
+                    if (v.width == .dword) {
+                        try e.put(.{ .movq_xmm_rax = .xmm0 });
+                        try e.put(.cvtsd2ss_xmm0_xmm0);
+                        try e.put(.movd_eax_xmm0);
+                    } else {
+                        try e.put(.{ .movd_xmm_eax = .xmm0 });
+                        try e.put(.cvtss2sd_xmm0_xmm0);
+                        try e.put(.movq_rax_xmm0);
+                    }
+                },
                 .unary => |u| try e.unary(v.width, u.op, u.operand),
                 .bit_count => |c| try e.bitCount(c),
                 .shift => |s| try e.emitShift(v.width, s.op, s.operand, s.count),
-                .binary => |b| try e.binary(v.width, b.op, b.lhs, b.rhs),
+                .binary => try e.binary(i),
+                // Spilling the low result uses MOV, which preserves OF and CF.
+                .overflow => |sign| try e.put(if (sign == .signed) .seto_al else .setc_al),
                 .copy => |ref| try e.load(ref),
                 .widen => |ref| {
                     try e.load(ref);
@@ -836,6 +898,81 @@ test "loop updates reuse dead parameter slots but preserve later reads and paral
             try testing.expectEqual(expected, run());
         }
         try testing.expectEqual(later == 3, slots[2] == slots[4]);
+    }
+}
+
+test "scalar floats replay and run natively like Debug Zig, including unordered branches" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var rng = std.Random.DefaultPrng.init(726);
+    inline for (.{ f32, f64 }, .{ ir.Width.dword, ir.Width.qword }) |F, width| {
+        const U = if (F == f32) u32 else u64;
+        const edges = [_]F{ 0, -0.0, 1, -1, 3, -5, std.math.floatMax(F), -std.math.floatMax(F), std.math.inf(F), -std.math.inf(F), std.math.nan(F), std.math.snan(F), std.math.floatTrueMin(F), std.math.floatMin(F) } ++
+            (if (F == f64) [_]F{ 0x1.000001p0, 0x1.000003p0, -0x1p-150, 0x1.0000000000001p-150, 0x1.ffffffp127 } else [_]F{});
+        const Op = enum { add, sub, mul, div, eq, neq, lt, lte, gt, gte, cast };
+        for (std.enums.values(Op)) |op| {
+            const result: ir.Value = switch (op) {
+                inline .add, .sub, .mul, .div => |tag| .{ .width = width, .kind = .{ .float_binary = .{ .op = @field(ir.FloatOp, @tagName(tag)), .lhs = 0, .rhs = 2 } } },
+                .cast => .{ .width = if (F == f32) .qword else .dword, .kind = .{ .float_cast = 0 } },
+                inline else => |tag| .{ .width = .byte, .kind = .{ .float_compare = .{ .op = @field(std.math.CompareOperator, @tagName(tag)), .lhs = 0, .rhs = 2 } } },
+            };
+            const values = [_]ir.Value{
+                .{ .width = width, .kind = .{ .parameter = 0 } },
+                .{ .width = width, .kind = .{ .parameter = 1 } },
+                // Force a live rhs in RAX before loading lhs.
+                .{ .width = width, .kind = .{ .copy = 1 } },
+                result,
+                .{ .width = .byte, .kind = .{ .constant = 0 } },
+            };
+            const compare = result.width == .byte;
+            const f: ir.Function = .{
+                .values = if (compare) &values else values[0..4],
+                .arguments = &.{},
+                .blocks = if (compare) &.{
+                    .{ .end = 5, .exit = .{ .branch = .{ .lhs = 3, .op = .neq, .rhs = 4, .signed = false, .yes = 1, .no = 2 } } },
+                    .{ .end = 5, .exit = .{ .ret = 3 } },
+                    .{ .end = 5, .exit = .{ .ret = 4 } },
+                } else &.{.{ .end = 4, .exit = .{ .ret = 3 } }},
+                .result = result.width,
+                .result_extension = if (compare) .unsigned else null,
+            };
+            const replay = try f.prepareReplay();
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const code = try emit(arena.allocator(), f);
+            const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            defer std.posix.munmap(page);
+            @memcpy(page, code.bytes);
+            try std.process.protectMemory(page, .{ .read = true, .execute = true });
+            const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+            var scratch: [5]u64 = undefined;
+            for (0..edges.len * edges.len + 1024) |i| {
+                const a: F = if (i < edges.len * edges.len) edges[i / edges.len] else @bitCast(rng.random().int(U));
+                const b: F = if (i < edges.len * edges.len) edges[i % edges.len] else @bitCast(rng.random().int(U));
+                const args = [_]u64{ @as(U, @bitCast(a)), @as(U, @bitCast(b)) };
+                errdefer std.debug.print("{s} {s} {x} {x}\n", .{ @typeName(F), @tagName(op), args[0], args[1] });
+                const expected: u64 = switch (op) {
+                    .add => @as(U, @bitCast(a + b)),
+                    .sub => @as(U, @bitCast(a - b)),
+                    .mul => @as(U, @bitCast(a * b)),
+                    .div => @as(U, @bitCast(a / b)),
+                    .eq => @intFromBool(a == b),
+                    .neq => @intFromBool(a != b),
+                    .lt => @intFromBool(a < b),
+                    .lte => @intFromBool(a <= b),
+                    .gt => @intFromBool(a > b),
+                    .gte => @intFromBool(a >= b),
+                    .cast => if (F == f32) @bitCast(@as(f64, a)) else @as(u32, @bitCast(@as(f32, @floatCast(a)))),
+                };
+                for ([_]u64{ try replay.execute(&args, &.{}, &scratch, 2), run(args[0], args[1]) }) |actual| {
+                    if (result.width == .qword and std.math.isNan(@as(f64, @bitCast(expected)))) {
+                        try testing.expect(std.math.isNan(@as(f64, @bitCast(actual))));
+                    } else if (result.width == .dword and std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(expected)))))) {
+                        try testing.expect(std.math.isNan(@as(f32, @bitCast(@as(u32, @intCast(actual))))));
+                    } else try testing.expectEqual(expected, actual);
+                }
+            }
+        }
     }
 }
 

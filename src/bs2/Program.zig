@@ -259,10 +259,22 @@ pub fn storageWidth(ty: Int) ir.Width {
     return @fromBackingInt(@as(u8, @intCast(ty.bits())));
 }
 
+pub const Payload = union(enum) {
+    boolean,
+    integer: Int,
+
+    pub fn scalar(ty: Payload) Scalar {
+        return switch (ty) {
+            .boolean => .boolean,
+            .integer => |int| .{ .integer = int },
+        };
+    }
+};
+
 pub const Scalar = union(enum) {
     boolean,
     integer: Int,
-    optional_integer: Int,
+    optional: Payload,
 
     pub fn fromRef(ref: Inst.Ref) !Scalar {
         return if (ref == .bool_type) .boolean else .{ .integer = try intType(ref) };
@@ -272,7 +284,7 @@ pub const Scalar = union(enum) {
         return switch (ty) {
             .boolean => .byte,
             .integer => |int| storageWidth(int),
-            .optional_integer => .qword,
+            .optional => .qword,
         };
     }
 
@@ -588,18 +600,20 @@ pub fn inlineBody(p: *const Program, decl: Decl) ?Zir.FnInfo {
 
 pub const Function = struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index };
 
-pub fn optionalInteger(p: *const Program, ref: Inst.Ref) !?Int {
+pub fn optionalPayload(p: *const Program, ref: Inst.Ref) !?Payload {
     if (ref == .none) return null;
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
-    const ty = try intType(p.data(i).un_node.operand);
+    const child = p.data(i).un_node.operand;
+    if (child == .bool_type) return .boolean;
+    const ty = try intType(child);
     if (storageWidth(ty) == .qword) return error.UnsupportedSignature;
-    return ty;
+    return .{ .integer = ty };
 }
 
-fn privateScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
+pub fn privateScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
     if (p.countType(ref)) |count| return .{ .integer = count };
-    if (try p.optionalInteger(ref)) |payload| return .{ .optional_integer = payload };
+    if (try p.optionalPayload(ref)) |payload| return .{ .optional = payload };
     return null;
 }
 
@@ -701,8 +715,8 @@ pub fn findMember(p: *const Program, decls: []const Inst.Index, name: []const u8
 
 pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {
     switch (ref) {
-        .zero, .zero_usize, .zero_u8 => return 0,
-        .one, .one_usize, .one_u8 => return 1,
+        .zero, .zero_usize, .zero_u8, .zero_u1 => return 0,
+        .one, .one_usize, .one_u8, .one_u1 => return 1,
         .negative_one => return -1,
         else => {},
     }

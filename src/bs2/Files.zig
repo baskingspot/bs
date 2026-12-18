@@ -128,12 +128,12 @@ pub const Decl = struct {
             .type_arg => |ref| try name.writer.print("t{d}", .{@backingInt(ref)}),
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .value_arg => |v| switch (v.ty) {
-                .optional_integer => return error.UnsupportedSignature,
+                .optional => return error.UnsupportedSignature,
                 .boolean => try name.writer.print("vb{d}", .{v.bits}),
                 .integer => |int| try name.writer.print("vi{d}:{d}", .{ @backingInt(int), v.bits }),
             },
             .inferred => |ty| switch (ty) {
-                .optional_integer => return error.UnsupportedSignature,
+                .optional => return error.UnsupportedSignature,
                 .boolean => try name.writer.writeByte('b'),
                 .integer => |int| try name.writer.print("i{d}", .{@backingInt(int)}),
             },

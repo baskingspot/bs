@@ -31,6 +31,14 @@ pub const Reason = union(enum) {
     unsupported_test,
 
     pub const Integer = struct { bits: u16, signed: bool };
+
+    /// Only these reasons belong to the operand being converted.
+    pub fn isConversion(reason: Reason) bool {
+        return switch (reason) {
+            .out_of_range, .narrowing, .expected_bool, .found_bool => true,
+            else => false,
+        };
+    }
 };
 
 /// The caller keeps the file path, source name and frontend message alive through write.
@@ -99,6 +107,9 @@ test "reasons preserve unsigned values, widths and one-based byte locations" {
     const cases = [_]struct { Reason, []const u8 }{
         .{ .{ .out_of_range = .{ .value = std.math.maxInt(u64), .bits = 32 } }, "type 'u32' cannot represent integer value '18446744073709551615'" },
         .{ .{ .narrowing = .{ .from = 32, .to = 8 } }, "expected type 'u8', found 'u32'" },
+        .{ .{ .expected_bool = null }, "expected type 'bool', found 'comptime_int'" },
+        .{ .{ .expected_bool = .{ .bits = 16, .signed = true } }, "expected type 'bool', found 'i16'" },
+        .{ .{ .found_bool = .{ .bits = 8, .signed = false } }, "expected type 'u8', found 'bool'" },
         .{ .{ .syntax = "expected expression" }, "expected expression" },
         .{ .{ .loop_limit = 16 }, "bs2 supports updating at most 16 distinct variables per loop" },
         .{ .{ .lowering = "unused local variable" }, "unused local variable" },

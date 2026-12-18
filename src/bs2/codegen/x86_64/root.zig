@@ -11,6 +11,8 @@ test {
 }
 
 pub const Condition = enum { eq, ne, below, above, below_equal, above_equal, less, greater, less_equal, greater_equal };
+pub const Scalar = enum(u8) { single = 0xf3, double = 0xf2 };
+pub const Xmm = enum { xmm0, xmm1 };
 
 /// Argument indices 0 through 5 select RDI, RSI, RDX, RCX, R8 and R9 in SysV order,
 /// or their low 32 bits for dword instructions.
@@ -24,6 +26,8 @@ pub const Instruction = union(enum) {
     call_rel32: i32,
     jnc_rel8: i8,
     jno_rel8: i8,
+    seto_al,
+    setc_al,
     je_rel8: i8,
     jnz_rel8: i8,
     jbe_rel8: i8,
@@ -46,6 +50,14 @@ pub const Instruction = union(enum) {
     mov_rax_rdx,
     mov_r10_rax,
     mov_rax_r10,
+    movd_xmm_eax: Xmm,
+    movq_xmm_rax: Xmm,
+    movd_eax_xmm0,
+    movq_rax_xmm0,
+    cvtss2sd_xmm0_xmm0,
+    cvtsd2ss_xmm0_xmm0,
+    scalar_xmm0_xmm1: struct { size: Scalar, op: enum(u8) { add = 0x58, sub = 0x5c, mul = 0x59, div = 0x5e } },
+    cmp_scalar_xmm0_xmm1: struct { size: Scalar, predicate: enum(u8) { eq = 0, lt = 1, lte = 2, neq = 4 } },
     cmp_rcx: u8,
     store_eax_rbp: i32,
     load_ecx_rbp: i32,
@@ -160,6 +172,8 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .call_rel32 => |d| immediate(out, "\xe8", d),
         .jnc_rel8 => |d| immediate(out, "\x73", d),
         .jno_rel8 => |d| immediate(out, "\x71", d),
+        .seto_al => put(out, "\x0f\x90\xc0"),
+        .setc_al => put(out, "\x0f\x92\xc0"),
         .je_rel8 => |d| immediate(out, "\x74", d),
         .jnz_rel8 => |d| immediate(out, "\x75", d),
         .jbe_rel8 => |d| immediate(out, "\x76", d),
@@ -276,6 +290,14 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .popcnt_rax_rax => put(out, "\xf3\x48\x0f\xb8\xc0"),
         .mov_ecx_eax => put(out, "\x89\xc1"),
         .shr_ecx => |n| if (n == 1) put(out, "\xd1\xe9") else immediate(out, "\xc1\xe9", n),
+        .movd_xmm_eax => |reg| put(out, &.{ 0x66, 0x0f, 0x6e, if (reg == .xmm0) 0xc0 else 0xc8 }),
+        .movq_xmm_rax => |reg| put(out, &.{ 0x66, 0x48, 0x0f, 0x6e, if (reg == .xmm0) 0xc0 else 0xc8 }),
+        .movd_eax_xmm0 => put(out, "\x66\x0f\x7e\xc0"),
+        .movq_rax_xmm0 => put(out, "\x66\x48\x0f\x7e\xc0"),
+        .cvtss2sd_xmm0_xmm0 => put(out, "\xf3\x0f\x5a\xc0"),
+        .cvtsd2ss_xmm0_xmm0 => put(out, "\xf2\x0f\x5a\xc0"),
+        .scalar_xmm0_xmm1 => |s| put(out, &.{ @backingInt(s.size), 0x0f, @backingInt(s.op), 0xc1 }),
+        .cmp_scalar_xmm0_xmm1 => |s| put(out, &.{ @backingInt(s.size), 0x0f, 0xc2, 0xc1, @backingInt(s.predicate) }),
         .shr_eax => |n| if (n == 1) put(out, "\xd1\xe8") else immediate(out, "\xc1\xe8", n),
         .cmp_cl => |n| immediate(out, "\x80\xf9", n),
         .shl_eax_cl => put(out, "\xd3\xe0"),
@@ -362,11 +384,21 @@ fn put(out: []u8, bytes: []const u8) !usize {
 test "GNU as --64 encodings and exact buffer bounds" {
     const cases = [_]struct { Instruction, []const u8 }{
         .{ .push_rbp, "\x55" },
+        .{ .{ .movd_xmm_eax = .xmm1 }, "\x66\x0f\x6e\xc8" },
+        .{ .{ .movq_xmm_rax = .xmm0 }, "\x66\x48\x0f\x6e\xc0" },
+        .{ .movd_eax_xmm0, "\x66\x0f\x7e\xc0" },
+        .{ .movq_rax_xmm0, "\x66\x48\x0f\x7e\xc0" },
+        .{ .cvtss2sd_xmm0_xmm0, "\xf3\x0f\x5a\xc0" },
+        .{ .cvtsd2ss_xmm0_xmm0, "\xf2\x0f\x5a\xc0" },
+        .{ .{ .scalar_xmm0_xmm1 = .{ .size = .single, .op = .div } }, "\xf3\x0f\x5e\xc1" },
+        .{ .{ .cmp_scalar_xmm0_xmm1 = .{ .size = .double, .predicate = .neq } }, "\xf2\x0f\xc2\xc1\x04" },
         .{ .mov_rbp_rsp, "\x48\x89\xe5" },
         .{ .{ .call_rel32 = 0 }, "\xe8\x00\x00\x00\x00" },
         .{ .{ .add_al = 0xfe }, "\x04\xfe" },
         .{ .{ .jnc_rel8 = 2 }, "\x73\x02" },
         .{ .{ .jno_rel8 = 2 }, "\x71\x02" },
+        .{ .seto_al, "\x0f\x90\xc0" },
+        .{ .setc_al, "\x0f\x92\xc0" },
         .{ .{ .je_rel8 = 2 }, "\x74\x02" },
         .{ .{ .jcc_rel32 = .{ .condition = .less, .displacement = 1 } }, "\x0f\x8c\x01\x00\x00\x00" },
         .{ .{ .jcc_rel32 = .{ .condition = .greater_equal, .displacement = 1 } }, "\x0f\x8d\x01\x00\x00\x00" },

@@ -60,6 +60,7 @@ pub const History = struct {
     pub fn deinit(h: *History) void {
         for (h.rules.items) |rule| h.gpa.free(rule);
         h.rules.deinit(h.gpa);
+        h.* = undefined;
     }
 
     /// Current paths borrow rule. Replayed paths borrow history until the
