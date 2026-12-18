@@ -217,9 +217,6 @@ pub fn build(b: *std.Build) void {
     const syntax = domains.group("syntax_tests");
     syntax.addImport(frontend.name, frontend.module);
     syntax.addImport("names", names);
-    // Keep fixture edits out of the driver and host tests' input graphs.
-    const session_tests = domains.group("session_tests");
-    for (bs2.import_table.keys(), bs2.import_table.values()) |name, dep| session_tests.addImport(name, dep);
     unit_step.dependOn(bs2_step);
     const coverage = domains.add("tooling/coverage");
     coverage.addImport("session", bs2);
@@ -260,10 +257,13 @@ pub fn build(b: *std.Build) void {
     b.step("bs2", "Install the experimental Debug compiler").dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
     b.step("test-bs2-driver", "Replay compiler server updates").dependOn(&driver_tests.step);
-    // Both hosts use the full compiler. Compile it once for the pair.
-    const host = domains.group("host_tests");
-    host.addImport(frontend.name, frontend.module);
-    for (driver.import_table.keys(), driver.import_table.values()) |name, dep| host.addImport(name, dep);
+    // Both hosts exercise the same compiler as the session fixtures. Give
+    // them this root's Session so the test binary compiles it only once.
+    const session_tests = domains.group("session_tests");
+    for (bs2.import_table.keys(), bs2.import_table.values()) |name, dep| session_tests.addImport(name, dep);
+    for (driver.import_table.keys(), driver.import_table.values()) |name, dep| {
+        session_tests.addImport(name, if (dep == bs2) session_tests else dep);
+    }
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         const inputs = b.addWriteFiles();
         _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");

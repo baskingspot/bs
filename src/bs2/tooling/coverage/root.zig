@@ -8,7 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const frontend = @import("frontend");
-const Session = @import("session");
+const Session = @import("session").Session;
 const runner = @import("test_runner");
 
 const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;

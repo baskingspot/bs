@@ -28,7 +28,7 @@ const Sema = @import("Sema.zig");
 const test_start = @import("test_start.zig");
 const x86 = @import("x86.zig");
 
-const Session = @This();
+pub const Session = @This();
 const Scheduler = scheduler.Scheduler(*const ir.Function, []const u8);
 const Allocator = std.mem.Allocator;
 pub const Source = Files.Source;
