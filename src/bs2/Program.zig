@@ -4200,12 +4200,22 @@ fn codeAlignment(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !st
 pub const Signature = struct {
     // Every cached call retains this column. Fixed array lengths and
     // dependent slice sentinels share the record slot for scalar children.
-    const Named = struct { file: []const u8, ref: Inst.Ref };
+    const Named = struct {
+        file: []const u8,
+        ref: Inst.Ref,
+
+        fn create(arena: Allocator, p: *const Program, ref: Inst.Ref) !*const Named {
+            const named = try arena.create(Named);
+            named.* = .{ .file = p.file_path, .ref = ref };
+            return named;
+        }
+    };
     aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array: extern struct { len: u32, row_len: u32 }, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result },
     sentinel_slices: std.bit_set.Static(max_parameters),
     incomplete: std.bit_set.Static(max_parameters),
     address_params: std.bit_set.Static(max_parameters),
     named_params: std.bit_set.Static(max_parameters),
+    named_result: ?*const Named = null,
     callbacks: std.bit_set.Static(max_parameters),
     scalars: [max_parameters]Scalar,
     passing: [max_parameters]pointer.Passing,
@@ -5253,7 +5263,7 @@ pub const Signature = struct {
     }
 
     fn sameParameters(a: *const Signature, b: *const Signature, comptime mode: enum { replay, callback }) bool {
-        if (a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
+        if (a.named_result != null or b.named_result != null or a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
         if (mode == .callback and a.c_abi != b.c_abi) return false;
         if (a.variadic != b.variadic or a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
@@ -5922,6 +5932,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
     if (depth >= 64 or proto.noalias_bits != 0) return error.UnsupportedSignature;
     // The field occupies one pointer. Only a call or assignment needs the
     // completed layout of the record returned through that pointer.
+    var named_result: ?*const Signature.Named = null;
     const result_type: Result = result: {
         if (owner) |container| if (proto.result.toIndex()) |i| if (p.tag(i) == .decl_val) {
             const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(container), try p.declName(proto.result));
@@ -5930,9 +5941,15 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
                 break :result .{ .record = try p.recordType(container) orelse return error.UnsupportedSignature };
             }
         };
+        // Resolve enum identity in the current file graph, like named parameters.
+        if (proto.result.toIndex()) |i| if (!proto.c_convention and p.namedSignatureType(i)) {
+            named_result = try Signature.Named.create(arena, p, proto.result);
+            break :result .plain_void;
+        };
         break :result try p.callbackResult(proto.result, resolver, owner);
     };
     var sig: Signature = .init(proto.params.len, result_type, &.{});
+    sig.named_result = named_result;
     if (proto.c_convention) sig.useCConvention();
     if (proto.alignment) |ref| sig.code_alignment = try p.codeAlignment(proto.alignment_body, ref);
     var layout: CallLayout = .empty;
@@ -5998,10 +6015,8 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             else => return error.UnsupportedSignature,
         };
         sig.setElement(i, elem orelse {
-            const named = try arena.create(Signature.Named);
-            named.* = .{ .file = p.file_path, .ref = operand };
             sig.named_params.set(i);
-            sig.aggregate_info[i] = .{ .named = named };
+            sig.aggregate_info[i] = .{ .named = try Signature.Named.create(arena, p, operand) };
             // A named value may be an empty record. Charge its actual
             // width when the indirect call resolves the prototype.
             if (sig.passing[i] != .value) _ = try layout.place(.{ .passing = sig.passing[i] });

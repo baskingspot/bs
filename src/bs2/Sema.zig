@@ -8664,7 +8664,7 @@ const NamedParams = struct {
     };
 
     fn unsupportedCallback(params: *const NamedParams) bool {
-        if (params.result != null or params.union_result != null) return true;
+        if (params.union_result != null) return true;
         for (params.records, params.vectors, params.unions) |r, v, u| if (r != null or v != null or u != null) return true;
         return false;
     }
@@ -14103,8 +14103,10 @@ fn errorIdentity(s: *Sema, value: Local) !ir.Ref {
 const CallbackParams = struct {
     signature: *const Program.Signature,
     enums: [Program.max_parameters]?*const Enum = @splat(null),
+    result_enum: ?*const Enum = null,
 
     fn matches(expected: CallbackParams, s: *Sema, actual: CallbackParams, nested: bool) anyerror!bool {
+        if (expected.result_enum != actual.result_enum) return false;
         for (expected.enums, actual.enums) |a, b| if (a != b) return false;
         const a = expected.signature;
         const b = actual.signature;
@@ -14142,11 +14144,18 @@ fn fieldSignature(s: *Sema, record: *const Program.Record, cb: Program.Record.Ca
 }
 
 fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
-    if (proto.named_params.count() == 0) return .{ .signature = proto };
+    if (proto.named_result == null and proto.named_params.count() == 0) return .{ .signature = proto };
     const sig = try s.arena.create(Program.Signature);
     sig.* = proto.*;
     sig.named_params = .empty;
     var result: CallbackParams = .{ .signature = sig };
+    if (proto.named_result) |named| {
+        const file = s.files.by_path.get(named.file).?;
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+        sig.result = try params.resolveResult(named.ref, false);
+        result.result_enum = params.result orelse return error.UnsupportedSignature;
+        sig.named_result = null;
+    }
     var it = proto.named_params.iterator(.{});
     while (it.next()) |index| {
         const named = proto.aggregate_info[index].named;
@@ -14401,13 +14410,14 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
     info.signature.discarded = .empty;
     if (use == .infer) {
         if (bound.decl.linkage != .normal or named.unsupportedCallback() or bound.file.program.inlineBody(bound.decl) != null) return error.UnsupportedSignature;
+        if (named.result != null) return error.UnsupportedSignature;
         for (named.enums) |e| if (e != null) return error.UnsupportedSignature;
     }
     if (use == .check) {
         const params = try s.callbackParams(use.check);
         if (use.check.codeAlignmentBytes() > info.signature.codeAlignmentBytes()) return error.TypeMismatch;
         if (bound.decl.linkage != .normal or named.unsupportedCallback()) return error.TypeMismatch;
-        if (!try params.matches(s, .{ .signature = &info.signature, .enums = named.enums }, false)) return error.TypeMismatch;
+        if (!try params.matches(s, .{ .signature = &info.signature, .enums = named.enums, .result_enum = named.result }, false)) return error.TypeMismatch;
     }
     return .{
         .decl = bound,
@@ -31485,6 +31495,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     if (s.query_depth == 0) s.retention.calls_indirect = true;
     if (s.retention.check_indirect == null) s.retention.check_indirect = output.borrow.check;
     const raw = try s.callValue(callee.ptr, sig, &frame);
+    if (params.result_enum) |ty| return .enumResult(ty, sig.result, raw);
     const value = if (ctx.names != null) try s.translateErrors(sig.result, raw, sig.result.storage(), ctx) else raw;
     return .{ .emitted = .{ .ty = sig.result, .value = value, .result_ptr = output.result_ptr, .borrows_local = output.borrow.local, .context_owner = output.borrow.context_owner, .owns_table = output.owns_table } };
 }
@@ -33690,6 +33701,7 @@ fn externFunctionType(s: *Sema, ref: Inst.Ref) !?Local {
 }
 
 fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionType {
+    if (sig.named_result != null) return error.UnsupportedSignature;
     const params = try s.arena.alloc(FunctionType.Param, sig.count);
     for (params, 0..) |*param, index| {
         const slot = try s.arena.create(Local);

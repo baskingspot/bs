@@ -1760,6 +1760,51 @@ test "qualified opaque callback results retain identity after a failed edit" {
     try testing.expectEqualSlices(u8, image, replay);
 }
 
+test "callback enum results keep their identity through aliases and failed edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const api = @import("api.zig");
+        \\const Ops = struct { swap: *const fn (api.A) api.Result };
+        \\fn swap(x: api.A) api.Target { return if (x == .off) .on else .off; }
+        \\fn invoke(cb: *const fn (api.A) api.Forward) api.Consumer { return cb(.off); }
+        \\export fn start() u8 {
+        \\    const ops = Ops{ .swap = swap };
+        \\    const direct = swap(.on);
+        \\    const indirect = invoke(ops.swap);
+        \\    return if (direct == .off and indirect == .on) 42 else 1;
+        \\}
+    ;
+    const types = "pub const A = enum(u1) { off, on }; pub const B = enum(u1) { off, on };";
+    const result = "pub const Result = A;";
+    const forward = "pub const Forward = Result;";
+    const target = "pub const Target = A;";
+    const consumer = "pub const Consumer = A;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "api.zig", .bytes = types ++ result ++ forward ++ target ++ consumer },
+    };
+    const image = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    const original = files[1].bytes;
+    inline for (.{
+        types ++ result ++ forward ++ "pub const Target = B;" ++ consumer,
+        types ++ result ++ "pub const Forward = B;" ++ target ++ consumer,
+        types ++ result ++ forward ++ target ++ "pub const Consumer = B;",
+    }) |edit| {
+        files[1].bytes = edit;
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.TypeMismatch, fresh.compileFiles(&files, "start"));
+        try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+        files[1].bytes = original;
+        const restored = try s.compileFiles(&files, "start");
+        defer testing.allocator.free(restored);
+        try testing.expectEqualSlices(u8, image, restored);
+    }
+}
+
 test "immutable dispatch table replays fallible methods with nested slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
