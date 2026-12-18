@@ -1015,6 +1015,38 @@ test "comptime size assertions follow factory field layout edits" {
     try tests.checkFiles(&s, &files, "start", 8);
 }
 
+test "imported extern records place named packed fields, aliases and arrays in declaration order" {
+    const root =
+        \\const R = @import("api.zig").R;
+        \\fn size(comptime T: type) usize { return @sizeOf(T); }
+        \\export fn start() usize {
+        \\    return size(R) * 10000000000 + @alignOf(R) * 100000000 + @offsetOf(R, "mask") * 1000000 +
+        \\        @offsetOf(R, "id") * 10000 + @offsetOf(R, "stamp") * 100 + @offsetOf(R, "tail");
+        \\}
+    ;
+    const api =
+        \\const Id = u16;
+        \\const Stamp = extern struct { sec: i64, nanos: u32 };
+        \\pub const R = extern struct { tag: u8, mask: Mask, id: Id, stamp: Stamp, tail: [3]u32 };
+        \\
+    ;
+    var files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "api.zig", .bytes = undefined } };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ u32, u64, u128, u32 }) |T| {
+        const name = @typeName(T);
+        const Mask = packed struct(T) { flags: T };
+        const R = extern struct { tag: u8, mask: Mask, id: u16, stamp: extern struct { sec: i64, nanos: u32 }, tail: [3]u32 };
+        files[1].bytes = api ++ "const Mask = packed struct(" ++ name ++ ") { flags: " ++ name ++ " };";
+        try tests.checkFiles(&s, &files, "start", @sizeOf(R) * 10000000000 + @alignOf(R) * 100000000 + @offsetOf(R, "mask") * 1000000 +
+            @offsetOf(R, "id") * 10000 + @offsetOf(R, "stamp") * 100 + @offsetOf(R, "tail"));
+    }
+    inline for (.{ "packed struct { flags: u32 }", "packed struct(u24) { flags: u24 }", "struct { flags: u32 }" }) |bad| {
+        files[1].bytes = api ++ "const Mask = " ++ bad ++ ";";
+        try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
+    }
+}
+
 test "file checks and replay follow nested extern layouts without runtime records" {
     const body =
         \\const Outer = extern struct { tag: u8, flags: Flags, pairs: [2]Pair, tail: [1]u32 };

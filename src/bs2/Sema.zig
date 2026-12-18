@@ -11121,12 +11121,16 @@ fn checkExternField(p: *const Program, field: Inst.Ref) !void {
         if (ty == .void_type or ty == .bool_type or Program.floatWidth(ty) != null) return;
         const value = p.typeValue(ty);
         const int = if (value == .layout_int) value.layout_int else value.integer() catch return error.UnsupportedUnionType;
-        return switch (int.bits()) {
-            0, 8, 16, 32, 64, 128 => {},
-            else => error.UnsupportedUnionType,
-        };
+        return checkExternInt(int);
     }
     return error.ExpressionTooDeep;
+}
+
+fn checkExternInt(int: Int) !void {
+    switch (int.bits()) {
+        0, 8, 16, 32, 64, 128 => {},
+        else => return error.UnsupportedUnionType,
+    }
 }
 
 // Intern named declarations across expansions, never local captures.
@@ -25275,6 +25279,32 @@ const PointerLayout = struct {
         return ref;
     }
 
+    fn externNamed(q: LayoutQuery, field: *Field, depth: u32) !Layout {
+        const s = q.sema;
+        const walk = q.scalar.?.walk;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&q.file.program.zir, try q.file.program.scalarBody(field.raw.type_body), null, &fields);
+        var origin: Files.Origin = .empty;
+        const member = try s.files.memberType(s.arena, q.file, walk.container, path, &walk.reached, &origin);
+        const p = &member.file.program;
+        if (namespace.structIndex(&p.zir, member.ref)) |i| {
+            const decl = p.zir.getStructDecl(i);
+            if (decl.layout == .@"packed") {
+                // Extern fields require an explicit ABI-compatible backing type.
+                if (decl.backing_int_type_body == null) return error.UnsupportedUnionType;
+                const ty = try s.packedLayout(.{ .file = member.file, .ref = member.ref }, walk, depth + 1);
+                try checkExternInt(ty.carrier);
+                return integerLayout(s, ty.carrier);
+            }
+            if (decl.layout != .@"extern") return error.UnsupportedUnionType;
+            return recordStorage(s, .{ .file = s.files.by_path.getIndex(member.file.path).?, .container = i, .name = member.prefix }, field, depth, &walk.reached);
+        }
+        try checkExternField(p, member.ref);
+        const scalar = try Program.Scalar.fromRef(member.ref);
+        field.value = .{ .scalar = scalar };
+        return scalar.layout();
+    }
+
     fn resolve(s: *Sema, ns: Files.Namespace, depth: u32) anyerror!PointerLayout {
         if (depth >= 64) return error.ExpressionTooDeep;
         const file = s.files.by_path.values()[ns.file];
@@ -25302,14 +25332,18 @@ const PointerLayout = struct {
             f.ty = try fieldType(q, f.*, depth);
             field.* = .{ .raw = f };
             const first = f.type_body[0];
-            if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call) {
+            const tag = if (f.ty.toIndex()) |i| p.tag(i) else null;
+            if (tag == .field_call) {
                 field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, f.*, &reached);
                 layout.* = field.factory.?.layout;
-            } else if (order == .auto and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type) {
+            } else if (order == .@"extern" and (tag == .decl_val or tag == .field_ptr_load)) {
+                layout.* = try externNamed(q, field, depth);
+            } else if (tag == .array_type) {
+                if (order == .@"extern") try checkExternField(p, f.ty);
                 const array = try p.arrayType(try p.scalarBody(f.type_body));
                 const len = std.math.cast(u32, try p.integer(array.len)) orelse return error.Overflow;
                 layout.* = try (try Program.Scalar.fromRef(array.elem_type)).layout().array(len);
-            } else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type_sentinel) {
+            } else if (tag == .array_type_sentinel) {
                 if (order == .@"extern") try checkExternField(p, f.ty);
                 const a = (try q.sequenceType(f.ty.toIndex().?, depth)).array;
                 field.value = .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
@@ -32549,6 +32583,12 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
                 if (path.fields.len == 0) if (try s.file.recordTypeArgument(path.start.decl)) |ty| return .{ .record_type = ty };
                 if (try s.recordFromPath(path)) |record| {
                     const file = s.files.by_path.get(record.file).?;
+                    // An extern layout resolved across declarations belongs to
+                    // this analysis, not Program's file-local record cache.
+                    if (record.kind == .@"extern") if (file.program.decls.getIndex(record.name)) |idx| {
+                        if (namespace.container(&file.program.zir, file.program.decls.values()[idx]) == record.inst)
+                            return .{ .record_type = .{ .record = record, .symbol = file.symbols[idx] } };
+                    };
                     return .{ .record_type = try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature };
                 }
             }
