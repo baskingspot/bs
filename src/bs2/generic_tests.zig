@@ -2323,6 +2323,58 @@ test "comptime anytype forwards declarations and replays the selected callback" 
     });
 }
 
+test "generic callback arguments keep their defining file and recheck the prototype after edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn score(x: anytype) u8 { return x + 2; }
+        \\export fn start() u8 { return lib.apply(score, 10) + lib.apply(lib.score, 20); }
+    };
+    const apply = "pub fn apply(comptime op: fn(anytype) u8, x: u8) u8 { return op(x); }";
+    var files = [_]Session.Source{ root, .{ .path = "lib.zig", .bytes = apply ++ "pub fn score(x: anytype) u8 { return x + 7; }" } };
+    try tests.checkFiles(&s, &files, "start", 39);
+    files[1].bytes = apply ++ "pub fn score(x: anytype) u8 { return x - 4; }";
+    try tests.checkFiles(&s, &files, "start", 28);
+    files[1].bytes = apply ++ "pub fn score(x: anytype) bool { return x == 20; }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "generic callbacks propagate errors through their declared result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn apply(comptime op: fn(anytype) anyerror!u8, n: u8) anyerror!u8 { return try op(n); }
+        \\fn read(x: anytype) anyerror!u8 { if (x == 3) return error.Bad; return x + 7; }
+        \\export fn start() u8 { return (apply(read, 4) catch 1) + (apply(read, 3) catch 19); }
+    , "start", 30);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn ignore(comptime _: fn(anytype) anyerror!u8) void {}
+        \\fn other(_: anytype) anyerror!bool { return false; }
+        \\export fn start() u8 { ignore(other); return 0; }
+    , "start"));
+}
+
+test "generic addresses specialize at calls and share only the declaring namespace's storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    const A = struct { var bit = false; fn put(x: anytype) void { bit = x; } };
+        \\    const B = struct { var bit: bool = true; fn put(x: anytype) void { bit = x; } };
+        \\    const a = &A.put;
+        \\    const b = &B.put;
+        \\    a(true);
+        \\    b(false);
+        \\    const f = &score;
+        \\    if (A.bit and !B.bit) return f(@as(u8, 10)) + f(@as(u4, 6));
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, "fn score(x: anytype) u8 { return @bitSizeOf(@TypeOf(x)); }" ++ body, "start", 12);
+    try tests.checkSource(&s, "fn score(x: anytype) u8 { return x - 1; }" ++ body, "start", 14);
+}
+
 test "comptime anytype delays generic callback specialization until the call" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

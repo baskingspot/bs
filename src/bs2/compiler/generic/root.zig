@@ -109,6 +109,14 @@ pub const Signature = struct {
 
 pub const Error = error{UnsupportedSignature};
 
+pub fn hasGenericParameters(zir: Zir, func: Inst.Index) bool {
+    const info = zir.getFnInfo(func);
+    for (info.param_body[0..info.total_params_len]) |param| {
+        if (zir.instructions.items(.tag)[@backingInt(param)] != .param) return true;
+    }
+    return false;
+}
+
 /// Neither noinline nor noalias changes the default Zig calling convention.
 pub fn isRegular(zir: Zir, func: Inst.Index) bool {
     const inst = zir.instructions.get(@backingInt(func));
@@ -514,7 +522,10 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             const func = (try operand(zir, body[0], inner[inner.len - 1])).toIndex() orelse return error.UnsupportedSignature;
             if (zir.instructions.items(.tag)[@backingInt(func)] != .func) return error.UnsupportedSignature;
             const info = zir.getFnInfo(func);
-            if (inner.len != info.total_params_len + 2 or inner[inner.len - 2] != func) return error.UnsupportedSignature;
+            if (info.param_body_inst != body[0] or info.body.len != 0 or inner[inner.len - 2] != func) return error.UnsupportedSignature;
+            // Prototype return types are evaluated in the enclosing block.
+            const result_body = inner[info.total_params_len .. inner.len - 2];
+            if (result_body.len != 0) _ = try Callback.checkType(zir, result_body, info.ret_ty_ref, &.{});
             return .{ .prototype = .{ .func = func, .outer = params } };
         },
         .ptr_type => {

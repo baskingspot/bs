@@ -88,7 +88,7 @@ pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []co
 }
 
 // Do not drop comptime work when handing just the final operand to Program.
-fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, outer: []const Binding) !Inst.Ref {
+pub fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, outer: []const Binding) !Inst.Ref {
     if (body.len == 0) {
         const index = ref.toIndex() orelse return ref;
         for (outer) |binding| if (binding.param == index) return binding.ty;

@@ -2510,7 +2510,8 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
         if (decl.kind != .@"const") return error.TypeMismatch;
         if (try p.constantArray(decl) == null and !try p.isThisBody(decl.type_body orelse return error.TypeMismatch)) return error.TypeMismatch;
     }
-    const symbol = try s.symbols.print(":local:{d}:{s}:{d}:{s}", .{ s.caller.symbol.len, s.caller.symbol, ordinal, name });
+    const scope = try s.localScope(ordinal);
+    const symbol = try s.symbols.print("{s}:{s}", .{ scope.prefix, name });
     const owner = s.namespaces.items[ordinal].owner;
     const bound: Files.Decl = .init(s.file, decl, symbol);
     var walk: ScalarWalk = .{};
@@ -10180,7 +10181,15 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return arrayAddress(value.sequence);
         },
         .ref, .decl_ref => {
-            if (try s.functionAddress(ref)) |value| return .{ .function_pointer = try s.runtimeCallback(value) };
+            if (try s.functionAddress(ref)) |value| {
+                const decl = try s.callback(try s.callbackKey(value));
+                const owner = &decl.file.program;
+                if (decl.decl.value_body) |body| {
+                    const func = (try owner.result(body)).toIndex() orelse return error.ExpectedFunction;
+                    if (Program.generic.hasGenericParameters(owner.zir, func)) return .{ .function = value };
+                }
+                return .{ .function_pointer = try s.runtimeCallback(value) };
+            }
             if (try s.localAt(ref, depth)) |base| {
                 if (base == .union_value) return (base.union_value.address orelse return error.TypeMismatch).parent(s);
                 if (base == .union_slot) return base.union_slot.parent(s);
@@ -11733,12 +11742,17 @@ fn dataAddress(s: *Sema, binding: Binding) !ir.Ref {
 fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, reached: std.ArrayList(Files.Namespace)) !Binding {
     const decl = if (bound.index) |index| bound.file.declaration(index) else member: {
         const owner = bound.owner orelse return error.UnsupportedDeclaration;
-        if (s.caller.enclosing) |e| if (bound.file == s.file and owner == e.owner and (e.factory != null or e.source != null)) {
-            if (e.factory != null or bound.decl.kind != .@"var" or bound.decl.is_threadlocal or bound.decl.linkage != .normal) return error.UnsupportedDeclaration;
-            const name = s.file.program.zir.nullTerminatedString(bound.decl.name);
-            var member: Files.Decl = .init(s.file, bound.decl, try s.symbols.print("{s}:{s}", .{ e.prefix, name }));
-            member.enclosing = e;
-            break :member member;
+        if (s.caller.enclosing) |e| if (bound.file == s.file and owner == e.owner) {
+            if (e.factory) |factory| if (factory.origin != .local) return error.UnsupportedDeclaration;
+            // A sibling write and an outer field read share the namespace's
+            // storage, even when the writing method has several instances.
+            if (e.source != null) {
+                if (bound.decl.kind != .@"var" or bound.decl.is_threadlocal or bound.decl.linkage != .normal) return error.UnsupportedDeclaration;
+                const symbol = try s.symbols.print("{s}:{s}", .{ e.prefix, bound.file.program.zir.nullTerminatedString(bound.decl.name) });
+                var member: Files.Decl = .init(bound.file, bound.decl, symbol);
+                member.enclosing = e;
+                break :member member;
+            }
         };
         // Every relocation is rebound on replay. Within this revision, all
         // spellings of a member must point at one cell in its defining file.
@@ -11762,6 +11776,7 @@ fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.S
     var binding = try s.globalData(target, order, storage, walk.reached);
     const global = binding.dependency.kind.global;
     const ty = global.ty;
+    if (ty == .scalar and ty.scalar != .integer) return error.UnsupportedSignature;
     if (global.indirect != null or underaligned(ty, global.alignment)) return error.UnsupportedSignature;
     if (global.read_only and spec.child != null and spec.access.writable) return error.TypeMismatch;
     if (ty == .record and spec.access.optional) return error.TypeMismatch;
@@ -12875,7 +12890,7 @@ fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
         const binding = try s.globalBinding(ref) orelse return error.TypeMismatch;
         const global = binding.dependency.kind.global;
         const ty = try global.scalar();
-        if (underaligned(global.ty, global.alignment)) return error.UnsupportedSignature;
+        if (ty != .integer or underaligned(global.ty, global.alignment)) return error.UnsupportedSignature;
         return .{ .ptr = try s.dataAddress(binding), .ty = ty.integer, .writable = !global.read_only, .field_alignment = global.alignment, .local_storage = false };
     };
     if (ref.toIndex()) |i| if (switch (s.file.program.tag(i)) {
@@ -24227,6 +24242,18 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
     return s.bindMethod(file, scope, member);
 }
 
+// A generic callback has no runtime signature until the body calls it.
+// Resolve each source prototype with its own namespace and ZIR indices.
+fn declaredPrototype(s: *Sema, decl: Files.Decl, func: Inst.Index) !*const FunctionType {
+    if (s.inline_depth >= 16) return error.DepthExceeded;
+    var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
+    child.beginFunction();
+    child.inline_depth = s.inline_depth + 1;
+    child.resumeOutput(s);
+    defer s.resumeOutput(&child);
+    return child.prototype(func);
+}
+
 fn callbackSignature(s: *Sema, key: *const Program.Argument.Callback) !Program.Signature {
     const decl = try s.callback(key);
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing };
@@ -25522,7 +25549,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 break :blk .{ .string = try s.symbols.dupe(u8, bytes) };
             } else if (param.ty == .prototype) blk: {
                 const key = try s.functionArgument(arg, depth + 1);
-                try sig.checkCallback(callee, param.ty.prototype, &try s.callbackSignature(key));
+                const proto = param.ty.prototype;
+                if (Program.generic.hasGenericParameters(callee.zir, proto.func)) {
+                    const source = try s.callback(key);
+                    const func = (try source.file.program.result(source.decl.value_body orelse return error.ExpectedFunction)).toIndex() orelse return error.ExpectedFunction;
+                    const expected = try s.declaredPrototype(decl, proto.func);
+                    const actual = try s.declaredPrototype(source, func);
+                    if (!try expected.same(actual.*, s, proto.func)) return error.TypeMismatch;
+                } else try sig.checkCallback(callee, proto, &try s.callbackSignature(key));
                 break :blk .{ .function = key };
             } else if (Program.Signature.namedComptime(callee, param)) blk: {
                 const expected = try s.namedType(decl.file, param.ty.ref, null);
@@ -28295,6 +28329,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             }
             if (try s.globalBinding(d.un_node.operand)) |binding| {
                 const ty = try binding.dependency.kind.global.scalar();
+                if (ty != .integer) return error.TypeMismatch;
                 return (try s.loadScalar(try s.dataAddress(binding), ty)).integer;
             }
             const local = try s.loadVariable(d.un_node.operand);

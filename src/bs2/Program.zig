@@ -1449,13 +1449,13 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
     return .{ .access = .{ .writable = ptr.passing == .writable, .optional = optional }, .child = elem, .address = address };
 }
 
-fn integerGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declared: Inst.Ref, operand: Inst.Ref) !Global {
+fn scalarGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declared: Inst.Ref, operand: Inst.Ref) !Global {
     for (body) |i| switch (p.tag(i)) {
         .int, .negate => {},
         else => return error.UnsupportedExpression,
     };
     return .{
-        .ty = .{ .scalar = .{ .integer = try intType(declared) } },
+        .ty = .{ .scalar = try Scalar.fromRef(declared) },
         .indirect = null,
         .operand = operand,
         .owner = null,
@@ -1477,7 +1477,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     const operand = try p.result(body);
     const ty = if (decl.type_body) |annotation| blk: {
         const declared = try p.result(annotation);
-        if (annotation.len == 1) return p.integerGlobal(decl, body[0 .. body.len - 1], declared, operand);
+        if (annotation.len == 1) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
         if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
             if (try pointer.decode(&p.zir, declared)) |outer| {
                 if (outer.passing == .many) if (try pointer.decode(&p.zir, outer.elem)) |inner| {
@@ -1488,10 +1488,11 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (annotation.len != 2 or annotation[0].toRef() != declared) return error.UnsupportedDeclaration;
         break :blk declared;
     } else blk: {
+        if (operand == .bool_true or operand == .bool_false) return p.scalarGlobal(decl, body[0 .. body.len - 1], .bool_type, operand);
         if (operand.toIndex()) |i| if (p.tag(i) == .as_node and body.len >= 2 and body[body.len - 2] == i) {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (cast.dest_type.toIndex() != null) return error.UnsupportedDeclaration;
-            return p.integerGlobal(decl, body[0 .. body.len - 2], cast.dest_type, cast.operand);
+            return p.scalarGlobal(decl, body[0 .. body.len - 2], cast.dest_type, cast.operand);
         };
         // T{ ... } starts with the type name. recordFields checks the
         // initializer's actual container against this type when encoding.
@@ -3603,6 +3604,18 @@ pub const Signature = struct {
             if (actual.error_params.isSet(i) or actual.passing[i] != .value or actual.aggregate_info[i].record != null or
                 !std.meta.eql(try p.resolveType(ty, sig), actual.scalars[i])) return error.TypeMismatch;
         }
+        if (info.ret_ty_ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
+            const expected = try p.callbackResult(info.ret_ty_ref, null);
+            // A comptime callback is called directly, so widening the error
+            // set doesn't require matching indirect-call status codes.
+            if (expected == .error_void and actual.result == .error_void) {
+                const dest = expected.error_void orelse return;
+                if (dest.missing(actual.result.error_void orelse return error.TypeMismatch) != null) return error.TypeMismatch;
+                return;
+            }
+            if (!expected.same(actual.result)) return error.TypeMismatch;
+            return;
+        };
         const ret = try proto.result(zir);
         const expected: Result = if (sig.isVoid(ret)) .plain_void else .{ .scalar = try p.resolveType(ret, sig) };
         if (!std.meta.eql(expected, actual.result)) return error.TypeMismatch;
