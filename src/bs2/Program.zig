@@ -472,8 +472,8 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
         else => {},
     };
     if (try p.optionalPayload(f.ty)) |payload| {
-        if (payload != .integer) return error.UnsupportedSignature;
-        return .{ .optional = payload.integer };
+        if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
+        return .{ .optional = payload };
     }
     const name = try p.declName(f.ty);
     if (prefix.len != 0) {
@@ -711,7 +711,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .tagged => |t| t.layout,
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.leaf.layout().array(a.rows orelse 1),
-            .optional => |int| try (Scalar{ .integer = int }).layout().array(2),
+            .optional => |payload| try payload.optionalLayout(),
             .optional_error => ErrorSet.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
             .slice, .slice_string, .record_slice => .{ .size = 16, .alignment = 8 },
@@ -832,6 +832,7 @@ pub fn storageWidth(ty: Int) ir.Width {
 }
 
 pub const Payload = union(enum) {
+    never,
     void_value,
     boolean,
     integer: Int,
@@ -847,10 +848,17 @@ pub const Payload = union(enum) {
         };
     }
 
+    // A zero-bit child still needs a presence byte unless it has no values.
+    pub fn optionalLayout(ty: Payload) !Layout {
+        const child = ty.scalar().layout();
+        if (ty == .never) return child;
+        return .{ .size = try std.math.add(u32, child.size, child.alignment), .alignment = child.alignment };
+    }
+
     pub fn scalar(ty: Payload) Scalar {
         return switch (ty) {
             // Only the presence bit matters. Use the private zero-bit carrier.
-            .void_value => .{ .integer = zero_bit },
+            .never, .void_value => .{ .integer = zero_bit },
             .boolean => .boolean,
             .integer => |int| .{ .integer = int },
             .float => |width| .{ .float = width },
@@ -978,7 +986,7 @@ pub const Record = struct {
         callback: CallbackField,
         scalar: Scalar,
         array: FieldArray,
-        optional: Int,
+        optional: Payload,
         optional_many,
         many_z, // [*:0]const u8
         optional_error: *error_flow.Capture,
@@ -2823,7 +2831,7 @@ pub const Factory = struct {
                 const arg = try f.capture(p, slot);
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
             }
-            if (try f.capturedType(p, body)) |ref| return .{ .scalar = try Scalar.fromElementRef(ref) };
+            if (try f.capturedType(p, body)) |ref| return if (ref == .void_type) .void_value else .{ .scalar = try Scalar.fromElementRef(ref) };
             if (p.tag(body[0]) == .optional_type) return p.autoField(field, f.owner, "", null);
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val and field.ty == body[0].toRef()) {
                 const name = try p.declName(field.ty);
@@ -2842,6 +2850,12 @@ pub const Factory = struct {
             }
         }
         if (field.ty != body[body.len - 2].toRef()) return error.UnsupportedSignature;
+        if (body.len == 3 and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
+            const child = try f.capturedArgument(p, body[0]);
+            if (child.is(.void_type)) return .{ .optional = .void_value };
+            if (child.is(.noreturn_type)) return .{ .optional = .never };
+            return .{ .optional = .{ .integer = try child.integer() } };
+        }
         if (body.len == 4 and p.tag(body[2]) == .optional_type and p.data(body[2]).un_node.operand == body[1].toRef()) {
             const ptr = try pointer.decode(&p.zir, body[1].toRef()) orelse return error.UnsupportedSignature;
             if (!ptr.passing.isMany() or ptr.passing.terminated() or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
@@ -3421,6 +3435,7 @@ pub const Signature = struct {
     pub fn isVoid(sig: *const Signature, ty: generic.Type) bool {
         return switch (ty) {
             .ref => |ref| ref == .void_type,
+            .parameter => |i| sig.instance[i] == .type_arg and sig.instance[i].type_arg.is(.void_type),
             .type_of => |i| sig.instance[i] == .void_value,
             else => false,
         };
@@ -3994,7 +4009,7 @@ pub const Signature = struct {
             sig.result = switch (spec.wrapper) {
                 .plain => .plain_void,
                 .fallible => .{ .error_void = set },
-                .optional => return error.UnsupportedSignature,
+                .optional => .{ .scalar = .{ .optional = .void_value } },
             };
             return;
         }
@@ -4265,6 +4280,8 @@ pub fn optionalPayload(p: *const Program, ref: Inst.Ref) !?Payload {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
     const child = p.data(i).un_node.operand;
+    if (child == .noreturn_type) return .never;
+    if (child == .u0_type) return .{ .integer = zero_bit };
     if (child == .void_type) return .void_value;
     if (child == .bool_type) return .boolean;
     if (floatWidth(child)) |width| {

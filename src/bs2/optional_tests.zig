@@ -9,6 +9,82 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "zero-bit optional fields have independent presence bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { a: ?u0, b: ?void, c: ?noreturn };
+        \\fn check(live: bool) u8 {
+        \\    var s = S{ .a = null, .b = {}, .c = null };
+        \\    if (live) s.a = 0;
+        \\    if (s.b != {} or s.c != null) unreachable;
+        \\    s.b = null;
+        \\    if (s.a == null) return 3;
+        \\    if (s.a.? != 0 or s.b != null) unreachable;
+        \\    return 7;
+        \\}
+        \\export fn start() u8 {
+        \\    if (@sizeOf(S) != 2) unreachable;
+        \\    const a = comptime check(true);
+        \\    const b = comptime check(false);
+        \\    if (a != 7 or b != 3) unreachable;
+        \\    return check(true) * 10 + check(false);
+        \\}
+    , "start", 73);
+    try tests.checkSource(&s,
+        \\fn unwrap(x: ?u0) u8 {
+        \\    _ = x.?;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return unwrap(null); }
+    , "start", error.ReachedUnreachable);
+}
+
+test "generic void field wraps a live value even when read from runtime storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, comptime v: T) u8 {
+        \\    const With = struct { value: T, n: u8 };
+        \\    var w: With = undefined;
+        \\    w = .{ .value = v, .n = 4 };
+        \\    const S = struct { x: ?T };
+        \\    var s: S = .{ .x = null };
+        \\    if (s.x == v) unreachable;
+        \\    s.x = w.value;
+        \\    if (s.x == null or s.x != v) unreachable;
+        \\    _ = s.x.?;
+        \\    return w.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = comptime check(void, {});
+        \\    return n + check(void, {});
+        \\}
+    , "start", 8);
+}
+
+test "optional noreturn runs the call once and only the null path continues" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn nothing(p: *u8) ?noreturn {
+        \\    p.* += 1;
+        \\    return null;
+        \\}
+        \\fn check() u8 {
+        \\    var n: u8 = 1;
+        \\    if (nothing(&n)) |_| @compileError("live");
+        \\    nothing(&n) orelse return n;
+        \\    @compileError("continued");
+        \\}
+        \\export fn start() u8 {
+        \\    if (@sizeOf(?noreturn) != 0) unreachable;
+        \\    if (comptime check() != 3) unreachable;
+        \\    return check();
+        \\}
+    , "start", 3);
+}
+
 test "optional arrays snapshot the payload and keep writes on the taken path" {
     var s = Session.init(gpa);
     defer s.deinit();

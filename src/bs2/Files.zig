@@ -336,6 +336,7 @@ pub const Decl = struct {
     }
 
     fn writeScalar(writer: *Io.Writer, ty: Program.Scalar) !void {
+        if (ty == .optional and ty.optional == .never) return writer.writeAll("On");
         if (ty == .optional and ty.optional == .void_value) return writer.writeAll("Ov");
         if (ty == .optional) try writer.writeByte('O');
         switch (if (ty == .optional) ty.optional.scalar() else ty) {

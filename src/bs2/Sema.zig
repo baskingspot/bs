@@ -765,7 +765,7 @@ const Local = union(enum) {
             .boolean => .{ .boolean = ref },
             .float => .{ .float = ref },
             .integer => |int| .{ .integer = Operand.typed(int, ref) },
-            .optional => |payload| .{ .optional = .{ .ty = payload, .ref = ref } },
+            .optional => |payload| if (payload == .never) .optional_noreturn else .{ .optional = .{ .ty = payload, .ref = ref } },
         };
     }
 
@@ -1955,7 +1955,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     // Vector arguments contain only immutable numbers, including spill limbs.
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg) return local;
-    if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
+    if (local == .void_value or local == .null_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
     if (local == .pointer_info or local == .array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple) {
@@ -4724,6 +4724,7 @@ const LayoutQuery = struct {
             .ptr_type => if (try q.singlePointer(ref, depth) != null) return pointerShape(false, false),
             .optional_type => {
                 const child = p.data(i).un_node.operand;
+                if (child == .noreturn_type) return .{ .layout = try Program.Payload.optionalLayout(.never), .bits = null };
                 const payload = try q.shape(child, depth + 1, shapes);
                 return .{ .layout = try PointerLayout.payloadLayout(payload.layout, !payload.has_null_niche), .bits = null };
             },
@@ -4785,6 +4786,7 @@ const LayoutQuery = struct {
         if (ty.is(.void_type) or (ty == .small and ty.small == Program.zero_bit)) return .{ .layout = .{ .size = 0, .alignment = 1 }, .bits = 0 };
         if (ty == .optional) {
             const child = ty.optional.scalar();
+            if (child.zeroBit()) return .{ .layout = try ty.optional.optionalLayout(), .bits = null };
             const layout = if (child == .integer) PointerLayout.integerLayout(q.sema, child.integer) else child.layout();
             return .{ .layout = try PointerLayout.payloadLayout(layout, true), .bits = null };
         }
@@ -5575,9 +5577,10 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
         const pos = offset + field.offset;
         switch (field.ty) {
             .scalar => |ty| try s.storeZonScalar(ptr, pos, ty, child),
-            .optional => |int| {
-                const value = try s.scalarLocal(try zonConvert(.{ .integer = int }, try zonLeaf(child)));
-                try s.storeOptional(ptr, pos, try s.splitOptionalOperand(.{ .integer = int }, value));
+            .optional => |payload| {
+                if (payload != .integer) return error.UnsupportedZonValue;
+                const value = try s.scalarLocal(try zonConvert(payload.scalar(), try zonLeaf(child)));
+                try s.storeOptional(ptr, pos, try s.splitOptionalOperand(payload, value));
             },
             .slice => |slice| {
                 if (slice.writable or slice.optional or !slice.elem.same(.{ .scalar = .{ .integer = byte } })) return error.UnsupportedZonValue;
@@ -5636,11 +5639,12 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
         .scalar => |ty| try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), ty),
-        .optional => |int| blk: {
+        .optional => |payload| blk: {
             // Only null bypasses scalar evaluation. Preserve annotations and
             // source locations on the original path for integer defaults.
             if ((p.unalias(initializer, null) catch initializer) == .null_value) break :blk .null_value;
-            break :blk try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), .{ .integer = int });
+            if (payload != .integer) return error.UnsupportedExpression;
+            break :blk try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), payload.scalar());
         },
         .tag => |tag| blk: {
             // Replay already rebound the layout. Resolve the tag again without
@@ -10346,6 +10350,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return .{ .wide = try s.wideOperand(try s.infer(cast.operand, depth + 1, null), int) };
             }
             if (target == .optional_comptime_int) return .{ .optional_literal = try s.optionalLiteral(cast.operand, depth + 1) };
+            if (target == .optional and target.optional == .never) return s.optionalNever(cast.operand, depth + 1);
             if (target == .optional) return .{ .optional = try s.optionalValue(target.optional, cast.operand, depth + 1) };
             if (target == .single_pointer) {
                 const one = target.single_pointer;
@@ -11607,7 +11612,8 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     };
 }
 
-fn localWord(s: *const Sema, value: Local) !struct { Program.Scalar, ir.Ref } {
+fn localWord(s: *Sema, value: Local) !struct { Program.Scalar, ir.Ref } {
+    if (value == .optional_noreturn) return .{ .{ .optional = .never }, try s.coerce(.{ .literal = 1 }, usize_type) };
     if (value == .float) return .{ .{ .float = s.values.items[value.float].width }, value.float };
     return value.scalarArgument();
 }
@@ -11905,7 +11911,7 @@ const OptionalSlot = struct {
 
 // Wide and address-taken optionals use the same layout as embedded values.
 fn bindOptionalSlot(s: *Sema, ref: Inst.Ref, opt: Local.Optional) !void {
-    const ptr = try s.stackSpace(try opt.ty.scalar().layout().array(2));
+    const ptr = try s.stackSpace(try opt.ty.optionalLayout());
     try s.storeOptional(ptr, 0, opt);
     try s.locals.put(s.arena, ref, .{ .optional_slot = .{ .ptr = ptr, .ty = opt.ty } });
 }
@@ -12138,7 +12144,6 @@ fn optionalLiteral(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Number {
 }
 
 fn optionalValue(s: *Sema, payload: Program.Payload, ref: Inst.Ref, depth: u32) !Local.Optional {
-    if (payload == .integer and payload.integer == Program.zero_bit) return error.UnsupportedSignature;
     if (payload.scalar().storage() == .qword) return s.wideOptionalValue(payload, ref, depth);
     return .{ .ty = payload, .ref = try s.scalarValue(.{ .optional = payload }, ref, depth) };
 }
@@ -12182,13 +12187,14 @@ fn splitOptionalOperand(s: *Sema, payload: Program.Payload, value: Local) !Local
 
 fn optionalOperand(s: *Sema, payload: Program.Payload, value: Local) !ir.Ref {
     // Packed null is distinct even from a present zero.
-    if (value == .null_value) return s.coerce(.{ .literal = 1 }, ir.Width.qword.integer());
+    if (value == .null_value or (payload == .never and value == .optional_noreturn)) return s.coerce(.{ .literal = 1 }, ir.Width.qword.integer());
     if (value == .optional and std.meta.eql(value.optional.ty, payload)) return value.optional.ref;
     return s.packPayload(try s.payloadBits(payload, value));
 }
 
 fn payloadBits(s: *Sema, payload: Program.Payload, value: Local) !ir.Ref {
     return switch (payload) {
+        .never => error.TypeMismatch,
         .void_value => if (value == .void_value) try s.coerce(.{ .literal = 0 }, byte) else return error.TypeMismatch,
         .boolean => if (value == .boolean) value.boolean else return error.TypeMismatch,
         .integer => |int| if (value == .integer) try s.coerce(value.integer, int) else return error.TypeMismatch,
@@ -12782,6 +12788,7 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
     }
     if (!try s.isArrayType(i)) {
         if (try s.localUnion(ty)) |u| if (u.kind != .tagged or u.fields.count() == 1) return .{ .union_slot = try s.unionSlot(u, null) };
+        if (try s.localRecord(ty)) |record| return .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } };
         const owner = try s.localContainer(i.toRef()) orelse i;
         const local = if (p.tag(owner) == .extended or p.tag(owner) == .decl_val) try s.bodyRecord(owner) else null;
         const record = local orelse try s.tryImportRecord(i.toRef()) orelse return null;
@@ -14561,14 +14568,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             };
             _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });
         },
-        .optional => |int| {
-            const payload: Program.Payload = .{ .integer = int };
-            const opt: Local.Optional = if (payload.scalar().storage() == .qword)
-                try s.wideOptionalValue(payload, operand, depth + 1)
-            else
-                .{ .ty = payload, .ref = try s.scalarValue(.{ .optional = payload }, operand, depth + 1) };
-            try s.storeOptional(ptr, offset, opt);
-        },
+        .optional => |payload| try s.storeOptional(ptr, offset, try s.optionalValue(payload, operand, depth + 1)),
         .tag => try s.storeTag(ptr, offset, try s.fieldEnum(record.?, ty), operand, depth),
         else => return error.UnsupportedBody,
     }
@@ -14981,10 +14981,10 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (overridden) continue;
         initialized += 1;
         if (field.ty == .optional) {
-            const int = field.ty.optional;
+            const payload = field.ty.optional;
             const value = observed.read.value;
-            const bits = if (value == .null_value) null else (try s.constant(value.integer.number, int)).kind.constant;
-            const opt = try s.optionalConstant(.{ .ty = int, .bits = bits });
+            const bits = if (value == .null_value) null else (try s.constant(value.integer.number, payload.integer)).kind.constant;
+            const opt = try s.optionalScalarConstant(payload, bits);
             try s.storeOptional(ptr, offset + field.offset, opt.optional);
             continue;
         }
@@ -16453,7 +16453,8 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             continue;
         }
         if (field.ty == .optional) {
-            const value = try s.loadOptional(src, field.offset, .{ .integer = field.ty.optional });
+            if (field.ty.optional == .never) continue;
+            const value = try s.loadOptional(src, field.offset, field.ty.optional);
             try s.storeOptional(dest, field.offset, value.optional);
             continue;
         }
@@ -16574,6 +16575,7 @@ const PointerLayout = struct {
         const ty = p.typeValue(child);
         if (ty == .layout_int) return payloadLayout(integerLayout(s, ty.layout_int), child != ref);
         if (child.toIndex() == null) {
+            if (child != ref) if (try p.optionalPayload(ref)) |payload| return payload.optionalLayout();
             const scalar = try Program.Scalar.fromRef(child);
             if (child == ref) field.value = .{ .scalar = scalar };
             return payloadLayout(scalar.layout(), child != ref);
@@ -16852,8 +16854,8 @@ const PointerField = struct {
     fn valueType(f: PointerField) !Program.Record.FieldType {
         if (f.errors) |codes| return .{ .optional_error = codes };
         if (try f.file.program.optionalPayload(f.ty)) |payload| {
-            if (payload != .integer) return error.UnsupportedSignature;
-            return .{ .optional = payload.integer };
+            if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
+            return .{ .optional = payload };
         }
         return .{ .scalar = try Program.Scalar.fromRef(f.ty) };
     }
@@ -16885,8 +16887,13 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
 // Storage uses Zig's trailing presence byte. A null payload can
 // be undefined, so only load it on the present edge.
 fn loadOptional(s: *Sema, ptr: ir.Ref, offset: u32, payload: Program.Payload) !Local {
+    if (payload == .never) return .optional_noreturn;
     const width = payload.scalar().storage();
     const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = offset + payload.scalar().layout().size } } });
+    if (payload.scalar().zeroBit()) {
+        const absent = try s.binary(.xor, byte, .typed(byte, present), .{ .literal = 1 });
+        return .typed(.{ .optional = payload }, try s.coerce(absent, usize_type));
+    }
     const split = (try s.runtimeCompare(.neq, present, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
     const raw = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
     const bits = if (payload == .integer) try s.restorePadding(payload.integer, raw, .low) else raw;
@@ -16903,11 +16910,14 @@ fn loadOptional(s: *Sema, ptr: ir.Ref, offset: u32, payload: Program.Payload) !L
 
 fn storeOptional(s: *Sema, ptr: ir.Ref, offset: u32, opt: Local.Optional) !void {
     const payload = opt.ty;
+    if (payload == .never) return;
     const width = payload.scalar().storage();
-    const bits = if (opt.status != null) opt.ref else try s.unpackPayload(opt.ref, width);
     const status = opt.status orelse try s.intCast(.typed(usize_type, opt.ref), byte, false);
     const present = try s.binary(.xor, byte, .typed(byte, status), .{ .literal = 1 });
-    _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });
+    if (!payload.scalar().zeroBit()) {
+        const bits = if (opt.status != null) opt.ref else try s.unpackPayload(opt.ref, width);
+        _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });
+    }
     _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + payload.scalar().layout().size, .value = try s.coerce(present, byte) } } });
 }
 
@@ -19391,6 +19401,12 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     if (p.tree.nodeTag(stmt) == .@"catch" and p.tag(block) == .block) {
         return s.catchStatement(block, result, depth, .statement);
     }
+    if (p.tree.nodeTag(stmt) == .@"orelse" and p.tag(block) == .block) {
+        const cond = try p.conditional(block);
+        const edge = try s.branch(cond.condition, depth + 1);
+        if (edge != .known or edge.known) return unsupported;
+        return s.selectedStatements(block, p.tree.nodeData(stmt).node_and_node[1], cond.no, result, depth);
+    }
     const branch_ast = p.tree.fullIf(stmt) orelse return unsupported;
     if (p.tag(block) == .switch_block_err_union) {
         const sw = p.zir.getSwitchBlock(block);
@@ -21738,9 +21754,9 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         };
         const shape = s.optionalBinding(arg) orelse if (s.outer) |outer| outer.optionalBinding(arg) else null;
         const inferred = if (shape == null) try s.queryOperand(arg) else null;
-        if (shape != null or inferred.? == .optional) {
+        if (shape != null or inferred.? == .optional or inferred.? == .optional_noreturn) {
             if (enum_peer != null or optional_peer or error_peers.items.len != 0 or type_peer) return error.TypeMismatch;
-            const child = shape orelse inferred.?.optional.ty;
+            const child: Program.Payload = shape orelse if (inferred.? == .optional_noreturn) .never else inferred.?.optional.ty;
             if (payload) |prev| if (!std.meta.eql(prev, child)) return error.TypeMismatch;
             payload = child;
             if (args.len == 1) break;
@@ -22092,6 +22108,7 @@ fn optionalType(s: *Sema, i: Inst.Index) !?Local {
 }
 
 fn optionalScalarType(ty: Program.TypeValue) !?Program.TypeValue {
+    if (ty.is(.noreturn_type)) return .{ .optional = .never };
     if (ty.is(.comptime_int_type)) return .optional_comptime_int;
     if (ty.is(.void_type)) return .{ .optional = .void_value };
     const scalar = ty.scalar() catch return null;
@@ -25781,7 +25798,11 @@ fn infoPayload(binding: Local) !Local {
         .vector => |v| .{ .vector_info = v },
         .array => |a| .{ .array_info = a },
         .optional_comptime_int => .{ .optional_info = .{ .ref = .comptime_int_type } },
-        .optional => |payload| .{ .optional_info = if (payload == .void_value) .{ .ref = .void_type } else try scalarTypeValue(payload.scalar()) },
+        .optional => |payload| .{ .optional_info = switch (payload) {
+            .never => .{ .ref = .noreturn_type },
+            .void_value => .{ .ref = .void_type },
+            else => try scalarTypeValue(payload.scalar()),
+        } },
         .single_pointer => |ptr| blk: {
             if (ptr.optional) {
                 var child = binding.type_value;
@@ -26172,7 +26193,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (f.enumeration) |e| return s.loadTag(ptr.ptr, f.offset, e);
         const field_type = try f.valueType();
         if (field_type == .optional_error) return s.loadOptionalError(ptr.ptr, f.offset, field_type.optional_error);
-        if (field_type == .optional) return s.loadOptional(ptr.ptr, f.offset, .{ .integer = field_type.optional });
+        if (field_type == .optional) return s.loadOptional(ptr.ptr, f.offset, field_type.optional);
         const scalar = field_type.scalar;
         return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } }));
     }
@@ -26352,7 +26373,7 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
             .ty = try s.fieldEnum(record.ty, f.ty),
             .ref = try s.add(.{ .width = Program.storageWidth(tag.ty), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
         } },
-        .optional => |int| try s.loadOptional(record.ptr, f.offset, .{ .integer = int }),
+        .optional => |payload| try s.loadOptional(record.ptr, f.offset, payload),
         .optional_error => |codes| try s.loadOptionalError(record.ptr, f.offset, codes),
         .scalar => |ty| .typed(ty, if (ty.zeroBit()) try s.add(try s.constant(0, Program.zero_bit)) else try s.add(.{ .width = ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } })),
         .slice_string, .slice => blk: {

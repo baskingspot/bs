@@ -116,11 +116,12 @@ pub const RecordOutput = struct {
                 continue;
             }
             if (ty == .optional) {
-                const payload: Program.Scalar = .{ .integer = ty.optional };
+                if (ty.optional == .never) continue;
+                const payload = ty.optional.scalar();
                 const size = payload.layout().size;
                 const present = try mem.load(address + base + size, 1);
                 try out.words.append(arena, .{ .offset = base + size, .width = .byte, .bits = present, .bytes = null });
-                if (present == 0) continue;
+                if (present == 0 or size == 0) continue;
                 ty = .{ .scalar = payload };
             }
             if (ty == .slice) {
