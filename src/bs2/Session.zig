@@ -169,7 +169,7 @@ const Snapshot = struct {
             if (owner == null) {
                 for (file.program.checks) |i| try q.checks.append(q.scratch, .{ .file = file, .index = i });
             } else {
-                for (zir.getStructDecl(container).decls) |i| {
+                for (zir.typeDecls(container)) |i| {
                     const decl = zir.getDeclaration(i);
                     if (decl.linkage == .@"export") return error.UnsupportedDeclaration;
                     if (decl.kind == .@"comptime") try q.checks.append(q.scratch, .{ .file = file, .index = i });
@@ -272,7 +272,7 @@ const Snapshot = struct {
         queue.main = try root.program.mainParameter(main.decl);
         const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
         switch (result) {
-            .record, .array, .slice, .error_slice => return error.UnsupportedEntry,
+            .record, .optional_record, .array, .slice, .optional_slice, .error_slice => return error.UnsupportedEntry,
             .plain_void => {}, // Sema returns zero for void.
             .error_void => s.startup.result = .error_void,
             .scalar, .error_scalar => {
@@ -292,7 +292,7 @@ const Snapshot = struct {
         var targets: std.ArrayList(Sema.Target) = .empty;
         if (queue.main) |m| {
             var reached: std.ArrayList(Files.Namespace) = .empty;
-            s.files.checkMinimal(scratch, m.ty, &reached) catch |err| {
+            s.files.checkMainParameter(scratch, m.ty, &reached) catch |err| {
                 if (err == error.MissingFile) return s.files.missing.?;
                 return err;
             };

@@ -904,6 +904,40 @@ test "padded division checks the quotient only when it is the result" {
     };
 }
 
+test "decimal digits use the old remainder before each checked compound division" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn digit(pos: usize, ch: u8) void;
+        \\export fn emit(count: usize, capacity: usize, divisor: usize) usize {
+        \\    var pos = capacity;
+        \\    var n = count;
+        \\    while (true) {
+        \\        pos -= 1;
+        \\        digit(pos, '0' + @as(u8, @intCast(n % 10)));
+        \\        n /= divisor;
+        \\        if (n == 0) break;
+        \\    }
+        \\    return pos;
+        \\}
+        \\export fn start() usize { return emit(0, 1, 10); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(s.gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const replay = try job.input.prepareReplay();
+    try testing.expectEqual(1, try replay.execute(&.{ 102, 4, 10 }, &.{
+        .{ .arguments = &.{ 3, '2' }, .result = 0 },
+        .{ .arguments = &.{ 2, '0' }, .result = 0 },
+        .{ .arguments = &.{ 1, '1' }, .result = 0 },
+    }, scratch, 32));
+    try testing.expectError(error.Overflow, replay.execute(&.{ 1, 0, 10 }, &.{}, scratch, 32));
+    try testing.expectError(error.DivisionByZero, replay.execute(&.{ 9, 1, 0 }, &.{
+        .{ .arguments = &.{ 0, '9' }, .result = 0 },
+    }, scratch, 32));
+}
+
 test "ceiling division folds page counts and checks a runtime divisor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

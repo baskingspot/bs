@@ -40,6 +40,83 @@ test "tuple literal indices must be static and in range" {
     try testing.expectError(error.RuntimeArgument, s.compile("fn index() usize { return 1; }" ++ prefix ++ "index()]; }", "main"));
 }
 
+test "byte-aligned many pointers count whole words from an unaligned address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn words(xs: []const u8, first: usize, seed: u32) u32 {
+        \\    var sum = seed;
+        \\    for (@as([*]align(1) const u32, @ptrCast(xs.ptr))[first..xs.len >> 2]) |word| sum +%= word;
+        \\    return sum;
+        \\}
+        \\export fn probe(off: usize, len: usize, first: usize, seed: u32) u32 {
+        \\    return words("0123456789abcdef"[off..off+len], first, seed);
+        \\}
+        \\export fn main() u32 { return probe(1, 11, 0, 7); }
+    ;
+    try s.begin(source, "main");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    const data = "0123456789abcdef";
+    for (0..4) |off| for (0..13) |len| for (0..2) |first| {
+        const seed = std.math.maxInt(u32) - @as(u32, @intCast(len));
+        const result = graph.execute(&.{ off, len, first, seed }, &frames, &scratch, .{ .blocks = 64 }, &mem);
+        if (first > len / 4) {
+            try testing.expectError(error.OutOfBounds, result);
+            continue;
+        }
+        var expected = seed;
+        for (first..len / 4) |i| expected +%= std.mem.readInt(u32, data[off + 4 * i ..][0..4], .little);
+        try testing.expectEqual(expected, try result);
+    };
+}
+
+test "many pointer casts count complete destination elements and drop sentinel guarantees" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const words =
+        \\export fn main() u32 {
+        \\    const xs: []const u8 = "abcdef";
+        \\    const p: [*]align(1) const u32 = @ptrCast(xs);
+    ;
+    try tests.checkSource(&s, words ++ "return p[0]; }", "main", 0x64636261);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(words ++ "return p[1]; }", "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(words ++ "return p[1..2][0]; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn word(p: [*]const u32) u32 { return p[0]; }" ++ words ++ "return word(p); }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn terminated(p: [*:0]const u8) u8 { return p[0]; }
+        \\export fn main() u8 {
+        \\    const xs: [:0]const u8 = "abc";
+        \\    const p: [*]const u8 = @ptrCast(xs);
+        \\    return terminated(p);
+        \\}
+    , "main"));
+}
+
+test "many pointer views preserve const, alignment and stack lifetime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const start = "fn read(xs: []const u8) u32 { const p = @as(";
+    const end = ", @ptrCast(xs.ptr)); return p[0]; } export fn main() u32 { return read(\"abcd\"); }";
+    try tests.checkSource(&s, start ++ "[*]align(1) const u16" ++ end, "main", 0x6261);
+    try testing.expectError(error.TypeMismatch, s.compile(start ++ "[*]align(1) u32" ++ end, "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(start ++ "[*]align(2) const u32" ++ end, "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(start ++ "[*]const u32" ++ end, "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn read(xs: []const u8) []const u32 { return @as([*]align(1) const u32, @ptrCast(xs.ptr))[0..xs.len >> 2]; }
+        \\export fn main() usize { return read("abcd").len; }
+    , "main"));
+    const view = "fn view(p: [*]const u8) []const u8 { return p[0..1]; }";
+    try tests.checkSource(&s, view ++ "export fn main() usize { return view(\"abc\").len; }", "main", 1);
+    try testing.expectError(error.UnsupportedBody, s.compile(view ++
+        \\fn bad() []const u8 { const data = [_]u8{1}; const xs: []const u8 = &data; return view(xs.ptr); }
+        \\export fn main() usize { return bad().len; }
+    , "main"));
+}
+
 test "sentinel storage survives edits without extending iteration" {
     var s = Session.init(gpa);
     defer s.deinit();

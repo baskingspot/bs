@@ -8,8 +8,13 @@ const Inst = Zir.Inst;
 const ir = @import("ir");
 const Int = @import("types").Int;
 
+const Program = @import("Program.zig");
+
 pub const Passing = enum {
     value,
+    minimal,
+    many_string,
+    slice_string,
     slice,
     slice_z,
     mutable_slice,
@@ -23,6 +28,10 @@ pub const Passing = enum {
     read_only,
     writable,
 
+    pub fn words(self: Passing) usize {
+        return if (self == .minimal) 4 else if (self.isSlice()) 2 else 1;
+    }
+
     pub fn isArray(self: Passing) bool {
         return self == .const_array or self == .mutable_array or self == .array_value;
     }
@@ -32,7 +41,7 @@ pub const Passing = enum {
     }
 
     pub fn isSlice(self: Passing) bool {
-        return self == .slice or self == .slice_z or self.isMutableSlice();
+        return self == .slice or self == .slice_z or self == .slice_string or self.isMutableSlice();
     }
 
     pub fn isMutableSlice(self: Passing) bool {
@@ -63,6 +72,39 @@ pub const Pointer = struct {
 
 pub const Type = struct { passing: Passing, elem: Inst.Ref };
 
+pub const Size = std.lang.Type.Pointer.Size;
+pub const Attributes = struct { is_const: bool, alignment: ?std.mem.Alignment = null };
+
+/// File-independent type of an ordinary integer slice or many pointer.
+pub const Info = struct {
+    child: Int,
+    size: Size,
+    attrs: Attributes,
+    terminated: bool,
+
+    pub fn init(child: Int, size: Size, attrs: Attributes) !Info {
+        if (size != .slice and size != .many) return error.UnsupportedSignature;
+        if (child.bits() != 8 and child.bits() != 16 and child.bits() != 32 and child.bits() != 64) return error.UnsupportedSignature;
+        return .{ .child = child, .size = size, .attrs = attrs, .terminated = false };
+    }
+
+    pub fn fromPassing(child: Int, mode: Passing, explicit: ?std.mem.Alignment) !Info {
+        var info = try init(child, if (mode.isSlice()) .slice else .many, .{ .is_const = !mode.isMutableSlice() and mode != .mutable_many, .alignment = explicit });
+        info.terminated = mode.terminated();
+        return info;
+    }
+
+    pub fn passing(info: Info) Passing {
+        if (info.terminated) return if (info.size == .many) .many_z else if (info.attrs.is_const) .slice_z else .mutable_slice_z;
+        if (info.size == .slice) return if (info.attrs.is_const) .slice else .mutable_slice;
+        return if (info.attrs.is_const) .many else .mutable_many;
+    }
+
+    pub fn alignment(info: Info) usize {
+        return if (info.attrs.alignment) |a| a.toByteUnits() else info.child.bits() / 8;
+    }
+};
+
 pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     return decodeParameter(zir, ref, false);
 }
@@ -86,8 +128,20 @@ pub fn decodeParameter(zir: *const Zir, ref: Inst.Ref, external: bool) !?Type {
     const info = zir.extraData(Inst.PtrType, ptr.payload_index);
     if (ptr.flags.has_sentinel) {
         const sentinel: Inst.Ref = @fromBackingInt(zir.extra[info.end]);
+        if (ptr.size == .slice) {
+            const elem = info.data.elem_type;
+            _ = try Program.intType(elem);
+            // AstGen folds byte and usize coercions, but leaves @as(T, 0)
+            // for the other integer widths.
+            if (sentinel.toIndex()) |index| {
+                const inst = zir.instructions.get(@backingInt(index));
+                if (inst.tag != .as_node) return error.UnsupportedSignature;
+                const cast = zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
+                if (cast.dest_type != elem or cast.operand != .zero) return error.UnsupportedSignature;
+            } else if (!(elem == .u8_type and sentinel == .zero_u8) and !(elem == .usize_type and sentinel == .zero_usize)) return error.UnsupportedSignature;
+            return .{ .passing = if (ptr.flags.is_mutable) .mutable_slice_z else .slice_z, .elem = elem };
+        }
         if (info.data.elem_type != .u8_type or sentinel != .zero_u8) return error.UnsupportedSignature;
-        if (ptr.size == .slice) return .{ .passing = if (ptr.flags.is_mutable) .mutable_slice_z else .slice_z, .elem = .u8_type };
         if (ptr.size != .many or ptr.flags.is_mutable) return error.UnsupportedSignature;
         return .{ .passing = .many_z, .elem = .u8_type };
     }

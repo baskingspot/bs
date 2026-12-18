@@ -8,6 +8,131 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "integer slice byte casts alias the selected words without changing their extent" {
+    const source =
+        \\fn bytes(xs: []u16) []u8 { return @ptrCast(xs); }
+        \\fn edit(xs: []u16, ys: []const u16) usize {
+        \\    const dst: []u8 = @ptrCast(xs);
+        \\    const src: []const u8 = @ptrCast(ys);
+        \\    const p: [*]u8 = @ptrCast(xs);
+        \\    const q: [*]const u8 = @ptrCast(ys);
+        \\    const view = bytes(xs);
+        \\    if (dst.len != src.len or view.len != src.len) return 99;
+        \\    if (dst.len == 0) return 0;
+        \\    p[0] = 42;
+        \\    dst[dst.len - 1] = 85;
+        \\    if (src[0] != 42 or q[src.len - 1] != 85) return 98;
+        \\    xs[0] = 0x1234;
+        \\    return view.len + view[1];
+        \\}
+        \\export fn probe(n: usize) usize {
+        \\    var a = [_]u16{ 0xabcd, 0x1122, 0x3344, 0x5566 };
+        \\    return edit(a[1..n], a[1..n]);
+        \\}
+        \\export fn main() usize { return probe(3); }
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(source, "main");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for ([_]usize{ 0, 20, 22, 24 }, 1..) |expected, n| {
+        mem.reset();
+        try testing.expectEqual(expected, try graph.execute(&.{n}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+        var raw = [_]u8{ 0xcd, 0xab, 0x22, 0x11, 0x44, 0x33, 0x66, 0x55 };
+        if (n > 1) raw[2..4].* = .{ 0x34, 0x12 };
+        if (n > 2) raw[n * 2 - 1] = 85;
+        for (raw, cells[0..8]) |want, cell| try testing.expectEqual(want, cell.value.?);
+    }
+    try s.generate();
+    const image = try s.finish();
+    defer heap.allocator().free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 22 });
+}
+
+test "aligned slice coercion checks the offset and preserves aliases" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\export fn main() u8 {
+        \\    var words = [_]u32{ 0x12345678, 0xabcdef01 };
+        \\    const xs: []u32 = &words;
+        \\    const bytes: []align(4) u8 = @ptrCast(xs);
+        \\    const b: []align(2) u8 = bytes[
+    ;
+    const tail =
+        \\..];
+        \\    const c: []align(2) const u8 = b;
+        \\    if (@TypeOf(c) != []align(2) const u8 or c.len != 6) return 1;
+        \\    b[2] = 42;
+        \\    if (words[1] != 0xabcdef2a or c[0] != 0x34) return 2;
+        \\    return c[2];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "2" ++ tail, "main", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "1" ++ tail, "main"));
+}
+
+test "reslicing a cast many pointer preserves the source lifetime through calls" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const view =
+        \\fn view(xs: []const i32) []const u8 {
+        \\    return @as([*]const u8, @ptrCast(xs))[0..xs.len * 4];
+        \\}
+        \\export fn main() usize {
+        \\    const a = [_]i32{ 7, -2 };
+        \\    const b = view(&a);
+        \\    return b.len + b[4];
+        \\}
+    ;
+    try tests.checkSource(&s, view, "main", 262);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn wrap(p: [*]const u8, n: usize) []const u8 { return p[0..n]; }
+        \\fn bad() []const u8 {
+        \\    const a = [_]i32{7};
+        \\    const xs: []const i32 = &a;
+        \\    const p: [*]const u8 = @ptrCast(xs);
+        \\    return wrap(p, 4);
+        \\}
+        \\export fn main() u8 { return bad()[0]; }
+    , "main"));
+}
+
+test "byte casts preserve const and cannot return views into the current frame" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head = "export fn main() u8 { const a = [_]u32{42}; const xs: []const u32 = &a; const p: ";
+    const tail = " = @ptrCast(xs); return p[0]; }";
+    inline for (.{ "[]u8", "[*]u8" }) |ty| try testing.expectError(error.TypeMismatch, s.begin(head ++ ty ++ tail, "main"));
+    inline for (.{ "[:0]const u8", "[*:0]const u8" }) |ty| try testing.expectError(error.UnsupportedExpression, s.begin(head ++ ty ++ tail, "main"));
+    inline for (.{ "[]", "[*]" }) |size| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ size ++ "align(8) const u8" ++ tail, "main"));
+        try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ size ++ "align(4) const u8 = @ptrCast(xs); return p[4]; }", "main"));
+    }
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "[*]const u8 = @ptrCast(xs); return p[0..5][0]; }", "main"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "[]const u16" ++ tail, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn bad() []const u8 {
+        \\    const a = [_]u32{42};
+        \\    const xs: []const u32 = &a;
+        \\    return @ptrCast(xs);
+        \\}
+        \\export fn main() u8 { return bad()[0]; }
+    , "main"));
+}
+
 test "many pointers forward a single full-width address between scalar arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

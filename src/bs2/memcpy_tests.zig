@@ -122,6 +122,96 @@ fn checkWords(comptime builtin: []const u8) !void {
     };
 }
 
+test "file comptime methods borrow distinct arrays and observe both overlapping moves" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\comptime {
+        \\    const Box = struct {
+        \\        bytes: [6]u8 = undefined,
+        \\        fn write(dst: *@This(), src: []const u8) void {
+        \\            @memcpy(dst.bytes[0..src.len], src);
+        \\            @memmove(dst.bytes[2..], dst.bytes[0..src.len]);
+        \\            @memmove(dst.bytes[1 .. 1 + src.len], dst.bytes[2..]);
+        \\        }
+        \\    };
+        \\    var a = Box{};
+        \\    var b: Box = undefined;
+        \\    a.write("abcd");
+        \\    b.write("1234");
+        \\    if (b.bytes[5] != '4') @compileError("second");
+        \\    if (a.bytes[3] !=
+    ;
+    const suffix = ") @compileError(\"first\"); } export fn main() u8 { return 0; }";
+    try s.begin(prefix ++ " 'c'" ++ suffix, "main");
+    s.cancel();
+    try testing.expectError(error.ComptimeError, s.begin(prefix ++ " 'd'" ++ suffix, "main"));
+}
+
+test "record methods enforce const access and execute statements after a copy" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "comptime { const B = struct { data: [2]u8 = undefined, fn put(b: ";
+    const copy = "@This(), v: []const u8) void { @memcpy(b.data[0..], v); ";
+    const suffix = "} }; var b = B{}; b.put(\"ab\"); } export fn main() u8 { return 0; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "*const " ++ copy ++ suffix, "main"));
+    try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ "*" ++ copy ++ "unreachable;" ++ suffix, "main"));
+}
+
+test "record arrays own aligned storage and field values snapshot their elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Row = struct {
+        \\    tail: [2]u8 = undefined,
+        \\    tag: u32 = 123456,
+        \\    words: [3]u16,
+        \\    fn set(self: *@This(), n: u16) void {
+        \\        self.words[1] = n;
+        \\        self.tail[0] = 42;
+        \\    }
+        \\};
+        \\comptime {
+        \\    if (@sizeOf(Row) != 12) unreachable;
+        \\    if (@offsetOf(Row, "words") != 4) unreachable;
+        \\    if (@offsetOf(Row, "tail") != 10) unreachable;
+        \\    var row = Row{ .words = .{ 11, 22, 33 } };
+        \\    const before = row.words;
+        \\    row.set(512);
+        \\    if (before[1] != 22) unreachable;
+        \\    if (row.words[1] != 512) unreachable;
+        \\    if (row.tag != 123456) unreachable;
+        \\    if (row.tail[
+    ;
+    const suffix = "] != 42) unreachable; } export fn main() u8 { return 0; }";
+    try s.begin(prefix ++ "0" ++ suffix, "main");
+    s.cancel();
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "1" ++ suffix, "main"));
+}
+
+test "comptime copies preserve undefined elements until a read demands them" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn main() u8 { return 0; }
+        \\comptime {
+        \\    const S = struct { x: [3]u16 = undefined };
+        \\    var s = S{};
+        \\    s.x[0] = 513;
+        \\    const before = s.x;
+        \\    s.x[0] = 6;
+        \\    s.x[1] = 513;
+        \\    var b = [_]u16{ 7, 8, 9 };
+        \\    @memcpy(&b, &before);
+        \\    @memmove(b[1..], b[0..2]);
+        \\    if (before[0] != 513 or b[1] != 513) unreachable;
+    ;
+    const image = try s.compile(prefix ++ "}", "main");
+    defer gpa.free(image);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "if (before[1] == 0) unreachable; }", "main"));
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "if (b[2] == 0) unreachable; }", "main"));
+}
+
 test "memmove shifts a literal in both directions at comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

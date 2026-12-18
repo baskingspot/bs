@@ -11,6 +11,54 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+const lang_import = "pub const lang = @import(\"lang.zig\");";
+const lang_source =
+    \\pub const Type = union(enum) {
+    \\    pointer: Pointer,
+    \\    pub const Pointer = struct {
+    \\        child: type,
+    \\        sentinel_ptr: ?*const anyopaque,
+    \\        pub inline fn sentinel(comptime self: Pointer) ?self.child {
+    \\            const value: *const self.child = @ptrCast(@alignCast(self.sentinel_ptr orelse return null));
+    \\            return value.*;
+    \\        }
+    \\        pub inline fn other(comptime self: Pointer) ?self.child { return 513; }
+    \\    };
+    \\};
+;
+
+fn reflectionFiles(root: [:0]const u8) [3]Session.Source {
+    return .{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = lang_import },
+        .{ .path = "std:lang.zig", .bytes = lang_source },
+    };
+}
+
+test "pointer metadata methods follow edits to the selected return" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const root =
+        \\export fn start() u16 {
+        \\    return @typeInfo([]const u16).pointer.sentinel() orelse 42;
+        \\}
+    ;
+    var files = reflectionFiles(root);
+    try tests.checkFiles(&session, &files, "start", 42);
+    const before, const after = comptime std.mem.cut(u8, lang_source, "return null").?;
+    files[2].bytes = before ++ "return 37" ++ after;
+    try tests.checkFiles(&session, &files, "start", 37);
+    files[0].bytes = "export fn start() u16 { return @typeInfo([:0]u16).pointer.sentinel() orelse 1; }";
+    try tests.checkFiles(&session, &files, "start", 0);
+    files[0].bytes = "export fn start() u16 { return @typeInfo([]u16).pointer.other() orelse 1; }";
+    try tests.checkFiles(&session, &files, "start", 513);
+    const left, const right = comptime std.mem.cut(u8, lang_source, "pub inline fn other").?;
+    files[2].bytes = left ++ "inline fn other" ++ right;
+    try testing.expectError(error.PrivateFunction, session.beginFiles(&files, "start"));
+    files[2].bytes = left ++ "pub inline fn renamed" ++ right;
+    try testing.expectError(error.UnknownFunction, session.beginFiles(&files, "start"));
+}
+
 test "a dependent byte width covers an unaligned field in either byte order" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -47,6 +95,178 @@ test "wrapping a zero-bit shift count still checks its operands" {
     ;
     try tests.checkSource(&session, prefix ++ "0); }", "start", 1);
     try tests.checkSource(&session, prefix ++ "1); }", "start", error.OutOfRange);
+}
+
+test "computed slice results evaluate type helpers" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn Bytes(comptime S: type) type { return @Pointer(.slice, @typeInfo(S).pointer.attrs, u8, null); }
+        \\fn bytes(x: anytype) Bytes(@TypeOf(x)) { return @ptrCast(x); }
+        \\export fn start() u8 {
+        \\    const a = [_]u16{0x2a01};
+        \\    const x: []const u16 = &a;
+        \\    return bytes(x)[1];
+        \\}
+    , "start", 42);
+}
+
+test "forwarded slice attributes follow helper edits without extending local borrows" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const helper =
+        \\const std = @import("std.zig");
+        \\fn Bytes(comptime S: type) type { return Copy(S, .slice, u8); }
+        \\pub fn bytes(x: anytype) Bytes(@TypeOf(x)) {
+        \\    const S = @TypeOf(x);
+        \\    if (@sizeOf(std.meta.Elem(S)) == 0) return &[0]u8{};
+        \\    if (x.len == 0 and std.meta.sentinel(S) == null) return &[0]u8{};
+        \\    const M = Copy(S, .many, u8);
+        \\    return @as(M, @ptrCast(x))[0..x.len * @sizeOf(std.meta.Elem(S))];
+        \\}
+        \\fn Copy(comptime S: type, comptime size: std.builtin.Type.Pointer.Size, comptime child: type) type {
+        \\    const ptr = @typeInfo(S).pointer;
+        \\    var attrs = ptr.attrs;
+        \\    if (attrs.@"align" == null) {
+        \\        const want = @alignOf(ptr.child);
+        \\        if (@alignOf(child) != want) { attrs.@"align" =
+    ;
+    const end = "; } } return @Pointer(size, attrs, child, null); }";
+    const root =
+        \\const mem = @import("std").mem;
+        \\export fn start() usize {
+        \\    var a = [_]u32{0x2a01};
+        \\    const x: []u32 = &a;
+        \\    const y: []const u32 = x;
+        \\    const b = mem.bytes(x);
+        \\    const c = mem.bytes(y);
+        \\    const z: []u32 = x[1..];
+        \\    if (mem.bytes(z).len != 0 or mem.bytes(y[1..]).len != 0) return 1;
+        \\    if (b.len != 4 or c.len != 4 or !@typeInfo(@TypeOf(c)).pointer.attrs.@"const") return 2;
+        \\    if (@TypeOf(b) != []align(4) u8 and @TypeOf(b) != []align(2) u8) return 3;
+        \\    b[1] = 3;
+        \\    const again = mem.bytes(c);
+        \\    return @typeInfo(@TypeOf(again)).pointer.attrs.@"align".? * 10 + again[1];
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = lang_import ++ "pub const mem = @import(\"mem.zig\"); pub const meta = @import(\"meta.zig\");" },
+        .{ .path = "std:mem.zig", .bytes = helper ++ "want" ++ end },
+        .{ .path = "std:meta.zig", .bytes =
+        \\pub fn Elem(comptime T: type) type {
+        \\    switch (@typeInfo(T)) {
+        \\        .pointer => |p| switch (p.size) { .many, .slice => return p.child, else => {} },
+        \\        else => {},
+        \\    }
+        \\    @compileError("expected a slice");
+        \\}
+        \\pub inline fn sentinel(comptime T: type) ?Elem(T) { return @typeInfo(T).pointer.sentinel(); }
+        },
+        .{ .path = "std:lang.zig", .bytes = lang_source },
+    };
+    try tests.checkFiles(&session, &files, "start", 43);
+    const before, const after = comptime std.mem.cut(u8, helper, "x.len * @sizeOf(std.meta.Elem(S))").?;
+    files[2].bytes = before ++ "x.len" ++ after ++ "want" ++ end;
+    try tests.checkFiles(&session, &files, "start", 2);
+    files[2].bytes = helper ++ "2" ++ end;
+    try tests.checkFiles(&session, &files, "start", 23);
+    files[2].bytes = helper ++ "8" ++ end;
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+    files[2].bytes = helper ++ "want" ++ end;
+    files[0].bytes =
+        \\fn escape() []const u8 {
+        \\    const a = [_]u32{42};
+        \\    const x: []const u32 = &a;
+        \\    return @import("std").mem.bytes(x);
+        \\}
+        \\export fn start() u8 { return escape()[0]; }
+    ;
+    try testing.expectError(error.UnsupportedBody, session.beginFiles(&files, "start"));
+}
+
+test "slice reflection keeps the child, sentinel and mutability through specialization and replay" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const source =
+        \\fn Child(comptime T: type) type {
+        \\    switch (@typeInfo(T)) {
+        \\        .pointer => |p| switch (p.size) {
+        \\            .many, .slice => return p.child,
+        \\            else => {},
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    @compileError("expected a slice");
+        \\}
+        \\inline fn end(comptime T: type) ?Child(T) {
+        \\    switch (@typeInfo(T)) {
+        \\        .pointer => |p| {
+        \\            switch (p.size) {
+        \\                .slice => return p.sentinel(),
+        \\                else => {},
+        \\            }
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    @compileError("expected a slice");
+        \\}
+        \\fn score(xs: anytype) u8 {
+        \\    const T = @TypeOf(xs);
+        \\    const E = comptime Child(T);
+        \\    if (E != i16 or @sizeOf(Child(T)) != 2) return 0;
+        \\    const z = comptime end(T);
+        \\    if (z == null) return if (T == []const i16) 8 else 4;
+        \\    if (z.? != 0 or @TypeOf(z.?) != i16) return 0;
+        \\    return if (T == [:0]const i16) 20 else 10;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_:0]i16{3};
+        \\    const m: [:0]i16 = &a;
+        \\    const c: [:0]const i16 = m;
+        \\    const b: []i16 = m;
+        \\    const d: []const i16 = c;
+        \\    return score(m) + score(c) + score(b) + score(d);
+        \\}
+    ;
+    try tests.checkFiles(&session, &reflectionFiles(source), "start", 42);
+    const before, const after = comptime std.mem.cut(u8, source, "return p.sentinel()").?;
+    const changed = before ++ "return null" ++ after;
+    try tests.checkFiles(&session, &reflectionFiles(changed), "start", 20);
+    try testing.expectEqual(1, session.committed.?.reused);
+    try tests.checkFiles(&session, &reflectionFiles(source), "start", 42);
+}
+
+test "slice reflection checks the active payload and computed optional type" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const prefix =
+        \\fn Child(comptime T: type) type { return @typeInfo(T).pointer.child; }
+        \\fn end(comptime T: type) ?Child(T) { return @typeInfo(T).pointer.sentinel(); }
+        \\export fn start() u8 {
+    ;
+    try tests.checkFiles(&session, &reflectionFiles(prefix ++
+        \\    const a = [_:0]u64{ 7 };
+        \\    const x: [:0]const u64 = &a;
+        \\    const z = comptime end(@TypeOf(x));
+        \\    if (z != 0 or @TypeOf(z.?) != u64) return 1;
+        \\    if (Child(@TypeOf(x)) == i64 or end([]u64) != null) return 2;
+        \\    const n = comptime end([:0]i16).?;
+        \\    if (n != 0 or @TypeOf(n) != i16) return 3;
+        \\    return 42;
+        \\}
+    ), "start", 42);
+    try testing.expectError(error.ComptimeError, session.beginFiles(&reflectionFiles(prefix ++ "const n = comptime end([]u8).?; return n; }"), "start"));
+    try testing.expectError(error.TypeMismatch, session.begin(prefix ++ "return if (Child(u16) == u16) 42 else 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&reflectionFiles(prefix ++ "const z: ?u8 = end([:0]u16); return z.?; }"), "start"));
 }
 
 test "computed integer results preserve the extra bit across a call" {
@@ -90,6 +310,112 @@ test "padded shifts discard high bits and check counts against the logical width
     try tests.checkSource(&session, prefix ++ "9); }", "start", error.OutOfBounds);
     try tests.checkSource(&session, "export fn start() u16 { return @as(u9, 3) << 8; }", "start", 256);
     try testing.expectError(error.OutOfRange, session.compile("export fn start() u16 { return @as(u9, 1) << 9; }", "start"));
+}
+
+test "pointer attributes in a type result retain alignment only when the child needs it" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const source =
+        \\fn view(comptime source: type, comptime child: type) type {
+        \\    const ptr = @typeInfo(source).pointer;
+        \\    var attrs = ptr.attrs;
+        \\    if (attrs.@"align" == null) {
+        \\        const want = @alignOf(ptr.child);
+        \\        if (@alignOf(child) != want) {
+        \\            attrs.@"align" = want;
+        \\        }
+        \\    }
+        \\    return @Pointer(.slice, attrs, child, null);
+        \\}
+        \\export fn start() usize {
+        \\    const B = view([]const u32, u8);
+        \\    const A = @typeInfo(B).pointer.attrs;
+        \\    if (!A.@"const") return 1;
+        \\    const C = view(B, u16);
+        \\    const D = view([]i16, u16);
+        \\    if (D != []u16) return 2;
+        \\    const a = [_]u32{ 42, 17 };
+        \\    const x: []const u32 = &a;
+        \\    const b = @as(B, @ptrCast(x));
+        \\    if (@TypeOf(b) != B or b.len != 8) return 3;
+        \\    const M = @Pointer(.many, A, u8, null);
+        \\    const m = @as(M, @ptrCast(x));
+        \\    if (@TypeOf(m) != M or m[4] != 17) return 4;
+        \\    const part = b[2..];
+        \\    const ptr = @typeInfo(@TypeOf(part.ptr)).pointer;
+        \\    if (ptr.size != .many or ptr.attrs.@"align".? != 2) return 5;
+        \\    return @typeInfo(C).pointer.attrs.@"align".?;
+        \\}
+    ;
+    try tests.checkSource(&session, source, "start", 4);
+}
+
+test "reified byte slices preserve offsets, writes and empty lengths" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const source =
+        \\noinline fn inspect(x: anytype) usize {
+        \\    const p = @typeInfo(@TypeOf(x)).pointer;
+        \\    const attrs = p.attrs;
+        \\    const B = @Pointer(.slice, attrs, u8, null);
+        \\    const bytes = @as(B, @ptrCast(x));
+        \\    if (bytes.len == 0) return 0;
+        \\    if (!attrs.@"const") { bytes[1] = 1; }
+        \\    return bytes.len * 10 + bytes[0];
+        \\}
+        \\export fn start() usize {
+        \\    var a = [_]u16{ 9, 0x0403, 5 };
+        \\    const x: []u16 = a[1..];
+        \\    const y: []const u16 = x;
+        \\    const z: []const u16 = x[2..];
+        \\    return inspect(x) + inspect(y) + inspect(z) + a[1];
+        \\}
+    ;
+    try tests.checkSource(&session, source, "start", 345);
+    try testing.expectError(error.TypeMismatch, session.compile(
+        \\fn bad(x: []const u16) usize { const b = @as([]u8, @ptrCast(x)); return b.len; }
+        \\export fn start() usize { const a = [_]u16{ 3 }; return bad(&a); }
+    , "start"));
+}
+
+test "slice type queries distinguish access and child across replay" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const source =
+        \\noinline fn describe(comptime S: type) usize {
+        \\    const p = @typeInfo(S).pointer;
+        \\    if (p.size != .slice or p.attrs.@"align" != null) return 99;
+        \\    const attrs = p.attrs;
+        \\    const M = @Pointer(.many, attrs, u8, null);
+        \\    if (attrs.@"const" != (M == [*]const u8)) return 98;
+        \\    return switch (@typeInfo(S)) {
+        \\        .pointer => |info| switch (info.size) {
+        \\            .slice, .many => @sizeOf(info.child) + @as(usize, @intFromBool(attrs.@"const")),
+        \\            else => 97,
+        \\        },
+        \\        else => 96,
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var a = [_]u16{ 1, 2 };
+        \\    const x: []u16 = &a;
+    ;
+    const tail =
+        \\    return describe(@TypeOf(x)) * 10 + describe(@TypeOf(y));
+        \\}
+    ;
+    const first = source ++ "const y: []const u16 = x;" ++ tail;
+    try tests.checkSource(&session, first, "start", 23);
+    try tests.checkSource(&session, first, "start", 23);
+    try testing.expectEqual(3, session.committed.?.reused);
+    try tests.checkSource(&session, source ++ "const b = [_]u32{9}; const y: []const u32 = &b;" ++ tail, "start", 25);
+    try testing.expectEqual(1, session.committed.?.reused);
 }
 
 test "reified integers keep signedness and identity as vector lanes" {

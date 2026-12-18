@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const ir = @import("ir");
 const memory = @import("memory");
 const objects = @import("objects");
 
@@ -14,6 +15,53 @@ fn executable(s: *Session, source: [:0]const u8) ![]u8 {
     try testing.expectEqual(null, try s.supply(source));
     try s.generate();
     return s.finish();
+}
+
+test "bounded copy retries short writes and closes once after the last operation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn read(fd: i32, limit: usize) usize;
+        \\extern fn write(fd: i32, pos: usize, len: usize) usize;
+        \\extern fn close(fd: i32) usize;
+        \\export fn start() u8 {
+        \\    var remaining: usize = 6;
+        \\    defer _ = close(7);
+        \\    while (remaining != 0) {
+        \\        const n = read(7, @min(remaining, 4));
+        \\        if (n == 0) break;
+        \\        if (n > remaining or n > 4) return 3;
+        \\        var pos: usize = 0;
+        \\        while (pos < n) {
+        \\            const written = write(1, pos, n - pos);
+        \\            if (written == 0 or written > n - pos) return 4;
+        \\            pos += written;
+        \\        }
+        \\        remaining -= n;
+        \\    }
+        \\    return 0;
+        \\}
+    , "start");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    const scratch = try worker.allocator().alloc(u64, job.input.values.len);
+    const replay = try job.input.prepareReplay();
+    const close: ir.Call = .{ .arguments = &.{7}, .result = 0 };
+    const first = [_]ir.Call{
+        .{ .arguments = &.{ 7, 4 }, .result = 4 },
+        .{ .arguments = &.{ 1, 0, 4 }, .result = 1 },
+        .{ .arguments = &.{ 1, 1, 3 }, .result = 3 },
+    };
+    try testing.expectEqual(0, try replay.execute(&.{}, &(first ++ [_]ir.Call{
+        .{ .arguments = &.{ 7, 2 }, .result = 2 },
+        .{ .arguments = &.{ 1, 0, 2 }, .result = 2 },
+        close,
+    }), scratch, 128));
+    try testing.expectEqual(3, try replay.execute(&.{}, &(first ++ [_]ir.Call{
+        .{ .arguments = &.{ 7, 2 }, .result = 3 }, close,
+    }), scratch, 128));
+    try testing.expectEqual(4, try replay.execute(&.{}, &.{ first[0], first[1], .{ .arguments = &.{ 1, 1, 3 }, .result = 0 }, close }, scratch, 128));
 }
 
 test "mutable slice cursor follows the taken edge" {
@@ -67,6 +115,146 @@ test "main follows the Minimal declaration through aliases and rechecks it befor
         \\const Init = struct { pub const Minimal = struct {}; };
         \\pub fn main(_: Init.Minimal) void {}
     ));
+}
+
+test "for over the argument tail visits empty and repeated strings in order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try supplyMain(&s,
+        \\pub fn main(ctx: @import("std").process.Init.Minimal) u8 {
+        \\    return hash(ctx.args.vector[1..]);
+        \\}
+        \\fn hash(args: []const [*:0]const u8) u8 {
+        \\    var h: u8 = 0;
+        \\    for (args) |arg| {
+        \\        h = h *% 3 +% arg[0];
+        \\    }
+        \\    return h;
+        \\}
+    , "pub const Init = struct { pub const Minimal = struct {}; };");
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const argv = try mem.alloc(32, 8);
+    const a = try mem.input("a\x00", 1);
+    try mem.store(argv + 8, 8, a);
+    try mem.store(argv + 16, 8, try mem.input("\x00", 1));
+    try mem.store(argv + 24, 8, a);
+    const graph = try tests.prepareGraph(&s, "tool.zig:main", &mem);
+    var stack: [2]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectError(error.OutOfBounds, graph.execute(&.{ argv, 0, 0, 0 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+    try testing.expectEqual(0, try graph.execute(&.{ argv, 1, 0, 0 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+    try testing.expectEqual(35, try graph.execute(&.{ argv, 3, 0, 0 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+    try testing.expectEqual(202, try graph.execute(&.{ argv, 4, 0, 0 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+}
+
+test "generic calls keep Minimal, borrowed record fields and enum results distinct after failed edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const platform = "pub const Init = struct { pub const Minimal = struct {}; };";
+    const prefix =
+        \\const Context = @import("std").process.Init.Minimal;
+        \\const Code = enum(u8) { ok = 17, missing = 3 };
+        \\const Other = enum(u8) { ok = 17, missing = 3 };
+        \\const Window = struct { dst:
+    ;
+    const body =
+        \\};
+        \\fn fill(comptime index: usize, ctx: Context, w: Window) Code {
+        \\    if (ctx.args.vector.len <= index) return .missing;
+        \\    w.dst[0] = ctx.args.vector[index][0];
+        \\    return
+    ;
+    const end =
+        \\.ok;
+        \\}
+        \\pub fn main(ctx: Context) u8 {
+        \\    var a = [_]u8{ 5, 7 };
+        \\    const code = fill(1, ctx, .{ .dst = a[1..] });
+        \\    if (code == .missing) return 3;
+        \\    return a[1] + @backingInt(code);
+        \\}
+    ;
+    const valid = prefix ++ " []u8" ++ body ++ " Code" ++ end;
+    try supplyMain(&s, valid, platform);
+    try s.generate();
+    const before = try s.finish();
+    defer gpa.free(before);
+    try testing.expectError(error.TypeMismatch, supplyMain(&s, prefix ++ " []u8" ++ body ++ " Other" ++ end, platform));
+    try testing.expectError(error.UnsupportedBody, supplyMain(&s, prefix ++ " []const u8" ++ body ++ " Code" ++ end, platform));
+    try supplyMain(&s, valid, platform);
+    try s.generate();
+    const after = try s.finish();
+    defer gpa.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+}
+
+test "private calls forward both Minimal vectors and rebind an imported alias" {
+    const root =
+        \\const helper = @import("helper.zig");
+        \\pub fn main(ctx: @import("std").process.Init.Minimal) u8 {
+        \\    return helper.read(1, ctx, 2);
+        \\}
+    ;
+    const helper =
+        \\const Context = @import("types.zig").Context;
+        \\pub fn read(i: usize, ctx: Context, offset: usize) u8 {
+        \\    if (ctx.args.vector.len <= i) return 7;
+        \\    return argByte(ctx.args.vector.ptr, i) + envByte(ctx, offset);
+        \\}
+        \\fn argByte(argv: [*]const [*:0]const u8, i: usize) u8 {
+        \\    return argv[i][1];
+        \\}
+        \\inline fn envByte(ctx: Context, offset: usize) u8 {
+        \\    const env = ctx.environ.block.slice;
+        \\    if (env[env.len] != null) unreachable;
+        \\    if (env.len == 0) return 0;
+        \\    return env[0].?[offset];
+        \\}
+    ;
+    const types = "pub const Context = @import(\"std\").process.";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (0..3) |revision| {
+        _ = try s.requestMain("tool.zig");
+        try testing.expectEqualStrings("helper.zig", (try s.supply(root)).?);
+        try testing.expectEqualStrings("types.zig", (try s.supply(helper)).?);
+        const alias = switch (revision) {
+            0 => types ++ "Init.Minimal;",
+            1 => types ++ "Other.Minimal;",
+            else => types ++ "Init.Minimal;\n",
+        };
+        try testing.expectEqualStrings("std:std.zig", (try s.supply(alias)).?);
+        try testing.expectEqualStrings("std:platform.zig", (try s.supply("pub const process = @import(\"platform.zig\");")).?);
+        const platform =
+            \\pub const Init = struct { pub const Minimal = struct {}; };
+            \\pub const Other = struct { pub const Minimal = struct {}; };
+        ;
+        if (revision == 1) {
+            try testing.expectError(error.UnsupportedDeclaration, s.supply(platform));
+            continue;
+        }
+        try testing.expectEqual(null, try s.supply(platform));
+        if (revision == 0) {
+            var cells: [64]memory.Cell = undefined;
+            var mem = memory.Memory.init(&cells);
+            const argv = try mem.alloc(16, 8);
+            try mem.store(argv + 8, 8, try mem.input("xa\x00", 1));
+            const env = try mem.alloc(16, 8);
+            try mem.store(env, 8, try mem.input("K=Z\x00", 1));
+            try mem.store(env + 8, 8, 0);
+            const graph = try tests.prepareGraph(&s, "tool.zig:main", &mem);
+            var stack: [3]ir.Frame = undefined;
+            var scratch: [128]u64 = undefined;
+            try testing.expectEqual('a' + 'Z', try graph.execute(&.{ argv, 2, env, 1 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+            try testing.expectEqual('a', try graph.execute(&.{ argv, 2, env + 8, 0 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+            try testing.expectEqual(7, try graph.execute(&.{ argv, 1, env, 1 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+        }
+        try s.generate();
+        const image = try s.finish();
+        defer gpa.free(image);
+        if (revision == 2) try testing.expectEqual(2, s.committed.?.reused);
+    }
 }
 
 test "argv checks the pointer index before reading a sentinel-terminated argument" {

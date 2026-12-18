@@ -71,7 +71,7 @@ fn discover(
         namespace = dotted;
     }
     if (owner) |name| namespace = try arena.print("{s}.{s}", .{ namespace, name });
-    const decls = zir.getStructDecl(container).decls;
+    const decls = zir.typeDecls(container);
     // Explicit names win even when declared after a test. Reserve generated
     // names before filtering so changing filters cannot rename another test.
     var seen: std.StringHashMapUnmanaged(void) = .empty;

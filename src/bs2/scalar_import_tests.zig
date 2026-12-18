@@ -6,6 +6,37 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "private integer results follow imported aliases through redirects and failed coercions" {
+    inline for (.{ "", "?" }, .{ "", ".?" }) |wrapper, unwrap| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const original = "pub const fd_t = i32;";
+        var files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = "export fn start() u8 { return @intCast(@import(\"lib.zig\").input()" ++ unwrap ++ "); }" },
+            .{ .path = "lib.zig", .bytes = "const linux = @import(\"std\").os.linux; pub fn input() " ++ wrapper ++ "linux.fd_t { return 142; }" },
+            .{ .path = "std:std.zig", .bytes = "pub const os = @import(\"os.zig\");" },
+            .{ .path = "std:os.zig", .bytes = "pub const linux = @import(\"a.zig\");" },
+            .{ .path = "std:a.zig", .bytes = original },
+            .{ .path = "std:b.zig", .bytes = original },
+        };
+        try tests.checkFiles(&s, &files, "start", 142);
+        files[3].bytes = "pub const linux = @import(\"b.zig\");";
+        files[4].bytes = "pub const fd_t = i8;";
+        try tests.checkFiles(&s, &files, "start", 142);
+        try testing.expectEqual(2, s.committed.?.reused);
+        files[5].bytes = "pub const fd_t = i8;";
+        try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+        files[5].bytes = "pub const fd_t = enum(i32) { value = 142 };";
+        try testing.expectError(if (wrapper.len == 0) error.UnsupportedExpression else error.UnsupportedSignature, s.compileFiles(&files, "start"));
+        files[5].bytes = original;
+        try tests.checkFiles(&s, &files, "start", 142);
+        try testing.expectEqual(2, s.committed.?.reused);
+        files[5].bytes = "pub const fd_t = i16;";
+        try tests.checkFiles(&s, &files, "start", 142);
+        try testing.expectEqual(0, s.committed.?.reused);
+    }
+}
+
 test "scalar if rechecks declaration visibility and demands only the selected value" {
     const caller = "export fn main() u8 { return @import(\"lib.zig\").answer; }";
     const lib: Session.Source = .{ .path = "lib.zig", .bytes =

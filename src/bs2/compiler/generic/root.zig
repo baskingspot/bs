@@ -152,14 +152,6 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .param, .param_comptime => blk: {
                 const p = zir.extraData(Inst.Param, inst.data.pl_tok.payload_index);
                 const body = zir.bodySlice(p.end, p.data.type.body_len);
-                // Leave qualified comptime types to the declaring file's name resolver.
-                if (inst.tag == .param_comptime and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .field_ptr_load) {
-                    for (body[0 .. body.len - 2]) |step| switch (tags[@backingInt(step)]) {
-                        .decl_ref, .import, .ref, .field_ptr => {},
-                        else => return error.UnsupportedSignature,
-                    };
-                    break :blk .{ .ref = try operand(zir, param, body[body.len - 1]) };
-                }
                 if (inst.tag == .param_comptime and body.len == 2 and tags[@backingInt(body[0])] == .extended and
                     try operand(zir, param, body[1]) == body[0].toRef()) switch (zir.instructions.items(.data)[@backingInt(body[0])].extended.opcode) {
                     .struct_decl => break :blk .{ .options = body[0] },
@@ -334,6 +326,14 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     if (body.len == 0) return direct(result, params);
     if (try fixedArray(zir, body, result, params)) |array| return .{ .array = array };
     const last = body[body.len - 1];
+    // Leave qualified names to the declaring file's resolver.
+    if (result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .field_ptr_load) {
+        for (body[0 .. body.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+            .decl_ref, .import, .ref, .field_ptr => {},
+            else => return error.UnsupportedSignature,
+        };
+        return .{ .ref = result };
+    }
     if (result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .reify_int) {
         try intOperands(zir, body[0 .. body.len - 1]);
         return .{ .reify_int = .{ .params = params, .inst = last } };
@@ -417,7 +417,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     if (inner != last.toRef()) return error.UnsupportedSignature;
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(last)]) {
-        .typeof_builtin, .extended, .decl_val, .int_type => if (body.len != 2) return error.UnsupportedSignature,
+        .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type => if (body.len != 2) return error.UnsupportedSignature,
         .bit_size_of => if (body.len != 2) {
             const data = zir.instructions.items(.data);
             if (body.len != 3 or captureSlot(zir, body[0]) == null or
@@ -434,6 +434,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
                 const arg = zir.instructions.get(@backingInt(item));
                 switch (arg.tag) {
                     .decl_val, .decl_ref, .field_ptr, .dbg_stmt, .decl_literal, .int, .int_type => {},
+                    .typeof_builtin, .type_info, .ref => if (tags[@backingInt(last)] != .reify_int) return error.UnsupportedSignature,
                     .field_ptr_load, .bit_size_of => {
                         if (tags[@backingInt(last)] != .reify_int) return error.UnsupportedSignature;
                         const ty = zir.instructions.items(.data)[@backingInt(last)].pl_node;

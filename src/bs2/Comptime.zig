@@ -10,7 +10,8 @@ const Diagnostic = @import("diagnostic").Diagnostic;
 const Inst = @import("frontend").Zir.Inst;
 const ir = @import("ir");
 const memory = @import("memory");
-const Literal = @import("types").Int.Literal;
+const Int = @import("types").Int;
+const Literal = Int.Literal;
 
 const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
@@ -22,7 +23,8 @@ pub const max_values = 65536;
 
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
-pub const Result = union(enum) { word: Program.Result, literal: Literal, float_literal: f128, optional_literal: ?Literal };
+pub const OptionalInt = struct { ty: Int, bits: ?u64 };
+pub const Result = union(enum) { word: Program.Result, literal: Literal, float_literal: f128, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue };
 pub const Value = struct { result: Result, bits: u64 };
 
 gpa: Allocator,

@@ -154,6 +154,115 @@ test "private calls return records into the caller's frame" {
     , "main", 37);
 }
 
+test "record byte views preserve aliases across private calls and layout edits" {
+    const first = "const Buffer = struct { dst: []u8, src: []const u8, end: usize = 1 };\n";
+    const second = "const Buffer = struct { src: []const u8, dst: []u8, end: usize = 2 };\n";
+    const body =
+        \\fn init(bytes: []u8) Buffer { return .{ .dst = bytes[1..], .src = bytes }; }
+        \\fn copy(b: Buffer) Buffer { return b; }
+        \\fn view(b: Buffer) []u8 { return b.dst; }
+        \\export fn main() usize {
+        \\    var a = [_]u8{ 7, 11, 13, 17 };
+        \\    const b: Buffer = copy(init(&a));
+        \\    const dst = view(b);
+        \\    dst[b.end] = 31;
+        \\    return b.src[2] + a[3] + b.src.len + b.dst.len;
+        \\}
+    ;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try checkSource(&s, first ++ body, "main", 55);
+    try checkSource(&s, second ++ body, "main", 51);
+    const readonly = "const Buffer = struct { src: []const u8, dst: []const u8, end: usize = 2 };\n";
+    try testing.expectError(error.TypeMismatch, s.begin(readonly ++ body, "main"));
+    try checkSource(&s, first ++ body, "main", 55);
+    if (native) {
+        const image = try s.compile(first ++ body, "main");
+        defer s.gpa.free(image);
+        try execute(image, .{ .exited = 55 });
+    }
+}
+
+test "record byte views let a method write the caller's buffer" {
+    const source =
+        \\const Buffer = struct {
+        \\    bytes: []u8,
+        \\    end: usize = 0,
+        \\    fn put(self: *@This(), byte: u8) void {
+        \\        self.bytes[self.end] = byte;
+        \\        self.end += 1;
+        \\    }
+        \\};
+        \\fn init(bytes: []u8) Buffer { return .{ .bytes = bytes }; }
+        \\export fn main() usize {
+        \\    var a = [_]u8{ 3, 5, 7, 9 };
+        \\    const original = init(a[1..3]);
+        \\    var b: Buffer = original;
+        \\    var c = original;
+        \\    c.put(13);
+        \\    if (original.bytes[0] != 13) return 1;
+        \\    b.put(11);
+        \\    b.put(17);
+        \\    if (original.end != 0 or c.end != 1) return 2;
+        \\    return a[0] + a[1] + a[2] + a[3] + b.end;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s, source, "main", 42);
+    if (native) {
+        const image = try s.compile(source, "main");
+        defer s.gpa.free(image);
+        try execute(image, .{ .exited = 42 });
+    }
+}
+
+test "record arguments snapshot owned fields and keep slice and pointer aliases" {
+    const source =
+        \\const R = struct {
+        \\    n: u8, data: [2]u8, view: []u8,
+        \\    fn change(self: *@This()) u8 {
+        \\        self.n = 37;
+        \\        self.data[1] = 23;
+        \\        self.view[0] = 43;
+        \\        return 2;
+        \\    }
+        \\    fn value(self: @This(), x: u8) u8 { return self.n + x; }
+        \\    fn borrow(self: *const @This(), x: u8) u8 { return self.n + x; }
+        \\};
+        \\fn read(r: R, x: u8) u8 { return r.n + r.data[1] + r.view[0] + x; }
+        \\fn write(dst: []u8, r: R) u8 { dst[1] = 47; return r.data[1]; }
+        \\export fn main() u8 {
+        \\    var a = [_]u8{5, 17};
+        \\    var r = R{ .n = 7, .data = .{11, 13}, .view = &a };
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s, source ++ "return read(r, r.change()); }", "main", 65);
+    try checkSource(&s, source ++ "return r.value(r.change()); }", "main", 9);
+    try checkSource(&s, source ++ "return r.borrow(r.change()); }", "main", 39);
+    try checkSource(&s, source ++ "return write(&r.data, r); }", "main", 13);
+}
+
+test "record byte views reject const writes and escaping local storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const R = struct { buf: []const u8 }; fn view(r: R) []const u8 { return r.buf; } ";
+    const local = "var a = [_]u8{1}; a[0] = 3; ";
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "fn bad() R { " ++ local ++ "return .{ .buf = &a }; } export fn main() u8 { return bad().buf[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "fn bad() []const u8 { " ++ local ++ "return view(.{ .buf = &a }); } export fn main() u8 { return bad()[0]; }", "main"));
+    const wrap = "fn wrap(bytes: []const u8) R { return .{ .buf = bytes }; } ";
+    const copy = "fn copy(r: R) R { return r; } ";
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ copy ++ "fn bad() R { " ++ local ++ "const r = R{ .buf = &a }; return copy(r); } export fn main() u8 { return bad().buf[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ wrap ++ "fn bad() R { " ++ local ++ "const r: R = wrap(&a); return r; } export fn main() u8 { return bad().buf[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ wrap ++ "fn bad() []const u8 { " ++ local ++ "return wrap(&a).buf; } export fn main() u8 { return bad()[0]; }", "main"));
+    try checkSource(&s, prefix ++ wrap ++ "fn safe() []const u8 { return wrap(\"abc\").buf; } export fn main() u8 { return safe()[1]; }", "main", 'b');
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "export fn main() u8 { const r = R{ .buf = \"abc\" }; r.buf[0] = 1; return 0; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("const R = struct { buf: []u8 }; export fn main() u8 { const r = R{ .buf = \"abc\" }; return r.buf[0]; }", "main"));
+}
+
 test "recursive record results survive sibling calls, forwarding and layout edits" {
     const auto = "const R = struct { tag: u8, n: u64, k: u16 = 11 };\n";
     const reordered = "const R = extern struct { tag: u8, n: u64, k: u16 = 11 };\n";
@@ -404,6 +513,179 @@ test "local and direct records retain distinct identities and replay their own d
         \\    return r.a * 10 + b.a;
         \\}
     , "main", 35);
+}
+
+test "stack buffers append independently across capacity edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Mode = enum { raw, framed };
+        \\const Buffer = struct {
+        \\    bytes: [16]u8 = undefined,
+        \\    used: usize = 0,
+        \\    limit: ?usize = null,
+        \\    mode: Mode = .framed,
+        \\    fn append(self: *@This(), src: []const u8) void {
+        \\        const end = self.used + src.len;
+        \\        if (end > (self.limit orelse self.bytes.len)) return;
+        \\        @memcpy(self.bytes[self.used..end], src);
+        \\        self.used = end;
+        \\    }
+        \\    fn last(self: *const @This()) u8 {
+        \\        if (self.mode == .raw) return self.bytes[0];
+        \\        return self.bytes[self.used - 1];
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var a = Buffer{ .limit = capacity };
+        \\    var b = Buffer{ .mode = .raw };
+        \\    a.append("hi");
+        \\    b.append("!?");
+        \\    a.append("123");
+        \\    a.append("w");
+        \\    return a.last() + b.last();
+        \\}
+    ;
+    try checkSource(&s, "const capacity = 5;" ++ body, "start", '3' + '!');
+    try checkSource(&s, "const capacity = 2;" ++ body, "start", 'i' + '!');
+    try testing.expectEqual(2, s.committed.?.reused);
+    try checkSource(&s, "const capacity = 16;" ++ body, "start", 'w' + '!');
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "auto record layout matches Zig for optional integers and named tags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ u8, u16, u32, usize }) |T| {
+        const R = struct { fill: u8, width: ?T, alignment: enum { left, center, right } };
+        try checkSource(&s, "const R = struct { fill: u8, width: ?" ++ @typeName(T) ++ ", alignment: Alignment };" ++
+            \\const Alignment = enum { left, center, right };
+            \\export fn start() usize {
+            \\    return @sizeOf(R)*1000000 + @alignOf(R)*10000 + @offsetOf(R,"fill")*100 + @offsetOf(R,"alignment");
+            \\}
+        , "start", @sizeOf(R) * 1000000 + @alignOf(R) * 10000 + @offsetOf(R, "fill") * 100 + @offsetOf(R, "alignment"));
+    }
+}
+
+test "private record calls replay optional and enum defaults across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const default_fill = ' ';
+        \\fn score(o: Options) usize {
+        \\    if (o.precision != null) return 99;
+        \\    if (o.width == null) return o.fill + @as(usize, @backingInt(o.alignment));
+        \\    return o.width.? + @as(usize, @backingInt(o.alignment));
+        \\}
+        \\export fn start() usize {
+        \\    const opts = Options{};
+        \\    return score(opts) + score(.{ .width = 0, .alignment = .center });
+        \\}
+    ;
+    const revisions = [_]struct { width: []const u8, value: []const u8, alignment: []const u8, expected: usize, reused: usize }{
+        .{ .width = "usize", .value = "null", .alignment = "right", .expected = 35, .reused = 0 },
+        .{ .width = "usize", .value = "0", .alignment = "right", .expected = 3, .reused = 1 },
+        .{ .width = "usize", .value = "7", .alignment = "left", .expected = 8, .reused = 1 },
+        .{ .width = "u16", .value = "null", .alignment = "left", .expected = 33, .reused = 0 },
+    };
+    inline for (revisions) |rev| {
+        const source = "const Alignment = enum { left, center, right }; const default_alignment = ." ++ rev.alignment ++ ";" ++
+            "const Options = struct { precision: ?usize = null, width: ?" ++ rev.width ++ " = " ++ rev.value ++ ", alignment: Alignment = default_alignment, fill: u8 = default_fill };" ++ body;
+        try checkSource(&s, source, "start", rev.expected);
+        try testing.expectEqual(rev.reused, s.committed.?.reused);
+    }
+}
+
+test "overrides recheck optional ranges and nominal enum types on replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const enums = "const E = enum { a, b }; const F = enum { a, b };";
+    const body =
+        \\export fn start() usize {
+        \\    const r = R{ .n = 0, .tag = E.a };
+        \\    return r.n.? + @as(usize, @backingInt(r.tag));
+        \\}
+    ;
+    const valid = enums ++ "const R = struct { n: ?u8 = 255, tag: E = E.b };" ++ body;
+    try checkSource(&s, valid, "start", 0);
+    try testing.expectError(error.OutOfRange, s.compile(enums ++ "const R = struct { n: ?u8 = 256, tag: E = E.b };" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(enums ++ "const R = struct { n: ?u8 = 255, tag: F = F.b };" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(enums ++ "const R = struct { n: ?u8 = 255, tag: E = F.b };" ++ body, "start"));
+    try checkSource(&s, valid, "start", 0);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "mixed record methods mutate only the returned copy across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const Row = struct { mark: u8 = 3, words: [2]";
+    const rest =
+        \\    width: ?usize = initial,
+        \\    mode: Mode = .high,
+        \\    fn bump(self: *@This()) void {
+        \\        self.words[1] = 11;
+        \\        self.mark += 1;
+        \\        self.width = 9;
+        \\        self.mode = .low;
+        \\    }
+        \\    fn score(self: *const @This()) usize {
+        \\        return self.width.? + self.words[1] + self.mark + @backingInt(self.mode);
+        \\    }
+        \\};
+        \\fn copy(r: Row) Row { return r; }
+        \\export fn start() usize {
+        \\    const a = Row{ .words = .{ 1, 7 } };
+        \\    var b = copy(a);
+        \\    b.bump();
+        \\    return a.score() + 2 * b.score();
+        \\}
+    ;
+    const body = prefix ++ "u16," ++ rest;
+    const mode = "const Mode = enum { low, high };";
+    try checkSource(&s, mode ++ "const initial = 5;" ++ body, "start", 64);
+    try checkSource(&s, mode ++ "const initial = 0;" ++ body, "start", 59);
+    try testing.expectEqual(3, s.committed.?.reused);
+    const reordered = "const Mode = enum { high, low }; const initial = 0;";
+    try checkSource(&s, reordered ++ body, "start", 60);
+    // The size and alignment stay the same, but mark and mode move.
+    try checkSource(&s, reordered ++ prefix ++ "u8," ++ rest, "start", 60);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const Row = struct { words: [2]u16 };
+        \\fn leak() []const u16 {
+        \\    const row = Row{ .words = .{ 1, 2 } };
+        \\    return row.words[0..];
+        \\}
+        \\export fn start() usize { return leak().len; }
+    , "start"));
+}
+
+test "record copies preserve high payload bits and recheck named tag numbering" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const R = struct { n: ?usize = null, tag: E = .b, small: ?i8 = -7 };
+        \\fn copy(r: R) R { return r; }
+        \\export fn start() usize {
+        \\    const a = copy(.{});
+        \\    const b = copy(.{ .n = 9223372036854775813, .tag = .a, .small = 0 });
+        \\    if (a.n != null) return 99;
+        \\    if (a.small.? != -7) return 98;
+        \\    if (b.small.? != 0) return 97;
+        \\    if (b.tag != .a) return 96;
+        \\    return b.n.? - 9223372036854775808 + @as(usize, @backingInt(a.tag));
+        \\}
+    ;
+    const first = "const E = enum { a, b };" ++ body;
+    try checkSource(&s, first, "start", 6);
+    try checkSource(&s, "const E = enum { b, a };" ++ body, "start", 5);
+    try testing.expectError(error.MissingMember, s.compile("const E = enum { a, c };" ++ body, "start"));
+    try checkSource(&s, first, "start", 6);
+    if (native) {
+        const image = try s.compile(first, "start");
+        defer s.gpa.free(image);
+        try execute(image, .{ .exited = 6 });
+    }
 }
 
 test "only omitted record fields depend on defaults across edits and rollback" {

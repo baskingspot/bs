@@ -202,10 +202,10 @@ pub const Decl = struct {
             },
             .inferred => |ty| try writeScalar(&name.writer, ty),
             .inferred_record => |record| {
-                const prefix = record.local.?.local_prefix.?;
+                const prefix = record.local().?.local_prefix.?;
                 try name.writer.print("R{d}:{s}", .{ prefix.len, prefix });
             },
-            .inferred_slice => |slice| try name.writer.print("{c}{d}", .{ @as(u8, if (slice.writable) 'M' else 'C'), @backingInt(slice.elem) }),
+            .inferred_slice => |slice| try writeType(&name.writer, .{ .pointer = slice }),
         };
         d.symbol = name.written();
         d.instance = args;
@@ -217,6 +217,7 @@ pub const Decl = struct {
             .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
             .small => |int| try writer.print("p{d}", .{@backingInt(int)}),
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
+            .pointer => |ptr| try writer.print("P{d}:{d}:{d}", .{ @backingInt(ptr.passing()), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0, @backingInt(ptr.child) }),
             .optional_comptime_int => try writer.writeByte('?'),
             .vector => unreachable,
         }
@@ -264,7 +265,7 @@ pub const Namespace = struct {
     pub fn hasDecl(ns: Namespace, files: *const Files, name: []const u8) !bool {
         const p = &files.by_path.values()[ns.file].program;
         if (ns.name == null) return (p.decls.get(name) orelse return false).is_pub;
-        const index = try p.findMember(.file, p.zir.getStructDecl(ns.container).decls, name) orelse return false;
+        const index = try p.findMember(.file, p.zir.typeDecls(ns.container), name) orelse return false;
         return p.zir.getDeclaration(index).is_pub;
     }
 };
@@ -446,10 +447,13 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
             }
             if (kind != .alias and rest + 1 == fields.len) {
                 const factory = if (kind == .call and decl.linkage == .normal) try p.factory(scratch, body) else null;
-                const owner = if (factory) |f| f.owner else if (body.len == 2 and ref == body[0].toRef()) namespace.structIndex(&p.zir, ref) else null;
+                const owner = if (factory) |f| f.owner else if (body.len == 2 and ref == body[0].toRef()) blk: {
+                    if (kind == .call and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
+                    break :blk namespace.structIndex(&p.zir, ref);
+                } else null;
                 if (owner) |i| {
                     origin.* = origins[rest];
-                    const member = try p.findMember(if (factory != null) .local else .file, p.zir.getStructDecl(i).decls, fields[rest]) orelse
+                    const member = try p.findMember(if (factory != null) .local else .file, p.zir.typeDecls(i), fields[rest]) orelse
                         return if (kind == .call) error.UnknownFunction else error.MissingMember;
                     const found = p.zir.getDeclaration(member);
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
@@ -471,9 +475,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
     return error.NameTooDeep;
 }
 
-/// Compare the actual struct declaration with the one Zig startup uses.
-/// Rebind on each discovery, including when only an imported alias changed.
-pub fn checkMinimal(files: *Files, scratch: Allocator, ref: Inst.Ref, reached: *std.ArrayList(Namespace)) !void {
+pub fn checkMainParameter(files: *Files, scratch: Allocator, ref: Inst.Ref, reached: *std.ArrayList(Namespace)) !void {
     const root_file = files.by_path.values()[0];
     var file: *const File = root_file;
     var fields: [names.max_fields][]const u8 = undefined;
@@ -486,18 +488,22 @@ pub fn checkMinimal(files: *Files, scratch: Allocator, ref: Inst.Ref, reached: *
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedEntry;
         const body = decl.value_body orelse return error.UnsupportedEntry;
         const value = try file.program.result(body);
-        if (namespace.structIndex(&file.program.zir, value) != null) {
-            if (import_path.stdRelative(file.path) == null) return error.UnsupportedEntry;
-            const expected = try files.bind(.scalar, scratch, root_file, .{
-                .start = .{ .import = "std" },
-                .fields = &.{ "process", "Init", "Minimal" },
-            }, reached, &origin);
-            if (file != expected.file or decl.src_node != expected.decl.src_node) return error.UnsupportedEntry;
-            return;
-        }
+        if (namespace.structIndex(&file.program.zir, value) != null)
+            return files.checkMinimal(scratch, file, value, reached);
         path = names.read(&file.program.zir, value, null, &fields) catch return error.UnsupportedEntry;
     }
     return error.NameTooDeep;
+}
+
+/// Compare the resolved struct instruction with the one Zig startup uses.
+pub fn checkMinimal(files: *Files, scratch: Allocator, file: *const File, value: Inst.Ref, reached: *std.ArrayList(Namespace)) !void {
+    if (import_path.stdRelative(file.path) == null) return error.UnsupportedEntry;
+    var origin: Origin = .empty;
+    const expected = try files.bind(.scalar, scratch, files.by_path.values()[0], .{
+        .start = .{ .import = "std" },
+        .fields = &.{ "process", "Init", "Minimal" },
+    }, reached, &origin);
+    if (file != expected.file or value != try file.program.result(expected.decl.value_body orelse return error.UnsupportedEntry)) return error.UnsupportedEntry;
 }
 
 fn specialModule(name: []const u8) bool {

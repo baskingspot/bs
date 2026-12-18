@@ -385,6 +385,8 @@ pub const Value = struct {
         data: u32,
         load: struct { ptr: Ref, offset: u32 },
         store: struct { ptr: Ref, offset: u32, value: Ref },
+        /// Interpreter-only storage transfer. Returns dst without observing the bytes.
+        comptime_move: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Copy one unaligned vector into a private allocation and return its address.
         snapshot_bytes: struct { src: Ref, dst: Ref, mask_width: Width },
         /// Bit i records equality at lane i at this point, independent of later writes.
@@ -704,6 +706,10 @@ pub const Function = struct {
                     if (access.offset > std.math.maxInt(i32)) return error.OutOfRange;
                     if (tag == .store and try f.widthOf(chain, index, i, access.value) != v.width) return error.WidthMismatch;
                 },
+                .comptime_move => |r| {
+                    if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
+                        try f.widthOf(chain, index, i, r.dst) != .qword) return error.WidthMismatch;
+                },
                 .snapshot_bytes => |r| {
                     if (v.width != .qword or (r.mask_width != .byte and r.mask_width != .word)) return error.WidthMismatch;
                     try f.vectorAddress(chain, index, i, r.src, r.mask_width);
@@ -921,6 +927,10 @@ pub const Function = struct {
                     .load => |l| blk: {
                         const address = std.math.add(u64, scratch[l.ptr], l.offset) catch return error.OutOfBounds;
                         break :blk try mem.load(address, @backingInt(v.width) / 8);
+                    },
+                    .comptime_move => |r| blk: {
+                        try mem.move(scratch[r.dst], scratch[r.src], r.bytes);
+                        break :blk scratch[r.dst];
                     },
                     .snapshot_bytes => |r| switch (r.mask_width) {
                         inline .byte, .word => |width| blk: {

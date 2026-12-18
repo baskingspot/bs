@@ -9,6 +9,108 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional nested records keep both slices and discard only the payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Pair = struct { head: []const T, tail: []const T };
+        \\        bytes: []const T,
+        \\        pos: usize,
+        \\        fn init(bytes: []const T) Self { return .{ .bytes = bytes, .pos = 0 }; }
+        \\        fn take(self: *Self) ?Pair {
+        \\            if (self.pos == self.bytes.len) return null;
+        \\            self.pos += 1;
+        \\            return .{ .head = self.bytes[0..self.pos], .tail = self.bytes[self.pos..] };
+        \\        }
+        \\    };
+        \\}
+        \\fn read(bytes: []const u8) u8 {
+        \\    var v: View(u8) = .init(bytes);
+        \\    _ = v.take() orelse return 3;
+        \\    const pair = v.take() orelse return 7;
+        \\    return pair.tail[0] - pair.head[1];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "export fn start() u8 { return read(\"\") + read(\"a\") + read(\"abz\"); }", "start", 34);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        \\fn leak() ?[]const u8 {
+        \\    const bytes = [_]u8{ 2, 8 };
+        \\    var v: View(u8) = .init(&bytes);
+        \\    const pair = v.take() orelse return null;
+        \\    return pair.tail;
+        \\}
+        \\export fn start() u8 { return leak().?[0]; }
+    , "start"));
+}
+
+test "optional byte slices preserve both words and distinguish empty from absent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn part(path: []const u8) ?[]const u8 {
+        \\    if (path.len == 0) return null;
+        \\    return path[1..];
+        \\}
+        \\fn forward(path: []const u8) ?[]const u8 { return part(path); }
+        \\fn probe(path: []const u8, expected: []const u8) usize {
+        \\    if (forward(path)) |p| {
+        \\        if (p.ptr != expected.ptr) return 17;
+        \\        return p.len;
+        \\    }
+        \\    return 99;
+        \\}
+        \\export fn start() usize { return probe("abc", "abc"[1..]); }
+    , "start");
+    var frames: [3]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:probe", &mem);
+    for ([_]u64{ 0, 1, 3, 0x100000000, 0x100000007 }) |len| {
+        mem.reset();
+        const actual = try graph.execute(&.{ 0x1ffffffff, len, 0x200000000, 0 }, &frames, &scratch, .{ .blocks = 32 }, &mem);
+        try testing.expectEqual(if (len == 0) 99 else len - 1, actual);
+    }
+}
+
+test "optional slice edits reuse callers only while their borrow stays valid" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main =
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 3, 4 };
+        \\    const opt: ?[]u8 = tail(&buf);
+        \\    if (opt == null) return 7;
+        \\    const bytes = opt.?;
+        \\    bytes[0] = 42;
+        \\    return buf[1];
+        \\}
+    ;
+    const tail = "fn tail(xs: []u8) ?[]u8 { return if (xs.len == 0) null else xs[1..]; }";
+    try tests.checkSource(&s, main ++ tail, "start", 42);
+    try tests.checkSource(&s, main ++ "fn tail(_: []u8) ?[]u8 { return null; }", "start", 7);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.begin(main ++ "fn tail(xs: []u8) ?[]const u8 { return xs; }", "start"));
+    try tests.checkSource(&s, main ++ tail, "start", 42);
+}
+
+test "optional slices preserve sentinel requirements and reject escaping borrows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main = "export fn start() u8 { const x = get().?; return x[x.len]; }";
+    try tests.checkSource(&s, "fn get() ?[:0]const u8 { return \"ab\"; }" ++ main, "start", 0);
+    try tests.checkSource(&s, "fn get() ?[]const u8 { return \"ab\"; }" ++ main, "start", error.OutOfBounds);
+    try tests.checkSource(&s, "fn get() ?[]const u8 { return null; }" ++ main, "start", error.ReachedUnreachable);
+    const id = "fn id(xs: []const u8) ?[]const u8 { return xs; }";
+    try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() ?[:0]const u8 { return id(\"ab\"); }" ++ main, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() ?[]u8 { return id(\"ab\"); }" ++ main, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(id ++ "fn get() ?[]const u8 { const a = [_]u8{1,2}; return id(&a); }" ++ main, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn get() ?[]const u8 { return null; }" ++ main, "start"));
+}
+
 test "conditional stores carry both the winning value and its index across iterations" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

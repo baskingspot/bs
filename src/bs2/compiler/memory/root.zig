@@ -72,6 +72,38 @@ pub const Memory = struct {
         return m.cells[offset..][0..width];
     }
 
+    fn copyRange(m: *const Memory, address: u64, len: usize) ![]Cell {
+        const offset = address -% m.base;
+        if (offset >= m.used or len > m.used - offset) return error.OutOfBounds;
+        const cells = m.cells[offset..][0..len];
+        // Remaining is capped. Overlap successive checks by one byte
+        // so two adjacent allocations cannot pass as one object.
+        var i: usize = 0;
+        while (len - i > cells[i].remaining) {
+            if (cells[i].remaining <= 1) return error.OutOfBounds;
+            i += cells[i].remaining - 1;
+        }
+        return cells;
+    }
+
+    /// Copy storage, including undefined bytes, without moving the allocation's
+    /// bounds or permissions. Validate both ranges before the first write.
+    pub fn move(m: *Memory, dst: u64, src: u64, len: usize) !void {
+        if (len == 0) return;
+        const from = try m.copyRange(src, len);
+        const to = try m.copyRange(dst, len);
+        if (to[0].read_only) return error.ReadOnly;
+        if (dst > src) {
+            var i = len;
+            while (i != 0) {
+                i -= 1;
+                to[i].value = from[i].value;
+            }
+        } else {
+            for (to, from) |*d, s| d.value = s.value;
+        }
+    }
+
     pub fn loadBytes(m: *const Memory, address: u64, comptime len: u8) !@Vector(len, u8) {
         var bytes: [len]u8 = undefined;
         for (&bytes, try m.range(address, len)) |*byte, cell| byte.* = cell.value orelse return error.Uninitialized;
@@ -116,6 +148,31 @@ test "adjacent objects, partial writes and reuse" {
     try testing.expectError(error.OutOfBounds, m.load(b, 1));
     try testing.expectError(error.OutOfBounds, m.store(a, 1, 0));
     try testing.expectError(error.Uninitialized, m.load(c + 9, 1));
+}
+
+test "moves preserve holes and allocation boundaries even across the remaining cap" {
+    var cells: [80]Cell = undefined;
+    var m: Memory = .init(&cells);
+    const a = try m.alloc(32, 1);
+    const b = try m.alloc(16, 1);
+    const c = try m.input("0123456789abcdef", 1);
+    try m.store(a, 2, 0xabcd);
+    try m.store(a + 3, 1, 0xff);
+    try m.move(a + 1, a, 31);
+    try testing.expectEqual(0xabcd, try m.load(a + 1, 2));
+    try testing.expectError(error.Uninitialized, m.load(a + 3, 1));
+    try m.move(a, a + 1, 31);
+    try testing.expectEqual(0xabcd, try m.load(a, 2));
+    try testing.expectError(error.Uninitialized, m.load(a + 2, 1));
+    try testing.expectEqual(0xff, try m.load(a + 3, 1));
+    try m.move(b, c, 16);
+    try testing.expectError(error.ReadOnly, m.move(c, b, 16));
+    try testing.expectError(error.OutOfBounds, m.move(b, a, 17));
+    try testing.expectError(error.OutOfBounds, m.move(a, b, 17));
+    try testing.expectEqual('0', try m.load(b, 1));
+    try testing.expectEqual(0xabcd, try m.load(a, 2));
+    try m.store(b, 1, 1);
+    try testing.expectError(error.OutOfBounds, m.move(a, b - 1, 2));
 }
 
 test "invalid requests and virtual exhaustion do not consume capacity" {

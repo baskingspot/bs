@@ -5,6 +5,24 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "file comptime rechecks a local receiver across empty and nonempty layouts" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { return 17; } comptime { const S = struct { ";
+    const method = "fn check(self: *@This()) void { ";
+    const suffix = " } fn cold() void { @compileError(\"cold\"); } }; var s = S{}; s.check(); }";
+    const empty = prefix ++ method ++ "_ = self;" ++ suffix;
+    const array = prefix ++ "bytes: [2]u8 = undefined, " ++ method ++ "self.bytes[0] = 42; if (self.bytes[";
+    const check = "] != 42) unreachable;" ++ suffix;
+    try tests.checkSource(&s, empty, "start", 17);
+    try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ method ++ "_ = self; unreachable;" ++ suffix, "start"));
+    try tests.checkSource(&s, array ++ "0" ++ check, "start", 17);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.Uninitialized, s.begin(array ++ "1" ++ check, "start"));
+    try tests.checkSource(&s, empty, "start", 17);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "local static borrows share writes only within their namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

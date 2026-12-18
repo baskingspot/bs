@@ -10,6 +10,7 @@ const Inst = Zir.Inst;
 
 pub const Declaration = struct {
     node: frontend.Ast.Node.Index,
+    nonexhaustive: bool,
     tag: ?Inst.Ref,
     fields: Zir.UnwrappedEnumDecl.FieldIterator,
 
@@ -27,7 +28,7 @@ pub const Declaration = struct {
 
 pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
     const decl = zir.getEnumDecl(owner);
-    if (decl.nonexhaustive or decl.captures.len != 0 or decl.field_names.len == 0) return error.UnsupportedEnum;
+    if (decl.captures.len != 0 or decl.field_names.len == 0) return error.UnsupportedEnum;
     // Lazy members don't affect the tags. Don't skip comptime blocks.
     for (decl.decls) |i| {
         const member = zir.getDeclaration(i);
@@ -35,6 +36,7 @@ pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
     }
     return .{
         .node = decl.src_node,
+        .nonexhaustive = decl.nonexhaustive,
         .tag = if (decl.tag_type_body) |body| try result(zir, body) else null,
         .fields = decl.iterateFields(),
     };

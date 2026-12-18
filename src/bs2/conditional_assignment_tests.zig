@@ -7,6 +7,28 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a labeled arm stores before its break and only on the selected edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { x: u8, y: u8 };
+        \\fn pick(left: bool) u8 {
+        \\    var pair = Pair{ .x = 1, .y = 2 };
+        \\    const value = if (left) blk: {
+        \\        pair.x = 7;
+        \\        break :blk pair.x;
+        \\    } else blk: {
+        \\        pair.y = 13;
+        \\        break :blk pair.y;
+        \\    };
+        \\    return value + pair.x + pair.y;
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(true) + pick(false);
+        \\}
+    , "start", 43);
+}
+
 test "mutable booleans infer the same type as explicit bool" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

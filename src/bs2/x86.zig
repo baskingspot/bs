@@ -115,6 +115,7 @@ const Frame = struct {
                     },
                     .data => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
+                    .comptime_move => return error.UnsupportedExecution,
                     .snapshot_bytes => |r| {
                         try f.use(r.src, false);
                         try f.reserve(r.dst);
@@ -865,6 +866,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         .qword => .{ .load_rax_rax = offset },
                     });
                 },
+                .comptime_move => unreachable, // Rejected by Frame.plan.
                 .snapshot_bytes => |r| {
                     try e.load(r.src);
                     try e.loadVector(r.mask_width, .xmm0);

@@ -80,6 +80,58 @@ test "comptime enum switches select imported generic functions across replay" {
     try testing.expectEqual(4, s.committed.?.reused);
 }
 
+test "free constructor preserves the returned factory's captures across method calls" {
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    var it = lib.make(u8, "abg", 1);
+        \\    const first = it.peek() orelse return 5;
+        \\    const a = it.take() orelse return 1;
+        \\    const b = it.take() orelse return 2;
+        \\    if (it.take() != null) return 3;
+        \\    if (it.take() != null) return 4;
+        \\    if (it.peek() != null) return 7;
+        \\    if (first.value != a[0]) return 8;
+        \\    return b[0] - a[0];
+        \\}
+    ;
+    const lib =
+        \\const Kind = enum { many, one };
+        \\pub fn make(comptime T: type, bytes: []const T, step: T) Cursor(T, .one) {
+        \\    return .{ .bytes = bytes, .pos = 0, .step = step };
+        \\}
+        \\fn Cursor(comptime T: type, comptime kind: Kind) type {
+        \\    return struct {
+        \\        bytes: []const T,
+        \\        pos: ?usize,
+        \\        step: switch (kind) { .many => []const T, .one => T },
+        \\        const Self = @This();
+        \\        const Item = struct { value: switch (kind) { .many => []const T, .one => T } };
+        \\        pub fn peek(self: *Self) ?Item {
+        \\            const pos = self.pos orelse return null;
+        \\            return .{ .value = self.bytes[pos] };
+        \\        }
+        \\        pub fn take(self: *Self) ?[]const T {
+        \\            const pos = self.pos orelse return null;
+        \\            const end = if (pos == 0) blk: {
+        \\                self.pos = pos + switch (kind) { .many => self.step.len, .one => 2 };
+        \\                break :blk self.step;
+        \\            } else blk: {
+        \\                self.pos = null;
+        \\                break :blk self.bytes.len;
+        \\            };
+        \\            return self.bytes[pos..end];
+        \\        }
+        \\    };
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 6);
+}
+
 test "dependent parameters preserve signedness and logical width across replay" {
     const helper =
         \\fn check(comptime T: type, lhs: T, rhs: T, expected: T) !void {
@@ -288,6 +340,55 @@ test "anonymous comptime enum members select distinct instances across edits" {
     try testing.expectEqual(1, s.committed.?.reused);
     try testing.expectError(error.MissingMember, s.compile(caller ++ prefix ++ "{ neg, other }" ++ body, "start"));
     try testing.expect(s.diagnostic != null);
+}
+
+test "named comptime enum tags distinguish forwarded factory instances across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\fn Make(comptime mode: Mode, comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        path: []const T,
+        \\        fn init(path: []const T) Self { return .{ .path = path }; }
+        \\        fn read(self: *Self) u8 { return self.path[@intFromEnum(mode)]; }
+        \\    };
+        \\}
+        \\fn forward(comptime mode: Mode, path: []const u8) u8 {
+        \\    var it: Make(mode, u8) = .init(path);
+        \\    return it.read();
+        \\}
+        \\export fn start() u8 { return forward(.a, "az") + forward(Mode.b, "bc"); }
+    ;
+    try tests.checkSource(&s, body ++ "const Mode = enum(u8) { a, b };", "start", 'a' + 'c');
+    try testing.expectEqual(7, s.committed.?.units.count());
+    try tests.checkSource(&s, body ++ "const Mode = enum(u8) { b, a };", "start", 'z' + 'b');
+    try testing.expectError(error.MissingMember, s.compile(body ++ "const Mode = enum(u8) { b, other };", "start"));
+    const prefix = "const Mode = enum { a, b }; fn pick(comptime m: Mode) u8 { return @intFromEnum(m); } ";
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const Other = enum { a, b }; export fn start() u8 { return pick(Other.a); }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.compile(prefix ++ "fn run(m: Mode) u8 { return pick(m); } export fn start() u8 { return run(.a); }", "start"));
+}
+
+test "named comptime enum selects a borrowed optional byte slice" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\const Mode = enum { take, skip };
+        \\fn select(comptime m: Mode, path: []const u8) ?[]const u8 {
+        \\    if (m == .skip) return null;
+        \\    return path[1..];
+        \\}
+        \\export fn start() u8 {
+        \\    if (select(.skip, "xy")) |_| return 1;
+        \\    if (select(.take, "abc")) |p| return p[0];
+        \\    return 2;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 'b');
 }
 
 test "noinline calls keep separate bodies across edits" {
@@ -1678,6 +1779,119 @@ test "generic byte folds take a named runtime order and a computed shift type" {
             try testing.expectEqual(expected, try graph.execute(&args, &stack, &scratch, .{ .blocks = 64 }, &mem));
         };
     }
+}
+
+test "generic calls forward named runtime parameters and recheck edited tags" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Base = u8;
+        \\fn put(buf: []u8, x: anytype, base: Base, mode: types.Mode) void {
+        \\    buf[0] = x + base;
+        \\    buf[1] = @intFromEnum(mode);
+        \\}
+        \\fn render(mode: types.Mode) u8 {
+        \\    var buf: [2]u8 = undefined;
+        \\    put(&buf, @as(u8, 3), 10, mode);
+        \\    return buf[0] + buf[1];
+        \\}
+        \\export fn start() u8 { return render(.high); }
+    };
+    var types: Session.Source = .{ .path = "types.zig", .bytes = "pub const Mode = enum(u8) { low = 7, high = 42 };" };
+    try tests.checkFiles(&s, &.{ root, types }, "start", 55);
+    types.bytes = "pub const Mode = enum(u8) { high = 9, low = 7 };";
+    try tests.checkFiles(&s, &.{ root, types }, "start", 22);
+    types.bytes = "pub const Mode = enum(u8) { other = 9, low = 7 };";
+    try testing.expectError(error.MissingMember, s.compileFiles(&.{ root, types }, "start"));
+}
+
+test "generic calls bind record literals to the callee and forward them by value" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const fmt = @import("fmt.zig");
+        \\export fn start() u8 {
+        \\    return fmt.render(@as(i8, -2), .{}) + fmt.render(@as(u8, 3), .{ .fill = 17 });
+        \\}
+    };
+    const writer: Session.Source = .{ .path = "writer.zig", .bytes =
+        \\const fmt = @import("fmt.zig");
+        \\pub inline fn write(x: anytype, options: fmt.Options) u8 {
+        \\    switch (@TypeOf(x)) {
+        \\        comptime_int => @compileError("expected a runtime integer"),
+        \\        else => switch (@typeInfo(@TypeOf(x)).int.signedness) {
+        \\            .signed => return @abs(x) + options.fill,
+        \\            .unsigned => {},
+        \\        },
+        \\    }
+        \\    return x + options.fill;
+        \\}
+    };
+    const render =
+        \\pub fn render(x: anytype, options: Options) u8 {
+        \\    return @import("writer.zig").write(x, options);
+        \\}
+    ;
+    var fmt: Session.Source = .{ .path = "fmt.zig", .bytes = "pub const Options = struct { fill: u8 = 20 };\n" ++ render };
+    try tests.checkFiles(&s, &.{ root, fmt, writer }, "start", 42);
+    fmt.bytes = "pub const Options = struct { pad: u8 = 1, fill: u8 = 7 };\n" ++ render;
+    try tests.checkFiles(&s, &.{ root, fmt, writer }, "start", 29);
+}
+
+test "generic record fields resolve enum literals in the defining file across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Mode = enum { second, first };
+        \\fn score(x: anytype, opts: lib.Options) usize {
+        \\    return x + (opts.width orelse 2) + @backingInt(opts.mode);
+        \\}
+        \\export fn start() usize {
+        \\    return score(@as(usize, 1), .{}) * 10 + score(@as(usize, 2), .{ .width = 4, .mode = .second });
+        \\}
+    };
+    const options = "pub const Options = struct { width: ?usize = null, mode: Mode = .first };\n";
+    var lib: Session.Source = .{ .path = "lib.zig", .bytes = options ++ "const Mode = enum { first, second };" };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 37);
+    lib.bytes = options ++ "const Mode = enum { second, first };";
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 46);
+}
+
+test "generic digit conversion uses reflected widths and a conditional switch operand" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Case = enum { lower, upper };
+        \\fn digitChar(x: u8, case: Case) u8 {
+        \\    return switch (x) {
+        \\        0...9 => x + '0',
+        \\        10...35 => x + ((if (case == .upper) @as(u8, 'A') else @as(u8, 'a')) - 10),
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\fn last(value: anytype, base: u8, case: Case) u8 {
+        \\    const info = @typeInfo(@TypeOf(value)).int;
+        \\    const bits = comptime @max(info.bits, 8);
+        \\    const U = @Int(.unsigned, bits);
+        \\    const magnitude: U = @abs(value);
+        \\    return digitChar(@intCast(magnitude % base), case);
+        \\}
+        \\export fn start() u8 {
+        \\    if (last(@as(i16, -32768), 10, .lower) != '8') return 1;
+        \\    if (last(@as(u4, 15), 16, .upper) != 'F') return 2;
+        \\    return last(@as(u8, 26), 16, .lower);
+        \\}
+    , "start", 'a');
 }
 
 test "checked subslices feed inline integer loads and imported enum literals" {

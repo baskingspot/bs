@@ -111,7 +111,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             } else {
                 if (members.values()[index] != key) continue;
                 if (info.has_tag_capture) return error.UnsupportedExpression;
-                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float) or
+                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer) or
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
             selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .captures_payload = info.capture == .by_val };
@@ -278,7 +278,21 @@ const Reader = struct {
 
     fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
         // AstGen saves the error trace at entry to each catch switch prong.
-        const body = if (raw.len != 0 and r.zir.instructions.items(.tag)[@backingInt(raw[0])] == .save_err_ret_index) raw[1..] else raw;
+        var body = if (raw.len != 0 and r.zir.instructions.items(.tag)[@backingInt(raw[0])] == .save_err_ret_index) raw[1..] else raw;
+        // A labeled expression breaks to its own block, then to the switch.
+        // Peel only that wrapper. Validate the entire inner body below.
+        var reader = r;
+        while (r.mode == .expression and body.len >= 2) {
+            const i = body[body.len - 2];
+            const inst = r.zir.instructions.get(@backingInt(i));
+            if (inst.tag != .block or try reader.result(body, .@"break") != i.toRef()) break;
+            const block = r.zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+            const nested = r.zir.bodySlice(block.end, block.data.body_len);
+            if (nested.len == 0 or r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .@"break") break;
+            for (body[0 .. body.len - 2]) |prefix| if (r.zir.instructions.items(.tag)[@backingInt(prefix)] != .dbg_stmt) return error.UnsupportedExpression;
+            reader.target = i;
+            body = nested;
+        }
         if (directExit(r.zir, body, .@"unreachable")) |trap|
             return .{ .body = body, .result = trap.toRef(), .index = index };
         // Statement lowering visits the whole body, including its stores.
@@ -298,7 +312,7 @@ const Reader = struct {
                 return .{ .body = body, .result = .void_value, .index = index };
             if (end.tag != .ret_node) return error.UnsupportedBody;
             break :blk end.data.un_node.operand;
-        } else try r.result(body, .@"break");
+        } else try reader.result(body, .@"break");
         if (value == .void_value) return error.UnsupportedExpression;
         // Sema follows the result ref. Never let it skip an independent
         // statement, a nested block or a store through a result pointer.
@@ -308,13 +322,46 @@ const Reader = struct {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
+            .field_call => {
+                const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
+                if (r.zir.extraData(Inst.FieldCall, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
+            },
+            .bool_br_and, .bool_br_or => if (value != i.toRef()) {
+                const cast = r.zir.instructions.get(@backingInt(body[next]));
+                if (cast.tag != .as_node or value != body[next].toRef() or
+                    r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedExpression;
+            },
             .dbg_stmt, .int, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
-            .typeof_log2_int_type, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .backing_int, .int_from_enum => {},
+            .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
+            .block => {
+                // A conditional may supply an operand, but a standalone block
+                // could have effects the result walk would never execute.
+                const block = r.zir.extraData(Inst.Block, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
+                const nested = r.zir.bodySlice(block.end, block.data.body_len);
+                if (nested.len == 0 or r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .condbr) return error.UnsupportedExpression;
+                var ref = i.toRef();
+                for (body[next .. body.len - 1]) |user| {
+                    if (ref == value) break;
+                    const inst = r.zir.instructions.get(@backingInt(user));
+                    switch (inst.tag) {
+                        .as_node => {
+                            if (r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data.operand == ref) ref = user.toRef();
+                        },
+                        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap => {
+                            const bin = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
+                            if (bin.lhs == ref or bin.rhs == ref) ref = user.toRef();
+                        },
+                        else => {},
+                    }
+                }
+                if (ref != value) return error.UnsupportedExpression;
+            },
             .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {
+                    .restore_err_ret_index => {},
                     .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers)) return error.UnsupportedExpression,
                     .@"asm", .asm_expr => {
                         // Never skip a volatile instruction independent of the arm result.

@@ -283,6 +283,89 @@ test "local enum tags retain signedness, inferred width and explicit singleton v
     , "start", 2);
 }
 
+test "generic results keep the selected enum and unnamed backing values across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\const arch = @import("builtin").cpu.arch;
+        \\const Code = switch (arch) {
+        \\    .arm => @compileError("unused"),
+        \\    else => enum(u16) { ok = 0, again =
+    ;
+    const body =
+        \\, _ },
+        \\};
+        \\fn decode(n: anytype) Code {
+        \\    const x: @Int(.signed, @typeInfo(@TypeOf(n)).int.bits) = @bitCast(n);
+        \\    return @fromBackingInt(@intCast(if (x > -4096 and x < 0) -x else 0));
+        \\}
+        \\export fn start() u8 {
+        \\    if (decode(@as(i32, -4096)) != .ok) return 1;
+        \\    if (decode(@as(i32, -260)) != .again) return 2;
+        \\    if (decode(@as(i32, -4)) == Code.again) return 3;
+        \\    return @intCast(@backingInt(decode(@as(i32, -42))));
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "260" ++ body, "start", 42);
+    try tests.checkSource(&s, prefix ++ "4" ++ body, "start", 2);
+    const other = "const Other = enum(u16){ok=0,again=4,_}; export fn bad() u8 { return if (decode(@as(i32,-4)) == Other.again) 1 else 0; }";
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "4" ++ body ++ other, "bad"));
+}
+
+test "generic TypeOf keeps enum identity in parameters and results" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const E = enum(u8) { a = 1, b = 42, _ };
+        \\fn choose(comptime left: bool, x: E, y: @TypeOf(x)) @TypeOf(x, y) {
+        \\    return if (left) x else y;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "export fn start() u8 { return @backingInt(choose(false, .a, .b)); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "export fn start() u8 { return @backingInt(choose(false, .a, 4)); }", "start"));
+    const bad = prefix ++ "fn get(comptime T:type, x:E) @TypeOf(x) { _=T; return 4; } export fn start() u8 { return @backingInt(get(u8, .a)); }";
+    try testing.expectError(error.TypeMismatch, s.compile(bad, "start"));
+}
+
+test "qualified result and member track the same imported enum across redirects" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn decode(n:anytype) lib.E { return @fromBackingInt(n); }
+        \\export fn start() u8 { return if (decode(@as(u8, 42)) == lib.E.ok) 1 else 2; }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const E = @import(\"a.zig\").Code;" },
+        .{ .path = "a.zig", .bytes = "pub const Code = enum(u8){ok=42,_};" },
+        .{ .path = "b.zig", .bytes = "pub const Code = enum(u8){ok=1,_};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[1].bytes = "pub const E = @import(\"b.zig\").Code;";
+    try tests.checkFiles(&s, &files, "start", 2);
+}
+
+test "enum returns coerce literals but reject a different enum at the return expression" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const A = enum(u8){a=42,_}; const B = enum(u8){a=42,_}; ";
+    try tests.checkSource(&s, prefix ++ "inline fn get() A { return .a; } export fn start() u8 { return @backingInt(get()); }", "start", 42);
+    const bad = prefix ++ "fn convert(n:B) A { return n; } export fn start() u8 { return @backingInt(convert(.a)); }";
+    try testing.expectError(error.TypeMismatch, s.compile(bad, "start"));
+    const span = s.diagnostic.?.span;
+    try testing.expectEqualStrings("n", bad[span.start..span.end]);
+}
+
+test "all named members do not cover non-exhaustive enum holes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const E = enum(u8){a=1,_}; const n:E = @fromBackingInt(42); return switch(n){ .a => 1";
+    try tests.checkSource(&s, prefix ++ ", else => @backingInt(n) }; }", "start", 42);
+    try testing.expectError(error.MissingSwitchCase, s.compile(prefix ++ " }; }", "start"));
+}
+
 test "enum identity, invalid tags and unsupported declarations" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -292,7 +375,7 @@ test "enum identity, invalid tags and unsupported declarations" {
         .{ "enum(u8){a,b=0}", error.DuplicateEnumTag },
         .{ "enum(u8){a,a}", error.Lowering },
         .{ "enum{a=1}", error.Lowering },
-        .{ "enum(u8){a,_}", error.UnsupportedEnum },
+        .{ "enum(u1){a,b,_}", error.InvalidEnumTag },
         .{ "enum(u8){a=1+2}", error.UnsupportedEnum },
         .{ "enum{b}", error.MissingMember },
     }) |case| try testing.expectError(case[1], s.compile("export fn start() u8 { const E = " ++ case[0] ++ "; return @backingInt(E.a); }", "start"));
