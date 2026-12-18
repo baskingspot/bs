@@ -21,24 +21,30 @@ pub const ReturnType = struct {
 pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?ReturnType {
     const body = info.ret_ty_body;
     if (info.ret_ty_is_generic) return error.UnsupportedSignature;
-    if (info.inferred_error_set) {
-        if (body.len != 0) return error.UnsupportedSignature;
-        return .{ .error_set = .none, .payload = info.ret_ty_ref };
-    }
+    if (info.inferred_error_set and body.len == 0) return .{ .error_set = .none, .payload = info.ret_ty_ref };
     if (body.len == 0) return null;
 
-    // [decl_val or error_set_decl], error_union_type, break_inline.
-    if (body.len != 2 and body.len != 3) return error.UnsupportedSignature;
+    // [decl_val or error_set_decl], [int_type], [error_union_type], break_inline.
+    if (body.len < 2 or body.len > 4) return error.UnsupportedSignature;
     const ty = body[body.len - 2];
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
     if (end.tag != .break_inline or end.data.@"break".operand != ty.toRef()) return error.UnsupportedSignature;
     const union_type = zir.instructions.get(@backingInt(ty));
+    if (info.inferred_error_set) {
+        if (body.len != 2 or union_type.tag != .int_type) return error.UnsupportedSignature;
+        return .{ .error_set = .none, .payload = ty.toRef() };
+    }
     if (union_type.tag != .error_union_type) return error.UnsupportedSignature;
     const bin = zir.extraData(Inst.Bin, union_type.data.pl_node.payload_index).data;
-    if (bin.rhs.toIndex() != null) return error.UnsupportedSignature;
-    if (body.len == 2) {
+    var prefix = body[0 .. body.len - 2];
+    if (bin.rhs.toIndex()) |payload| {
+        if (prefix.len == 0 or prefix[prefix.len - 1] != payload or zir.instructions.items(.tag)[@backingInt(payload)] != .int_type) return error.UnsupportedSignature;
+        prefix = prefix[0 .. prefix.len - 1];
+    }
+    if (prefix.len == 0) {
         if (bin.lhs != .anyerror_type) return error.UnsupportedSignature;
     } else {
+        if (prefix.len != 1) return error.UnsupportedSignature;
         const set = zir.instructions.items(.tag)[@backingInt(body[0])];
         if (bin.lhs != body[0].toRef() or (set != .decl_val and set != .error_set_decl)) return error.UnsupportedSignature;
     }

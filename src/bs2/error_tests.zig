@@ -32,6 +32,22 @@ test "catch calls the fallback exactly once and only on an error" {
     }, scratch, 3));
 }
 
+test "a fallible switch preserves sub-byte payloads through catch return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: u8) !u3 {
+        \\    return switch (x) { 2...4 => 7, 9 => 1, else => error.Bad };
+        \\}
+        \\fn widen(n: u3) error{Bad}!u5 { return n; }
+        \\fn decode(x: u8) u8 {
+        \\    const n = read(x) catch return 0;
+        \\    return widen(n) catch return 99;
+        \\}
+        \\export fn start() u8 { return decode(4) * 10 + decode(5) + decode(9); }
+    , "start", 71);
+}
+
 test "catch return keeps the payload type separate from the caller result" {
     var s = Session.init(gpa);
     defer s.deinit();

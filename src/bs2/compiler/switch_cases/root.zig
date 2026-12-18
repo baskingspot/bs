@@ -253,7 +253,7 @@ const Reader = struct {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
-            .dbg_stmt, .int, .decl_val, .load, .as_node, .as_shift_operand, .int_cast, .truncate => {},
+            .dbg_stmt, .int, .decl_val, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .error_value => {},
             .typeof_log2_int_type, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
             .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,

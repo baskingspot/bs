@@ -3544,6 +3544,25 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (ref.toIndex()) |i| {
         if (!s.locals.contains(ref)) {
             if (p.tag(i) == .error_value) return s.returnError(i, result);
+            if (p.tag(i) == .switch_block and result == .error_scalar) {
+                if (try s.typeSwitch(i)) |sel| {
+                    defer s.endSelection(i, sel);
+                    _ = try sel.expression(p.zir, i);
+                    return s.returnArm(sel.body, result, node, depth + 1);
+                }
+                // A payload and an error have no scalar peer type. Return from
+                // each prong, joining only the packed results when inlined.
+                const key, const sw = try s.decodeSwitch(i, depth, .expression);
+                if (try s.selectedCase(key, sw)) |arm| return s.returnArm(arm.body, result, node, depth + 1);
+                const pending = s.early_returns.items.len;
+                for (sw.cases) |case| {
+                    const split = try s.switchBranch(key.value, case.ranges);
+                    try s.returnArm(case.arm.body, result, node, depth + 1);
+                    try s.afterGuard(split);
+                }
+                try s.returnArm(sw.fallback.body, result, node, depth + 1);
+                return s.joinReturns(pending);
+            }
             if (isTry(p.tree, node)) {
                 if (try s.lowerTry(node, i, result, .payload)) return;
             } else if (result == .error_scalar and error_flow.isCall(p.tag(i))) {
@@ -5180,7 +5199,9 @@ const EnumLabels = struct {
     }
 };
 
-fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scalar, mode: enum { expression, returns }) anyerror!Local {
+const SwitchMode = enum { expression, returns };
+
+fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: SwitchMode) !struct { Operand, switch_cases.Switch } {
     const zir = s.file.program.zir;
     const operand = try s.infer(zir.getSwitchBlock(i).main_operand, depth + 1, null);
     if (mode == .returns and operand != .enum_value) return error.UnsupportedBody;
@@ -5203,7 +5224,12 @@ fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scalar, m
             return err;
         };
     } else try switch_cases.decode(s.arena, zir, i, 63 - depth);
-    if (try s.selectedCase(key, sw)) |selected| return s.infer(selected, depth + 1, arg_type);
+    return .{ key, sw };
+}
+
+fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scalar, mode: SwitchMode) anyerror!Local {
+    const key, const sw = try s.decodeSwitch(i, depth, mode);
+    if (try s.selectedCase(key, sw)) |selected| return s.infer(selected.result, depth + 1, arg_type);
     return s.switchArms(key, sw, depth, arg_type);
 }
 
@@ -5213,11 +5239,11 @@ fn guardedSwitch(s: *Sema, i: Inst.Index, ret: Inst.Index, result: Program.Resul
     if (operand != .integer or operand.integer != .value) return error.UnsupportedExpression;
     const key = operand.integer;
     if (try s.selectedCase(key, sw)) |selected| {
-        if (selected == ret.toRef()) {
+        if (selected.result == ret.toRef()) {
             try s.lowerReturn(ret, result);
             return true;
         }
-        try s.bindConst(i.toRef(), try s.infer(selected, 1, null));
+        try s.bindConst(i.toRef(), try s.infer(selected.result, 1, null));
         return false;
     }
 
@@ -5234,17 +5260,17 @@ fn guardedSwitch(s: *Sema, i: Inst.Index, ret: Inst.Index, result: Program.Resul
     return false;
 }
 
-fn selectedCase(s: *Sema, key: Operand, sw: switch_cases.Switch) !?Inst.Ref {
+fn selectedCase(s: *Sema, key: Operand, sw: switch_cases.Switch) !?switch_cases.Arm {
     const ty = key.value.ty;
     const known = s.knownInt(key);
-    var selected = sw.fallback.result;
+    var selected = sw.fallback;
     var covered: i128 = 0;
     for (sw.cases) |case| for (case.ranges) |range| {
         _ = try s.constant(range.first, ty);
         _ = try s.constant(range.last, ty);
         covered += range.last - range.first + 1;
         if (known) |n| {
-            if (n >= range.first and n <= range.last) selected = case.arm.result;
+            if (n >= range.first and n <= range.last) selected = case.arm;
         }
     };
     // Disjoint intervals covering the type make the required else unreachable.

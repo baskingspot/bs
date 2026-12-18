@@ -974,8 +974,9 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
     // AstGen emits a type instruction and a break for ?T and non-builtin integers.
     const body = info.ret_ty_body;
     const result_ref = if (body.len == 2 and try p.result(body) == body[0].toRef()) body[0].toRef() else info.ret_ty_ref;
-    const result_type: Result = if (try p.privateResult(result_ref)) |scalar| blk: {
-        if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
+    const plain = if (info.inferred_error_set) null else try p.privateResult(result_ref);
+    const result_type: Result = if (plain) |scalar| blk: {
+        if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .scalar = scalar };
     } else if (body.len == 2 and result_ref == body[0].toRef() and p.tag(body[0]) == .decl_val) blk: {
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
@@ -984,7 +985,7 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         if (decl.linkage != .normal) return error.UnsupportedSignature;
         const set = try p.errorSet(ty.error_set);
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
-        break :blk try Result.errorScalar(try Scalar.fromRef(ty.payload), set);
+        break :blk try Result.errorScalar(try p.typeValue(ty.payload).scalar(), set);
     } else switch (info.ret_ty_ref) {
         .void_type => .plain_void,
         else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
