@@ -292,6 +292,7 @@ test "global edits relink initial bytes and recompile only users of a changed ty
         .{ "var count: u8 = 0;" ++ body, 0, "" },
         .{ "var count: u8 = 17;" ++ body, 3, "\x11" },
         .{ "var count: u16 = 510;" ++ body, 1, "\xfe\x01" },
+        .{ "var count: u16 = undefined;" ++ body, 3, "\xaa\xaa" },
     }) |case| {
         const image = try s.compile(case[0], "main");
         defer gpa.free(image);

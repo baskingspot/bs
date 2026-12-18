@@ -42,7 +42,7 @@ pub fn mutable(arena: Allocator, p: *const Program, symbol: []const u8, global: 
     const size = @divExact(global.ty.bits(), 8);
     if (global.operand == .zero) return .bss(symbol, size, size);
     const bytes = try arena.alloc(u8, size);
-    try write(p, bytes, .{ .integer = global.ty }, global.operand);
+    if (global.operand == .undef) @memset(bytes, 0xaa) else try write(p, bytes, .{ .integer = global.ty }, global.operand);
     return .initialized(symbol, .data, bytes, size, &.{});
 }
 

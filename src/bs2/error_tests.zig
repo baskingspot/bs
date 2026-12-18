@@ -678,6 +678,61 @@ test "error while polls once per step and only handles exhaustion" {
     };
 }
 
+test "while captures the poll once and evaluates the fallback only on exhaustion across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\var calls: u8 = undefined;
+        \\var exits: u8 = 0;
+        \\fn exhausted() u8 { exits += 1; return 9; }
+        \\fn next(limit: u8)
+    ;
+    const body =
+        \\    return i;
+        \\}
+        \\fn probe(limit: u8, stop: u8) u32 {
+        \\    calls = 0;
+        \\    var steps: u32 = 0;
+        \\    var sum: u32 = 0;
+        \\    const found = while (next(limit)) |v| : (steps += 1) {
+        \\        if (v == stop) break v;
+        \\        if (v == 1) continue;
+        \\        sum += v;
+        \\    } else
+    ;
+    const tail =
+        \\    return sum * 10000 + steps * 1000 + @as(u32, calls) * 100 + @as(u32, exits) * 10 + found;
+        \\}
+    ;
+    const handler = " |err| if (err == error.End) exhausted() else @as(u8, 8);";
+    inline for (.{
+        .{ "anyerror!u8", "error.End", " |_| exhausted();", 10 + 9 },
+        .{ "?u8", "null", " exhausted();", 10 + 9 },
+        .{ "error{End,Other}!u8", "error.End", handler, 10 + 9 },
+        .{ "error{End,Other}!u8", "error.Other", handler, 8 },
+    }) |form| {
+        const ty, const end, const fallback, const exhausted = form;
+        const source = head ++ ty ++ " { const i = calls; calls += 1; if (i == limit) return " ++ end ++ ";" ++ body ++ fallback ++ tail;
+        inline for (.{ .{ 0, 0 }, .{ 4, 0 }, .{ 4, 2 }, .{ 4, 4 } }, 0..) |case, j| {
+            const limit, const stop = case;
+            const steps = @min(limit, stop);
+            var sum: usize = 0;
+            for (0..steps) |i| if (i != 1) {
+                sum += i;
+            };
+            // One extra poll observes the break payload or exhaustion.
+            const expected = sum * 10000 + steps * 1000 + (steps + 1) * 100 + (if (stop < limit) stop else exhausted);
+            const entry = std.fmt.comptimePrint("export fn start() u32 {{ return probe({d}, {d}); }}", .{ limit, stop });
+            try tests.checkSource(&s, source ++ entry, "start", expected);
+            // An open error set expands next into probe to discover names.
+            const reused: usize = if (std.mem.eql(u8, ty, "anyerror!u8")) 1 else 3;
+            if (j != 0) try testing.expectEqual(reused, s.committed.?.reused);
+        }
+    }
+}
+
 test "catch break preserves the previous assignment and skips the loop step" {
     var s = Session.init(gpa);
     defer s.deinit();

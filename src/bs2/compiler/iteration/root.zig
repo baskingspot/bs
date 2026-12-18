@@ -1,5 +1,5 @@
-//! Recover a for statement from AstGen's counter loop. Sema
-//! resolves the iterable's type and evaluates the expressions in the body.
+//! Recover loop captures and control flow from AstGen. Sema resolves
+//! types and evaluates the expressions on each edge.
 
 const std = @import("std");
 const print = std.debug.print;
@@ -238,27 +238,45 @@ pub const ErrorLoop = struct {
     call: Inst.Index,
     payload: Inst.Ref,
     code: Inst.Ref,
-    handler: []const Inst.Index,
 };
 
-/// Both projections must belong to the same poll. Leave the ordinary
-/// continue block and step for the shared while decoder.
-pub fn errorLoop(tree: Ast, zir: Zir, loop: Ast.full.While, condition: Inst.Ref, yes: *[]const Inst.Index, no: []const Inst.Index) !ErrorLoop {
-    const z: Reader = .{ .zir = zir };
-    const check = condition.toIndex() orelse return error.UnsupportedBody;
-    if (z.tag(check) != .is_non_err or yes.len < 2 or no.len < 2) return error.UnsupportedBody;
-    const source = z.data(check).un_node.operand;
-    const payload = yes.*[0];
-    const code = no[0];
-    if (z.tag(payload) != .err_union_payload_unsafe or z.data(payload).un_node.operand != source or
-        z.tag(code) != .err_union_code or z.data(code).un_node.operand != source) return error.UnsupportedBody;
-    const name = loop.payload_token orelse return error.UnsupportedBody;
-    const start = if (std.mem.eql(u8, tree.tokenSlice(name), "_")) 1 else try z.afterCapture(yes.*, 1, payload.toRef());
-    const handler = if (std.mem.eql(u8, tree.tokenSlice(loop.error_token.?), "_")) 1 else try z.afterCapture(no, 1, code.toRef());
-    if (start == yes.len or handler == no.len) return error.UnsupportedBody;
-    yes.* = yes.*[start..];
-    return .{ .call = source.toIndex() orelse return error.UnsupportedBody, .payload = payload.toRef(), .code = code.toRef(), .handler = no[handler..] };
-}
+pub const Branch = struct {
+    condition: Inst.Ref,
+    yes: []const Inst.Index,
+    no: []const Inst.Index,
+
+    pub fn read(zir: Zir, block: Inst.Index) !Branch {
+        const z: Reader = .{ .zir = zir };
+        const body = z.block(block);
+        if (body.len == 0) return error.UnsupportedExpression;
+        const branch = body[body.len - 1];
+        const expected: Inst.Tag = if (z.tag(block) == .block_inline) .condbr_inline else .condbr;
+        if (z.tag(branch) != expected) return error.UnsupportedExpression;
+        const cond = zir.extraData(Inst.CondBr, z.data(branch).pl_node.payload_index);
+        if (cond.data.then_body_len == 0 or cond.data.else_body_len == 0) return error.UnsupportedExpression;
+        return .{
+            .condition = cond.data.condition,
+            .yes = zir.bodySlice(cond.end, cond.data.then_body_len),
+            .no = zir.bodySlice(cond.end + cond.data.then_body_len, cond.data.else_body_len),
+        };
+    }
+
+    /// Consume only projections of this poll. The remaining arms start
+    /// at the continue block and the exhaustion expression respectively.
+    pub fn whileCaptures(b: *Branch, tree: Ast, zir: Zir, loop: Ast.full.While) !?ErrorLoop {
+        const z: Reader = .{ .zir = zir };
+        const name = loop.payload_token orelse return if (loop.error_token == null) null else error.UnsupportedBody;
+        const check = b.condition.toIndex() orelse return error.UnsupportedBody;
+        const fallible = loop.error_token != null;
+        const expected: Inst.Tag = if (fallible) .is_non_err else .is_non_null;
+        if (z.tag(check) != expected) return error.UnsupportedBody;
+        const source = z.data(check).un_node.operand;
+        const payload = try z.projection(&b.yes, source, if (fallible) .err_union_payload_unsafe else .optional_payload_unsafe, tree.tokenSlice(name));
+        const err = loop.error_token orelse return null;
+        const code = try z.projection(&b.no, source, .err_union_code, tree.tokenSlice(err));
+        return .{ .call = source.toIndex() orelse return error.UnsupportedBody, .payload = payload, .code = code };
+    }
+};
 
 pub fn isCounter(zir: Zir, store: Inst.Bin) bool {
     const z: Reader = .{ .zir = zir };
@@ -497,6 +515,16 @@ const Reader = struct {
         return n;
     }
 
+    fn projection(z: Reader, arm: *[]const Inst.Index, source: Inst.Ref, expected: Inst.Tag, name: []const u8) !Inst.Ref {
+        if (arm.len < 2) return error.UnsupportedBody;
+        const inst = arm.*[0];
+        if (z.tag(inst) != expected or z.data(inst).un_node.operand != source) return error.UnsupportedBody;
+        const start = if (std.mem.eql(u8, name, "_")) 1 else try z.afterCapture(arm.*, 1, inst.toRef());
+        if (start == arm.len) return error.UnsupportedBody;
+        arm.* = arm.*[start..];
+        return inst.toRef();
+    }
+
     fn afterCapture(z: Reader, body: []const Inst.Index, start: usize, ref: Inst.Ref) !usize {
         const n = z.afterRef(body, start, ref);
         if (n >= body.len or z.tag(body[n]) != .dbg_var_val or z.data(body[n]).str_op.operand != ref) return error.UnsupportedBody;
@@ -554,6 +582,37 @@ const Fixture = struct {
         return error.MissingLoop;
     }
 };
+
+test "while projections must share the condition operand even for discarded captures" {
+    for ([_][:0]const u8{
+        "fn run(x: ?u8) u8 { return while (x) |_| { break 1; } else 2; }",
+        "fn run(x: anyerror!u8) u8 { return while (x) |v| { break v; } else |_| 2; }",
+    }) |source| {
+        var f = try Fixture.init(source);
+        defer f.deinit();
+        const z: Reader = .{ .zir = f.zir };
+        const node = std.mem.findScalar(Ast.Node.Tag, f.tree.nodes.items(.tag), .@"while").?;
+        const loop = f.tree.whileFull(@fromBackingInt(@intCast(node)));
+        const index = std.mem.findScalar(Inst.Tag, f.zir.instructions.items(.tag), .loop).?;
+        const block = z.block(@fromBackingInt(@intCast(index)))[0];
+        const raw = try Branch.read(f.zir, block);
+        var branch = raw;
+        const poll = try branch.whileCaptures(f.tree, f.zir, loop);
+        try testing.expectEqual(loop.error_token != null, poll != null);
+        try testing.expectEqual(.block, z.tag(branch.yes[0]));
+        try testing.expectEqual(.@"break", z.tag(branch.no[branch.no.len - 1]));
+        // A projection from another operand must never trigger a second poll.
+        const projections = [_]Inst.Index{ raw.yes[0], raw.no[0] };
+        for (projections[0..if (poll != null) @as(usize, 2) else 1]) |inst| {
+            const operand = &f.zir.instructions.items(.data)[@backingInt(inst)].un_node.operand;
+            const original = operand.*;
+            defer operand.* = original;
+            operand.* = .zero;
+            branch = raw;
+            try testing.expectError(error.UnsupportedBody, branch.whileCaptures(f.tree, f.zir, loop));
+        }
+    }
+}
 
 test "body edges and exhaustion for each loop form" {
     const Row = struct { Flow, Flow.Edge, Flow.Edge, Flow.Exhaustion, Flow.Exhaustion };

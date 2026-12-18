@@ -4460,21 +4460,17 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const stmts = p.tree.blockStatements(&buf, expr) orelse &.{expr};
     const body = p.blockBody(i);
     if (body.len != 2 or p.tag(body[0]) != block_tag or p.tag(body[1]) != repeat_tag) return error.UnsupportedBody;
-    var cond = try p.conditional(body[0]);
-    const poll = if (loop.error_token != null) try iteration.errorLoop(p.tree, p.zir, loop, cond.condition, &cond.yes, cond.no) else null;
-    if (poll == null and loop.payload_token != null and p.tag(cond.condition.toIndex() orelse return error.UnsupportedBody) != .is_non_null) return error.UnsupportedBody;
+    var cond = try iteration.Branch.read(p.zir, body[0]);
+    const poll = try cond.whileCaptures(p.tree, p.zir, loop);
     if (p.tag(cond.yes[0]) != block_tag) return error.UnsupportedBody;
     var fallback: ?Inst.Ref = null;
     var exhaustion: []const Inst.Index = &.{};
     const exit = cond.no[cond.no.len - 1];
     if (loop.ast.else_expr.unwrap()) |other| {
         if (unroll) return error.UnsupportedBody;
-        if (produces_value) {
-            if (poll != null) return error.UnsupportedBody;
-            if (p.tree.nodeTag(iteration.ungroup(p.tree, other)) == .@"return") {
-                exhaustion = cond.no;
-            } else fallback = iteration.valueFallback(p.tree, p.zir, other, i, exit) orelse return error.UnsupportedBody;
-        } else exhaustion = if (poll) |err| err.handler else cond.no;
+        if (produces_value and p.tree.nodeTag(iteration.ungroup(p.tree, other)) != .@"return") {
+            fallback = iteration.valueFallback(p.tree, p.zir, other, i, exit) orelse return error.UnsupportedBody;
+        } else exhaustion = cond.no;
     } else {
         if (poll != null or try p.exitTarget(exit, exit_tag) != i) return error.UnsupportedBody;
         // With an explicit result type AstGen can coerce even the implicit
@@ -4538,30 +4534,21 @@ pub fn afterCapture(p: *const Program, body: []const Inst.Index) ![]const Inst.I
     return rest;
 }
 
-pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {
-    const body = p.blockBody(i);
-    if (body.len == 0) return error.UnsupportedExpression;
-    const branch = body[body.len - 1];
-    const expected: Inst.Tag = if (p.tag(i) == .block_inline) .condbr_inline else .condbr;
-    if (p.tag(branch) != expected) return error.UnsupportedExpression;
-    const cond = p.zir.extraData(Inst.CondBr, p.data(branch).pl_node.payload_index);
-    var yes = p.zir.bodySlice(cond.end, cond.data.then_body_len);
+pub fn conditional(p: *const Program, i: Inst.Index) !iteration.Branch {
+    var cond = try iteration.Branch.read(p.zir, i);
+    const yes = cond.yes;
     // A capture's debug binding isn't a source statement. Uses still
     // refer directly to the projection, including in comptime scopes
     // where AstGen omits the debug binding.
     if (yes.len >= 2 and p.tag(yes[0]) == .optional_payload_unsafe) {
         if (try p.captureBinding(yes)) |binding| {
-            const test_inst = cond.data.condition.toIndex() orelse return error.UnsupportedExpression;
+            const test_inst = cond.condition.toIndex() orelse return error.UnsupportedExpression;
             if (p.tag(test_inst) != .is_non_null or p.data(test_inst).un_node.operand != p.data(yes[0]).un_node.operand) return error.UnsupportedExpression;
-            yes = yes[binding + 1 ..];
+            cond.yes = yes[binding + 1 ..];
+            if (cond.yes.len == 0) return error.UnsupportedExpression;
         }
     }
-    if (yes.len == 0 or cond.data.else_body_len == 0) return error.UnsupportedExpression;
-    return .{
-        .condition = cond.data.condition,
-        .yes = yes,
-        .no = p.zir.bodySlice(cond.end + cond.data.then_body_len, cond.data.else_body_len),
-    };
+    return cond;
 }
 
 pub fn hasDeclArgs(p: *const Program, i: Inst.Index) !struct { owner: Inst.Ref, name: []const u8 } {
