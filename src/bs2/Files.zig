@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const Ast = @import("frontend").Ast;
 const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Inst = @import("frontend").Zir.Inst;
@@ -291,7 +292,7 @@ pub const Origin = struct {
     trailing: usize,
 
     pub const empty: Origin = .{ .alias = null, .trailing = 0 };
-    const Alias = struct { file: *const File, index: usize };
+    const Alias = struct { file: *const File, node: Ast.Node.Index };
 
     fn path(alias: ?Alias, fields: []Origin) Origin {
         for (fields, 0..) |*field, i| field.* = .{ .alias = alias, .trailing = fields.len - i - 1 };
@@ -337,13 +338,6 @@ pub const Namespace = struct {
     file: usize,
     container: Inst.Index,
     name: ?[]const u8,
-
-    pub fn hasDecl(ns: Namespace, files: *const Files, name: []const u8) !bool {
-        const p = &files.by_path.values()[ns.file].program;
-        if (ns.name == null) return (p.decls.get(name) orelse return false).is_pub;
-        const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(ns.container), name) orelse return false;
-        return p.zir.getDeclaration(index).is_pub;
-    }
 };
 
 pub fn platformComparison(files: *const Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
@@ -412,6 +406,88 @@ pub fn bindFactory(files: *Files, scratch: Allocator, caller: *const File, body:
     const target = try files.bind(.factory, scratch, caller, .decl(call.name), reached, &origin);
     const value = try target.file.program.factory(target.index, caller, scratch, call, files.abi) orelse return null;
     return .{ .file = target.file, .value = value };
+}
+
+fn checkAlias(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !void {
+    for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+        .import, .decl_val, .decl_ref, .ref, .field_ptr, .field_ptr_load => {},
+        else => return error.ExpectedNamespace,
+    };
+    switch (p.tag(ref.toIndex() orelse return error.ExpectedNamespace)) {
+        .import, .decl_val, .field_ptr_load => {},
+        else => return error.ExpectedNamespace,
+    }
+}
+
+pub const MemberType = struct { file: *const File, ref: Inst.Ref };
+
+/// Follow a reflected type without demanding its layout. An alias starts
+/// in its declaring scope. A qualified name cannot fall back to the file.
+pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !MemberType {
+    var file = caller;
+    var scope = enclosing;
+    var prefix: ?[]const u8 = null;
+    var qualified = target.explicit_container;
+    var start = target.start;
+    var fields: [names.max_fields][]const u8 = undefined;
+    var rest = fields.len - target.fields.len;
+    @memcpy(fields[rest..], target.fields);
+    var origins: [names.max_fields]Origin = undefined;
+    origin.* = Origin.path(null, origins[rest..]);
+    for (0..64) |_| {
+        const p = &file.program;
+        const ref = switch (start) {
+            .import => blk: {
+                var imported: Origin = .empty;
+                const ns = (try files.bind(.alias, scratch, file, .init(start, &.{}), reached, &imported)).?;
+                file = files.by_path.values()[ns.file];
+                scope = null;
+                prefix = null;
+                break :blk ns.container.toRef();
+            },
+            .decl => |name| blk: {
+                const binding = try names.lookup(&p.zir, &p.decls, scope, name);
+                if (qualified and scope != null and binding != .sibling) return error.MissingMember;
+                const decl = switch (binding) {
+                    .sibling => |idx| p.zir.getDeclaration(idx),
+                    .file => |idx| root: {
+                        scope = null;
+                        prefix = null;
+                        break :root p.decls.values()[idx];
+                    },
+                    .missing => return if (rest == fields.len) error.UnknownFunction else error.UnknownNamespace,
+                };
+                const user = if (origin.alias) |a| a.file else caller;
+                if (qualified and file != user and !decl.is_pub) return error.PrivateFunction;
+                try p.checkDecl(decl);
+                if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.ExpectedNamespace;
+                const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
+                const ty = try p.result(body);
+                if (!try p.membershipType(body, ty)) {
+                    try checkAlias(p, body, ty);
+                    const alias = try names.read(&p.zir, ty, null, fields[0..rest]);
+                    start = alias.start;
+                    rest -= alias.fields.len;
+                    origin.* = Origin.path(.{ .file = file, .node = decl.src_node }, origins[rest..][0..alias.fields.len]);
+                    qualified = false;
+                    continue;
+                }
+                if (names.isThis(&p.zir, ty)) break :blk if (scope) |ns| ns.owner.toRef() else Inst.Index.main_struct_inst.toRef();
+                if (namespace.containerIndex(&p.zir, ty)) |idx| {
+                    prefix = if (prefix) |parent| try scratch.print("{s}.{s}", .{ parent, name }) else name;
+                    scope = .{ .owner = idx, .scope = .file };
+                    try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = idx, .name = prefix });
+                } else if (rest != fields.len) return error.ExpectedNamespace;
+                break :blk ty;
+            },
+        };
+        if (rest == fields.len) return .{ .file = file, .ref = ref };
+        start = .{ .decl = fields[rest] };
+        origin.* = origins[rest];
+        rest += 1;
+        qualified = true;
+    }
+    return error.NameTooDeep;
 }
 
 /// A scalar stops at its declaration so Sema checks each alias initializer.
@@ -521,14 +597,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                         return ns;
                     }
                 }
-                for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
-                    .import, .decl_val, .decl_ref, .ref, .field_ptr, .field_ptr_load => {},
-                    else => return error.ExpectedNamespace,
-                };
-                switch (p.tag(ref.toIndex() orelse return error.ExpectedNamespace)) {
-                    .import, .decl_val, .field_ptr_load => {},
-                    else => return error.ExpectedNamespace,
-                }
+                try checkAlias(p, body, ref);
             }
             if (kind == .scalar or kind == .projection or (kind == .call and rest + 1 == fields.len)) {
                 const owner = if (body.len == 2 and ref == body[0].toRef()) blk: {
@@ -566,7 +635,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
             // not at the @import that successfully initialized it.
             if (start == .import and alias.fields.len == 0) continue;
             rest -= alias.fields.len;
-            origin.* = Origin.path(.{ .file = file, .index = index }, origins[rest..][0..alias.fields.len]);
+            origin.* = Origin.path(.{ .file = file, .node = decl.src_node }, origins[rest..][0..alias.fields.len]);
         },
     };
     return error.NameTooDeep;

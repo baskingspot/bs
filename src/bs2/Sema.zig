@@ -372,6 +372,7 @@ const Local = union(enum) {
     incomplete_pointer: struct { ptr: ir.Ref, identity: ?*const Inst.Data, writable: bool, optional: bool = false, local: bool = false, base: ?Inst.Ref = null },
     wide: Wide,
     type_value: Program.TypeValue,
+    nominal_type: NominalType,
     record_type: Program.Argument.RecordType,
     optional_record_type: *const Program.Record,
     type_id: ir.Ref,
@@ -670,7 +671,14 @@ const ScalarValue = union(enum) {
     }
 };
 const DefaultField = struct { layout: u32, index: u32, overridden: bool };
-pub const ScalarRead = struct { target: names.Path, value: ScalarValue, order: u32, default_field: ?DefaultField = null };
+pub const ScalarRead = struct {
+    target: names.Path,
+    value: ScalarValue,
+    order: u32,
+    // For @This() there is no owner path. Store just the queried spelling
+    // in target and take the current lexical owner again during replay.
+    source: union(enum) { constant, default_field: DefaultField, member: aggregate.Query, self_member: aggregate.Query.Kind },
+};
 const Observation = struct { read: ScalarRead, reached: Target };
 pub const ImportRead = struct {
     target: names.Path,
@@ -681,7 +689,7 @@ pub const ImportRead = struct {
     const EnumConstant = struct { file: []const u8, definition: []const u8, member: []const u8 };
     const LayoutScope = union(enum) { value, field: u32 };
     const LayoutRead = struct { index: u32, scope: LayoutScope };
-    const Query = union(enum) { bind, has_decl: []const u8, equal: names.Path, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path } };
+    const Query = union(enum) { bind, equal: names.Path, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path } };
 };
 const ImportObservation = struct { read: ImportRead, reached: Target };
 
@@ -1540,7 +1548,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         try s.locals.put(s.arena, ref, captured);
         return captured;
     }
-    if (local == .record_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
+    if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
     if (local == .wide_int or local == .spill or local == .float128) return local;
     if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
     if (local == .pointer_info or local == .array_info or local == .array_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
@@ -2234,14 +2242,16 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
     try s.scalars.ensureTotalCapacityPrecise(s.arena, scalars.len);
     for (scalars) |old| {
         // The record layout read already checked field names and order.
-        const current = (if (old.default_field) |field|
-            s.observeDefault(field, old.order)
-        else
-            s.observe(old.target, old.order)) catch |err| switch (err) {
+        const current = (switch (old.source) {
+            .constant => s.observe(old.target, old.order),
+            .default_field => |field| s.observeDefault(field, old.order),
+            .member => |query| s.observeMember(old.target, query, old.order),
+            .self_member => |kind| s.observeMember(null, .{ .kind = kind, .name = old.target.start.decl }, old.order),
+        }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
         };
-        const used = old.default_field == null or !old.default_field.?.overridden;
+        const used = old.source != .default_field or !old.source.default_field.overridden;
         if (used and !std.meta.eql(old.value, current.read.value)) return false;
         s.scalars.appendAssumeCapacity(current);
     }
@@ -3298,6 +3308,153 @@ const ScalarWalk = struct {
     }
 };
 
+// ZIR indices identify declarations only within one file and revision. Keep
+// these in local inference, never in a replayable scalar or specialization.
+const NominalType = struct { file: *const Files.File, index: Inst.Index, pointer_mutable: ?bool = null };
+
+fn nominalIdentity(s: *const Sema, local: Local) ?NominalType {
+    return switch (local) {
+        .nominal_type => |t| t,
+        .record_type => |t| if (t.record.factory == null) .{ .file = s.files.by_path.get(t.record.file).?, .index = t.record.inst } else null,
+        .struct_type => |t| if (t == .record) .{ .file = t.record.file, .index = t.record.owner } else null,
+        else => null,
+    };
+}
+
+const FieldResult = union(enum) {
+    present: bool,
+    ty: Program.TypeValue,
+    nominal: NominalType,
+
+    fn scalar(result: FieldResult) !ScalarValue {
+        return switch (result) {
+            .present => |b| .{ .boolean = b },
+            .ty => |ty| .{ .type_value = ty },
+            .nominal => error.UnsupportedExpression,
+        };
+    }
+
+    fn observation(result: FieldResult, path: ?names.Path, query: aggregate.Query, order: u32, reached: Target) !Observation {
+        return .{ .read = .{
+            .target = path orelse .decl(query.name),
+            .source = if (path != null) .{ .member = query } else .{ .self_member = query.kind },
+            .value = try result.scalar(),
+            .order = order,
+        }, .reached = reached };
+    }
+};
+
+fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk: *ScalarWalk, depth: u32) !FieldResult {
+    const p = &def.file.program;
+    const owner = namespace.containerIndex(&p.zir, def.ref) orelse {
+        if (def.ref == .empty_tuple_type) return .{ .present = try query.tupleIndex(0) != null };
+        if (def.ref.toIndex()) |i| {
+            if (isTupleDecl(p, i)) {
+                const tuple = try aggregate.Tuple.read(&p.zir, i);
+                const idx = try query.tupleIndex(tuple.len()) orelse return .{ .present = false };
+                if (query.kind == .field) return .{ .present = true };
+                const ty = try s.scalarExpr(def.file, tuple.field(idx).ty, walk, depth + 1, .root);
+                if (ty != .type_value) return error.TypeMismatch;
+                return .{ .ty = ty.type_value };
+            }
+            if (p.tag(i) == .array_type or p.tag(i) == .array_type_sentinel) return .{ .present = try query.sequence(.array) };
+        }
+        if (try pointer.decode(&p.zir, def.ref)) |ptr| if (ptr.passing.isSlice()) return .{ .present = try query.sequence(.slice) };
+        return if (query.kind == .declaration) error.ExpectedNamespace else error.TypeMismatch;
+    };
+    if (query.kind == .declaration) return .{ .present = try names.hasDecl(&p.zir, &p.decls, owner, query.name) };
+    const member = try aggregate.member(&p.zir, owner, query.name);
+    if (query.kind == .field) return .{ .present = member != null };
+    const field = member orelse return error.MissingMember;
+    if (field == .tag) return error.TypeMismatch;
+    const body = field.payload.body orelse return .{ .ty = .{ .ref = .void_type } };
+    if (body.len == 2 and try p.result(body) == body[0].toRef()) {
+        if (namespace.containerIndex(&p.zir, body[0].toRef())) |idx| return .{ .nominal = .{ .file = def.file, .index = idx } };
+    }
+    const ref = try p.scalarBody(body);
+    // A local container is covered by the function source, but an alias
+    // used in its field type can change outside the function.
+    for (body) |inst| switch (p.tag(inst)) {
+        .decl_val, .decl_ref, .import => walk.named_type = true,
+        else => {},
+    };
+    const previous = walk.container;
+    defer walk.container = previous;
+    walk.container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
+    const mark = walk.reached.items.len;
+    if (try s.nominalType(def.file, ref, walk)) |ty| return .{ .nominal = ty };
+    walk.reached.shrinkRetainingCapacity(mark);
+    const value = try s.scalarExpr(def.file, ref, walk, depth + 1, field.payload.baseline);
+    if (value != .type_value) return error.TypeMismatch;
+    return .{ .ty = value.type_value };
+}
+
+fn nominalType(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk) !?NominalType {
+    const p = &file.program;
+    const i = ref.toIndex() orelse return null;
+    var child = ref;
+    var mutable: ?bool = null;
+    if (p.tag(i) == .ptr_type) {
+        const ptr = p.data(i).ptr_type;
+        if (ptr.size != .one or ptr.flags.has_align) return null;
+        mutable = ptr.flags.is_mutable;
+        child = try p.typeOperand((try pointer.decode(&p.zir, ref)).?.elem);
+    }
+    const index = child.toIndex() orelse return null;
+    if (names.isThis(&p.zir, child)) return .{ .file = file, .index = walk.owner() orelse .main_struct_inst, .pointer_mutable = mutable };
+    const def: Files.MemberType = switch (p.tag(index)) {
+        .field_type_ref => {
+            if (file != s.file) return null;
+            const local = try s.findLocal(child) orelse return null;
+            if (local != .nominal_type or local.nominal_type.pointer_mutable != null) return null;
+            var ty = local.nominal_type;
+            ty.pointer_mutable = mutable;
+            return ty;
+        },
+        .extended => .{ .file = file, .ref = child },
+        .decl_val, .field_ptr_load, .import => blk: {
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = names.readLexical(&p.zir, child, null, &fields) catch return null;
+            walk.named_type = true;
+            var origin: Files.Origin = .empty;
+            break :blk s.files.memberType(s.arena, file, walk.container, path, &walk.reached, &origin) catch |err| switch (err) {
+                // Let ordinary scalar binding report the offending name at
+                // the field type's own source site, not the outer query.
+                error.UnsupportedSignature, error.ExpectedNamespace, error.PrivateFunction, error.MissingMember, error.UnknownFunction => return null,
+                else => return err,
+            };
+        },
+        else => return null,
+    };
+    const owner = namespace.containerIndex(&def.file.program.zir, def.ref) orelse return null;
+    return .{ .file = def.file, .index = owner, .pointer_mutable = mutable };
+}
+
+fn nominalLocal(s: *Sema, ref: Inst.Ref) !?Local {
+    var walk: ScalarWalk = .lexical(s);
+    const ty = try s.nominalType(s.file, ref, &walk) orelse return null;
+    if (walk.named_type) try s.visit(walk.reached.items);
+    return .{ .nominal_type = ty };
+}
+
+fn lookupMember(s: *Sema, file: *const Files.File, path: ?names.Path, query: aggregate.Query, walk: *ScalarWalk, expr: ?Ast.Node.Index, depth: u32) !FieldResult {
+    var origin: Files.Origin = .empty;
+    const def: Files.MemberType = if (path) |target| s.files.memberType(s.arena, file, walk.container, target, &walk.reached, &origin) catch |err| switch (err) {
+        error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.MissingMember, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
+        else => return err,
+    } else .{ .file = file, .ref = (walk.owner() orelse Inst.Index.main_struct_inst).toRef() };
+    return s.declaredMember(def, query, walk, depth) catch |err| switch (err) {
+        error.ExpectedNamespace => return s.pathFailure(error.ExpectedNamespace, file, expr, origin),
+        else => return err,
+    };
+}
+
+fn observeMember(s: *Sema, path: ?names.Path, query: aggregate.Query, order: u32) !Observation {
+    var walk: ScalarWalk = .lexical(s);
+    const result = try s.lookupMember(s.file, path, query, &walk, null, 0);
+    return result.observation(path, query, order, walk.reached.items);
+}
+
 // A scalar initializer belongs to its declaring file, even when a generic
 // caller asks for it. Replay follows the same names with the same budget.
 const LayoutQuery = struct {
@@ -3306,6 +3463,69 @@ const LayoutQuery = struct {
     scalar: ?struct { walk: *ScalarWalk, baseline: Ast.Node.Index } = null,
 
     const Shape = struct { layout: Layout, bits: ?u64, has_null_niche: bool = false };
+
+    fn memberQuery(q: LayoutQuery, i: Inst.Index, depth: u32) anyerror!FieldResult {
+        const s = q.sema;
+        const p = &q.file.program;
+        const args = try p.memberArgs(i);
+        const ref = args.owner;
+        const query: aggregate.Query = .{
+            .kind = args.kind,
+            .name = args.literal orelse if (q.scalar == null) try s.stringArgument(args.name, depth + 1) else return error.UnsupportedCondition,
+        };
+        var local_walk: ScalarWalk = .lexical(s);
+        const walk = if (q.scalar) |ctx| ctx.walk else &local_walk;
+        var fields: [names.max_fields][]const u8 = undefined;
+        var path: ?names.Path = names.readLexical(&p.zir, ref, null, &fields) catch |err| switch (err) {
+            error.ExpectedName => null,
+            else => return err,
+        };
+        if (path != null or names.isThis(&p.zir, ref)) {
+            const expr = if (q.scalar != null) null else blk: {
+                var buf: [2]Ast.Node.Index = undefined;
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                break :blk p.tree.builtinCallParams(&buf, node).?[0];
+            };
+            const result = try s.lookupMember(q.file, path, query, walk, expr, depth);
+            if (q.scalar != null) return result;
+            if (result == .nominal) {
+                try s.visit(walk.reached.items);
+            } else {
+                if (path) |*saved| saved.fields = try s.arena.dupe([]const u8, saved.fields);
+                try s.scalars.append(s.arena, try result.observation(path, query, s.next_order, walk.reached.items));
+                s.next_order += 1;
+            }
+            return result;
+        }
+        if (namespace.containerIndex(&p.zir, ref) != null or ref == .empty_tuple_type) {
+            const result = try s.declaredMember(.{ .file = q.file, .ref = ref }, query, walk, depth);
+            if (q.scalar == null and walk.named_type) try s.visit(walk.reached.items);
+            return result;
+        }
+        const ty = if (q.scalar != null) try q.resolveType(ref, depth + 1) else blk: {
+            const local = try s.typeBinding(ref);
+            if (s.nominalIdentity(local)) |owner| {
+                if (owner.pointer_mutable != null) return error.TypeMismatch;
+                const result = try s.declaredMember(.{ .file = owner.file, .ref = owner.index.toRef() }, query, walk, depth);
+                try s.visit(walk.reached.items);
+                return result;
+            }
+            if (local == .struct_type) switch (local.struct_type) {
+                .record => unreachable,
+                .tuple => |t| {
+                    const idx = try query.tupleIndex(t.count) orelse return .{ .present = false };
+                    if (query.kind == .field) return .{ .present = true };
+                    return .{ .ty = (t.fields orelse return error.UnsupportedExpression)[idx].ty };
+                },
+                .anonymous => |labels| return .{ .present = try query.anonymous(labels) },
+            };
+            if (local != .type_value) return error.TypeMismatch;
+            break :blk local.type_value;
+        };
+        if (ty == .array) return .{ .present = try query.sequence(.array) };
+        if (ty == .pointer and ty.pointer.size == .slice) return .{ .present = try query.sequence(.slice) };
+        return if (query.kind == .declaration) error.ExpectedNamespace else error.TypeMismatch;
+    }
 
     fn specialization(s: *Sema, file: *const Files.File, f: *const Program.Factory, walk: *ScalarWalk) LayoutQuery {
         walk.* = .specialization(file, f);
@@ -4166,14 +4386,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             if (lhs != .integer or rhs != .integer) return error.TypeMismatch;
             return .{ .boolean = std.math.compare(lhs.integer.number, op, rhs.integer.number) };
         },
-        .has_decl => {
-            const args = try p.hasDeclArgs(i);
-            var fields: [names.max_fields][]const u8 = undefined;
-            const target = try names.read(&p.zir, args.owner, null, &fields);
-            var origin: Files.Origin = .empty;
-            const ns = try s.files.bind(.alias, s.arena, file, target, &walk.reached, &origin) orelse return error.ExpectedNamespace;
-            return .{ .boolean = try ns.hasDecl(s.files, args.name) };
-        },
+        .has_decl, .has_field, .field_type_ref => return (try types.memberQuery(i, depth)).scalar(),
         .block => return s.scalarExpr(file, try s.selectedScalar(file, i, walk, depth, baseline), walk, depth + 1, baseline),
         .switch_block => {
             const body = try p.targetArm(s.files.abi, i);
@@ -4290,7 +4503,7 @@ fn observe(s: *Sema, target: names.Path, order: u32) !Observation {
         try s.zonScalar(s.file, target.start.import)
     else
         try s.resolveScalar(try s.bindConstant(s.file, target, &walk, null), &walk, 0);
-    return .{ .read = .{ .target = target, .value = value, .order = order }, .reached = walk.reached.items };
+    return .{ .read = .{ .target = target, .source = .constant, .value = value, .order = order }, .reached = walk.reached.items };
 }
 
 fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
@@ -4353,7 +4566,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
         .record, .optional_many, .many_z => return error.UnsupportedBody,
         .tagged, .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .void_value, .callback, .optional_error, .layout_only => unreachable,
     };
-    return .{ .read = .{ .target = .decl(record.name), .default_field = read, .value = value, .order = order }, .reached = walk.reached.items };
+    return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
 }
 
 // A selected tag alone cannot validate a switch or comparison. Borrow the
@@ -4575,7 +4788,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
         };
         return err;
     };
-    try s.scalars.append(s.arena, .{ .read = .{ .target = target, .value = value, .order = s.next_order }, .reached = walk.reached.items });
+    try s.scalars.append(s.arena, .{ .read = .{ .target = target, .source = .constant, .value = value, .order = s.next_order }, .reached = walk.reached.items });
     s.next_order += 1;
     return s.scalarLocal(value);
 }
@@ -4598,7 +4811,6 @@ fn observeImport(s: *Sema, target: names.Path, order: u32, query: ImportRead.Que
     const result = switch (query) {
         .layout, .enum_constant, .error_set => unreachable,
         .bind => ns == null,
-        .has_decl => |member| try (ns orelse return error.ExpectedNamespace).hasDecl(s.files, member),
         .equal => |other| blk: {
             const lhs = ns orelse return error.ExpectedNamespace;
             const rhs = try s.files.bind(.alias, s.arena, s.file, other, &reached, origin) orelse return error.ExpectedNamespace;
@@ -5801,7 +6013,7 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
         try namespaces.appendSlice(s.arena, reached.items);
     } else {
         try s.scalars.append(s.arena, .{
-            .read = .{ .target = try target.clone(s.arena), .order = s.next_order, .value = .{ .type_value = if (slice) |info| .{ .pointer = info } else .{ .ref = def.ref } } },
+            .read = .{ .target = try target.clone(s.arena), .source = .constant, .order = s.next_order, .value = .{ .type_value = if (slice) |info| .{ .pointer = info } else .{ .ref = def.ref } } },
             .reached = reached.items,
         });
         s.next_order += 1;
@@ -6708,6 +6920,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         if (try s.optionalType(i)) |ty| return ty;
     };
     const types: LayoutQuery = .{ .sema = s, .file = s.file };
+    if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) if (try s.nominalLocal(ref)) |ty| return ty;
     if (try types.pointerOrOptionalType(ref, depth)) |ty| return .{ .type_value = ty };
     if (try s.pointerType(ref)) |info| return .{ .type_value = .{ .pointer = info } };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) return s.typeQuery(i, &.{}, &.{});
@@ -7218,7 +7431,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .reduce => return s.reduceVector(i, depth),
         .shuffle => return s.shuffleVector(i, depth),
-        .bool_not, .bool_br_and, .bool_br_or, .has_decl => true,
+        .field_type_ref => return switch (try types.memberQuery(i, depth)) {
+            .nominal => |ty| .{ .nominal_type = ty },
+            .ty => |ty| .{ .type_value = ty },
+            .present => unreachable,
+        },
+        .bool_not, .bool_br_and, .bool_br_or, .has_decl, .has_field => true,
         .extended => blk: {
             const opcode = p.data(i).extended.opcode;
             if (isTupleDecl(p, i)) return s.tupleDecl(i, depth);
@@ -10501,7 +10719,8 @@ fn stringAt(s: *Sema, table: ir.Ref, index: ir.Ref, nullable: bool) !Local {
 fn fieldName(s: *Sema, fields: Program.StructFields, index: usize) ![]const u8 {
     return switch (fields) {
         .tuple => try s.symbols.print("{d}", .{index}),
-        .record => |r| r[index],
+        .anonymous => |labels| labels[index],
+        .record => |r| r.file.program.zir.nullTerminatedString(r.file.program.zir.getStructDecl(r.owner).field_names[index]),
     };
 }
 
@@ -14926,22 +15145,9 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             return s.compare(.neq, value, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
-        .has_decl => {
-            const args = try p.hasDeclArgs(cmp);
-            var fields: [names.max_fields][]const u8 = undefined;
-            var target = try names.read(&p.zir, args.owner, null, &fields);
-            target.fields = try s.arena.dupe([]const u8, target.fields);
-            var origin: Files.Origin = .empty;
-            const present = s.observeImport(target, s.next_order, .{ .has_decl = args.name }, &origin) catch |err| switch (err) {
-                error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.NameTooDeep => |failure| {
-                    var buf: [2]Ast.Node.Index = undefined;
-                    const node = p.data(cmp).pl_node.src_node.toAbsolute(s.baseline);
-                    return s.pathFailure(failure, s.file, p.tree.builtinCallParams(&buf, node).?[0], origin);
-                },
-                else => return err,
-            };
-            s.next_order += 1;
-            return .{ .known = present };
+        .has_decl, .has_field => {
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            return .{ .known = (try query.memberQuery(cmp, depth)).present };
         },
         else => |tag| Program.comparisonOp(tag) orelse return error.UnsupportedCondition,
     };
@@ -14952,6 +15158,13 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
 }
 
 const Comparison = union(enum) { scalar: Edge, mask: ir.Ref, lanes: []const ir.Ref };
+
+fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local {
+    // A type comparison needs the declaration identity, not a runtime
+    // representation of a record, enum or union.
+    if (peer.toIndex()) |i| if (s.file.program.tag(i) == .field_type_ref) if (try s.nominalLocal(ref)) |ty| return ty;
+    return s.packedOperand(ref, depth);
+}
 
 fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, depth: u32) !Comparison {
     const p = &s.file.program;
@@ -14965,8 +15178,8 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
     if (op == .eq or op == .neq) {
         if (try s.tryImport(bin.lhs, bin.rhs)) |equal| return .{ .scalar = .{ .known = equal == (op == .eq) } };
     }
-    const left = try s.packedOperand(bin.lhs, depth + 1);
-    const right = try s.packedOperand(bin.rhs, depth + 1);
+    const left = try s.comparisonOperand(bin.lhs, bin.rhs, depth + 1);
+    const right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
     if (left == .float_vector and right == .float_vector) {
         if (left.float_vector.len != right.float_vector.len) return error.TypeMismatch;
         const lanes = try s.arena.alloc(ir.Ref, left.float_vector.len);
@@ -15031,6 +15244,12 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const a = left.struct_type.tuple.fields orelse return error.UnsupportedExpression;
             const b = right.struct_type.tuple.fields orelse return error.UnsupportedExpression;
             return .{ .known = TupleField.same(a, b) == (op == .eq) };
+        }
+        if (left == .nominal_type or right == .nominal_type) {
+            if (left == .type_value or right == .type_value) return .{ .known = op == .neq };
+            const a = s.nominalIdentity(left) orelse return error.TypeMismatch;
+            const b = s.nominalIdentity(right) orelse return error.TypeMismatch;
+            return .{ .known = std.meta.eql(a, b) == (op == .eq) };
         }
         if (left == .struct_type or right == .struct_type) return error.UnsupportedExpression;
         if (left == .optional_record_type and right == .optional_record_type) return .{ .known = left.optional_record_type.sameType(right.optional_record_type) == (op == .eq) };
@@ -15530,6 +15749,17 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             if (try s.structType(value)) |ty| return ty;
             if (value == .int_vector or value == .byte_vector) return integerVectorType(vectorLen(value), vectorInt(value));
         };
+        if (args.len == 1) if (arg.toIndex()) |anon| if (p.tag(anon) == .struct_init_anon) {
+            const n = p.zir.extraData(Inst.StructInitAnon, p.data(anon).pl_node.payload_index).data.fields_len;
+            const literal = try aggregate.structInit(&p.zir, anon, try s.arena.alloc(aggregate.InitField, n));
+            const labels = try s.evaluation.scratch.alloc([]const u8, n);
+            for (literal.fields, labels) |field, *label| {
+                _ = try s.bindingValue(field.operand, 0);
+                label.* = field.name;
+            }
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .struct_type = .{ .anonymous = labels } };
+        };
         if (arg.toIndex()) |load| if (p.tag(load) == .load) {
             const ptr_ref = p.data(load).un_node.operand;
             const variable = s.variables.get(ptr_ref) orelse if (s.outer) |outer| outer.variables.get(ptr_ref) else null;
@@ -15572,7 +15802,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .ref = .void_type } };
         }
-        const is_type = local == .type_value or local == .error_set;
+        const is_type = local == .type_value or local == .error_set or local == .nominal_type;
         if (index == 0) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;
         if (type_peer) continue;
@@ -15743,12 +15973,8 @@ fn structType(s: *Sema, local: Local) !?Local {
             if (try file.recordTypeArgument(record.name)) |ty| return .{ .record_type = ty };
         }
     }
-    // Names borrow ZIR. Keep their order in declaration scratch, outside
-    // the interpreter's temporary graph, but never in the cached instance.
-    const members = local.record.ty.fields;
-    const labels = try s.evaluation.scratch.alloc([]const u8, members.len);
-    for (members, labels) |member, *label| label.* = member.name;
-    return .{ .struct_type = .{ .record = labels } };
+    const file = s.files.by_path.get(record.file) orelse return error.UnsupportedDeclaration;
+    return .{ .struct_type = .{ .record = .{ .file = file, .owner = record.inst } } };
 }
 
 fn pointerType(s: *Sema, ref: Inst.Ref) anyerror!?pointer.Info {
@@ -15867,7 +16093,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
         }
         const inline_union = p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl;
         switch (p.tag(i)) {
-            .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block => try s.bindLocal(ref),
+            .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .field_type_ref, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block => try s.bindLocal(ref),
             // A bare call can be the result location of its own argument.
             .call, .field_call => if (ref != target) try s.bindLocal(ref),
             else => if (inline_union or isTypeQuery(p, i) or isTupleDecl(p, i) or (p.tag(i) == .extended and p.data(i).extended.opcode == .reify_pointer)) try s.bindLocal(ref),
@@ -16132,8 +16358,7 @@ fn sourceDiagnostic(file: *const Files.File, span: Ast.Span, reason: Reason) Dia
 fn pathFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: ?Ast.Node.Index, origin: Files.Origin) LookupError {
     if (origin.alias) |alias| {
         const owner = &alias.file.program;
-        const decl = owner.decls.values()[alias.index];
-        const init_node = owner.tree.fullVarDecl(decl.src_node).?.ast.init_node.unwrap().?;
+        const init_node = owner.tree.fullVarDecl(alias.node).?.ast.init_node.unwrap().?;
         return s.lookupFailure(err, alias.file, init_node, origin.trailing);
     }
     return s.lookupFailure(err, file, expr orelse return err, origin.trailing);
@@ -18480,7 +18705,7 @@ fn scalarMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Reas
         .spill => return if (expected == .integer) .{ .wide_out_of_range = .{ .bits = expected.integer.bits(), .signed = expected.integer.signedness() == .signed } } else null,
         else => return null,
     } else if (ref.toIndex()) |i| switch (p.tag(i)) {
-        .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => .boolean,
+        .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl, .has_field => .boolean,
         .extended => if (p.data(i).extended.opcode == .in_comptime) .boolean else return null,
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;

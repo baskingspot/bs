@@ -38,6 +38,13 @@ pub fn findMember(zir: *const Zir, scope: Scope, decls: []const Inst.Index, name
     return found;
 }
 
+/// @hasDecl tests public visibility even inside the declaring file.
+pub fn hasDecl(zir: *const Zir, roots: *const Declarations, owner: Inst.Index, name: []const u8) !bool {
+    if (owner == .main_struct_inst) return (roots.get(name) orelse return false).is_pub;
+    const index = try findMember(zir, .file, zir.typeDecls(owner), name) orelse return false;
+    return zir.getDeclaration(index).is_pub;
+}
+
 pub const Path = struct {
     start: union(enum) { decl: []const u8, import: []const u8 },
     fields: []const []const u8,

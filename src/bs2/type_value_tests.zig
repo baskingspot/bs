@@ -11,6 +11,153 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "field queries use declared names and types, independent of layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { n: i32, next: *const @This(), pub const other = 1; };
+        \\    const U = union(enum) { empty, n: u32, next: *@This() };
+        \\    const E = enum { n, next };
+        \\    if (!@hasField(S, "n") or @hasField(S, "other")) return 1;
+        \\    if (!@hasField(E, "next") or @hasField(E, "empty")) return 2;
+        \\    if (!@hasField(U, "empty") or @FieldType(U, "empty") != void) return 3;
+        \\    if (@FieldType(S, "next") != *const S or @FieldType(S, "next") == *S) return 14;
+        \\    const Next = *const S;
+        \\    if (@TypeOf(Next) != type or Next != @FieldType(S, "next")) return 15;
+        \\    if (@FieldType(U, "next") != *U or @FieldType(U, "next") == *S) return 5;
+        \\    const T = @FieldType(S, "n");
+        \\    if (T == c_int or T != i32 or T == @FieldType(U, "n")) return 6;
+        \\    const A = @TypeOf(.{ .@"0" = 1, .flag = false });
+        \\    if (!@hasField(A, "flag") or @hasField(A, "1")) return 7;
+        \\    const B = @TypeOf(.{ 1, false });
+        \\    if (!@hasField(B, "1") or @hasField(B, "01") or @hasField(B, "1_0")) return 8;
+        \\    if (!@hasField([5]u8, "len") or @hasField([5]u8, "ptr")) return 9;
+        \\    if (!@hasField([]u8, "ptr") or !@hasField([]const u8, "len")) return 10;
+        \\    return @sizeOf(T);
+        \\}
+    , "start", 4);
+    try testing.expectError(error.MissingMember, s.begin("const S = struct { pub const x = 1; }; export fn start() u8 { return @sizeOf(@FieldType(S, \"x\")); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const E = enum { x }; export fn start() u8 { return @sizeOf(@FieldType(E, \"x\")); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { return @intFromBool(@hasField(u32, \"x\")); }", "start"));
+}
+
+test "field type aliases resolve in the declaring container" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    payload: Payload,
+        \\    pub const Payload = struct { count: Count, const Count = u16; };
+        \\};
+        \\const N = @FieldType(Outer.Payload, "count");
+        \\const Bytes = []const u8;
+        \\const Buffer = [3]u8;
+        \\const Item = struct { count: u16 };
+        \\fn hasCount(comptime T: type) bool {
+        \\    return @hasField(T, "count") and @FieldType(T, "count") == N;
+        \\}
+        \\export fn start() u8 {
+        \\    if (@hasField(Outer, "Payload") or !@hasField(Outer.Payload, "count")) return 1;
+        \\    if (@FieldType(Outer, "payload") != Outer.Payload) return 2;
+        \\    if (!@hasField(Bytes, "ptr") or @hasField(Buffer, "ptr")) return 3;
+        \\    if (!hasCount(Item)) return 4;
+        \\    const n: N = 42;
+        \\    return @intCast(n);
+        \\}
+    , "start", 42);
+}
+
+test "field queries rebind imported containers and field aliases across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const S = @import("api.zig").Item;
+        \\const present = @hasField(S, "n");
+        \\export fn start() u8 {
+        \\    if (!present) return 11;
+        \\    return if (@FieldType(S, "n") == i32) 22 else 33;
+        \\}
+    ;
+    const item = "pub const Item = struct { n: @import(\"leaf.zig\").Value };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = item },
+        .{ .path = "leaf.zig", .bytes = "pub const Value = i32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 22);
+    files[1].bytes = "pub const Item = struct { unused: bool, n: @import(\"leaf.zig\").Value };";
+    try tests.checkFiles(&s, &files, "start", 22);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[2].bytes = "pub const Value = c_int;";
+    try tests.checkFiles(&s, &files, "start", 33);
+    try testing.expectEqual(0, s.committed.?.reused);
+    files[1].bytes = "pub const Item = struct { m: i32 };";
+    try tests.checkFiles(&s, &files, "start", 11);
+    files[1].bytes = item;
+    files[2].bytes = "const Value = i32;";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    try testing.expectEqualStrings("api.zig", s.diagnostic.?.file);
+    try testing.expectEqualStrings("Value", s.diagnostic.?.reason.lookup.name);
+    files[2].bytes = "pub const Value = i32;";
+    try tests.checkFiles(&s, &files, "start", 22);
+}
+
+test "tuple field queries follow logical indices in declarations and values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Has = @hasField(Pair, "!1"[1..]);
+        \\export fn start() u8 {
+        \\    const Local = struct { void, u16 };
+        \\    if (@hasDecl(Local, "1") or @hasField(Pair, "01")) return 1;
+        \\    if (!Has) return 2;
+        \\    return if (@FieldType(Pair, "1") == @FieldType(Local, "1")) 3 else 4;
+        \\}
+    ;
+    try tests.checkSource(&s, "const Pair = struct { void, u16 };" ++ body, "start", 3);
+    try tests.checkSource(&s, "const Pair = struct { u64, u16 };" ++ body, "start", 3);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, "const Pair = struct { u64, i16 };" ++ body, "start", 4);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try tests.checkSource(&s, "const Pair = struct { u64 };" ++ body, "start", 2);
+}
+
+test "field identity belongs to its declaring file, not to the layout or instruction index" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const A = @import("a.zig");
+        \\const B = @import("b.zig");
+        \\export fn start() u8 {
+        \\    const Child = @FieldType(A, "child");
+        \\    if (Child == B.Node or A.Node != Child) return 1;
+        \\    if (@FieldType(Child, "next") == *B.Node) return 2;
+        \\    if (@TypeOf(Child) != type or @FieldType(Child, "next") != *Child) return 4;
+        \\    return if (@FieldType(Child, "next") == *A.Node) 42 else 3;
+        \\}
+    ;
+    const module = "child: Node, pub const Node = struct { next: *Self, const Self = @This(); };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "a.zig", .bytes = module },
+        .{ .path = "b.zig", .bytes = module },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "child: @import(\"b.zig\").Node, pub const Node = struct { next: *@This() };";
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[1].bytes = module;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a local field type follows edits to an outer alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body = "export fn start() u8 { const S = struct { x: T }; return if (@FieldType(S, \"x\") == i32) 11 else 22; }";
+    try tests.checkSource(&s, "const T = i32; " ++ body, "start", 11);
+    try tests.checkSource(&s, "const T = c_int; " ++ body, "start", 22);
+}
+
 test "local array types preserve element, length and sentinel through queries and literals" {
     var s = Session.init(gpa);
     defer s.deinit();

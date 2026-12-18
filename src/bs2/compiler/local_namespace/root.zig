@@ -23,11 +23,20 @@ pub fn structIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
 }
 
 pub fn ownerIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
+    const i = containerIndex(zir, ref) orelse return null;
+    return switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
+        .struct_decl, .union_decl => i,
+        else => null,
+    };
+}
+
+/// Reflection accepts every namespace, including types with no layout.
+pub fn containerIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
     const i = ref.toIndex() orelse return null;
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .extended) return null;
     return switch (inst.data.extended.opcode) {
-        .struct_decl, .union_decl => i,
+        .struct_decl, .union_decl, .enum_decl, .opaque_decl => i,
         else => null,
     };
 }

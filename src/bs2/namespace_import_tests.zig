@@ -678,6 +678,113 @@ test "file @This aliases resolve members in the declaring file with the lookup s
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "answer"));
 }
 
+test "membership replays field and public declaration answers independently" {
+    const caller =
+        \\const Box = @import("model.zig").Box;
+        \\pub const marker = @compileError("not demanded");
+        \\export fn answer() u8 {
+        \\    if (!@hasDecl(@This(), "_marker!"[1..7])) return 0;
+        \\    if (@hasField(Box, "item")) return 11;
+        \\    return if (@hasDecl(Box, "item")) 23 else 37;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]struct { model: [:0]const u8, expected: u8, reused: usize }{
+        .{ .model = "pub const Box = struct { item: u8 };", .expected = 11, .reused = 0 },
+        .{ .model = "pub const Box = union { item: u32 };", .expected = 11, .reused = 1 },
+        .{ .model = "pub const Box = enum { other, pub const item = 1; };", .expected = 23, .reused = 0 },
+        .{ .model = "pub const Box = enum { other, const item = 1; };", .expected = 37, .reused = 0 },
+        .{ .model = "pub const Box = enum { item };", .expected = 11, .reused = 0 },
+    }) |edit| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "model.zig", .bytes = edit.model },
+        };
+        try tests.checkFiles(&s, &files, "answer", edit.expected);
+        try testing.expectEqual(edit.reused, s.committed.?.reused);
+    }
+}
+
+test "membership uses the declaring scope in methods and scalar initializers" {
+    const prefix =
+        \\pub const marker = 0;
+        \\const Box = struct {
+        \\    const Self = @This();
+        \\    const Nested = struct { item: u8 };
+        \\    const has_item = @hasField(Nested, "#item"[1..]);
+        \\    fn read() u8 {
+        \\        if (!has_item or !@hasField(Self, "value")) return 1;
+        \\        return if (@hasDecl(@This(), "marker")) 2 else 3;
+        \\    }
+    ;
+    const suffix = "}; export fn answer() u8 { return Box.read(); }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "value: u8," ++ suffix, "answer", 3);
+    try tests.checkSource(&s, prefix ++ "value: u8, pub const marker = 1;" ++ suffix, "answer", 2);
+    try tests.checkSource(&s, prefix ++ "other: u8, pub const marker = 1;" ++ suffix, "answer", 1);
+}
+
+test "reflection follows a sibling import in a field, scalar and method" {
+    const caller =
+        \\const Reader = struct {
+        \\    const model = @import("model.zig");
+        \\    const T = model.Item;
+        \\    child: T,
+        \\    const present = @hasField(T, "#x"[1..]);
+        \\    fn read() u8 {
+        \\        if (!present or !@hasField(model.Item, "x")) return 1;
+        \\        if (!@hasDecl(T, "ok")) return 2;
+        \\        return if (@FieldType(T, "x") == u8) 3 else 4;
+        \\    }
+        \\};
+        \\export fn answer() u8 {
+        \\    if (@FieldType(Reader, "child") != Reader.T) return 5;
+        \\    return Reader.read();
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ "pub const Item = struct { x: u8, pub const ok = 1; };", 3 },
+        .{ "pub const Item = struct { x: i8, pub const ok = 1; };", 4 },
+        .{ "pub const Item = struct { x: u8, const ok = 1; };", 2 },
+        .{ "pub const Item = struct { y: u8, pub const ok = 1; };", 1 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "model.zig", .bytes = edit[0] },
+        }, "answer", edit[1]);
+    }
+}
+
+test "membership distinguishes tuple indices, anonymous fields and sequence properties" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const NamedRecord = struct { a: u8, pub const next = 1; };
+        \\const Holder = struct { child: NamedRecord };
+        \\fn matches(comptime T: type) bool { return @FieldType(Holder, "child") == T; }
+        \\export fn answer() u8 {
+        \\    const v: NamedRecord = .{ .a = 4 };
+        \\    if (!@hasDecl(@TypeOf(v), "next") or !@hasField(@TypeOf(v), "a")) return 0;
+        \\    if (@FieldType(Holder, "child") != @TypeOf(v) or !matches(NamedRecord)) return 7;
+        \\    const Pair = @TypeOf(.{ 4, 9 });
+        \\    if (!@hasField(Pair, "1") or @hasField(Pair, "2") or @hasField(Pair, "01")) return 1;
+        \\    if (@hasField(Pair, "0_1") or @hasField(Pair, "4294967296") or @hasField(Pair, "len")) return 2;
+        \\    const Named = @TypeOf(.{ .@"01" = 4, .next = 9 });
+        \\    if (!@hasField(Named, "01") or @hasField(Named, "1") or @hasDecl(Named, "next")) return 3;
+        \\    if (!@hasField([0]u8, "len") or @hasField([1]u8, "ptr")) return 4;
+        \\    if (!@hasField([]u8, "ptr") or !@hasField([]const u8, "len")) return 5;
+        \\    return 6;
+        \\}
+    , "answer", 6);
+    try testing.expectError(error.TypeMismatch, s.compile("export fn answer() u8 { return if (@hasField(i32, \"x\")) 1 else 0; }", "answer"));
+    try testing.expectError(error.ExpectedNamespace, s.compile("export fn answer() u8 { return if (@hasDecl([]u8, \"ptr\")) 1 else 0; }", "answer"));
+    try testing.expectError(error.IndexOutOfBounds, s.compile("export fn answer() u8 { return if (@hasDecl(@This(), \"x\"[1..0])) 1 else 0; }", "answer"));
+}
+
 test "@hasDecl rebinds the namespace and reuses only unchanged answers" {
     const caller =
         \\const chosen = @import("router.zig").target;

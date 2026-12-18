@@ -419,7 +419,6 @@ const Snapshot = struct {
                 read.query = switch (imp.read.query) {
                     .bind, .layout, .enum_constant => imp.read.query,
                     .error_set => |q| .{ .error_set = .{ .set = q.set, .argument = if (q.argument) |arg| try arg.clone(a) else null } },
-                    .has_decl => |name| .{ .has_decl = try a.dupe(u8, name) },
                     .equal => |other| .{ .equal = try other.clone(a) },
                 };
             }
@@ -427,6 +426,7 @@ const Snapshot = struct {
             for (sema.scalars.items, scalars) |scalar, *read| {
                 read.* = scalar.read;
                 read.target = try scalar.read.target.clone(a);
+                if (read.source == .member) read.source.member.name = try a.dupe(u8, read.source.member.name);
             }
             const deps = try a.alloc(Sema.Dependency, sema.bindings.items.len + sema.queries.items.len);
             const bindings = deps[0..sema.bindings.items.len];

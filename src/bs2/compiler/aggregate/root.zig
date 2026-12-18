@@ -1,4 +1,4 @@
-//! Aggregate initializers from successful AstGen output. Names and array
+//! Aggregate declarations and initializers from AstGen. Names and array
 //! operands borrow the ZIR. Field lists borrow the caller's scratch.
 
 const std = @import("std");
@@ -10,6 +10,67 @@ const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
 pub const Field = struct { name: []const u8, ty: Inst.Ref, type_body: []const Inst.Index, default_body: ?[]const Inst.Index };
+
+/// A missing field answers a presence query but fails a type query.
+/// Both use the same logical tuple index, including zero-sized fields.
+pub const Query = struct {
+    kind: Kind,
+    name: []const u8,
+
+    pub const Kind = enum { declaration, field, field_type };
+
+    pub fn tupleIndex(q: Query, count: usize) !?usize {
+        if (q.kind == .declaration) return null;
+        return Tuple.memberIndex(count, q.name) catch |err| {
+            if (q.kind == .field) return null;
+            return err;
+        };
+    }
+
+    pub fn anonymous(q: Query, labels: []const []const u8) !bool {
+        if (q.kind == .declaration) return false;
+        if (q.kind == .field_type) return error.UnsupportedExpression;
+        for (labels) |label| if (std.mem.eql(u8, label, q.name)) return true;
+        return false;
+    }
+
+    pub fn sequence(q: Query, kind: enum { array, slice }) !bool {
+        return switch (q.kind) {
+            .declaration => error.ExpectedNamespace,
+            .field_type => error.TypeMismatch,
+            .field => std.mem.eql(u8, q.name, "len") or (kind == .slice and std.mem.eql(u8, q.name, "ptr")),
+        };
+    }
+};
+
+/// Query the declaration, never the storage layout or namespace. A tag
+/// without a payload has type void; an enum member has no field type.
+pub const Member = union(enum) {
+    tag,
+    payload: struct { body: ?[]const Inst.Index, baseline: frontend.Ast.Node.Index },
+};
+
+pub fn member(zir: *const Zir, owner: Inst.Index, name: []const u8) !?Member {
+    const inst = zir.instructions.get(@backingInt(owner));
+    if (inst.tag != .extended) return error.TypeMismatch;
+    switch (inst.data.extended.opcode) {
+        .enum_decl => {
+            for (zir.getEnumDecl(owner).field_names) |field| {
+                if (std.mem.eql(u8, zir.nullTerminatedString(field), name)) return .tag;
+            }
+        },
+        inline .struct_decl, .union_decl => |op| {
+            const decl = if (op == .struct_decl) zir.getStructDecl(owner) else zir.getUnionDecl(owner);
+            var it = decl.iterateFields();
+            while (it.next()) |field| {
+                if (std.mem.eql(u8, zir.nullTerminatedString(field.name), name))
+                    return .{ .payload = .{ .body = field.type_body, .baseline = decl.fields_baseline_src_node } };
+            }
+        },
+        else => return error.TypeMismatch,
+    }
+    return null;
+}
 
 pub fn fields(zir: *const Zir, i: Inst.Index, scratch: []Field) ![]const Field {
     return structFields(zir, i, scratch, false);
@@ -337,6 +398,40 @@ test "destructure skips discarded projections without shifting later bindings" {
         return;
     }
     return error.MissingValidation;
+}
+
+test "field lookup agrees with Zig, including implicit void and namespace-only names" {
+    const S = struct {
+        x: u16 = 7,
+        y: bool,
+        pub const other = 1;
+    };
+    const U = union(enum) { x: u32, y };
+    const E = enum { x, y };
+    var zir = try lower(
+        \\const S = struct { x: u16 = 7, y: bool, pub const other = 1; };
+        \\const U = union(enum) { x: u32, y };
+        \\const E = enum { x, y };
+    );
+    defer zir.deinit(testing.allocator);
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    inline for (.{ S, U, E }, 0..) |T, idx| {
+        const owner = value(&zir, decls[idx]);
+        inline for (.{ "x", "y", "other", "X", "" }) |name| {
+            const found = try member(&zir, owner, name);
+            try testing.expectEqual(@hasField(T, name), found != null);
+            if (@hasField(T, name)) {
+                if (T == E) {
+                    try testing.expect(found.? == .tag);
+                } else {
+                    const body = found.?.payload.body;
+                    const actual = if (body) |b| zir.instructions.get(@backingInt(b[b.len - 1])).data.@"break".operand else Inst.Ref.void_type;
+                    const expected = @field(Inst.Ref, @typeName(@FieldType(T, name)) ++ "_type");
+                    try testing.expectEqual(expected, actual);
+                }
+            }
+        }
+    }
 }
 
 test "inferred array length, contextual and explicit structs preserve source order" {

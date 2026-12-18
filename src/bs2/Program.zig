@@ -21,6 +21,7 @@ const iteration = @import("iteration");
 const namespace = @import("local_namespace");
 const names = @import("names");
 const LineIndex = @import("source").LineIndex;
+const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
@@ -1788,12 +1789,14 @@ pub const TupleField = struct {
 // Names-only projections (including generic tuples) have no type identity.
 pub const StructFields = union(enum) {
     tuple: struct { count: usize, fields: ?[]const TupleField = null },
-    record: []const []const u8,
+    anonymous: []const []const u8,
+    record: struct { file: *const Files.File, owner: Inst.Index },
 
     pub fn len(fields: StructFields) usize {
         return switch (fields) {
             .tuple => |t| t.count,
-            .record => |r| r.len,
+            .anonymous => |labels| labels.len,
+            .record => |r| r.file.program.zir.getStructDecl(r.owner).field_names.len,
         };
     }
 };
@@ -4181,7 +4184,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
                 else => return error.UnsupportedExpression,
             }
         },
-        .switch_block, .has_decl, .enum_literal, .dbg_stmt => {},
+        .switch_block, .has_decl, .has_field, .field_type_ref, .slice_start, .slice_end, .enum_literal, .dbg_stmt => {},
         .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal => {},
         .call, .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .sqrt, .floor, .ceil, .trunc, .round, .min, .max, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10 => {},
@@ -4577,18 +4580,57 @@ pub fn conditional(p: *const Program, i: Inst.Index) !iteration.Branch {
     return cond;
 }
 
-pub fn hasDeclArgs(p: *const Program, i: Inst.Index) !struct { owner: Inst.Ref, name: []const u8 } {
-    const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-    const lhs = bin.lhs.toIndex() orelse return error.ExpectedNamespace;
-    const rhs = bin.rhs.toIndex() orelse return error.ExpectedName;
-    if (p.tag(rhs) != .str) return error.UnsupportedCondition;
-    // In a comptime initializer AstGen emits the namespace directly.
-    if (p.tag(lhs) != .block_comptime) return .{ .owner = bin.lhs, .name = p.data(rhs).str.get(p.zir) };
-    const block = p.zir.extraData(Inst.BlockComptime, p.data(lhs).pl_node.payload_index);
-    return .{
-        .owner = try p.result(p.zir.bodySlice(block.end, block.data.body_len)),
-        .name = p.data(rhs).str.get(p.zir),
+pub fn membershipType(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !bool {
+    const i = ref.toIndex() orelse return body.len == 1;
+    if (p.tag(i) == .extended) {
+        if (body.len == 2 and body[0] == i) return true;
+        return switch (p.data(i).extended.opcode) {
+            .tuple_decl, .reify_tuple => body.len >= 2 and body[body.len - 2] == i and aggregate.Tuple.validPrefix(&p.zir, body[0 .. body.len - 2], .file),
+            else => false,
+        };
+    }
+    if (p.tag(i) != .ptr_type and p.tag(i) != .array_type and p.tag(i) != .array_type_sentinel) return false;
+    _ = try p.scalarResult(body, ref);
+    return true;
+}
+
+pub fn memberArgs(p: *const Program, i: Inst.Index) !struct { kind: aggregate.Query.Kind, owner: Inst.Ref, name: Inst.Ref, literal: ?[]const u8 } {
+    const args = if (p.tag(i) != .field_type_ref) p.storeOperands(i) else blk: {
+        const ty = p.zir.extraData(Inst.FieldTypeRef, p.data(i).pl_node.payload_index).data;
+        break :blk Inst.Bin{ .lhs = ty.container_type, .rhs = ty.field_name };
     };
+    const name = try p.typeOperand(args.rhs);
+    return .{
+        .kind = switch (p.tag(i)) {
+            .has_decl => .declaration,
+            .has_field => .field,
+            .field_type_ref => .field_type,
+            else => unreachable,
+        },
+        .owner = try p.typeOperand(args.lhs),
+        .name = name,
+        .literal = try p.literalMemberName(name),
+    };
+}
+
+// Scalar replay must read the same byte range without emitting IR.
+fn literalMemberName(p: *const Program, ref: Inst.Ref) !?[]const u8 {
+    const i = ref.toIndex() orelse return error.ExpectedName;
+    if (p.tag(i) == .str) return p.data(i).str.get(p.zir);
+    const op = subscript.read(&p.zir, i) orelse return null;
+    const lhs, const start = switch (op) {
+        inline .slice_start, .slice_end => |slice| .{ slice.lhs, slice.start },
+        else => return null,
+    };
+    const ptr = lhs.toIndex() orelse return null;
+    if (p.tag(ptr) != .ref) return null;
+    const literal = p.data(ptr).un_tok.operand.toIndex() orelse return null;
+    if (p.tag(literal) != .str) return null;
+    const bytes = p.data(literal).str.get(p.zir);
+    const lo = p.integer(start) catch return null;
+    const hi = if (op == .slice_end) p.integer(op.slice_end.end) catch return null else bytes.len;
+    if (lo < 0 or hi < lo or hi > bytes.len) return error.IndexOutOfBounds;
+    return bytes[@intCast(lo)..@intCast(hi)];
 }
 
 pub fn arguments(p: *const Program, start: usize, count: u32, buf: *[max_parameters]Inst.Ref) ![]const Inst.Ref {
