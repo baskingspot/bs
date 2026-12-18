@@ -27,7 +27,12 @@ pub const Dwarf = struct {
         d.* = undefined;
     }
 
-    pub fn addFile(d: *Dwarf, gpa: Allocator, file: []const u8) !void {
+    pub fn addFiles(d: *Dwarf, gpa: Allocator, atom: Atom) !void {
+        try d.addFile(gpa, atom.file);
+        for (atom.locations orelse &.{}) |loc| try d.addFile(gpa, loc.file);
+    }
+
+    fn addFile(d: *Dwarf, gpa: Allocator, file: []const u8) !void {
         if (d.files.contains(file)) return;
         if (!import_path.canonical(file)) return error.InvalidAtom;
         const size = d.header_size + file.len + 4; // NUL, directory, timestamp, size
@@ -87,6 +92,63 @@ const line_header = "\x01\x01\x01\xfb\x0e\x0d" ++ // min instruction, max ops, i
     "\x00\x01\x01\x01\x01\x00\x00\x00\x01\x00\x00\x01" ++ // standard opcode operand counts
     "\x00"; // no include directories
 
+/// Inverse of writeLines for one unrelocated bs2 text section. The ELF
+/// reader groups helpers into spans, so partition by byte count, not symbol.
+/// Return the set_address operand offset. The arena owns the changes; file
+/// names borrow the object bytes. Discard the spans on failure.
+pub fn readLines(arena: Allocator, bytes: []const u8, atoms: []Atom) !usize {
+    if (bytes.len < 10) return error.InvalidLines;
+    var r = Io.Reader.fixed(bytes);
+    if (try r.takeInt(u32, .little) != bytes.len - 4 or try r.takeInt(u16, .little) != 4) return error.InvalidLines;
+    const header = try r.takeInt(u32, .little);
+    if (header < line_header.len or header > r.bufferedLen()) return error.InvalidLines;
+    var h = Io.Reader.fixed(try r.take(header));
+    if (!std.mem.eql(u8, try h.take(line_header.len), line_header)) return error.InvalidLines;
+    var files: std.ArrayList([]const u8) = .empty;
+    while (try h.peekByte() != 0) {
+        const name = try h.takeSentinel(0);
+        if (!import_path.canonical(name) or try h.takeInt(u24, .little) != 0) return error.InvalidLines;
+        try files.append(arena, name);
+    }
+    if (h.bufferedLen() != 1 or !std.mem.eql(u8, try r.take(3), "\x00\x09\x02")) return error.InvalidLines;
+    const address = r.seek;
+    if (try r.takeInt(u64, .little) != 0) return error.InvalidLines;
+    var file: usize = 1;
+    var line: i64 = 1;
+    for (atoms) |*a| {
+        var changes: std.ArrayList(Atom.Location) = .empty;
+        var offset: usize = 0;
+        while (offset < a.code.len) {
+            if (try r.peekByte() == 4) {
+                r.toss(1);
+                file = try r.takeLeb128(u32);
+            }
+            if (file == 0 or file > files.items.len or try r.takeByte() != 3) return error.InvalidLines;
+            line += try r.takeLeb128(i33);
+            if (line < 1 or line > std.math.maxInt(u32) or try r.takeByte() != 1) return error.InvalidLines;
+            const name = files.items[file - 1];
+            if (offset == 0) {
+                a.file = name;
+                a.line = @intCast(line);
+            } else try changes.append(arena, .{ .offset = offset, .file = name, .line = @intCast(line) });
+            if (try r.takeByte() != 2) return error.InvalidLines;
+            const advance = try r.takeLeb128(u32);
+            if (advance == 0 or advance > a.code.len - offset) return error.InvalidLines;
+            offset += advance;
+        }
+        a.locations = changes.items;
+    }
+    if (!std.mem.eql(u8, r.buffered(), "\x00\x01\x01")) return error.InvalidLines;
+    return address;
+}
+
+fn setFile(w: *Writer, files: *const Files, file: *usize, name: []const u8) !void {
+    if (std.mem.eql(u8, files.keys()[file.* - 1], name)) return;
+    file.* = files.getIndex(name).? + 1;
+    try w.writeByte(4);
+    try w.writeLeb128(file.*);
+}
+
 fn writeLines(w: *Writer, atoms: []const Atom, files: *const Files, header_size: u32, first: usize) !void {
     try w.writeInt(u16, 4, .little);
     try w.writeInt(u32, header_size, .little);
@@ -101,12 +163,7 @@ fn writeLines(w: *Writer, atoms: []const Atom, files: *const Files, header_size:
     var file: usize = 1;
     var line: i64 = 1;
     for (atoms) |atom| {
-        if (!std.mem.eql(u8, files.keys()[file - 1], atom.file)) {
-            const next = files.getIndex(atom.file).? + 1;
-            try w.writeByte(4); // set_file
-            try w.writeLeb128(next);
-            file = next;
-        }
+        try setFile(w, files, &file, atom.file);
         try writeRow(w, &line, atom.line);
         var offset: usize = 0;
         for (atom.rows orelse &.{}) |row| {
@@ -114,6 +171,13 @@ fn writeLines(w: *Writer, atoms: []const Atom, files: *const Files, header_size:
             try w.writeLeb128(row.offset - offset);
             offset = row.offset;
             try writeRow(w, &line, atom.line + row.line_delta);
+        }
+        for (atom.locations orelse &.{}) |loc| {
+            try w.writeByte(2);
+            try w.writeLeb128(loc.offset - offset);
+            offset = loc.offset;
+            try setFile(w, files, &file, loc.file);
+            try writeRow(w, &line, loc.line);
         }
         try w.writeByte(2); // advance_pc
         try w.writeLeb128(atom.code.len - offset);
@@ -136,7 +200,7 @@ test "line rows switch files, move backwards and end at the text boundary" {
     };
     var d: Dwarf = .empty;
     defer d.deinit(testing.allocator);
-    for (atoms) |a| try d.addFile(testing.allocator, a.file);
+    for (atoms) |a| try d.addFiles(testing.allocator, a);
     try d.measure(&atoms, "a.zig");
     var buf: [256]u8 = undefined;
     var w = Writer.fixed(&buf);

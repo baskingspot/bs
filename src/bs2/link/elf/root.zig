@@ -84,7 +84,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         if (slot.found_existing or std.mem.eql(u8, atom.name, "_start")) return error.DuplicateSymbol;
         slot.value_ptr.* = .{ .start = @intCast(end), .size = @intCast(atom.code.len) };
         if (std.mem.eql(u8, atom.name, entry)) entry_file = atom.file;
-        try dwarf.addFile(gpa, atom.file);
+        try dwarf.addFiles(gpa, atom);
         end += atom.code.len;
         strings += atom.name.len + 1;
     }

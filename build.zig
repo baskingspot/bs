@@ -158,6 +158,7 @@ pub fn build(b: *std.Build) void {
     const dwarf = domains.add("link/dwarf");
     dwarf.addImport("atom", atom);
     dwarf.addImport("import_path", import_path);
+    objects.addImport("dwarf", dwarf);
     const elf = domains.add("link/elf");
     elf.addImport("atom", atom);
     elf.addImport("dwarf", dwarf);

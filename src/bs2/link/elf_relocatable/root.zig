@@ -142,7 +142,7 @@ const Layout = struct {
             try a.validate();
             if (a.code.len > std.math.maxInt(u32) - code) return error.ImageTooLarge;
             try l.add(gpa, a.name, text, code, a.code.len);
-            try l.dwarf.addFile(gpa, a.file);
+            try l.dwarf.addFiles(gpa, a);
             code += a.code.len;
             refs += a.calls.len; // Each field occupies four disjoint bytes.
         }

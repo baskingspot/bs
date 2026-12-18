@@ -77,6 +77,7 @@ fn validName(name: []const u8) bool {
 
 pub const Atom = struct {
     pub const Row = struct { offset: usize, line_delta: u32 };
+    pub const Location = struct { offset: usize, file: []const u8, line: u32 };
 
     name: []const u8,
     code: []const u8,
@@ -86,6 +87,9 @@ pub const Atom = struct {
     line: u32,
     /// Changes after the entry row, relative to the atom's start and line.
     rows: ?[]const Row = null,
+    /// Object spans may include local functions from other files. Their
+    /// changes use absolute source locations instead of declaration deltas.
+    locations: ?[]const Location = null,
 
     pub fn validate(a: Atom) !void {
         if (a.line == 0 or a.code.len == 0 or !validName(a.name)) return error.InvalidAtom;
@@ -93,6 +97,10 @@ pub const Atom = struct {
         for (a.rows orelse &.{}) |row| {
             if (row.offset <= prev or row.offset >= a.code.len or row.line_delta > std.math.maxInt(u32) - a.line) return error.InvalidAtom;
             prev = row.offset;
+        }
+        for (a.locations orelse &.{}) |loc| {
+            if (loc.offset <= prev or loc.offset >= a.code.len or loc.line == 0) return error.InvalidAtom;
+            prev = loc.offset;
         }
         var end: usize = 0;
         for (a.calls) |call| {

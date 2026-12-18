@@ -716,6 +716,42 @@ test "executable and object rows follow call instructions through line-only edit
     }
 }
 
+test "direct and archived text retain the same line program as in-memory functions" {
+    const Atom = @import("atom").Atom;
+    const elf = @import("elf");
+    const objects = @import("objects");
+    const functions = [_]Atom{
+        .{ .name = "leaf", .file = "src/lib.zig", .line = 140, .code = "abc", .calls = &.{}, .rows = &.{.{ .offset = 2, .line_delta = 3 }} },
+        .{ .name = "lib:helper", .file = "other.zig", .line = 7, .code = "de", .calls = &.{} },
+        .{ .name = "last", .file = "src/lib.zig", .line = 23, .code = "f", .calls = &.{} },
+    };
+    const obj = try elf_relocatable.link(gpa, &functions, &.{});
+    defer gpa.free(obj);
+    const lib = try elf_relocatable.linkArchive(gpa, &functions, &.{});
+    defer gpa.free(lib);
+    for ([_][]const u8{ "short", "a longer caller" }, 0..) |code, i| {
+        const caller: Atom = .{ .name = "main", .file = "app.zig", .line = 9, .code = code, .calls = &.{.call("leaf", 1)} };
+        const expected = try elf.link(gpa, &(.{caller} ++ functions), "main");
+        defer gpa.free(expected);
+        const direct: []const objects.Input = if (i == 0) &.{.{ .name = "part.o", .bytes = obj }} else &.{};
+        const archives: []const objects.Input = if (i == 1) &.{.{ .name = "part.a", .bytes = lib }} else &.{};
+        var result = try objects.resolve(gpa, &.{caller}, direct, archives, "main");
+        defer result.deinit();
+        const image = try elf.link(gpa, result.atoms, "main");
+        defer gpa.free(image);
+        try testing.expectEqualSlices(u8, lineSection(expected), lineSection(image));
+    }
+}
+
+fn lineSection(image: []const u8) []const u8 {
+    const Elf = std.elf.Elf64;
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+    const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+    const strings = image[sh[h.shstrndx].offset..];
+    for (sh) |s| if (std.mem.eql(u8, std.mem.sliceTo(strings[s.name..], 0), ".debug_line")) return image[s.offset..][0..s.size];
+    unreachable;
+}
+
 // Decode the writer's DWARF 4 subset independently of IR and relocation offsets.
 // The unrelocated object's address base is zero, just like its .text address.
 fn checkLines(image: []const u8, expected: [4]i64) !void {
@@ -724,10 +760,8 @@ fn checkLines(image: []const u8, expected: [4]i64) !void {
     const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
     const strings = image[sh[h.shstrndx].offset..];
     var main: ?u64 = null;
-    var lines: ?[]const u8 = null;
     for (sh) |section| {
         const name = std.mem.sliceTo(strings[section.name..], 0);
-        if (std.mem.eql(u8, name, ".debug_line")) lines = image[section.offset..][0..section.size];
         if (!std.mem.eql(u8, name, ".text")) continue;
         const text = image[section.offset..][0..section.size];
         const start = std.mem.find(u8, text, "\x55\x48\x89\xe5\xe8") orelse return error.MissingCall;
@@ -735,7 +769,7 @@ fn checkLines(image: []const u8, expected: [4]i64) !void {
         try testing.expectEqualSlices(u8, "\xb0\x07", text[start + 14 ..][0..2]);
         main = section.addr + start;
     }
-    var r = Io.Reader.fixed(lines.?);
+    var r = Io.Reader.fixed(lineSection(image));
     r.toss(6);
     const header = try r.takeInt(u32, .little);
     r.toss(header);

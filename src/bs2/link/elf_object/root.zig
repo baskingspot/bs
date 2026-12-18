@@ -353,6 +353,25 @@ pub const Reader = struct {
         return null;
     }
 
+    /// elf_relocatable emits one line sequence starting at .text+0. Recognize
+    /// its section symbols and shared string table, leaving foreign DWARF alone.
+    pub fn bs2Lines(r: *const Reader) Error!?struct { bytes: []const u8, address: u64 } {
+        if (r.sections.len != 14 or r.shstrndx != 5 or r.symbols.len < 4 or
+            r.sections[4].type != .SYMTAB or r.sections[4].link != r.shstrndx or
+            r.split or !r.sections[1].flags.shf.EXECINSTR) return null;
+        for (r.symbols[1..4], [_]u16{ 1, 9, 11 }) |sym, index| {
+            if (sym.info.type != .SECTION or sym.info.bind != .LOCAL or sym.shndx != index or sym.value != 0) return null;
+        }
+        const lines = r.sections[11];
+        const rel = r.sections[13];
+        if (lines.name >= r.strings.len or !mem.eql(u8, mem.sliceTo(r.strings[lines.name..], 0), ".debug_line")) return null;
+        if (lines.type != .PROGBITS or lines.flags.shf.ALLOC or lines.flags.shf.COMPRESSED or
+            rel.type != .RELA or rel.info != 11 or rel.link != 4 or rel.size != @sizeOf(Elf.Rela)) return error.InvalidObject;
+        const patch = mem.bytesAsValue(Elf.Rela, r.bytes[rel.offset..][0..@sizeOf(Elf.Rela)]);
+        if (patch.info.sym != 1 or patch.info.type != @backingInt(elf.R_X86_64.@"64") or patch.addend != 0) return error.InvalidObject;
+        return .{ .bytes = r.bytes[lines.offset..][0..lines.size], .address = patch.offset };
+    }
+
     /// Pass a section header from this reader. init validates every returned field.
     pub fn dataRelas(r: *const Reader, s: Elf.Shdr) Error!?[]align(1) const Elf.Rela {
         if (s.type != .RELA or s.size == 0 or !try isData(r.bytes, r.sections, r.shstrndx, r.sections[s.info])) return null;

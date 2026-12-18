@@ -205,6 +205,13 @@ const Resolver = struct {
                 .line = 1,
             });
         }
+        if (try reader.bs2Lines()) |lines| {
+            const address = @import("dwarf").readLines(r.out, lines.bytes, r.atoms.items[first..]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidObject,
+            };
+            if (address != lines.address) return error.InvalidObject;
+        }
         for (reader.sections) |s| {
             const entries = try reader.dataRelas(s) orelse continue;
             const index = try r.sectionIndex(&reader, &sections, @intCast(s.info));
