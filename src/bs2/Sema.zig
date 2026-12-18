@@ -23646,7 +23646,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     defer s.loop_return = outer_return;
     if (returns) s.loop_return = .{ .header = header, .carried = carried[0..len], .limit = limit, .slot = slot };
     const end = try s.enterLoop(header, carried[0..len]);
-    const edge = if (updates.poll) |poll| try s.pollErrorUnion(poll, if (has_break) active else null) else if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break or always) guard: {
+    var edge = if (updates.poll) |poll| try s.pollErrorUnion(poll, if (has_break) active else null) else if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break or always) guard: {
         const zero = try s.coerce(.{ .literal = 0 }, byte);
         const live = try s.compare(.neq, active, zero, byte);
         if (always) break :guard live;
@@ -23658,7 +23658,19 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const no = try s.endArm(zero);
         break :guard try s.compare(.neq, try s.merge(live.runtime, yes, no, .byte), zero, byte);
     } else try s.conditionBranch(block, condition_ref, 0);
-    if (edge != .runtime) return error.UnsupportedCondition;
+    // The header already owns loop parameters and any condition effects.
+    // Keep its guard, but never analyze the body or step of a dead loop.
+    const infinite = edge == .known and edge.known;
+    if (edge == .known) {
+        edge = try s.runtimeCompare(.neq, try s.edgeValue(edge), try s.coerce(.{ .literal = 0 }, byte), byte);
+        if (!infinite) {
+            const back = try s.repeatLoop(header, carried[0..len], &.{}, null, .advance, result);
+            try s.closeLoop(carried[0..len], end, header, edge.runtime, back);
+            s.in_loop = outer_loop;
+            if (handler) |node| return s.selectedStatements(block, node, updates.exhaustion, result, 0);
+            return false;
+        }
+    }
     if (each != null) try captures.bind(s, .typed(usize_type, index));
     const outer_snapshot = s.snapshot_loop;
     s.snapshot_loop = outer_snapshot or captures.snapshot != .none;
@@ -23954,7 +23966,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     for (writes.scratch.slice()) |key| s.variables.getPtr(key).?.ref = null;
     if (pending != s.early_returns.items.len) return error.UnsupportedBody;
     s.loop_return = outer_return;
-    if (always and !breaks) {
+    if ((always or infinite) and !breaks) {
         // Only an expanded return can clear the flag in an infinite loop.
         if (returns) try s.finishExit(saved_result) else try s.endTrap();
         return true;
@@ -25960,7 +25972,10 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
             const previous = s.comptime_argument;
             defer s.comptime_argument = previous;
             if (s.folded_return != null and error_flow.isCall(s.file.program.tag(i))) s.comptime_argument = true;
-            const local = try s.infer(condition, depth, if (s.file.program.tag(i) == .switch_block) .boolean else null);
+            const local = try s.infer(condition, depth, switch (s.file.program.tag(i)) {
+                .switch_block, .block => .boolean,
+                else => null,
+            });
             if (local == .boolean) return local.boolean;
             s.rejected = .{ .ref = condition, .value = local };
             return error.UnsupportedCondition;
@@ -26139,18 +26154,26 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             // Lower the right operand first so we know whether its inline
             // returns need to carry a status across the short-circuit join.
             if (!is_and) s.invertBranch(lhs.runtime);
+            const incoming = s.variables;
+            s.variables = try incoming.clone(s.arena);
             const pending = s.early_returns.items.len;
             const right_value = try s.conditionValue(cmp, rhs, depth + 1);
+            const taken = s.variables;
+            s.variables = incoming;
             const guarded = s.early_returns.items.len != pending;
             if (guarded) {
                 s.inline_result = try s.packPayload(right_value);
                 try s.joinReturns(pending);
             }
-            const yes = try s.endArm(s.inline_result orelse right_value);
+            const result = s.inline_result orelse right_value;
+            const yes = try s.endArm(result);
             s.inline_result = null;
             try s.beginElse(lhs.runtime);
             const short = try s.coerce(.{ .literal = @intFromBool(!is_and) }, byte);
-            const no = try s.endArm(if (guarded) try s.packPayload(short) else short);
+            const skipped = if (guarded) try s.packPayload(short) else short;
+            const no = try s.endArm(skipped);
+            var plan = try assignment_join.plan(incoming, taken, incoming);
+            if (plan.len != 0) try s.mergeDefinitions(lhs.runtime, yes, no, &plan, &.{.{ result, skipped }});
             var value = try s.merge(lhs.runtime, yes, no, if (guarded) .qword else .byte);
             if (guarded) {
                 const status = try s.intCast(.typed(ir.Width.qword.integer(), value), byte, false);
@@ -26158,12 +26181,11 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
                 try s.endReturn(try s.coerce(.typed(byte, status), s.body_result.?.storage().integer()));
                 try s.afterGuard(failed.runtime);
                 value = try s.unpackPayload(value, .byte);
-            } else {
-                // Both paths of `x and false` or `x or true` agree. Keep the
-                // conditional effects, but don't analyze an impossible arm.
-                const right = s.values.items[right_value].kind;
-                if (right == .constant and right.constant == @intFromBool(!is_and)) return .{ .known = !is_and };
             }
+            // Only the continuing paths agree. Keep conditional writes and
+            // propagate early returns before publishing the known result.
+            const right = s.values.items[right_value].kind;
+            if (right == .constant and right.constant == @intFromBool(!is_and)) return .{ .known = !is_and };
             return s.compare(.neq, value, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
         .has_decl, .has_field => {
@@ -26738,9 +26760,19 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     if (left != .integer or right != .integer) return error.TypeMismatch;
     const lhs = left.integer;
     const rhs = right.integer;
+    const a = s.extrema(lhs);
+    const b = s.extrema(rhs);
+    if (a.all_known or b.all_known) {
+        // Ordering is monotone. Equality can change inside the interval.
+        const low = std.math.compare(a.inputs.lo, op, b.inputs.hi);
+        const high = std.math.compare(a.inputs.hi, op, b.inputs.lo);
+        if (op == .eq or op == .neq) {
+            if (a.inputs.hi < b.inputs.lo or b.inputs.hi < a.inputs.lo) return .{ .known = op == .neq };
+        } else if (low == high) return .{ .known = low };
+    }
     const ty = (commonType(lhs, rhs) catch blk: {
         // Unlike arithmetic, a mixed comparison can use a wider signed carrier.
-        const both = s.extrema(lhs).inputs.hull(s.extrema(rhs).inputs);
+        const both = a.inputs.hull(b.inputs);
         break :blk both.comparisonType() catch {
             // A signed count and a usize index have no common machine
             // integer. Negative counts precede every unsigned value.
@@ -26755,9 +26787,6 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             return s.compare(.neq, result.value.ref, try s.coerce(.{ .literal = 0 }, byte), byte);
         };
     }) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
-    // Every representable value orders like zero against an out-of-range literal.
-    if (lhs == .literal and !ty.fits(lhs.literal)) return .{ .known = std.math.compare(lhs.literal, op, 0) };
-    if (rhs == .literal and !ty.fits(rhs.literal)) return .{ .known = std.math.compare(0, op, rhs.literal) };
     return s.compare(op, try s.coerce(lhs, ty), try s.coerce(rhs, ty), ty);
 }
 
@@ -36084,6 +36113,12 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
                 if (edge == .known) return s.conditionalOperand(if (edge.known) selected else fallback, depth + 1, arg_type, slice);
                 return s.joinValues(i, edge.runtime, selected, fallback, depth, arg_type, slice);
             };
+        }
+        if (arg_type != null and arg_type.? == .boolean) {
+            const locals = s.locals;
+            s.locals = try locals.clone(s.arena);
+            defer s.restoreLocals(locals);
+            return try s.valueBlock(i, all, s.body_result orelse return error.UnsupportedExpression, depth) orelse error.UnsupportedExpression;
         }
         if (!iteration.assignment(p.tree, stmts[stmts.len - 2])) return error.UnsupportedExpression;
         const prefix = stmts[0 .. stmts.len - 2];

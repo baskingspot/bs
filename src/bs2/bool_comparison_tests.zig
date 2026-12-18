@@ -5,6 +5,60 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "known short circuit results retain conditional calls and local writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn tick(x: bool) bool { calls += 1; return x; }
+        \\fn run(x: bool, stop: bool) u8 {
+        \\    var n: u8 = 1;
+        \\    if (tick(x) and a: {
+        \\        if (stop) return 9;
+        \\        _ = tick(false);
+        \\        n += 2;
+        \\        break :a false;
+        \\    } and tick(true)) @compileError("and");
+        \\    if (!(tick(x) or b: {
+        \\        n += 4;
+        \\        break :b true;
+        \\    } or tick(false))) @compileError("or");
+        \\    return n;
+        \\}
+        \\export fn answer() u8 {
+        \\    if (run(true, false) != 3 or calls != 3) return 0;
+        \\    if (run(false, true) != 5) return 0;
+        \\    if (run(true, true) != 9) return 0;
+        \\    return calls;
+        \\}
+    , "answer", 6);
+}
+
+test "unsigned lower bound preserves calls and distinguishes equality" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn tick(x: u32) u32 { calls += 1; return x; }
+        \\fn run(x: u32, y: i8) u8 {
+        \\    if (!(0 <= tick(x))) @compileError("lower bound");
+        \\    if (0 > tick(x)) @compileError("strict");
+        \\    if (!(tick(x) >= 0)) @compileError("reversed");
+        \\    if (tick(x) < 0) @compileError("negative");
+        \\    if (y < -128 or 127 < y) @compileError("signed bounds");
+        \\    var n: u8 = 0;
+        \\    while (tick(x) < 0) : (n += 1) {} else n += 2;
+        \\    if (n != 2) return 0;
+        \\    if (x <= 0 and y < 0) return 1;
+        \\    return if (0 < x and y >= 0) 2 else 0;
+        \\}
+        \\export fn answer() u8 {
+        \\    if (run(0, -1) != 1 or run(1, 0) != 2) return 0;
+        \\    return calls;
+        \\}
+    , "answer", 10);
+}
+
 test "known function identity and runtime callback comparisons follow edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
