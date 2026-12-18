@@ -130,15 +130,15 @@ pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Sele
     const fields = @typeInfo(@TypeOf(key)).@"enum";
     const members = std.StaticStringMap(@TypeOf(key)).initEnum();
     var seen: std.bit_set.Static(fields.field_names.len) = .empty;
-    return selectNamed(zir, block, members, &seen, fields.mode == .exhaustive, key);
+    return selectNamed(zir, block, members, &seen, fields.mode == .exhaustive, key, null);
 }
 
 pub const UnionFields = std.array_hash_map.String(Inst.Ref);
 
-pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, active: usize) !Selection {
+pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, active: usize, labels: anytype) !Selection {
     var seen = try std.bit_set.Dynamic.initEmpty(arena, fields.count());
     defer seen.deinit(arena);
-    var sel = try selectNamed(zir, block, fields, &seen, true, active);
+    var sel = try selectNamed(zir, block, fields, &seen, true, active, labels);
     // Field access can put a ref before the payload's debug binding.
     if (sel.capture != .none) {
         const tags = zir.instructions.items(.tag);
@@ -149,7 +149,7 @@ pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, 
     return sel;
 }
 
-fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen: anytype, exhaustive: bool, key: anytype) !Selection {
+fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen: anytype, exhaustive: bool, key: anytype, labels: anytype) !Selection {
     const is_union = @TypeOf(members) == *const UnionFields;
     if (block.has_continue or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
     var selected: ?Selection = null;
@@ -157,10 +157,19 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
     var it = block.iterateCases();
     while (it.next()) |c| {
         const info = c.prong_info;
+        const arm = zir.bodySlice(offset, info.body_len);
+        offset += info.body_len;
         for (c.item_infos) |item| {
-            if (item.kind != .enum_literal) return error.UnsupportedExpression;
-            const name = zir.nullTerminatedString(item.unwrap().enum_literal);
-            const index = members.getIndex(name) orelse return error.UnsupportedExpression;
+            const index = if (item.kind == .enum_literal)
+                members.getIndex(zir.nullTerminatedString(item.unwrap().enum_literal)) orelse return error.UnsupportedExpression
+            else blk: {
+                if (@TypeOf(labels) == @TypeOf(null) or item.kind != .body_len) return error.UnsupportedExpression;
+                if (info.capture != .none and c.item_infos.len != 1) return error.UnsupportedExpression;
+                var reader: Reader = .{ .zir = zir, .target = labels.owner, .offset = offset };
+                const body = reader.take(item.unwrap().body_len);
+                offset = reader.offset;
+                break :blk try labels.fieldIndex(try reader.qualifiedRef(body));
+            };
             if (seen.isSet(index)) return error.UnsupportedExpression;
             seen.set(index);
             if (is_union) {
@@ -170,12 +179,11 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             } else {
                 if (members.values()[index] != key) continue;
                 if (info.has_tag_capture) return error.UnsupportedExpression;
-                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer and key != .@"struct" and key != .@"enum") or
+                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer and key != .@"struct" and key != .@"enum" and key != .@"union") or
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
-            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .capture = info.capture, .capture_items = c.item_infos };
+            selected = .{ .index = c.index, .body = arm, .capture = info.capture, .capture_items = c.item_infos };
         }
-        offset += info.body_len;
     }
     const covered = exhaustive and seen.count() == seen.capacity();
     if (covered != (block.else_case == null)) return error.UnsupportedExpression;
@@ -342,7 +350,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                 .enum_literal => |name| try labels.member(zir.nullTerminatedString(name)),
                 .body_len => |len| blk: {
                     const body = reader.take(len);
-                    break :blk try reader.qualified(body, try reader.result(body, .break_inline), labels);
+                    break :blk try labels.qualified(try reader.qualifiedRef(body));
                 },
                 .under => {
                     if (has_under or under != null) return error.DuplicateSwitchValue;
@@ -693,12 +701,13 @@ const Reader = struct {
         return .init(body, value, index);
     }
 
-    fn qualified(r: Reader, body: []const Inst.Index, ref: Inst.Ref, labels: anytype) !i128 {
+    fn qualifiedRef(r: Reader, body: []const Inst.Index) !Inst.Ref {
+        const ref = try r.result(body, .break_inline);
         for (body[0 .. body.len - 1]) |inst| switch (r.zir.instructions.items(.tag)[@backingInt(inst)]) {
             .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
             else => return error.UnsupportedExpression,
         };
-        return labels.qualified(ref);
+        return ref;
     }
 
     fn integer(r: *Reader, item: Item, labels: anytype) !i128 {
@@ -713,7 +722,7 @@ const Reader = struct {
         const first = r.zir.instructions.get(@backingInt(body[0]));
         if (first.tag != .int) {
             if (@TypeOf(labels) == @TypeOf(null)) return error.UnsupportedExpression;
-            return r.qualified(body, ref, labels);
+            return labels.qualified(try r.qualifiedRef(body));
         }
         const n: i128 = first.data.int;
         if (body.len == 2 and ref == body[0].toRef()) return n;

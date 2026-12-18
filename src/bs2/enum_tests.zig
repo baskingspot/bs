@@ -6,6 +6,48 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inferred enums retain declaration identity and backing type across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const B = enum(i16) { same = -3, other = 8 };
+        \\fn pick(x: anytype, y: @TypeOf(x)) @TypeOf(x) {
+        \\    return choose(@TypeOf(x, y), x, y);
+        \\}
+        \\fn choose(comptime T: type, x: T, y: T) T {
+        \\    if (T == B) return x;
+        \\    return y;
+        \\}
+        \\export fn start() u8 {
+        \\    if (@backingInt(pick(B.same, .other)) != -3) return 1;
+        \\    return @intCast(@backingInt(pick(A.same, .other)));
+        \\}
+    ;
+    try tests.checkSource(&s, "const A = enum(i16) { same = -3, other = 8 };" ++ source, "start", 8);
+    try tests.checkSource(&s, "const A = enum(u8) { same = 3, other = 42 };" ++ source, "start", 42);
+    const bad =
+        \\const A = enum(u8) { same, other };
+        \\const B = enum(u8) { same, other };
+        \\fn check(x: anytype, y: @TypeOf(x)) u8 { return @backingInt(y); }
+        \\export fn start() u8 { return check(A.same, B.same); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.compile(bad, "start"));
+}
+
+test "inferred enum arguments survive tuple forwarding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = enum(i16) { low = -12, high = 30 };
+        \\fn distance(a: anytype, b: @TypeOf(a)) u8 {
+        \\    return @intCast(@backingInt(b) - @backingInt(a));
+        \\}
+        \\fn forward(args: anytype) u8 { return @call(.auto, distance, args); }
+        \\export fn start() u8 { return forward(.{ E.low, E.high }); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "enum rules: type parameters retain the nominal enum across reflection and edits" {
     var s = Session.init(gpa);
     defer s.deinit();

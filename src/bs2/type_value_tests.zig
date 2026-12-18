@@ -1381,6 +1381,98 @@ test "generated union tags continue after explicit values and check the backing 
     try testing.expectError(error.DuplicateEnumTag, session.compile("const U = union(enum(u8)) { a = 2, b: u8 = 2 };" ++ body, "start"));
 }
 
+const reflect_tag =
+    \\fn Tag(comptime T: type) type {
+    \\    return switch (@typeInfo(T)) {
+    \\        .@"union" => |info| info.tag_type orelse unreachable,
+    \\        .@"enum" => |info| info.tag_type,
+    \\        else => unreachable,
+    \\    };
+    \\}
+;
+
+test "singleton storage omits the tag without losing its type or value" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session, reflect_tag ++
+        \\const E = enum(u32) { only = 33 };
+        \\const U = union(E) { only: u8 };
+        \\const V = union(enum) { only: u8 };
+        \\export fn start() u8 {
+        \\    if (Tag(U) != E or Tag(Tag(U)) != u32 or Tag(Tag(V)) != u0) return 1;
+        \\    if (@sizeOf(U) != 1 or @sizeOf(E) != 4) return 2;
+        \\    var u: U = undefined;
+        \\    u = U{ .only = 9 };
+        \\    const t: E = u;
+        \\    if (@backingInt(t) != 33 or @backingInt(u) != 33 or u != .only) return 3;
+        \\    return switch (u) { .only => |v| v };
+        \\}
+    , "start", 9);
+}
+
+test "generated union tags validate values independently of field indices" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = reflect_tag ++
+        \\const U = union(enum(u8)) { a = 19, b: u8, c = 2 };
+        \\fn check(x: u8) u8 {
+        \\    const E = Tag(U);
+        \\    const tag: E = @fromBackingInt(x);
+        \\    return @backingInt(tag);
+        \\}
+        \\export fn start() u8 { return check(
+    ;
+    try tests.checkSource(&session, head ++ "20); }", "start", 20);
+    try tests.checkSource(&session, head ++ "1); }", "start", error.ReachedUnreachable);
+}
+
+test "qualified union switch labels use the declared enum in expanded calls" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = reflect_tag ++
+        \\const U = union(enum(i8)) { a = 1, b: u8 = -7 };
+        \\const Other = enum(i8) { a = 1, b = -7 };
+        \\fn read(u: U) u8 {
+        \\    if (@backingInt(@as(Tag(U), u)) != -7) return 0;
+        \\    return switch (u) {
+    ;
+    const tail =
+        \\.a => 0, U.b => |v| v };
+        \\}
+        \\export fn start() u8 { return read(U{ .b = 23 }); }
+    ;
+    try tests.checkSource(&session, head ++ "U" ++ tail, "start", 23);
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "Other" ++ tail, "start"));
+    try tests.checkSource(&session,
+        \\const E = enum(u128) { a = 0xffffffffffffffffffffffffffffffff, b = 0xffffffffffffffff };
+        \\const U = union(E) { a: u8, b: u8 };
+        \\export fn start() u8 {
+        \\    const u = U{ .a = 42 };
+        \\    if (@backingInt(u) != @backingInt(E.a)) return 0;
+        \\    return switch (u) { E.a => |v| v, E.b => 1 };
+        \\}
+    , "start", 42);
+}
+
+test "typed union payloads require the declared type and preserve field order" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const P = struct { x: u8, y: u8 };
+        \\const Q = struct { x: u8, y: u8 };
+        \\const U = union(enum(u32)) { none = 50, data: P, done = 7 };
+        \\export fn start() u8 { const u = U{ .data =
+    ;
+    const tail =
+        \\{ .x = 6, .y = 11 } };
+        \\    if (@typeInfo(U).@"union".field_names.len != 3 or @backingInt(u) != 51) return 1;
+        \\    return u.data.y;
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ "P" ++ tail, "start", 11);
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "Q" ++ tail, "start"));
+}
+
 test "tagged union constructs and projects only the active payload" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -1478,13 +1570,13 @@ test "type info distinguishes named, local and inline tagged unions and observes
     try tests.checkSource(&session, "const Root = union(enum(u8)) { a = 1 };" ++ body, "start", 42);
     try tests.checkSource(&session, good ++ body, "start", 42);
     try testing.expectError(error.UnsupportedUnionType, session.compile("const Root = union(enum) { a: @compileError(\"bad\") };" ++ body, "start"));
-    try testing.expectError(error.UnsupportedExpression, session.compile(good ++
+    try tests.checkSource(&session, good ++ body, "start", 42);
+    try testing.expectEqual(1, session.committed.?.reused);
+    try tests.checkSource(&session, good ++
         \\export fn start() usize {
         \\    return switch (@typeInfo(Root)) { .@"union" => |u| u.field_names.len, else => 0 };
         \\}
-    , "start"));
-    try tests.checkSource(&session, good ++ body, "start", 42);
-    try testing.expectEqual(1, session.committed.?.reused);
+    , "start", 2);
 }
 
 test "a computed shift type wraps the complementary count at its own width" {

@@ -2241,6 +2241,13 @@ pub const ExtendedFloat = union(enum) {
     }
 };
 
+/// Only these facts may cross a folded call. Payload ZIR belongs to the
+/// declaring file and must not be interpreted in the callee's namespace.
+pub const UnionInfo = struct {
+    tag: ?*const Enum,
+    names: []const []const u8,
+};
+
 // One entry per source parameter.
 pub const Argument = union(enum) {
     fixed,
@@ -2263,6 +2270,7 @@ pub const Argument = union(enum) {
     inline_tuple: ?ir.Ref,
     inline_struct: StructFields,
     inline_enum: *const Enum,
+    inline_union: UnionInfo,
     inline_mask: ir.Ref,
     inline_vector: union(enum) { small: IntVector, wide: WideVector },
     enum_arg: []const u8,
@@ -2813,7 +2821,7 @@ pub fn selectCapturedEnum(p: *const Program, arena: Allocator, block: Zir.Unwrap
     if (e.nonexhaustive) return null;
     var fields: switch_cases.UnionFields = .empty;
     for (e.field_names) |name| try fields.put(arena, owner.zir.nullTerminatedString(name), .void_type);
-    const selected = try switch_cases.selectUnion(arena, p.zir, block, &fields, fields.getIndex(member) orelse return error.MissingMember);
+    const selected = try switch_cases.selectUnion(arena, p.zir, block, &fields, fields.getIndex(member) orelse return error.MissingMember, null);
     return selected;
 }
 
@@ -3037,9 +3045,13 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             if (int.bits() > 128) return error.UnsupportedSignature;
             break :blk .{ .integer = int };
         },
-        .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.valueScalar() else error.UnsupportedSignature,
+        .parameter => |i| switch (args[i]) {
+            .type_arg => |arg| arg.valueScalar(),
+            .inline_enum => |e| .{ .integer = try e.runtimeTag() },
+            else => error.UnsupportedSignature,
+        },
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -3556,7 +3568,7 @@ pub const Signature = struct {
             }
             return;
         }
-        if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(param.ty)) |e| {
+        if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(param.ty, sig.instance)) |e| {
             if (param.is_comptime) return error.UnsupportedSignature;
             resolver.enums[index] = e;
         };
@@ -3666,7 +3678,7 @@ pub const Signature = struct {
             };
             return;
         }
-        if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(spec.result)) |e| {
+        if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(spec.result, sig.instance)) |e| {
             if (spec.wrapper != .plain) return error.UnsupportedSignature;
             resolver.result = e;
         };
@@ -3754,7 +3766,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }
 
