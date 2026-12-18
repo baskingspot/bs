@@ -1202,6 +1202,66 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     try testing.expectEqualSlices(u8, original, recovered);
 }
 
+test "archive edits move the requested export and retire its old neighbor" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const alloc = heap.allocator();
+    var producer = Session.init(alloc);
+    defer producer.deinit();
+    var consumer = Session.init(alloc);
+    defer consumer.deinit();
+    const main = "export fn main() u8 { return api(); }";
+    const caller = "extern fn api() u8;" ++ main;
+    const api = "export fn api() u8 { return hook(); }";
+    const hook = "export fn hook() u8 { return 42; }";
+    const before = "export fn z() u8 { return 3; }" ++ api;
+    const after = api ++ "export fn aa() u8 { return 9; }";
+    const external = "extern fn hook() u8;";
+    // Count, two member offsets (86 or 88), then six name bytes or seven plus a NUL pad.
+    const edits = [_]struct { [:0]const u8, [:0]const u8, []const u8 }{
+        .{ external ++ before, main ++ hook ++ before, "18        `\n\x00\x00\x00\x02\x00\x00\x00\x56\x00\x00\x00\x56z\x00api\x00" },
+        .{ external ++ after, main ++ hook ++ after, "20        `\n\x00\x00\x00\x02\x00\x00\x00\x58\x00\x00\x00\x58api\x00aa\x00\x00" },
+    };
+    for (edits, 0..) |edit, i| {
+        const src, const whole, const index = edit;
+        _ = try producer.request("root.zig", null);
+        try testing.expectEqual(null, try producer.supply(src));
+        try producer.generate();
+        const obj = try producer.finish();
+        defer alloc.free(obj);
+        try testing.expectEqual(i, producer.committed.?.reused);
+        _ = try producer.requestLibrary("root.zig");
+        try testing.expectEqual(null, try producer.supply(src));
+        try testing.expectEqual(null, try producer.next(alloc));
+        const lib = try producer.finish();
+        defer alloc.free(lib);
+        try testing.expectEqualSlices(u8, index, lib[56..][0..index.len]);
+        try testing.expectEqualSlices(u8, obj, lib[56 + index.len + 60 ..]);
+
+        const archives = [_]Session.LinkInput{
+            .{ .name = "lib.a", .bytes = lib },
+            .{ .name = "unneeded.a", .bytes = "invalid" },
+        };
+        if (i == 1) {
+            try consumer.begin("extern fn z() u8; export fn main() u8 { return z(); }" ++ hook, "main");
+            try consumer.generate();
+            try testing.expectError(error.MissingSymbol, consumer.finishWithInputs(&.{}, archives[0..1]));
+        }
+        try consumer.begin(caller ++ hook, "main");
+        if (i == 1) try testing.expect(consumer.state == .relink);
+        try consumer.generate();
+        const image = try consumer.finishWithInputs(&.{}, &archives);
+        defer alloc.free(image);
+        // A single compilation has the same functions and call destinations,
+        // without any archive search, undefined symbols or ELF input relocations.
+        var clean = Session.init(alloc);
+        defer clean.deinit();
+        const expected = try clean.compile(whole, "main");
+        defer alloc.free(expected);
+        try testing.expectEqualSlices(u8, expected, image);
+    }
+}
+
 test "object relinks reuse exports and local calls without bypassing executable entry checks" {
     var s = Session.init(gpa);
     defer s.deinit();

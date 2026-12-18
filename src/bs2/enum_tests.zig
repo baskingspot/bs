@@ -23,10 +23,7 @@ test "local namespace rebinds a captured enum and its inferred type after edits"
         \\}
     ;
     for ([_][:0]const u8{ "const Mode = enum(u8){a=17,b=2};\n" ++ body, "const Mode = enum(u8){a=2,b=17};\n" ++ body }, [_]u8{ 42, 11 }) |source, expected| {
-        const image = try s.compile(source, "start");
-        defer gpa.free(image);
-        try tests.compareFresh(gpa, source, "start", image);
-        if (tests.native) try tests.execute(image, .{ .exited = expected });
+        try tests.checkSource(&s, source, "start", expected);
     }
 }
 
@@ -41,11 +38,8 @@ test "enum switch replays tag permutations, rejects invalid edits and preserves 
     const valid = prefix ++ ".a => 11, Alias.b, .c => 42" ++ suffix;
     inline for (.{ first, second, first }, .{ 42, 11, 42 }, 0..) |decl, expected, revision| {
         const source = decl ++ alias ++ valid;
-        const image = try s.compile(source, "start");
-        defer gpa.free(image);
+        try tests.checkSource(&s, source, "start", expected);
         try testing.expectEqual(@as(usize, @intFromBool(revision != 0)), s.committed.?.reused);
-        try tests.compareFresh(gpa, source, "start", image);
-        if (tests.native) try tests.execute(image, .{ .exited = expected });
         // Only declarations change. The switch source is byte-identical.
         try testing.expectError(error.TypeMismatch, s.compile(decl ++ "const Alias = B; " ++ valid, "start"));
         try testing.expectError(error.MissingSwitchCase, s.compile("const E = enum(u8){a=17,b=3,c=200,d}; " ++ alias ++ valid, "start"));
@@ -123,18 +117,15 @@ test "local enum edits match native Zig tags and rebuild only the declaring func
             \\}}
             \\export fn start() u8 {{ return pick(0) -% (pick(1) *% 2); }}
         , .{ high, low });
-        const image = try s.compile(source, "start");
-        defer gpa.free(image);
+        try tests.checkSource(&s, source, "start", @backingInt(E.b) -% (@backingInt(E.d) *% 2));
         try testing.expectEqual(@as(usize, @intFromBool(i != 0)), s.committed.?.reused);
-        try tests.compareFresh(gpa, source, "start", image);
-        if (tests.native) try tests.execute(image, .{ .exited = @backingInt(E.b) -% (@backingInt(E.d) *% 2) });
     }
 }
 
 test "local enum tags retain signedness, inferred width and explicit singleton values" {
     var s = Session.init(gpa);
     defer s.deinit();
-    const image = try s.compile(
+    try tests.checkSource(&s,
         \\export fn start() u8 {
         \\    const Signed = enum(i2) { a = -1, b, c };
         \\    const E = enum { a, b, c };
@@ -147,9 +138,7 @@ test "local enum tags retain signedness, inferred width and explicit singleton v
         \\    if (@clz(@backingInt(Zero.x)) != 0) return 4;
         \\    return @backingInt(One.a);
         \\}
-    , "start");
-    defer gpa.free(image);
-    if (tests.native) try tests.execute(image, .{ .exited = 2 });
+    , "start", 2);
 }
 
 test "enum identity, invalid tags and unsupported declarations" {
@@ -191,7 +180,7 @@ test "enum declaration diagnostics point at the offending field after rollback" 
 test "user enum members do not shadow builtin and signedness comparison paths" {
     var s = Session.init(gpa);
     defer s.deinit();
-    const image = try s.compile(
+    try tests.checkSource(&s,
         \\const E = enum { signed, unsigned, zig_backend };
         \\export fn start() u8 {
         \\    const tag = .signed;
@@ -202,9 +191,7 @@ test "user enum members do not shadow builtin and signedness comparison paths" {
         \\    if (.two != .two or .hi == .ok) return 5;
         \\    return 42;
         \\}
-    , "start");
-    defer gpa.free(image);
-    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    , "start", 42);
 }
 
 test "layout-only enum reads follow alias retargeting and tag width changes" {
@@ -213,10 +200,7 @@ test "layout-only enum reads follow alias retargeting and tag width changes" {
     const prefix = "const A = enum { a }; const B = enum(u9) { a }; ";
     const body = "export fn start() u8 { return @sizeOf(T) * 10 + @bitSizeOf(T); }";
     inline for (.{ prefix ++ "const T = A;", prefix ++ "const T = B;", "const B = enum(u16){ a }; const T = B;" }, .{ 0, 29, 36 }) |decls, expected| {
-        const image = try s.compile(decls ++ body, "start");
-        defer gpa.free(image);
-        try tests.compareFresh(gpa, decls ++ body, "start", image);
-        if (tests.native) try tests.execute(image, .{ .exited = expected });
+        try tests.checkSource(&s, decls ++ body, "start", expected);
     }
 }
 
@@ -235,10 +219,8 @@ test "file enum edits track aliases, nominal identity and every field" {
     const first = "const E = enum(u8){ a=7,b,c=30 }; ";
     const second = "const E = enum(u8){ a=9,b,c=30 }; ";
     inline for (.{ first ++ alias, second ++ alias, "const Other = 3; " ++ second ++ alias }, .{ 8, 10, 10 }, 0..) |decls, expected, reused| {
-        const image = try s.compile(decls ++ body, "start");
-        defer gpa.free(image);
+        try tests.checkSource(&s, decls ++ body, "start", expected);
         try testing.expectEqual(reused, s.committed.?.reused);
-        if (tests.native) try tests.execute(image, .{ .exited = expected });
     }
     try testing.expectError(error.TypeMismatch, s.compile(second ++ "const Alias = enum(u8){ a=9,b,c=30 }; " ++ body, "start"));
     try testing.expectError(error.DuplicateEnumTag, s.compile("const E = enum(u8){ a=9,b,c=10 }; " ++ alias ++ body, "start"));
@@ -271,9 +253,7 @@ test "fromBackingInt validates sparse holes and signed interval endpoints in Deb
     const fold = "export fn start() u8 { const v: E = @fromBackingInt(3); return @backingInt(v); }";
     try testing.expectError(error.InvalidEnumTag, s.compile(sparse ++ fold, "start"));
     try testing.expectEqualStrings("enum has no tag with value '3'", s.diagnostic.?.reason.lowering);
-    const good = try s.compile("const E = enum(u8) { a = 3 }; " ++ fold, "start");
-    defer gpa.free(good);
-    if (tests.native) try tests.execute(good, .{ .exited = 3 });
+    try tests.checkSource(&s, "const E = enum(u8) { a = 3 }; " ++ fold, "start", 3);
     try testing.expectError(error.InvalidEnumTag, s.compile(sparse ++ fold, "start"));
     inline for (.{
         .{ sparse, "u8", "2", true },
@@ -287,8 +267,7 @@ test "fromBackingInt validates sparse holes and signed interval endpoints in Deb
         .{ "const E = enum(i8) { a = -2, b, c }; ", "i8", "1", false },
         .{ "const E = enum(i8) { a = -2, b, c }; ", "i8", "-3", false },
     }) |case| {
-        const image = try s.compile(case[0] ++ "fn check(x: " ++ case[1] ++ ") u8 { const v: E = @fromBackingInt(x); return if (@backingInt(v) == x) 42 else 1; } export fn start() u8 { return check(" ++ case[2] ++ "); }", "start");
-        defer gpa.free(image);
-        if (tests.native) try tests.execute(image, if (case[3]) .{ .exited = 42 } else .{ .signal = .ILL });
+        const source = case[0] ++ "fn check(x: " ++ case[1] ++ ") u8 { const v: E = @fromBackingInt(x); return if (@backingInt(v) == x) 42 else 1; } export fn start() u8 { return check(" ++ case[2] ++ "); }";
+        try tests.checkSource(&s, source, "start", if (case[3]) 42 else error.ReachedUnreachable);
     }
 }
