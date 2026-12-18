@@ -1062,6 +1062,43 @@ test "typed error locals compare names across private calls and union status cha
     , "start", 42);
 }
 
+test "a bare imported error result rechecks both sides of a call across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\fn wrap() error{A,B}!u8 { return lib.fail(); }
+        \\fn run(n: *u8) error{A,B}!void {
+        \\    errdefer n.* += 1;
+        \\    return lib.fail();
+        \\}
+        \\export fn main() u8 {
+        \\    if (wrap()) |_| return 1 else |err| if (err != error.B) return 2;
+        \\    var n: u8 = 41;
+        \\    if (run(&n)) |_| return 3 else |err| if (err != error.B) return 4;
+        \\    return n;
+        \\}
+    ;
+    const lib =
+        \\const api = @import("api.zig");
+        \\pub fn fail() api.Errors { return error.B; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+        .{ .path = "api.zig", .bytes = "pub const Errors = error{B};" },
+    };
+    try tests.checkFiles(&s, &files, "main", 42);
+    files[2].bytes = "pub const Errors = error{A};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    files[2].bytes = "pub const Errors = error{B,C};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    files[2].bytes = "const Errors = error{B};";
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "main"));
+    files[2].bytes = "pub const Errors = error{A} || error{B};";
+    try tests.checkFiles(&s, &files, "main", 42);
+}
+
 test "a bare anyerror call becomes a failure only in its enclosing union" {
     var s = Session.init(gpa);
     defer s.deinit();

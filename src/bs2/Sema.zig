@@ -10100,8 +10100,9 @@ const NamedParams = struct {
             return .{ .bare_error = if (builder.open) null else try builder.finish(params.sema.symbols) };
         }
         const value = params.signatureType(ref) catch |err| {
-            if (optional or err != error.UnsupportedSignature) return err;
-            return .{ .bare_error = try params.file.program.errorSet(ref, params) };
+            if (err != error.UnsupportedSignature) return err;
+            const set = try params.file.program.errorSet(ref, params);
+            return if (optional) .{ .optional_error = set } else .{ .bare_error = set };
         };
         if (value == .slice and !optional) return .fromSlice(value.slice);
         const int = if (value == .integer) value.integer else blk: {
@@ -29655,6 +29656,18 @@ fn copyPresentPayload(s: *Sema, dest: ir.Ref, call: Emitted) !void {
     }
 }
 
+fn returnBareCall(s: *Sema, call: Emitted, result: Program.Result, node: Ast.Node.Index) !void {
+    // Expansion already uses the caller's codes. A closed set returns its
+    // own ranks in a word, even when the destination has no payload.
+    const status = if (call.ty == .bare_status) call.value else blk: {
+        if (call.ty.bare_error == null) return error.TypeMismatch;
+        try s.checkPropagation(result, call, node);
+        const code = try s.intCast(.typed(usize_type, call.value), byte, false);
+        break :blk try s.translateErrors(call.ty, code, .byte, .{ .names = s.error_names, .dest = result.errors() });
+    };
+    try s.endExit(try s.coerce(.typed(byte, status), result.storage().integer()), s.error_defers orelse s.exit_defers);
+}
+
 fn returnFallibleCall(s: *Sema, call: Emitted, result: Program.Result) !void {
     const value = if (s.error_names != null) call.value else try s.translateErrors(call.ty, call.value, call.ty.storage(), .{ .dest = result.errors() });
     if (s.error_defers) |actions| {
@@ -29900,7 +29913,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 }
                 if (returned != .emitted) return error.TypeMismatch;
                 const call = returned.emitted;
-                if (call.ty == .bare_status) return s.endExit(try s.coerce(.typed(byte, call.value), result.storage().integer()), s.error_defers orelse s.exit_defers);
+                if (call.ty == .bare_status or call.ty == .bare_error) return s.returnBareCall(call, result, node);
                 if (call.ty.fallible()) {
                     if (std.meta.activeTag(result) != std.meta.activeTag(call.ty)) return error.TypeMismatch;
                     if (result == .error_record or result == .error_scalar) {
@@ -30018,7 +30031,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 return error.TypeMismatch;
             if (value != .emitted) return error.TypeMismatch;
             const returned = value.emitted;
-            if (returned.ty == .bare_status) return s.endExit(returned.value, s.error_defers orelse s.exit_defers);
+            if (result == .error_void and (returned.ty == .bare_status or returned.ty == .bare_error)) return s.returnBareCall(returned, result, node);
             if (returned.ty == .error_void and result == .error_void) {
                 try s.checkPropagation(result, returned, node);
                 return s.returnFallibleCall(returned, result);
