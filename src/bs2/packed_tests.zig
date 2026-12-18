@@ -8,6 +8,44 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic packed peers keep their declaration and reflected fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const P = packed struct { a: u3, b: u5 };
+        \\const Other = packed struct { a: u3, b: u5 };
+        \\fn identity(x: anytype) @TypeOf(x) { return x; }
+        \\fn equal(comptime T: type, x: T, y: T) bool {
+        \\    if (@TypeOf(x) != T) return false;
+        \\    inline for (@typeInfo(@TypeOf(y)).@"struct".field_names) |name| {
+        \\        if (@field(x, name) != @field(y, name)) return false;
+        \\    }
+        \\    return true;
+        \\}
+        \\fn pair(x: anytype, y: anytype) bool {
+        \\    return equal(@TypeOf(x, y), x, y);
+        \\}
+        \\export fn probe() u8 {
+        \\    const p = P{ .a = 5, .b = 21 };
+        \\
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    const copy = identity(p);
+        \\    if (@TypeOf(copy) != P or @TypeOf(copy) == Other) return 4;
+        \\    if (!pair(copy, P{ .a = 5, .b = 21 })) return 1;
+        \\    if (pair(p, P{ .a = 4, .b = 21 })) return 2;
+        \\    if (pair(p, P{ .a = 5, .b = 5 })) return 3;
+        \\    const Large = packed struct { low: u64, high: u1 };
+        \\    const large = Large{ .low = 3, .high = 1 };
+        \\    if (!pair(large, identity(large))) return 5;
+        \\    if (pair(large, Large{ .low = 3, .high = 0 })) return 6;
+        \\    return 42;
+        \\}
+    , "probe", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return @intFromBool(pair(p, Other{ .a = 5, .b = 21 })); }", "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return @intFromBool(equal(P, p, Other{ .a = 5, .b = 21 })); }", "probe"));
+}
+
 test "a cast assigned to a packed child uses the child's type and range" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

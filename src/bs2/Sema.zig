@@ -1341,6 +1341,7 @@ inline_loop: ?*InlineLoop = null,
 inline_transfer: ?InlineLoop.Transfer = null,
 return_ptr: ?ir.Ref,
 return_enum: ?*const Enum = null,
+return_packed: ?*const PackedParam = null,
 argument_enum: ?struct { call: Inst.Ref, ty: *const Enum },
 extended_argument: ?struct { call: Inst.Ref, ty: Inst.Ref } = null,
 deferred: std.ArrayList(Ast.Node.Index),
@@ -8638,6 +8639,7 @@ const NamedParams = struct {
     unions: [Program.max_parameters]?*UnionArg = @splat(null),
     inline_locals: [Program.max_parameters]*const Local = undefined,
     result: ?*const Enum = null,
+    packed_result: ?PackedParam = null,
     vector_result: ?Program.Vector = null,
     union_result: ?Inst.Ref = null,
 
@@ -8676,6 +8678,34 @@ const NamedParams = struct {
         if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
         const set = try builder.finish(s.arena);
         return set;
+    }
+
+    fn packedOf(params: *NamedParams, ty: Program.generic.Type, instance: []const Program.Argument) !?PackedParam {
+        if (ty == .parameter) {
+            const index = ty.parameter;
+            if (instance[index] != .inline_struct) return null;
+            // A type argument can serve several parameters. Reflection alone
+            // only needs the declaration, so compute its layout on first use.
+            if (params.records[index] == null) {
+                const fields = instance[index].inline_struct;
+                if (fields != .declared or fields.declared.schema().layout != .@"packed") return null;
+                var walk: ScalarWalk = .{};
+                const def: TypeDefinition = .{ .file = fields.declared.file, .ref = fields.declared.inst.toRef() };
+                params.records[index] = .{ .record = try params.sema.packedType(def, &walk) };
+            }
+            return params.records[index];
+        }
+        if (ty == .type_of) return if (instance[ty.type_of] == .inline_struct) null else params.records[ty.type_of];
+        if (ty != .peers) return null;
+        var peers = ty.peers;
+        const start = peers.next().?;
+        const first = if (instance[start] == .inline_struct) null else params.records[start];
+        while (peers.next()) |i| {
+            const other = if (instance[i] == .inline_struct) null else params.records[i];
+            if ((first == null) != (other == null)) return error.TypeMismatch;
+            if (first) |record| if (!record.same(other.?)) return error.TypeMismatch;
+        }
+        return first;
     }
 
     pub fn resolveSet(params: *NamedParams, ref: Inst.Ref) !Program.ErrorSet {
@@ -9351,6 +9381,19 @@ const PackedType = struct {
     baseline: Ast.Node.Index,
 
     const Field = struct { name: []const u8, slot: PackedInit.Slot, default: ?[]const Inst.Index };
+
+    fn of(value: Local) ?PackedType {
+        const ty = switch (value) {
+            .packed_value => |v| v.ty,
+            .packed_words => |v| if (v.ty == .record) v.ty.record else return null,
+            else => return null,
+        };
+        return if (ty.overlay) null else ty;
+    }
+
+    fn declaration(ty: PackedType) Program.StructFields {
+        return .{ .declared = .{ .file = ty.def.file, .inst = ty.def.ref.toIndex().? } };
+    }
 
     fn member(ty: PackedType, name: []const u8) !PackedInit.Slot {
         var slot: ?PackedInit.Slot = null;
@@ -20084,6 +20127,12 @@ fn fieldName(s: *Sema, fields: Program.StructFields, index: usize) ![]const u8 {
     };
 }
 
+fn fieldNameValue(s: *Sema, fields: Program.StructFields, index: usize) !Local {
+    var name = try s.inlineString(.{ .literal = try s.fieldName(fields, index) });
+    name.sequence.array_ptr = false;
+    return name;
+}
+
 fn tupleLen(obj: Local) usize {
     return if (obj == .tuple) obj.tuple.values.len else obj.tuple_storage.fields.len;
 }
@@ -20104,23 +20153,31 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const field = try p.namedField(i);
     if (p.tag(field.name) == .str) if (try s.errorField(field.object, p.data(field.name).str.get(p.zir), depth)) |value| return value;
     const obj = if (s.variables.contains(field.object)) try s.loadVariable(field.object) else try s.localAt(field.object, depth + 1) orelse return error.UnsupportedExpression;
-    if (obj == .packed_value or obj == .packed_words or obj == .packed_ptr) {
-        const bytes = try s.stringArgument(field.name.toRef(), depth + 1);
-        if (obj == .packed_ptr) return (try obj.packed_ptr.member(bytes)).load(s);
-        return s.packedMember(obj, bytes);
-    }
-    if ((obj == .tuple or obj == .tuple_storage) and p.tag(field.name) == .str) return s.tupleMember(obj, p.data(field.name).str.get(p.zir));
-    if (p.tag(field.name) != .elem_ptr_load) return error.UnsupportedExpression;
-    const access = p.storeOperands(field.name);
-    const list = try s.localAt(access.lhs, depth + 1) orelse return error.UnsupportedExpression;
-    if (list != .field_names) return error.UnsupportedExpression;
-    const fields = list.field_names;
-    const index = try s.tupleIndex(access.rhs, depth, fields.len());
+    const name = if (s.locals.get(field.name.toRef())) |capture| blk: {
+        if (capture != .sequence) return error.TypeMismatch;
+        break :blk try s.knownBytes(capture.sequence);
+    } else switch (p.tag(field.name)) {
+        .str => p.data(field.name).str.get(p.zir),
+        .elem_ptr_load => blk: {
+            const access = p.storeOperands(field.name);
+            const list = try s.localAt(access.lhs, depth + 1) orelse return error.UnsupportedExpression;
+            if (list != .field_names) return error.UnsupportedExpression;
+            const fields = list.field_names;
+            const index = try s.tupleIndex(access.rhs, depth, fields.len());
+            if ((obj == .tuple or obj == .tuple_storage) and fields == .tuple) {
+                if (index >= tupleLen(obj)) return error.IndexOutOfBounds;
+                return s.tupleElement(obj, index);
+            }
+            break :blk try s.fieldName(fields, index);
+        },
+        else => try s.stringArgument(field.name.toRef(), depth + 1),
+    };
     // A different record may declare the same fields in another order.
-    if (obj == .record) return s.recordMember(obj.record, try s.fieldName(fields, index), field.object, i.toRef());
-    if ((obj != .tuple and obj != .tuple_storage) or fields != .tuple) return error.UnsupportedExpression;
-    if (index >= tupleLen(obj)) return error.IndexOutOfBounds;
-    return s.tupleElement(obj, index);
+    if (obj == .packed_ptr) return (try obj.packed_ptr.member(name)).load(s);
+    if (obj == .packed_value or obj == .packed_words) return s.packedMember(obj, name);
+    if (obj == .record) return s.recordMember(obj.record, name, field.object, i.toRef());
+    if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
+    return error.UnsupportedExpression;
 }
 
 fn tupleIndex(s: *Sema, ref: Inst.Ref, depth: u32, len: usize) !usize {
@@ -20524,9 +20581,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (base == .field_names and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const index = try s.tupleIndex(start_ref, depth, base.field_names.len());
-        var name = try s.inlineString(.{ .literal = try s.fieldName(base.field_names, index) });
-        name.sequence.array_ptr = false;
-        return name;
+        return s.fieldNameValue(base.field_names, index);
     }
     if (base == .process and base.process.field == .vector and op == .slice_start) {
         var view = base.process;
@@ -24300,15 +24355,11 @@ const ForInputs = struct {
                 },
                 .strings => |table| try s.stringAt(table.ptr, try s.coerce(position, usize_type), table.nullable),
                 .bytes => |bytes| .{ .integer = .typed(byte, try s.coerce(.{ .literal = bytes[@intCast(position.literal)] }, byte)) },
+                .field_names => |fields| try s.fieldNameValue(fields, @intCast(position.literal)),
                 .tuple => |tuple| tuple[@intCast(position.literal)],
                 .record_fields => |fields| blk: {
                     const attr: RecordAttributes = .{ .owner = fields.owner, .index = @intCast(position.literal) };
                     break :blk if (fields.attrs) .{ .record_attrs = attr } else try attr.fieldType(s);
-                },
-                .field_names => |fields| blk: {
-                    var name = try s.inlineString(.{ .literal = try s.fieldName(fields, @intCast(position.literal)) });
-                    name.sequence.array_ptr = false;
-                    break :blk name;
                 },
                 .tuple_storage => |slots| if (item.borrow != .none)
                     (try slots.project(s, @intCast(position.literal))).value()
@@ -26737,6 +26788,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         }
         return s.endReturn(try s.coerce(.{ .literal = 0 }, result.storage().integer()));
     }
+    if (s.return_packed) |ty| {
+        const value = try s.infer(ref, depth + 1, null);
+        const actual = PackedType.of(value) orelse return error.TypeMismatch;
+        if (!ty.same(.{ .record = actual })) return error.TypeMismatch;
+        return s.endReturn(if (value == .packed_value) value.packed_value.ref else value.packed_words.ptr);
+    }
     if (s.return_enum) |ty| {
         const payload = if (result == .error_scalar) result.error_scalar.payload else result.scalar;
         if (payload == .optional) {
@@ -27189,6 +27246,9 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     // A type comparison needs the declaration identity, not a runtime
     // representation of a record, enum or union.
     if (peer.toIndex()) |i| if (s.file.program.tag(i) == .field_type_ref) if (try s.nominalLocal(ref)) |ty| return ty;
+    if (peer.toIndex()) |i| if (isTypeQuery(&s.file.program, i)) {
+        if (try s.packedDeclaration(ref)) |fields| return .{ .struct_type = fields };
+    };
     return s.packedOperand(ref, depth);
 }
 
@@ -27574,7 +27634,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = left == .optional_pointer_type and right == .optional_pointer_type and std.meta.eql(left.optional_pointer_type, right.optional_pointer_type);
             return .{ .known = equal == (op == .eq) };
         }
-        if (left == .nominal_type or right == .nominal_type) {
+        if (left == .nominal_type or right == .nominal_type or (left == .struct_type and left.struct_type == .declared) or (right == .struct_type and right.struct_type == .declared)) {
             if (left == .factory or right == .factory) return .{ .known = op == .neq };
             if (left == .reflected_pointer or right == .reflected_pointer) return .{ .known = op == .neq };
             if (left == .type_value or right == .type_value) return .{ .known = op == .neq };
@@ -28550,6 +28610,15 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         const local = if (args.len > 1) try s.addressOperand(inferred.?) else inferred.?;
+        if (PackedType.of(local)) |ty| {
+            if (index != 0) return error.TypeMismatch;
+            for (args[1..]) |other| {
+                const peer = PackedType.of(try s.queryOperand(other)) orelse return error.TypeMismatch;
+                if (!std.meta.eql(ty.def, peer.def)) return error.TypeMismatch;
+            }
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .struct_type = ty.declaration() };
+        }
         if (local == .null_value or local == .undefined_value) {
             if (type_peer and local == .null_value) return error.UnsupportedSignature;
             has_null = has_null or local == .null_value;
@@ -28810,6 +28879,7 @@ fn recordIdentity(local: Local) ?*const Program.Record {
 }
 
 fn localShape(s: *Sema, local: Local) !?Local {
+    if (PackedType.of(local)) |ty| return .{ .struct_type = ty.declaration() };
     if (local == .pair_array) return .{ .pair_array_type = .{ .len = @intCast(local.pair_array.lanes.len), .lane = local.pair_array.lane } };
     if (local == .empty_vector) return .{ .type_value = .{ .vector = local.empty_vector } };
     if (local == .indirect_vector) return .{ .type_value = .{ .vector = local.indirect_vector.ty } };
@@ -28903,6 +28973,21 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !Program.Argument
     return .{ .record = record, .symbol = symbol };
 }
 
+fn packedDeclaration(s: *Sema, ref: Inst.Ref) !?Program.StructFields {
+    switch (s.file.program.tag(ref.toIndex() orelse return null)) {
+        .extended, .decl_val, .field_ptr_load => {},
+        else => return null,
+    }
+    var walk: ScalarWalk = .lexical(s);
+    const ty = try s.nominalType(s.file, ref, &walk) orelse return null;
+    const p = &ty.file.program;
+    if (ty.pointer_mutable != null or p.data(ty.index).extended.opcode != .struct_decl) return null;
+    const decl = p.zir.getStructDecl(ty.index);
+    if (decl.layout != .@"packed" or decl.field_names.len == 0) return null;
+    if (walk.named_type) try s.visit(walk.reached.items);
+    return .{ .declared = .{ .file = ty.file, .inst = ty.index } };
+}
+
 fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, depth: u32) !Program.Argument {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
@@ -28920,6 +29005,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
             return s.typeArgument(call, result, returns_names, depth + 1);
         }
     };
+    if (try s.packedDeclaration(ref)) |fields| return .{ .inline_struct = fields };
     if (namespace.structIndex(&p.zir, ref)) |owner| {
         const decl = p.zir.getStructDecl(owner);
         // Empty records have no packed fields and use zeroStorage like other records.
@@ -28967,7 +29053,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         .reflected_union => |info| .{ .inline_union = info },
         .record_type => |r| .{ .record_type = r },
         .factory => |e| .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
-        .struct_type => |fields| if (returns_names)
+        .struct_type => |fields| if (returns_names or (fields == .declared and fields.declared.schema().layout == .@"packed"))
             .{ .inline_struct = fields }
         else if (fields == .record)
             .{ .record_type = try s.recordTypeArgument(fields.record.ty) }
@@ -29386,6 +29472,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .union_value) return .{ .union_value = result.union_value };
     if (result == .field_names) return .{ .field_names = result.field_names };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
+    if (result == .inline_packed) return result.inline_packed;
     if (result == .inline_vector) return result.inline_vector;
     if (result == .inline_optional) return result.inline_optional;
     if (result == .vector) return s.constantVector(result.vector);
@@ -30056,6 +30143,7 @@ const CallResult = union(enum) {
     optional_literal_string: ?[]const u8,
     type_value: Program.TypeValue,
     vector: Comptime.Vector,
+    inline_packed: Local,
     inline_vector: Local,
     inline_optional: Local,
     widened_bytes: ir.Ref,
@@ -31999,6 +32087,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                         .names = capture.names,
                     } };
                 }
+                if (PackedType.of(value)) |ty| {
+                    // The carrier alone cannot identify the declaration on replay.
+                    inline_only = true;
+                    named.records[index] = .{ .record = ty };
+                    op.inferred = .{ .word = if (value == .packed_value) value.packed_value.ref else value.packed_words.ptr };
+                    break :blk .fixed;
+                }
                 if (value == .enum_value) {
                     // The tag alone cannot identify the declaration on replay.
                     const e = value.enum_value;
@@ -32119,7 +32214,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 sig.callbacks.set(index);
                 sig.aggregate_info[index] = .{ .callback = instance[param.ty.parameter].inline_callback_type };
             }
-            if (sig.callbacks.isSet(index)) {
+            if (param.ty != .any_type) named.records[index] = try named.packedOf(param.ty, instance);
+            if (named.records[index]) |ty| {
+                if (param.is_comptime or param.optional) return error.UnsupportedSignature;
+                sig.passing[index] = .value;
+                sig.scalars[index] = .{ .integer = ty.carrier() };
+                sig.aggregate_info[index] = .{ .record = null };
+            } else if (sig.callbacks.isSet(index)) {
                 // The signature borrows the caller's analysis arena.
                 sig.passing[index] = .value;
                 inline_only = true;
@@ -32234,7 +32335,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             inline_only = true;
         } else if (named.records[index]) |record| {
             if (sig.passing[index] != .value) return error.UnsupportedSignature;
-            frame.putWord(span, try s.packedArgument(i, arg, record, depth + 1), false);
+            const input = if (op.inferred == .word) op.inferred.word else try s.packedArgument(i, arg, record, depth + 1);
+            frame.putWord(span, input, false);
         } else if (instance.len != 0 and instance[index] == .inferred_packed_pointer) {
             frame.inputs[span.start] = op.inferred.word;
             frame.local.data = true;
@@ -32327,7 +32429,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // A computed result can be a vector even when its syntax is just a call.
     // Resolve it once, before choosing between folded lanes and a runtime ABI.
     if (kind == .emitted and computed == null) if (spec) |g| {
-        if (!ordinary and g.wrapper == .plain and g.result == .type_call) {
+        named.packed_result = try named.packedOf(g.result, instance);
+        if (named.packed_result) |ty| {
+            if (g.wrapper != .plain) return error.UnsupportedSignature;
+            sig.result = .{ .scalar = .{ .integer = ty.carrier() } };
+        } else if (!ordinary and g.wrapper == .plain and g.result == .type_call) {
             const ty = named.computedType(decl.decl, g.result.type_call, instance) catch |err| return s.signatureFailure(decl, .result, err);
             if (ty == .type_value and ty.type_value == .vector) {
                 named.vector_result = ty.type_value.vector;
@@ -32454,6 +32560,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (expanded == .terminated) return expanded;
         if (expanded == .emitted) {
             if (runtime_call) expanded.emitted.value = try s.runtimeValue(expanded.emitted.value);
+            if (named.packed_result) |ty| return .{ .inline_packed = ty.local(expanded.emitted.value) };
             expanded.emitted.borrows_local = result_borrow.local;
             expanded.emitted.context_owner = result_borrow.context_owner;
             if (named.result) |ty| {
@@ -32881,6 +32988,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     assert(layout.count == inputs.len);
     if (sig.result == .record and sig.result.record.fields.len == 0) child.return_ptr = try child.stackSpace(sig.result.record.layout);
     child.return_enum = named.result;
+    if (named.packed_result) |*ty| child.return_packed = ty;
     child.emitBody(statements, info.body, sig.result) catch |err| return if (err == error.UnsupportedTest) error.UnsupportedBody else err;
     try child.joinReturns(0);
     if (sig.result == .never) return .terminated;
