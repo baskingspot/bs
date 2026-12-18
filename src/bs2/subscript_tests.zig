@@ -3057,6 +3057,43 @@ test "array pointer coercion borrows exactly the known slice range" {
     try testing.expectError(error.TypeMismatch, s.begin("export fn main() u16 {" ++ body ++ "*[2]u16 = xs; return p[0]; }", "main"));
 }
 
+test "known slice bounds survive array pointer arguments and returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn read(p: *const [2]u8) u8 { return p[0] + p[1]; }
+        \\fn get() *const [2]u8 {
+        \\    const bytes: [:0]const u8 = "xab";
+        \\    const tail: [:0]const u8 = bytes[1..];
+        \\    return tail;
+        \\}
+        \\export fn main() u8 {
+    ;
+    try tests.checkSource(&s, prefix ++ "const xs: []const u8 = get(); return xs[0] + xs[1]; }", "main", 195);
+    try tests.checkSource(&s, prefix ++ "const xs: [:0]const u8 = \"ab\"; return read(xs); }", "main", 195);
+    inline for (.{ "\"a\"", "\"abc\"" }) |literal| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const xs: [:0]const u8 = " ++ literal ++ "; return read(xs); }", "main"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var a = [_]u8{ 1, 2 }; const xs: []u8 = &a; return read(xs); }", "main"));
+}
+
+test "array pointer assignment checks the slice sentinel separately from its length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { const xs: [:7]const u8 = &[_:7]u8{ 8, 9 }; ";
+    const assign = "var p: *const [2:7]u8 = &.{ 1, 2 }; p = xs; return p[1] + p[2]; }";
+    try tests.checkSource(&s, prefix ++ assign, "main", 16);
+    try tests.checkSource(&s, "export fn main() u8 { const a = &[_:7]u8{ 8, 9 }; const xs: [:7]const u8 = a; " ++ assign, "main", 16);
+    try tests.checkSource(&s, "export fn main() u8 { const xs: [:7]const u8 = &.{}; var p: *const [0:7]u8 = &.{}; p = xs; return p[0]; }", "main", 7);
+    const plain = prefix ++ "var p: *const [2]u8 = &.{ 1, 2 }; p = xs; ";
+    try tests.checkSource(&s, plain ++ "return p[1]; }", "main", 9);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(plain ++ "return p[2]; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { var n: u8 = 8; n += 1; const xs: [:7]const u8 = &[_:7]u8{ n, 9 }; " ++ assign, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { const xs: []const u8 = &[_:7]u8{ 8, 9 }; " ++ assign, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { const xs: [:8]const u8 = &[_:8]u8{ 8, 9 }; " ++ assign, "main"));
+    try testing.expectError(error.ArrayLengthMismatch, s.begin("export fn main() u8 { const xs: [:7]const u8 = &[_:7]u8{ 8 }; " ++ assign, "main"));
+}
+
 test "mutable slice stores check the borrowed length, not the backing array" {
     var s = Session.init(gpa);
     defer s.deinit();

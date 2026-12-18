@@ -15337,7 +15337,8 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             .builtin_src, .ptr_cast_no_dest => try s.infer(base, depth + 1, null),
             else => try s.overflowPair(inst, depth),
         },
-        .array_init, .array_init_ref, .struct_init_empty => try s.aggregateInit(inst, depth, null),
+        .array_init, .array_init_ref => try s.arrayLiteral(inst, depth, null, p.tag(ref.toIndex().?) == .ref or p.tag(inst) == .array_init_ref),
+        .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => null,
     };
 }
@@ -18528,6 +18529,12 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
     }
     if (p.tag(i) == .struct_init_empty) return s.emptyAggregate(p.data(i).un_node.operand, declared, depth);
     if (p.tag(i) == .struct_init) return s.structLiteral(try s.readStruct(p, i), declared, null, depth);
+    return s.arrayLiteral(i, depth, declared, p.tag(i) == .array_init_ref);
+}
+
+fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, referenced: bool) anyerror!Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const literal = try p.arrayInit(i);
     if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .positional = literal.operands }, declared, depth);
@@ -18549,7 +18556,7 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
     };
     if (declared == null) if (try s.functionArray(literal)) |functions| return functions;
     const array = try query.array(literal, declared);
-    if (array.elem == .address) return s.immutableArray(array, depth);
+    if (referenced or array.elem == .address) return s.immutableArray(array, depth);
     var value = try s.initArray(array, null, depth);
     if (array.elem == .scalar and (array.elem.scalar == .integer or array.elem.scalar == .boolean) and array.elem.layout().size != 0 and array.elem.layout().size <= 8)
         value.sequence.initializer = i;
@@ -34191,9 +34198,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
 fn arrayPointerValue(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, len: u64, depth: u32) !Local {
     const source = try s.arrayPointerSource(arg, target, depth);
     if (s.knownInt(.typed(usize_type, source.len)) != len) return error.TypeMismatch;
-    // A folded IR length alone doesn't make a runtime slice comptime-known.
-    if (!try source.knownExtent(s)) return error.TypeMismatch;
-    return .{ .sequence = try s.coerceSequence(arg, arrayAddress(source).sequence, target) };
+    return .{ .sequence = try s.coerceSequence(arg, source, target) };
 }
 
 fn arrayPointerSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Sequence {
@@ -34583,7 +34588,11 @@ fn coerceSequence(s: *Sema, arg: Inst.Ref, source: Sequence, target: Program.Res
     const empty = passing.emptyView(seq.array_ptr, s.knownInt(.typed(usize_type, seq.len)), seq.sentinel);
     if (writable and empty) seq.writer = arg;
     try checkSlice(seq.elem, seq.writer != .none, elem, writable);
-    if (passing.isArray() and !source.array_ptr) return error.TypeMismatch;
+    // Each destination checks its exact length. A folded length alone
+    // doesn't let a runtime slice become an array pointer.
+    if (passing.isArray() and !source.array_ptr) {
+        if (passing == .array_value or source.array or !try source.knownExtent(s)) return error.TypeMismatch;
+    }
     seq.elem = elem;
     seq.array_ptr = passing.isArray();
     if (!empty) try checkAlignment(elem, seq.alignment, alignment);

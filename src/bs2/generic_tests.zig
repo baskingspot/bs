@@ -4618,7 +4618,9 @@ test "private array borrows preserve extent and element type on replay" {
     try testing.expectError(error.TypeMismatch, session.compile("fn first(p: *const [3]u8) u8 { return p[0]; }" ++ call, "start"));
     try testing.expectError(error.TypeMismatch, session.compile(head ++ "export fn start() u8 { return pick(u8, 1, \"ab\", 0); }", "start"));
     try testing.expectError(error.TypeMismatch, session.compile(head ++ "export fn start() i8 { return pick(i8, 2, \"ab\", 0); }", "start"));
-    try testing.expectError(error.TypeMismatch, session.compile(head ++ "inline fn f(s: []const u8) u8 { return pick(u8, 2, s, 0); } export fn start() u8 { return f(\"ab\"); }", "start"));
+    const forward = "fn f(s: []const u8) u8 { return pick(u8, 2, s, 0); } export fn start() u8 { return f(\"ab\"); }";
+    try tests.checkSource(&session, head ++ "inline " ++ forward, "start", 'a');
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ forward, "start"));
 }
 
 test "inline and ordinary calls keep mutable slices distinct from aliased const arrays" {
