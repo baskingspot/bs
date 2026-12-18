@@ -503,7 +503,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
             const name = try p.declName(ref);
             const decl = p.decls.get(name) orelse return error.UnsupportedCapture;
             if (decl.kind != .@"const") return error.UnsupportedCapture;
-            if (try s.rootEnum(name, 0)) |ty| return .{ .enum_type = ty };
+            if (try s.rootEnum(name)) |ty| return .{ .enum_type = ty };
             return s.rootLocal(i);
         },
         .extended => {
@@ -1485,49 +1485,81 @@ fn enumType(s: *Sema, i: Inst.Index) !*const Enum {
     const ty = try s.arena.create(Enum);
     ty.* = .{ .tag = tag };
     try ty.fields.ensureTotalCapacity(s.arena, count);
-    var used: std.AutoHashMapUnmanaged(i128, void) = .empty;
-    if (decl.tag != null) try used.ensureTotalCapacity(s.arena, count);
+    // Zig coerces every explicit tag before checking successors and collisions.
+    // Keep successors wide until then, including one past maxInt(u64).
     var next: i128 = 0;
     while (decl.fields.next()) |field| {
         const n = if (field.value_body) |body| try p.integer(try enum_decl.result(&p.zir, body)) else next;
-        const name = p.zir.nullTerminatedString(field.name);
-        const duplicate = decl.tag != null and used.getOrPutAssumeCapacity(n).found_existing;
-        if (!tag.fits(n) or duplicate) {
+        if (field.value_body != null and !tag.fits(n)) {
+            s.report(s.file, decl.fieldSpan(&p.tree, field.idx), .{ .out_of_range = .{ .value = n, .bits = @intCast(tag.bits()), .signed = tag.signedness() == .signed } });
+            return error.OutOfRange;
+        }
+        // AstGen rejects duplicate decoded member names, including quoted ones.
+        ty.fields.putAssumeCapacityNoClobber(p.zir.nullTerminatedString(field.name), n);
+        next = n + 1;
+    }
+    if (decl.tag == null) return ty;
+    var used: std.AutoHashMapUnmanaged(i128, void) = .empty;
+    try used.ensureTotalCapacity(s.arena, count);
+    for (ty.fields.values(), ty.fields.keys(), 0..) |n, name, index| {
+        if (!tag.fits(n)) {
             var buf: [2]Ast.Node.Index = undefined;
-            const member = p.tree.fullContainerDecl(&buf, decl.node).?.ast.members[field.idx];
-            const node = p.tree.fullContainerField(member).?.ast.value_expr.unwrap() orelse member;
-            if (!tag.fits(n)) {
-                s.report(s.file, p.tree.nodeToSpan(node), .{ .out_of_range = .{ .value = n, .bits = @intCast(tag.bits()), .signed = tag.signedness() == .signed } });
-                return error.OutOfRange;
-            }
-            s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = try s.arena.print("enum tag value '{d}' for field '{s}' already taken", .{ n, name }) });
+            const arg = p.tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
+            s.report(s.file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' too large for type '{s}'", .{ n, p.tree.getNodeSource(arg) }) });
+            return error.OutOfRange;
+        }
+        if (used.getOrPutAssumeCapacity(n).found_existing) {
+            s.report(s.file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' for field '{s}' already taken", .{ n, name }) });
             return error.DuplicateEnumTag;
         }
-        ty.fields.putAssumeCapacityNoClobber(name, n);
-        next = n + 1;
     }
     return ty;
 }
 
-fn rootEnum(s: *Sema, name: []const u8, depth: u32) anyerror!?*const Enum {
-    if (depth >= 64) return null;
+fn rootEnum(s: *Sema, name: []const u8) anyerror!?*const Enum {
     const p = &s.file.program;
-    const index = p.decls.getIndex(name) orelse return null;
-    const decl = p.decls.values()[index];
-    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
-    const body = decl.value_body orelse return null;
-    if (body.len != 2 or (p.result(body) catch return null) != body[0].toRef()) return null;
-    const i = body[0];
-    if (try s.findLocal(i.toRef())) |local| return if (local == .enum_type) local.enum_type else null;
-    const ty = switch (p.tag(i)) {
-        .extended => if (p.data(i).extended.opcode == .enum_decl) try s.enumType(i) else return null,
-        .decl_val => try s.rootEnum(try p.declName(i.toRef()), depth + 1) orelse return null,
-        else => return null,
+    // Record at most one entry per declaration. Publish reads and bindings
+    // only if the chain actually ends at an enum.
+    var aliases: std.array_hash_map.Auto(usize, Inst.Ref) = .empty;
+    var current = name;
+    const ty = while (true) {
+        const index = p.decls.getIndex(current) orelse return null;
+        const decl = p.decls.values()[index];
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+        const body = decl.value_body orelse return null;
+        if (body.len != 2 or (p.result(body) catch return null) != body[0].toRef()) return null;
+        const i = body[0];
+        if (try s.findLocal(i.toRef())) |local| {
+            if (local != .enum_type) return null;
+            break local.enum_type;
+        }
+        switch (p.tag(i)) {
+            .extended => {
+                if (p.data(i).extended.opcode != .enum_decl) return null;
+                const ty = try s.enumType(i);
+                try s.bindRootEnum(index, i.toRef(), ty);
+                break ty;
+            },
+            .decl_val => {
+                if ((try aliases.fetchPut(s.arena, index, i.toRef())) != null) {
+                    const init_node = p.tree.fullVarDecl(decl.src_node).?.ast.init_node.unwrap().?;
+                    s.report(s.file, p.tree.nodeToSpan(init_node), .constant_depth);
+                    return error.ExpressionTooDeep;
+                }
+                current = try p.declName(i.toRef());
+            },
+            else => return null,
+        }
     };
-    try p.checkDecl(decl);
-    try s.reads.append(s.arena, .enumSource(p, index));
-    try s.locals.put(s.arena, i.toRef(), .{ .enum_type = ty });
+    for (aliases.keys(), aliases.values()) |index, ref| try s.bindRootEnum(index, ref, ty);
     return ty;
+}
+
+fn bindRootEnum(s: *Sema, index: usize, ref: Inst.Ref, ty: *const Enum) !void {
+    const p = &s.file.program;
+    try p.checkDecl(p.decls.values()[index]);
+    try s.reads.append(s.arena, .enumSource(p, index));
+    try s.locals.put(s.arena, ref, .{ .enum_type = ty });
 }
 
 fn enumTarget(s: *Sema, target: Inst.Ref) !?*const Enum {
@@ -1536,7 +1568,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) !?*const Enum {
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) try s.bindLocal(ref);
     if (try s.findLocal(ref)) |local| return if (local == .enum_type) local.enum_type else null;
     const name = p.declName(ref) catch return null;
-    return s.rootEnum(name, 0);
+    return s.rootEnum(name);
 }
 
 fn fromBackingInt(s: *Sema, i: Inst.Index, depth: u32) !Local {

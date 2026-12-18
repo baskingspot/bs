@@ -161,6 +161,50 @@ test "enum identity, invalid tags and unsupported declarations" {
     try testing.expectError(error.UnsupportedCondition, s.compile("export fn start() u8 { const E = enum { a, b }; return if (E.a < E.b) 1 else 0; }", "start"));
 }
 
+test "enum edits validate explicit tags first and recover through alias cycles" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body = "const Alias = E; export fn start() u8 { return @backingInt(Alias.a); }";
+    const good = "const E = enum(u8){a=42}; " ++ body;
+    const first = try s.compile(good, "start");
+    defer gpa.free(first);
+    try testing.expectError(error.Lowering, s.compile("const E = enum(u8){a,@\"\\x61\"=3}; " ++ body, "start"));
+    try testing.expectEqualStrings("duplicate enum member name 'a'", s.diagnostic.?.reason.lowering);
+    inline for (.{ "a,b=0,c=256", "a=255,b,c=256" }) |fields| {
+        const bad = "const E = enum(u8){" ++ fields ++ "}; " ++ body;
+        try testing.expectError(error.OutOfRange, s.compile(bad, "start"));
+        const span = s.diagnostic.?.span;
+        try testing.expectEqualStrings("256", bad[span.start..span.end]);
+    }
+    const overflow = "const E = enum(u64){a=18446744073709551615,b}; " ++ body;
+    try testing.expectError(error.OutOfRange, s.compile(overflow, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("b", overflow[d.span.start..d.span.end]);
+    try testing.expectEqualStrings("enum tag value '18446744073709551616' too large for type 'u64'", d.reason.lowering);
+    inline for (.{ "const E = E; ", "const E = Alias; " }) |decls| {
+        try testing.expectError(error.ExpressionTooDeep, s.compile(decls ++ body, "start"));
+        try testing.expect(s.diagnostic.?.reason == .constant_depth);
+    }
+    const restored = try s.compile(good, "start");
+    defer gpa.free(restored);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqualSlices(u8, first, restored);
+    const edited = "const E = enum(u8){a=17}; " ++ body;
+    try tests.checkSource(&s, edited, "start", 17);
+}
+
+test "acyclic file enum aliases can exceed the name lookup depth" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    for (0..66) |i| try source.print(gpa, "const E{d} = E{d};\n", .{ i, i + 1 });
+    try source.appendSlice(gpa, "const E66 = enum(u8){a=42}; export fn start() u8 { return @backingInt(E0.a); }");
+    const text = try source.toOwnedSliceSentinel(gpa, 0);
+    defer gpa.free(text);
+    try tests.checkSource(&s, text, "start", 42);
+}
+
 test "enum declaration diagnostics point at the offending field after rollback" {
     var s = Session.init(gpa);
     defer s.deinit();

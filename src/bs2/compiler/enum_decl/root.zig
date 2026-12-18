@@ -12,6 +12,12 @@ pub const Declaration = struct {
     node: frontend.Ast.Node.Index,
     tag: ?Inst.Ref,
     fields: Zir.UnwrappedEnumDecl.FieldIterator,
+
+    pub fn fieldSpan(decl: Declaration, tree: *const frontend.Ast, index: usize) frontend.Ast.Span {
+        var buf: [2]frontend.Ast.Node.Index = undefined;
+        const member = tree.fullContainerDecl(&buf, decl.node).?.ast.members[index];
+        return tree.nodeToSpan(tree.fullContainerField(member).?.ast.value_expr.unwrap() orelse member);
+    }
 };
 
 pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
