@@ -86,6 +86,12 @@ pub const Query = struct {
         if (q.kind == .flag) {
             var scratch: [1][]const u8 = undefined;
             const path = names.read(zir, q.subject, null, &scratch) catch return null;
+            // Zig enables client requests for unstripped Debug on x86_64-linux
+            // except for the ILP32 ABIs, independently of CPU extensions.
+            if (pathIs(path.fields, &.{"valgrind_support"})) return Comparison.boolean(path, switch (abi) {
+                .gnux32, .muslx32, .x32 => false,
+                else => true,
+            });
             if (!pathIs(path.fields, &.{"link_libc"}) and !pathIs(path.fields, &.{"fuzz"})) return null;
             return Comparison.boolean(path, false);
         }

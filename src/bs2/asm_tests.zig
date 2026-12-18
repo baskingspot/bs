@@ -2,8 +2,51 @@ const std = @import("std");
 const testing = std.testing;
 
 const Session = @import("Session.zig");
-const native = @import("tests.zig").native;
+const tests = @import("tests.zig");
 const x86 = @import("x86.zig");
+
+test "Valgrind request follows the builtin binding and rejects an edited template" {
+    const body =
+        \\fn request(default: usize) usize {
+        \\    if (!platform.valgrind_support) return 17;
+        \\    const args = &[_]usize{ 4097, 1, 2, 3, 4, 5 };
+        \\    return switch (@import("builtin").cpu.arch) {
+        \\        .x86_64 => asm volatile (
+        \\            \\ rolq  $3,    %%rdi ; rolq $13, %%rdi
+        \\            \\ rolq  $61,   %%rdi ; rolq $51, %%rdi
+        \\            \\ xchgq %%rbx, %%rbx
+        \\            : [_] "={rdx}" (-> usize),
+        \\            : [_] "{rax}" (args), [_] "{rdx}" (default),
+        \\            : .{ .memory = true }),
+        \\        else => @compileError("wrong arch"),
+        \\    };
+        \\}
+        \\export fn answer() u8 { return @intCast(request(77)); }
+    ;
+    const source = "const platform = @import(\"builtin\");\n" ++ body;
+    const alias = "const platform = b; const b = @import(\"builtin\");\n" ++ body;
+    const shadow = "const platform = struct { pub const valgrind_support = false; };\n" ++ body;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_][:0]const u8{ source, alias, shadow, source }, [_]usize{ 0, 2, 1, 1 }, 0..) |text, reused, revision| {
+        const image = try s.compile(text, "answer");
+        defer testing.allocator.free(image);
+        try testing.expectEqual(reused, s.committed.?.reused);
+        const marker = "\x48\xc1\xc7\x03\x48\xc1\xc7\x0d\x48\xc1\xc7\x3d\x48\xc1\xc7\x33\x48\x87\xdb";
+        try testing.expectEqual(revision != 2, std.mem.find(u8, image, marker) != null);
+        if (revision == 2) {
+            try tests.checkImage(&.{.{ .path = "root.zig", .bytes = text }}, "answer", 17, image);
+        } else if (revision != 0) {
+            try tests.compareFresh(s.gpa, text, "answer", image);
+        } else if (tests.native) try tests.execute(image, .{ .exited = 77 });
+    }
+    for ([_][]const u8{ "$61", "{rax}", "={rdx}", "memory" }, [_][]const u8{ "$62", "{rcx}", "={rsi}", "memorz" }) |token, replacement| {
+        var edited = source.*;
+        const start = std.mem.find(u8, source, token).?;
+        @memcpy(edited[start..][0..token.len], replacement);
+        try testing.expectError(error.UnsupportedAssembly, s.begin(&edited, "answer"));
+    }
+}
 
 test "volatile syscall places independent words by constraint and preserves live inputs" {
     var s = Session.init(testing.allocator);
@@ -25,7 +68,7 @@ test "volatile syscall places independent words by constraint and preserves live
     const f = (try s.next(arena.allocator())).?.input;
     const scratch = try arena.allocator().alloc(u64, f.values.len);
     try testing.expectError(error.UnsupportedExecution, f.execute(&.{ 1, 2, 3, 4, 5, 6, 7 }, &.{}, scratch, 10));
-    if (!native) return;
+    if (!tests.native) return;
     const code = try x86.emit(arena.allocator(), f);
     try testing.expectEqual(0, code.rel32.len);
     // Substitute a register snapshot for the instruction. The first syscall

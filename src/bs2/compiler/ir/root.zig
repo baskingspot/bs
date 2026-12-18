@@ -186,7 +186,7 @@ pub const Op = enum {
     rem_signed,
     mod_signed,
 
-    pub fn supportsSubbyte(op: Op) bool {
+    pub fn supportsPadding(op: Op) bool {
         return switch (op) {
             .add, .sub, .mul, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .mul_sat => true,
             else => false,
@@ -222,7 +222,7 @@ pub const Op = enum {
         return op.evalBits(width, 0, left, right);
     }
 
-    pub fn evalBits(op: Op, width: Width, subbyte: u3, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
+    pub fn evalBits(op: Op, width: Width, bits: u6, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
         // The full product fits in u128. A wrapped difference on underflow
         // exceeds every width's mask and retains the correct low bits.
         const lhs: u128 = left;
@@ -271,7 +271,7 @@ pub const Op = enum {
                 break :blk @as(u128, @bitCast(n));
             },
         };
-        const mask = if (subbyte == 0) width.mask() else lowMask(subbyte);
+        const mask = if (bits == 0) width.mask() else lowMask(bits);
         switch (op) {
             .add, .sub, .mul => if (result > mask) return error.Overflow,
             .add_sat, .sub_sat, .mul_sat => return @intCast(@min(result, mask)),
@@ -304,6 +304,19 @@ pub const max_loop_values = max_join_values;
 
 pub const Reduce = enum { And, Or };
 
+/// A checked 16-byte range or one byte broadcast to all lanes.
+pub const U8x16 = struct {
+    kind: enum { address, splat },
+    ref: Ref,
+
+    fn read(vec: U8x16, scratch: []const u64, mem: *const memory.Memory) !@Vector(16, u8) {
+        return switch (vec.kind) {
+            .address => mem.loadBytes16(scratch[vec.ref]),
+            .splat => @splat(@as(u8, @truncate(scratch[vec.ref]))),
+        };
+    }
+};
+
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
     /// Relative to the declaration. Synthetic values inherit the last row.
@@ -323,15 +336,18 @@ pub const Value = struct {
         /// Volatile Linux syscall: RAX in/out, then RDI, RSI, RDX, R10, R8, R9 in order.
         /// Clobbers RCX, R11 and memory. No symbol binding or relocation.
         syscall: struct { start: Ref, len: u8 },
+        /// Volatile Valgrind client request: RAX points to the request,
+        /// RDX carries the default and result. May read and write memory.
+        client_request: struct { ptr: Ref, default: Ref },
         alloc: struct { size: u32, alignment: u8 },
         data: u32,
         load: struct { ptr: Ref, offset: u32 },
         store: struct { ptr: Ref, offset: u32, value: Ref },
         /// Copy one unaligned vector into a private allocation and return its address.
         snapshot_u8x16: struct { src: Ref, dst: Ref },
-        /// Two nonvolatile, unaligned reads at this point, then lane equality
-        /// and boolean reduction. The producer checks both 16-byte ranges.
-        reduce_eq_u8x16: struct { lhs: Ref, rhs: Ref, op: Reduce },
+        /// Bit i records equality at lane i at this point, independent of later writes.
+        eq_u8x16: struct { lhs: U8x16, rhs: U8x16 },
+        reduce_boolx16: struct { mask: Ref, op: Reduce },
         float_binary: struct { op: FloatOp, lhs: Ref, rhs: Ref },
         float_compare: struct { op: std.math.CompareOperator, lhs: Ref, rhs: Ref },
         float_cast: Ref,
@@ -342,8 +358,8 @@ pub const Value = struct {
         unary: struct { op: Unary, operand: Ref },
         bit_count: BitCount,
         shift: struct { op: Shift, operand: Ref, count: Ref },
-        /// Unsigned arithmetic below a byte uses its logical bit count; zero uses storage width.
-        binary: struct { op: Op, lhs: Ref, rhs: Ref, subbyte: u3 = 0 },
+        /// Padded unsigned arithmetic uses its logical bit count; zero uses storage width.
+        binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0 },
         /// Second result of the immediately preceding wrapping binary in this block.
         overflow: std.lang.Signedness,
         widen: Ref,
@@ -594,6 +610,12 @@ pub const Function = struct {
         }
     }
 
+    fn vectorAddress(f: Function, chain: Chain, index: usize, i: usize, ref: Ref) !void {
+        if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
+        const ptr = f.values[ref].kind;
+        if (ptr == .alloc and ptr.alloc.size < 16) return error.OutOfBounds;
+    }
+
     fn validateValues(f: Function, index: usize, chain: Chain) !void {
         var parameters: u8 = 0;
         var merged: usize = 0;
@@ -618,16 +640,21 @@ pub const Function = struct {
                     if (access.offset > std.math.maxInt(i32)) return error.OutOfRange;
                     if (tag == .store and try f.widthOf(chain, index, i, access.value) != v.width) return error.WidthMismatch;
                 },
-                inline .reduce_eq_u8x16, .snapshot_u8x16 => |r, tag| {
-                    const snapshot = tag == .snapshot_u8x16;
-                    if (v.width != (if (snapshot) Width.qword else Width.byte)) return error.WidthMismatch;
-                    const refs = if (snapshot) [2]Ref{ r.src, r.dst } else [2]Ref{ r.lhs, r.rhs };
-                    for (refs) |ref| {
-                        if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
-                        const ptr = f.values[ref].kind;
-                        if (ptr == .alloc and ptr.alloc.size < 16) return error.OutOfBounds;
-                    }
-                    if (snapshot and f.values[r.dst].kind != .alloc) return error.InvalidRef;
+                .snapshot_u8x16 => |r| {
+                    if (v.width != .qword) return error.WidthMismatch;
+                    try f.vectorAddress(chain, index, i, r.src);
+                    try f.vectorAddress(chain, index, i, r.dst);
+                    if (f.values[r.dst].kind != .alloc) return error.InvalidRef;
+                },
+                .eq_u8x16 => |r| {
+                    if (v.width != .word) return error.WidthMismatch;
+                    for ([_]U8x16{ r.lhs, r.rhs }) |vec| switch (vec.kind) {
+                        .address => try f.vectorAddress(chain, index, i, vec.ref),
+                        .splat => if (try f.widthOf(chain, index, i, vec.ref) != .byte) return error.WidthMismatch,
+                    };
+                },
+                .reduce_boolx16 => |r| {
+                    if (v.width != .byte or try f.widthOf(chain, index, i, r.mask) != .word) return error.WidthMismatch;
                 },
                 .bounds => |b| {
                     const idx = try f.widthOf(chain, index, i, b.index);
@@ -662,6 +689,10 @@ pub const Function = struct {
                         if (call.floats.args.isSet(slot) and width != .dword and width != .qword) return error.WidthMismatch;
                     }
                 },
+                .client_request => |request| {
+                    if (v.width != .qword or try f.widthOf(chain, index, i, request.ptr) != .qword or
+                        try f.widthOf(chain, index, i, request.default) != .qword) return error.WidthMismatch;
+                },
                 .syscall => |args| {
                     if (args.len == 0 or args.len > 7 or args.start > f.arguments.len or args.len > f.arguments.len - args.start) return error.InvalidRef;
                     if (v.width != .qword) return error.WidthMismatch;
@@ -689,7 +720,7 @@ pub const Function = struct {
                     const lhs = try f.widthOf(chain, index, i, b.lhs);
                     const rhs = try f.widthOf(chain, index, i, b.rhs);
                     if (tag != .binary and lhs != .dword and lhs != .qword) return error.WidthMismatch;
-                    if (tag == .binary and b.subbyte != 0 and (lhs != .byte or !b.op.supportsSubbyte())) return error.WidthMismatch;
+                    if (tag == .binary and b.bits != 0 and (Width.forBits(b.bits) != lhs or b.bits >= @backingInt(lhs) or !b.op.supportsPadding())) return error.WidthMismatch;
                     if (lhs != rhs or v.width != (if (tag == .float_compare) .byte else lhs)) return error.WidthMismatch;
                 },
                 .float_cast => |ref| {
@@ -707,7 +738,7 @@ pub const Function = struct {
                 .overflow => {
                     if (v.width != .byte) return error.WidthMismatch;
                     if (i == f.start(index) or f.values[i - 1].kind != .binary) return error.InvalidRef;
-                    if (f.values[i - 1].kind.binary.subbyte != 0) return error.InvalidRef;
+                    if (f.values[i - 1].kind.binary.bits != 0) return error.InvalidRef;
                     switch (f.values[i - 1].kind.binary.op) {
                         .add_wrap, .sub_wrap, .mul_wrap => {},
                         else => return error.InvalidRef,
@@ -829,14 +860,12 @@ pub const Function = struct {
                         try mem.store(dst + 8, 8, @truncate(bits >> 64));
                         break :blk dst;
                     },
-                    .reduce_eq_u8x16 => |r| blk: {
-                        const lhs = try mem.loadBytes16(scratch[r.lhs]);
-                        const rhs = try mem.loadBytes16(scratch[r.rhs]);
-                        break :blk @intFromBool(switch (r.op) {
-                            .And => @reduce(.And, lhs == rhs),
-                            .Or => @reduce(.Or, lhs == rhs),
-                        });
+                    .eq_u8x16 => |r| blk: {
+                        const lhs = try r.lhs.read(scratch, mem);
+                        const rhs = try r.rhs.read(scratch, mem);
+                        break :blk @as(u16, @bitCast(lhs == rhs));
                     },
+                    .reduce_boolx16 => |r| @intFromBool(if (r.op == .And) scratch[r.mask] == 0xffff else scratch[r.mask] != 0),
                     .store => |s| blk: {
                         const address = std.math.add(u64, scratch[s.ptr], s.offset) catch return error.OutOfBounds;
                         try mem.store(address, @backingInt(v.width) / 8, scratch[s.value]);
@@ -844,7 +873,7 @@ pub const Function = struct {
                     },
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
-                    .syscall => return error.UnsupportedExecution,
+                    .syscall, .client_request => return error.UnsupportedExecution,
                     .call => {
                         try budget.chargeBranch();
                         frame.block = index;
@@ -879,7 +908,7 @@ pub const Function = struct {
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
                     .bit_count => |c| c.eval(scratch[c.operand]),
                     .shift => |s| try s.op.eval(v.width, scratch[s.operand], scratch[s.count]),
-                    .binary => |b| try b.op.evalBits(v.width, b.subbyte, scratch[b.lhs], scratch[b.rhs]),
+                    .binary => |b| try b.op.evalBits(v.width, b.bits, scratch[b.lhs], scratch[b.rhs]),
                     .overflow => |sign| blk: {
                         const prev = f.values[i - 1];
                         const b = prev.kind.binary;
@@ -1219,11 +1248,11 @@ test "overflow flags only follow a wrapping operation in the same block" {
     try f.validate();
     values[1].kind.binary.op = .mul_signed;
     try testing.expectError(error.InvalidRef, f.validate());
-    values[1].kind.binary.subbyte = 5;
+    values[1].kind.binary.bits = 5;
     try testing.expectError(error.WidthMismatch, f.validate());
     values[1].kind.binary.op = .mul_wrap;
     try testing.expectError(error.InvalidRef, f.validate());
-    values[1].kind.binary.subbyte = 0;
+    values[1].kind.binary.bits = 0;
     f.blocks = &.{
         branches(2, 0, .eq, 1, 1, 2),
         returns(3, 2),
@@ -1567,19 +1596,20 @@ test "vector snapshots require a readable source and a full local destination" {
     try testing.expectError(error.InvalidRef, f.validate());
 }
 
-test "byte equality requires two dominating addresses and a byte result" {
+test "byte equality requires dominating vector operands and a word result" {
     var values = [_]Value{
         .{ .width = .qword, .kind = .{ .parameter = 0 } },
         .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 1 } } },
         .{ .width = .byte, .kind = .{ .constant = 0 } },
         .{ .width = .qword, .kind = .{ .copy = 0 } },
-        .{ .width = .byte, .kind = .{ .reduce_eq_u8x16 = .{ .lhs = 0, .rhs = 1, .op = .And } } },
+        .{ .width = .word, .kind = .{ .eq_u8x16 = .{ .lhs = .{ .kind = .address, .ref = 0 }, .rhs = .{ .kind = .address, .ref = 1 } } } },
+        .{ .width = .byte, .kind = .{ .reduce_boolx16 = .{ .mask = 4, .op = .And } } },
     };
-    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{ branches(3, 0, .eq, 1, 1, 2), returns(4, 2), returns(5, 4) }, .result = .byte };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{ branches(3, 0, .eq, 1, 1, 2), returns(4, 2), returns(6, 5) }, .result = .byte };
     try f.validate();
     const original = values;
-    const r = &values[4].kind.reduce_eq_u8x16;
-    for ([_]*Ref{ &r.lhs, &r.rhs }) |ref| {
+    const r = &values[4].kind.eq_u8x16;
+    for ([_]*Ref{ &r.lhs.ref, &r.rhs.ref }) |ref| {
         for ([_]Ref{ 3, 4, 99 }) |invalid| {
             ref.* = invalid;
             try testing.expectError(error.InvalidRef, f.validate());
@@ -1588,6 +1618,13 @@ test "byte equality requires two dominating addresses and a byte result" {
         try testing.expectError(error.WidthMismatch, f.validate());
         values = original;
     }
+    r.lhs.kind = .splat;
+    try testing.expectError(error.WidthMismatch, f.validate());
+    r.lhs.ref = 2;
+    try f.validate();
+    values[5].kind.reduce_boolx16.mask = 2;
+    try testing.expectError(error.WidthMismatch, f.validate());
+    values = original;
     values[4].width = .dword;
     try testing.expectError(error.WidthMismatch, f.validate());
     values = original;
@@ -1601,13 +1638,14 @@ test "byte equality reads both full objects even when lane zero decides the resu
             .values = &.{
                 .{ .width = .qword, .kind = .{ .parameter = 0 } },
                 .{ .width = .qword, .kind = .{ .parameter = 1 } },
-                .{ .width = .byte, .kind = .{ .reduce_eq_u8x16 = .{ .lhs = 0, .rhs = 1, .op = op } } },
+                .{ .width = .word, .kind = .{ .eq_u8x16 = .{ .lhs = .{ .kind = .address, .ref = 0 }, .rhs = .{ .kind = .address, .ref = 1 } } } },
+                .{ .width = .byte, .kind = .{ .reduce_boolx16 = .{ .mask = 2, .op = op } } },
             },
             .arguments = &.{},
-            .blocks = &.{returns(3, 2)},
+            .blocks = &.{returns(4, 3)},
             .result = .byte,
         };
-        var scratch: [3]u64 = undefined;
+        var scratch: [4]u64 = undefined;
         var cells: [64]memory.Cell = undefined;
         var mem = memory.Memory.init(&cells);
         const a = try mem.input("0123456789abcdef", 1);

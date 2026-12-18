@@ -127,6 +127,10 @@ const Frame = struct {
                         try f.use(b.index, false);
                         try f.reserve(b.len);
                     },
+                    .client_request => |request| {
+                        try f.use(request.default, false);
+                        try f.reserve(request.ptr);
+                    },
                     inline .call, .syscall => |args, tag| {
                         if (tag == .call) {
                             const floats: u8 = @intCast(args.floats.args.count());
@@ -155,10 +159,11 @@ const Frame = struct {
                             try f.use(b.rhs, false);
                         }
                     },
-                    inline .float_binary, .float_compare, .reduce_eq_u8x16 => |b| {
-                        try f.use(b.lhs, false);
+                    .reduce_boolx16 => |r| try f.use(r.mask, false),
+                    inline .float_binary, .float_compare, .eq_u8x16 => |b, tag| {
+                        try f.use(if (tag == .eq_u8x16) b.lhs.ref else b.lhs, false);
                         f.rax = null; // Loading lhs can overwrite a live rhs.
-                        try f.use(b.rhs, false);
+                        try f.use(if (tag == .eq_u8x16) b.rhs.ref else b.rhs, false);
                     },
                     .copy, .widen, .widen_signed, .narrow_signed, .nonnegative, .float_cast => |ref| try f.use(ref, false),
                     .narrow => |n| try f.use(n.operand, false),
@@ -676,17 +681,29 @@ const Emitter = struct {
             // MOV preserves both borrow and signed overflow.
             if (op == .sub or op == .sub_signed or op == .sub_wrap or op == .sub_sat or op == .sub_sat_signed) try e.put(if (wide) .mov_rax_rcx else .mov_eax_ecx);
         }
-        if (b.subbyte != 0) {
-            const max: u32 = @intCast(ir.lowMask(b.subbyte));
+        if (b.bits != 0) {
             switch (op) {
-                .add_wrap, .sub_wrap, .mul_wrap => return e.put(.{ .and_eax = max }),
-                // Two u7 values sum into AL. MUL leaves the entire product in AX.
+                .add_wrap, .sub_wrap, .mul_wrap => return e.clearPadding(b.bits),
                 .add, .mul, .add_sat, .mul_sat => {
-                    try e.put(if (add) .movzx_eax_al else .movzx_eax_ax);
-                    try e.put(.{ .cmp_eax = max });
+                    const max = ir.lowMask(b.bits);
                     const checked = op == .add or op == .mul;
-                    try e.put(.{ .jbe_rel8 = if (checked) 2 else 5 });
-                    return e.put(if (checked) .ud2 else .{ .mov_eax = max });
+                    const fail: x86.Instruction = if (checked) .ud2 else if (wide) .{ .mov_rax = max } else .{ .mov_eax = @intCast(max) };
+                    const skip: i8 = if (checked) 2 else if (wide) 10 else 5;
+                    // A padded sum fits the carrier. A product can lose its high
+                    // half before comparison, except for byte MUL which leaves AX.
+                    if (!add and width != .byte) {
+                        try e.put(.{ .jnc_rel8 = skip });
+                        try e.put(fail);
+                    }
+                    if (wide) {
+                        try e.put(.{ .mov_rdx = max });
+                        try e.put(.cmp_rax_rdx);
+                    } else {
+                        if (width != .dword) try e.widen(if (add) width else .word);
+                        try e.put(.{ .cmp_eax = @intCast(max) });
+                    }
+                    try e.put(.{ .jbe_rel8 = skip });
+                    return e.put(fail);
                 },
                 // Borrow already means underflow at every unsigned width.
                 .sub, .sub_sat => {},
@@ -800,13 +817,26 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(r.dst);
                     try e.put(.movdqu_m128_rax_xmm0);
                 },
-                .reduce_eq_u8x16 => |r| {
-                    try e.load(r.lhs);
-                    try e.put(.{ .movdqu_xmm_m128_rax = .xmm0 });
-                    try e.load(r.rhs);
-                    try e.put(.{ .movdqu_xmm_m128_rax = .xmm1 });
+                .eq_u8x16 => |r| {
+                    for ([_]ir.U8x16{ r.lhs, r.rhs }, [_]x86.Xmm{ .xmm0, .xmm1 }) |vec, reg| {
+                        try e.load(vec.ref);
+                        switch (vec.kind) {
+                            .address => try e.put(.{ .movdqu_xmm_m128_rax = reg }),
+                            .splat => {
+                                try e.put(.{ .movd_xmm_eax = reg });
+                                // Baseline x86_64 has SSE2, not SSSE3's pshufb.
+                                try e.put(.{ .punpcklbw_self = reg });
+                                try e.put(.{ .pshuflw_zero = reg });
+                                try e.put(.{ .pshufd_zero = reg });
+                            },
+                        }
+                    }
                     try e.put(.pcmpeqb_xmm0_xmm1);
                     try e.put(.pmovmskb_eax_xmm0);
+                },
+                .reduce_boolx16 => |r| {
+                    try e.load(r.mask);
+                    if (input.values[r.mask].kind != .eq_u8x16) try e.put(.movzx_eax_ax);
                     try e.put(if (r.op == .And) .{ .cmp_eax = 0xffff } else .test_eax_eax);
                     try e.put(if (r.op == .And) .sete_al else .setne_al);
                 },
@@ -827,6 +857,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.cmp_rax_rcx);
                     try e.put(.{ .jcc_rel32 = .{ .condition = if (b.inclusive) .below_equal else .below, .displacement = 2 } });
                     try e.put(.ud2);
+                },
+                .client_request => |request| {
+                    try e.load(request.default);
+                    try e.put(.{ .mov_arg_rax = 2 });
+                    try e.load(request.ptr);
+                    for ([_]u8{ 3, 13, 61, 51 }) |n| try e.put(.{ .rol_rdi = n });
+                    try e.put(.xchg_rbx_rbx);
+                    try e.put(.mov_rax_rdx);
                 },
                 .syscall => |args| {
                     const operands = input.arguments[args.start..][0..args.len];
@@ -1099,10 +1137,11 @@ test "native unaligned byte equality reduces every lane mask across a call" {
                 .{ .width = .qword, .kind = .{ .parameter = 0 } },
                 .{ .width = .qword, .kind = .{ .parameter = 1 } },
                 .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
-                .{ .width = .byte, .kind = .{ .reduce_eq_u8x16 = .{ .lhs = 0, .rhs = 2, .op = op } } },
+                .{ .width = .word, .kind = .{ .eq_u8x16 = .{ .lhs = .{ .kind = .address, .ref = 0 }, .rhs = .{ .kind = .address, .ref = 2 } } } },
+                .{ .width = .byte, .kind = .{ .reduce_boolx16 = .{ .mask = 3, .op = op } } },
             },
             .arguments = &.{1},
-            .blocks = &.{.{ .end = 4, .exit = .{ .ret = 3 } }},
+            .blocks = &.{.{ .end = 5, .exit = .{ .ret = 4 } }},
             .result = .byte,
             .result_extension = .unsigned,
         };

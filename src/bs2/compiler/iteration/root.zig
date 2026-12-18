@@ -203,6 +203,12 @@ pub fn simpleIf(tree: Ast, node: Node, loop_body: bool) bool {
     if (branch.payload_token != null) return false;
     var buf: [2]Node = undefined;
     const action = if (tree.blockStatements(&buf, branch.ast.then_expr)) |stmts| blk: {
+        if (loop_body and stmts.len > 1 and tree.nodeTag(stmts[stmts.len - 1]) == .@"return") {
+            for (stmts[0 .. stmts.len - 1]) |stmt| {
+                if (!matches(tree, stmt, .dbg_var_val, true)) return false;
+            }
+            return true;
+        }
         if (stmts.len != 1) return false;
         break :blk stmts[0];
     } else branch.ast.then_expr;

@@ -37,6 +37,151 @@ test "vector loads snapshot before aliasing calls and subsequent writes" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "a runtime byte search keeps one mask across an aliasing call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const V = @Vector(16, u8);
+        \\fn wipe(a: []u8) void { @memset(a, 0); }
+        \\fn search(a: []u8, needle: u8) u8 {
+        \\    const chunk: V = a[1..17].*;
+        \\    const wanted: V = @splat(needle);
+        \\    const matches: @Vector(16, bool) = chunk == wanted;
+        \\    wipe(a);
+        \\    if (!@reduce(.Or, matches)) return 1;
+        \\    if (@reduce(.And, matches)) return 2;
+        \\    const bits: u16 = @bitCast(matches);
+        \\    if (bits != 0x8024) return 3;
+        \\    if (@reduce(.Or, @as(V, @splat(needle)) == @as(V, a[1..17].*))) return 4;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 {
+        \\    var a = [_]u8{ 255, 1, 2, 255, 4, 5, 255, 7, 8, 9, 10, 11, 12, 13, 14, 15, 255 };
+        \\    return search(&a, 255);
+        \\}
+    ;
+    const image = try s.compile(source, "main");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "bounded search returns the first matching lane or scans the remaining bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn find(a: []const u8, needle: u8) usize {
+        \\    const V = @Vector(16, u8);
+        \\    const wanted: V = @splat(needle);
+        \\    var i: usize = 0;
+        \\    while (i + 16 <= a.len) : (i += 16) {
+        \\        const matches = @as(V, a[i..][0..16].*) == wanted;
+        \\        if (@reduce(.Or, matches)) {
+        \\            const bits: u16 = @bitCast(matches);
+        \\            return i + @ctz(bits);
+        \\        }
+        \\    }
+        \\    while (i < a.len) : (i += 1) {
+        \\        if (a[i] == needle) return i;
+        \\    }
+        \\    return a.len;
+        \\}
+        \\export fn main() u8 {
+        \\    const a = "abcdefghijklmnopqrstuuvwxabcdefgxyz";
+        \\    if (find("", 'x') != 0) return 1;
+        \\    if (find(a, 'a') != 0) return 2;
+        \\    if (find(a, 'p') != 15) return 3;
+        \\    if (find(a, 'u') != 20) return 4;
+        \\    if (find(a, 'z') != 34) return 5;
+        \\    if (find("hi", '!') != 2) return 6;
+        \\    return 42;
+        \\}
+    ;
+    const image = try s.compile(source, "main");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "a scoped mask exit reads the updated padded accumulator before the back edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn scan(a: []const u8, needle: u8) u21 {
+        \\    const V = @Vector(16, u8);
+        \\    const wanted: V = @splat(needle);
+        \\    var i: usize = 0;
+        \\    var x: u21 = 0x100001;
+        \\    while (i + 16 <= a.len) : (i += 16) {
+        \\        const matches = @as(V, a[i..][0..16].*) == wanted;
+        \\        x <<= 1;
+        \\        if (@reduce(.Or, matches)) {
+        \\            const bits: u16 = @bitCast(matches);
+        \\            const lane = @ctz(bits);
+        \\            return x + lane;
+        \\        }
+        \\        x += 16;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn main() u8 {
+        \\    const a = "abcdefghijklmnop0123456789abcdef";
+        \\    if (scan(a, 'p') != 17) return 1;
+        \\    if (scan(a, 0) != 52) return 2;
+        \\    return @intCast(scan(a, '6'));
+        \\}
+    , "main", 42);
+}
+
+test "byte search packs lane zero first and shares one comparison for all three uses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn probe(a: []const u8, needle: u8) u32 {
+        \\    const V = @Vector(16, u8);
+        \\    const matches = @as(V, a[0..16].*) == @as(V, @splat(needle));
+        \\    const bits: u16 = @bitCast(matches);
+        \\    var result: u32 = bits;
+        \\    if (@reduce(.Or, matches)) result += 65536;
+        \\    if (@reduce(.And, matches)) result += 131072;
+        \\    return result;
+        \\}
+        \\export fn main() u32 { return probe("abcdefghijklmnop", 0); }
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:probe")) continue;
+        const f = job.input;
+        var comparisons: usize = 0;
+        for (f.values) |v| switch (v.kind) {
+            .eq_u8x16 => comparisons += 1,
+            .load => return error.ScalarizedVector,
+            else => {},
+        };
+        try testing.expectEqual(1, comparisons);
+        const scratch = try arena.allocator().alloc(u64, f.values.len);
+        for (0..256) |n| {
+            const needle: u8 = @intCast(n);
+            for (0..18) |lane| {
+                var bytes: [16]u8 = @splat(if (lane == 17) needle else needle ^ 1);
+                if (lane < 16) bytes[lane] = needle;
+                var cells: [48]memory.Cell = undefined;
+                var mem = memory.Memory.init(&cells);
+                const ptr = try mem.input(&bytes, 1);
+                const expected: u32 = switch (lane) {
+                    16 => 0,
+                    17 => 0x3ffff,
+                    else => 0x10000 | (@as(u32, 1) << @intCast(lane)),
+                };
+                try testing.expectEqual(expected, try f.executeMemory(&.{ ptr, 16, needle }, &.{}, scratch, 16, &mem, &.{}));
+            }
+        }
+        return;
+    }
+    return error.MissingSearch;
+}
+
 test "reductions check each unaligned range before evaluating the next operand" {
     const bytes = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 255 };
     const starts = [_]u64{ 0, 1, 2, 3, 18, 19, std.math.maxInt(u64) };
@@ -56,7 +201,7 @@ test "reductions check each unaligned range before evaluating the next operand" 
         var reductions: usize = 0;
         var snapshots: usize = 0;
         for (f.values) |v| switch (v.kind) {
-            .reduce_eq_u8x16 => reductions += 1,
+            .reduce_boolx16 => reductions += 1,
             .snapshot_u8x16 => snapshots += 1,
             .load => return error.ScalarizedVector,
             else => {},
@@ -108,4 +253,8 @@ test "a vector reduction cannot read adjacent storage or reinterpret other lanes
     const suffix = "; return @intFromBool(@reduce(.Or, v == v)); }";
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@Vector(16, u8) = a[0..15].*" ++ suffix, "main"));
     try testing.expectError(error.UnsupportedVectorValue, s.begin(prefix ++ "@Vector(16, i8) = a[0..16].*" ++ suffix, "main"));
+    const mask = "export fn main() u8 { const v: @Vector(16, u8) = @splat(1); const matches = v == v; ";
+    try testing.expectError(error.InvalidBitCast, s.begin(mask ++ "return @bitCast(matches); }", "main"));
+    try testing.expectError(error.UnsupportedCondition, s.begin(mask ++ "if (matches) return 1; return 0; }", "main"));
+    try testing.expectError(error.UnsupportedVectorValue, s.begin("export fn main() u8 { const v: @Vector(8, u8) = @splat(1)" ++ suffix, "main"));
 }

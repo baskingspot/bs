@@ -282,11 +282,27 @@ const Reader = struct {
             .typeof_log2_int_type, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
             .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
+            .extended => {
+                const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
+                switch (ext.opcode) {
+                    .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers)) return error.UnsupportedExpression,
+                    .@"asm", .asm_expr => {
+                        // Never skip a volatile instruction independent of the arm result.
+                        if (value == i.toRef()) continue;
+                        const cast = r.zir.instructions.get(@backingInt(next));
+                        if (cast.tag != .as_node or value != next.toRef() or
+                            r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedAssembly;
+                    },
+                    else => return error.UnsupportedExpression,
+                }
+            },
             .block_comptime => {
                 // Layout builtins wrap their type operand in a comptime block.
                 const query = r.zir.instructions.get(@backingInt(next));
                 switch (query.tag) {
                     .size_of, .bit_size_of, .align_of => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
+                    .extended => if (query.data.extended.opcode != .@"asm" or
+                        r.zir.extraData(Inst.Asm, query.data.extended.operand).data.clobbers != i.toRef()) return error.UnsupportedExpression,
                     else => return error.UnsupportedExpression,
                 }
             },

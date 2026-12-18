@@ -152,13 +152,108 @@ test "signed byte swaps fold constants and preserve logical signs across private
     if (tests.native) try tests.execute(image, .{ .exited = 0 });
 }
 
-test "padded integers cannot inherit arithmetic or external ABI from their carrier" {
+test "mutable padded accumulators keep their logical width at each store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn accumulate(bytes: []const u8) u21 {
+        \\    var x: u21 = bytes[0] & 7;
+        \\    x <<= 6;
+        \\    x |= bytes[1] & 63;
+        \\    x *= 64;
+        \\    x += bytes[2] & 63;
+        \\    x <<= 6;
+        \\    x |= bytes[3] & 63;
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    var x = accumulate(&.{0xf4, 0x8f, 0xbf, 0xbf});
+        \\    if (x != 0x10ffff) return 1;
+        \\    x >>= 16;
+        \\    if (x != 16) return 2;
+        \\    x -%= 17;
+        \\    if (x != 0x1fffff) return 3;
+        \\    x +%= 43;
+        \\    return @intCast(x);
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.NarrowingReturn, s.begin("fn f(y: u22) u32 { var x: u21 = 1; x += y; return x; } export fn start() u32 { return f(2); }", "start"));
+    try tests.checkSource(&s, "export fn start() u32 { var x: u21 = 0x100000; x += 1; return @as(u20, @intCast(x)); }", "start", error.OutOfRange);
+    const shift = "fn step(x: u21, y: u5) u21 { return x << y; } export fn start() u32 { return step(3, ";
+    try tests.checkSource(&s, shift ++ "20); }", "start", 0x100000);
+    try tests.checkSource(&s, shift ++ "21); }", "start", error.OutOfBounds);
+    try testing.expectError(error.OutOfRange, s.begin("export fn start() u32 { return @as(u21, 1) >> 21; }", "start"));
+}
+
+test "padded arithmetic checks both logical and carrier overflow before widening" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ u9, u21, u33, u63 }) |T| {
+        const max = std.fmt.comptimePrint("{d}", .{std.math.maxInt(T)});
+        const prefix = "export fn start() u64 { var x: " ++ @typeName(T) ++ " = " ++ max ++ "; ";
+        try testing.expectError(error.Overflow, s.begin("export fn start() u64 { return @as(" ++ @typeName(T) ++ ", " ++ max ++ ") + 1; }", "start"));
+        inline for (.{ "x += 1;", "x *= 2;", "x *= x;", "x = 0; x -= 1;" }) |operation| {
+            try tests.checkSource(&s, prefix ++ operation ++ " return x; }", "start", error.Overflow);
+        }
+        // Squaring this value leaves zero in the low half of the product.
+        const half = 1 << (@sizeOf(T) * 4);
+        const square = std.fmt.comptimePrint("x = {d}; x *= x; return x; }}", .{half});
+        const trap = try s.compile(prefix ++ square, "start");
+        defer s.gpa.free(trap);
+        if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+
+        try s.begin(comptime std.fmt.comptimePrint(
+            \\export fn product(a: u64, b: u64) u64 {{
+            \\    var x: {0s} = @truncate(a);
+            \\    const y: {0s} = @truncate(b);
+            \\    x *|= y;
+            \\    if (x == {1s}) return x;
+            \\    x *%= x;
+            \\    x -|= 2;
+            \\    x +|= 42;
+            \\    return x;
+            \\}}
+            \\export fn start() u64 {{ return product(0, 0); }}
+        , .{ @typeName(T), max }), "start");
+        var arena = std.heap.ArenaAllocator.init(s.gpa);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const page = if (tests.native) try mapLeaf(job) else null;
+        defer if (tests.native) std.posix.munmap(page);
+        const limit = std.math.maxInt(T);
+        const inputs = [_]u64{ 0, 1, 2, half - 1, half, limit / 2, limit - 1, limit };
+        for (inputs) |a| for (inputs) |b| {
+            const product = @as(u128, a) * b;
+            const expected: u64 = if (product >= limit) limit else @min(((product * product) & limit) -| 2 + 42, limit);
+            try testing.expectEqual(expected, try replay.execute(&.{ a, b }, &.{}, scratch, 4));
+            if (tests.native) {
+                const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+                try testing.expectEqual(expected, run(a, b));
+            }
+        };
+        s.cancel();
+    }
+}
+
+test "padded integers cannot inherit overflow flags or external ABI from their carrier" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const call = "export fn start() u32 { return f(1); }";
     try tests.checkSource(&s, "fn f(x: u24) u24 { return ~x; }" ++ call, "start", 0xfffffe);
     try tests.checkSource(&s, "fn f(x: i24) i24 { return ~x; } export fn start() i32 { return f(1); }", "start", 0xfffffffe);
-    inline for (.{ "x + 1", "x -% 1", "x *| 2", "x << 1", "@addWithOverflow(x, 1)[0]", "@intFromFloat(@as(f32, @floatFromInt(x)))" }) |expr| {
+    try tests.checkSource(&s, "fn f(x: u24) u24 { return x << 1; }" ++ call, "start", 2);
+    try tests.checkSource(&s, "fn f(x: u24) u24 { return x + 1; }" ++ call, "start", 2);
+    try tests.checkSource(&s, "fn f(x: u24) u24 { return x -% 1; }" ++ call, "start", 0);
+    try tests.checkSource(&s, "fn f(x: u24) u24 { return x *| 2; }" ++ call, "start", 2);
+    inline for (.{ "@addWithOverflow(x, 1)[0]", "@intFromFloat(@as(f32, @floatFromInt(x)))" }) |expr| {
         try testing.expectError(error.UnsupportedExpression, s.begin("fn f(x: u24) u24 { return " ++ expr ++ "; }" ++ call, "start"));
     }
     inline for (.{ "u1", "u23", "u25", "u47", "u63" }) |ty| {
@@ -368,9 +463,8 @@ test "sub-byte locals do not inherit byte ranges or operations" {
     try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { var x: u5 = 32; _ = &x; return x; }", "start"));
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(a: u8) u8 { var x: u3 = a; _ = &x; return x; } export fn start() u8 { return f(1); }", "start"));
     try tests.checkSource(&s, "export fn start() u8 { var x: u3 = 7; _ = &x; return ~x; }", "start", 0);
-    inline for (.{ "x << 1", "@byteSwap(x)" }) |expr| {
-        try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { var x: u3 = 7; _ = &x; return " ++ expr ++ "; }", "start"));
-    }
+    try tests.checkSource(&s, "export fn start() u8 { var x: u3 = 7; _ = &x; return x << 1; }", "start", 6);
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { var x: u3 = 7; _ = &x; return @byteSwap(x); }", "start"));
 }
 
 test "bit reversal moves each input bit within the logical width" {
