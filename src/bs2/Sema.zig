@@ -9993,7 +9993,7 @@ fn unionSwitchAssignment(s: *Sema, inst: Inst.Index) !bool {
         else => return false,
     };
     const ty = local.union_value.ty;
-    var next = switch (p.tag(last)) {
+    const next = switch (p.tag(last)) {
         .validate_ptr_struct_init => blk: {
             if (aggregate.Stores.destination(&p.zir, last) != dest) return false;
             var fields: [1]aggregate.InitField = undefined;
@@ -10006,24 +10006,37 @@ fn unionSwitchAssignment(s: *Sema, inst: Inst.Index) !bool {
         },
         else => return false,
     };
-    if (local.union_value.address) |slot| {
+    try s.replaceUnion(dest, local.union_value, next);
+    return true;
+}
+
+fn replaceUnion(s: *Sema, dest: Inst.Ref, current: UnionValue, value: Local) !void {
+    const tag = s.file.program.tag(dest.toIndex() orelse return error.TypeMismatch);
+    if (tag != .alloc_mut and tag != .resolve_inferred_alloc) return error.TypeMismatch;
+    if (value != .union_value or value.union_value.ty != current.ty) return error.TypeMismatch;
+    // A known active field cannot describe both paths after a runtime branch.
+    if (s.in_loop or s.runtime_depth != 0) return error.UnsupportedBody;
+    var next = try value.union_value.snapshot(s);
+    if (current.address) |slot| {
         if (!slot.writable) return error.TypeMismatch;
         try s.storeUnion(slot, next);
         next.union_value.address = slot;
         s.locals.getPtr(dest).?.* = next;
     } else try s.bindMutableAggregate(dest, next);
-    return true;
 }
 
 fn assignUnion(s: *Sema, slot: UnionSlot, rhs: Inst.Ref) !void {
+    try s.storeUnion(slot, try s.unionRhs(slot.ty, rhs));
+}
+
+fn unionRhs(s: *Sema, ty: *const UnionType, rhs: Inst.Ref) !Local {
     const p = &s.file.program;
     const i = rhs.toIndex() orelse return error.UnsupportedUnionValue;
-    const value = s.locals.get(s.recordSource(rhs)) orelse switch (p.tag(i)) {
+    return s.locals.get(s.recordSource(rhs)) orelse switch (p.tag(i)) {
         .struct_init, .union_init => try s.aggregateInit(i, 0, null),
-        .field_ptr_load, .enum_literal, .load => if (slot.ty.tag_only) try s.infer(rhs, 0, null) else try s.unionFromTag(slot.ty, try s.infer(rhs, 0, null), 0),
+        .field_ptr_load, .enum_literal, .load => if (ty.tag_only) try s.infer(rhs, 0, null) else try s.unionFromTag(ty, try s.infer(rhs, 0, null), 0),
         else => return error.UnsupportedUnionValue,
     };
-    try s.storeUnion(slot, value);
 }
 
 fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
@@ -20546,11 +20559,13 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
         }
         if (s.variables.get(dest)) |variable| if (variable.packed_type != null) return error.UnsupportedBody;
         if (try s.packedVariable(dest)) |target| return target.store(s, inst.toRef(), stores);
-        if (s.locals.get(dest)) |local| if (local == .union_slot) {
-            if (!local.union_slot.writable) return error.TypeMismatch;
+        if (s.locals.get(dest)) |local| if (local == .union_slot or local == .union_value) {
+            const ty = if (local == .union_slot) local.union_slot.ty else local.union_value.ty;
             var fields: [1]aggregate.InitField = undefined;
             const items = try stores.record(&p.zir, inst, &fields);
-            const value = try s.unionInit(local.union_slot.ty, items, stores, 0);
+            const value = try s.unionInit(ty, items, stores, 0);
+            if (local == .union_value) return s.replaceUnion(dest, local.union_value, value);
+            if (!local.union_slot.writable) return error.TypeMismatch;
             return s.storeUnion(local.union_slot, value);
         };
         return s.assignRecordElement(inst, stores);
@@ -21769,6 +21784,9 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         const source = try s.coerceTuple(t.fields, try s.infer(store.rhs, 0, null));
         for (source.tuple.values, 0..) |value, index| try t.write(s, index, value);
         return;
+    };
+    if (s.locals.get(store.lhs)) |dest| if (dest == .union_value) {
+        return s.replaceUnion(store.lhs, dest.union_value, try s.unionRhs(dest.union_value.ty, store.rhs));
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .union_slot) {
         if (!dest.union_slot.writable) return error.TypeMismatch;

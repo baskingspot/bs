@@ -2204,6 +2204,37 @@ test "tagged union constructs and projects only the active payload" {
     try testing.expectError(error.MissingMember, session.compile(prefix ++ "return v.other; }", "start"));
 }
 
+test "whole tagged union assignment replaces both tag and payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const Tag = enum(u1) { signed, unsigned };
+        \\    const U = union(Tag) { signed: i32, unsigned: u32 };
+        \\    var v = U{ .signed = -1 };
+        \\    if (@as(Tag, v) != Tag.signed or v.signed != -1) return 1;
+        \\    v = .{ .unsigned = 37 };
+        \\    if (@as(Tag, v) != Tag.unsigned or v.unsigned != 37) return 2;
+        \\    const old = v;
+        \\    v = U{ .signed = -5 };
+        \\    if (@as(Tag, v) != Tag.signed or v.signed != -5) return 3;
+        \\    v = old;
+        \\    if (@as(Tag, v) != Tag.unsigned or v.unsigned != 37) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, session.compile(
+        \\export fn start() u8 {
+        \\    const Tag = enum { a, b };
+        \\    const U = union(Tag) { a: u8, b: u8 };
+        \\    const V = union(Tag) { a: u8, b: u8 };
+        \\    var v: U = .{ .a = 1 };
+        \\    v = V{ .b = 42 };
+        \\    return v.b;
+        \\}
+    , "start"));
+}
+
 test "union payload aliases follow file edits without forcing unrelated storage" {
     var session = Session.init(gpa);
     defer session.deinit();
