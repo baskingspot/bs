@@ -165,15 +165,20 @@ pub const Namespace = struct {
     file: usize,
     container: Inst.Index,
     name: ?[]const u8,
+
+    pub fn hasDecl(ns: Namespace, files: *const Files, name: []const u8) !bool {
+        const p = &files.by_path.values()[ns.file].program;
+        const decl = if (ns.name) |owner| try p.member(owner, name) else p.decls.get(name);
+        return decl != null and decl.?.is_pub;
+    }
 };
 
 /// A scalar stops at its declaration so Sema checks each alias initializer.
-/// A local alias needs only the namespaces reached along its path.
-/// Its calls resolve the same path separately and record the callee.
+/// An alias returns its final namespace, or null for a function alias.
 pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(switch (kind) {
     .call => Decl,
     .scalar => ScalarDecl,
-    .alias => void,
+    .alias => ?Namespace,
 }) {
     var file = caller;
     var start = target.start;
@@ -197,9 +202,10 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
             };
             const imported = files.by_path.values()[index];
             public = imported != file;
-            if (public) try reached.append(scratch, .{ .file = index, .container = .main_struct_inst, .name = null });
+            const ns: Namespace = .{ .file = index, .container = .main_struct_inst, .name = null };
+            if (public) try reached.append(scratch, ns);
             file = imported;
-            if (kind == .alias and rest == fields.len) return;
+            if (kind == .alias and rest == fields.len) return ns;
             if (rest == fields.len) return error.ExpectedFunction;
             start = .{ .decl = fields[rest] };
             origin.* = origins[rest];
@@ -215,7 +221,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
             if (rest == fields.len) {
                 if (kind == .scalar) return .{ .file = file, .decl = decl };
                 if (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl) {
-                    if (kind == .alias) return;
+                    if (kind == .alias) return null;
                     return file.declaration(index);
                 }
             }
@@ -228,7 +234,9 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                 if (decl.linkage != .normal) return error.ExpectedNamespace;
                 if (rest == fields.len and body.len == 2 and ref == body[0].toRef()) {
                     if (namespace.structIndex(&p.zir, ref)) |i| {
-                        return reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] });
+                        const ns: Namespace = .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] };
+                        try reached.append(scratch, ns);
+                        return ns;
                     }
                 }
                 for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {

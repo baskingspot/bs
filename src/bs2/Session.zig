@@ -320,6 +320,7 @@ const Snapshot = struct {
             for (sema.imports.items, imports) |imp, *read| {
                 read.* = imp.read;
                 read.target = try imp.read.target.clone(a);
+                if (imp.read.name) |name| read.name = try a.dupe(u8, name);
             }
             const scalars = try a.alloc(Sema.ScalarRead, sema.scalars.items.len);
             for (sema.scalars.items, scalars) |scalar, *read| {

@@ -112,7 +112,12 @@ const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: Targ
 const ScalarValue = union(enum) { integer: struct { number: i128, ty: ?Int }, boolean: bool, type_value: Inst.Ref };
 pub const ScalarRead = struct { target: names.Path, value: ScalarValue, order: u32 };
 const Observation = struct { read: ScalarRead, reached: Target };
-pub const ImportRead = struct { target: names.Path, order: u32 };
+pub const ImportRead = struct {
+    target: names.Path,
+    order: u32,
+    name: ?[]const u8,
+    present: bool,
+};
 const ImportObservation = struct { read: ImportRead, reached: Target };
 
 arena: Allocator,
@@ -597,10 +602,12 @@ fn replayNamespaces(s: *Sema, body: []const Inst.Index, depth: u32) !void {
 
 pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRead, imports: []const ImportRead) !bool {
     for (imports) |old| {
-        s.observeImport(old) catch |err| switch (err) {
+        var origin: Files.Origin = .empty;
+        const present = s.observeImport(old.target, old.order, old.name, &origin) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
         };
+        if (present != old.present) return false;
     }
     // Rebind even equal values: another namespace may now supply the
     // constant and contribute its tests. Never publish a partial replay.
@@ -1148,11 +1155,13 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     };
 }
 
-fn observeImport(s: *Sema, read: ImportRead) !void {
+fn observeImport(s: *Sema, target: names.Path, order: u32, name: ?[]const u8, origin: *Files.Origin) !bool {
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    var origin: Files.Origin = .empty;
-    try s.files.bind(.alias, s.arena, s.file, read.target, &reached, &origin);
+    const ns = try s.files.bind(.alias, s.arena, s.file, target, &reached, origin);
+    const present = if (name) |member| try (ns orelse return error.ExpectedNamespace).hasDecl(s.files, member) else false;
+    const read: ImportRead = .{ .target = target, .order = order, .name = name, .present = present };
     try s.imports.append(s.arena, .{ .read = read, .reached = reached.items });
+    return present;
 }
 
 fn bindImport(s: *Sema, ref: Inst.Ref) !bool {
@@ -1164,7 +1173,8 @@ fn bindImport(s: *Sema, ref: Inst.Ref) !bool {
     var fields: [names.max_fields][]const u8 = undefined;
     var target = names.read(&p.zir, ref, null, &fields) catch return false;
     target.fields = try s.arena.dupe([]const u8, target.fields);
-    s.observeImport(.{ .target = target, .order = s.next_order }) catch |err| switch (err) {
+    var origin: Files.Origin = .empty;
+    _ = s.observeImport(target, s.next_order, null, &origin) catch |err| switch (err) {
         error.OutOfMemory, error.MissingFile => return err,
         // A name can also denote data or a scalar. Let ordinary lowering
         // check it and diagnose invalid uses at their defining expressions.
@@ -2783,14 +2793,23 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             const value = try s.merge(lhs.runtime, yes, no, .byte);
             return s.compare(.neq, value, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
-        .has_decl => return .{ .known = p.condition(s.arena, condition, &s.reads) catch |err| switch (err) {
-            error.UnknownNamespace, error.ExpectedNamespace => |failure| {
-                var buf: [2]Ast.Node.Index = undefined;
-                const node = p.data(cmp).pl_node.src_node.toAbsolute(s.baseline);
-                return s.lookupFailure(failure, s.file, p.tree.builtinCallParams(&buf, node).?[0], 0);
-            },
-            else => return err,
-        } },
+        .has_decl => {
+            const args = try p.hasDeclArgs(cmp);
+            var fields: [names.max_fields][]const u8 = undefined;
+            var target = try names.read(&p.zir, args.owner, null, &fields);
+            target.fields = try s.arena.dupe([]const u8, target.fields);
+            var origin: Files.Origin = .empty;
+            const present = s.observeImport(target, s.next_order, args.name, &origin) catch |err| switch (err) {
+                error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.NameTooDeep => |failure| {
+                    var buf: [2]Ast.Node.Index = undefined;
+                    const node = p.data(cmp).pl_node.src_node.toAbsolute(s.baseline);
+                    return s.pathFailure(failure, s.file, p.tree.builtinCallParams(&buf, node).?[0], origin);
+                },
+                else => return err,
+            };
+            s.next_order += 1;
+            return .{ .known = present };
+        },
         .cmp_eq => .eq,
         .cmp_neq => .neq,
         .cmp_lt => .lt,

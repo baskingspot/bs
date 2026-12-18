@@ -5,6 +5,71 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "@hasDecl on a direct import reaches only the selected namespace" {
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\export fn answer() u8 {
+        \\    return if (@hasDecl(@import("api.zig"), "Box"))
+        \\        if (@hasDecl(@import("api.zig").Box, "pick")) 19 else 3
+        \\    else @import("dead.zig").run();
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Box = struct { pub fn pick() void { @compileError(\"unused\"); } };" },
+        .{ .path = "dead.zig", .bytes = "comptime { @compileError(\"unselected\"); }" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compileFiles(&files, "answer");
+    defer s.gpa.free(image);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try fresh.beginFiles(&files, "answer");
+    try tests.checkScalarRevision(&fresh, image, 19, null);
+}
+
+test "@hasDecl rebinds the namespace and reuses only unchanged answers" {
+    const caller =
+        \\const chosen = @import("router.zig").target;
+        \\export fn answer() u8 {
+        \\    const alias = chosen;
+        \\    return if (@hasDecl(alias, "flag")) 42 else 7;
+        \\}
+    ;
+    const a = "pub const target = @import(\"a.zig\");";
+    const b = "pub const target = @import(\"b.zig\");";
+    const present = "pub const flag = @compileError(\"not demanded\");";
+    const hidden = "const flag = 1;";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]struct { router: [:0]const u8, lib: [:0]const u8, answer: ?u8, reused: usize }{
+        .{ .router = a, .lib = "", .answer = 7, .reused = 0 },
+        .{ .router = a, .lib = hidden, .answer = 7, .reused = 1 },
+        .{ .router = a, .lib = present, .answer = 42, .reused = 0 },
+        .{ .router = b, .lib = present, .answer = 42, .reused = 1 },
+        .{ .router = b, .lib = "", .answer = 7, .reused = 0 },
+        .{ .router = "const target = @import(\"a.zig\");", .lib = present, .answer = null, .reused = 0 },
+        .{ .router = b, .lib = "", .answer = 7, .reused = 1 },
+        .{ .router = a, .lib = present, .answer = 42, .reused = 0 },
+    }) |edit| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "router.zig", .bytes = edit.router },
+            .{ .path = if (std.mem.eql(u8, edit.router, b)) "b.zig" else "a.zig", .bytes = edit.lib },
+        };
+        const expected = edit.answer orelse {
+            try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "answer"));
+            continue;
+        };
+        const image = try s.compileFiles(&files, "answer");
+        defer s.gpa.free(image);
+        try testing.expectEqual(edit.reused, s.committed.?.reused);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try fresh.beginFiles(&files, "answer");
+        try tests.checkScalarRevision(&fresh, image, expected, null);
+    }
+}
+
 const root =
     \\const chosen = @import("router.zig").target;
     \\const alias = chosen;

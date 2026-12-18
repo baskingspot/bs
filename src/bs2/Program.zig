@@ -775,7 +775,7 @@ pub fn isBuiltin(p: *const Program, name: []const u8) bool {
 pub const Read = struct {
     owner: []const u8,
     name: []const u8,
-    fact: union(enum) { present: bool, record: *const Record, builtin },
+    fact: union(enum) { record: *const Record, builtin },
 
     pub fn layout(record: *const Record) Read {
         return .{ .owner = record.name, .name = "", .fact = .{ .record = record } };
@@ -783,9 +783,7 @@ pub const Read = struct {
 
     pub fn valid(r: Read, p: *const Program) bool {
         if (r.fact == .builtin) return p.isBuiltin(r.name);
-        if (r.fact == .record) return r.fact.record.same(p.records.get(r.owner) orelse return false);
-        const decl = p.member(r.owner, r.name) catch return false;
-        return r.fact.present == (decl != null and decl.?.is_pub);
+        return r.fact.record.same(p.records.get(r.owner) orelse return false);
     }
 };
 
@@ -903,20 +901,16 @@ pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.R
     };
 }
 
-pub fn condition(p: *const Program, arena: Allocator, ref: Inst.Ref, reads: *std.ArrayList(Read)) !bool {
-    const i = ref.toIndex() orelse return error.UnsupportedCondition;
-    if (p.tag(i) != .has_decl) return error.UnsupportedCondition;
+pub fn hasDeclArgs(p: *const Program, i: Inst.Index) !struct { owner: Inst.Ref, name: []const u8 } {
     const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
     const lhs = bin.lhs.toIndex() orelse return error.ExpectedNamespace;
     const rhs = bin.rhs.toIndex() orelse return error.ExpectedName;
     if (p.tag(lhs) != .block_comptime or p.tag(rhs) != .str) return error.UnsupportedCondition;
     const block = p.zir.extraData(Inst.BlockComptime, p.data(lhs).pl_node.payload_index);
-    const owner = try p.declName(try p.result(p.zir.bodySlice(block.end, block.data.body_len)));
-    const name = p.data(rhs).str.get(p.zir);
-    const decl = try p.member(owner, name);
-    const present = decl != null and decl.?.is_pub;
-    try reads.append(arena, .{ .owner = owner, .name = name, .fact = .{ .present = present } });
-    return present;
+    return .{
+        .owner = try p.result(p.zir.bodySlice(block.end, block.data.body_len)),
+        .name = p.data(rhs).str.get(p.zir),
+    };
 }
 
 pub fn arguments(p: *const Program, start: usize, count: u32, buf: *[ir.max_arguments]Inst.Ref) ![]const Inst.Ref {
