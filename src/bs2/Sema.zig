@@ -27948,6 +27948,8 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (peer.toIndex()) |i| if (isTypeQuery(&s.file.program, i)) {
         if (try s.packedDeclaration(ref)) |fields| return .{ .struct_type = fields };
     };
+    // Packing byte literals into memory would hide the constant lanes from folding.
+    if (s.evaluation.depth != 0) return s.infer(ref, depth, null);
     return s.packedOperand(ref, depth);
 }
 
@@ -28010,6 +28012,16 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         if (!try a.acceptsCallback(b) and !try b.acceptsCallback(a)) return error.TypeMismatch;
         const same = (try s.callbackKey(left.function)).same(try s.callbackKey(right.function));
         return .{ .scalar = .{ .known = same == (op == .eq) } };
+    }
+    if (left == .vector_arg and right == .vector_arg and left.vector_arg.ty.lane == .layout_int) {
+        const a = left.vector_arg;
+        const b = right.vector_arg;
+        if (a.ty.len != b.ty.len or b.ty.lane != .layout_int) return error.TypeMismatch;
+        _ = try a.ty.lane.layout_int.peer(b.ty.lane.layout_int);
+        if (a.ty.len > max_vector_lanes) return error.UnsupportedVectorValue;
+        const lanes = try s.arena.alloc(ir.Ref, a.ty.len);
+        for (lanes, a.lanes, b.lanes) |*lane, x, y| lane.* = try s.edgeValue(.{ .known = x.order(y).compare(op) });
+        return .{ .lanes = lanes };
     }
     if ((left == .indirect_vector or right == .indirect_vector) and left.extendedVector() == null) {
         const a = try s.runtimeVector(left);

@@ -310,6 +310,26 @@ test "integer comparisons produce independent bool arrays in lane order" {
     }
 }
 
+test "comptime wide and byte vector comparisons keep individual bool lanes" {
+    // Wide lanes: < = > <. Byte lanes 0, 2, 5, 7: > = < >.
+    inline for (.{ "<", "<=", "==", "!=", ">=", ">" }, .{ 0x92, 0xd6, 0x44, 0xbb, 0x6d, 0x29 }) |op, expected| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkSource(&s, bool_bits ++ std.fmt.comptimePrint(
+            \\fn Mask(comptime T: type) type {{ return @Vector(@typeInfo(T).vector.len, bool); }}
+            \\inline fn cmp(comptime T: type, a: T, b: T) Mask(T) {{ return a {s} b; }}
+            \\export fn main() u8 {{
+            \\    const mask = comptime cmp(@Vector(4, i193),
+            \\        .{{ -1, 7, 0x100000000000000000000000000000001, -0x100000000000000000000000000000000 }},
+            \\        .{{ 0, 7, 1, -1 }});
+            \\    const bytes = comptime cmp(@Vector(8, u8), .{{ 255, 1, 4, 5, 6, 0, 0, 128 }}, .{{ 0, 2, 4, 3, 9, 1, 0, 127 }});
+            \\    const result = [8]bool{{ mask[0], mask[1], mask[2], mask[3], bytes[0], bytes[2], bytes[5], bytes[7] }};
+            \\    return bits(bool, &result);
+            \\}}
+        , .{op}), "main", expected);
+    }
+}
+
 test "comptime float vector comparisons preserve operand order and unordered lanes" {
     // In lane order: less, equal (signed zeros), greater, unordered.
     inline for (.{ "<", "<=", "==", "!=", ">=", ">" }, .{ 8, 12, 4, 11, 6, 2 }) |op, expected| {
