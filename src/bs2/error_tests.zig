@@ -346,6 +346,40 @@ test "short reads replace the slice descriptor and accumulate only successful ca
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "terminal error while switch runs prong effects and forwards grouped errors by name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(n: *u8, kind: u8) error{A, B, C}!u8 {
+        \\    n.* += 1;
+        \\    if (n.* == 1) return 3;
+        \\    if (kind == 0) return error.A;
+        \\    if (kind == 1) return error.B;
+        \\    return error.C;
+        \\}
+        \\fn run(n: *u8, kind: u8) error{C, D, B}!u8 {
+        \\    errdefer n.* += 1;
+        \\    while (next(n, kind)) |v| {
+        \\        n.* += v;
+        \\    } else |err| switch (err) {
+        \\        error.A => { n.* += 4; return error.D; },
+        \\        error.B, error.C => |e| return e,
+        \\    }
+        \\}
+        \\fn check(kind: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    _ = run(&n, kind) catch |e| return if (e == error.D) n else if (e == error.B) n + 7 else n + 13;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 {
+        \\    if (check(0) != 10) return 1;
+        \\    if (check(1) != 13) return 2;
+        \\    if (check(2) != 19) return 3;
+        \\    return 42;
+        \\}
+    , "main", 42);
+}
+
 test "error while polls once per step and only handles exhaustion" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

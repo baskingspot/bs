@@ -202,7 +202,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = union(enum) { expression, literal_expression, returns, statement, known_statement, loop_statement, inline_loop, catch_return, break_value: Inst.Index };
+pub const Mode = union(enum) { expression, literal_expression, returns, error_statement, statement, known_statement, loop_statement, inline_loop, catch_return, break_value: Inst.Index };
 
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
     const named = @TypeOf(labels) != @TypeOf(null) and @TypeOf(labels).named;
@@ -214,7 +214,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     if (count > max_items) return error.ExpressionTooDeep;
     if (named and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
-    const catching = tag == .switch_block_err_union;
+    const catching = tag == .switch_block_err_union or mode == .error_statement;
     const residual = catching and block.else_case != null and block.else_case.?.capture == .by_val;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
         if (!residual and fallback.capture != .none and !(mode == .literal_expression and fallback.capture == .by_val)) return error.UnsupportedExpression;
@@ -342,11 +342,16 @@ const Reader = struct {
 
     fn statementArm(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
         const operand = try r.result(body, .@"break");
-        // An unbraced loop supplies the break operand. Only ordinary
-        // statement lowering visits and validates that loop in Sema.
+        // Bare control flow supplies the break operand. selectedStatements
+        // lowers the producer and checks that its live paths yield void.
         if (operand != .void_value) {
             const i = operand.toIndex() orelse return error.UnsupportedBody;
-            if (r.mode != .statement or r.zir.instructions.items(.tag)[@backingInt(i)] != .loop) return error.UnsupportedBody;
+            const tags = r.zir.instructions.items(.tag);
+            if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and tags[@backingInt(r.target)] == .switch_block)) return error.UnsupportedBody;
+            switch (tags[@backingInt(i)]) {
+                .block, .switch_block, .loop => {},
+                else => return error.UnsupportedBody,
+            }
         }
         return .init(body, .void_value, index);
     }
@@ -388,8 +393,8 @@ const Reader = struct {
             const last = body[body.len - 1];
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error) return .init(body, last.toRef(), index);
         }
-        const exits = r.mode == .returns or r.mode == .catch_return;
-        const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union;
+        const exits = r.mode == .returns or r.mode == .catch_return or r.mode == .error_statement;
+        const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union or r.mode == .error_statement;
         const value = if (exits) blk: {
             if (body.len == 0) return error.UnsupportedBody;
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));

@@ -26,6 +26,53 @@ test "a captured pointer size guards a labeled break in a type switch" {
     , "main", 25);
 }
 
+test "only live switch arms join assignments and each exit runs its own cleanups" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(p: *u8, n: u8) void { p.* += n; }
+        \\fn f(x: u8, p: *u8) u8 {
+        \\    var y: u8 = 1;
+        \\    defer p.* += 10;
+        \\    switch (x) {
+        \\        0 => { y += 2; },
+        \\        1 => { defer add(p, 3); p.* += 1; return 7; },
+        \\        2 => { defer add(p, 2); y += 4; },
+        \\        3 => return 8,
+        \\        else => { p.* += 5; return 9; },
+        \\    }
+        \\    p.* += y;
+        \\    return y;
+        \\}
+        \\fn run(x: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    const v = f(x, &n);
+        \\    return v + n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 16) return 1;
+        \\    if (run(1) != 21) return 2;
+        \\    if (run(2) != 22) return 3;
+        \\    if (run(3) != 18) return 4;
+        \\    if (run(4) != 24) return 5;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "bare switch prongs lower control flow and require void on live edges" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn f(x: u8) u8 { switch (x) { 0 => {}, else => ";
+    const suffix = ", } return 3; } export fn start() u8 { if (f(0) != 3) return 1; if (f(1) != 9) return 2; return f(2); }";
+    inline for (.{
+        "if (x == 1) return 9",
+        "switch (x) { 1 => return 9, else => {}, }",
+        "for (0..x) |i| { if (i == 0 and x == 1) return 9; }",
+    }) |arm| try tests.checkSource(&s, prefix ++ arm ++ suffix, "start", 3);
+    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "if (x == 1) return 9 else x" ++ suffix, "start"));
+}
+
 test "expanded runtime switch joins fallible writes with each prong's success" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

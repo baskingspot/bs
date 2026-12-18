@@ -3821,16 +3821,16 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     var parts = [2][]const Inst.Index{ p.blockBody(cond.yes[0]), cond.yes[1..] };
     // Fallthrough and explicit continue both leave the inner block. A
     // terminal break leaves the loop instead, bypassing the step.
-    const terminal = stmts.len != 0 and iteration.loopControl(p.tree, stmts[stmts.len - 1]);
-    const ends_break = terminal and p.tree.nodeTag(stmts[stmts.len - 1]) == .@"break";
+    const terminal = iteration.loopExit(p.tree, stmts);
     if (parts[0].len == 0) return error.UnsupportedBody;
     const last = parts[0][parts[0].len - 1];
     const target = try p.exitTarget(last, exit_tag);
+    const ends_break = target == i;
+    if (ends_break != (terminal == .@"break") or (!ends_break and target != cond.yes[0])) return error.UnsupportedBody;
     if (!(ends_break and produces_value) and p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
-    if (target != (if (ends_break) i else cond.yes[0])) return error.UnsupportedBody;
     if (unroll and produces_value) return error.UnsupportedBody;
     const scope: iteration.Scope = if (unroll) .{ .inline_body = baseline } else .{ .runtime_body = baseline };
-    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], scope);
+    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal != null)], scope);
     const step_block = if (cont) |step| p.tree.blockStatements(&buf, step) else null;
     if (step_block != null) {
         // AstGen keeps a runtime scope around the step, but emits its

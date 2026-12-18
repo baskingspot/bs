@@ -133,9 +133,9 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         buf[0] = expr;
         break :blk buf[0..1];
     };
-    const terminal = statements.len != 0 and loopControl(tree, statements[statements.len - 1]);
-    const ends_break = terminal and tree.nodeTag(statements[statements.len - 1]) == .@"break";
-    if (terminal and (body.len == 0 or !z.voidBreak(body[body.len - 1], if (ends_break) loop else steps[1]))) return error.UnsupportedBody;
+    const terminal = loopExit(tree, statements);
+    const ends_break = terminal == .@"break";
+    if (terminal != null and (body.len == 0 or !z.voidBreak(body[body.len - 1], if (ends_break) loop else steps[1]))) return error.UnsupportedBody;
     return .{
         .iterable = refs[0],
         .range_end = if (range) refs[1] else null,
@@ -149,7 +149,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         .fallback = fallback,
         .exhaustion = exhaustion,
         .body = body,
-        .statements = statements[0 .. statements.len - @intFromBool(terminal)],
+        .statements = statements[0 .. statements.len - @intFromBool(terminal != null)],
     };
 }
 
@@ -199,6 +199,13 @@ pub fn callStatement(zir: Zir, inst: Inst.Index) bool {
     };
 }
 
+/// AstGen emits the inner expression without an instruction for grouping.
+pub fn ungroup(tree: Ast, expr: Node) Node {
+    var node = expr;
+    while (tree.nodeTag(node) == .grouped_expression) node = tree.nodeData(node).node_and_token[0];
+    return node;
+}
+
 /// AstGen emits no ensure_result_used for an unlabeled statement block.
 /// Other blocks, such as a value nested in an initializer, consume no slot.
 pub fn scopeStatement(tree: Ast, node: Node, remaining: []const Node) bool {
@@ -227,7 +234,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .ret_node, .ret_err_value, .condbr => {
-                if (scope != .runtime_body or pos + 1 != body.len or n + 1 != statements.len or tree.nodeTag(statements[n]) != .@"return") return error.UnsupportedBody;
+                if (scope != .runtime_body or pos + 1 != body.len or n + 1 != statements.len or tree.nodeTag(ungroup(tree, statements[n])) != .@"return") return error.UnsupportedBody;
                 n += 1;
                 continue;
             },
@@ -251,7 +258,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             else => continue,
         }
         if (n == statements.len) return error.UnsupportedBody;
-        const stmt = statements[n];
+        const stmt = ungroup(tree, statements[n]);
         if (tag == .store_to_inferred_ptr) {
             if (scope == .step or tree.nodeTag(stmt) != .simple_var_decl or pos + 2 >= body.len) return error.UnsupportedBody;
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
@@ -309,7 +316,13 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
     if (n != statements.len) return error.UnsupportedBody;
 }
 
-pub fn loopControl(tree: Ast, node: Node) bool {
+pub fn loopExit(tree: Ast, statements: []const Node) ?Ast.Node.Tag {
+    if (statements.len == 0) return null;
+    const node = ungroup(tree, statements[statements.len - 1]);
+    return if (loopControl(tree, node)) tree.nodeTag(node) else null;
+}
+
+fn loopControl(tree: Ast, node: Node) bool {
     if (tree.nodeTag(node) != .@"break" and tree.nodeTag(node) != .@"continue") return false;
     const label, const operand = tree.nodeData(node).opt_token_and_opt_node;
     return label == .none and (operand == .none or tree.nodeTag(node) == .@"break");
@@ -323,31 +336,31 @@ pub fn assignment(tree: Ast, node: Node) bool {
     };
 }
 
+fn singleAction(tree: Ast, expr: Node) ?Node {
+    const node = ungroup(tree, expr);
+    var buf: [2]Node = undefined;
+    const body = tree.blockStatements(&buf, node) orelse return node;
+    if (body.len != 1 or tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon })) return null;
+    return ungroup(tree, body[0]);
+}
+
 pub fn fallbackTag(tree: Ast, node: Node) ?Ast.Node.Tag {
-    return switch (tree.nodeTag(node)) {
-        .@"orelse", .@"catch" => tree.nodeTag(tree.nodeData(node).node_and_node[1]),
-        else => null,
-    };
+    if (tree.nodeTag(node) != .@"orelse" and tree.nodeTag(node) != .@"catch") return null;
+    const action = singleAction(tree, tree.nodeData(node).node_and_node[1]) orelse return null;
+    return tree.nodeTag(action);
 }
 
 pub fn guardedExit(tree: Ast, node: Node) bool {
     if (tree.nodeTag(node) != .if_simple) return false;
-    const expr = tree.ifSimple(node).ast.then_expr;
-    var buf: [2]Node = undefined;
-    const body = tree.blockStatements(&buf, expr) orelse &.{expr};
-    if (body.len != 1) return false;
-    return tree.nodeTag(body[0]) == .@"break" or tree.nodeTag(body[0]) == .@"continue";
+    const action = singleAction(tree, tree.ifSimple(node).ast.then_expr) orelse return false;
+    return tree.nodeTag(action) == .@"break" or tree.nodeTag(action) == .@"continue";
 }
 
 pub fn simpleIf(tree: Ast, node: Node, loop_body: bool) bool {
     if (tree.nodeTag(node) != .if_simple) return false;
     const branch = tree.ifSimple(node);
     if (branch.payload_token != null) return false;
-    var buf: [2]Node = undefined;
-    const action = if (tree.blockStatements(&buf, branch.ast.then_expr)) |stmts| blk: {
-        if (stmts.len != 1) return false;
-        break :blk stmts[0];
-    } else branch.ast.then_expr;
+    const action = singleAction(tree, branch.ast.then_expr) orelse return false;
     return switch (tree.nodeTag(action)) {
         .@"return", .unreachable_literal => true,
         .@"break", .@"continue" => loop_body and loopControl(tree, action),

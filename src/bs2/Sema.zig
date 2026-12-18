@@ -1133,7 +1133,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
         }
         if (count == statements.len) return error.UnsupportedBody;
         if (discarded != 0 and p.tag(i) != .ensure_result_non_error) return error.UnsupportedBody;
-        const stmt = statements[count];
+        const stmt = ungroup(tree, statements[count]);
         if (p.tag(i) == .store_node and tree.nodeTag(stmt) == .simple_var_decl and try components.collect(s.arena, &p.zir, i)) continue;
         if (p.tag(i) == .store_node and tree.fullFor(stmt) != null) {
             try s.checkCounter(p.storeOperands(i));
@@ -1248,9 +1248,8 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 try s.assign(store, null);
             },
             .call, .field_call, .builtin_call => {
-                const call = ungroup(tree, stmt);
-                if (!error_flow.callSyntax(tree, call)) return error.UnsupportedBody;
-                if (try s.statementCall(i, call)) return true;
+                if (!error_flow.callSyntax(tree, stmt)) return error.UnsupportedBody;
+                if (try s.statementCall(i, stmt)) return true;
             },
             .ensure_result_non_error => {
                 const rhs = s.discardOperand(stmt, i, &discarded) orelse return error.UnsupportedBody;
@@ -2348,12 +2347,7 @@ fn valueBlock(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, re
     return s.locals.get(inst.toRef());
 }
 
-// AstGen emits the inner expression without a ZIR instruction for grouping.
-fn ungroup(tree: Ast, expr: Ast.Node.Index) Ast.Node.Index {
-    var node = expr;
-    while (tree.nodeTag(node) == .grouped_expression) node = tree.nodeData(node).node_and_token[0];
-    return node;
-}
+const ungroup = iteration.ungroup;
 
 // Pair each source statement with its ZIR result. A comptime-true guard
 // terminates the body; a runtime guard leaves the false arm open.
@@ -2552,13 +2546,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         }
         if (count >= statements.len) return unsupported;
         if (discarded != 0 and p.tag(inst) != .ensure_result_non_error) return unsupported;
-        const stmt = statements[count];
+        const stmt = ungroup(p.tree, statements[count]);
         count += 1;
         if (error_flow.isCall(p.tag(inst))) {
-            const call = ungroup(p.tree, stmt);
-            if (!error_flow.callSyntax(p.tree, call)) return unsupported;
-            s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(call))).?;
-            if (try s.statementCall(inst, call)) return true;
+            if (!error_flow.callSyntax(p.tree, stmt)) return unsupported;
+            s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
+            if (try s.statementCall(inst, stmt)) return true;
             continue;
         }
         if (p.tag(inst) == .ensure_result_non_error) {
@@ -2706,16 +2699,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         continue;
                     };
                     const key, const sw = try s.decodeSwitch(block, depth, .returns);
-                    for (sw.cases) |case| if ((case.arm.result == .void_value) != (sw.fallback.result == .void_value)) return unsupported;
-                    if (sw.fallback.result == .void_value) {
-                        if (try s.statementSwitch(block, stmt, key, sw, result, depth)) return true;
-                        continue;
-                    }
-                    // Each explicit return coerces to the function result. Its
-                    // operand need not share a peer type with the other exits.
-                    if (result != .scalar and result != .error_scalar) return unsupported;
-                    try s.returnSwitch(block, key, sw, result, stmt, depth, null);
-                    return true;
+                    if (try s.statementSwitch(block, stmt, key, sw, result, depth)) return true;
+                    continue;
                 };
                 defer s.endSelection(block, sel);
                 const target = try switch_cases.statement(sel.index, p.tree, stmt);
@@ -9478,7 +9463,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             return false;
         }
         try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .runtime_body = s.baseline });
-        ends_return = e.statements.len != 0 and p.tree.nodeTag(e.statements[e.statements.len - 1]) == .@"return";
+        ends_return = e.statements.len != 0 and p.tree.nodeTag(ungroup(p.tree, e.statements[e.statements.len - 1])) == .@"return";
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
@@ -9489,7 +9474,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (p.tag(block) == .block_inline or s.folded_return != null) {
             const loop = p.tree.fullWhile(stmt).?.ast;
             const body = p.tree.blockStatements(&buf, loop.then_expr) orelse &.{loop.then_expr};
-            const terminal = body.len != 0 and iteration.loopControl(p.tree, body[body.len - 1]);
+            const terminal = iteration.loopExit(p.tree, body) != null;
             return s.unrollLoop(updates, result, body[0 .. body.len - @intFromBool(terminal)], loop.cont_expr.unwrap(), null);
         }
     }
@@ -9726,7 +9711,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const debug_binding = pos + 1 < parts[0].len and p.tag(parts[0][pos + 1]) == .dbg_var_ptr;
                 // Validation paired the private index with the following for.
                 // A user's comptime usize can have the same zero initializer.
-                const node = statements[count];
+                const node = ungroup(p.tree, statements[count]);
                 if (p.tree.fullFor(node) != null) continue;
                 const declaration = p.tree.nodeTag(node) == .simple_var_decl;
                 if (declaration and !debug_binding and p.tree.fullFor(p.tree.simpleVarDecl(node).ast.init_node.unwrap().?) != null) continue;
@@ -9792,7 +9777,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     continue;
                 }
                 const guard = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-                const node = statements[count - 1];
+                const node = ungroup(p.tree, statements[count - 1]);
                 if (p.tag(guard) == .switch_block) {
                     const key, const sw = try s.decodeSwitch(guard, 0, .loop_statement);
                     if (try s.statementSwitch(guard, node, key, sw, result, 0)) {
@@ -10152,7 +10137,7 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
     // A final switch can distribute the implicit return across its prongs.
     // Elsewhere strip it: tests can have one even after an explicit return.
     const implicit = all.len >= 2 and p.tag(all[all.len - 1]) == .ret_implicit and p.tag(all[all.len - 2]) == .restore_err_ret_index_unconditional;
-    const tail_switch = statements.len != 0 and p.tree.fullSwitch(statements[statements.len - 1]) != null;
+    const tail_switch = statements.len != 0 and p.tree.fullSwitch(ungroup(p.tree, statements[statements.len - 1])) != null;
     const body = if (implicit and !tail_switch) all[0 .. all.len - 2] else all;
     if (!try s.lowerStatements(statements, body, result, 0)) {
         if (!implicit or (result != .plain_void and result != .error_void)) return error.UnsupportedTest;
@@ -10375,10 +10360,11 @@ fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, node: Ast.Node.
     return false;
 }
 
-fn selectedStatements(s: *Sema, block: Inst.Index, target: Ast.Node.Index, body: []const Inst.Index, result: ?Program.Result, depth: u32) !bool {
+fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body: []const Inst.Index, result: ?Program.Result, depth: u32) !bool {
     const p = &s.file.program;
     if (body.len == 0) return error.UnsupportedBody;
     const last = body[body.len - 1];
+    const target = ungroup(p.tree, syntax);
     // An unbraced expression supplies the break operand rather than
     // carrying AstGen's statement flag or an ensure_result_used.
     const nested = p.tree.fullIf(target) != null or p.tree.nodeTag(target) == .@"catch";
@@ -10401,7 +10387,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, target: Ast.Node.Index, body:
                 const node = try switch_cases.statement(sel.index, p.tree, target);
                 return s.selectedStatements(expr, node, sel.body, ty, depth + 1);
             }
-            const key, const sw = try s.decodeSwitch(expr, depth + 1, if (s.loop_continue != null) .loop_statement else .statement);
+            const key, const sw = try s.decodeSwitch(expr, depth + 1, if (s.loop_continue != null) .loop_statement else .returns);
             return s.statementSwitch(expr, target, key, sw, ty, depth + 1);
         }
         if (is_loop) {
@@ -10418,9 +10404,10 @@ fn selectedStatements(s: *Sema, block: Inst.Index, target: Ast.Node.Index, body:
     }
     var buf: [2]Ast.Node.Index = undefined;
     const inner = p.tree.blockStatements(&buf, target) orelse &.{target};
-    const exits = inner.len != 0 and p.tree.nodeTag(inner[inner.len - 1]) == .@"break" and s.loop_continue != null and
+    const terminal = iteration.loopExit(p.tree, inner);
+    const exits = terminal == .@"break" and s.loop_continue != null and
         p.tag(last) == .@"break" and try p.breakTarget(last) == s.loop_continue.?.exit;
-    if (exits or (inner.len != 0 and p.tree.nodeTag(inner[inner.len - 1]) == .@"continue")) {
+    if (exits or terminal == .@"continue") {
         const loop = s.loop_continue orelse return error.UnsupportedBody;
         if (!exits and try p.voidTarget(last) != loop.target) return error.UnsupportedBody;
         const ty = result orelse return error.UnsupportedBody;
@@ -10457,7 +10444,7 @@ fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
         s.error_defers = null;
     };
     const p = &s.file.program;
-    const tail = if (statements.len > 0) statements[statements.len - 1] else null;
+    const tail = if (statements.len > 0) ungroup(p.tree, statements[statements.len - 1]) else null;
     const explicit = if (tail) |node| switch (p.tree.nodeTag(node)) {
         .@"return", .unreachable_literal => true,
         .@"break" => s.value_block != null,
@@ -10761,7 +10748,7 @@ fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Progra
         }
         // Explicit returns carry their own cleanups. A value breaking to
         // the catch inherits the enclosing return's success/error paths.
-        if (p.tag(block) == .switch_block_err_union and p.tag(last) != .@"break") {
+        if ((p.tag(block) == .switch_block_err_union or arm.forwarded_error != null) and p.tag(last) != .@"break") {
             s.exit_defers = cleanups.firstRun(p.zir, arm.body);
             s.error_defers = null;
             if (p.tag(last) == .condbr) {
@@ -15118,7 +15105,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
     const zir = s.file.program.zir;
     if (operand == .captured_error) {
         const labels: SwitchLabels = .{ .sema = s, .ty = .{ .errors = operand.captured_error.names }, .owner = i };
-        return .{ .typed(byte, operand.captured_error.ref), try labels.decode(depth, mode) };
+        return .{ .typed(byte, operand.captured_error.ref), try labels.decode(depth, if (mode == .statement or mode == .returns) .error_statement else mode) };
     }
     const key = switch (operand) {
         .integer => |n| n,
@@ -15143,6 +15130,16 @@ fn armEnd(p: *const Program, block: Inst.Index, arm: switch_cases.Arm) !enum { l
 }
 
 fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_key: Operand, sw: switch_cases.Switch, result: Program.Result, depth: u32) anyerror!bool {
+    // Explicit returns coerce to the function result independently. Only
+    // arms breaking to this switch can contribute to an assignment join.
+    if (sw.fallback.result != .void_value) {
+        for (sw.cases) |case| {
+            if (case.arm.result == .void_value) break;
+        } else {
+            try s.returnSwitch(block, operand_key, sw, result, stmt, depth, null);
+            return true;
+        }
+    }
     if (try s.selectedCase(operand_key, sw)) |arm| {
         const node = try switch_cases.statement(arm.index, s.file.program.tree, stmt);
         return s.selectedStatements(block, node, arm.body, result, depth);

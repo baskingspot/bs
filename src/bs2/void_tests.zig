@@ -104,6 +104,28 @@ test "grouped calls and tuple discards run once in statement order" {
     , "start", 123);
 }
 
+test "grouping control flow preserves the loop target and the live switch edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(n: u8) u8 {
+        \\    var total: u8 = 1;
+        \\    ((for (0..n) |i| {
+        \\        (if (i == 1) (continue));
+        \\        if (i == 4) { (break); }
+        \\        (for (0..2) |_| { total += 3; });
+        \\    }));
+        \\    (switch (n) { 0 => (return 42), else => (if (n == 1) return 7), });
+        \\    ((return total));
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 42) return 1;
+        \\    if (run(1) != 7) return 2;
+        \\    return run(6);
+        \\}
+    , "start", 19);
+}
+
 test "void calls preserve effects across early returns and signature replay" {
     var s = Session.init(gpa);
     defer s.deinit();
