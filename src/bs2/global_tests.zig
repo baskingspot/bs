@@ -3,6 +3,33 @@ const testing = @import("std").testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic address space uses ordinary storage and calls across declaration edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 { return add(&count, step); }
+        \\fn add(n: *u8, by: u8) addrspace(.generic) u8 { n.* += by; return n.*; }
+        \\const step: u8 addrspace(.generic) = 7;
+        \\var count: u8
+    ;
+    try tests.checkSource(&s, source ++ " = 3;", "start", 10);
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(source ++ " addrspace(.gs) = 3;", "start"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(source ++ " addrspace(.generic) linksection(\".custom\") = 3;", "start"));
+    try tests.checkSource(&s, source ++ " addrspace(.generic) = 12;", "start", 19);
+    try testing.expect(s.committed.?.reused > 0);
+}
+
+test "nested functions check the whole address space before runtime and comptime calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const S = struct { fn get() addrspace(";
+    const suffix = ") u8 { return 9; } }; return S.get() + comptime S.get(); }";
+    try tests.checkSource(&s, prefix ++ ".generic" ++ suffix, "start", 18);
+    inline for (.{ ".fs", ".unknown", "blk: { break :blk .generic; }" }) |space| {
+        try testing.expectError(error.UnsupportedDeclaration, s.begin(prefix ++ space ++ suffix, "start"));
+    }
+}
+
 test "a global array length follows edits to the recursive comptime callee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

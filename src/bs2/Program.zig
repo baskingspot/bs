@@ -203,7 +203,17 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
 /// Unsupported declarations still occupy their names. Check visibility before
 /// demanding one, and never interpret extern data as a function prototype.
 pub fn checkDecl(p: *const Program, decl: Decl) !void {
-    if (decl.lib_name != .empty or decl.align_body != null or decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
+    if (decl.lib_name != .empty or decl.align_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
+    if (decl.addrspace_body) |body| {
+        // On x86_64 .generic is the default for both code and data. Require
+        // AstGen's entire literal body so no comptime work is skipped.
+        if (body.len != 3 or p.tag(body[0]) != .extended or p.tag(body[1]) != .decl_literal or
+            try p.result(body) != body[1].toRef()) return error.UnsupportedDeclaration;
+        const ty = p.data(body[0]).extended;
+        const field = p.zir.extraData(Inst.Field, p.data(body[1]).pl_node.payload_index).data;
+        if (ty.opcode != .std_lang_value or ty.small != @backingInt(Inst.StdLangValue.address_space) or
+            field.lhs != body[0].toRef() or !std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "generic")) return error.UnsupportedDeclaration;
+    }
     if (decl.linkage == .@"extern" and p.tree.tokenTag(p.tree.nodeMainToken(decl.src_node)) != .keyword_fn) return error.UnsupportedDeclaration;
     if (decl.linkage == .@"export" and decl.kind == .@"var") return error.UnsupportedDeclaration;
 }
@@ -1254,8 +1264,8 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
 }
 
 pub fn global(p: *const Program, decl: Decl) !Global {
-    if (decl.is_pub or decl.is_threadlocal or decl.linkage != .normal or decl.align_body != null or
-        decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
+    try p.checkDecl(decl);
+    if (decl.is_pub or decl.is_threadlocal or decl.linkage != .normal) return error.UnsupportedDeclaration;
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const operand = try p.result(body);
     const ty = if (decl.type_body) |annotation| blk: {
