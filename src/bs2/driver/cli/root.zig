@@ -246,12 +246,16 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
             if (!std.mem.eql(u8, args[i], "baseline")) return error.UnsupportedOption;
-        } else if (std.mem.eql(u8, arg, "-O") or std.mem.eql(u8, arg, "-Odebug")) {
-            if (debug) return error.DuplicateOption;
-            if (arg.len == 2) {
+        } else if (std.mem.cutPrefix(u8, arg, "-O")) |mode| {
+            if (mode.len == 0) {
                 i += 1;
-                if (i == args.len or !std.mem.eql(u8, args[i], "Debug")) return error.ExpectedDebug;
+                if (i == args.len) return error.ExpectedDebug;
             }
+            const value = if (mode.len == 0) args[i] else mode;
+            if (!std.mem.eql(u8, value, "debug") and !std.mem.eql(u8, value, "Debug")) {
+                return if (mode.len == 0) error.ExpectedDebug else error.UnsupportedOption;
+            }
+            if (debug) return error.DuplicateOption;
             debug = true;
         } else if (std.mem.eql(u8, arg, "--listen=-")) {
             if (run) return error.UnsupportedOption;
@@ -687,6 +691,11 @@ test "test keeps filters in argument order on either side of the root" {
     try testing.expectEqualStrings("a.zig", result.root);
     try testing.expectEqualStrings("x86_64-linux", result.target);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "a b", "a b", "-prefix" }), result.filters);
+
+    const joined = try parse(a, &.{ "test", "-ODebug", "a.zig", "--test-filter", "-Odebug" });
+    const split = try parse(a, &.{ "test", "-O", "debug", "a.zig", "--test-filter", "-Odebug" });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"-Odebug"}), joined.@"test".filters);
+    try testing.expectEqualDeep(joined, split);
 }
 
 test "test shares build validation but has its own options" {
