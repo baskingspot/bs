@@ -45,7 +45,7 @@ pub const Selection = struct {
 
     pub fn expression(sel: Selection, zir: Zir, target: Inst.Index) !Inst.Ref {
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0 };
-        return (try reader.arm(sel.body, sel.index)).result;
+        return (try reader.arm(sel.body, sel.index, false)).result;
     }
 };
 
@@ -226,7 +226,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != i)
                 break :blk .init(fallback.body, exit.toRef(), .@"else");
         };
-        break :blk try reader.arm(fallback.body, .@"else");
+        break :blk try reader.arm(fallback.body, .@"else", false);
     } else if (named) null else return error.UnsupportedExpression;
     // Only forwarded groups need one exit per name. A residual capture
     // additionally needs space for every unmentioned member of a closed set.
@@ -243,7 +243,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         if (info.capture != .none and !capture and !(mode == .literal_expression and info.capture == .by_val)) return error.UnsupportedExpression;
         if (info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
         const raw = reader.take(info.body_len);
-        const arm = if (capture) try reader.forward(raw, c.index, block) else try reader.arm(raw, c.index);
+        const arm = if (capture) try reader.forward(raw, c.index, block) else try reader.arm(raw, c.index, false);
         const items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
@@ -335,7 +335,7 @@ const Reader = struct {
     }
 
     fn forward(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, block: Zir.UnwrappedSwitchBlock) !Arm {
-        const a = try r.arm(body, index);
+        const a = try r.arm(body, index, true);
         if (a.result != (block.payload_capture_placeholder.unwrap() orelse r.target).toRef()) return error.UnsupportedExpression;
         return a;
     }
@@ -351,7 +351,7 @@ const Reader = struct {
         return .init(body, .void_value, index);
     }
 
-    fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
+    fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, forwarding: bool) !Arm {
         // Only the selected body determines whether execution continues.
         // Sema lowers it in full after every label has been checked.
         if (r.mode == .known_statement) return .init(raw, .void_value, index);
@@ -389,10 +389,9 @@ const Reader = struct {
         const value = if (exits) blk: {
             if (body.len == 0) return error.UnsupportedBody;
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
-            // Run stores and loops before a terminal return. A bare return
-            // in a catch prong has no error payload to forward either.
-            const bare_return = end.tag == .ret_node and end.data.un_node.operand == .void_value;
-            if (bare_return or (!catching and (end.tag == .ret_node or end.tag == .ret_err_value or end.tag == .@"unreachable")))
+            // Only forwarding needs the return operand for error remapping.
+            // Other exits must visit every statement before the return.
+            if (!forwarding and (end.tag == .ret_node or end.tag == .ret_err_value or end.tag == .@"unreachable" or (catching and end.tag == .condbr)))
                 return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
             if (end.tag == .@"break" and r.mode == .catch_return) break :blk try r.result(body, .@"break");
             if (end.tag == .condbr and catching) {

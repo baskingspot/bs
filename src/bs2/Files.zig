@@ -26,6 +26,7 @@ pub const root = "root.zig";
 by_path: std.array_hash_map.String(*File),
 abi: std.Target.Abi,
 cpu: *const std.Target.Cpu.Model,
+is_test: bool,
 observed: usize,
 owners: std.StringHashMapUnmanaged(usize),
 parsed: usize,
@@ -38,13 +39,14 @@ missing: ?Need,
 pub const Need = struct { path: []const u8, kind: enum { source, bytes } };
 
 pub fn sameTarget(files: *const Files, other: *const Files) bool {
-    return files.abi == other.abi and files.cpu == other.cpu;
+    return files.abi == other.abi and files.cpu == other.cpu and files.is_test == other.is_test;
 }
 
 pub const empty: Files = .{
     .by_path = .empty,
     .abi = .default(.x86_64, .linux),
     .cpu = &std.Target.x86.cpu.x86_64,
+    .is_test = false,
     .observed = 0,
     .owners = .empty,
     .parsed = 0,
@@ -297,7 +299,7 @@ pub const Namespace = struct {
 pub fn platformComparison(files: *const Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
     var query = backend.query(&p.zir, i) orelse return null;
     query.subject = p.unalias(query.subject, aliases) catch return null;
-    const comparison = query.bind(&p.zir, files.abi) orelse return null;
+    const comparison = query.bind(&p.zir, files.abi, files.is_test) orelse return null;
     if (!p.builtinNamespace(comparison.namespace)) return null;
     return comparison;
 }

@@ -248,7 +248,7 @@ pub fn invariantBody(p: *const Program, body: []const Inst.Index) ![]const Inst.
     const yes = if (ref == .bool_true or ref == .bool_false) ref == .bool_true else blk: {
         var query = backend.query(&p.zir, ref.toIndex() orelse return error.UnsupportedExpression) orelse return error.UnsupportedExpression;
         query.subject = try p.unalias(query.subject, null);
-        const cmp = query.bind(&p.zir, null) orelse return error.UnsupportedExpression;
+        const cmp = query.bind(&p.zir, null, null) orelse return error.UnsupportedExpression;
         if (!p.builtinNamespace(cmp.namespace)) return error.UnsupportedExpression;
         break :blk (try cmp.resolve(.builtin)).?;
     };
@@ -3714,7 +3714,7 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     }
     // The continue expression appears before the body in source order,
     // but its instructions follow the body block on the true edge.
-    const parts = [2][]const Inst.Index{ p.blockBody(cond.yes[0]), cond.yes[1..] };
+    var parts = [2][]const Inst.Index{ p.blockBody(cond.yes[0]), cond.yes[1..] };
     // Fallthrough and explicit continue both leave the inner block. A
     // terminal break leaves the loop instead, bypassing the step.
     const terminal = stmts.len != 0 and iteration.loopControl(p.tree, stmts[stmts.len - 1]);
@@ -3727,7 +3727,19 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     if (unroll and produces_value) return error.UnsupportedBody;
     const scope: iteration.Scope = if (unroll) .{ .inline_body = baseline } else .{ .runtime_body = baseline };
     try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], scope);
-    try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, .step);
+    const step_block = if (cont) |step| p.tree.blockStatements(&buf, step) else null;
+    if (step_block != null) {
+        // AstGen keeps a runtime scope around the step, but emits its
+        // statements directly in a comptime scope.
+        for (parts[1]) |inst| {
+            if (p.tag(inst) != .block or p.data(inst).pl_node.src_node.toAbsolute(baseline) != cont.?) continue;
+            const inner = p.blockBody(inst);
+            if (inner.len == 0 or try p.voidTarget(inner[inner.len - 1]) != inst) return error.UnsupportedBody;
+            parts[1] = inner;
+            break;
+        }
+    }
+    try iteration.validateStatements(p.tree, p.zir, parts[1], step_block orelse if (cont) |step| &.{step} else &.{}, .step);
     return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback, .exhaustion = exhaustion, .poll = poll };
 }
 

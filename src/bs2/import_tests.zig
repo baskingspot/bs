@@ -698,6 +698,25 @@ test "backend guards read the builtin namespace through aliases, never its spell
     try testing.expectEqualSlices(u8, initial, restored);
 }
 
+test "builtin.is_test follows the request even for a shared helper in unchanged source" {
+    const source =
+        \\const platform = @import("builtin");
+        \\fn mode() u8 { return if (platform.is_test) 1 else 0; }
+        \\export fn answer() u8 { return mode(); }
+        \\test "selected" { if (mode() != 1) return error.Bad; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkSource(&s, source, "answer", 0);
+    _ = try s.requestTests("root.zig", &.{"selected"});
+    try testing.expectEqual(null, try s.supply(source));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (helpers.native) try helpers.executeOutput(image, .{ .exited = 0 }, "\x00");
+    try helpers.checkSource(&s, source, "answer", 0);
+}
+
 test "platform guards follow a redirected import even when a user namespace has the same field" {
     var s = Session.init(gpa);
     defer s.deinit();

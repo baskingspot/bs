@@ -641,6 +641,7 @@ pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelect
     errdefer s.cancel();
     const d = &s.state.discovering;
     d.snapshot.startup = .with_args;
+    d.snapshot.files.is_test = true;
     d.selection = selection;
     if (selection == .filters) {
         const arena = d.snapshot.pending.allocator();

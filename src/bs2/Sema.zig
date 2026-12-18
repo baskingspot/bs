@@ -9600,7 +9600,9 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
         }
         if (scope.ends_break) return false;
         if (step) |node| {
-            if (try s.statementsBeforeReturn(&.{node}, updates.parts[1], result, 1, null)) return error.UnsupportedBody;
+            var buf: [2]Ast.Node.Index = undefined;
+            const steps = s.file.program.tree.blockStatements(&buf, node) orelse &.{node};
+            if (try s.statementsBeforeReturn(steps, updates.parts[1], result, 1, null)) return error.UnsupportedBody;
         }
         try s.chargeRepeat(updates.block);
     }
@@ -10323,7 +10325,10 @@ fn conditionalReturnArm(s: *Sema, block: Inst.Index, body: []const Inst.Index, r
     if (tree.nodeTag(node) != .@"return" and (tree.blockStatements(&buf, node) == null or
         tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon })))
         return s.returnArm(body, result, node, depth);
+    return s.terminalStatements(block, node, body, result, depth);
+}
 
+fn terminalStatements(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !void {
     // Explicit exits carry their own cleanup lists. A final if can terminate
     // both paths even when AstGen appends a synthetic break to the arm.
     const outer = s.exit_defers;
@@ -10368,8 +10373,7 @@ fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Progra
     const p = &s.file.program;
     if (arm.terminal_statements) {
         const target = try switch_cases.statement(arm.index, p.tree, node);
-        if (try s.statementArm(block, target, arm.body, result, depth, null) != null) return error.UnsupportedBody;
-        return;
+        return s.terminalStatements(block, target, arm.body, result, depth);
     }
     const ret = tail orelse {
         const last = arm.body[arm.body.len - 1];

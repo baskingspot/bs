@@ -3505,6 +3505,35 @@ test "inner terminal transfers can supply the outer loop's only update" {
     , "answer"));
 }
 
+test "while steps run in order on fallthrough and continue but not break" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn score(n: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    var sum: u8 = 0;
+        \\    while (i < n) : ({
+        \\        i += 1;
+        \\        sum += i;
+        \\    }) {
+        \\        if (i == 1) continue;
+        \\        if (i == 3) break;
+        \\        sum += 10;
+        \\    }
+        \\    return sum + i;
+        \\}
+        \\export fn answer() u8 { return score(4); }
+    , "answer");
+    const replay = try s.state.building.units.get("score").?.state.ready.prepareReplay();
+    var scratch: [64]u64 = undefined;
+    for ([_]u64{ 0, 12, 15, 29, 29 }, 0..) |expected, n| {
+        try testing.expectEqual(expected, try replay.execute(&.{n}, &.{}, &scratch, 64));
+    }
+}
+
 test "while control transfers the current locals and runs only the selected calls" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
