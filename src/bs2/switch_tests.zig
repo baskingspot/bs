@@ -1523,6 +1523,59 @@ test "inline else captures sparse enum tags and the signed gaps at runtime" {
     try testing.expectError(error.ComptimeError, s.compile(&bad, "answer"));
 }
 
+test "switch folds named and computed items and checks both range endpoints" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const yes = true;
+        \\fn pick(x: usize) u8 {
+        \\    const offset = 2;
+        \\    return switch (x) {
+        \\        @sizeOf(struct {}) => 1,
+        \\        @intCast(base + offset)...2 * 4 => 2,
+        \\        else => 3,
+        \\    };
+        \\}
+        \\fn score(b: bool) u8 { return switch (b) { yes => 10, false => 20 }; }
+        \\export fn start() u8 {
+        \\    return score(pick(0) == 1) + pick(4) + pick(5) * 2 + pick(8) * 4 + pick(9) * 8;
+        \\}
+    ;
+    try tests.checkSource(&s, "const base = 3;" ++ source, "start", 49);
+    try tests.checkSource(&s, "const base = 4;" ++ source, "start", 51);
+    const prefix = "const f = 4.0; fn pick(x: u8) u8 { return switch (x) { ";
+    const suffix = " => 1, else => 0 }; } export fn start() u8 { return pick(4); }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@intCast(f)" ++ suffix, "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "x + 1" ++ suffix, "start"));
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "1...255 + 1" ++ suffix, "start"));
+}
+
+test "unnamed enum items match their bits without covering missing named tags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const E = enum(u8) { a = 3, b = 7, _, const alias: @This() = .a; };
+        \\fn pick(x: E) u8 { return switch (x) {
+    ;
+    const tail =
+        \\}; }
+        \\export fn start() u8 {
+        \\    return pick(.a) + pick(.b) * 2 + pick(@fromBackingInt(5)) * 4 + pick(@fromBackingInt(6)) * 8;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\    .alias => 1,
+        \\    inline else => |tag| @backingInt(tag) - 5,
+        \\    @as(E, @fromBackingInt(@intCast(5))) => 3,
+        \\    _ => 4,
+    ++ tail, "start", 49);
+    try tests.checkSource(&s, head ++ ".a => 1, .b => 2, @fromBackingInt(@intCast(5)) => 3, _ => 4" ++ tail, "start", 49);
+    try testing.expectError(error.MissingSwitchCase, s.begin(head ++ ".a => 1, @fromBackingInt(5) => 3, _ => 4" ++ tail, "start"));
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ ".a => 1, @fromBackingInt(3) => 2, else => 4" ++ tail, "start"));
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ ".a => 1, .alias => 2, else => 4" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const F = enum(u8) { a = 3, _ };" ++ head ++ "F.a => 1, else => 4" ++ tail, "start"));
+}
+
 test "switch checks every label before selecting a constant arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

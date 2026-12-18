@@ -202,7 +202,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
                 var reader: Reader = .{ .zir = zir, .target = labels.owner, .offset = offset };
                 const body = reader.take(item.unwrap().body_len);
                 offset = reader.offset;
-                break :blk try labels.fieldIndex(try reader.qualifiedRef(body));
+                break :blk try labels.fieldIndex(try reader.itemRef(body, .enumeration));
             };
             if (seen.isSet(index)) return error.UnsupportedExpression;
             seen.set(index);
@@ -329,7 +329,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     const catching = tag == .switch_block_err_union or mode == .error_statement;
     const closed_tags: ?[]const i130 = if (named and !catching) labels.closedTags() else null;
     const specialize = (scalar or closed_tags != null) and mode != .dispatch;
-    const inline_else = specialize and block.else_case != null and block.else_case.?.is_inline;
+    const inline_else = (specialize or (open_tags != null and mode != .dispatch)) and block.else_case != null and block.else_case.?.is_inline;
     const recovery = tag == .switch_block_err_union and mode == .catch_return;
     const residual = if (block.else_case) |fallback| catching and fallback.capture == .by_val and
         !(recovery and zir.instructions.items(.tag)[@backingInt(fallback.body[fallback.body.len - 1])] == .@"break") else false;
@@ -348,11 +348,10 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         };
         break :blk try reader.arm(fallback.body, .@"else", false);
     } else null;
-    // Only forwarded groups need one exit per name. A residual capture
-    // additionally needs space for every unmentioned member of a closed set.
-    const capacity = if (open_tags) |tags| @max(count, tags.len) else if (named and residual) @max(count, labels.count() orelse return error.UnsupportedExpression) else count;
+    // An explicit unnamed tag occupies a slot without covering a named tag.
+    const capacity = if (open_tags) |tags| @min(max_items, count + tags.len) else if (named and residual) @max(count, labels.count() orelse return error.UnsupportedExpression) else count;
     if (capacity > max_items) return error.ExpressionTooDeep;
-    const storage = try arena.alloc(Case, if (catching) capacity else block.prong_infos.len);
+    const storage = try arena.alloc(Case, if (catching or (open_tags != null and inline_else)) capacity else block.prong_infos.len);
     const ranges = try arena.alloc(Range, capacity);
     var n_cases: usize = 0;
     var used: usize = 0;
@@ -392,7 +391,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                 .enum_literal => |name| try labels.member(zir.nullTerminatedString(name)),
                 .body_len => |len| blk: {
                     const body = reader.take(len);
-                    break :blk try labels.qualified(try reader.qualifiedRef(body));
+                    break :blk try labels.qualified(try reader.itemRef(body, if (catching) .name else .enumeration));
                 },
                 .under => {
                     if (has_under or under != null) return error.DuplicateSwitchValue;
@@ -403,11 +402,11 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             } else if (record) blk: {
                 break :blk try labels.packedLabel(try reader.packedRef(item));
             } else if (boolean) blk: {
-                if (item.bodyLen() != 1) return error.UnsupportedExpression;
-                break :blk switch (try reader.result(reader.take(1), .break_inline)) {
+                const ref = try reader.itemRef(reader.take(item.bodyLen() orelse return error.UnsupportedExpression), .name);
+                break :blk switch (ref) {
                     .bool_true => @as(i128, 1),
                     .bool_false => @as(i128, 0),
-                    else => return error.TypeMismatch,
+                    else => try labels.qualified(ref),
                 };
             } else try reader.integer(item, labels);
             items[n - @intFromBool(has_under) - omitted] = .{ .first = value, .last = value };
@@ -459,21 +458,37 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     // `_` also owns any names grouped with it. They count for duplicate
     // checking but need no comparison. Only unlisted names go to `else`.
     if (open_tags) |tags| {
-        if (other) |fallback| {
-            const start = used;
-            for (tags) |value| {
-                for (ranges[0..start]) |item| {
-                    if (item.first == value) break;
-                } else {
-                    ranges[used] = .{ .first = @intCast(value), .last = @intCast(value) };
-                    used += 1;
+        const start = used;
+        for (tags) |value| {
+            for (ranges[0..start]) |item| {
+                if (item.first == value) break;
+            } else {
+                const fallback = other orelse return error.MissingSwitchCase;
+                if (used == capacity) return error.ExpressionTooDeep;
+                const n = std.math.cast(i128, value) orelse return error.UnsupportedExpression;
+                ranges[used] = .{ .first = n, .last = n };
+                if (inline_else) {
+                    storage[n_cases] = .{ .ranges = ranges[used..][0..1], .arm = fallback };
+                    storage[n_cases].arm.capture_item = &ranges[used];
+                    n_cases += 1;
                 }
+                used += 1;
             }
+        }
+        if (other) |fallback| {
             if (used == start) return error.UnreachableElse;
-            storage[n_cases] = .{ .ranges = ranges[start..used], .arm = fallback };
-            n_cases += 1;
-        } else if (used != tags.len) return error.MissingSwitchCase;
-        return .{ .operand = block.main_operand, .cases = storage[0..n_cases], .fallback = under.?, .ranges = ranges[0..used] };
+            if (!inline_else) {
+                storage[n_cases] = .{ .ranges = ranges[start..used], .arm = fallback };
+                n_cases += 1;
+            }
+        }
+        return .{
+            .operand = block.main_operand,
+            .cases = storage[0..n_cases],
+            .fallback = under.?,
+            .ranges = ranges[0..used],
+            .capture = if (captured and mode != .dispatch) .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = false } else null,
+        };
     }
     if (named) {
         if (used == labels.count()) {
@@ -673,7 +688,7 @@ const Reader = struct {
             .int, .int_type => return,
             else => {},
         };
-        _ = try nested.qualifiedRef(body);
+        _ = try nested.itemRef(body, .name);
     }
 
     fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, forwarding: bool) !Arm {
@@ -863,10 +878,17 @@ const Reader = struct {
         return .init(body, value, index);
     }
 
-    fn qualifiedRef(r: Reader, body: []const Inst.Index) !Inst.Ref {
+    fn itemRef(r: Reader, body: []const Inst.Index, kind: enum { name, integer, enumeration }) !Inst.Ref {
         const ref = try r.result(body, .break_inline);
         for (body[0 .. body.len - 1]) |inst| switch (r.zir.instructions.items(.tag)[@backingInt(inst)]) {
             .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
+            .int, .negate, .add, .sub, .mul, .as_node, .block_comptime, .size_of, .align_of, .bit_size_of, .int_type => if (kind == .name) return error.UnsupportedExpression,
+            .from_backing_int_arg_ty, .from_backing_int => if (kind != .enumeration) return error.UnsupportedExpression,
+            .int_cast => {
+                const cast = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(inst)].pl_node.payload_index).data;
+                if (kind == .name or (cast.lhs == r.target.toRef() and (kind != .integer or inst.toRef() != ref))) return error.UnsupportedExpression;
+            },
+            .extended => if (kind == .name or r.zir.instructions.items(.data)[@backingInt(inst)].extended.opcode != .struct_decl) return error.UnsupportedExpression,
             // A computed namespace such as std.meta.Tag(U).member. The
             // field lookup must consume the call, including its arguments.
             .call => {
@@ -893,7 +915,7 @@ const Reader = struct {
                     if (b.data.reason != .type) return error.UnsupportedExpression;
                     var nested = r.*;
                     nested.target = i;
-                    _ = try nested.qualifiedRef(r.zir.bodySlice(b.end, b.data.body_len));
+                    _ = try nested.itemRef(r.zir.bodySlice(b.end, b.data.body_len), .name);
                 },
                 .block => {
                     // A void field can be spelled `{}`. Never skip statements.
@@ -929,16 +951,15 @@ const Reader = struct {
             else => if (@TypeOf(labels) != @TypeOf(null) and ref.toIndex() != null) labels.qualified(ref) else error.UnsupportedExpression,
         };
         const first = r.zir.instructions.get(@backingInt(body[0]));
-        if (first.tag != .int) {
-            if (@TypeOf(labels) == @TypeOf(null)) return error.UnsupportedExpression;
-            return labels.qualified(try r.qualifiedRef(body));
+        if (first.tag == .int) {
+            if (body.len == 2 and ref == body[0].toRef()) return first.data.int;
+            if (body.len == 3 and ref == body[1].toRef()) {
+                const neg = r.zir.instructions.get(@backingInt(body[1]));
+                if (neg.tag == .negate and neg.data.un_node.operand == body[0].toRef()) return -@as(i128, first.data.int);
+            }
         }
-        const n: i128 = first.data.int;
-        if (body.len == 2 and ref == body[0].toRef()) return n;
-        if (body.len != 3 or ref != body[1].toRef()) return error.UnsupportedExpression;
-        const neg = r.zir.instructions.get(@backingInt(body[1]));
-        if (neg.tag != .negate or neg.data.un_node.operand != body[0].toRef()) return error.UnsupportedExpression;
-        return -n;
+        if (@TypeOf(labels) == @TypeOf(null)) return error.UnsupportedExpression;
+        return labels.qualified(try r.itemRef(body, .integer));
     }
 };
 

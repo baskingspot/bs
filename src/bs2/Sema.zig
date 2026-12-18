@@ -33739,23 +33739,29 @@ const ScalarLabels = struct {
     pub fn qualified(labels: ScalarLabels, ref: Inst.Ref) anyerror!i128 {
         const s = labels.sema;
         const p = &s.file.program;
-        if (s.locals.get(ref)) |local| {
-            if (local != .integer) return error.TypeMismatch;
-            return std.math.cast(i128, s.knownInt(local.integer) orelse return error.RuntimeArgument) orelse error.UnsupportedExpression;
+        const start = s.values.items.len;
+        if (labels.boolean) {
+            const value = try s.infer(ref, 0, null);
+            if (value != .boolean) return error.TypeMismatch;
+            const n = s.knownInt(.typed(byte, value.boolean)) orelse return error.RuntimeArgument;
+            try s.discardComptimeArgument(start);
+            return @intCast(n);
         }
-        switch (p.tag(ref.toIndex() orelse return error.UnsupportedExpression)) {
-            .decl_val, .field_ptr_load => {},
-            else => return error.UnsupportedExpression,
-        }
-        var fields: [names.max_fields][]const u8 = undefined;
-        var target = try names.read(&p.zir, ref, null, &fields);
-        target.fields = try s.arena.dupe([]const u8, target.fields);
-        const order = s.next_order;
-        s.next_order += 1;
-        const observation = try s.observe(target, order);
-        if (observation.read.value != .integer) return error.TypeMismatch;
-        try s.scalars.append(s.arena, observation);
-        return std.math.cast(i128, observation.read.value.integer.number) orelse error.UnsupportedExpression;
+        // AstGen uses the switch itself as the result type of @intCast.
+        // Check its input here; validate checks the destination range.
+        const n = blk: {
+            if (ref.toIndex()) |i| if (p.tag(i) == .int_cast) {
+                const cast = p.storeOperands(i);
+                if (cast.lhs == labels.owner.toRef()) {
+                    const input = try s.comptimeInteger(try s.infer(cast.rhs, 0, null));
+                    try s.discardComptimeArgument(start);
+                    break :blk input;
+                }
+            };
+            break :blk try s.integerNumber(ref, 0);
+        };
+        if (n == .spill) return error.OutOfRange;
+        return std.math.cast(i128, n.small) orelse error.OutOfRange;
     }
 };
 
@@ -33800,7 +33806,7 @@ const SwitchLabels = struct {
 
     pub fn member(labels: SwitchLabels, name: []const u8) !i128 {
         if (labels.ty != .enumeration) return error.TypeMismatch;
-        return @intCast(labels.ty.enumeration.fields.get(name) orelse {
+        return @intCast(try labels.sema.tagMember(labels.sema.file, labels.ty.enumeration, name) orelse {
             try labels.sema.enumDiagnostic(labels.owner, "enum has no member named '{s}'", .{name});
             return error.MissingMember;
         });
@@ -33808,8 +33814,12 @@ const SwitchLabels = struct {
 
     fn enumTag(labels: SwitchLabels, ref: Inst.Ref) anyerror!Literal {
         const s = labels.sema;
-        const value = try s.enumValue(labels.owner, labels.ty.enumeration, try s.infer(ref, 0, null));
-        return s.knownEnumTag(value) orelse error.RuntimeArgument;
+        const start = s.values.items.len;
+        const ty = labels.ty.enumeration;
+        const value = try s.enumValue(labels.owner, ty, try s.enumArgument(labels.owner, ref, 0, ty));
+        const tag = s.knownEnumTag(value) orelse return error.RuntimeArgument;
+        try s.discardComptimeArgument(start);
+        return tag;
     }
 
     pub fn fieldIndex(labels: SwitchLabels, ref: Inst.Ref) !usize {
@@ -33833,7 +33843,7 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
     return switch_cases.decodeCases(s.arena, s.file.program.zir, i, 63 - depth, labels, mode) catch |err| {
         switch (err) {
             error.DuplicateSwitchValue => try s.enumDiagnostic(i, "duplicate switch value", .{}),
-            error.MissingSwitchCase => if (!@TypeOf(labels).named or labels.count() != null)
+            error.MissingSwitchCase => if (!@TypeOf(labels).named or labels.count() != null or s.file.program.zir.getSwitchBlock(i).has_under)
                 try s.enumDiagnostic(i, "switch must handle all possibilities", .{})
             else switch (labels.ty) {
                 .enumeration => try s.enumDiagnostic(i, "switch on non-exhaustive enum must include 'else' or '_' prong or both", .{}),
