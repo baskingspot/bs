@@ -24,6 +24,30 @@ pub const Option = union(enum) {
     define: []const u8,
 };
 
+pub const Source = struct {
+    path: []const u8,
+    flags: []const []const u8,
+};
+
+/// Keep the target, Debug mode, inputs, output and depfile under driver control.
+pub fn validateFlags(flags: []const []const u8) !void {
+    var i: usize = 0;
+    while (i < flags.len) : (i += 1) {
+        const arg = flags[i];
+        if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArgument;
+        if (std.mem.startsWith(u8, arg, "-std=") or
+            (std.mem.startsWith(u8, arg, "-W") and std.mem.findScalar(u8, arg, ',') == null)) continue;
+        if (arg.len >= 2 and arg[0] == '-' and std.mem.findScalar(u8, "IDU", arg[1]) != null) {
+            if (arg.len > 2) continue;
+        } else if (!std.mem.eql(u8, arg, "-isystem") and !std.mem.eql(u8, arg, "-idirafter") and !std.mem.eql(u8, arg, "-include")) {
+            return error.UnsupportedOption;
+        }
+        i += 1;
+        if (i == flags.len) return error.MissingArgument;
+        try validate(flags[i]);
+    }
+}
+
 pub const Request = struct {
     zig: []const u8,
     triple: []const u8,
@@ -32,11 +56,12 @@ pub const Request = struct {
     object: []const u8,
     depfile: []const u8,
     options: []const Option,
+    extra_flags: []const []const u8,
 };
 
 /// Returns a view into caller storage borrowing the request's strings, not
 /// its options array. Keep both storage and strings intact through spawn.
-/// Reserve max_fixed_args slots plus two per option. Use an explicit unversioned triple.
+/// Reserve max_fixed_args slots plus two per option and one per extra flag.
 /// Failure leaves storage unchanged. Prefix ambiguous paths with `./`.
 pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, InvalidArgument, NoSpaceLeft }![]const []const u8 {
     _ = target.resolve(request.triple, null) catch return error.UnsupportedTarget;
@@ -51,7 +76,7 @@ pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, I
     const prefix = [_][]const u8{ request.zig, if (cpp) "c++" else "cc", "-target", request.triple, "-O0", "-g", "-fno-omit-frame-pointer", "-fPIC", "-fsanitize-trap=undefined" };
     const suffix = [_][]const u8{ "-MD", "-MV", "-MF", request.depfile, "-x", if (cpp) "c++" else "c", "-c", request.source, "-o", request.object };
     const flags: []const []const u8 = if (cpp) &cpp_flags else &.{};
-    const fixed = prefix.len + flags.len + suffix.len;
+    const fixed = prefix.len + flags.len + suffix.len + request.extra_flags.len;
     if (storage.len < fixed or request.options.len > (storage.len - fixed) / 2) return error.NoSpaceLeft;
 
     @memcpy(storage[0..prefix.len], &prefix);
@@ -64,6 +89,8 @@ pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, I
         };
         i += 2;
     }
+    @memcpy(storage[i..][0..request.extra_flags.len], request.extra_flags);
+    i += request.extra_flags.len;
     @memcpy(storage[i..][0..suffix.len], &suffix);
     return storage[0 .. i + suffix.len];
 }
@@ -90,13 +117,14 @@ test "Debug argv preserves option order, duplicates and argument boundaries" {
         .object = "out/a.o",
         .depfile = "deps/a.d",
         .options = &.{ .{ .include = "first dir" }, .{ .define = "N=1 + 2" }, .{ .include = "second" }, .{ .define = "N=1 + 2" } },
+        .extra_flags = &.{ "-UN", "-D", "N=3 + 4" },
     };
     const expected = [_][]const u8{
-        "my tools/zig",   "c++",                       "-target",        "aarch64-linux-gnu", "-O0",       "-g",          "-fno-omit-frame-pointer",
-        "-fPIC",          "-fsanitize-trap=undefined", "-ffreestanding", "-fno-exceptions",   "-fno-rtti", "-nostdinc++", "-I",
-        "first dir",      "-D",                        "N=1 + 2",        "-I",                "second",    "-D",          "N=1 + 2",
-        "-MD",            "-MV",                       "-MF",            "deps/a.d",          "-x",        "c++",         "-c",
-        "src/a file.cpp", "-o",                        "out/a.o",
+        "my tools/zig", "c++",                       "-target",        "aarch64-linux-gnu", "-O0",       "-g",          "-fno-omit-frame-pointer",
+        "-fPIC",        "-fsanitize-trap=undefined", "-ffreestanding", "-fno-exceptions",   "-fno-rtti", "-nostdinc++", "-I",
+        "first dir",    "-D",                        "N=1 + 2",        "-I",                "second",    "-D",          "N=1 + 2",
+        "-UN",          "-D",                        "N=3 + 4",        "-MD",               "-MV",       "-MF",         "deps/a.d",
+        "-x",           "c++",                       "-c",             "src/a file.cpp",    "-o",        "out/a.o",
     };
     var storage: [expected.len][]const u8 = undefined;
     @memset(&storage, "unused");
@@ -109,7 +137,7 @@ test "Debug argv preserves option order, duplicates and argument boundaries" {
 
 test "C uses an explicit platform and no implicit options" {
     var storage: [32][]const u8 = undefined;
-    var request: Request = .{ .zig = "zig", .triple = "native", .language = .c, .source = "x.c", .object = "x.o", .depfile = "x.d", .options = &.{} };
+    var request: Request = .{ .zig = "zig", .triple = "native", .language = .c, .source = "x.c", .object = "x.o", .depfile = "x.d", .options = &.{}, .extra_flags = &.{} };
     for ([_][]const u8{ "native", "x86_64-macos", "aarch64-windows" }) |name| {
         request.triple = name;
         try testing.expectError(error.UnsupportedTarget, plan(&storage, request));

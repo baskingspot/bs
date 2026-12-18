@@ -31,6 +31,8 @@ pub const usage =
     \\Executable options: -fentry=<export>, -target <triple> (default native), -O Debug
     \\Additional inputs for build-exe, run and test: [file.c | file.cpp | file.o | lib.a]...
     \\For C and C++ sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
+    \\  -cflags [flags] -- replaces flags for following sources; -cflags -- clears them.
+    \\  Supported: -I, -D, -U, -isystem, -idirafter, -include, -std=, -W warnings.
     \\Freestanding C++ only: use extern "C" interfaces. No libc, C++ runtime, exceptions or RTTI.
     \\Static x86_64-linux Debug: export fn main or pub fn main() void, u8, !void or !u8.
     \\Errors from main exit with status 1 without std logging or a stack trace.
@@ -115,7 +117,7 @@ pub const Build = struct {
     root: []const u8,
     graph: Graph,
     zig_lib_dir: ?[]const u8,
-    c_sources: []const []const u8,
+    c_sources: []const cc.Source,
     c_options: []const cc.Option,
     objects: []const []const u8,
     archives: []const []const u8,
@@ -157,7 +159,7 @@ test "only Maker's Debug configurer goes to Zig" {
     try testing.expect(!isConfigurer(&.{ "build-exe", "--name", "configurer", "-Mroot=app.zig", "--listen=-" }));
 }
 
-/// The result borrows argument bytes. The arena owns the input and filter lists,
+/// The result borrows argv and its bytes. The arena owns the input and filter lists,
 /// including any storage allocated before a parse error.
 pub fn parse(arena: Allocator, args: []const []const u8) !Command {
     var unsupported: ?[]const u8 = null;
@@ -187,7 +189,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
 
     var options: std.ArrayList([]const u8) = .empty;
     var filters: std.ArrayList([]const u8) = .empty;
-    var c_sources: std.ArrayList([]const u8) = .empty;
+    var c_sources: std.ArrayList(cc.Source) = .empty;
+    var c_flags: []const []const u8 = &.{};
     var objects: std.ArrayList([]const u8) = .empty;
     var archives: std.ArrayList([]const u8) = .empty;
     var root: ?[]const u8 = null;
@@ -255,6 +258,13 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             }
         } else if (library and std.mem.eql(u8, arg, "-static")) {
             continue;
+        } else if (executable and std.mem.eql(u8, arg, "-cflags")) {
+            i += 1;
+            const start = i;
+            while (i < args.len and !std.mem.eql(u8, args[i], "--")) : (i += 1) {}
+            if (i == args.len) return error.MissingArgument;
+            c_flags = args[start..i];
+            try cc.validateFlags(c_flags);
         } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
             if (!executable) return error.UnsupportedOption;
             if (arg.len == 2) i += 1;
@@ -300,7 +310,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             if (std.mem.startsWith(u8, arg, "-")) return error.UnsupportedOption;
             if (executable) {
                 if (cc.language(arg) != null) {
-                    try c_sources.append(arena, arg);
+                    try c_sources.append(arena, .{ .path = arg, .flags = c_flags });
                     continue;
                 }
                 if (std.mem.endsWith(u8, arg, ".o")) {
@@ -385,8 +395,8 @@ test "only executables accept C, object and archive paths, in input order" {
     defer arena.deinit();
     const a = arena.allocator();
     const b = (try parse(a, &.{ "build-exe", "a.c", "x.a", "a.o", "root.zig", "b.o", "y.a", "b.c", "--listen=-" })).build_exe;
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.c", "b.c" }), b.c_sources);
-    try testing.expectEqualStrings("a.c", (try parse(a, &.{ "run", "root.zig", "a.c" })).run.c_sources[0]);
+    try testing.expectEqualDeep(@as([]const cc.Source, &.{ .{ .path = "a.c", .flags = &.{} }, .{ .path = "b.c", .flags = &.{} } }), b.c_sources);
+    try testing.expectEqualStrings("a.c", (try parse(a, &.{ "run", "root.zig", "a.c" })).run.c_sources[0].path);
     for ([_][]const u8{ "build-lib", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "a.c" }));
     try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.c" }));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.o", "b.o" }), b.objects);
@@ -406,7 +416,7 @@ test "tests accept link inputs when checking, linking without running and servin
     const a = arena.allocator();
     const check = try parse(a, &.{ "test", "suite.zig", "leaf.c", "-DOFFSET=37", "-fno-emit-bin" });
     try testing.expect(check.checkOnly());
-    try testing.expectEqualStrings("leaf.c", check.@"test".c_sources[0]);
+    try testing.expectEqualStrings("leaf.c", check.@"test".c_sources[0].path);
     try testing.expectEqualStrings("OFFSET=37", check.@"test".c_options[0].define);
     const emit = try parse(a, &.{ "test", "leaf.o", "suite.zig", "--test-no-exec", "-femit-bin=suite" });
     try testing.expect(!emit.checkOnly() and emit.@"test".no_exec);
@@ -415,6 +425,29 @@ test "tests accept link inputs when checking, linking without running and servin
     const maker = try parse(a, &.{ "test", "lib.a", "-Igenerated", "-Mroot=suite.zig", "--listen=-" });
     try testing.expect(maker.listener() != null and maker.@"test".no_exec);
     try testing.expectEqualStrings("lib.a", maker.@"test".archives[0]);
+}
+
+test "-cflags persists across adjacent sources, replaces and resets independently of module options" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = [_][]const u8{ "-I", "dir one", "-DN=4", "-UN", "-DN=4" };
+    const second = [_][]const u8{ "-std=c11", "-Wall", "-D", "N=3 + 2" };
+    const args = .{ "build-exe", "plain.c", "-cflags" } ++ first ++ .{ "--", "a.c", "b.cpp", "-cflags" } ++ second ++
+        .{ "--", "c.c", "-cflags", "--", "d.c", "-DGLOBAL", "-Mroot=main.zig", "--listen=-" };
+    const b = (try parse(a, &args)).build_exe;
+    try testing.expectEqualDeep(@as([]const cc.Source, &.{
+        .{ .path = "plain.c", .flags = &.{} },
+        .{ .path = "a.c", .flags = &first },
+        .{ .path = "b.cpp", .flags = &first },
+        .{ .path = "c.c", .flags = &second },
+        .{ .path = "d.c", .flags = &.{} },
+    }), b.c_sources);
+    try testing.expectEqualDeep(@as([]const cc.Option, &.{.{ .define = "GLOBAL" }}), b.c_options);
+    try testing.expectError(error.MissingArgument, parse(a, &.{ "run", "root.zig", "-cflags", "-DN" }));
+    try testing.expectError(error.MissingArgument, parse(a, &.{ "test", "root.zig", "-cflags", "-I", "--", "a.c" }));
+    for ([_][]const u8{ "-O3", "-target", "@args", "-o", "-MF" }) |bad|
+        try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "root.zig", "-cflags", bad, "--", "a.c" }));
 }
 
 test "C options keep order and duplicates across source arguments" {
@@ -690,9 +723,13 @@ test "C++ sources share the C batch and require a Zig root" {
     defer arena.deinit();
     const a = arena.allocator();
     const b = (try parse(a, &.{ "build-exe", "a.cpp", "b.c", "root.zig", "c.cc", "-DN=7" })).build_exe;
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.cpp", "b.c", "c.cc" }), b.c_sources);
+    try testing.expectEqualDeep(@as([]const cc.Source, &.{
+        .{ .path = "a.cpp", .flags = &.{} },
+        .{ .path = "b.c", .flags = &.{} },
+        .{ .path = "c.cc", .flags = &.{} },
+    }), b.c_sources);
     try testing.expectEqualStrings("N=7", b.c_options[0].define);
-    try testing.expectEqualStrings("a.cxx", (try parse(a, &.{ "run", "root.zig", "a.cxx" })).run.c_sources[0]);
+    try testing.expectEqualStrings("a.cxx", (try parse(a, &.{ "run", "root.zig", "a.cxx" })).run.c_sources[0].path);
     try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.cpp" }));
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "root.zig", "a.cpp", "-lc++" }));
 }

@@ -282,7 +282,20 @@ pub fn build(b: *std.Build) void {
         _ = project.add("api.h", "unsigned char base(void);\n");
         _ = project.add("delta.h", "#define BASE 31\n");
         _ = project.add("include/base.h", "#error expected the object's header first\n");
-        _ = project.add("base.c", "#include <base.h>\nunsigned char base(void) { return BASE + EXTRA; }\n");
+        _ = project.add("base.c",
+            \\#include <base.h>
+            \\#if !defined(FIRST) || defined(SECOND) || EXTRA != 7
+            \\#error wrong flags for base.c
+            \\#endif
+            \\unsigned char adjust(void);
+            \\unsigned char base(void) { return BASE + EXTRA + adjust(); }
+        );
+        _ = project.add("adjust.c",
+            \\#if defined(FIRST) || EXTRA != 9
+            \\#error leaked flags from base.c
+            \\#endif
+            \\unsigned char adjust(void) { return SECOND; }
+        );
         _ = project.add("lib/app.zig", "pub fn answer() u8 { return @import(\"leaf.zig\").value(); } test { @compileError(\"dependency test\"); }");
         _ = project.add("lib/leaf.zig", "pub fn value() u8 { return 42; }");
         _ = project.add("app.zig",
@@ -308,7 +321,8 @@ pub fn build(b: *std.Build) void {
             \\    caller.addObject(obj);
             \\    caller.addIncludePath(b.path("include"));
             \\    caller.addCMacro("EXTRA", "9");
-            \\    caller.addCSourceFile(.{ .file = b.path("base.c") });
+            \\    caller.addCSourceFile(.{ .file = b.path("base.c"), .flags = &.{ "-UEXTRA", "-DEXTRA=7", "-DFIRST" } });
+            \\    caller.addCSourceFile(.{ .file = b.path("adjust.c"), .flags = &.{ "-D", "SECOND=2" } });
             \\    const linked = b.addRunArtifact(b.addExecutable(.{ .name = "linked", .root_module = caller }));
             \\    linked.expectExitCode(43);
             \\    const lib = b.addLibrary(.{ .name = "shift", .linkage = .static, .root_module = obj.root_module });

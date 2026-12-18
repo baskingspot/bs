@@ -7,6 +7,7 @@ const testing = std.testing;
 
 const archive = @import("archive");
 const atom = @import("atom");
+const dwarf = @import("dwarf");
 const elf_object = @import("elf_object");
 
 pub const Input = struct { name: []const u8, bytes: []const u8 };
@@ -206,7 +207,7 @@ const Resolver = struct {
             });
         }
         if (try reader.bs2Lines()) |lines| {
-            const address = @import("dwarf").readLines(r.out, lines.bytes, r.atoms.items[first..]) catch |err| switch (err) {
+            const address = dwarf.readLines(r.out, lines.bytes, r.atoms.items[first..]) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidObject,
             };

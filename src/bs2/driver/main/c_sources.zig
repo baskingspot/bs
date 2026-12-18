@@ -69,7 +69,7 @@ fn probe(arena: Allocator, io: Io, path: []const u8) !toolchain.Candidate {
 
 /// Return one ELF image per source. Keep headers and diagnostics even when
 /// compilation fails so Maker can watch the files needed to fix the error.
-pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, sources: []const []const u8, options: []const cc.Option, cache_dir: []const u8, errors: *Io.Writer, headers: *std.ArrayList([]const u8)) ![]const []const u8 {
+pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, sources: []const cc.Source, options: []const cc.Option, cache_dir: []const u8, errors: *Io.Writer, headers: *std.ArrayList([]const u8)) ![]const []const u8 {
     const cwd = Dir.cwd();
     try cwd.createDirPath(io, cache_dir);
     var nonce: [16]u8 = undefined;
@@ -79,15 +79,18 @@ pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, so
     defer cwd.deleteTree(io, scratch) catch |err| std.log.warn("cannot remove {s}: {t}", .{ scratch, err });
 
     const objects = try arena.alloc([]const u8, sources.len);
-    const storage = try arena.alloc([]const u8, cc.max_fixed_args + 2 * options.len);
+    var max_flags: usize = 0;
+    for (sources) |source| max_flags = @max(max_flags, source.flags.len);
+    const storage = try arena.alloc([]const u8, cc.max_fixed_args + 2 * options.len + max_flags);
     for (sources, objects, 0..) |source, *bytes, i| {
         const object = try arena.print("{s}/{d}.o", .{ scratch, i });
         const deps = try arena.print("{s}/{d}.d", .{ scratch, i });
         const argv = try cc.plan(storage, .{
             .zig = zig,
             .triple = triple,
-            .language = cc.language(source) orelse return error.UnsupportedSource,
-            .source = source,
+            .language = cc.language(source.path) orelse return error.UnsupportedSource,
+            .source = source.path,
+            .extra_flags = source.flags,
             .object = object,
             .depfile = deps,
             .options = options,
@@ -135,9 +138,9 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
     const c_header = try Dir.path.join(arena, &.{ include, "base.h" });
     const cpp_header = try Dir.path.join(arena, &.{ include, "local value.hpp" });
     const options = [_]cc.Option{ .{ .include = include }, .{ .define = "FIRST=first" }, .{ .define = "EXTRA=7" } };
-    const sources = [_][]const u8{
-        try Dir.path.join(arena, &.{ root, "first.c" }),
-        try Dir.path.join(arena, &.{ root, "second.cpp" }),
+    const sources = [_]cc.Source{
+        .{ .path = try Dir.path.join(arena, &.{ root, "first.c" }), .flags = &.{} },
+        .{ .path = try Dir.path.join(arena, &.{ root, "second.cpp" }), .flags = &.{} },
     };
     try tmp.dir.writeFile(io, .{ .sub_path = "include/base.h", .data = "#define BASE 1\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "first.c", .data = "#include <base.h>\nint FIRST(void) { return BASE; }\n" });

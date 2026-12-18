@@ -274,7 +274,7 @@ const Revision = struct {
         r.graph = opts.graph;
         session.setModules(r.graph.modules);
         const listen = opts.listen != null;
-        if (listen) for (opts.c_sources) |source| try r.watch(source);
+        if (listen) for (opts.c_sources) |source| try r.watch(source.path);
         while (requested) |name| {
             if (r.zig_lib_dir == null and Session.stdRelative(name) != null) {
                 r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
@@ -413,8 +413,8 @@ const Host = struct {
             var headers: std.ArrayList([]const u8) = .empty;
             const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers);
             if (listen) for (headers.items) |header| try r.watch(header);
-            for (objects[b.objects.len..], b.c_sources, try batch) |*input, name, bytes| {
-                input.* = .{ .name = name, .bytes = bytes };
+            for (objects[b.objects.len..], b.c_sources, try batch) |*input, source, bytes| {
+                input.* = .{ .name = source.path, .bytes = bytes };
             }
         }
         r.objects = objects;
