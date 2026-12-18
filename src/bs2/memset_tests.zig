@@ -238,6 +238,70 @@ test "memset snapshots an aliased fill and updates existing views at runtime and
     }
 }
 
+test "memset snapshots rows and padded records before overwriting aliased elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn check() u8 {
+        \\    var a: [4][2]u16 = undefined;
+        \\    @memset(&a, .{ 300, 7 });
+        \\    @memset(a[1..3], .{ a[1][1], a[1][0] });
+        \\    if (a[0][0] != 300 or a[2][0] != 7 or a[3][1] != 7) return 1;
+        \\    @memset(a[1..], a[1]);
+        \\    if (a[3][1] != 300) return 2;
+        \\    const S = struct { x: u32, y: u8 };
+        \\    var b: [3]S = undefined;
+        \\    @memset(@as([]S, &b), .{ .x = @intCast(500), .y = 11 });
+        \\    @memset(b[0..2], .{ .x = b[0].x + 1, .y = 13 });
+        \\    if (b[1].x != 501 or b[0].y != 13 or b[2].y != 11) return 3;
+        \\    @memset(&b, b[1]);
+        \\    if (b[2].x != 501 or b[2].y != 13) return 4;
+        \\    return 42;
+        \\}
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        try tests.checkSource(&s, source ++ "export fn main() u8 { return " ++ mode ++ "check(); }", "main", 42);
+    }
+}
+
+test "memset evaluates row fields once after the bounds even for an empty range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn step(n: *u8, id: u8) u8 {
+        \\    n.* += 1;
+        \\    if (n.* != id) unreachable;
+        \\    return id;
+        \\}
+        \\export fn main() u8 {
+        \\    var n: u8 = 0;
+        \\    var a: [3][2]u8 = undefined;
+        \\    @memset(a[step(&n, 1)..step(&n, 2) + 1], .{ step(&n, 3), step(&n, 4) });
+        \\    @memset(a[0..0], .{ step(&n, 5), step(&n, 6) });
+        \\    return a[1][0] * 10 + a[2][1] + n;
+        \\}
+    , "main", 40);
+}
+
+test "zero-width rows need no storage and a copied row owns its bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var empty: [3][0]u8 = undefined;
+        \\    @memset(&empty, .{});
+        \\    var src: [2]u8 = "ab".*;
+        \\    const ptr = &src;
+        \\    var row: [2]u8 = ptr.*;
+        \\    src[0] = 1;
+        \\    var rows: [2][2]u8 = undefined;
+        \\    @memset(&rows, row);
+        \\    row[1] = 2;
+        \\    return rows[0][0] + rows[1][1] + @as(u8, @intCast(empty.len));
+        \\}
+    , "main", 'a' + 'b' + 3);
+}
+
 test "computed array lengths preserve independent writers through initialization, views and empty captures" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1512,6 +1512,52 @@ test "a computed shift type wraps the complementary count at its own width" {
     , "start", 42);
 }
 
+test "type arrays preserve declaration identity, slice bounds and inline capture order" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const lengths = comptime blk: {
+        var n: u8 = 0;
+        for ([_]type{ [2]u8, [2]u8, [1]u8 }) |T| n = n * 4 + @sizeOf(T);
+        break :blk n;
+    };
+    try tests.checkSource(&session,
+        \\const A = struct { x: u8 };
+        \\const B = struct { x: u8 };
+        \\fn check(comptime xs: []const type) bool {
+        \\    return xs.len == 3 and xs[0] == A and xs[1] != A and xs[1] == B and xs[2] == A;
+        \\}
+        \\export fn start() u8 {
+        \\    const Alias = A;
+        \\    const items = [_]type{ void, A, B, Alias, bool };
+        \\    if (!check(items[1..4])) return 1;
+        \\    const X = struct { x: u8 };
+        \\    const Y = struct { x: u8 };
+        \\    const local = [_]type{ X, Y, X, u64, c_ulong };
+        \\    if (local[0] == local[1] or local[0] != local[2] or local[3] == local[4]) return 2;
+        \\    const list: []const type = &local;
+        \\    if (list[5..].len != 0 or list[1] != Y) return 3;
+        \\    var n: usize = 0;
+        \\    inline for ([_]type{ [2]u8, [2]u8, [1]u8 }) |T| {
+        \\        var a: T = undefined;
+        \\        _ = &a;
+        \\        n = n * 4 + a.len;
+        \\    }
+        \\    return @intCast(n);
+        \\}
+    , "start", lengths);
+    const prefix = "export fn start() u8 { const a = [_]type{ u8, u16 }; ";
+    try testing.expectError(error.IndexOutOfBounds, session.begin(prefix ++ "_ = a[2]; return 0; }", "start"));
+    try testing.expectError(error.IndexOutOfBounds, session.begin(prefix ++ "_ = a[2..1]; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, session.begin("export fn start() u8 { const a = [_]type{ u8, 7 }; _ = a; return 0; }", "start"));
+    try testing.expectError(error.RuntimeArgument, session.begin(
+        \\fn pick(i: usize) u8 {
+        \\    const a = [_]type{ u8, u16 };
+        \\    return @intFromBool(a[i] == u8);
+        \\}
+        \\export fn start() u8 { return pick(1); }
+    , "start"));
+}
+
 test "file comptime searches borrowed type slices by identity across generic calls" {
     const prefix =
         \\export fn start() u8 { return 42; }
@@ -1936,6 +1982,94 @@ test "type queries check calls without running them and replay signature changes
         if (tests.native) try tests.execute(image, .{ .exited = 42 });
     }
     try testing.expectError(error.ArgumentOutOfRange, session.compile("fn trap(x: i8) i16 { return x; }\n" ++ body, "start"));
+}
+
+test "array pointer peers retain only shared bounds, mutability and sentinels" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a: [4:99]i32 = undefined;
+        \\    const b: [5]i32 = undefined;
+        \\    var p: [*]i32 = undefined;
+        \\    _ = &p;
+        \\    if (@TypeOf(&a, p) != [*]i32 or @TypeOf(p, &a) != [*]i32) return 1;
+        \\    if (@TypeOf(&a, &b) != []const i32 or @TypeOf(&b, &a) != []const i32) return 2;
+        \\    if (@TypeOf(&b, p) != [*]const i32 or @TypeOf(p, &b) != [*]const i32) return 3;
+        \\    if (@TypeOf(&a, &b, p) != [*]const i32 or @TypeOf(p, &b, &a) != [*]const i32) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a: [4:0]u8 = undefined;
+        \\    const b: [4]u8 = undefined;
+        \\    var p: [*:0]u8 = undefined;
+        \\    _ = &p;
+        \\    const q: [*]const u8 = "ok";
+        \\    const c: [*c]u8 = &a;
+        \\    comptime {
+        \\        if (@TypeOf(&a, p) != [*:0]u8 or @TypeOf(p, &a) != [*:0]u8) unreachable;
+        \\        if (@TypeOf(&a, &b) != *const [4]u8 or @TypeOf(&b, &a) != *const [4]u8) unreachable;
+        \\        if (@TypeOf(p, q) != [*]const u8 or @TypeOf(q, p) != [*]const u8) unreachable;
+        \\        if (@TypeOf(c, q) != [*c]const u8 or @TypeOf(q, c) != [*c]const u8) unreachable;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "many pointer peers select the address from the taken arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(t: bool, p: [*]const u8) u8 {
+        \\    var a: [2]u8 = undefined;
+        \\    a[1] = 7;
+        \\    const x = if (t) &a else p;
+        \\    const y = if (t) p else &a;
+        \\    if (@TypeOf(x) != [*]const u8 or @TypeOf(y) != [*]const u8) return 0;
+        \\    return x[1] * 2 + y[1];
+        \\}
+        \\export fn start() u8 {
+        \\    return if (pick(true, "ab") == 112 and pick(false, "aa") == 201) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "a read-only peer prevents writes in either arm order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    var t = true;
+        \\    _ = &t;
+        \\    var a: [2]u8 = "ab".*;
+    ;
+    inline for (.{ " &a else b", " b else &a" }) |arms| {
+        const tail = "; const p = if (t)" ++ arms ++ "; p[0] = 1; return a[0]; }";
+        try tests.checkSource(&s, prefix ++ "const b: [*]u8 = &a" ++ tail, "start", 1);
+        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "const b: [*]const u8 = &a" ++ tail, "start"));
+    }
+}
+
+test "many pointers cannot absorb a slice or change element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    var a: [2]u8 = undefined;
+        \\    const s: []u8 = &a;
+        \\    const p: [*]u8 = &a;
+        \\    const c: [*c]u8 = &a;
+        \\    var q: [*]i8 = undefined;
+        \\    _ = &q;
+        \\    _ = .{ s, p, c };
+        \\    return @sizeOf(@TypeOf(
+    ;
+    inline for (.{ "s, p", "p, s", "&a, q", "q, &a", "p, q", "q, p", "&a, p, c", "c, p, &a" }) |args| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ args ++ ")); }", "start"));
+    }
 }
 
 test "peer types use all operands and reject incompatible runtime types" {

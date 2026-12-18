@@ -5,6 +5,42 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "dereferenced strings initialize independent mutable byte arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var plain: [3]u8 = "a\x00b".*;
+    var terminated = "a\x00b".*;
+    plain[0] = 3;
+    terminated[2] = 5;
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var plain: [3]u8 = "a\x00b".*;
+        \\    var terminated = "a\x00b".*;
+        \\    plain[0] = 3;
+        \\    terminated[2] = 5;
+        \\    return plain[0] + plain[1] + plain[2] + terminated[0] + terminated[2] + terminated[3];
+        \\}
+    , "main", plain[0] + plain[1] + plain[2] + terminated[0] + terminated[2] + terminated[3]);
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    var a: [0]u8 = "".*;
+        \\    var b = "".*;
+        \\    var c: [0:0]u8 = "".*;
+        \\    _ = &a; _ = &b; _ = &c;
+        \\    return a.len + b.len + c.len + b[0] + c[0];
+        \\}
+    , "main", 0);
+    try testing.expectError(error.IndexOutOfBounds, s.compile(
+        \\export fn main() u8 { var a: [0]u8 = "".*; _ = &a; return a[0]; }
+    , "main"));
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(
+        \\export fn main() u8 { var a: [2]u8 = "x".*; _ = &a; return a[1]; }
+    , "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\export fn main() u8 { var a: [1:1]u8 = "x".*; _ = &a; return a[1]; }
+    , "main"));
+}
+
 test "imported byte slices relink changed bytes and invalidate changed lengths" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

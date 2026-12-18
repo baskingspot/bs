@@ -9,6 +9,44 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer layout stops at the address, even for a recursive child" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = extern struct { next: ?*Node };
+        \\export fn start() u8 {
+        \\    return @sizeOf(Node) + @alignOf(*align(1) Node) + @bitSizeOf(*const Node);
+        \\}
+    , "start", 80);
+}
+
+test "cast field reads use the borrowed bytes at the time of access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Header = extern struct { tag: u8, len: u16 };
+        \\    var buf: [5]u8 align(2) = .{ 0, 1, 2, 3, 4 };
+        \\    const p: *align(1) Header = @ptrCast(buf[1..]);
+        \\    buf[3] = 9;
+        \\    if (p.len != 0x0409) return 0;
+        \\    const Bits = packed struct { low: u5, high: u12 };
+        \\    const word: u32 = 0xfffe0543;
+        \\    const b: *const Bits = @ptrCast(&word);
+        \\    return @intCast(b.high);
+        \\}
+    , "start", 42);
+}
+
+test "record casts cannot increase alignment or discard const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() u16 { const Header = extern struct { len: u16 }; ";
+    const tail = "const p: *Header = @ptrCast(&buf); return p.len; }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var buf: [2]u8 align(1) = .{ 1, 2 }; " ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const buf: u16 = 3; " ++ tail, "start"));
+}
+
 test "whole receiver stores preserve the snapshot taken before either write" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
