@@ -140,14 +140,161 @@ test "integer bit casts require equal logical widths and abs returns unsigned" {
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: i8) i8 { return @abs(x); } export fn start() i8 { return f(1); }", "start"));
 }
 
-test "sub-byte locals do not inherit byte ranges or arithmetic" {
+test "sub-byte locals do not inherit byte ranges or operations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { var x: u5 = 32; _ = &x; return x; }", "start"));
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(a: u8) u8 { var x: u3 = a; _ = &x; return x; } export fn start() u8 { return f(1); }", "start"));
-    inline for (.{ "x + 1", "x +% 1", "x +| 1", "x << 1", "~x", "@bitReverse(x)" }) |expr| {
+    inline for (.{ "x << 1", "~x", "@byteSwap(x)" }) |expr| {
         try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { var x: u3 = 7; _ = &x; return " ++ expr ++ "; }", "start"));
     }
+}
+
+test "bit reversal moves each input bit within the logical width" {
+    inline for (0..8) |bits| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin(comptime std.fmt.comptimePrint(
+            \\export fn f(input: u8) u8 {{
+            \\    var x: u{0d} = @truncate(input);
+            \\    x = @bitReverse(x);
+            \\    return x;
+            \\}}
+            \\export fn start() u8 {{ return f(0); }}
+        , .{bits}), "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const replay = try job.input.prepareReplay();
+        for (0..1 << bits) |x| {
+            var expected: usize = 0;
+            for (0..bits) |i| expected = expected * 2 + ((x >> @intCast(i)) & 1);
+            try testing.expectEqual(expected, try replay.execute(&.{x}, &.{}, scratch, 1));
+        }
+    }
+}
+
+test "bit reversal preserves count types and folds typed constants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn f(x: u64) u8 {
+        \\    const a: u7 = @bitReverse(@popCount(x));
+        \\    if (@clz(a) != 1) return 1;
+        \\    const b: u2 = @bitReverse(@as(u5, 16));
+        \\    if (b != 1) return 2;
+        \\    const z: u0 = @byteSwap(@bitReverse(@as(u0, 0)));
+        \\    if (z != 0) return 3;
+        \\    return a;
+        \\}
+        \\export fn start() u8 { return f(9); }
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 32 });
+}
+
+test "sub-byte compound assignments agree with wider arithmetic and Zig for every pair" {
+    inline for (.{ u1, u2, u3, u4, u5, u6, u7 }) |T| try checkSubbyte(T);
+}
+
+fn checkSubbyte(comptime T: type) !void {
+    const max = std.math.maxInt(T);
+    inline for (.{ "+", "-", "*", "+%", "-%", "*%", "+|", "-|", "*|" }, 0..) |symbol, op| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin(comptime std.fmt.comptimePrint(
+            \\export fn calc(a: u8, b: u8) u16 {{
+            \\    var x: {0s} = @intCast(a);
+            \\    const y: {0s} = @intCast(b);
+            \\    x {1s}= y;
+            \\    return x;
+            \\}}
+            \\export fn start() u16 {{ return calc(0, 0); }}
+        , .{ @typeName(T), symbol }), "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const page = if (tests.native) try mapLeaf(job) else null;
+        defer if (tests.native) std.posix.munmap(page);
+        for (0..max + 1) |a| for (0..max + 1) |b| {
+            const x: T = @intCast(a);
+            const y: T = @intCast(b);
+            const exact: i16 = switch (op % 3) {
+                0 => @as(i16, x) + y,
+                1 => @as(i16, x) - y,
+                2 => @as(i16, x) * y,
+                else => unreachable,
+            };
+            const actual = replay.execute(&.{ a, b }, &.{}, scratch, 1);
+            if (op < 3 and (exact < 0 or exact > max)) {
+                try testing.expectError(error.Overflow, actual);
+                continue;
+            }
+            const expected: u16 = @intCast(if (op < 6) @mod(exact, max + 1) else std.math.clamp(exact, 0, max));
+            const zig: T = switch (op) {
+                0 => x + y,
+                1 => x - y,
+                2 => x * y,
+                3 => x +% y,
+                4 => x -% y,
+                5 => x *% y,
+                6 => x +| y,
+                7 => x -| y,
+                8 => x *| y,
+                else => unreachable,
+            };
+            try testing.expectEqual(expected, zig);
+            try testing.expectEqual(expected, try actual);
+            if (tests.native) {
+                const run: *const fn (u8, u8) callconv(.c) u16 = @ptrCast(page.ptr);
+                try testing.expectEqual(expected, run(x, y));
+            }
+        };
+    }
+}
+
+test "sub-byte subtraction evaluates each operand once in source order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn read(u8) u8;
+        \\export fn start() u8 {
+        \\    return @as(u3, @intCast(read(1))) -% @as(u5, @intCast(read(2)));
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    try testing.expectEqual(17, try f.execute(&.{}, &.{
+        .{ .arguments = &.{1}, .result = 3 },
+        .{ .arguments = &.{2}, .result = 18 },
+    }, scratch, 1));
+}
+
+test "sub-byte overflow traps before widening and rejects overflowing constants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "127 + x", "0 - x", "16 * x" }) |expr| {
+        try testing.expectError(error.Overflow, s.begin("export fn start() u8 { const x: u7 = 16; return " ++ expr ++ "; }", "start"));
+        const trap = try s.compile("export fn start() u8 { var x: u7 = 16; _ = &x; return " ++ expr ++ "; }", "start");
+        defer testing.allocator.free(trap);
+        if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+    }
+    const image = try s.compile(
+        \\export fn start() u8 {
+        \\    var x: u5 = 30;
+        \\    x += 1;
+        \\    if (x != 31 or @clz(x +% 1) != 5) return 1;
+        \\    const y = @as(u3, 7) +% 1;
+        \\    return (x - y) +| 1;
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 31 });
 }
 
 test "signed operations agree with Zig on every byte pair and wider boundaries" {

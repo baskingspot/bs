@@ -1,7 +1,44 @@
-const testing = @import("std").testing;
+const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "invalid conditions point to the use and recover on the next edit" {
+    const prefix =
+        \\fn get() i8 { return 3; }
+        \\fn run(x: u16) u8 {
+        \\    const n: u32 = x;
+    ++ "\n    ";
+    const suffix = "\n}\nexport fn answer() u8 { return run(4); }";
+    const good = prefix ++ "return if (x != 0) @intCast(n) else 0;" ++ suffix;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const initial = try s.compile(good, "answer");
+    defer testing.allocator.free(initial);
+    inline for (.{
+        .{ "return if (\n        x\n    ) @intCast(n) else 0;", "x", "5:9", "u16" },
+        .{ "return if (\n        get()\n    ) @intCast(n) else 0;", "get()", "5:12", "i8" },
+        .{ "if (n) return 1; return 0;", "n", "4:9", "u32" },
+        .{ "const b: u8 = if (42) 1 else 0; return b + @as(u8, @intCast(n));", "42", "4:23", "comptime_int" },
+        .{ "return if (x != 0 or get()) @intCast(n) else 0;", "get()", "4:29", "i8" },
+        .{ "var i = n; while (i) { i -= 1; } return @intCast(i);", "i", "4:23", "u32" },
+    }) |case| {
+        const source = prefix ++ case[0] ++ suffix;
+        try testing.expectError(error.UnsupportedCondition, s.begin(source, "answer"));
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expectEqualStrings(case[1], source[d.span.start..d.span.end]);
+        var buf: [128]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try d.write(&w);
+        try testing.expectEqualStrings("root.zig:" ++ case[2] ++ ": error: expected type 'bool', found '" ++ case[3] ++ "'\n", w.buffered());
+    }
+    const restored = try s.compile(good, "answer");
+    defer testing.allocator.free(restored);
+    try testing.expectEqual(null, s.diagnostic);
+    try testing.expectEqualSlices(u8, initial, restored);
+}
 
 test "boolean equality and inequality encode all four truth table rows" {
     var s = Session.init(testing.allocator);

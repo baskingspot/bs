@@ -612,6 +612,7 @@ pub fn optionalPayload(p: *const Program, ref: Inst.Ref) !?Payload {
 }
 
 pub fn privateScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
+    if (ref == .u0_type) return .{ .integer = zero_bit };
     if (p.countType(ref)) |count| return .{ .integer = count };
     if (try p.optionalPayload(ref)) |payload| return .{ .optional = payload };
     return null;
@@ -657,7 +658,6 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         break :blk try Result.errorScalar(try Scalar.fromRef(ty.payload));
     } else switch (info.ret_ty_ref) {
         .void_type => .plain_void,
-        .u0_type => if (decl.linkage == .normal) .{ .scalar = .{ .integer = zero_bit } } else return error.UnsupportedSignature,
         else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
     };
     var sig: Signature = .init(info.total_params_len, result_type, &.{});

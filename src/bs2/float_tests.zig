@@ -1,6 +1,36 @@
 const testing = @import("std").testing;
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "floatFromInt rounds once on both sides of unsigned midpoints in replay and native code" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn check(x: u64, y: i64, n: i8, u: u32) u8 {
+        \\    const a: f32 = @floatFromInt(x);
+        \\    if (@as(u32, @bitCast(a)) != 0x5f000000) return 1;
+        \\    const b: f32 = @floatFromInt(x + 1);
+        \\    if (@as(u32, @bitCast(b)) != 0x5f000001) return 2;
+        \\    const c: f64 = @floatFromInt(x + 1024);
+        \\    if (@as(u64, @bitCast(c)) != 0x43e0000010000000) return 3;
+        \\    const d: f64 = @floatFromInt(x + 1025);
+        \\    if (@as(u64, @bitCast(d)) != 0x43e0000010000001) return 4;
+        \\    if (@as(f32, @floatFromInt(y)) != -0x1p63) return 5;
+        \\    if (@as(f64, @floatFromInt(n)) != -127.0) return 6;
+        \\    if (@as(f64, @floatFromInt(u)) != 4294967295.0) return 7;
+        \\    if (@as(f32, @floatFromInt(-16777219)) != -16777220.0) return 8;
+        \\    return 0;
+        \\}
+        \\export fn answer() u8 {
+        \\    const replay = comptime check(0x8000008000000000, -0x8000000000000000, -127, 0xffffffff);
+        \\    if (replay != 0) return replay;
+        \\    return check(0x8000008000000000, -0x8000000000000000, -127, 0xffffffff);
+        \\}
+    , "answer");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 0 });
+}
 
 test "float and checked narrow locals flow into distinct optional payloads" {
     var s = Session.init(testing.allocator);
@@ -148,6 +178,9 @@ test "local float carriers do not enable an integer ABI or implicit reinterpreta
     const prefix = "export fn start() u8 { const x: f32 = ";
     const suffix = "; return @intFromBool(x == 0); }";
     try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "@bitCast(@as(u64, 0))" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@floatFromInt(1.0)" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@floatFromInt(true)" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@floatCast(@as(u32, 1))" ++ suffix, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@as(u32, 1)" ++ suffix, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "16777217" ++ suffix, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "-16777217" ++ suffix, "start"));

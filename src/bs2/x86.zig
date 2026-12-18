@@ -1,4 +1,5 @@
 const std = @import("std");
+const print = std.debug.print;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
@@ -118,6 +119,7 @@ const Frame = struct {
                         f.args_intact = false;
                     },
                     .unary => |u| try f.use(u.operand, false),
+                    .float_from_int => |c| try f.use(c.operand, false),
                     .bit_count => |c| try f.use(c.operand, false),
                     .shift => |s| {
                         try f.use(s.operand, false);
@@ -582,6 +584,23 @@ const Emitter = struct {
             // MOV preserves both borrow and signed overflow.
             if (op == .sub or op == .sub_signed or op == .sub_wrap or op == .sub_sat or op == .sub_sat_signed) try e.put(if (wide) .mov_rax_rcx else .mov_eax_ecx);
         }
+        if (b.subbyte != 0) {
+            const max: u32 = @intCast(ir.lowMask(b.subbyte));
+            switch (op) {
+                .add_wrap, .sub_wrap, .mul_wrap => return e.put(.{ .and_eax = max }),
+                // Two u7 values sum into AL. MUL leaves the entire product in AX.
+                .add, .mul, .add_sat, .mul_sat => {
+                    try e.put(if (add) .movzx_eax_al else .movzx_eax_ax);
+                    try e.put(.{ .cmp_eax = max });
+                    const checked = op == .add or op == .mul;
+                    try e.put(.{ .jbe_rel8 = if (checked) 2 else 5 });
+                    return e.put(if (checked) .ud2 else .{ .mov_eax = max });
+                },
+                // Borrow already means underflow at every unsigned width.
+                .sub, .sub_sat => {},
+                else => unreachable,
+            }
+        }
         switch (op) {
             .add_signed, .sub_signed, .mul_signed => {
                 try e.put(.{ .jno_rel8 = 2 });
@@ -759,6 +778,30 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.movd_eax_xmm0);
                     try e.put(.{ .shr_eax = 31 });
                 },
+                .float_from_int => |c| {
+                    const from = input.values[c.operand].width;
+                    const size: x86.Scalar = if (v.width == .dword) .single else .double;
+                    try e.load(c.operand);
+                    if (from != .qword) {
+                        if (c.sign == .signed) try e.signExtend(from) else try e.widen(from);
+                    }
+                    try e.put(.{ .cvtsi2scalar_xmm0_rax = size });
+                    if (from == .qword and c.sign == .unsigned) {
+                        // Above i64 max, halve with a sticky low bit so an odd
+                        // value just above a midpoint cannot become a tie.
+                        try e.put(.mov_rcx_rax);
+                        try e.put(.test_rcx_rcx);
+                        try e.put(.{ .jcc_rel32 = .{ .condition = .greater_equal, .displacement = 0 } });
+                        const done = e.bytes.items.len;
+                        try e.put(.{ .shr_rcx = 1 });
+                        try e.put(.{ .and_eax = 1 });
+                        try e.put(.or_rax_rcx);
+                        try e.put(.{ .cvtsi2scalar_xmm0_rax = size });
+                        try e.put(.{ .add_scalar_xmm0_xmm0 = size });
+                        try e.bind(done, e.bytes.items.len);
+                    }
+                    try e.put(if (size == .double) .movq_rax_xmm0 else .movd_eax_xmm0);
+                },
                 .float_cast => |ref| {
                     try e.load(ref);
                     if (v.width == .dword) {
@@ -909,15 +952,16 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
         const U = if (F == f32) u32 else u64;
         const edges = [_]F{ 0, -0.0, 1, -1, 3, -5, std.math.floatMax(F), -std.math.floatMax(F), std.math.inf(F), -std.math.inf(F), std.math.nan(F), std.math.snan(F), std.math.floatTrueMin(F), std.math.floatMin(F) } ++
             (if (F == f64) [_]F{ 0x1.000001p0, 0x1.000003p0, -0x1p-150, 0x1.0000000000001p-150, 0x1.ffffffp127 } else [_]F{});
-        const Op = enum { add, sub, mul, div, eq, neq, lt, lte, gt, gte, cast };
+        const Op = enum { add, sub, mul, div, eq, neq, lt, lte, gt, gte, cast, from_signed, from_unsigned };
         for (std.enums.values(Op)) |op| {
             const result: ir.Value = switch (op) {
                 inline .add, .sub, .mul, .div => |tag| .{ .width = width, .kind = .{ .float_binary = .{ .op = @field(ir.FloatOp, @tagName(tag)), .lhs = 0, .rhs = 2 } } },
                 .cast => .{ .width = if (F == f32) .qword else .dword, .kind = .{ .float_cast = 0 } },
+                .from_signed, .from_unsigned => .{ .width = width, .kind = .{ .float_from_int = .{ .operand = 0, .sign = if (op == .from_signed) .signed else .unsigned } } },
                 inline else => |tag| .{ .width = .byte, .kind = .{ .float_compare = .{ .op = @field(std.math.CompareOperator, @tagName(tag)), .lhs = 0, .rhs = 2 } } },
             };
             const values = [_]ir.Value{
-                .{ .width = width, .kind = .{ .parameter = 0 } },
+                .{ .width = if (result.kind == .float_from_int) .qword else width, .kind = .{ .parameter = 0 } },
                 .{ .width = width, .kind = .{ .parameter = 1 } },
                 // Force a live rhs in RAX before loading lhs.
                 .{ .width = width, .kind = .{ .copy = 1 } },
@@ -949,8 +993,13 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
             for (0..edges.len * edges.len + 1024) |i| {
                 const a: F = if (i < edges.len * edges.len) edges[i / edges.len] else @bitCast(rng.random().int(U));
                 const b: F = if (i < edges.len * edges.len) edges[i % edges.len] else @bitCast(rng.random().int(U));
-                const args = [_]u64{ @as(U, @bitCast(a)), @as(U, @bitCast(b)) };
-                errdefer std.debug.print("{s} {s} {x} {x}\n", .{ @typeName(F), @tagName(op), args[0], args[1] });
+                var args = [_]u64{ @as(U, @bitCast(a)), @as(U, @bitCast(b)) };
+                if (result.kind == .float_from_int) {
+                    const midpoint = if (F == f32) 0x8000008000000000 else 0x8000000000000400;
+                    const ints = [_]u64{ 0, 1, 0x7fffffffffffffff, 0x8000000000000000, midpoint - 1, midpoint, midpoint + 1, 0xffffffffffffffff };
+                    args[0] = if (i < ints.len) ints[i] else rng.random().int(u64);
+                }
+                errdefer print("{s} {s} {x} {x}\n", .{ @typeName(F), @tagName(op), args[0], args[1] });
                 const expected: u64 = switch (op) {
                     .add => @as(U, @bitCast(a + b)),
                     .sub => @as(U, @bitCast(a - b)),
@@ -963,6 +1012,8 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                     .gt => @intFromBool(a > b),
                     .gte => @intFromBool(a >= b),
                     .cast => if (F == f32) @bitCast(@as(f64, a)) else @as(u32, @bitCast(@as(f32, @floatCast(a)))),
+                    .from_signed => @as(U, @bitCast(@as(F, @floatFromInt(@as(i64, @bitCast(args[0])))))),
+                    .from_unsigned => @as(U, @bitCast(@as(F, @floatFromInt(args[0])))),
                 };
                 for ([_]u64{ try replay.execute(&args, &.{}, &scratch, 2), run(args[0], args[1]) }) |actual| {
                     if (result.width == .qword and std.math.isNan(@as(f64, @bitCast(expected)))) {

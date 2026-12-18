@@ -154,6 +154,13 @@ pub const Op = enum {
     rem_signed,
     mod_signed,
 
+    pub fn supportsSubbyte(op: Op) bool {
+        return switch (op) {
+            .add, .sub, .mul, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .mul_sat => true,
+            else => false,
+        };
+    }
+
     pub fn signedDivision(op: Op) bool {
         return switch (op) {
             .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => true,
@@ -176,6 +183,10 @@ pub const Op = enum {
     }
 
     pub fn eval(op: Op, width: Width, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
+        return op.evalBits(width, 0, left, right);
+    }
+
+    pub fn evalBits(op: Op, width: Width, subbyte: u3, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
         // The full product fits in u128. A wrapped difference on underflow
         // exceeds every width's mask and retains the correct low bits.
         const lhs: u128 = left;
@@ -222,7 +233,7 @@ pub const Op = enum {
                 break :blk @as(u128, @bitCast(n));
             },
         };
-        const mask = width.mask();
+        const mask = if (subbyte == 0) width.mask() else lowMask(subbyte);
         switch (op) {
             .add, .sub, .mul => if (result > mask) return error.Overflow,
             .add_sat, .sub_sat, .mul_sat => return @intCast(@min(result, mask)),
@@ -261,12 +272,14 @@ pub const Value = struct {
         float_binary: struct { op: FloatOp, lhs: Ref, rhs: Ref },
         float_compare: struct { op: std.math.CompareOperator, lhs: Ref, rhs: Ref },
         float_cast: Ref,
+        float_from_int: struct { operand: Ref, sign: std.lang.Signedness },
         bounds: struct { index: Ref, len: Ref, inclusive: bool = false },
         copy: Ref,
         unary: struct { op: Unary, operand: Ref },
         bit_count: BitCount,
         shift: struct { op: Shift, operand: Ref, count: Ref },
-        binary: struct { op: Op, lhs: Ref, rhs: Ref },
+        /// Unsigned arithmetic below a byte uses its logical bit count; zero uses storage width.
+        binary: struct { op: Op, lhs: Ref, rhs: Ref, subbyte: u3 = 0 },
         /// Second result of the immediately preceding wrapping binary in this block.
         overflow: std.lang.Signedness,
         widen: Ref,
@@ -555,15 +568,21 @@ pub const Function = struct {
                     const lhs = try f.widthOf(chain, index, i, b.lhs);
                     const rhs = try f.widthOf(chain, index, i, b.rhs);
                     if (tag != .binary and lhs != .dword and lhs != .qword) return error.WidthMismatch;
+                    if (tag == .binary and b.subbyte != 0 and (lhs != .byte or !b.op.supportsSubbyte())) return error.WidthMismatch;
                     if (lhs != rhs or v.width != (if (tag == .float_compare) .byte else lhs)) return error.WidthMismatch;
                 },
                 .float_cast => |ref| {
                     const from = try f.widthOf(chain, index, i, ref);
                     if (!(from == .dword and v.width == .qword) and !(from == .qword and v.width == .dword)) return error.WidthMismatch;
                 },
+                .float_from_int => |c| {
+                    _ = try f.widthOf(chain, index, i, c.operand);
+                    if (v.width != .dword and v.width != .qword) return error.WidthMismatch;
+                },
                 .overflow => {
                     if (v.width != .byte) return error.WidthMismatch;
                     if (i == f.start(index) or f.values[i - 1].kind != .binary) return error.InvalidRef;
+                    if (f.values[i - 1].kind.binary.subbyte != 0) return error.InvalidRef;
                     switch (f.values[i - 1].kind.binary.op) {
                         .add_wrap, .sub_wrap, .mul_wrap => {},
                         else => return error.InvalidRef,
@@ -691,6 +710,12 @@ pub const Function = struct {
                         return null;
                     },
                     inline .float_binary, .float_compare => |b| evalFloat(f.values[b.lhs].width, b.op, scratch[b.lhs], scratch[b.rhs]),
+                    .float_from_int => |c| blk: {
+                        const bits = scratch[c.operand];
+                        const n: i128 = if (c.sign == .signed) f.values[c.operand].width.signedValue(bits) else bits;
+                        if (v.width == .dword) break :blk @as(u32, @bitCast(@as(f32, @floatFromInt(n))));
+                        break :blk @bitCast(@as(f64, @floatFromInt(n)));
+                    },
                     .float_cast => |ref| blk: {
                         if (v.width == .dword) {
                             const wide: f64 = @bitCast(scratch[ref]);
@@ -702,7 +727,7 @@ pub const Function = struct {
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
                     .bit_count => |c| c.eval(scratch[c.operand]),
                     .shift => |s| try s.op.eval(v.width, scratch[s.operand], scratch[s.count]),
-                    .binary => |b| try b.op.eval(v.width, scratch[b.lhs], scratch[b.rhs]),
+                    .binary => |b| try b.op.evalBits(v.width, b.subbyte, scratch[b.lhs], scratch[b.rhs]),
                     .overflow => |sign| blk: {
                         const prev = f.values[i - 1];
                         const b = prev.kind.binary;
@@ -993,6 +1018,8 @@ test "float operands and results require exact carriers and earlier definitions"
         if (pair and result == .byte) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
         values[2].kind = .{ .float_cast = 0 };
         if ((a == .dword and result == .qword) or (a == .qword and result == .dword)) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
+        values[2].kind = .{ .float_from_int = .{ .operand = 0, .sign = .unsigned } };
+        if (result == .dword or result == .qword) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
     };
 }
 
@@ -1014,7 +1041,11 @@ test "overflow flags only follow a wrapping operation in the same block" {
     try f.validate();
     values[1].kind.binary.op = .mul_signed;
     try testing.expectError(error.InvalidRef, f.validate());
+    values[1].kind.binary.subbyte = 5;
+    try testing.expectError(error.WidthMismatch, f.validate());
     values[1].kind.binary.op = .mul_wrap;
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[1].kind.binary.subbyte = 0;
     f.blocks = &.{
         branches(2, 0, .eq, 1, 1, 2),
         returns(3, 2),
