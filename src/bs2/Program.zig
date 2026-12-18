@@ -6096,10 +6096,7 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
             c_convention = true;
         }
         const info = p.zir.getFnInfo(func);
-        if (instance.len == 0 and p.tag(func) == .func_fancy) {
-            if (!c_convention and !generic.isNoInline(p.zir, func)) return error.UnsupportedSignature;
-            noalias_bits = generic.noaliasBits(p.zir, func, info);
-        }
+        if (instance.len == 0) noalias_bits = generic.noaliasBits(p.zir, func, info);
         break :blk info;
     };
     if (info.total_params_len > max_parameters) return error.UnsupportedSignature;

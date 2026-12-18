@@ -6392,6 +6392,24 @@ test "extern signature edits recheck pointer access and identity at equal ABI wi
     try testing.expectError(error.UnsupportedExpression, s.supply("extern fn f(u64) u64;" ++ caller));
 }
 
+test "ordinary Zig signatures validate noalias on each marked parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn copy(noalias path: [*:0]const u8, noalias buf: [*]u8, ";
+    const body =
+        \\len: usize) usize {
+        \\    if (len != 0) buf[0] = path[0];
+        \\    return len;
+        \\}
+        \\export fn start() usize {
+        \\    var buf: [2]u8 = undefined;
+        \\    return copy("a", &buf, buf.len);
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedSignature, s.begin(head ++ "noalias " ++ body, "start"));
+    try s.begin(head ++ body, "start");
+}
+
 test "C signatures preserve C record pointers and validate noalias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
