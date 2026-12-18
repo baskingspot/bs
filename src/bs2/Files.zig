@@ -494,6 +494,19 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selec
     if (ref == .bool_true or ref == .bool_false) return ref == .bool_true;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     switch (p.tag(i)) {
+        .has_decl => {
+            const args = try p.memberArgs(i);
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try names.read(&p.zir, args.owner, null, &fields);
+            var origin: Origin = .empty;
+            if (files.binding_predicate) return error.NameTooDeep;
+            files.binding_predicate = true;
+            defer files.binding_predicate = false;
+            const ty = try files.memberType(budget.scratch, files.by_path.get(p.file_path).?, null, path, budget.reached, &origin);
+            const owner = &ty.file.program;
+            const container = namespace.containerIndex(&owner.zir, ty.ref) orelse return error.ExpectedNamespace;
+            return names.hasDecl(&owner.zir, &owner.decls, container, args.literal orelse return error.UnsupportedExpression);
+        },
         .bool_not => return !try files.condition(p, p.data(i).un_node.operand, budget),
         .bool_br_and, .bool_br_or => |tag| {
             const branch = p.zir.extraData(Inst.BoolBr, p.data(i).pl_node.payload_index);
@@ -523,11 +536,12 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selec
     if (files.platformComparison(p, i, null)) |cmp| return (try cmp.resolve(.builtin)).?;
     if (Program.comparisonOp(p.tag(i))) |op| {
         const bin = p.storeOperands(i);
-        if ((op == .eq or op == .neq) and (bin.lhs == .void_type or bin.rhs == .void_type)) {
-            const other = if (bin.lhs == .void_type) bin.rhs else bin.lhs;
+        const ty = if (bin.lhs == .void_type or bin.lhs == .type_type) bin.lhs else bin.rhs;
+        if ((op == .eq or op == .neq) and (ty == .void_type or ty == .type_type)) {
+            const other = if (bin.lhs == ty) bin.rhs else bin.lhs;
             const query = other.toIndex() orelse return error.UnsupportedExpression;
             if (p.tag(query) != .typeof_builtin) return error.UnsupportedExpression;
-            // A platform can export either a function or a void placeholder.
+            // A platform can export a function, a namespace or a void placeholder.
             // Inspect the declaration without analyzing the function body.
             const value = try p.scalarBody(p.blockBody(query));
             switch (p.tag(value.toIndex() orelse return error.UnsupportedExpression)) {
@@ -543,6 +557,11 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selec
             const bound = try files.bind(.scalar, budget.scratch, files.by_path.get(p.file_path).?, path, budget.reached, &origin);
             const owner = &bound.file.program;
             if (owner.tree.nodeTag(bound.decl.src_node) == .fn_decl) return op == .neq;
+            if (ty == .type_type) {
+                const def = try files.memberType(budget.scratch, files.by_path.get(p.file_path).?, null, path, budget.reached, &origin);
+                if (namespace.containerIndex(&def.file.program.zir, def.ref) == null) return error.UnsupportedExpression;
+                return op == .eq;
+            }
             if (bound.decl.kind != .@"const" or bound.decl.type_body != null) return error.UnsupportedExpression;
             if (try owner.scalarBody(bound.decl.value_body orelse return error.UnsupportedExpression) != .void_value) return error.UnsupportedExpression;
             return op == .eq;
@@ -618,14 +637,79 @@ pub fn bindFactory(files: *Files, scratch: Allocator, caller: *const File, body:
     if (body.len != 4) return null;
     const p = &caller.program;
     const call = Program.generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
+    return files.resolveFactory(scratch, caller, .decl(call.name), call, reached);
+}
+
+fn resolveFactory(files: *Files, scratch: Allocator, caller: *const File, path: names.Path, call: Program.generic.Call, reached: *std.ArrayList(Namespace)) !?BoundFactory {
     var origin: Origin = .empty;
-    const target = try files.bind(.factory, scratch, caller, .decl(call.name), reached, &origin);
+    const target = try files.bind(.factory, scratch, caller, path, reached, &origin);
     const value = try target.file.program.factory(target.index, caller, scratch, call, files.abi) orelse return null;
     return .{ .file = target.file, .value = value };
 }
 
-fn checkAlias(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !void {
-    for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+fn explicitType(p: *const Program, decl: Program.Decl) !bool {
+    const ty = decl.type_body orelse return false;
+    return decl.linkage == .normal and ty.len == 1 and try p.result(ty) == .type_type;
+}
+
+const AliasValue = struct {
+    body: []const Inst.Index,
+    steps: []const Inst.Index,
+    ref: Inst.Ref,
+
+    fn factory(value: AliasValue, files: *Files, scratch: Allocator, file: *const File, reached: *std.ArrayList(Namespace)) !?BoundFactory {
+        const p = &file.program;
+        const i = value.ref.toIndex() orelse return null;
+        if (p.tag(i) == .call) {
+            const call = try Program.generic.directCall(p.zir, value.steps, value.ref, &.{});
+            return files.resolveFactory(scratch, file, .decl(call.name), call, reached);
+        }
+        if (p.tag(i) != .field_call) return null;
+        if ((try names.setPrefix(&p.zir, value.steps, value.ref)).len != 0) return error.UnsupportedSignature;
+        const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
+        const name = p.zir.nullTerminatedString(call.data.field_name_start);
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, call.data.obj_ptr, name, &fields);
+        return try files.resolveFactory(scratch, file, path, .{ .inst = i, .name = name, .start = call.end, .count = call.data.flags.args_len, .params = &.{} }, reached) orelse error.UnsupportedSignature;
+    }
+};
+
+fn aliasValue(files: *Files, scratch: Allocator, p: *const Program, decl: Program.Decl, typed: bool, reached: *std.ArrayList(Namespace)) !AliasValue {
+    const init = decl.value_body orelse return error.ExpectedNamespace;
+    const body = if (typed) try files.typeBody(scratch, p, init, reached) else try files.selectedBody(scratch, p, init, reached);
+    const raw = try p.result(body);
+    const steps = body[0 .. body.len - 1];
+    // AstGen pushes the declaration coercion into each value exit.
+    if (typed and steps.len != 0 and raw == steps[steps.len - 1].toRef() and p.tag(steps[steps.len - 1]) == .as_node) {
+        const ref = try p.scalarBody(body);
+        if (ref != raw) return .{ .body = body, .steps = steps[0 .. steps.len - 1], .ref = ref };
+    }
+    return .{ .body = body, .steps = steps, .ref = raw };
+}
+
+// A labeled type initializer can have early exits. Only consume a guard
+// when its false edge rejoins and its true edge exits the same label.
+fn typeBody(files: *Files, scratch: Allocator, p: *const Program, init: []const Inst.Index, reached: *std.ArrayList(Namespace)) ![]const Inst.Index {
+    const body = try files.selectedBody(scratch, p, init, reached);
+    const label = (try p.result(body)).toIndex() orelse return body;
+    if (p.tag(label) != .block) return body;
+    if (body.len != 2 or body[0] != label) return error.UnsupportedExpression;
+    var arm = p.blockBody(label);
+    var budget: Selector = .{ .scratch = scratch, .reached = reached };
+    while (arm.len >= 3 and p.tag(arm[0]) == .block and p.tag(arm[1]) == .ensure_result_used) {
+        const guard = arm[0];
+        if (p.data(arm[1]).un_node.operand != guard.toRef()) return error.UnsupportedExpression;
+        const branch = try p.conditional(guard);
+        if (branch.no.len != 1 or try p.voidTarget(branch.no[0]) != guard or try p.breakTarget(branch.yes[branch.yes.len - 1]) != label) return error.UnsupportedExpression;
+        const cond = try p.scalarResult(p.blockBody(guard), branch.condition);
+        arm = if (try files.condition(p, cond, &budget)) branch.yes else arm[2..];
+    }
+    if (try p.breakTarget(arm[arm.len - 1]) != label) return error.UnsupportedExpression;
+    return files.selectedBody(scratch, p, arm, reached);
+}
+
+fn checkAlias(p: *const Program, steps: []const Inst.Index, ref: Inst.Ref) !void {
+    for (steps) |i| switch (p.tag(i)) {
         .import, .decl_val, .decl_ref, .ref, .field_ptr, .field_ptr_load => {},
         else => return error.ExpectedNamespace,
     };
@@ -692,11 +776,12 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                 const user = if (origin.alias) |a| a.file else caller;
                 if (qualified and file != user and !decl.is_pub) return error.PrivateFunction;
                 try p.checkDecl(decl);
-                if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.ExpectedNamespace;
-                const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
-                const ty = try p.result(body);
-                if (!try p.membershipType(body, ty)) {
-                    try checkAlias(p, body, ty);
+                if (decl.kind != .@"const" or decl.linkage != .normal) return error.ExpectedNamespace;
+                if (decl.type_body != null and !try explicitType(p, decl)) return error.ExpectedNamespace;
+                const value = try files.aliasValue(scratch, p, decl, decl.type_body != null, reached);
+                const ty = value.ref;
+                if (!try p.membershipType(value.body, ty)) {
+                    try checkAlias(p, value.steps, ty);
                     const alias = try names.read(&p.zir, ty, null, fields[0..rest]);
                     start = alias.start;
                     rest -= alias.fields.len;
@@ -749,6 +834,9 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
     origin.* = Origin.path(null, origins[rest..]);
     var scope = enclosing;
     var public = false;
+    // An explicit type alias must resolve to a namespace before any of
+    // the caller's remaining selectors can use a value as a receiver.
+    var type_end: ?usize = null;
     aliases: for (0..64) |_| switch (start) {
         .import => |literal| {
             scope = null;
@@ -787,7 +875,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.ExpectedNamespace;
                 const body = decl.value_body orelse return error.ExpectedNamespace;
                 const ref = try p.result(body);
-                try checkAlias(p, body, ref);
+                try checkAlias(p, body[0 .. body.len - 1], ref);
                 const alias = try names.read(&p.zir, ref, null, fields[0..rest]);
                 start = alias.start;
                 rest -= alias.fields.len;
@@ -800,22 +888,30 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             if (public and !decl.is_pub) return error.PrivateFunction;
             try p.checkDecl(decl);
             public = false;
+            if (type_end) |end| if (rest > end) {
+                type_end = null;
+            };
             if (rest == fields.len) {
                 if (kind == .scalar or kind == .projection) return .{ .file = file, .decl = decl, .index = index };
                 if (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl) {
+                    if (type_end != null) return error.ExpectedNamespace;
                     if (kind == .alias) return null;
                     return .{ .file = file, .index = index, .member = null };
                 }
             }
             if (decl.kind != .@"const") return error.ExpectedNamespace;
             const direct_method = kind == .call and rest + 1 == fields.len and decl.linkage == .normal;
-            if (decl.type_body != null and !direct_method) {
+            const typed = try explicitType(p, decl);
+            if (typed and type_end == null) type_end = rest;
+            if (decl.type_body != null and !typed and type_end != null) return error.ExpectedNamespace;
+            if (decl.type_body != null and !typed and !direct_method) {
                 if (kind == .projection and rest + 1 == fields.len and decl.linkage == .normal)
                     return .{ .file = file, .decl = decl, .index = null, .field = fields[rest] };
                 return error.ExpectedNamespace;
             }
-            const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
-            const ref = try p.result(body);
+            const selected = try files.aliasValue(scratch, p, decl, typed, reached);
+            const body = selected.body;
+            const ref = selected.ref;
             if (kind == .projection and rest + 1 == fields.len) {
                 const bound: ScalarDecl = .{ .file = file, .decl = decl, .index = index, .field = fields[rest] };
                 if (bound.isTypeId()) return bound;
@@ -835,14 +931,15 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     return .{ .file = bound.file, .decl = found, .index = null, .owner = factory.owner };
                 }
             }
-            if (direct_method and decl.type_body == null) {
-                if (try files.bindFactory(scratch, file, body, reached)) |bound| {
+            if (direct_method and (decl.type_body == null or typed)) {
+                const factory = if (typed) try selected.factory(files, scratch, file, reached) else try files.bindFactory(scratch, file, body, reached);
+                if (factory) |bound| {
                     // Sema must validate the specialization before looking up its method.
                     origin.* = origins[rest];
                     return .{ .file = bound.file, .index = bound.value.origin.file, .member = null, .factory_method = .{ .factory = bound.value, .name = fields[rest] } };
                 }
             }
-            if ((kind == .call or kind == .projection) and rest < fields.len and decl.linkage == .normal) {
+            if (type_end == null and (kind == .call or kind == .projection) and rest < fields.len and decl.linkage == .normal) {
                 const value = if (decl.type_body != null) try p.scalarResult(body, ref) else ref;
                 if (value.toIndex()) |i| if ((decl.type_body == null and p.tag(i) == .struct_init) or
                     (direct_method and (p.tag(i) == .call or p.tag(i) == .field_call)))
@@ -853,7 +950,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     return .{ .file = file, .index = index, .member = null, .receiver = receiver };
                 };
             }
-            if (decl.type_body != null) return error.ExpectedNamespace;
+            if (decl.type_body != null and !typed) return error.ExpectedNamespace;
             if (decl.linkage == .normal and body.len == 2 and ref == body[0].toRef() and
                 p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .this)
             {
@@ -915,7 +1012,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     // the selectors that follow it in the original query.
                     if (kind == .projection and nested.len > 2) {
                         const value = try p.result(nested);
-                        try checkAlias(p, nested, value);
+                        try checkAlias(p, nested[0 .. nested.len - 1], value);
                         const alias = try names.read(&p.zir, value, null, fields[0 .. rest + 1]);
                         if (alias.start != .import) return error.ExpectedNamespace;
                         start = alias.start;
@@ -934,7 +1031,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 }
             }
             // A final name alone cannot prove that discarding the initializer preserves its effects.
-            if (kind == .alias or kind == .factory) try checkAlias(p, body, ref);
+            if (type_end != null or kind == .alias or kind == .factory) try checkAlias(p, selected.steps, ref);
             const alias = names.read(&p.zir, ref, null, fields[0..rest]) catch return error.ExpectedNamespace;
             start = alias.start;
             // Calling a file alias as a function fails at the alias use,

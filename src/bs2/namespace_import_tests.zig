@@ -27,6 +27,68 @@ test "an imported config snapshots a null optional record beside a scalar" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "a type alias selects its namespace before binding the call across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const choice =
+        \\const lib = @import("lib.zig");
+        \\pub const Choice: type = pick: {
+        \\    if (@hasDecl(lib, "Override")) {
+        \\        if (@TypeOf(lib.Override) != type) break :pick lib.Legacy;
+        \\        break :pick lib.Override;
+        \\    }
+        \\    break :pick lib.Default;
+        \\};
+    ;
+    const fallback = "pub const Default = struct { pub fn call() u8 { return 29; } };";
+    const custom = "pub const Override = struct { pub fn call() u8 { return 53; } };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"api.zig\").Choice.call(); }" },
+        .{ .path = "api.zig", .bytes = choice },
+        .{ .path = "lib.zig", .bytes = fallback },
+    };
+    try tests.checkFiles(&s, &files, "start", 29);
+    files[2].bytes = fallback ++ custom;
+    try tests.checkFiles(&s, &files, "start", 53);
+    files[2].bytes = custom;
+    try tests.checkFiles(&s, &files, "start", 53);
+    try testing.expectEqual(2, s.committed.?.reused);
+    files[2].bytes = "pub fn Override() void {} pub const Legacy = struct { pub fn call() u8 { return 61; } };";
+    try tests.checkFiles(&s, &files, "start", 61);
+    files[2].bytes = custom;
+    files[1].bytes = "pub const Choice: u8 = @import(\"lib.zig\").Override;";
+    try testing.expectError(error.ExpectedNamespace, s.beginFiles(&files, "start"));
+    files[1].bytes =
+        \\const Obj = struct { n: u8, pub fn call(self: Obj) u8 { return self.n; } };
+        \\const obj = Obj{ .n = 4 };
+        \\pub const Choice: type = obj;
+    ;
+    try testing.expectError(error.ExpectedNamespace, s.beginFiles(&files, "start"));
+    files[1].bytes = "pub const Choice: type = @import(\"lib.zig\").Override;";
+    try tests.checkFiles(&s, &files, "start", 53);
+}
+
+test "a labeled type alias selects the imported factory before specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const lib = @import("lib.zig");
+        \\pub const Choice: type = pick: {
+        \\    if (@hasDecl(lib, "Override")) break :pick lib.Override;
+        \\    break :pick switch (@import("builtin").zig_backend) {
+        \\        .stage2_powerpc => lib.Other,
+        \\        else => lib.Make(
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"api.zig\").Choice.call(); }" },
+        .{ .path = "api.zig", .bytes = source ++ "7), }; };" },
+        .{ .path = "lib.zig", .bytes = "pub fn Make(comptime k: u8) type { return struct { pub fn call() u8 { return k + 8; } }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 15);
+    files[1].bytes = source ++ "23), }; };";
+    try tests.checkFiles(&s, &files, "start", 31);
+}
+
 test "nested record parameters preserve padded integers and their file defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
