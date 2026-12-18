@@ -18,6 +18,7 @@ const Dwarf = @import("dwarf").Dwarf;
 pub const Startup = enum {
     status,
     error_void,
+    error_status,
 
     /// The initial call has a rel32 displacement at byte one.
     pub fn bytes(mode: Startup) []const u8 {
@@ -27,6 +28,8 @@ pub const Startup = enum {
             .status => call ++ "\x0f\xb6\xf8" ++ exit, // movzbl %al, %edi
             // Every error, including the test runner's skip code, exits 1.
             .error_void => call ++ "\x31\xff\x84\xc0\x40\x0f\x95\xc7" ++ exit, // xor edi,edi; test al,al; setne dil
+            // !u8 returns the status in AL and the successful payload in AH.
+            .error_status => call ++ "\xbf\x01\x00\x00\x00\x84\xc0\x75\x03\x0f\xb6\xfc" ++ exit, // mov edi,1; test al,al; jnz +3; movzx edi,ah
         };
     }
 };

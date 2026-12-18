@@ -232,8 +232,10 @@ const Snapshot = struct {
         switch (signature.result) {
             .plain_void => {}, // Sema returns zero for void.
             .error_void => s.startup = .error_void,
-            .error_scalar => return error.UnsupportedEntry,
-            .scalar => |ty| if (ty != .integer or ty.integer != ir.Width.byte.integer()) return error.UnsupportedEntry,
+            .scalar, .error_scalar => |ty| {
+                if (ty != .integer or ty.integer != ir.Width.byte.integer()) return error.UnsupportedEntry;
+                if (signature.result == .error_scalar) s.startup = .error_status;
+            },
         }
         s.entry = main.symbol;
         try queue.demand(main);
