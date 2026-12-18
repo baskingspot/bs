@@ -5,6 +5,80 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested enum resolves its own tag alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const S = struct { const E = enum(E.IntTag) { const IntTag = u16; a, b }; };
+        \\    const val: S.E = .b;
+        \\    return @sizeOf(S.E) + @backingInt(val);
+        \\}
+    , "start", 3);
+}
+
+test "nested pointer alias calls a sibling type function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const S = struct {
+        \\        fn T() type { return struct { _: i32 }; }
+        \\        const P = *align(@alignOf(T())) [@sizeOf(T())]u8;
+        \\    };
+        \\    return @alignOf(S.P);
+        \\}
+    , "start", 8);
+}
+
+test "self reference through fn ptr field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const A = struct { f: *const fn (A) u8, n: u8 };
+        \\        fn foo(a: A) u8 { return a.n; }
+        \\    };
+        \\    var a: S.A = undefined;
+        \\    a.n = 78;
+        \\    a.f = S.foo;
+        \\    return a.f(a);
+        \\}
+    , "start", 78);
+}
+
+test "nested type alias follows sibling and file dependencies across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() usize {
+        \\    const S = struct {
+        \\        const Item = u16;
+        \\        const Row = [count + 1]Item;
+        \\    };
+        \\    return @sizeOf(S.Row);
+        \\}
+    ;
+    try tests.checkSource(&s, "const count = 2;\n" ++ body, "start", 6);
+    try tests.checkSource(&s, "const count = 4;\n" ++ body, "start", 10);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try tests.checkSource(&s, "const pad = 99; const count = 4;\n" ++ body, "start", 10);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "explicit enum member does not fall back to the file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.MissingMember, s.begin(
+        \\const IntTag = u32;
+        \\export fn start() usize {
+        \\    const S = struct { const E = enum(E.IntTag) { a, b }; };
+        \\    return @sizeOf(S.E);
+        \\}
+    , "start"));
+}
+
 test "indexed local functions retain their owner in direct and indirect calls across edits" {
     const source =
         \\fn invoke(f: *const fn (u8) u8) u8 { return f(3); }

@@ -95,7 +95,7 @@ pub const RecordOutput = struct {
         const mem = &graph.mem;
         var remaining: usize = max_values;
         for (out.ty.fields) |field| {
-            if (field.ty == .void_value) continue;
+            if (field.fixed or field.ty == .void_value) continue;
             var ty = field.ty;
             var base = field.offset;
             if (ty == .tagged) {
@@ -135,7 +135,7 @@ pub const RecordOutput = struct {
                 try out.words.append(arena, .{ .offset = base + 8, .width = .qword, .bits = len, .bytes = null });
                 continue;
             }
-            const width = if (ty == .array) ty.array.leaf.elem.storage() else try ty.storage();
+            const width = if (ty == .array) (try ty.array.scalar()).storage() else try ty.storage();
             const count = if (ty == .array) ty.array.count() else 1;
             if (count > max_values / 2 -| out.words.items.len) return error.NoSpaceLeft;
             const size = @backingInt(width) / 8;

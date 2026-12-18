@@ -5,6 +5,35 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an undefined record keeps the length of a zero-stride field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() usize {
+        \\    var r: struct { a: [2]void, i: usize } = undefined;
+        \\    r = .{ .a = .{ {}, {} }, .i =
+    ;
+    const suffix = " }; if (r.a[r.i] != {}) return 0; return r.i; }";
+    try tests.checkSource(&s, prefix ++ "1" ++ suffix, "start", 1);
+    try tests.checkSource(&s, prefix ++ "2" ++ suffix, "start", error.OutOfBounds);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var r: struct { a: [1]u0, b: [2]u8 } = undefined;
+        \\    r = .{ .b = .{ 17, 42 }, .a = .{0} };
+        \\    return r.b[r.a.len];
+        \\}
+    , "start", 42);
+}
+
+test "a comptime whole store defines a packed local before its first read" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { comptime { var p: packed struct { a: u8, b: void } = undefined; ";
+    const suffix = "if (p.a != 123) @compileError(\"wrong field\"); } return 7; }";
+    try tests.checkSource(&s, prefix ++ "p = .{ .a = 123, .b = {} };" ++ suffix, "start", 7);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "p = .{ .a = p.a, .b = {} };" ++ suffix, "start"));
+}
+
 test "runtime safety statements may repeat and nest without removing Debug checks" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -130,6 +130,23 @@ test "packed field pointer aliases an initially undefined local" {
     , "start", 78);
 }
 
+test "packed aliases define only the bits written through them" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(ptr: anytype) u8 { return ptr.*; }
+        \\export fn start() u8 {
+        \\    const P = packed struct { lo: u3, hi: u5 };
+        \\    var p: P = undefined;
+        \\    const ptr = &p.lo;
+    ;
+    try tests.checkSource(&s, head ++ "ptr.* = 5; return ptr.*; }", "start", 5);
+    try tests.checkSource(&s, head ++ "p = .{ .hi = 7, .lo = 3 }; return ptr.*; }", "start", 3);
+    inline for (.{ "return ptr.*;", "return read(ptr);", "_ = ptr; return @bitCast(p);", "_ = ptr; const raw: *u8 = @ptrCast(&p); return raw.*;" }) |read| {
+        try testing.expectError(error.Uninitialized, s.begin(head ++ "p.hi = 3; " ++ read ++ " }", "start"));
+    }
+}
+
 test "generic packed field borrows specialize by offset and mutate the caller" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

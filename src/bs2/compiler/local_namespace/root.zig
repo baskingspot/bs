@@ -114,7 +114,7 @@ pub fn container(zir: *const Zir, decl: Inst.Declaration.Unwrapped) ?Inst.Index 
     if (decl.kind != .@"const" or body.len != 2) return null;
     const last = zir.instructions.get(@backingInt(body[1]));
     if (last.tag != .break_inline or last.data.@"break".operand != body[0].toRef()) return null;
-    return ownerIndex(zir, body[0].toRef());
+    return containerIndex(zir, body[0].toRef());
 }
 
 /// AstGen captures the declaration name in `const T = struct { n: u8 =
@@ -122,10 +122,13 @@ pub fn container(zir: *const Zir, decl: Inst.Declaration.Unwrapped) ?Inst.Index 
 /// only the declaration that introduced this exact type can mean self.
 pub fn capturedSelf(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Index, slot: u16) bool {
     const cap = captures(zir, owner)[slot].unwrap();
-    if (cap != .decl_val) return false;
+    const name = switch (cap) {
+        .decl_val, .decl_ref => |name| name,
+        else => return false,
+    };
     for (decls) |index| {
         const decl = zir.getDeclaration(index);
-        if (decl.kind == .@"const" and decl.name == cap.decl_val and container(zir, decl) == owner) return true;
+        if (decl.kind == .@"const" and decl.name == name and container(zir, decl) == owner) return true;
     }
     return false;
 }

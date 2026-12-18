@@ -7,6 +7,134 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "assignment into an undefined record initializes captured elements and snapshots string bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Item = struct { x: u8 = 3, comptime tag: u64 = 7 };
+        \\    const R = struct { items: [2]Item, bytes: [2]u8, z: [2]void };
+        \\    var p = "ab";
+        \\    var r: R = undefined;
+        \\    r = .{ .items = .{ .{}, .{ .x = 9 } }, .bytes = p.*, .z = .{ {}, {} } };
+        \\    const saved = r.bytes;
+        \\    r.bytes[0] = 0;
+        \\    p = "xy";
+        \\    const P = packed struct { lo: u3, hi: u5 };
+        \\    var bits: P = undefined;
+        \\    const alias = &bits.hi;
+        \\    alias.* = @intCast(r.items[1].x);
+        \\    bits.lo = @intCast(r.items[0].x);
+        \\    return @as(u8, @bitCast(bits)) + saved[0] + p[2] + @as(u8, @intCast(r.z.len));
+        \\}
+    , "start", 174);
+}
+
+test "union snapshots keep captured defaults and nested alias reads across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn main() u8 {
+        \\    const Scope = struct { const Row = [count]u16; };
+        \\    const Item = struct { x: u8 = 3, comptime tag: u64 = k };
+        \\    const R = struct { items: [2]Item, bytes: [2]u8, comptime marker: u32 = 7 };
+        \\    const U = union { r: R };
+        \\    var p = "ab";
+        \\    var r = R{ .items = .{ .{}, .{ .x = 9 } }, .bytes = p.* };
+        \\    p = "xy";
+        \\    var u = U{ .r = r };
+        \\    _ = &u;
+        \\    r.bytes[0] = 0;
+        \\    r.items[0].x = 0;
+        \\    if (@sizeOf(R) != 4) return 1;
+        \\    return u.r.bytes[0] + u.r.items[0].x + u.r.items[1].x + @as(u8, @intCast(u.r.items[1].tag)) + @as(u8, @intCast(u.r.marker)) + p[2] + @sizeOf(Scope.Row);
+        \\}
+    ;
+    try tests.checkSource(&s, "const k = 11; const count = 3;\n" ++ body, "main", 133);
+    try tests.checkSource(&s, "const k = 17; const count = 3;\n" ++ body, "main", 139);
+    try testing.expectError(error.OutOfRange, s.begin("const k = -1; const count = 3;\n" ++ body, "main"));
+    try tests.checkSource(&s, "const k = 17; const count = 5;\n" ++ body, "main", 143);
+    try tests.checkSource(&s, "const pad = 0; const k = 17; const count = 5;\n" ++ body, "main", 143);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "a reassigned string pointer keeps its fixed extent including the accessible zero" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var p = "ab";
+        \\    const first = p[0..p.len + 1].*;
+        \\    p = "cd";
+        \\    const second = p.*;
+        \\    const tail = "xyz"[1..4].*;
+        \\    return first[0] + first[2] + second[1] + second[2] + tail[2];
+        \\}
+    , "main", 197);
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(
+        \\export fn main() u8 { var p = "ab"; p = "xyz"; return p[0]; }
+    , "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\export fn main() u8 { var p = "ab"; const a = [2:7]u8{ 1, 2 }; p = &a; return p[0]; }
+    , "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\fn bad() []const u8 { var p = "ab"; var a = "cd".*; p = &a; return p; }
+        \\export fn main() u8 { return bad()[0]; }
+    , "main"));
+}
+
+test "reassigning a pointer to an aligned array preserves alignment and mutable storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a: [2:7]u8 align(8) = .{ 1, 2 };
+        \\    var b: [2:7]u8 align(8) = .{ 3, 4 };
+        \\    var p = &a;
+        \\    const old = p.*;
+        \\    p = &b;
+        \\    const view: []align(8) u8 = p;
+        \\    view[0] = 32;
+        \\    return old[1] + b[0] + p[2];
+        \\}
+    , "main", 41);
+}
+
+test "string array copies preserve or drop the sentinel independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a: [2:0]u8 = "ab".*;
+        \\    var b: [2]u8 = "ab".*;
+        \\    var c = @as([2]u8, "ab".*);
+        \\    a[0] = 1;
+        \\    b[0] = 2;
+        \\    c[0] = 4;
+        \\    return a[0] + a[2] + b[0] + c[0] + "ab"[0];
+        \\}
+    , "main", 104);
+    try testing.expectError(error.TypeMismatch, s.compile("export fn main() u8 { var a: [2:1]u8 = \"ab\".*; a[0] = 1; return a[0]; }", "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.compile("export fn main() u8 { const a: [2]u8 = \"ab\".*; return a[2]; }", "main"));
+}
+
+test "a union copies a record containing coerced sentinel arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const S = struct { a: [3]u8, b: [2]u8 };
+        \\    const U = union { s: S };
+        \\    const bytes = [2:7]u8{ 4, 5 };
+        \\    var source = S{ .a = "abc".*, .b = bytes };
+        \\    var u = U{ .s = source };
+        \\    source.a[2] = 0;
+        \\    _ = &u;
+        \\    return u.s.a[2] + u.s.b[0] + u.s.b[1];
+        \\}
+    , "main", 108);
+}
+
 test "dereferenced strings initialize independent mutable byte arrays" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -5,6 +5,144 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "captured records keep their identity and defaults in stored arrays and fixed fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const A = struct { x: u8 = 7 };
+        \\    const B = struct { x: u8 = 7 };
+        \\    const R = struct { values: [2]A, comptime tag: A =
+    ;
+    const init = "{}, other: B }; const r = R{ .values = .{ .{}, .{ .x = 21 } }, .other = .{}, .tag = ";
+    const tail = " }; if (@sizeOf(R) != 3) return 0; return r.values[0].x + r.values[1].x + r.tag.x + r.other.x; }";
+    try tests.checkSource(&s, head ++ "A" ++ init ++ "A{ .x = 7 }" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "A" ++ init ++ "A{}" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "B" ++ init ++ "A{ .x = 7 }" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "A" ++ init ++ "B{ .x = 7 }" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "A" ++ init ++ "A{ .x = 8 }" ++ tail, "start"));
+}
+
+test "fixed fields have no storage and writes must preserve their value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const R = struct { x: u8, comptime k: u64 = 37 }; export fn start() u8 { ";
+    const init = "var r: R = .{ .x = 5, .k = 37 }; ";
+    try tests.checkSource(&s, head ++ init ++
+        \\r.k = 37;
+        \\if (@sizeOf(R) != 1 or @alignOf(R) != 1) return 1;
+        \\return r.x + @as(u8, @intCast(r.k)); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const r: R = .{ .x = 5, .k = 38 }; return r.x; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ init ++ "r.k = 38; return r.x; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ init ++ "r.k = r.x; return r.x; }", "start"));
+}
+
+test "fixed aggregates compare in logical order including subfield writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const T = struct { a: u32, b: u8 };
+        \\const R = struct { comptime first: [2]u32 = [2]u32{ 1, 2 }, comptime second: T = T{ .a = 3, .b = 4 }, data: u8 };
+        \\export fn start() u8 {
+        \\    var r: R = .{ .data = 36, .first = .{ 1, 2 }, .second = .{ .a = 3, .b = 4 } };
+    ;
+    try tests.checkSource(&s, head ++
+        \\    r.first = [2]u32{ 1, 2 };
+        \\    r.second = T{ .b = 4, .a = 3 };
+        \\    r.first[1] = 2;
+        \\    r.second.b = 4;
+        \\    return r.data + @as(u8, @intCast(r.first[1])) + r.second.b;
+        \\}
+    , "start", 42);
+    inline for (.{ "r.first = [2]u32{ 2, 1 }", "r.second = T{ .b = 3, .a = 4 }", "r.first[1] = 1", "r.second.b = 3" }) |store| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ store ++ "; return r.data; }", "start"));
+    }
+}
+
+test "fixed callbacks compare targets even when signatures and results agree" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const R = struct {
+        \\        comptime f: fn () u8 = one,
+        \\        comptime ptr: *const fn () u8 = one,
+        \\        fn one() u8 { return 21; }
+        \\        fn other() u8 { return 21; }
+        \\    };
+        \\    if (@sizeOf(R) != 0) return 1;
+        \\    const r: R = .{ .ptr = R.
+    ;
+    const tail = " }; return r.f() + (r.ptr)(); }";
+    try tests.checkSource(&s, head ++ "one" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "other" ++ tail, "start"));
+}
+
+test "captured array elements preserve defaults and order through concatenation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Item = struct { x: u8 = 9, y: u32 = 55, comptime k: u64 = 7 };
+        \\    const Batch = struct { items: [3]Item };
+        \\    const b = Batch{ .items = .{Item{ .x = 24 }} ++ @as([2]Item, @splat(.{})) };
+        \\    if (@sizeOf(Batch) != 24 or b.items[0].x != 24 or b.items[2].k != 7 or b.items[1].y != 55) return 1;
+        \\    return b.items[0].x + b.items[1].x + b.items[2].x;
+        \\}
+    , "start", 42);
+}
+
+test "local array fields distinguish equal-layout record types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const A = struct { x: u8 };
+        \\    const B = struct { x: u8 };
+        \\    const Pair = struct { items: [2]A, other: B };
+        \\    const p = Pair{ .other = .{ .x = 4 }, .items = .{ .{ .x = 1 },
+    ;
+    const tail = "{ .x = 38 } } }; return p.other.x + p.items[1].x; }";
+    try tests.checkSource(&s, head ++ "A" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "B" ++ tail, "start"));
+}
+
+test "a method's local record follows its parent closure for element and extent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() u8 { const Item = struct { x: ";
+    const tail =
+        \\ };
+        \\    const Scope = struct {
+        \\        fn run() u8 {
+        \\            const Batch = struct { items: [@sizeOf(Item)]Item };
+        \\            const b = Batch{ .items = undefined };
+        \\            return @sizeOf(Batch) + b.items.len;
+        \\        }
+        \\    };
+        \\    return Scope.run();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "u16" ++ tail, "start", 6);
+    try tests.checkSource(&s, head ++ "u32" ++ tail, "start", 20);
+}
+
+test "local array and slice fields follow the captured record across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() u8 { const Item = struct { x: ";
+    const tail =
+        \\ };
+        \\    const Batch = struct { items: [3]Item, view: []const Item };
+        \\    const b = Batch{ .items = undefined, .view = &.{Item{ .x = 7 }} };
+        \\    return @sizeOf(Batch) + @as(u8, @intCast(b.view[0].x));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "u8" ++ tail, "start", 31);
+    try tests.checkSource(&s, head ++ "u32" ++ tail, "start", 39);
+}
+
 test "record field alignment changes borrow type even when offsets and stride stay fixed" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

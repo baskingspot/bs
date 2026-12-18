@@ -40,6 +40,15 @@ pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter, outer: []con
     if (tags[@backingInt(index)] != .ptr_type) return null;
     const ptr = data[@backingInt(index)].ptr_type;
     const block = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type.toIndex() orelse return null;
+    const proto = try decodeFunction(zir, block, buf, outer) orelse return null;
+    if (ptr.flags.has_align) return error.UnsupportedAlignment;
+    if (ptr.size != .one or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
+    return proto;
+}
+
+pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []const Binding) !?Callback {
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
     if (tags[@backingInt(block)] != .block_inline) return null;
     const extra = zir.extraData(Inst.Block, data[@backingInt(block)].pl_node.payload_index);
     const inner = zir.bodySlice(extra.end, extra.data.body_len);
@@ -53,9 +62,6 @@ pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter, outer: []con
         },
         else => return null,
     }
-    if (ptr.flags.has_align) return error.UnsupportedAlignment;
-    if (ptr.size != .one or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
-
     // fnProtoExprInner emits the return expression between the parameters
     // and the function, rather than in a separate declaration return body.
     const info = zir.getFnInfo(func);
@@ -71,6 +77,9 @@ pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter, outer: []con
         const body = ty[0 .. ty.len - 1];
         if (try generic.fixedArray(zir, body, ref, &.{})) |array| {
             out.* = .{ .array = array };
+        } else if (body.len == 1 and body[0].toRef() == ref and generic.captureSlot(zir, body[0]) != null) {
+            // Only the enclosing record can identify this parameter.
+            out.* = .{ .ref = ref };
         } else {
             out.* = .{ .ref = try checkType(zir, body, ref, outer) };
         }

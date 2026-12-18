@@ -10,6 +10,7 @@ const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
 pub const Field = struct {
+    fixed: bool,
     name: []const u8,
     ty: Inst.Ref,
     type_body: []const Inst.Index,
@@ -79,7 +80,9 @@ pub fn member(zir: *const Zir, owner: Inst.Index, name: []const u8) !?Member {
 }
 
 pub fn fields(zir: *const Zir, i: Inst.Index, scratch: []Field) ![]const Field {
-    return structFields(zir, i, scratch, false);
+    const result = try structFields(zir, i, scratch, false);
+    for (result) |field| if (field.fixed) return error.UnsupportedDeclaration;
+    return result;
 }
 
 pub fn structFields(zir: *const Zir, i: Inst.Index, scratch: []Field, captures: bool) ![]const Field {
@@ -87,13 +90,13 @@ pub fn structFields(zir: *const Zir, i: Inst.Index, scratch: []Field, captures: 
     if (inst.tag != .extended or inst.data.extended.opcode != .struct_decl) return error.UnsupportedDeclaration;
     const decl = zir.getStructDecl(i);
     if ((!captures and (decl.layout == .@"packed" or decl.captures.len != 0)) or
-        decl.field_comptime_bits != null) return error.UnsupportedDeclaration;
+        (decl.field_comptime_bits != null and decl.layout != .auto)) return error.UnsupportedDeclaration;
     if (decl.field_names.len > scratch.len) return error.NoSpaceLeft;
     var it = decl.iterateFields();
     while (it.next()) |field| {
         const last = zir.instructions.get(@backingInt(field.type_body[field.type_body.len - 1]));
         if (last.tag != .break_inline) return error.UnsupportedDeclaration;
-        scratch[field.idx] = .{ .name = zir.nullTerminatedString(field.name), .ty = last.data.@"break".operand, .type_body = field.type_body, .align_body = field.align_body, .default_body = field.default_body };
+        scratch[field.idx] = .{ .fixed = field.is_comptime, .name = zir.nullTerminatedString(field.name), .ty = last.data.@"break".operand, .type_body = field.type_body, .align_body = field.align_body, .default_body = field.default_body };
     }
     return scratch[0..decl.field_names.len];
 }

@@ -180,6 +180,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, row: []u8, record: *const 
     // Zig checks defaults even when the initializer overrides them.
     var missing: usize = 0;
     for (record.fields) |field| {
+        if (field.fixed) return error.UnsupportedSignature;
         if (field.ty != .scalar and (addresses == null or field.default_body != null)) return error.UnsupportedSignature;
         const body = field.default_body orelse {
             missing += 1;
