@@ -1488,6 +1488,72 @@ test "tuple coercion widens runtime fields and retains comptime defaults" {
     , "main", 17);
 }
 
+test "tuple parameters coerce saved and literal fields in order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = @Tuple(&.{ u8, u16 });
+        \\fn diff(x: Pair) u16 { return x[1] - x[0]; }
+        \\fn forward(x: struct { u8, u16 }) u16 { return diff(x); }
+        \\fn number() u8 { return 31; }
+        \\export fn main() u16 {
+        \\    const T = @Tuple(&.{ u8, u16 });
+        \\    const S = struct {
+        \\        fn read(x: T) u16 { return forward(x); }
+        \\    };
+        \\    const src = .{ 7, number() };
+        \\    return S.read(src) + S.read(.{ 3, 300 });
+        \\}
+    , "main", 321);
+}
+
+test "tuple variable keeps a fixed record beside a runtime field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn number() u8 { return 31; }
+        \\export fn main() usize {
+        \\    const Bytes = struct { tag: u8, id: usize };
+        \\    var tmp = .{ .id = number(), .name = Bytes{ .id = 20, .tag = 5 } };
+        \\    tmp.id += 1;
+        \\    if (@sizeOf(@TypeOf(tmp)) != 1) return 0;
+        \\    const copy: @TypeOf(tmp) = .{ .id = tmp.id };
+        \\    return copy.id - copy.name.id + tmp.name.tag;
+        \\}
+    , "main", 17);
+}
+
+test "tuple record with a runtime field has storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn number() u8 { return 31; }
+        \\export fn main() usize {
+        \\    const Bytes = struct { id: usize };
+        \\    var tmp = .{ .id = 7, .name = Bytes{ .id = number() } };
+        \\    _ = &tmp;
+        \\    if (@sizeOf(@TypeOf(tmp)) != @sizeOf(Bytes)) return 0;
+        \\    return tmp.name.id - tmp.id;
+        \\}
+    , "main", 24);
+}
+
+test "tuple pointer to a comptime variable follows writes without fixing the field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\export fn main() u8 {
+        \\    comptime var a: u8 = 3;
+        \\    const tuple = .{&a};
+        \\    comptime check(@TypeOf(tuple) == struct { *u8 });
+        \\    a = 19;
+        \\    comptime check(tuple[0].* == 19);
+        \\    return tuple[0].*;
+        \\}
+    , "main", 19);
+}
+
 test "anonymous initializers keep field names, fixed values and auto layout" {
     var s = Session.init(gpa);
     defer s.deinit();

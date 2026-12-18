@@ -810,6 +810,39 @@ fn dependentArray(p: *const Program, field: aggregate.Field) bool {
     return false;
 }
 
+pub fn isTupleDecl(p: *const Program, i: Inst.Index) bool {
+    if (p.tag(i) != .extended) return false;
+    const op = p.data(i).extended.opcode;
+    return op == .tuple_decl or op == .reify_tuple;
+}
+
+fn tupleParameter(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) !?*const Record {
+    var i = ref.toIndex() orelse return null;
+    if (generic.captureSlot(p.zir, i)) |slot| {
+        const scope = enclosing orelse return null;
+        if (scope.factory != null) return null;
+        const capture = namespace.captures(&p.zir, scope.owner)[slot].unwrap();
+        if (capture != .instruction) return null;
+        i = capture.instruction;
+    } else if (p.tag(i) == .decl_val and enclosing == null) {
+        const decl = p.decls.get(try p.declName(ref)) orelse return null;
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+        const body = decl.value_body orelse return null;
+        if (body.len < 2) return null;
+        i = body[body.len - 2];
+        if (!p.isTupleDecl(i) or !aggregate.Tuple.validPrefix(&p.zir, body[0 .. body.len - 2], .file)) return null;
+        try p.checkDecl(decl);
+        if (try p.result(body) != i.toRef()) return null;
+    }
+    if (!p.isTupleDecl(i)) return null;
+    const cache = p.local_records;
+    if (cache.types.get(i)) |record| return record orelse error.UnsupportedSignature;
+    try cache.types.put(cache.arena, i, null);
+    const record = try p.tupleRecord(i, .main_struct_inst);
+    cache.types.getPtr(i).?.* = record;
+    return record;
+}
+
 pub fn tupleRecord(p: *const Program, inst: Inst.Index, owner: Inst.Index) !*const Record {
     const arena = p.local_records.arena;
     const baseline = switch (p.data(owner).extended.opcode) {
@@ -3056,7 +3089,7 @@ pub fn literalVector(p: *const Program, i: Inst.Index) !Vector {
 pub const TypeValue = union(enum) {
     ref: Inst.Ref,
     // Tuple fields keep their nominal identity within this file revision.
-    empty_struct: struct { file: []const u8, inst: Inst.Index, alignment: u32 },
+    tuple_record: struct { file: []const u8, inst: Inst.Index, layout: Layout },
     optional_comptime_int,
     optional: Payload,
     optional_wide: WideChild,
@@ -3094,11 +3127,15 @@ pub const TypeValue = union(enum) {
         }
     };
 
+    pub fn tupleRecord(record: *const Record) TypeValue {
+        return .{ .tuple_record = .{ .file = record.file, .inst = record.inst, .layout = record.layout } };
+    }
+
     pub fn vectorLane(ty: TypeValue) !Lane {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .empty_struct, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
+            .tuple_record, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -3143,7 +3180,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
             .optional, .optional_wide => error.UnsupportedSignature,
-            .empty_struct, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector => unreachable,
+            .tuple_record, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector => unreachable,
         };
     }
 
@@ -3166,7 +3203,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .empty_struct, .pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
+            .tuple_record, .pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
         };
     }
 };
@@ -3224,12 +3261,14 @@ pub const TupleField = struct {
     pub const Constant = union(enum) {
         bits: Int.Literal,
         bytes: []const u8,
+        record: []const u64,
         type_value: TypeValue,
 
         pub fn eql(a: Constant, b: Constant) bool {
             return switch (a) {
                 .bits => |bits| b == .bits and bits == b.bits,
                 .bytes => |bytes| b == .bytes and std.mem.eql(u8, bytes, b.bytes),
+                .record => |words| b == .record and std.mem.eql(u64, words, b.record),
                 .type_value => |ty| b == .type_value and std.meta.eql(ty, b.type_value),
             };
         }
@@ -3247,8 +3286,8 @@ pub const TupleField = struct {
     }
 
     pub fn layout(field: TupleField) !Layout {
-        if (field.ty == .empty_struct) return .{ .size = 0, .alignment = field.ty.empty_struct.alignment };
         if (field.fixed != null or field.ty.is(.void_type) or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
+        if (field.ty == .tuple_record) return field.ty.tuple_record.layout;
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
         if (field.ty == .pointer or field.ty == .single_pointer) return .{ .size = 8, .alignment = 8 };
         return (try field.ty.scalar()).layout();
@@ -6690,6 +6729,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         };
         var passing: pointer.Passing = .value;
         var nested: ?Element = null;
+        if (decl.linkage == .normal and !c_abi) {
+            const enclosing = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
+            if (try p.tupleParameter(ref, enclosing)) |tuple| nested = .{ .record = tuple };
+        }
         if (decl.linkage == .normal) if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
             const child = try p.typeOperand(p.data(i).un_node.operand);
             if (try p.resultRecord(child, resolver, context)) |record| {
