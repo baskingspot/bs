@@ -51,6 +51,7 @@ pub const Array = struct {
     mode: Mode,
     params: []const Inst.Index,
     len: Inst.Ref,
+    qualified_len: bool = false,
     elem: Inst.Ref,
 };
 
@@ -473,10 +474,17 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
     const array = zir.instructions.get(@backingInt(body[index]));
     if (array.tag != .array_type) return null;
     const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
+    var qualified_len = false;
     for (body[0..index]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .array_type => if (i.toRef() != bin.rhs) return error.UnsupportedSignature,
         .decl_val => if (i.toRef() != bin.lhs and i.toRef() != bin.rhs) return error.UnsupportedSignature,
-        .decl_ref, .import => if (zir.instructions.items(.tag)[@backingInt(bin.rhs.toIndex() orelse return error.UnsupportedSignature)] != .field_ptr_load) return error.UnsupportedSignature,
+        .decl_ref, .import => {
+            if (i == body[0] and index >= 2 and body[index - 1].toRef() == bin.lhs and
+                zir.instructions.items(.tag)[@backingInt(body[index - 1])] == .field_ptr_load)
+            {
+                qualified_len = true;
+            } else if (zir.instructions.items(.tag)[@backingInt(bin.rhs.toIndex() orelse return error.UnsupportedSignature)] != .field_ptr_load) return error.UnsupportedSignature;
+        },
         .extended => if (captureSlot(zir, i) == null) return error.UnsupportedSignature,
         .int, .int_type, .type_info, .ref, .field_ptr, .field_ptr_load, .div_exact, .add, .mul, .size_of, .bit_size_of => {},
         else => return error.UnsupportedSignature,
@@ -485,6 +493,7 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
         .mode = if (inst.tag == .array_type) .value else if (inst.data.ptr_type.flags.is_mutable) .writable else .read_only,
         .params = params,
         .len = bin.lhs,
+        .qualified_len = qualified_len,
         .elem = bin.rhs,
     };
 }

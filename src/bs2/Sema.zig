@@ -9506,6 +9506,18 @@ const NamedParams = struct {
         return first;
     }
 
+    pub fn arrayLength(params: *NamedParams, ref: Inst.Ref) !u64 {
+        const s = params.sema;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.readLexical(&params.file.program.zir, ref, null, &fields);
+        var walk: ScalarWalk = .{ .container = if (params.enclosing) |e| e.container() else null };
+        const bound = try s.bindConstant(params.file, path, &walk, null);
+        const value = try s.resolveScalar(bound, &walk, 0);
+        if (value != .integer) return error.TypeMismatch;
+        if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+        return std.math.cast(u64, value.integer.number) orelse error.OutOfRange;
+    }
+
     pub fn siblingSet(params: *NamedParams, ref: Inst.Ref) !?Program.ErrorSet {
         const scope = params.enclosing orelse return null;
         if (scope.source == null or scope.factory != null) return null;

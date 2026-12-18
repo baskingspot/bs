@@ -5004,9 +5004,12 @@ pub const Signature = struct {
         return .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
     }
 
-    fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array) !void {
-        if (array.mode != .value) return sig.arrayParameter(index, try fixedArray(sig.instance, p, array), array.mode);
-        const len = try dimension(sig.instance, p, array.params, array.len, 0);
+    fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
+        const len = if (array.qualified_len) blk: {
+            if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+            break :blk try resolver.arrayLength(array.len);
+        } else try dimension(sig.instance, p, array.params, array.len, 0);
+        if (array.mode != .value) return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, len), array.mode);
         var child = array.elem;
         // A zero row length denotes a one-dimensional parameter in the cached signature.
         var row_len: u32 = 0;
@@ -5329,7 +5332,7 @@ pub const Signature = struct {
         }
         if (param.ty == .array) {
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
-            return sig.fixedArrayParameter(index, p, param.ty.array);
+            return sig.fixedArrayParameter(index, p, param.ty.array, resolver);
         }
         if (param.ty == .callback) {
             if (param.is_comptime or arg != .fixed or @TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
@@ -6647,7 +6650,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         }
         if (param == .array) {
             if (param.array.mode != .value) return error.UnsupportedSignature;
-            try sig.fixedArrayParameter(i, p, param.array);
+            try sig.fixedArrayParameter(i, p, param.array, resolver);
             _ = try sig.place(&layout, i);
             continue;
         }
@@ -6816,7 +6819,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         };
         if (try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 1], ref, &.{})) |array| {
             if (decl.linkage != .normal) return error.UnsupportedSignature;
-            try sig.fixedArrayParameter(index, p, array);
+            try sig.fixedArrayParameter(index, p, array, resolver);
             _ = try sig.place(&layout, index);
             continue;
         }

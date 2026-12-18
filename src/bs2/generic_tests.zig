@@ -8,6 +8,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "qualified array parameter bounds follow edits in the declaring namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const limits = struct { pub const size = 7; };
+        \\export fn start() u8 {
+        \\    var buf: [3]u8 = undefined;
+        \\    lib.fill(&buf);
+        \\    return buf[2];
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const limits = @import("limits.zig");
+        \\pub fn fill(buf: *[limits.size]u8) void { buf[2] = 42; }
+        },
+        .{ .path = "limits.zig", .bytes = "pub const size = 3;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const size = 4;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    var clean = Session.init(testing.allocator);
+    defer clean.deinit();
+    try testing.expectError(error.TypeMismatch, clean.beginFiles(&files, "start"));
+}
+
 test "anytype forwards an error union peer type and both values" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
