@@ -2922,6 +2922,27 @@ test "while results evaluate only the chosen exit and preserve the last writes" 
     if (native) try execute(image, .{ .exited = 137 });
 }
 
+test "nested value blocks keep the break value on either side of a return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn choose(n: u8) u8 {
+        \\    const x = outer: {
+        \\        const y = inner: {
+        \\            if (n > 4) break :inner n else return 19;
+        \\        };
+        \\        if (y == 6) return 23 else break :outer y + 2;
+        \\    };
+        \\    return x + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(3) != 19) return 1;
+        \\    if (choose(5) != 8) return 2;
+        \\    return choose(6);
+        \\}
+    , "start", 23);
+}
+
 test "a while saves the enclosing block result before cleanup and skips the fallback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

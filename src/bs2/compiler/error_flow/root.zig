@@ -201,24 +201,21 @@ pub const Set = struct {
         for (right) |name| try merged.add(name);
         return .{ .members = try arena.dupe([]const u8, merged.items()) };
     }
-};
 
-/// Local bindings retain their defining instruction. Reflect peer sets in
-/// definition order, independent of the argument order in @TypeOf.
-pub const Peer = struct {
-    ref: Inst.Ref,
-    set: Set,
-
-    fn earlier(_: void, a: Peer, b: Peer) bool {
-        return @backingInt(a.ref) < @backingInt(b.ref);
+    fn earlier(codes: *const Codes, a: []const u8, b: []const u8) bool {
+        return codes.names.getIndex(a).? < codes.names.getIndex(b).?;
     }
 
-    pub fn resolve(peers: []Peer, arena: Allocator) !Set {
-        if (peers.len == 1) return peers[0].set;
-        for (peers) |peer| if (peer.set.members == null) return .all;
-        std.mem.sort(Peer, peers, {}, earlier);
+    /// Unlike `||`, peer resolution reflects names in intern order, even
+    /// when a name first appeared outside the declarations being joined.
+    pub fn resolve(peers: []const Set, codes: *const Codes, arena: Allocator) !Set {
+        for (peers) |peer| if (peer.members == null) return .all;
         var merged: Members = .empty;
-        for (peers) |peer| for (peer.set.members.?) |name| try merged.add(name);
+        for (peers) |peer| for (peer.members.?) |name| {
+            if (!codes.names.contains(name)) return error.MissingMember;
+            try merged.add(name);
+        };
+        std.mem.sort([]const u8, merged.names[0..merged.len], codes, earlier);
         return .{ .members = try arena.dupe([]const u8, merged.items()) };
     }
 };
@@ -339,6 +336,21 @@ test "merging names agrees with bitwise union and never truncates" {
         for (merged.members.?) |name| seen |= @as(usize, 1) << @intCast(name[0]);
         try testing.expectEqual(a | b, seen);
         try testing.expectEqual(@popCount(seen), merged.members.?.len);
+
+        var codes: Codes = .empty;
+        const order = [_]usize{ 2, 0, 3, 1 };
+        for (order) |i| try codes.add(arena.allocator(), bytes[i..][0..1]);
+        const resolved = try Set.resolve(&sets, &codes, arena.allocator());
+        const reversed = try Set.resolve(&.{ sets[1], sets[0] }, &codes, arena.allocator());
+        try testing.expect(resolved.sameNames(reversed));
+        try testing.expect((try Set.resolve(&.{ sets[0], .all, sets[1] }, &codes, arena.allocator())).members == null);
+        try testing.expectEqual(@popCount(a | b), resolved.members.?.len);
+        var pos: usize = 0;
+        for (order) |i| {
+            if ((a | b) & (@as(usize, 1) << @intCast(i)) == 0) continue;
+            try testing.expectEqual(i, resolved.members.?[pos][0]);
+            pos += 1;
+        }
     };
     var full: Members = .empty;
     for (0..256) |i| try full.add(bytes[i..][0..1]);

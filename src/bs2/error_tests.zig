@@ -547,6 +547,89 @@ test "error reflection preserves merge order and distinguishes empty from open" 
     , "start", 42);
 }
 
+test "error peers combine failures independently of success types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const a: error{A,B}!u8 = undefined;
+        \\    const b: error{B,C} = undefined;
+        \\    const c: u32 = undefined;
+        \\    const T = error{A,B,C}!u32;
+        \\    if (@TypeOf(a,b,c) != T or @TypeOf(a,c,b) != T) return 1;
+        \\    if (@TypeOf(b,a,c) != T or @TypeOf(b,c,a) != T) return 2;
+        \\    if (@TypeOf(c,a,b) != T or @TypeOf(c,b,a) != T) return 3;
+        \\    if (@TypeOf(c,b) != error{B,C}!u32) return 4;
+        \\    const d: anyerror!u32 = undefined;
+        \\    if (@TypeOf(a,d) != anyerror!u32 or @TypeOf(d,a) != anyerror!u32) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const a: error{X}!bool = undefined; const b: error{Y}!u8 = undefined; _ = @TypeOf(a,b); return 0; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { const a: error{X}!u8 = undefined; return a catch 0; }", "start"));
+}
+
+test "conditional union peers translate status without changing the payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(left: bool) u8 {
+        \\    const a: error{Z}!u8 = error.Z;
+        \\    const b: error{A}!u8 = 42;
+        \\    const result = if (left) a else b;
+        \\    return result catch |err| { if (err == error.Z) return 1; return 2; };
+        \\}
+        \\export fn start() u8 { if (choose(true) != 1) return 0; return choose(false); }
+    , "start", 42);
+}
+
+test "switch joins preserve both error names across traps and slice lengths across returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(change: bool) bool {
+        \\    const E = error{X,Y,Z};
+        \\    var x = E.Y;
+        \\    if (change) x = error.X;
+        \\    const result = switch (x) {
+        \\        error.Y => error.B,
+        \\        error.X => error.A,
+        \\        error.Z => unreachable,
+        \\    };
+        \\    return result == error.A;
+        \\}
+        \\fn read(n: u8) anyerror![]const u8 {
+        \\    return switch (n) { 0 => "hi", 1 => "hello", else => error.Bad };
+        \\}
+        \\fn size(n: u8) usize { return (read(n) catch return 35).len; }
+        \\export fn start() usize {
+        \\    if (!choose(true) or choose(false)) return 0;
+        \\    return size(0) + size(1) + size(2);
+        \\}
+    , "start", 42);
+}
+
+test "switch joins keep successful payloads and distinguish inferred errors from anyerror" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn open() anyerror { return error.Open; }
+        \\fn read(ok: bool) !u16 { if (!ok) return error.Closed; return 1234; }
+        \\fn choose(n: u8) u16 {
+        \\    const result = switch (n) { 0 => read(true), 1 => read(false), else => open() };
+        \\    if (result) |value| { return value; } else |err| {
+        \\        if (err == error.Closed) return 7;
+        \\        if (err == error.Open) return 8;
+        \\        return 0;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(0) != 1234 or choose(1) != 7 or choose(2) != 8) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "error name reads observe reordered imports" {
     var s = Session.init(gpa);
     defer s.deinit();
