@@ -34397,6 +34397,18 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         if (elem.incomplete) |identity| if (ctx.identity != identity) return error.TypeMismatch;
         return .{ .ptr = ctx.ptr, .base = ctx.base, .local = ctx.local };
     }
+    if (obj == .slice_ptr) {
+        const ptr = obj.slice_ptr;
+        if (base != arg or elem != .incomplete or elem.incomplete != null or (writable and !ptr.writable)) return error.TypeMismatch;
+        // Zig does not implicitly erase a pointer to another pointer.
+        switch (ptr.elem) {
+            .address, .record_address, .slice, .callback => return error.TypeMismatch,
+            else => {},
+        }
+        if (alignment) |a| try checkAlignment(ptr.elem, ptr.alignment, a);
+        if (!optional and (ptr.allow_zero or ptr.is_c) and s.query_depth == 0) try s.rejectAddress(.eq, ptr.ptr);
+        return .{ .ptr = ptr.ptr, .local = ptr.local_storage };
+    }
     if (obj != .record) return error.TypeMismatch;
     const r = obj.record;
     if (elem == .record) try checkAlignment(elem, r.field_alignment, alignment);

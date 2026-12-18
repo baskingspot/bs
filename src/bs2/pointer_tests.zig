@@ -2571,6 +2571,37 @@ test "imported async table checks qualified alignment aliases across edits" {
     try tests.checkFiles(&s, &files, "run", 42);
 }
 
+test "callback erases slice pointers without accessing an empty input" {
+    const source =
+        \\fn submit(in: []const u8, out: []u8, start: *const fn (*const anyopaque, *anyopaque) void) void {
+        \\    start(in.ptr, out.ptr);
+        \\}
+        \\fn put(_: *const anyopaque, dst: *anyopaque) void {
+        \\    const p: *u8 = @ptrCast(dst);
+        \\    p.* = 9;
+        \\}
+        \\fn add(src: *const anyopaque, dst: *anyopaque) void {
+        \\    const x: *const u8 = @ptrCast(src);
+        \\    const y: *u8 = @ptrCast(dst);
+        \\    y.* = y.* + x.*;
+        \\}
+        \\export fn run() u8 {
+        \\    var out = [_]u8{0};
+        \\    submit("", &out, put);
+        \\    submit("!", &out, add);
+        \\    return out[0];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "run", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn write(_: *anyopaque) void {}
+        \\fn submit(in: []const u8) void { write(in.ptr); }
+        \\export fn run() u8 { submit(""); return 0; }
+    , "run"));
+}
+
 test "runtime table passes a nested callback after two slices and returns an optional opaque pointer" {
     const source =
         \\const Alignment = enum(u6) { one, two, four, _ };
