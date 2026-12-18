@@ -1046,6 +1046,7 @@ pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {
 
 pub fn element(p: *const Program, ref: Inst.Ref) !Element {
     const ty = try p.typeOperand(ref);
+    if (floatWidth(ty)) |width| return .{ .scalar = .{ .float = width } };
     const i = ty.toIndex() orelse return .{ .scalar = try Scalar.fromRef(ty) };
     if (p.tag(i) == .int_type) return error.UnsupportedSignature;
     return .{ .record = try p.recordType(i) orelse return error.UnsupportedSignature };
@@ -4136,7 +4137,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .switch_block, .has_decl, .enum_literal, .dbg_stmt => {},
         .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal => {},
         .call, .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
-        .sqrt, .floor, .ceil, .trunc, .round, .min, .max => {},
+        .sqrt, .floor, .ceil, .trunc, .round, .min, .max, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10 => {},
         .extended => switch (p.data(i).extended.opcode) {
             .this, .float_op_result_ty, .round_op_ty, .round_op, .min_multi, .max_multi, .closure_get, .std_lang_value => {},
             else => return error.UnsupportedExpression,
@@ -4168,7 +4169,7 @@ pub fn pointerSizeType(p: *const Program, ref: Inst.Ref) bool {
     return p.stdNamespace(path.start);
 }
 
-fn stdNamespace(p: *const Program, start: @FieldType(names.Path, "start")) bool {
+pub fn stdNamespace(p: *const Program, start: @FieldType(names.Path, "start")) bool {
     return switch (start) {
         .import => |name| std.mem.eql(u8, name, "std") or (p.std_root_sibling and std.mem.eql(u8, name, "std.zig")),
         .decl => |name| p.isImport(name, "std") or (p.std_root_sibling and p.isImport(name, "std.zig")),

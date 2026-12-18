@@ -120,6 +120,7 @@ const Snapshot = struct {
     startup: elf.Startup = .plain,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
+    needs_math: bool = false,
     reused: usize = 0,
 
     fn release(s: *const Snapshot, keep: *const Files) void {
@@ -435,6 +436,7 @@ const Snapshot = struct {
                 bindings[index] = binding.dependency;
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
                 const symbol = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
+                    .math => |name| name,
                     .error_name => |name| blk: {
                         const id = try error_flow.identity(a, name);
                         bindings[index].kind.error_name = id.name;
@@ -444,13 +446,14 @@ const Snapshot = struct {
                 };
                 relocations[index] = .{
                     .target = symbol,
-                    .kind = if (binding.dependency.function_address) .code_address else if (binding.dependency.kind == .call) .call else .data,
+                    .kind = if (binding.dependency.function_address) .code_address else if (binding.dependency.kind == .call or binding.dependency.kind == .math) .call else .data,
                     .offset = if (reuse) old.?.relocations[index].offset else undefined,
                     .trailing = 0,
                     .target_offset = 0,
                 };
                 switch (binding.dependency.kind) {
                     .call => try queue.demand(binding.decl),
+                    .math => s.needs_math = true,
                     .error_name => {
                         const slot = try s.data.getOrPut(a, symbol);
                         if (!slot.found_existing) slot.value_ptr.* = .rodata(symbol, &.{0}, 1);
@@ -910,9 +913,11 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         if (attempt.output == .object) break :object obj;
         defer s.gpa.free(obj);
         break :object try writeArchive(s.gpa, obj, direct);
-    } else if (direct.len != 0 or archives.len != 0) linked: {
+    } else if (direct.len != 0 or archives.len != 0 or attempt.needs_math) linked: {
         const entry = attempt.entry.?;
-        var resolved = try objects.resolve(s.gpa, atoms, direct, archives, entry);
+        const runtime = [_]LinkInput{.{ .name = "math.o", .bytes = @embedFile("math.o") }};
+        const inputs = if (attempt.needs_math) try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &runtime }) else direct;
+        var resolved = try objects.resolve(s.gpa, atoms, inputs, archives, entry);
         defer resolved.deinit();
         const data = try std.mem.concat(resolved.arena.allocator(), Data, &.{ attempt.data.values(), resolved.data });
         break :linked try elf.linkExecutable(s.gpa, resolved.atoms, data, entry, attempt.startup);

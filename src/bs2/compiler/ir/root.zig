@@ -141,6 +141,23 @@ pub const FloatUnary = enum {
     ceil,
     trunc,
     round,
+    sin,
+    cos,
+    tan,
+    exp,
+    exp2,
+    log,
+    log2,
+    log10,
+
+    /// The pinned compiler_rt implements half-precision transcendental
+    /// functions by widening to single, then rounding the result once.
+    pub fn libcall(op: FloatUnary, width: Width) ?[]const u8 {
+        return switch (op) {
+            .sqrt, .floor, .ceil, .trunc, .round => null,
+            inline else => |tag| if (width == .qword) @tagName(tag) else @tagName(tag) ++ "f",
+        };
+    }
 
     pub fn apply(op: FloatUnary, x: anytype) @TypeOf(x) {
         return switch (op) {
@@ -149,6 +166,14 @@ pub const FloatUnary = enum {
             .ceil => @ceil(x),
             .trunc => @trunc(x),
             .round => @round(x),
+            .sin => @sin(x),
+            .cos => @cos(x),
+            .tan => @tan(x),
+            .exp => @exp(x),
+            .exp2 => @exp2(x),
+            .log => @log(x),
+            .log2 => @log2(x),
+            .log10 => @log10(x),
         };
     }
 
@@ -160,7 +185,7 @@ pub const FloatUnary = enum {
                 const x: F = @bitCast(@as(U, @truncate(input)));
                 if (w == .word) {
                     const single = binary16.widen(f32, @truncate(input));
-                    if (!folded) {
+                    if (!folded and op.libcall(w) == null) {
                         if (op == .sqrt and !(single >= 0)) return 0x7e00;
                         if (op != .round and std.math.isNan(single)) return input;
                     }
@@ -168,7 +193,7 @@ pub const FloatUnary = enum {
                 }
                 // Zig folds rounding operations without quieting signaling NaNs.
                 // SSE rounds quiet them; Debug @round passes them through.
-                if (op != .sqrt and std.math.isNan(x)) {
+                if (op != .sqrt and op.libcall(w) == null and std.math.isNan(x)) {
                     if (folded or op == .round) return input;
                     return input | (@as(U, 1) << (std.math.floatMantissaBits(F) - 1));
                 }
@@ -446,6 +471,8 @@ pub const Value = struct {
         store: struct { ptr: Ref, offset: u32, value: Ref },
         /// Enter an expanded call without pushing an interpreter frame.
         comptime_call,
+        /// Raise the shared quota only if execution reaches this directive.
+        comptime_quota: u32,
         /// Mark storage undefined and return dst. Only native Debug code chooses a byte pattern.
         poison: struct { dst: Ref, bytes: Ref },
         /// Interpreter-only storage transfer. Returns dst without observing the bytes.
@@ -772,7 +799,7 @@ pub const Function = struct {
                     parameters += 1;
                 },
                 .constant => |n| if (n > v.width.mask()) return error.OutOfRange,
-                .comptime_call => {},
+                .comptime_call, .comptime_quota => {},
                 .alloc => |a| {
                     if (v.width != .qword) return error.WidthMismatch;
                     if (a.size == 0) return error.InvalidSize;
@@ -1103,6 +1130,11 @@ pub const Function = struct {
                         try budget.chargeBranch();
                         break :blk 0;
                     },
+                    .comptime_quota => |requested| blk: {
+                        const quota = budget.quota orelse return error.UnsupportedExecution;
+                        raiseQuota(quota, budget.branches_left orelse return error.UnsupportedExecution, requested);
+                        break :blk 0;
+                    },
                     .call => {
                         try budget.chargeBranch();
                         frame.block = index;
@@ -1195,11 +1227,18 @@ pub const Function = struct {
     }
 };
 
+pub fn raiseQuota(quota: *u32, left: *u32, requested: u32) void {
+    if (requested <= quota.*) return;
+    left.* += requested - quota.*;
+    quota.* = requested;
+}
+
 pub const Budget = struct {
     blocks: usize,
     /// Entry is free. Only executed calls and source repeats count against
     /// this quota, shared across frames and evaluations in one declaration.
     branches_left: ?*u32 = null,
+    quota: ?*u32 = null,
 
     fn chargeBranch(b: Budget) !void {
         const left = b.branches_left orelse return;

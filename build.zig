@@ -147,6 +147,7 @@ pub fn build(b: *std.Build) void {
     startup.root_module.addAssemblyFile(b.path("src/bs2/test_start.s"));
     const text = b.addObjCopy(startup.getEmittedBin(), .{ .format = .binary, .only_section = ".text" });
     bs2.addAnonymousImport("test_start.bin", .{ .root_source_file = text.getOutput() });
+    bs2.addAnonymousImport("math.o", .{ .root_source_file = mathRuntime(b, zig_lib_dir) });
     const atom = domains.add("link/atom");
     const objects = domains.add("link/objects");
     const archive = domains.add("link/archive");
@@ -2907,6 +2908,38 @@ fn defaultZigLibDir(b: *std.Build) []const u8 {
     const zig_exe = std.Io.Dir.cwd().realPathFileAlloc(io, zig, b.allocator) catch |err|
         std.debug.panic("unable to resolve zig executable path '{s}': {t}", .{ zig, err });
     return b.pathJoin(&.{ std.Io.Dir.path.dirname(zig_exe).?, "lib" });
+}
+
+/// Use the pinned compiler_rt's range reduction and rounding without a system
+/// libm. Retain only the scalar entry points bs2 calls and their dependencies.
+fn mathRuntime(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
+    const ops = .{ "sin", "cos", "tan", "exp", "exp2", "log", "log2", "log10" };
+    const rt = b.addObject(.{ .name = "compiler_rt", .use_llvm = true, .root_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "compiler_rt.zig" }) },
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 } }),
+        .optimize = .debug,
+        .pic = true,
+        .stack_check = false,
+        .stack_protector = false,
+        .unwind_tables = .none,
+        .valgrind = false,
+        .error_tracing = false,
+    }) });
+    rt.link_function_sections = true;
+    rt.link_data_sections = true;
+    rt.bundle_compiler_rt = false;
+    const math = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-r", "--gc-sections", "-T" });
+    math.addFileArg(b.addWriteFiles().add("runtime.ld", "SECTIONS { /DISCARD/ : { *(.debug*) } }"));
+    inline for (ops) |op| math.addArgs(&.{ "-u", op, "-u", op ++ "f" });
+    math.addFileArg(rt.getEmittedBin());
+    math.addArg("-o");
+    const trim = b.addRunArtifact(b.addExecutable(.{ .name = "math_object", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/math_object.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    }) }));
+    trim.addFileArg(math.addOutputFileArg("exports.o"));
+    return trim.addOutputFileArg("math.o");
 }
 
 /// Upstream zig builds the docs viewer and web client. Debug bs embeds

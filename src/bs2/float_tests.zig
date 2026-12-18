@@ -14,6 +14,89 @@ const from_bits =
     \\}
 ;
 
+test "float bounds keep integer precision across fractions and the u64 limit" {
+    try checkFloatProgram(
+        \\fn check(i: i8, u: u64) u8 {
+        \\    if (!(i < -2.0) or -2.0 <= i or i == -2.5) return 1;
+        \\    if (!(i >= -3.0) or i <= -4.0 or -3.25 == i) return 2;
+        \\    if (u >= 0x1p64 or u <= 18446744073709551614.0) return 3;
+        \\    if (18446744073709551615.0 != u or u < -0.25) return 4;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 { return check(-3, 18446744073709551615); }
+    );
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(i: i8) bool { return i < -2.5; } export fn main() u8 { return @intFromBool(f(-3)); }", "main"));
+}
+
+test "unordered float lanes, signed zeros and the smallest half subnormal" {
+    const source =
+        \\fn check(n: f16, tiny: f16, z: f16) u8 {
+        \\    const a = @Vector(4, f16){ n, tiny, z, -tiny };
+        \\    var b = @Vector(4, f16){ tiny, 0, -z, tiny };
+        \\    const before = b;
+        \\    b[1] = tiny;
+        \\    const equal = a == before;
+        \\    if (@TypeOf(equal) != @Vector(4, bool) or @TypeOf(a) != @Vector(4, f16)) return 1;
+        \\    if (equal[0] or equal[1] or !equal[2] or equal[3]) return 2;
+        \\    if (!@reduce(.Or, a > before) or @reduce(.Or, a > b)) return 3;
+        \\    if (@reduce(.And, a <= b) or !@reduce(.Or, a != a)) return 4;
+        \\    if (!@reduce(.And, @abs(b) >= b)) return 5;
+        \\    const zeros: @Vector(4, f16) = @splat(z);
+        \\    b = @abs(a);
+        \\    if (@reduce(.Or, b < zeros) or b[3] != tiny) return 6;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 { return check(@bitCast(@as(u16, 0x7e01)), @bitCast(@as(u16, 1)), -0.0); }
+    ;
+    try checkFloatProgram(source);
+}
+
+test "vector math rebinds local storage between calls across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "2", "3" }, .{ 4, 8 }) |n, expected| {
+        const source = "export fn main() u8 { const S = struct { var x: u32 = " ++ n ++ "; };" ++
+            \\    const a = @Vector(2, f32){ @floatFromInt(S.x), 0 };
+            \\    const b = @exp2(a);
+            \\    if (b[1] != 1 or @log2(b[0]) != @as(f32, @floatFromInt(S.x))) return 0;
+            \\    return @intFromFloat(b[0]);
+            \\}
+        ;
+        const image = try s.compile(source, "main");
+        defer testing.allocator.free(image);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", expected, image);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+    }
+}
+
+test "transcendentals preserve live arguments, reduce huge inputs and handle domain edges" {
+    const source =
+        \\fn check(x: f64, z: f32, h: f16) u8 {
+        \\    const sine = @sin(x);
+        \\    if (!(@abs(sine - -0.3806377310050287) < 1e-15)) return 1;
+        \\    if (@as(u32, @bitCast(@tan(z))) != 0x80000000) return 2;
+        \\    if (@as(u32, @bitCast(@log(z))) != 0xff800000) return 3;
+        \\    const invalid = @log2(h);
+        \\    if (invalid == invalid or @exp2(h) != 0.125) return 4;
+        \\    if (@cos(z) != 1 or @exp(z) != 1 or @log10(x) != 100) return 5;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 { return check(1e100, -0.0, -3); }
+    ;
+    try checkFloatProgram(source);
+}
+
+fn checkFloatProgram(source: [:0]const u8) !void {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(source, "main");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "binary16 keeps its identity and rounds at each operation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

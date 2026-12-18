@@ -1245,12 +1245,15 @@ test "generic format calls compute the branch quota from the specialized slice" 
 }
 
 test "a declaration shares the backwards branch quota and can only raise it" {
-    const prefix =
+    const helpers =
         \\fn count(n: u16) u16 {
         \\    var i: u16 = 0;
         \\    while (i < n) : (i += 1) { if (i == 999) break; }
         \\    return i;
         \\}
+        \\
+    ;
+    const prefix = helpers ++
         \\export fn start() u16 {
         \\    const a = comptime count(1001);
         \\
@@ -1269,6 +1272,12 @@ test "a declaration shares the backwards branch quota and can only raise it" {
     try s.begin(entry ++ "@setEvalBranchQuota(1001);" ++ prefix[entry.len..] ++ suffix, "start");
     s.cancel();
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ suffix, "start"));
+
+    const outer = "export fn start() u16 { return comptime run(); } fn run() u16 { const a = count(";
+    const inner = "); @setEvalBranchQuota(1002); return a + count(0); }";
+    try s.begin(helpers ++ outer ++ "998" ++ inner, "start");
+    s.cancel();
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(helpers ++ outer ++ "999" ++ inner, "start"));
 }
 
 test "each comptime call owns its storage and only the folded scalar survives" {

@@ -326,7 +326,14 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 if (z.tag(ptr) == .array_init_elem_ptr or z.tag(ptr) == .struct_init_field_ptr) continue;
             },
             .validate_ptr_array_init, .validate_ptr_struct_init => {
-                if (scope != .runtime_body or n == statements.len or tree.nodeTag(statements[n]) != .assign) return error.UnsupportedBody;
+                if (scope != .runtime_body or n == statements.len) return error.UnsupportedBody;
+                if (tag == .validate_ptr_array_init and tree.nodeTag(statements[n]) == .simple_var_decl) {
+                    const local = tree.simpleVarDecl(statements[n]);
+                    if (local.comptime_token != null or tree.tokenTag(local.ast.mut_token) != .keyword_const) return error.UnsupportedBody;
+                    if (pos + 2 >= body.len or z.tag(body[pos + 1]) != .make_ptr_const or z.tag(body[pos + 2]) != .dbg_var_ptr or
+                        z.data(body[pos + 2]).str_op.operand != body[pos + 1].toRef()) return error.UnsupportedBody;
+                    pos += 2;
+                } else if (tree.nodeTag(statements[n]) != .assign) return error.UnsupportedBody;
                 n += 1;
                 continue;
             },

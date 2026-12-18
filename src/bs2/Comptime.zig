@@ -58,12 +58,6 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     };
 }
 
-pub fn raiseQuota(ctx: *Comptime, requested: u32) void {
-    if (requested <= ctx.quota) return;
-    ctx.branches_left += requested - ctx.quota;
-    ctx.quota = requested;
-}
-
 pub const RecordOutput = struct {
     pub const Word = struct { offset: u32, width: ir.Width, bits: u64, bytes: ?[]const u8 };
 
@@ -164,7 +158,9 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .initializer = initializer } });
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
-    var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);
+    // Forward branches (including short-circuit predicates) consume fuel
+    // but not Zig's backwards-branch quota. Bound them independently.
+    var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 32768, .branches_left = &ctx.branches_left, .quota = &ctx.quota }, &graph.mem);
     machine.folded = true;
     const bits = while (true) switch (machine.step() catch |err| {
         const frame = machine.frames[machine.depth - 1];
@@ -321,7 +317,7 @@ const Graph = struct {
                 assert(v.kind.data == cursor);
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
-                    .call, .global => unreachable,
+                    .call, .math, .global => unreachable,
                     .literal_record => |literal| try g.mem.input(literal.bytes, literal.alignment),
                     .error_name => |name| blk: {
                         const slot = try g.errors.getOrPut(a, name);

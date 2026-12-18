@@ -101,7 +101,9 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .syscall or body.kind == .poison) {
+                            if (body.kind == .call or body.kind == .syscall or body.kind == .poison or
+                                (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null))
+                            {
                                 f.args_intact = false;
                                 break;
                             }
@@ -127,7 +129,7 @@ const Frame = struct {
                         try f.reserve(r.bytes);
                         f.args_intact = false; // REP STOSB advances RDI.
                     },
-                    .comptime_call, .comptime_move, .comptime_snapshot => return error.UnsupportedExecution,
+                    .comptime_call, .comptime_quota, .comptime_move, .comptime_snapshot => return error.UnsupportedExecution,
                     .abs_vector => |r| try f.use(r.ptr, false),
                     inline .snapshot_bytes, .store_widened_bytes => |r| {
                         try f.use(r.src, false);
@@ -157,7 +159,14 @@ const Frame = struct {
                         f.args_intact = false;
                     },
                     .unary => |u| try f.use(u.operand, false),
-                    inline .float_unary, .float_from_int, .int_from_float => |c| try f.use(c.operand, false),
+                    .float_unary => |u| {
+                        try f.use(u.operand, false);
+                        if (u.op.libcall(v.width) != null) {
+                            f.relocations += 1;
+                            f.args_intact = false;
+                        }
+                    },
+                    inline .float_from_int, .int_from_float => |c| try f.use(c.operand, false),
                     .bit_count => |c| try f.use(c.operand, false),
                     .shift => |s| {
                         try f.use(s.operand, false);
@@ -685,7 +694,7 @@ const Emitter = struct {
         try e.put(.or_eax_ecx);
     }
 
-    fn floatUnary(e: *Emitter, width: ir.Width, op: ir.FloatUnary, operand: ir.Ref) !void {
+    fn floatUnary(e: *Emitter, width: ir.Width, op: ir.FloatUnary, operand: ir.Ref, rel32: []usize, relocation: *usize) !void {
         try e.load(operand);
         const work: ir.Width = if (width == .word) .dword else width;
         const size: x86.Scalar = if (work == .dword) .single else .double;
@@ -715,7 +724,7 @@ const Emitter = struct {
                     try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
                     skip = e.bytes.items.len;
                 },
-                .round => {},
+                else => {},
             }
             try e.widenHalf(work);
         }
@@ -747,6 +756,11 @@ const Emitter = struct {
                 try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = size, .op = .add } });
                 try e.put(.{ .round_scalar_xmm0 = .{ .size = size, .mode = .trunc } });
                 try e.bind(done, e.bytes.items.len);
+            },
+            else => {
+                try e.put(.{ .call_rel32 = 0 });
+                rel32[relocation.*] = e.bytes.items.len - 4;
+                relocation.* += 1;
             },
         }
         try e.fromXmm(work, .xmm0);
@@ -1038,7 +1052,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.rep_stosb);
                     try e.load(r.dst);
                 },
-                .comptime_call, .comptime_move, .comptime_snapshot => unreachable, // Rejected by Frame.plan.
+                .comptime_call, .comptime_quota, .comptime_move, .comptime_snapshot => unreachable, // Rejected by Frame.plan.
                 .store_widened_bytes => |r| {
                     try e.load(r.src);
                     try e.loadVector(.byte, .xmm0);
@@ -1204,7 +1218,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     }
                     if (args.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
-                .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand),
+                .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand, rel32, &relocation),
                 .float_binary => |b| if (v.width == .word) try e.halfBinary(b.op, b.lhs, b.rhs) else {
                     // MIN/MAX choose their source on ties and unordered pairs.
                     // Put lhs there, restoring rhs from RAX only if lhs is NaN.

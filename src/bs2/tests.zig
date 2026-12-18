@@ -114,6 +114,11 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
         var call_count: usize = 0;
         var n: usize = 0;
         for (body.values, 0..) |v, site| {
+            if (v.kind == .float_unary) if (v.kind.float_unary.op.libcall(v.width)) |name| {
+                if (n == unit.relocations.len or unit.relocations[n].kind != .call or !std.mem.eql(u8, name, unit.relocations[n].target)) return error.RelocationMismatch;
+                n += 1;
+                continue;
+            };
             if (v.kind != .call and v.kind != .data) continue;
             if (v.kind == .call and v.kind.call.target != null) continue;
             if (n == unit.relocations.len) return error.RelocationMismatch;

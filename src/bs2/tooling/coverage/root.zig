@@ -694,7 +694,7 @@ test "isolated blockers follow the failing declaration across files and reset be
         \\pub fn wide(x: u256) void { _ = x; }
         \\pub fn run(x: f32) f32 {
         \\    return 1.0 +
-        \\        @sin(x);
+        \\        @mulAdd(f32, x, x, x);
         \\}
     });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/a.zig", .data =
