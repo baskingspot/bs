@@ -443,6 +443,11 @@ pub const Namespace = struct {
     file: usize,
     container: Inst.Index,
     name: ?[]const u8,
+
+    // Only a non-generic declaration identifies a type without its captures.
+    pub fn identifies(ns: Namespace, files: *const Files, record: *const Program.Record) bool {
+        return record.factory == null and record.inst == ns.container and std.mem.eql(u8, record.file, files.by_path.keys()[ns.file]);
+    }
 };
 
 pub fn platformComparison(files: *const Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {

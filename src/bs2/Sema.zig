@@ -2706,9 +2706,9 @@ pub fn wrapRecord(s: *Sema, parent: ?*Sema, value: Inst.Index, expected: ?*const
         if (!ty.fileOwned() or ty.hasBorrow(.any)) return error.UnsupportedSignature;
         break :blk result.record;
     };
-    // Resolve the initializer before freezing it: a call can depend on a
-    // static address even when its result also contains borrowed fields.
-    if (parent == null and record.ty.hasBorrow(.any)) return error.UnsupportedSignature;
+    // RecordOutput freezes an opaque context only at an exact global base.
+    // Copying a borrowed slice would silently change its address.
+    if (parent == null and record.ty.hasBorrow(.slice)) return error.UnsupportedSignature;
     outputs.result = .{ .record = expected orelse record.ty };
     try s.endReturn(record.ptr);
     return s.finish(.qword);
@@ -12028,6 +12028,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (value == .optional_error) return .{ .captured_error = value.optional_error };
             if (value == .optional_identity) return .{ .error_identity = value.optional_identity };
             if (value == .optional_slice) return .{ .sequence = value.optional_slice };
+            if (value == .incomplete_pointer and value.incomplete_pointer.optional) {
+                var ptr = value.incomplete_pointer;
+                ptr.optional = false;
+                return .{ .incomplete_pointer = ptr };
+            }
             if (value == .optional_single) {
                 var ptr = value.optional_single;
                 if (ptr.ty.nested) {
@@ -26907,6 +26912,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
         .optional_string, .optional_identity => |ptr| .{ .ref = ptr },
         .optional_slice => |slice| .{ .ref = slice.ptr },
         .slice_ptr => |ptr| if (ptr.is_c) .{ .ref = ptr.ptr } else return error.TypeMismatch,
+        .incomplete_pointer => |ptr| if (ptr.optional) .{ .ref = ptr.ptr } else return error.TypeMismatch,
         .optional_single => |ptr| .{ .ref = ptr.present orelse ptr.ptr },
         .optional_record => |record| .{ .ref = record.ptr },
         .optional_array => |array| .{ .ref = array.present, .ty = byte },
@@ -29685,7 +29691,8 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     }
     if (obj == .incomplete_pointer) {
         const ctx = obj.incomplete_pointer;
-        if (base != arg or elem != .incomplete or ctx.identity != elem.incomplete or (writable and !ctx.writable) or (ctx.optional and !optional)) return error.TypeMismatch;
+        if (base != arg or elem != .incomplete or (writable and !ctx.writable) or (ctx.optional and !optional)) return error.TypeMismatch;
+        if (elem.incomplete) |identity| if (ctx.identity != identity) return error.TypeMismatch;
         return .{ .ptr = ctx.ptr, .base = ctx.base, .local = ctx.local };
     }
     if (obj != .record) return error.TypeMismatch;
@@ -30633,7 +30640,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 // the signature supplies a complete layout, snapshot it below.
                 const ns = scope.file_namespace;
                 const record = first.elem.record;
-                if (record.inst != ns.container or !std.mem.eql(u8, record.file, s.files.by_path.keys()[ns.file])) return error.TypeMismatch;
+                if (!ns.identifies(s.files, record)) return error.TypeMismatch;
                 receiver = .{ .ty = record, .ptr = obj.incomplete_pointer.ptr, .borrow = .read_only };
             } else {
                 const span = try sig.place(&frame.layout, 0);
@@ -30677,7 +30684,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         if (!sig.runtime(0) or sig.callbacks.isSet(0)) return error.TypeMismatch;
         const first = sig.parameter(0);
-        if (first.elem != .record or first.elem.record != obj.ty or first.passing == .slice) return error.TypeMismatch;
+        if (first.elem == .incomplete) {
+            if (first.passing != .writable and first.passing != .read_only) return error.TypeMismatch;
+            const ns = s.incomplete_types.get(first.elem.incomplete orelse return error.TypeMismatch) orelse return error.TypeMismatch;
+            if (!ns.identifies(s.files, obj.ty)) return error.TypeMismatch;
+        } else if (first.elem != .record or first.elem.record != obj.ty or first.passing == .slice) return error.TypeMismatch;
         if (first.passing == .writable and !receiver_writable) return error.TypeMismatch;
         const span = try sig.place(&frame.layout, 0);
         if (span.len != 0) {

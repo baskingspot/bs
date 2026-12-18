@@ -1156,6 +1156,40 @@ test "a frozen receiver preserves the global pointer but cannot read mutable sto
     try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ ".n" ++ body ++ "u32" ++ start ++ "return v.data; }", "start"));
 }
 
+test "a forward receiver can erase its global address but not its const qualifier" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const state =
+        \\const Self = @This();
+        \\const Part = @import("part.zig").Part;
+        \\part: Part,
+        \\var state: Self = .{ .part = .{ .value = 7 } };
+        \\pub const singleton: *Self = &state;
+        \\pub const View = struct { data: ?*anyopaque, missing: ?*anyopaque };
+        \\pub fn address() usize { return @intFromPtr(&state); }
+        \\pub fn view(self: *
+    ;
+    const body = "Self) View { return .{ .data = self, .missing = null }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const State = @import("state.zig");
+        \\const selected: ?*State = State.singleton;
+        \\const frozen: State.View = selected.?.view();
+        \\export fn start() u8 {
+        \\    const v = frozen;
+        \\    if (v.missing != null or v.data == null) return 0;
+        \\    if (@intFromPtr(v.data.?) != State.address()) return 1;
+        \\    return 42;
+        \\}
+        },
+        .{ .path = "state.zig", .bytes = state ++ body },
+        .{ .path = "part.zig", .bytes = "pub const Part = struct { value: usize };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = state ++ "const " ++ body;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "a file singleton follows imported field layout changes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
