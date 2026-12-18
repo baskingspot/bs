@@ -116,6 +116,11 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
     const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
     const body = zir.bodySlice(extra.end, extra.data.body_len);
     const mask = extra.data.reason == .operand_shuffle_mask;
+    if (mask and body.len == 1) {
+        const end = zir.instructions.get(@backingInt(body[0]));
+        if (end.tag != .break_inline or zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
+        return end.data.@"break".operand.toIndex();
+    }
     if ((!mask and extra.data.reason != .comptime_keyword) or body.len < 2) return null;
     const root = body[body.len - 2];
     const tags = zir.instructions.items(.tag);
@@ -155,7 +160,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
     const operands = if (mask) body[0 .. body.len - 1] else body[0 .. body.len - 2];
     for (operands) |i| switch (tags[@backingInt(i)]) {
         .typeof, .elem_type, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
-        .vector_type, .validate_array_init_ty, .array_init_elem_type, .array_init, .splat_op_result_ty, .splat, .int_cast => if (!mask) return error.UnsupportedBody,
+        .array_type, .bit_not, .vector_type, .validate_array_init_ty, .array_init_elem_type, .array_init, .splat_op_result_ty, .splat, .int_cast => if (!mask) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},

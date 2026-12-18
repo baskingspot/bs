@@ -661,6 +661,38 @@ test "generic native vectors follow erased and two-word inputs" {
     , "main", 42);
 }
 
+test "shuffle uses each operand's own bounds and preserves undefined mask positions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: u32) u8 {
+        \\    const mask = [5]i32{ -1, 0, 1, 2, 3 };
+        \\    var a = [5]u32{ 3, x, 7, 9, 0 };
+        \\    _ = &a;
+        \\    const b = @shuffle(u32, a, @as(@Vector(5, u24), @splat(0)), mask);
+        \\    if (b[0] != 0 or b[1] != 3 or b[2] != 5 or b[3] != 7 or b[4] != 9) return 1;
+        \\    const c = @shuffle(u32, @Vector(2, u32){ 42, undefined }, b, [4]i32{ ~@as(i32, 4), undefined, 0, -2 });
+        \\    if (c[0] != 9 or c[2] != 42 or c[3] != 3) return 2;
+        \\    const reverse = comptime blk: {
+        \\        var m: [2]i32 = undefined;
+        \\        for (&m, 0..) |*elem, i| elem.* = @as(i32, @intCast(i)) - 2;
+        \\        break :blk m;
+        \\    };
+        \\    const d = @shuffle(bool, undefined, [2]bool{ false, true }, reverse);
+        \\    if (!d[0] or d[1]) return 3;
+        \\    const z = @Vector(2, u0){ 0, 0 };
+        \\    const e = @shuffle(u0, z, undefined, @Vector(2, i32){ undefined, 1 });
+        \\    if (e[0] != 0 or e[1] != 0) return 4;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return probe(5); }
+    , "main", 0);
+    inline for (.{ "1", "-3", "-2147483648", "-1431655766" }) |index| {
+        try testing.expectError(error.IndexOutOfBounds, s.begin("export fn main() u8 { const x = @shuffle(u8, [1]u8{1}, [2]u8{2,3}, [1]i32{" ++ index ++ "}); return x[0]; }", "main"));
+    }
+    try testing.expectError(error.IndexOutOfBounds, s.begin("export fn main() u8 { const x = @shuffle(u0, [1]u0{0}, undefined, [1]i32{-1}); return x[0]; }", "main"));
+}
+
 test "shuffle snapshots array bytes and signed widening owns its lanes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

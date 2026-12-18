@@ -12669,28 +12669,66 @@ fn constantVector(s: *Sema, value: Comptime.Vector) !Local {
 fn shuffleVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.Shuffle, p.data(i).pl_node.payload_index).data;
-    const lane = try (try s.boundType(args.elem_type)).integer();
-    const a = try s.infer(args.a, depth + 1, null);
-    const b: Local = if (args.b == .undef) .void_value else try s.infer(args.b, depth + 1, null);
-    if ((a != .int_vector and a != .byte_vector) or vectorInt(a) != lane) return error.TypeMismatch;
-    if (args.b != .undef and ((b != .int_vector and b != .byte_vector) or vectorInt(b) != lane)) return error.TypeMismatch;
+    const lane = try (try s.boundType(args.elem_type)).scalar();
+    if (lane != .integer and lane != .boolean and lane != .float) return error.TypeMismatch;
+    const a = try s.shuffleOperand(args.a, lane, depth + 1);
+    const b = try s.shuffleOperand(args.b, lane, depth + 1);
     const m = args.mask.toIndex() orelse return error.TypeMismatch;
     const root = if (p.tag(m) == .block_comptime) try comptime_call.scalarExpression(p.tree, p.zir, p.data(m).pl_node.src_node.toAbsolute(s.baseline), m) orelse return error.UnsupportedBody else m;
     const mask = try s.shuffleMask(root, depth + 1);
-    const refs = try s.arena.alloc(ir.Ref, mask.refs.len);
-    for (refs, mask.refs) |*r, index| {
-        const n = s.knownInt(.typed(mask.lane, index)) orelse return error.RuntimeArgument;
-        const source = if (n >= 0) a else if (args.b != .undef) b else return error.Uninitialized;
+    const refs = try s.arena.alloc(ir.Ref, mask.len);
+    for (refs, mask) |*r, index| {
+        const n = index orelse {
+            r.* = try s.undefinedLane(lane);
+            continue;
+        };
+        const source = (if (n >= 0) a else b) orelse return error.IndexOutOfBounds;
         const offset: u32 = @intCast(if (n >= 0) n else ~n);
         if (offset >= vectorLen(source)) return error.IndexOutOfBounds;
         r.* = try s.vectorLane(source, offset);
     }
-    return .{ .int_vector = .{ .lane = lane, .refs = refs } };
+    return .lanes(lane, refs);
 }
 
-fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) !Program.IntVector {
+fn shuffleOperand(s: *Sema, ref: Inst.Ref, lane: Program.Scalar, depth: u32) !?Local {
+    if (ref == .undef) return null;
+    const value = try s.infer(ref, depth, null);
+    const len = switch (value) {
+        .sequence => |seq| if (value.arrayValue()) try seq.fixedLen(s) else return error.TypeMismatch,
+        .bool_vector => |mask| @backingInt(s.values.items[mask].width),
+        else => if (value.hasLanes()) vectorLen(value) else return error.TypeMismatch,
+    };
+    if (len == 0 or len > max_vector_lanes) return error.UnsupportedVectorValue;
+    const lanes = try s.coerceLanes(value, len, lane);
+    return lanes;
+}
+
+fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) ![]const ?i32 {
     const p = &s.file.program;
     const lane = try Program.intType(.i32_type);
+    // Array loads lose constant values, and Debug poison is itself a valid
+    // i32. Keep undefined distinct from every signed index until selection.
+    if (p.tag(root) == .array_init) {
+        const literal = try p.arrayInit(root);
+        if (literal.operands.len == 0 or literal.operands.len > max_vector_lanes) return error.UnsupportedVectorValue;
+        if (try s.literalVector(literal.ty)) |v| {
+            if (v.len != literal.operands.len or try vectorInteger(v) != lane) return error.TypeMismatch;
+        } else {
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            const array = try query.arrayValue(literal.ty, literal.operands);
+            if (!array.elem.same(.{ .scalar = .{ .integer = lane } })) return error.TypeMismatch;
+        }
+        const indices = try s.arena.alloc(?i32, literal.operands.len);
+        for (indices, literal.operands) |*index, operand| {
+            if (operand == .undef) {
+                index.* = null;
+                continue;
+            }
+            const ref = try s.scalarValue(.{ .integer = lane }, operand, depth + 1);
+            index.* = @intCast(s.knownInt(.typed(lane, ref)) orelse return error.RuntimeArgument);
+        }
+        return indices;
+    }
     // std.simd.repeat computes its shuffle indices as iota % @splat(len).
     if (p.tag(root) == .mod_rem and !s.locals.contains(root.toRef())) {
         const bin = p.storeOperands(root);
@@ -12700,13 +12738,28 @@ fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) !Program.IntVector {
         const a = lhs.int_vector;
         const b = rhs.int_vector;
         if (a.lane != lane or b.lane != lane or a.refs.len != b.refs.len) return error.TypeMismatch;
-        const indices = try s.arena.alloc(ir.Ref, a.refs.len);
-        for (indices, a.refs, b.refs) |*r, x, y| r.* = (try s.arithmetic(root, .mod_rem, .typed(lane, x), .typed(lane, y))).value.ref;
-        return .{ .lane = lane, .refs = indices };
+        const indices = try s.arena.alloc(?i32, a.refs.len);
+        for (indices, a.refs, b.refs) |*r, x, y| {
+            const result = try s.arithmetic(root, .mod_rem, .typed(lane, x), .typed(lane, y));
+            r.* = @intCast(s.knownInt(result) orelse return error.RuntimeArgument);
+        }
+        return indices;
     }
     const mask = try s.infer(root.toRef(), depth, null);
+    if (mask.arrayValue()) {
+        const seq = mask.sequence;
+        if (!seq.elem.same(.{ .scalar = .{ .integer = lane } })) return error.TypeMismatch;
+        const len = try seq.fixedLen(s);
+        if (len == 0 or len > max_vector_lanes) return error.UnsupportedVectorValue;
+        const bytes = try s.knownStorage(seq);
+        const indices = try s.arena.alloc(?i32, len);
+        for (indices, 0..) |*r, n| r.* = std.mem.readInt(i32, bytes[n * 4 ..][0..4], .little);
+        return indices;
+    }
     if (mask != .int_vector or mask.int_vector.lane != lane) return error.TypeMismatch;
-    return mask.int_vector;
+    const indices = try s.arena.alloc(?i32, mask.int_vector.refs.len);
+    for (indices, mask.int_vector.refs) |*r, ref| r.* = @intCast(s.knownInt(.typed(lane, ref)) orelse return error.RuntimeArgument);
+    return indices;
 }
 
 fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
@@ -12876,9 +12929,13 @@ fn vectorLiteral(s: *Sema, v: Program.Vector, operands: []const Inst.Ref, depth:
     return s.literalLanes(try vectorScalar(v), operands, depth);
 }
 
+fn undefinedLane(s: *Sema, lane: Program.Scalar) !ir.Ref {
+    return s.add(if (lane.zeroBit()) try s.constant(0, Program.zero_bit) else undefinedWord(lane));
+}
+
 fn literalLanes(s: *Sema, lane: Program.Scalar, operands: []const Inst.Ref, depth: u32) !Local {
     const refs = try s.arena.alloc(ir.Ref, operands.len);
-    for (operands, refs) |operand, *r| r.* = try s.scalarValue(lane, operand, depth + 1);
+    for (operands, refs) |operand, *r| r.* = if (operand == .undef) try s.undefinedLane(lane) else try s.scalarValue(lane, operand, depth + 1);
     return .lanes(lane, refs);
 }
 
