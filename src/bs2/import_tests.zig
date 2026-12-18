@@ -9,6 +9,115 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "ZON scalars replay only the functions that observed the same value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn read() u8 { return @import("data.zon"); }
+        \\export fn main() u8 { return read() + 1; }
+    };
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ "41", 42, 0 },
+        .{ "41", 42, 2 },
+        .{ "17", 18, 1 },
+        .{ "0x11", 18, 2 },
+        .{ "22.0", 23, 1 },
+    }) |edit| {
+        try helpers.checkFiles(&s, &.{ root, .{ .path = "data.zon", .bytes = edit[0] } }, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+    try testing.expectError(error.MissingFile, s.compileFiles(&.{root}, "main"));
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ "", error.Syntax },
+        .{ "1 + 2", error.Lowering },
+        .{ "true", error.TypeMismatch },
+        .{ "1.5", error.TypeMismatch },
+        .{ "256", error.OutOfRange },
+        .{ ".{ 1, 2 }", error.UnsupportedZonValue },
+    }) |bad| {
+        try testing.expectError(bad[1], s.compileFiles(&.{ root, .{ .path = "data.zon", .bytes = bad[0] } }, "main"));
+    }
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "data.zon", .bytes = "29" } }, "main", 30);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "ZON float replay compares bits and converts integers in the result type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const f: f32 = @import("value.zon");
+        \\export fn main() u32 { return @bitCast(f); }
+    };
+    for ([_]struct { [:0]const u8, u32, usize }{
+        .{ "0.0", 0, 0 },
+        .{ "-0.0", 0x80000000, 0 },
+        .{ "-inf", 0xff800000, 0 },
+        .{ "16777217", 0x4b800000, 0 },
+        .{ "16777216", 0x4b800000, 1 },
+    }) |edit| {
+        try helpers.checkFiles(&s, &.{ root, .{ .path = "value.zon", .bytes = edit[0] } }, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+}
+
+test "ZON is checked even when unused, and shares bytes across spellings and embedFile" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", "main");
+    try testing.expectEqualStrings("n.zon", (try s.supply(
+        \\const unused = @import("./n.zon");
+        \\export fn main() u8 { return 1; }
+    )).?);
+    try testing.expect(s.wantsBytes());
+    try testing.expectError(error.Lowering, s.supply("\n1 + 2"));
+    try testing.expectEqualStrings("n.zon", s.diagnostic.?.file);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectEqual(3, s.diagnostic.?.location.column);
+
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const cfg = @import("sub/cfg.zig");
+        \\export fn main() u8 { return cfg.n + @as(u8, @import("./n.zon")) + @embedFile("n.zon")[0]; }
+    };
+    const cfg: Session.Source = .{ .path = "sub/cfg.zig", .bytes = "pub const n: u8 = @import(\"../n.zon\");" };
+    for ([_][:0]const u8{ "3", "8" }) |text| {
+        _ = try s.request(root.path, "main");
+        try testing.expectEqualStrings(cfg.path, (try s.supply(root.bytes)).?);
+        try testing.expectEqualStrings("n.zon", (try s.supply(cfg.bytes)).?);
+        try testing.expect(s.wantsBytes());
+        try testing.expectEqual(null, try s.supply(text));
+        try s.generate();
+        const image = try s.finish();
+        defer gpa.free(image);
+        try helpers.checkImage(&.{ root, cfg, .{ .path = "n.zon", .bytes = text } }, "main", 2 * (text[0] - '0') + text[0], image);
+    }
+}
+
+test "ZON literals use ordinary scalar and optional coercions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const n: i64 = @import("negative.zon");
+        \\export fn main() u8 {
+        \\    const c = @import("c.zon");
+        \\    const x: ?u8 = @import("some.zon");
+        \\    const y: ?u8 = @import("none.zon");
+        \\    const f: f32 = @import("f.zon");
+        \\    if (!@as(bool, @import("flag.zon"))) return 1;
+        \\    if (n != -4294967297 or f != 1.25 or y != null) return 2;
+        \\    return c + (x orelse 0);
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{
+        root,
+        .{ .path = "negative.zon", .bytes = "-4_294_967_297" },
+        .{ .path = "c.zon", .bytes = "'\\u{61}'" },
+        .{ .path = "some.zon", .bytes = "0x0a" },
+        .{ .path = "none.zon", .bytes = "null" },
+        .{ .path = "f.zon", .bytes = "1.25" },
+        .{ .path = "flag.zon", .bytes = "true" },
+    }, "main", 107);
+}
+
 test "a projected constant preserves nested array rows across constructor evaluation" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -623,7 +732,7 @@ test "canonical requests collapse aliases and cycles without admitting package e
         \\const b = @import("sub/x/../lib.zig");
         \\export fn answer() u8 { return a.leaf() + b.leaf(); }
     ;
-    for ([_][:0]const u8{ "../../outside.zig", "/abs.zig", "std:std.zig", "unknown" }) |bad| {
+    for ([_][:0]const u8{ "../../outside.zig", "/abs.zig", "std:std.zig", "unknown", "../../outside.zon", "/abs.zon", "std:fake.zon" }) |bad| {
         _ = try s.request("app.zig", "answer");
         try testing.expectEqualStrings("sub/lib.zig", (try s.supply(root)).?);
         const src = try gpa.printSentinel("const bad = @import(\"{s}\");", .{bad}, 0);

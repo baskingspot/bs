@@ -8,7 +8,7 @@ const path = Io.Dir.path;
 const mem = std.mem;
 const testing = std.testing;
 
-pub const Error = mem.Allocator.Error || error{ OutsidePackage, NamedModule, ForbiddenSeparator, UnsupportedZon };
+pub const Error = mem.Allocator.Error || error{ OutsidePackage, NamedModule, ForbiddenSeparator };
 
 // A package-relative name cannot contain ':'. A user file named std.zig
 // therefore cannot shadow a file from the standard library.
@@ -72,13 +72,16 @@ pub fn canonical(name: []const u8) bool {
     return true;
 }
 
+pub fn isZon(name: []const u8) bool {
+    return mem.endsWith(u8, name, ".zon");
+}
+
 /// `importer` is a canonical package-relative file name. The result borrows
 /// `literal` or lives in `arena`; keep both alive and do not free it separately.
 pub fn resolve(arena: mem.Allocator, importer: []const u8, literal: []const u8) Error![]const u8 {
     // bs2 separates file and declaration with ':' and ELF strings with NUL.
     if (mem.findAny(u8, literal, ":\x00") != null) return error.ForbiddenSeparator;
-    if (mem.endsWith(u8, literal, ".zon")) return error.UnsupportedZon;
-    if (!mem.endsWith(u8, literal, ".zig")) return error.NamedModule;
+    if (!mem.endsWith(u8, literal, ".zig") and !isZon(literal)) return error.NamedModule;
     return packageFile(arena, importer, literal);
 }
 
@@ -125,10 +128,11 @@ test "root siblings borrow the literal, including POSIX backslashes" {
 
 test "classify the literal before normalization" {
     const a = testing.failing_allocator;
-    for ([_][]const u8{ "std", "", "lib.ZIG", "lib.zig/", "./lib" }) |name| {
+    for ([_][]const u8{ "std", "", "lib.ZIG", "lib.zig/", "./lib", "x.ZON", "x.zon/" }) |name| {
         try testing.expectError(error.NamedModule, resolve(a, "root.zig", name));
     }
-    try testing.expectError(error.UnsupportedZon, resolve(a, "root.zig", "x.zon"));
+    try testing.expectEqualStrings("x.zon", try resolve(a, "root.zig", "x.zon"));
+    try testing.expectError(error.ForbiddenSeparator, resolve(a, "root.zig", "x\x00.zon"));
     try testing.expectError(error.OutsidePackage, resolve(a, "sub/a.zig", "//x.zig"));
     try testing.expectError(error.ForbiddenSeparator, resolve(a, "root.zig", "a:b/../x.zig"));
     try testing.expectError(error.ForbiddenSeparator, resolve(a, "root.zig", "a\x00b.zig"));

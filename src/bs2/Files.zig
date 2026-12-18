@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Inst = @import("frontend").Zir.Inst;
+const Zoir = @import("frontend").Zoir;
 const import_path = @import("import_path");
 const namespace = @import("local_namespace");
 const names = @import("names");
@@ -34,6 +35,10 @@ parsed: usize,
 modules: import_path.Modules,
 /// Snapshot-owned, indexed by logical path independently of source parsing.
 embeds: Inputs,
+/// Like by_path, only the observed prefix is initialized. ZON contributes
+/// values, never Zig namespaces, exports or tests.
+zon: std.array_hash_map.String(Zoir),
+zon_observed: usize,
 missing: ?Need,
 
 pub const Need = struct { path: []const u8, kind: enum { source, bytes } };
@@ -52,6 +57,8 @@ pub const empty: Files = .{
     .parsed = 0,
     .modules = .empty,
     .embeds = .empty,
+    .zon = .empty,
+    .zon_observed = 0,
     .missing = null,
 };
 
@@ -428,6 +435,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                 (if (files.is_test) import_path.test_runner else files.by_path.keys()[0])
             else
                 file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedImport;
+            if (import_path.isZon(path)) return error.ExpectedNamespace;
             const index = files.by_path.getIndex(path) orelse {
                 files.missing = .{ .path = path, .kind = .source };
                 return error.MissingFile;
@@ -598,6 +606,26 @@ fn specialModule(name: []const u8) bool {
     return std.mem.eql(u8, name, "builtin") or std.mem.eql(u8, name, "std") or std.mem.eql(u8, name, "root");
 }
 
+/// Even unused imports must be valid ZON. An earlier @embedFile can have
+/// supplied the bytes before discovery reached this importer.
+pub fn nextZon(files: *Files, gpa: Allocator, failure: *?Diagnostic) !?[]const u8 {
+    while (files.zon_observed < files.zon.count()) : (files.zon_observed += 1) {
+        const path = files.zon.keys()[files.zon_observed];
+        const bytes = files.embeds.get(path) orelse {
+            files.missing = .{ .path = path, .kind = .bytes };
+            return path;
+        };
+        files.zon.values()[files.zon_observed] = try Program.parseZon(gpa, path, bytes, failure);
+    }
+    return null;
+}
+
+pub fn zonRoot(files: *const Files, file: *const File, literal: []const u8) !Zoir.Node {
+    const path = file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedExpression;
+    const zoir = files.zon.getPtr(path) orelse return error.UnsupportedExpression;
+    return Zoir.Node.Index.root.get(zoir);
+}
+
 pub fn embed(files: *Files, arena: Allocator, importer: []const u8, literal: []const u8) ![:0]const u8 {
     // A module name denotes its root file, never a same-named sibling.
     if (specialModule(literal)) return error.UnsupportedImport;
@@ -688,12 +716,18 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, pr
     }
     // Only demand pulls files from library namespaces. Loading std.zig
     // must not read every std module or register their tests.
-    if (import_path.isMain(path)) {
-        for (file.imports.values()) |dep| try files.enqueue(arena, dep);
+    for (file.imports.values()) |dep| {
+        if (import_path.isZon(dep)) {
+            _ = try files.zon.getOrPut(arena, dep);
+        } else if (import_path.isMain(path)) try files.enqueue(arena, dep);
+    }
+    for (file.named.values()) |dep| {
+        if (import_path.isZon(dep)) _ = try files.zon.getOrPut(arena, dep);
     }
 }
 
-pub fn releaseExcept(files: *const Files, keep: *const Files) void {
+pub fn releaseExcept(files: *const Files, gpa: Allocator, keep: *const Files) void {
+    for (files.zon.values()[0..files.zon_observed]) |*zoir| zoir.deinit(gpa);
     for (files.by_path.values()[0..files.observed], 0..) |file, index| {
         if (keep.lookup(file.path, index) != file) {
             const arena = file.arena;

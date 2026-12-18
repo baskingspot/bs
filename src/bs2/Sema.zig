@@ -3918,7 +3918,7 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
 fn coerceScalar(s: *Sema, value: ScalarValue, expected: ?Program.Scalar) !ScalarValue {
     const ty = expected orelse return value;
     if (ty == .float) return .{ .float = .{ .width = ty.float, .bits = try value.floatBits(ty.float, false) } };
-    if (value.isFloat() or value == .type_value or value == .info_type) return error.TypeMismatch;
+    if (value.isFloat() or value == .type_value or value == .info_type or value == .null_value) return error.TypeMismatch;
     if (value == .boolean) {
         if (ty != .boolean) {
             s.reason = .{ .found_bool = diagnosticInt(ty.integer) };
@@ -4112,6 +4112,10 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = baseline } };
             return .{ .integer = .{ .number = try query.valueOf(i, depth), .ty = null } };
         },
+        .import => {
+            const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
+            return s.zonNumber(p, imp.res_ty, try s.zonScalar(file, p.zir.nullTerminatedString(imp.path)));
+        },
         .decl_val, .field_ptr_load => {
             var fields: [names.max_fields][]const u8 = undefined;
             const next = try names.readLexical(&p.zir, ref, null, &fields);
@@ -4162,9 +4166,59 @@ fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
     return Operand.typed(ty, try s.add(try s.constant(n.number, ty)));
 }
 
+fn zonScalar(s: *Sema, file: *const Files.File, literal: []const u8) !ScalarValue {
+    return switch (try s.files.zonRoot(file, literal)) {
+        .true => .{ .boolean = true },
+        .false => .{ .boolean = false },
+        .null => .null_value,
+        .int_literal => |n| .{ .integer = .{ .number = switch (n) {
+            .small => |v| v,
+            .big => |v| v.toInt(Literal) catch return error.OutOfRange,
+        }, .ty = null } },
+        .char_literal => |v| .{ .integer = .{ .number = v, .ty = null } },
+        .float_literal => |v| .literal(v),
+        .pos_inf => .literal(std.math.inf(f128)),
+        .neg_inf => .literal(-std.math.inf(f128)),
+        .nan => .literal(std.math.nan(f128)),
+        else => error.UnsupportedZonValue,
+    };
+}
+
+// With a known result type ZON accepts integral floats for integers and
+// rounds integers to floats. Leave range checks to the enclosing coercion.
+fn zonNumber(s: *Sema, p: *const Program, result: Inst.Ref, value: ScalarValue) !ScalarValue {
+    if (value != .integer and value != .float_literal) return value;
+    const expected: ?Program.Scalar = known: {
+        if (result == .none) break :known null;
+        if (result.toIndex()) |i| switch (p.tag(i)) {
+            .ret_type => if (s.body_result) |ret| {
+                if (ret == .scalar) break :known ret.scalar;
+            },
+            .optional_type => break :known p.scalarCastType(p.data(i).un_node.operand) catch null,
+            else => {},
+        };
+        break :known p.scalarCastType(result) catch null;
+    };
+    const ty = expected orelse {
+        if (value == .float_literal and !std.math.isFinite(@as(f128, @bitCast(value.float_literal)))) return error.TypeMismatch;
+        return value;
+    };
+    if (ty == .float and value == .integer) return .literal(@floatFromInt(value.integer.number));
+    if (ty == .integer and value == .float_literal) {
+        const x: f128 = @bitCast(value.float_literal);
+        if (@trunc(x) != x) return error.TypeMismatch;
+        const bits = try ir.intFromFloat(Program.storageWidth(ty.integer), ty.integer.signedness(), x);
+        return .{ .integer = .{ .number = decode(ty.integer, bits), .ty = null } };
+    }
+    return value;
+}
+
 fn observe(s: *Sema, target: names.Path, order: u32) !Observation {
     var walk: ScalarWalk = .lexical(s);
-    const value = try s.resolveScalar(try s.bindConstant(s.file, target, &walk, null), &walk, 0);
+    const value = if (target.start == .import and target.fields.len == 0)
+        try s.zonScalar(s.file, target.start.import)
+    else
+        try s.resolveScalar(try s.bindConstant(s.file, target, &walk, null), &walk, 0);
     return .{ .read = .{ .target = target, .value = value, .order = order }, .reached = walk.reached.items };
 }
 
@@ -4349,6 +4403,13 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     var target = try names.readLexical(&s.file.program.zir, i.toRef(), null, &fields);
     target.fields = try s.arena.dupe([]const u8, target.fields);
     const p = &s.file.program;
+    if (p.tag(i) == .import) {
+        const observation = try s.observe(target, s.next_order);
+        try s.scalars.append(s.arena, observation);
+        s.next_order += 1;
+        const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
+        return s.scalarLocal(try s.zonNumber(p, imp.res_ty, observation.read.value));
+    }
     const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
     var walk: ScalarWalk = .lexical(s);
     const bound = try s.bindConstant(s.file, target, &walk, expr);
@@ -4413,7 +4474,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
 
 fn scalarLocal(s: *Sema, value: ScalarValue) !Local {
     return switch (value) {
-        .null_value => unreachable,
+        .null_value => .null_value,
         .info_type => .info_type,
         .float_literal => |bits| .{ .float_literal = @bitCast(bits) },
         .float => |x| .{ .float = try s.add(.{ .width = x.width, .kind = .{ .constant = x.bits } }) },
@@ -6819,6 +6880,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .tag_name => return s.tagName(i, depth),
         .str, .embed_file => return s.stringLocal(i),
+        .import => return s.rootLocal(i),
         .array_cat => return s.arrayCat(p.storeOperands(i), depth + 1),
         .decl_val => {
             const name = try p.declName(ref);
@@ -14242,8 +14304,8 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             // including ordinary calls reached from the wrapper.
             return .{ .known = s.comptime_argument or s.evaluation.depth != 0 };
         },
-        .decl_val, .field_ptr_load => {
-            const local = if (p.tag(cmp) == .decl_val) try s.rootLocal(cmp) else try s.fieldLocal(cmp, depth);
+        .import, .decl_val, .field_ptr_load => {
+            const local = if (p.tag(cmp) == .field_ptr_load) try s.fieldLocal(cmp, depth) else try s.rootLocal(cmp);
             if (local != .boolean) {
                 s.rejected = .{ .ref = condition, .value = local };
                 s.reason = .constant_type_mismatch;
@@ -18514,8 +18576,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
             return .{ .literal = try query.valueOf(i, depth) };
         },
-        .decl_val, .field_ptr_load => {
-            const local = if (p.tag(i) == .decl_val) try s.rootLocal(i) else try s.fieldLocal(i, depth);
+        .import, .decl_val, .field_ptr_load => {
+            const local = if (p.tag(i) == .field_ptr_load) try s.fieldLocal(i, depth) else try s.rootLocal(i);
             if (local != .integer) {
                 s.rejected = .{ .ref = ref, .value = local };
                 s.reason = .constant_type_mismatch;

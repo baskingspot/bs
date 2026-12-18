@@ -78,6 +78,39 @@ pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:
 
 pub const Syntax = struct { tree: Ast, zir: Zir };
 
+pub fn parseZon(gpa: Allocator, path: []const u8, bytes: [:0]const u8, failure: *?Diagnostic) !frontend.Zoir {
+    var tree = try Ast.parse(gpa, bytes, .{ .mode = .zon, .language = .newest });
+    defer tree.deinit(gpa);
+    const zoir = try frontend.ZonGen.generate(gpa, tree, .{});
+    if (!zoir.hasCompileErrors()) return zoir;
+    defer zoir.deinit(gpa);
+    const first = zoir.compile_errors[0];
+    const span = if (first.token.unwrap()) |tok| token: {
+        var span = tree.tokenToSpan(tok);
+        span.start += first.node_or_offset;
+        span.main = span.start;
+        break :token span;
+    } else tree.nodeToSpan(@fromBackingInt(first.node_or_offset));
+    var lines = try LineIndex.init(gpa, bytes);
+    defer lines.deinit(gpa);
+    return frontendError(gpa, path, lines, span, tree.errors.len != 0, first.msg.get(&zoir), failure);
+}
+
+fn frontendError(gpa: Allocator, path: []const u8, lines: LineIndex, span: Ast.Span, syntax: bool, text: []const u8, failure: *?Diagnostic) error{ Syntax, Lowering, OutOfMemory } {
+    const message = gpa.dupe(u8, text) catch return error.OutOfMemory;
+    const file = gpa.dupe(u8, path) catch |err| {
+        gpa.free(message);
+        return err;
+    };
+    failure.* = .{
+        .file = file,
+        .location = lines.location(span.main).?,
+        .span = .{ .start = span.start, .main = span.main, .end = span.end },
+        .reason = if (syntax) .{ .syntax = message } else .{ .lowering = message },
+    };
+    return if (syntax) error.Syntax else error.Lowering;
+}
+
 pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *const Syntax, failure: *?Diagnostic) !Program {
     const tree = parsed.tree;
     const zir = parsed.zir;
@@ -91,19 +124,7 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
             span.main = span.start;
             break :token span;
         };
-        const syntax = tree.errors.len != 0;
-        const message = try gpa.dupe(u8, zir.nullTerminatedString(first.msg));
-        const file = gpa.dupe(u8, file_path) catch |err| {
-            gpa.free(message);
-            return err;
-        };
-        failure.* = .{
-            .file = file,
-            .location = lines.location(span.main).?,
-            .span = .{ .start = span.start, .main = span.main, .end = span.end },
-            .reason = if (syntax) .{ .syntax = message } else .{ .lowering = message },
-        };
-        return if (syntax) error.Syntax else error.Lowering;
+        return frontendError(gpa, file_path, lines, span, tree.errors.len != 0, zir.nullTerminatedString(first.msg), failure);
     }
     var p: Program = .{
         .file_path = file_path,

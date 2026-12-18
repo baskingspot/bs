@@ -2607,6 +2607,16 @@ test "every allocation failure releases the attempt" {
     const before = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "10") }};
     const after = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "11") }};
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &before, &after });
+    // During rollback a prefix of the ZON documents may already own ZOIR,
+    // even when every Zig file still belongs to the previous snapshot.
+    const zon: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn leaf() u8 { return @as(u8, @import("a.zon")) + @as(u8, @import("b.zon")); }
+        \\export fn answer() u8 { return leaf(); }
+    };
+    const first: Session.Source = .{ .path = "a.zon", .bytes = "2" };
+    const old = [_]Session.Source{ zon, first, .{ .path = "b.zon", .bytes = "3" } };
+    const new = [_]Session.Source{ zon, first, .{ .path = "b.zon", .bytes = "4" } };
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &old, &new });
 }
 
 test "test selection changes the roots even with unchanged files" {

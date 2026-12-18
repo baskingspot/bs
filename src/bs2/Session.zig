@@ -124,7 +124,7 @@ const Snapshot = struct {
     reused: usize = 0,
 
     fn release(s: *const Snapshot, keep: *const Files) void {
-        s.files.releaseExcept(keep);
+        s.files.releaseExcept(s.arena.child_allocator, keep);
         s.pending.deinit();
         s.arena.deinit();
     }
@@ -718,7 +718,8 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
     try files.observe(s.gpa, arena, input, previous, &s.diagnostic);
     if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
-    // Unchanged Zig sources say nothing about this revision's embedded bytes.
+    if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
+    // Unchanged Zig sources say nothing about this revision's embedded or ZON bytes.
     if (d.selection == null and previous.sameTarget(files) and previous.embeds.count() == 0 and files.parsed == 0 and
         s.committed.?.tests == null and std.mem.eql(u8, files.by_path.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(&d.snapshot, &s.committed.?))
@@ -744,6 +745,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
         try files.enqueue(arena, needed.path);
         const bytes = files.embeds.get(needed.path) orelse return needed.path;
         try files.observe(s.gpa, arena, .{ .bytes = bytes }, previous, &s.diagnostic);
+        if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
     }
     files.modules = .empty;
     s.state = .{ .building = d.snapshot };
