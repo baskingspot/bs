@@ -72,15 +72,8 @@ test "same-width private parameter and result edits invalidate imported callers 
         "pub fn one(x: f32) f32 { return x + 1; }",
     }, [_]u8{ 1, 0, 1, 0 }, [_]usize{ 0, 0, 0, 1 }) |lib, expected, reused| {
         const files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } };
-        const image = try s.compileFiles(&files, "answer");
-        defer testing.allocator.free(image);
+        try tests.checkFiles(&s, &files, "answer", expected);
         try testing.expectEqual(reused, s.committed.?.reused);
-        var fresh = Session.init(testing.allocator);
-        defer fresh.deinit();
-        const clean = try fresh.compileFiles(&files, "answer");
-        defer testing.allocator.free(clean);
-        try testing.expectEqualSlices(u8, clean, image);
-        if (tests.native) try tests.execute(image, .{ .exited = expected });
     }
 }
 

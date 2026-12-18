@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -26,11 +27,22 @@ test "mixed generic arguments leave the seventh slot for the wide optional statu
         \\    return replay;
         \\}
     ;
-    try checkRevisions(&.{
+    const cases = [_]Revision{
         .{ "const A = u5;\n" ++ body, 42, 4, 0 },
         .{ "const A = u6;\n" ++ body, 91, 4, 0 },
         .{ "const pad = 17; const A = u6;\n" ++ body, 91, 4, 3 },
-    });
+    };
+    try checkRevisions(&cases);
+    // Only machine code passes the status pointer on the stack.
+    if (tests.native) {
+        var session = Session.init(gpa);
+        defer session.deinit();
+        for (cases[0..2]) |case| {
+            const image = try session.compile(case[0], "start");
+            defer gpa.free(image);
+            try tests.execute(image, .{ .exited = case[1] });
+        }
+    }
 }
 
 test "generic slice search returns a full-width optional or takes the fallback" {
@@ -124,15 +136,8 @@ test "private and imported callbacks with the same name keep distinct loop bodie
         .{ check ++ "\npub fn cmp(_: void, x: u8, y: u8) bool { return x < y; }", 4, 3 },
     }) |case| {
         const sources = [_]Session.Source{ root, .{ .path = "lib.zig", .bytes = case[0] } };
-        const image = try s.compileFiles(&sources, "start");
-        defer gpa.free(image);
+        try tests.checkFiles(&s, &sources, "start", case[1]);
         try testing.expectEqual(case[2], s.committed.?.reused);
-        var clean = Session.init(gpa);
-        defer clean.deinit();
-        const fresh = try clean.compileFiles(&sources, "start");
-        defer gpa.free(fresh);
-        try testing.expectEqualSlices(u8, fresh, image);
-        if (tests.native) try tests.execute(image, .{ .exited = case[1] });
     }
 }
 
@@ -438,7 +443,6 @@ test "inline calls rejoin the caller and follow body and convention edits" {
 
 test "always_inline through a container alias evaluates arguments once in order and follows method edits" {
     const prefix =
-        \\var n: u8 = 0;
         \\fn next() u8 { n += 1; return n; }
         \\export fn start() u8 { return Pair.read(); }
         \\const Pair = struct {
@@ -446,11 +450,13 @@ test "always_inline through a container alias evaluates arguments once in order 
         \\    fn read() u8 { return @call(.always_inline, Owner.pack, .{ next(), next() }); }
         \\    fn pack(a: u8, b: u8) u8 { return
     ;
-    const first = prefix ++ " a * 10 + b; } };";
+    const first = "var n: u8 = 0;\n" ++ prefix ++ " a * 10 + b; } };";
+    const swapped = prefix ++ " b * 10 + a; } };";
     try checkRevisions(&.{
         .{ first, 12, 3, 0 },
         .{ first, 12, 3, 3 },
-        .{ prefix ++ " b * 10 + a; } };", 21, 3, 2 },
+        .{ "var n: u8 = 0;\n" ++ swapped, 21, 3, 2 },
+        .{ "var n: u8 = 3;\n" ++ swapped, 54, 3, 2 },
     });
 }
 
@@ -716,20 +722,17 @@ test "generic slices count two runtime slots and type arguments count none" {
     try testing.expectError(error.UnsupportedSignature, session.compile(params ++ ", _: []const T" ++ body ++ ", \"\"); }", "start"));
 }
 
-fn checkRevisions(cases: []const struct { [:0]const u8, u8, usize, usize }) !void {
-    var session = Session.init(gpa);
+const Revision = struct { [:0]const u8, u8, usize, usize };
+
+fn checkRevisions(cases: []const Revision) !void {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
     defer session.deinit();
     for (cases) |case| {
-        const image = try session.compile(case[0], "start");
-        defer gpa.free(image);
+        try tests.checkSource(&session, case[0], "start", case[1]);
         try testing.expectEqual(case[2], session.committed.?.units.count());
         try testing.expectEqual(case[3], session.committed.?.reused);
-        var clean = Session.init(gpa);
-        defer clean.deinit();
-        const fresh = try clean.compile(case[0], "start");
-        defer gpa.free(fresh);
-        try testing.expectEqualSlices(u8, fresh, image);
-        if (tests.native) try tests.execute(image, .{ .exited = case[1] });
     }
 }
 

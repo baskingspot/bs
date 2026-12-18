@@ -70,8 +70,13 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
     const data = &fresh.state.building.data;
     const addresses = try arena.alloc(u64, data.count());
     for (data.values(), addresses) |atom, *address| {
-        if (atom.kind != .rodata or atom.pointers.len != 0) return error.UnsupportedData;
-        address.* = try mem.input(atom.bytes, atom.alignment);
+        if (atom.pointers.len != 0) return error.UnsupportedData;
+        if (atom.kind == .rodata) {
+            address.* = try mem.input(atom.bytes, atom.alignment);
+        } else {
+            address.* = try mem.alloc(atom.size(), atom.alignment);
+            for (0..atom.size()) |i| try mem.store(address.* + i, 1, if (atom.kind == .bss) 0 else atom.bytes[i]);
+        }
     }
     const defs = try arena.alloc(ir.Program.Definition, units.count());
     for (units.values(), defs) |unit, *def| {
