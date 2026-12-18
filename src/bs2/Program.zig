@@ -3087,7 +3087,7 @@ pub const Argument = union(enum) {
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
     inline_mask: ir.Ref,
     inline_optional: struct { child: TypeValue, value: ?union(enum) { integer: wide_literal.Number, float: ExtendedFloat } },
-    inline_vector: union(enum) { small: IntVector, wide: WideVector, array: PairLanes },
+    inline_vector: union(enum) { small: IntVector, boolean: []const ir.Ref, wide: WideVector, array: PairLanes },
     enum_arg: []const u8,
     null_enum,
     tuple: []const Field,

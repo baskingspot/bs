@@ -323,6 +323,66 @@ test "boolean vector operators reject different lengths and integer lanes" {
     try testing.expectError(error.TypeMismatch, s.begin(start ++ "== @Vector(3, bool){true, false, true}" ++ end, "main"));
 }
 
+test "dependent bool vectors preserve lane order through both negations and conversion to u1" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(comptime T: type, x: @Vector(3, T)) u8 {
+        \\    const a: @Vector(3, u1) = @intFromBool(x);
+        \\    const b = @intFromBool(!x);
+        \\    const c: [3]bool = ~x;
+        \\    if (a[0] != 1 or a[1] != 1 or a[2] != 0) return 1;
+        \\    if (b[0] != 0 or b[1] != 0 or b[2] != 1) return 2;
+        \\    if (c[0] or c[1] or !c[2]) return 3;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 {
+        \\    if (comptime probe(bool, [3]bool{ true, true, false }) != 0) return 4;
+        \\    return probe(bool, [3]bool{ true, true, false });
+        \\}
+    , "main", 0);
+}
+
+test "indirect signed vector counts exclude padding and return narrow lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(comptime T: type, x: T) u8 {
+        \\    const l: @Vector(3, u8) = @clz(x);
+        \\    const r = @ctz(x);
+        \\    const p = @popCount(x);
+        \\    if (l[0] != 129 or l[1] != 0 or l[2] != 62) return 1;
+        \\    if (r[0] != 129 or r[1] != 1 or r[2] != 65) return 2;
+        \\    if (p[0] != 0 or p[1] != 128 or p[2] != 2) return 3;
+        \\    return 0;
+        \\}
+        \\fn check(comptime T: type, comptime a: T) u8 {
+        \\    if (comptime probe(T, a) != 0) return 4;
+        \\    return probe(T, a);
+        \\}
+        \\export fn main() u8 { return check(@Vector(3, i129), .{ 0, -2, 6 << 64 }); }
+    , "main", 0);
+}
+
+test "multiword vector byte swaps cross word boundaries without moving lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn swap(comptime T: type, x: T) T { return @byteSwap(x); }
+        \\fn probe(comptime T: type, x: T) u8 {
+        \\    const a = swap(T, x);
+        \\    if (a[0] != 0x23 << 128 or a[1] != 1) return 1;
+        \\    return 0;
+        \\}
+        \\fn check(comptime T: type, comptime x: T) u8 {
+        \\    const a = comptime swap(T, x);
+        \\    if (a[0] != 0x23 << 128 or a[1] != 1) return 2;
+        \\    return probe(T, x);
+        \\}
+        \\export fn main() u8 { return check(@Vector(2, u136), .{ 0x23, 1 << 128 }); }
+    , "main", 0);
+}
+
 test "integer vector bits use logical widths and preserve lane order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -461,6 +521,16 @@ test "packed comparison masks expand to one bool per array element" {
         \\    const mask = v == @as(@Vector(16, u8), @splat(1));
         \\    const b: [16]bool = mask;
         \\    if (!b[0] or b[1] or !b[7] or b[8] or !b[9] or !b[15]) return 1;
+        \\    return 42;
+        \\}
+    , "main", 42);
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const a = [16]u8{ 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1 };
+        \\    const v: @Vector(16, u8) = a;
+        \\    const mask = v == @as(@Vector(16, u8), @splat(1));
+        \\    const inverse = @intFromBool(!mask);
+        \\    if (inverse[0] != 0 or inverse[8] != 1 or inverse[9] != 0 or inverse[14] != 1) return 2;
         \\    return 42;
         \\}
     , "main", 42);

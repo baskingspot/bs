@@ -3841,6 +3841,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             } else null),
             .inline_vector => |v| switch (v) {
                 .small => |lanes| .{ .int_vector = lanes },
+                .boolean => |lanes| .{ .bool_lanes = lanes },
                 .wide => |lanes| .{ .wide_vector = lanes },
                 .array => |a| .{ .pair_array = a },
             },
@@ -8828,6 +8829,7 @@ const NamedParams = struct {
             .inferred_vector => |v| .{ .type_value = .{ .vector = v } },
             .inline_vector => |v| switch (v) {
                 .small => |x| integerVectorType(@intCast(x.refs.len), x.lane),
+                .boolean => |x| .{ .type_value = try vectorTypeValue(@intCast(x.len), .boolean) },
                 .wide => |x| integerVectorType(x.len, x.lanes[0].ty),
                 .array => |a| .{ .pair_array_type = .{ .len = @intCast(a.lanes.len), .lane = a.lane } },
             },
@@ -10506,10 +10508,85 @@ fn wordWithFlag(s: *Sema, op: ir.Op, sign: std.lang.Signedness, a: ir.Ref, b: ir
     return .{ result.value.ref, try s.coerce(.typed(byte, flag), usize_type) };
 }
 
+fn argumentLanes(s: *Sema, v: Program.Argument.VectorArg) !Local {
+    const lane = try vectorScalar(v.ty);
+    const refs = try s.arena.alloc(ir.Ref, v.ty.len);
+    for (refs, v.lanes) |*ref, n| {
+        ref.* = try s.add(.{ .width = lane.storage(), .kind = .{ .constant = @intCast(n.small) } });
+    }
+    return .lanes(lane, refs);
+}
+
 fn unaryInput(s: *Sema, arg: Inst.Ref, depth: u32) !Local {
     const value = try s.infer(arg, depth, null);
     if (value == .wide_int and value.wide_int.ty.isWordPair()) return .{ .wide = try s.wideOperand(value, value.wide_int.ty) };
+    if (value == .vector_arg and !value.vector_arg.ty.indirect()) return s.argumentLanes(value.vector_arg);
+    if (value == .indirect_vector and value.indirect_vector.ty.lane.child().is(.bool_type)) {
+        const v = value.indirect_vector;
+        if (v.ty.len > max_vector_lanes) return error.UnsupportedVectorValue;
+        return s.loadLanes(v.ptr, .boolean, v.ty.len, false);
+    }
     return value;
+}
+
+fn booleanUnary(s: *Sema, tag: Inst.Tag, value: Local) !Local {
+    const bit = try Int.init(.unsigned, 1);
+    if (value == .boolean) {
+        if (tag == .int_from_bool) return .{ .integer = .typed(bit, value.boolean) };
+        const inverted = try s.binary(.xor, byte, .typed(byte, value.boolean), .{ .literal = 1 });
+        return .{ .boolean = inverted.value.ref };
+    }
+    const lanes = switch (value) {
+        .vector_arg => |v| blk: {
+            if (!v.ty.lane.child().is(.bool_type)) return error.TypeMismatch;
+            if (tag != .int_from_bool) return s.vectorBitwise(.bit_not, v, null);
+            break :blk try s.argumentLanes(v);
+        },
+        .bool_vector => |mask| try s.unpackMask(mask),
+        .bool_lanes => value,
+        else => return error.TypeMismatch,
+    };
+    if (tag == .int_from_bool) return .{ .int_vector = .{ .lane = bit, .refs = lanes.bool_lanes } };
+    const refs = try s.arena.alloc(ir.Ref, lanes.bool_lanes.len);
+    for (refs, lanes.bool_lanes) |*r, lane| r.* = (try s.binary(.xor, byte, .typed(byte, lane), .{ .literal = 1 })).value.ref;
+    return .{ .bool_lanes = refs };
+}
+
+// Folded arguments own numbers, whereas runtime parameters point at padded
+// slots. Only counts change the lane type, and always fit in one word.
+fn largeVectorUnary(s: *Sema, tag: Inst.Tag, value: Local) !Local {
+    if (tag == .bit_not and value == .vector_arg) return s.vectorBitwise(tag, value.vector_arg, null);
+    const v = if (value == .vector_arg) value.vector_arg.ty else value.indirect_vector.ty;
+    if (v.lane != .layout_int) return error.TypeMismatch;
+    if (v.len == 0 or v.len > max_vector_lanes) return error.UnsupportedVectorValue;
+    const ty = v.lane.layout_int;
+    if (tag == .clz or tag == .ctz or tag == .pop_count) {
+        const refs = try s.arena.alloc(ir.Ref, v.len);
+        for (refs, 0..) |*ref, j| {
+            const x = if (value == .vector_arg) numberLocal(value.vector_arg.lanes[j]) else try value.indirect_vector.read(s, j);
+            const count = if (x == .wide) try s.wideCount(tag, x.wide) else try s.multiwordCount(tag, ty, x);
+            ref.* = count.value.ref;
+        }
+        return .{ .int_vector = .{ .lane = ty.bitCount(), .refs = refs } };
+    }
+    if (value == .vector_arg) {
+        const lanes = try s.arena.alloc(Number, v.len);
+        for (lanes, value.vector_arg.lanes) |*lane, x| lane.* = try x.reverse(s.arena, ty, if (tag == .byte_swap) .byte_swap else .bit_reverse);
+        return .{ .vector_arg = .{ .ty = v, .lanes = lanes } };
+    }
+    const op: ir.Unary = if (tag == .byte_swap) .byte_swap else .bit_reverse;
+    const out = try IndirectVector.init(s, v);
+    for (0..v.len) |j| {
+        const x = try value.indirect_vector.read(s, j);
+        const result: Local = if (x == .wide)
+            .{ .wide = if (tag == .bit_not) try s.wideNot(x.wide) else try s.reverseWide(x.wide, op) }
+        else if (tag == .bit_not)
+            try s.bitwiseWords(.xor, x, null)
+        else
+            try s.reverseWords(x.packed_words, op);
+        try out.write(s, j, result);
+    }
+    return .{ .indirect_vector = out };
 }
 
 fn unaryBits(s: *Sema, tag: Inst.Tag, ty: Int, ref: ir.Ref) !ir.Ref {
@@ -11284,6 +11361,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .byte_swap, .bit_reverse => |tag| {
             const arg = p.data(i).un_node.operand;
             const value = try s.unaryInput(arg, depth + 1);
+            if (value == .vector_arg or value == .indirect_vector) return s.largeVectorUnary(tag, value);
             const op: ir.Unary = if (tag == .byte_swap) .byte_swap else .bit_reverse;
             if (value.integerVector()) {
                 const lane = vectorInt(value);
@@ -11388,7 +11466,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .bit_not, .clz, .ctz, .pop_count => |tag| {
             const arg = p.data(i).un_node.operand;
             const value = try s.unaryInput(arg, depth + 1);
-            if (tag == .bit_not and value == .vector_arg) return s.vectorBitwise(tag, value.vector_arg, null);
+            if (value == .vector_arg or value == .indirect_vector) return s.largeVectorUnary(tag, value);
             if (value == .wide_vector) {
                 const v = value.wide_vector;
                 if (tag == .bit_not) {
@@ -11407,17 +11485,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const ones = try s.bitMask(ty);
                 return s.integerResult(.{ .layout_int = ty }, null, try ones.arithmetic(s.arena, .xor, try s.comptimeInteger(value)));
             }
-            if (value == .boolean) {
-                if (tag != .bit_not) return error.TypeMismatch;
-                const inverted = try s.binary(.xor, byte, .typed(byte, value.boolean), .{ .literal = 1 });
-                return .{ .boolean = inverted.value.ref };
-            }
-            if (value.booleanVector() and tag == .bit_not) {
-                const lanes = if (value == .bool_vector) try s.unpackMask(value.bool_vector) else value;
-                const refs = try s.arena.alloc(ir.Ref, lanes.bool_lanes.len);
-                for (refs, lanes.bool_lanes) |*r, lane| r.* = (try s.binary(.xor, byte, .typed(byte, lane), .{ .literal = 1 })).value.ref;
-                return .{ .bool_lanes = refs };
-            }
+            if (value == .boolean or value.booleanVector()) return if (tag == .bit_not) s.booleanUnary(tag, value) else error.TypeMismatch;
             if (value.integerVector()) {
                 const lane = vectorInt(value);
                 const refs = try s.arena.alloc(ir.Ref, vectorLen(value));
@@ -11964,13 +12032,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             .ty => |ty| .{ .type_value = ty },
             .present => unreachable,
         },
-        .bool_not => blk: {
-            if (try s.findLocal(p.data(i).un_node.operand)) |value| if (value == .vector_arg) {
-                if (!value.vector_arg.ty.lane.child().is(.bool_type)) return error.TypeMismatch;
-                return s.vectorBitwise(.bit_not, value.vector_arg, null);
-            };
-            break :blk true;
-        },
+        .bool_not, .int_from_bool => |tag| return s.booleanUnary(tag, try s.unaryInput(p.data(i).un_node.operand, depth + 1)),
         .bool_br_and, .bool_br_or, .has_decl, .has_field => true,
         .extended => blk: {
             const opcode = p.data(i).extended.opcode;
@@ -28591,6 +28653,7 @@ fn inlineVector(s: *Sema, value: Local, ordinary: bool) !Program.Argument {
         const src = try s.vectorLane(value, @intCast(n));
         r.* = if (ordinary) try s.runtimeValue(src) else src;
     }
+    if (value == .bool_lanes) return .{ .inline_vector = .{ .boolean = refs } };
     return .{ .inline_vector = .{ .small = .{ .lane = vectorInt(value), .refs = refs } } };
 }
 
@@ -29542,6 +29605,10 @@ fn indirectInput(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Lo
 
 fn indirectValue(s: *Sema, ty: Program.TypeValue, value: Local) !ir.Ref {
     if (ty == .layout_int) return s.wordPointer(.{ .integer = ty.layout_int }, value);
+    if (value.booleanVector() and ty.vector.lane.child().is(.bool_type)) {
+        const lanes = try s.coerceLanes(value, ty.vector.len, .boolean);
+        return (try s.vectorArray(lanes)).ptr;
+    }
     if (value == .indirect_vector) {
         if (!std.meta.eql(ty.vector, value.indirect_vector.ty)) return error.TypeMismatch;
         return value.indirect_vector.ptr;
@@ -29607,11 +29674,7 @@ const CallOperand = struct {
             return s.widenValue(src);
         if (src != .vector_arg) return s.coerceLanes(src, ty.len, lane);
         if (!std.meta.eql(src.vector_arg.ty, ty)) return error.TypeMismatch;
-        const refs = try s.arena.alloc(ir.Ref, ty.len);
-        for (refs, src.vector_arg.lanes) |*ref, n| {
-            ref.* = try s.add(.{ .width = lane.storage(), .kind = .{ .constant = @intCast(n.small) } });
-        }
-        return .lanes(lane, refs);
+        return s.argumentLanes(src.vector_arg);
     }
 
     fn vector(op: *const CallOperand, s: *Sema, lane: Program.Scalar, len: u32, depth: u32) !ir.Ref {
@@ -30507,10 +30570,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 try s.vectorArgument(i, arg, depth + 1, ty)
             else if (try sig.dependentVector(callee, decl.decl, param, index)) |ty| blk: {
                 const bits = try ty.lane.bits();
-                if (ordinary and bits != 0 and bits <= 64) break :blk .fixed;
+                if (ordinary and bits != 0 and bits <= 64 and !ty.lane.child().is(.bool_type)) break :blk .fixed;
                 inline_only = true;
                 const lanes = try s.coerceVector(try op.vectorInput(s, ty, depth), ty);
-                if (!lanes.integerVector() and lanes != .wide_vector) return error.UnsupportedVectorValue;
+                if (lanes == .bool_vector) break :blk try s.inlineVector(try s.unpackMask(lanes.bool_vector), ordinary);
+                if (!lanes.integerVector() and lanes != .wide_vector and lanes != .bool_lanes) return error.UnsupportedVectorValue;
                 break :blk try s.inlineVector(lanes, ordinary);
             } else if (sig.wideInt(callee, param)) |ty| blk: {
                 break :blk s.integerArgument(arg, depth + 1, ty) catch |err| {
