@@ -103,6 +103,14 @@ pub const Set = struct {
         return left.len == right.len and a.missing(right) == null;
     }
 
+    pub fn sameNames(a: Set, b: Set) bool {
+        const left = a.members orelse return b.members == null;
+        const right = b.members orelse return false;
+        if (left.len != right.len) return false;
+        for (left, right) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+        return true;
+    }
+
     pub fn merge(a: Set, b: Set, arena: Allocator) !Set {
         const left = a.members orelse return .all;
         const right = b.members orelse return .all;
@@ -111,6 +119,26 @@ pub const Set = struct {
         var merged: Members = .empty;
         for (left) |name| try merged.add(name);
         for (right) |name| try merged.add(name);
+        return .{ .members = try arena.dupe([]const u8, merged.items()) };
+    }
+};
+
+/// Local bindings retain their defining instruction. Reflect peer sets in
+/// definition order, independent of the argument order in @TypeOf.
+pub const Peer = struct {
+    ref: Inst.Ref,
+    set: Set,
+
+    fn earlier(_: void, a: Peer, b: Peer) bool {
+        return @backingInt(a.ref) < @backingInt(b.ref);
+    }
+
+    pub fn resolve(peers: []Peer, arena: Allocator) !Set {
+        if (peers.len == 1) return peers[0].set;
+        for (peers) |peer| if (peer.set.members == null) return .all;
+        std.mem.sort(Peer, peers, {}, earlier);
+        var merged: Members = .empty;
+        for (peers) |peer| for (peer.set.members.?) |name| try merged.add(name);
         return .{ .members = try arena.dupe([]const u8, merged.items()) };
     }
 };

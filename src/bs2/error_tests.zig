@@ -205,6 +205,39 @@ test "error coercions check the source set, even for a known member" {
     try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { const x: anyerror = undefined; if (x == error.A) return 1; return 0; }", "start"));
 }
 
+test "error reflection preserves merge order and distinguishes empty from open" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const E = error{ ZuluWolf, AlphaTree } || error{ ZuluWolf, BetaRock };
+        \\    const info = @typeInfo(E);
+        \\    const names = info.error_set.error_names.?;
+        \\    if (names.len != 3 or names[0][0] != 'Z' or names[1][0] != 'A' or names[2][0] != 'B') return 1;
+        \\    const u = @typeInfo(E!usize);
+        \\    if (u != .error_union or u.error_union.error_set != E or u.error_union.payload != usize) return 2;
+        \\    if (@typeInfo(error{}).error_set.error_names.?.len != 0) return 3;
+        \\    if (@typeInfo(anyerror).error_set.error_names != null) return 4;
+        \\    if (@typeInfo(@TypeOf(error.One)).error_set.error_names.?[0][0] != 'O') return 5;
+        \\    const a: error{ ZuluWolf, AlphaTree } = undefined;
+        \\    const b: error{BetaRock} = undefined;
+        \\    const peers = @typeInfo(@TypeOf(b, a)).error_set.error_names.?;
+        \\    if (peers[0][0] != 'Z' or peers[2][0] != 'B') return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "error name reads observe reordered imports" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root = "const E = @import(\"dep.zig\").E; export fn start() u8 { return @typeInfo(E).error_set.error_names.?[0][0]; }";
+    for ([_][:0]const u8{ "pub const E = error{B,A};", "pub const E = error{ B, A };", "pub const E = error{A,B};" }, 0..) |dep, i| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "dep.zig", .bytes = dep } }, "start", if (i == 2) 'A' else 'B');
+        try testing.expectEqual(@as(usize, @intFromBool(i == 1)), s.committed.?.reused);
+    }
+}
+
 test "error type reads reuse reordered imports but invalidate changed membership" {
     var s = Session.init(gpa);
     defer s.deinit();

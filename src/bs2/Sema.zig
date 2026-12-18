@@ -473,6 +473,10 @@ const Local = union(enum) {
     union_value: UnionValue,
     enum_literal: []const u8,
     error_set: error_flow.Set,
+    error_union_type: ErrorUnionType,
+    error_union_info: ErrorUnionType,
+    error_set_info: error_flow.Set,
+    error_names: ?[]const []const u8,
     error_literal: error_flow.Value,
     error_identity: ir.Ref,
     fallible: Emitted,
@@ -829,6 +833,8 @@ pub const ScalarRead = struct {
     source: union(enum) { constant, default_field: DefaultField, member: aggregate.Query, self_member: aggregate.Query.Kind },
 };
 const Observation = struct { read: ScalarRead, reached: Target };
+const ErrorUnionType = struct { set: error_flow.Set, payload: *const Local };
+
 pub const ImportRead = struct {
     target: names.Path,
     order: u32,
@@ -838,7 +844,7 @@ pub const ImportRead = struct {
     const EnumConstant = struct { file: []const u8, definition: []const u8, member: []const u8 };
     const LayoutScope = union(enum) { value, field: u32 };
     const LayoutRead = struct { index: u32, scope: LayoutScope };
-    const Query = union(enum) { bind, zon: []const u8, equal: names.Path, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path } };
+    const Query = union(enum) { bind, zon: []const u8, equal: names.Path, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path, ordered: bool = false } };
 };
 const ImportObservation = struct { read: ImportRead, reached: Target };
 
@@ -2506,7 +2512,10 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
                 else => return false,
             };
             const previous = old.query.error_set.set;
-            if (!previous.eql(current)) return false;
+            if (old.query.error_set.ordered) {
+                if (!previous.sameNames(current)) return false;
+                s.imports.items[s.imports.items.len - 1].read.query.error_set.ordered = true;
+            } else if (!previous.eql(current)) return false;
             continue;
         }
         if (old.query == .enum_constant) {
@@ -8436,6 +8445,14 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .enum_literal => return .{ .enum_literal = p.data(i).str_tok.get(p.zir) },
         .error_value => return .{ .error_literal = .{ .name = p.data(i).str_tok.get(p.zir) } },
         .error_set_decl => return .{ .error_set = (try Program.ErrorSet.literal(p, i)).explicit() },
+        .error_union_type => {
+            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            const set = try s.typeBinding(bin.lhs);
+            if (set != .error_set) return error.TypeMismatch;
+            const payload = try s.arena.create(Local);
+            payload.* = try s.typeBinding(bin.rhs);
+            return .{ .error_union_type = .{ .set = set.error_set, .payload = payload } };
+        },
         .merge_error_sets => {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const lhs = try s.infer(try Program.generic.castTarget(p.zir, bin.lhs), depth + 1, null);
@@ -8606,10 +8623,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const slot = try s.localAt(d.un_node.operand, depth + 1) orelse return error.UnsupportedExpression;
                 if (slot == .optional_slot) return slot.optional_slot.checkedPayload(s);
                 if (slot == .optional_record_slot) break :blk try slot.optional_record_slot.load(s);
-                if (slot == .optional_record) break :blk slot;
+                if (slot == .optional_record or slot == .error_names) break :blk slot;
                 if (slot != .optional_string and slot != .optional_slice and slot != .optional_many and !slot.isC()) return error.TypeMismatch;
                 break :blk slot;
             } else try s.infer(d.un_node.operand, depth + 1, null);
+            if (value == .error_names) return .{ .field_names = .{ .anonymous = value.error_names orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)) } };
             if (value == .optional_literal) return numberLocal(value.optional_literal orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)));
             if (value == .pointer_alignment) {
                 const alignment = value.pointer_alignment orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
@@ -9787,6 +9805,9 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (try s.localMemberValue(inst, field)) |value| break :blk value;
             if (p.tag(inst) == .field_ptr_load) break :blk try s.importedData(base);
             const name = p.zir.nullTerminatedString(field.field_name_start);
+            if (std.mem.eql(u8, name, "error_names")) {
+                if (try s.infoOwner(field.lhs)) |info| break :blk try s.errorNames(info);
+            }
             if (std.mem.eql(u8, name, "field_names") or std.mem.eql(u8, name, "field_values") or std.mem.eql(u8, name, "decl_names") or std.mem.eql(u8, name, "field_types") or std.mem.eql(u8, name, "field_attrs")) {
                 if (try s.infoOwner(field.lhs)) |info| {
                     if (info == .enum_info) break :blk try s.enumInfoField(info.enum_info, name);
@@ -17913,6 +17934,7 @@ fn compareFloatBound(s: *Sema, int: Typed, op: std.math.CompareOperator, x: f128
 fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
     if (local == .null_value or local == .optional_noreturn) return .{ .known = op == .eq };
     if (local == .sentinel_ptr) return .{ .known = local.sentinel_ptr == (op == .neq) };
+    if (local == .error_names) return .{ .known = (local.error_names == null) == (op == .eq) };
     if (local == .pointer_alignment) return .{ .known = (local.pointer_alignment == null) == (op == .eq) };
     if (local == .optional_literal) return .{ .known = (local.optional_literal == null) == (op == .eq) };
     if (local == .optional_string) return s.compare(op, local.optional_string, try s.coerce(.{ .literal = 0 }, usize_type), usize_type);
@@ -18271,7 +18293,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     var peers: Program.ScalarPeers = .empty;
     var float_literals: usize = 0;
     var enum_peer: ?*const Enum = null;
-    var error_peer: ?error_flow.Set = null;
+    var error_peers: std.ArrayList(error_flow.Peer) = .empty;
     var ptr: ?pointer.Info = null;
     var optional_peer = false;
     var payload: ?Program.Payload = null;
@@ -18308,7 +18330,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const variable = s.variables.get(ptr_ref) orelse if (s.outer) |outer| outer.variables.get(ptr_ref) else null;
             if (variable) |v| if (v.enum_type == null and v.packed_type == null and v.ty != .optional) {
                 if (args.len == 1) return .{ .type_value = try scalarTypeValue(v.ty) };
-                if (type_peer or vector_len != null or optional_peer or enum_peer != null or error_peer != null) return error.TypeMismatch;
+                if (type_peer or vector_len != null or optional_peer or enum_peer != null or error_peers.items.len != 0) return error.TypeMismatch;
                 try peers.add(v.ty, false);
                 continue;
             };
@@ -18316,7 +18338,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         const shape = s.optionalBinding(arg) orelse if (s.outer) |outer| outer.optionalBinding(arg) else null;
         const inferred = if (shape == null) try s.queryOperand(arg) else null;
         if (shape != null or inferred.? == .optional) {
-            if (enum_peer != null or optional_peer or error_peer != null or type_peer or vector_len != null) return error.TypeMismatch;
+            if (enum_peer != null or optional_peer or error_peers.items.len != 0 or type_peer or vector_len != null) return error.TypeMismatch;
             const child = shape orelse inferred.?.optional.ty;
             if (payload) |prev| if (!std.meta.eql(prev, child)) return error.TypeMismatch;
             payload = child;
@@ -18386,8 +18408,8 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const len: u32 = if (local == .bool_lanes) @intCast(local.bool_lanes.len) else @backingInt(s.values.items[local.bool_vector].width);
             return .{ .type_value = .{ .vector = .{ .len = len, .lane = .{ .ref = .bool_type } } } };
         }
-        if (local == .error_literal or local == .error_identity or local == .captured_error or local == .undef_error or error_peer != null) {
-            if (index != 0 and error_peer == null) return error.TypeMismatch;
+        if (local == .error_literal or local == .error_identity or local == .captured_error or local == .undef_error or error_peers.items.len != 0) {
+            if (index != error_peers.items.len) return error.TypeMismatch;
             const ty: error_flow.Set = switch (local) {
                 .error_literal => |v| try v.typeOf(s.arena),
                 .error_identity => .all,
@@ -18395,7 +18417,8 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 .undef_error => |set| set,
                 else => return error.TypeMismatch,
             };
-            error_peer = if (error_peer) |prev| try prev.merge(ty, s.arena) else ty;
+            if (index == 0) try error_peers.ensureTotalCapacityPrecise(s.arena, args.len);
+            error_peers.appendAssumeCapacity(.{ .ref = arg, .set = ty });
             continue;
         }
         if (args.len == 1) if (local.extendedType()) |ty| {
@@ -18456,7 +18479,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     if (optional_peer) return .{ .type_value = .optional_comptime_int };
     if (ptr) |info| return .{ .type_value = .{ .pointer = info } };
     if (enum_peer) |ty| return .{ .enum_type = ty };
-    if (error_peer) |ty| return .{ .error_set = ty };
+    if (error_peers.items.len != 0) return .{ .error_set = try error_flow.Peer.resolve(error_peers.items, s.arena) };
     const scalar = try peers.result() orelse return .{ .type_value = .{ .ref = .comptime_int_type } };
     if (vector_len) |len| return integerVectorType(len, scalar.integer);
     if (scalar == .integer and scalar.integer.bits() > 64) return .{ .type_value = .{ .layout_int = scalar.integer } };
@@ -18677,7 +18700,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
         }
         const inline_union = p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl;
         switch (p.tag(i)) {
-            .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .field_type_ref, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block => try s.bindLocal(ref),
+            .error_union_type, .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .field_type_ref, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block => try s.bindLocal(ref),
             // A bare call can be the result location of its own argument.
             .call, .field_call => if (ref != target) try s.bindLocal(ref),
             else => if (inline_union or isTypeQuery(p, i) or isTupleDecl(p, i) or (p.tag(i) == .extended and p.data(i).extended.opcode == .reify_pointer)) try s.bindLocal(ref),
@@ -21911,6 +21934,8 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
 }
 
 fn infoPayload(binding: Local) !Local {
+    if (binding == .error_set) return .{ .error_set_info = binding.error_set };
+    if (binding == .error_union_type) return .{ .error_union_info = binding.error_union_type };
     if (binding == .enum_type) return .{ .enum_info = binding.enum_type };
     if (binding == .pointer_info) return binding;
     if (binding == .struct_type) return .{ .struct_info = binding.struct_type };
@@ -21942,6 +21967,16 @@ fn infoPayload(binding: Local) !Local {
     };
 }
 
+fn errorNames(s: *Sema, info: Local) !Local {
+    if (info != .error_set_info) return error.TypeMismatch;
+    // Merges can draw names from several imports. Membership alone no longer
+    // suffices for replay once their order is observable.
+    for (s.imports.items) |*imp| {
+        if (imp.read.query == .error_set) imp.read.query.error_set.ordered = true;
+    }
+    return .{ .error_names = info.error_set_info.members };
+}
+
 fn enumInfoField(s: *Sema, ty: *const Enum, name: []const u8) !Local {
     if (std.mem.eql(u8, name, "tag_type")) return integerTypeValue(ty.tag);
     if (std.mem.eql(u8, name, "mode")) return .{ .enum_mode = if (ty.nonexhaustive) .nonexhaustive else .exhaustive };
@@ -21971,7 +22006,10 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ptr) == .field_ptr) return s.typeInfoField(p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data);
     if (p.tag(ptr) != .ref) return null;
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
-    return if (value == .numeric_info or value == .vector_info or value == .array_info or value == .pointer_info or value == .optional_info or value == .struct_info or value == .enum_info) value else null;
+    return switch (value) {
+        .numeric_info, .vector_info, .array_info, .pointer_info, .optional_info, .struct_info, .enum_info, .error_set_info, .error_union_info => value,
+        else => null,
+    };
 }
 
 // Startup passes the table in two words. Only a method call needs its
@@ -22056,6 +22094,15 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (try s.typeInfoField(field)) |info| return info;
     if (try s.infoOwner(field.lhs)) |info| {
         if (info == .enum_info) return s.enumInfoField(info.enum_info, name);
+        if (info == .error_set_info) {
+            if (!std.mem.eql(u8, name, "error_names")) return error.UnsupportedExpression;
+            return s.errorNames(info);
+        }
+        if (info == .error_union_info) {
+            if (std.mem.eql(u8, name, "error_set")) return .{ .error_set = info.error_union_info.set };
+            if (std.mem.eql(u8, name, "payload")) return info.error_union_info.payload.*;
+            return error.UnsupportedExpression;
+        }
         if (info == .struct_info) {
             if (std.mem.eql(u8, name, "is_tuple")) return .{ .boolean = try s.add(try s.constant(@intFromBool(info.struct_info == .tuple), byte)) };
             return structInfoList(info.struct_info, name);
@@ -23232,6 +23279,7 @@ fn typeId(local: Local) !std.lang.TypeId {
     const ty = switch (local) {
         .pointer_info => return .pointer,
         .error_set => return .error_set,
+        .error_union_type => return .error_union,
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",
         .union_type => return .@"union",
