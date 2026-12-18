@@ -15741,13 +15741,16 @@ fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
         const index = std.mem.findScalar(Literal, fields.values(), n) orelse return error.InvalidEnumTag;
         return s.inlineString(.{ .literal = fields.keys()[index] });
     }
-    if (ty.nonexhaustive and value != .indexed_enum) try s.checkNamedTag(i, depth, ty, value);
-
-    // Only runtime names are slices. Exhaustiveness leaves the first field
-    // as the only possible match when all other comparisons fail.
-    var result = (try s.inlineString(.{ .literal = fields.keys()[0] })).sequence;
+    // A name always has a non-null sentinel address. Carry a null miss
+    // through selection instead of building a second, recursive tag check.
+    const checked = ty.nonexhaustive and value != .indexed_enum;
+    var result: Sequence = if (checked) blk: {
+        const zero = try s.add(try s.constant(0, usize_type));
+        break :blk .{ .elem = .{ .scalar = .{ .integer = byte } }, .ptr = zero, .len = zero, .array = false, .sentinel = 0 };
+    } else (try s.inlineString(.{ .literal = fields.keys()[0] })).sequence;
     result.array_ptr = false;
-    for (fields.keys()[1..], fields.values()[1..]) |name, n| {
+    const start = @intFromBool(!checked);
+    for (fields.keys()[start..], fields.values()[start..]) |name, n| {
         const split = if (value == .indexed_enum)
             (try s.runtimeCompare(.eq, value.indexed_enum.ref, try s.add(try s.constant(n, usize_type)), usize_type)).runtime
         else if (value == .wide_enum) blk: {
@@ -15760,6 +15763,11 @@ fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
         try s.beginElse(split);
         const no = try s.endArm(result.ptr);
         result.ptr, result.len = try s.mergePair(split, yes, no, .{ item.ptr, item.len }, .{ result.ptr, result.len });
+    }
+    if (checked) {
+        const miss = (try s.runtimeCompare(.eq, result.ptr, try s.add(try s.constant(0, usize_type)), usize_type)).runtime;
+        try s.endTrap();
+        try s.beginElse(miss);
     }
     return .{ .sequence = result };
 }

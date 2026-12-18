@@ -3,6 +3,9 @@ const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const ir = @import("ir");
+const memory = @import("memory");
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -559,6 +562,43 @@ test "@tagName of a literal or a known tag points to a sentinel array" {
         \\    return a[1] + b[3] + a[3] + b[9];
         \\}
     , "start", 64);
+}
+
+test "@tagName traps on holes among more sparse fields than the expression depth" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const alloc = heap.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    try source.appendSlice(alloc, "const E = enum(u64) { ");
+    for (0..64) |i| try source.print(alloc, "n{d} = {d}, ", .{ i, i * 2 });
+    try source.appendSlice(alloc,
+        \\top = 18446744073709551615, _ };
+        \\export fn probe(x: u64) u8 {
+        \\    const e: E = @fromBackingInt(x);
+        \\    const name = @tagName(e);
+        \\    if (name.len == 0) return 0;
+        \\    return name[name.len - 1];
+        \\}
+        \\export fn start() u8 { return probe(0); }
+    );
+    const text = try source.toOwnedSliceSentinel(alloc, 0);
+    defer alloc.free(text);
+    var s = Session.init(alloc);
+    defer s.deinit();
+    try s.begin(text, "start");
+    var stack: [1]ir.Frame = undefined;
+    var scratch: [1024]u64 = undefined;
+    var cells: [512]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..128) |x| {
+        const result = graph.execute(&.{x}, &stack, &scratch, .{ .blocks = 256 }, &mem);
+        if (x % 2 == 0) try testing.expectEqual('0' + x / 2 % 10, try result) else try testing.expectError(error.ReachedUnreachable, result);
+    }
+    const max = std.math.maxInt(u64);
+    try testing.expectEqual('p', try graph.execute(&.{max}, &stack, &scratch, .{ .blocks = 256 }, &mem));
+    try testing.expectError(error.ReachedUnreachable, graph.execute(&.{max - 1}, &stack, &scratch, .{ .blocks = 256 }, &mem));
 }
 
 test "@tagName selects a terminated slice by signed tag across edits and replay" {
