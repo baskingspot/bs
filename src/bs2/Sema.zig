@@ -1766,7 +1766,12 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                 const ref = capture.unwrap().instruction.toRef();
                 try s.locals.put(s.arena, ref, parent.locals.get(ref).?);
             }
-            if (decl.tag_type_body) |body| if (body[body.len - 1] == root) break :blk decl.arg_baseline_src_node;
+            if (decl.tag_type_body) |body| {
+                if (body[body.len - 1] == root) break :blk decl.arg_baseline_src_node;
+                // AstGen uses the enum declaration as the result location of a tag initializer.
+                const tag = enum_decl.result(&p.zir, body) catch break :blk decl.fields_baseline_src_node;
+                try s.locals.put(s.arena, field_owner.?.toRef(), .{ .type_value = p.typeValue(tag) });
+            }
             break :blk decl.fields_baseline_src_node;
         } else s.caller.decl.src_node;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
@@ -9368,6 +9373,14 @@ const NamedParams = struct {
     fn selfEnum(params: *NamedParams, scope: Program.Enclosing) !*const Enum {
         if (scope.source != null) return params.sema.fileEnum(params.file, scope.owner, null);
         return params.sema.observedEnum(params.file, scope.owner, scope.prefix[params.file.path.len + 1 ..]);
+    }
+
+    pub fn anonymousEnum(params: *NamedParams, index: usize, inst: Inst.Index) !Program.Scalar {
+        // As for named enums, replaying the carrier misses tag edits.
+        try params.sema.visit(&.{});
+        const ty = try params.sema.fileEnum(params.file, inst, null);
+        params.enums[index] = ty;
+        return .{ .integer = try ty.runtimeTag() };
     }
 
     pub fn enumPointer(params: *NamedParams, index: usize, child: @FieldType(@FieldType(Program.generic.Type, "pointer"), "child")) !?Program.Element {
@@ -32949,7 +32962,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const argument = try s.comptimeEnum(i, expected.enum_type, value);
                 try s.discardComptimeArgument(start);
                 break :blk argument;
-            } else if (param.ty == .enum_decl or callee.pointerSizeParameter(param)) blk: {
+            } else if ((param.is_comptime and param.ty == .enum_decl) or callee.pointerSizeParameter(param)) blk: {
                 const value = try s.enumArgument(i, arg, depth + 1, null);
                 if (value != .enum_literal) return error.TypeMismatch;
                 break :blk .{ .enum_arg = value.enum_literal };

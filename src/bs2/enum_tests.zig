@@ -6,6 +6,52 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous enum parameters keep their declaration identity across calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn openDataFile(mode: enum { read, write }) u8 {
+        \\    return switch (mode) { .read => 2, .write => 40 };
+        \\}
+        \\export fn start() u8 { return openDataFile(.read) + openDataFile(.write); }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn read(mode: enum(u8) { a = 42, b = 91 }, other: @TypeOf(mode)) u8 {
+        \\    if (mode == other) return 0;
+        \\    return @backingInt(mode);
+        \\}
+        \\export fn start() u8 { return read(.a, .b); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn first(mode: enum { read, write }) u8 { return second(mode); }
+        \\fn second(mode: enum { read, write }) u8 { return @backingInt(mode); }
+        \\export fn start() u8 { return first(.write); }
+    , "start"));
+}
+
+test "an anonymous parameter and its @TypeOf result share identity across tag edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn identity(mode: enum(u8) { read = 7, write = ";
+    const suffix =
+        \\}) @TypeOf(mode) { return mode; }
+        \\export fn start() u8 { return @backingInt(identity(identity(.write))); }
+    ;
+    try tests.checkSource(&s, prefix ++ "42" ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ "91" ++ suffix, "start", 91);
+}
+
+test "an anonymous enum parameter resolves a computed tag in its backing type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(mode: enum(u8) {
+        \\    a = @bitCast(packed struct(u8) { a: u8 }{ .a = @alignOf(struct {}) }),
+        \\}) u8 { return @backingInt(mode); }
+        \\export fn start() u8 { return read(.a); }
+    , "start", 1);
+}
+
 test "@Enum factory identity depends on the evaluated backing and tags" {
     var s = Session.init(gpa);
     defer s.deinit();

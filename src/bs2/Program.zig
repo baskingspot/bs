@@ -3502,10 +3502,14 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
         return signature;
     }
     for (info.param_body[0..info.total_params_len]) |param| {
-        // AstGen leaves implicit comptime parameters tagged as ordinary params.
+        // Both implicit comptime parameters and @TypeOf dependencies can
+        // appear in an otherwise ordinary parameter list.
         if (p.tag(param) == .param) {
-            const ref = p.enumParameterType(param) catch continue;
-            if (ref != .type_type and !p.cpuType(ref)) continue;
+            const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+            if (!ty.data.type.is_generic) {
+                const ref = p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)) catch continue;
+                if (ref != .type_type and !p.cpuType(ref)) continue;
+            }
         }
         var signature = try generic.decodeAt(p.zir, func, buf, site);
         errdefer site.* = .result;
@@ -5019,6 +5023,8 @@ pub const Signature = struct {
             if (arg.inferred == .integer and arg.inferred.integer.bits() > 128) break :blk sig.indirectInteger(index, arg.inferred.integer);
             break :blk arg.inferred;
         } else blk: {
+            if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .enum_decl)
+                break :blk try resolver.anonymousEnum(index, param.ty.enum_decl);
             if (sig.boundType(p, param.ty)) |ty| if (ty.indirectInt()) |int| break :blk sig.indirectInteger(index, int);
             if (param.ty == .type_of) {
                 const source = sig.instance[param.ty.type_of];
@@ -6474,6 +6480,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
             const i = ref.toIndex() orelse return err;
             if (p.tag(i) == .vector_type) break :blk .{ .scalar = try sig.vectorLane(index, try p.literalVector(i)) };
+            if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl)
+                break :blk .{ .scalar = try resolver.anonymousEnum(index, i) };
             if (!p.namedSignatureType(i) and !(p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) and p.backingQuery(i) == null) return err;
             break :blk try resolver.resolve(&sig, index, ref, &passing);
         };
@@ -6720,6 +6728,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .sqrt, .floor, .ceil, .trunc, .round, .min, .max, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .mul_add => {},
         .extended => switch (p.data(i).extended.opcode) {
             .this, .float_op_result_ty, .round_op_ty, .round_op, .min_multi, .max_multi, .closure_get, .std_lang_value => {},
+            .struct_decl => if (p.zir.getStructDecl(i).decls.len != 0) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         },
         .reify_int => {},

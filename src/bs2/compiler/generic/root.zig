@@ -223,11 +223,6 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                         break :blk .{ .type_call = .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params[0..i], .receiver_type_of = query } };
                     }
                 }
-                if (inst.tag == .param_comptime and body.len == 2 and tags[@backingInt(body[0])] == .extended and
-                    try operand(zir, param, body[1]) == body[0].toRef()) switch (zir.instructions.items(.data)[@backingInt(body[0])].extended.opcode) {
-                    .enum_decl => break :blk .{ .enum_decl = body[0] },
-                    else => {},
-                };
                 break :blk try typeBody(zir, param, body, params[0..i]);
             },
             else => return error.UnsupportedSignature,
@@ -634,6 +629,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         .extended => {
             const ext = inst.data.extended;
             if (ext.opcode == .this) return .{ .ref = result };
+            if (ext.opcode == .enum_decl) return .{ .enum_decl = last };
             if (ext.opcode == .struct_decl) return .{ .struct_decl = last };
             if (ext.opcode != .typeof_peer) return error.UnsupportedSignature;
             const peer = zir.extraData(Inst.TypeOfPeer, ext.operand);
