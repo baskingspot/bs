@@ -761,7 +761,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 .{ .elem = (try p.element(leaf.elem)).scalar, .len = len }
             else
                 Signature.fixedArrayLen(&.{}, p, leaf, len) catch return null;
-            break :blk .{ .array = .{ .elem = if (rows != null) .{ .row = fixed } else .{ .scalar = fixed.elem }, .len = rows orelse len } };
+            break :blk .{ .array = .{ .elem = if (rows != null) .{ .row = .{ .leaf = fixed, .rows = null } } else .{ .scalar = fixed.elem }, .len = rows orelse len } };
         } else if (@TypeOf(resolver) != @TypeOf(null) and value == .main_struct_inst and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call)
             .{ .record = try resolver.factoryRecord(arena, f) }
         else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
@@ -1053,12 +1053,12 @@ pub const Record = struct {
         len: u32,
 
         pub fn count(a: FieldArray) u32 {
-            return if (a.elem == .row) a.len * a.elem.row.len else a.len;
+            return if (a.elem == .row) a.len * a.elem.row.count() else a.len;
         }
 
         pub fn scalar(a: FieldArray) !Scalar {
             return switch (a.elem) {
-                .row => |row| row.elem,
+                .row => |row| row.leaf.elem,
                 .scalar => |leaf| leaf,
                 else => error.UnsupportedBody,
             };
@@ -1246,7 +1246,7 @@ pub const Element = union(enum) {
 
     scalar: Scalar,
     extended: Inst.Ref,
-    row: FixedArray,
+    row: Row,
     vector: Vector,
     record: *const Record,
     // Only for single-pointer parameters. The container instruction is
@@ -1273,19 +1273,50 @@ pub const Element = union(enum) {
         }
     };
 
+    pub const Row = struct {
+        leaf: FixedArray,
+        rows: ?u32,
+
+        pub fn count(a: Row) u32 {
+            return (a.rows orelse 1) * a.leaf.len;
+        }
+
+        pub fn len(a: Row) u32 {
+            return a.rows orelse a.leaf.len;
+        }
+
+        pub fn element(a: Row) Element {
+            return if (a.rows != null) .{ .row = .{ .leaf = a.leaf, .rows = null } } else .{ .scalar = a.leaf.elem };
+        }
+    };
+
     pub const Slice = struct {
         elem: Int,
         writable: bool,
+        nested: bool,
+
+        pub fn element(s: Slice) Element {
+            if (s.nested) return .{ .slice = .{ .elem = s.elem, .writable = false, .nested = false } };
+            return .{ .scalar = .{ .integer = s.elem } };
+        }
 
         pub fn fromInfo(ptr: pointer.Info) !Slice {
             if (ptr.size != .slice or ptr.terminated or ptr.attrs.allow_zero or ptr.attrs.alignment != null) return error.UnsupportedSignature;
-            return .{ .elem = ptr.child, .writable = !ptr.attrs.is_const };
+            return .{ .elem = ptr.child, .writable = !ptr.attrs.is_const, .nested = false };
         }
     };
 
     pub fn sliceType(ptr: pointer.Type) !Element {
         if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
-        return .{ .slice = .{ .elem = try intType(ptr.elem), .writable = ptr.passing == .mutable_slice } };
+        return .{ .slice = .{ .elem = try intType(ptr.elem), .writable = ptr.passing == .mutable_slice, .nested = false } };
+    }
+
+    pub fn sliceElement(p: *const Program, ptr: pointer.Type) !Element {
+        if (ptr.passing == .slice) if (try pointer.decode(&p.zir, ptr.elem)) |inner| {
+            if (inner.passing != .slice) return error.UnsupportedSignature;
+            return .{ .slice = .{ .elem = try intType(inner.elem), .writable = false, .nested = true } };
+        };
+        return sliceType(ptr);
     }
 
     pub fn same(a: Element, b: Element) bool {
@@ -1295,7 +1326,7 @@ pub const Element = union(enum) {
 
     pub fn layout(e: Element) Layout {
         assert(e != .incomplete);
-        if (e == .row) return e.row.layout();
+        if (e == .row) return e.row.leaf.layout().array(e.row.rows orelse 1) catch unreachable;
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
@@ -3733,6 +3764,7 @@ pub const Signature = struct {
     discarded: std.bit_set.Static(max_parameters),
     type_slices: std.bit_set.Static(max_parameters),
     nested_slices: std.bit_set.Static(max_parameters),
+    slice_tables: std.bit_set.Static(max_parameters),
     writable_children: std.bit_set.Static(max_parameters),
     floats: ir.FloatAbi,
     // Two integer slots carry the bits, never an integer source type.
@@ -3772,6 +3804,7 @@ pub const Signature = struct {
             .discarded = .empty,
             .type_slices = .empty,
             .nested_slices = .empty,
+            .slice_tables = .empty,
             .writable_children = .empty,
             .floats = .empty,
             .extended = @splat(.none),
@@ -4486,6 +4519,7 @@ pub const Signature = struct {
 
     fn nestedSlice(sig: *Signature, index: usize, child: Element.Slice) void {
         sig.nested_slices.set(index);
+        sig.slice_tables.setValue(index, child.nested);
         sig.writable_children.setValue(index, child.writable);
         sig.scalars[index] = .{ .integer = child.elem };
     }
@@ -4550,7 +4584,7 @@ pub const Signature = struct {
         assert(!sig.named_params.isSet(index));
         if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0, .tagged_optional = false };
         if (sig.nested_slices.isSet(index)) return .{
-            .elem = .{ .slice = .{ .elem = sig.scalars[index].integer, .writable = sig.writable_children.isSet(index) } },
+            .elem = .{ .slice = .{ .elem = sig.scalars[index].integer, .writable = sig.writable_children.isSet(index), .nested = sig.slice_tables.isSet(index) } },
             .passing = sig.passing[index],
             .array_len = 0,
             .tagged_optional = false,
@@ -5452,7 +5486,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         if ((passing == .many or passing == .slice or passing == .mutable_slice) and !external) {
             if (try pointer.decode(&p.zir, ref)) |child| {
                 if (passing.isSlice() and child.passing.isSlice()) {
-                    nested = try Element.sliceType(child);
+                    nested = try Element.sliceElement(p, child);
+                    if (nested.?.slice.nested and passing != .slice) return error.UnsupportedSignature;
                 } else {
                     if (passing == .mutable_slice or child.passing != .many_z or child.elem != .u8_type) return error.UnsupportedSignature;
                     passing = if (passing == .many) .many_string else .slice_string;
@@ -5476,6 +5511,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if ((index != 0 and passing == .value) or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
+            if (floatWidth(ref)) |width| break :blk .{ .scalar = .{ .float = width } };
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
             if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };

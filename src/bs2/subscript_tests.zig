@@ -369,6 +369,123 @@ test "array reference coercions check length, mutability and the exact sentinel"
     }
 }
 
+test "nested scalar arrays preserve the selected float address across a call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(p: *const f32) u8 {
+        \\    const a = @as([*]const f32, @ptrCast(p));
+        \\    if (a[0] != 6.5 or a[1] != -3.25) return 0;
+        \\    return 42;
+        \\}
+        \\fn read(i: usize) u8 {
+        \\    const a = [_][3]f32{ .{ 1, 2, 3 }, .{ 4, 6.5, -3.25 } };
+        \\    return pair(&a[i][1]);
+        \\}
+        \\export fn main() u8 { return read(1); }
+    , "main", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn write(p: *f32) void { p.* = 4; }
+        \\export fn main() u8 {
+        \\    const a = [_][2]f32{.{ 1, 2 }};
+        \\    write(&a[0][1]);
+        \\    return 0;
+        \\}
+    , "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn read(p: *const f32) u8 { return @intFromFloat(p.*); }
+        \\export fn main() u8 {
+        \\    var a align(1) = [_][1][2]f32{.{.{ 1, 2 }}};
+        \\    a[0][0][1] = 3;
+        \\    return read(&a[0][0][1]);
+        \\}
+    , "main"));
+}
+
+test "nested scalar arrays check each dimension and copy planes by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn read(i: usize) u8 {
+        \\    var a = [_][2][3]u8{
+        \\        .{ .{ 1, 2, 3 }, .{ 4, 5, 6 } },
+        \\        .{ .{ 7, 8, 9 }, .{ 10, 11, 12 } },
+        \\    };
+        \\    const plane = a[i];
+        \\    a[i][0][2] = 30;
+    ;
+    const suffix = "; } export fn main() u8 { return read(1); }";
+    try tests.checkSource(&s, prefix ++ "return plane[0][2] + a[i][0][2] + a[0][1][1]" ++ suffix, "main", 44);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "return plane[0][2] + a[0][2][0]" ++ suffix, "main"));
+    try tests.checkSource(&s, prefix ++ "return plane[0][2] + a[0][i + 1][0]" ++ suffix, "main", error.OutOfBounds);
+    try tests.checkSource(&s, prefix ++ "return plane[1][0] + a[0][i][2]" ++ suffix, "main", 16);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(
+        \\export fn main() u8 {
+        \\    const a = [_][2][3]u8{.{.{ 1, 2, 3 }}};
+        \\    return a[0][0][0];
+        \\}
+    , "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\export fn main() u8 {
+        \\    const a = [_][1][1][1]u8{.{.{.{9}}}};
+        \\    return a[0][0][0][0];
+        \\}
+    , "main"));
+}
+
+test "nested slice arrays load each descriptor at runtime and comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(a: []const []const []const u16) u16 {
+        \\    return a[1][1][0] + a[0][0][1];
+        \\}
+        \\fn read(n: u16) u16 {
+        \\    const a = [_][]const []const u16{
+        \\        &[_][]const u16{&[_]u16{1, 7}},
+        \\        &[_][]const u16{&[_]u16{2}, &[_]u16{n}},
+        \\    };
+        \\    return pick(&a);
+        \\}
+        \\export fn main() u16 { return read(19) + comptime read(10); }
+    , "main", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn flat(a: []const []const u16) u16 { return a[0][0]; }
+        \\export fn main() u16 {
+        \\    const a = [_][]const []const u16{&[_][]const u16{&[_]u16{1}}};
+        \\    return flat(&a);
+        \\}
+    , "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak(n: u16) []const u16 {
+        \\    const a = [_][]const []const u16{&[_][]const u16{&[_]u16{n}}};
+        \\    return a[0][0];
+        \\}
+        \\export fn main() u16 { return leak(9)[0]; }
+    , "main"));
+}
+
+test "nested slice arrays in constant storage relocate strings after edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const a = [_][]const []const u8{ &.{"a"}, &.{ "bc",
+    ;
+    const suffix =
+        \\} };
+        \\export fn main() usize { return a[1].len + a[1][1].len + a[1][1][1]; }
+    ;
+    try tests.checkSource(&s, prefix ++ "\"xyz\"" ++ suffix, "main", 126);
+    try tests.checkSource(&s, prefix ++ "\"12\"" ++ suffix, "main", 54);
+    try tests.checkSource(&s, prefix ++ "\"12\", \"extra\"" ++ suffix, "main", 55);
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    const S = struct { const a = [_][]const []const u8{ &.{}, &.{"ab", "c"} }; };
+        \\    return S.a[0].len + S.a[1].len + S.a[1][0][1];
+        \\}
+    , "main", 100);
+}
+
 test "local records take nested array rows by value" {
     var s = Session.init(gpa);
     defer s.deinit();
