@@ -2042,6 +2042,46 @@ test "array borrows replay with resolved options and signed float keys" {
     });
 }
 
+test "a labeled optional arm can leave the arm or supply the enclosing value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(comptime o: struct { text: ?[]const u8 = null, skip: bool = false }) u8 {
+        \\    const x = answer: {
+        \\        if (o.text) |text| attempt: {
+        \\            if (o.skip) break :attempt;
+        \\            break :answer text.len;
+        \\        }
+        \\        break :answer 7;
+        \\    };
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    return choose(.{}) + choose(.{ .text = "abc" }) + choose(.{ .text = "a", .skip = true });
+        \\}
+    , "start", 17);
+}
+
+test "comptime guards skip statements after either labeled exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime take: bool) u8 {
+        \\    const value = outer: {
+        \\        if (true) inner: {
+        \\            if (take) break :outer 13;
+        \\            if (!take) break :inner;
+        \\            @compileError("after break");
+        \\        }
+        \\        if (take) @compileError("fallback");
+        \\        break :outer 23;
+        \\    };
+        \\    return value;
+        \\}
+        \\export fn start() u8 { return pick(true) + pick(false); }
+    , "start", 36);
+}
+
 test "comptime fields specialize by resolved value and replay changed defaults" {
     const head =
         \\const Mode = enum { low, high };

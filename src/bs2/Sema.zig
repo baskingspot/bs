@@ -3763,19 +3763,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             var nested_buf: [2]Ast.Node.Index = undefined;
             if (p.tree.blockStatements(&nested_buf, stmt)) |nested| {
                 if (p.tag(block) != .block or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != stmt) return unsupported;
-                const inner = p.blockBody(block);
-                if (inner.len == 0 or try p.voidTarget(inner[inner.len - 1]) != block) return unsupported;
-                const outer = s.variables.count();
-                defer s.variables.shrinkRetainingCapacity(outer);
-                const base = s.deferred.items.len;
-                defer s.deferred.shrinkRetainingCapacity(base);
-                var scope: BreakScope = .{ .target = block };
-                // Fallthrough and an explicit final break share the void
-                // terminator checked above. Keep its defers in the ZIR body.
-                const explicit = nested.len != 0 and p.tree.nodeTag(nested[nested.len - 1]) == .@"break";
-                const prefix = nested[0 .. nested.len - @intFromBool(explicit)];
-                if (try s.statementsBeforeReturn(prefix, inner, result, depth + 1, &scope)) return true;
-                try s.leaveScope(base);
+                if (try s.labeledStatement(block, nested, result, depth)) return true;
                 continue;
             }
             if (label) |scope| {
@@ -3784,12 +3772,17 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (iteration.guardedExit(p.tree, node)) {
                     const guard = try p.ifStatement(inst);
                     const target = try p.exitTarget(guard.action, if (unroll) .break_inline else .@"break");
+                    if (!unroll and target == s.value_block) {
+                        if (try s.statementIf(block, stmt, result, depth)) return true;
+                        continue;
+                    }
                     if (target != scope.target and target != scope.continue_block) return unsupported;
                     if (p.data(guard.action).@"break".operand != .void_value) return unsupported;
                     const edge = try s.conditionBranch(block, guard.condition, 0);
                     if (edge == .runtime) {
                         if (unroll) return error.UnsupportedCondition;
                         if (s.deferred.items.len != 0 or s.folded_return != null or s.value_block != null) return unsupported;
+                        if (try p.voidTarget(body[body.len - 1]) != scope.target) return unsupported;
                         // Only the fallthrough arm executes the rest of the labeled block.
                         const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
                         const yes = try s.endArm(operand);
@@ -20344,7 +20337,16 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         return s.statementCall(expr, target);
     }
     var buf: [2]Ast.Node.Index = undefined;
-    const inner = p.tree.blockStatements(&buf, target) orelse &.{target};
+    const statements = p.tree.blockStatements(&buf, target);
+    // A labeled arm supplies a block as the conditional's break operand.
+    // Its statements belong to that block, not to the arm's wrapper.
+    if (statements != null and p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(target), &.{ .identifier, .colon })) {
+        if (try p.breakTarget(last) != block) return error.UnsupportedBody;
+        const expr = p.data(last).@"break".operand.toIndex() orelse return error.UnsupportedBody;
+        if (p.tag(expr) != .block or p.data(expr).pl_node.src_node.toAbsolute(s.baseline) != target) return error.UnsupportedBody;
+        return s.labeledStatement(expr, statements.?, result orelse return error.UnsupportedBody, depth);
+    }
+    const inner = statements orelse &.{target};
     const terminal = iteration.loopExit(p.tree, inner);
     const exits = terminal == .@"break" and s.loop_continue != null and
         p.tag(last) == .@"break" and try p.breakTarget(last) == s.loop_continue.?.exit;
@@ -20366,7 +20368,29 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     return false;
 }
 
+fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !bool {
+    const p = &s.file.program;
+    const body = p.blockBody(block);
+    if (body.len == 0) return error.UnsupportedBody;
+    const outer = s.variables.count();
+    defer s.variables.shrinkRetainingCapacity(outer);
+    var scope: BreakScope = .{ .target = block };
+    const last = body[body.len - 1];
+    // Fallthrough and an explicit final break to this label share a void
+    // terminator. A break to an enclosing value block still needs its operand.
+    if (p.tag(last) == .@"break" and try p.breakTarget(last) == block) {
+        if (p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
+        const explicit = statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"break";
+        return s.scopedStatements(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth + 1, &scope);
+    }
+    return s.scopedStatements(statements, body, result, depth + 1, &scope);
+}
+
 fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!bool {
+    return s.scopedStatements(statements, body, result, depth, null);
+}
+
+fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, label: ?*BreakScope) anyerror!bool {
     const base = s.deferred.items.len;
     defer if (depth != 0) {
         s.deferred.shrinkRetainingCapacity(base);
@@ -20381,7 +20405,11 @@ fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
         .@"break" => s.value_block != null,
         else => false,
     } else false;
-    if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth, null)) return true;
+    if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth, label)) return true;
+    if (label != null and label.?.ends_break) {
+        try s.leaveScope(base);
+        return false;
+    }
     if (explicit) {
         if (body.len == 0) return error.UnsupportedTest;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(tail.?))).?;
