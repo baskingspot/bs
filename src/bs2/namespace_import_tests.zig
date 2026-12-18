@@ -5,6 +5,39 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an imported record parameter replays the call across body edits but not field moves" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const score = "const m = @import(\"model.zig\"); pub fn score(r: m.Row) u64 { return r.key + r.value * ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const m = @import("model.zig");
+        \\const ops = @import("ops.zig");
+        \\export fn start() u64 {
+        \\    const r: m.Row = .{ .key = 5, .value = 11 };
+        \\    return ops.score(r);
+        \\}
+        },
+        .{ .path = "ops.zig", .bytes = score ++ "2; }" },
+        .{ .path = "model.zig", .bytes = "pub const Row = struct { key: u64, value: u64 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 27);
+    files[1].bytes = score ++ "3; }";
+    try tests.checkFiles(&s, &files, "start", 38);
+    try testing.expectEqual(1, s.committed.?.reused);
+    // Only the callee's parameter changes. An identical layout in another
+    // namespace must still fail before the next successful revision.
+    files[1].bytes =
+        \\const Row = struct { key: u64, value: u64 };
+        \\pub fn score(r: Row) u64 { return r.key + r.value * 3; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = score ++ "3; }";
+    files[2].bytes = "pub const Row = struct { value: u64, key: u64 };";
+    try tests.checkFiles(&s, &files, "start", 38);
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
 test "factory method returns a borrowed element at the captured stride" {
     const head =
         \\fn List(comptime T: type) type {

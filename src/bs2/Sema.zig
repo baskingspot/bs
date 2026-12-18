@@ -5230,17 +5230,16 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
         if (opcode == .this) return error.ExpectedFunction;
         if (opcode == .struct_decl) {
             if (def.file.program.zir.getStructDecl(i).layout != .@"packed") {
-                s.files.checkMinimal(s.arena, def.file, def.ref, &reached) catch |err| switch (err) {
-                    error.UnsupportedEntry => {
-                        const record = try def.file.program.recordType(i) orelse return error.UnsupportedDeclaration;
-                        try s.visit(reached.items);
-                        return .{ .record = record };
-                    },
+                const ty: NamedType = if (s.files.checkMinimal(s.arena, def.file, def.ref, &reached))
+                    .minimal
+                else |err| switch (err) {
+                    error.UnsupportedEntry => .{ .record = try def.file.program.recordType(i) orelse return error.UnsupportedDeclaration },
                     else => return err,
                 };
-                // Calls rebind their signatures. Recheck the helper's own aliases too.
+                // Replay rebinds the call's namespaces and compares the full
+                // record parameter. The defining body still needs its own visit.
                 if (call) |ns| try ns.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
-                return .minimal;
+                return ty;
             }
             var walk: ScalarWalk = .{ .reached = reached };
             return .{ .packed_type = try s.packedType(def, &walk) };
