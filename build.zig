@@ -576,10 +576,24 @@ pub fn build(b: *std.Build) void {
         check.expectStdErrEqual("1/3 suite.test.selected pass...OK\n2/3 suite.test.selected fail...FAIL\n3/3 suite.test_0...SKIP\n1 passed; 1 skipped; 1 failed.\n");
         bs2_step.dependOn(&check.step);
 
+        // The run smoke test already compiles std.os.linux. Keep the syscall
+        // two calls below the test so the runner must detect indirect I/O.
+        _ = inputs.add("linux.zig",
+            \\pub fn write(fd: i32, buf: [*]const u8, len: usize) usize {
+            \\    return writeBytes(@as(u32, @bitCast(fd)), @intFromPtr(buf), len);
+            \\}
+            \\fn writeBytes(fd: usize, ptr: usize, len: usize) usize {
+            \\    return asm volatile ("syscall"
+            \\        : [ret] "={rax}" (-> u64),
+            \\        : [nr] "{rax}" (1), [fd] "{rdi}" (fd),
+            \\          [ptr] "{rsi}" (ptr), [len] "{rdx}" (len),
+            \\        : .{ .rcx = true, .r11 = true, .memory = true });
+            \\}
+        );
         const streams = b.addRunArtifact(driver_exe);
-        streams.addArgs(&.{ "test", "--zig-lib-dir", zig_lib_dir });
+        streams.addArg("test");
         streams.addFileArg(inputs.add("streams.zig",
-            \\const linux = @import("std").os.linux;
+            \\const linux = @import("linux.zig");
             \\test "streams" {
             \\    _ = linux.write(1, "\x01\x00\x02hello", 8);
             \\    _ = linux.write(2, "detail\n", 7);
