@@ -2441,6 +2441,10 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         try s.locals.put(s.arena, ref, captured);
         return captured;
     }
+    if (s.query_depth != 0 and (local == .wide or local == .extended_pair)) {
+        const bits = if (local == .wide) local.wide else local.extended_pair.bits;
+        return pairLocal(local.extendedType() orelse .none, bits.ty, try s.captureWord(outer.values.items[bits.lo]), try s.captureWord(outer.values.items[bits.hi]));
+    }
     if (local == .wide_vector) {
         const lanes = try s.arena.dupe(Wide, local.wide_vector.lanes);
         for (lanes) |*lane| {
@@ -8022,14 +8026,35 @@ fn bindExtended(s: *Sema, dest: Inst.Ref, target: Inst.Ref) !ir.Ref {
     return ptr;
 }
 
+fn extendedInteger(s: *Sema, target: Inst.Ref, input: Local, ty: Int, explicit: bool) !Local {
+    switch (target) {
+        inline .f80_type, .c_longdouble_type, .f128_type => |t| {
+            const F = if (t == .f128_type) f128 else f80;
+            if (!explicit and !Number.canCoerceFloat(ty, F)) return error.TypeMismatch;
+            var result = try s.runtimeFloat(input, ty, F);
+            result.extended_pair.ty = target;
+            return result;
+        },
+        else => unreachable,
+    }
+}
+
+fn coerceExtended(s: *Sema, target: Inst.Ref, input: Local) !Local {
+    if (input == .extended_pair) {
+        if (input.extended_pair.bits.ty != extendedCarrier(target)) return error.TypeMismatch;
+        var result = input;
+        result.extended_pair.ty = target;
+        return result;
+    }
+    if (s.runtimeInteger(input)) |ty| return s.extendedInteger(target, input, ty, false);
+    return .{ .extended_float = try s.extendedCast(target, input, false) };
+}
+
 fn extendedOperand(s: *Sema, target: Inst.Ref, input: Local) !Wide {
     const ty = extendedCarrier(target);
-    const pair = if (input == .extended_pair) input.extended_pair.bits else blk: {
-        const x = try s.extendedCast(target, input, false);
-        break :blk try s.wideOperand(.{ .integer = .{ .literal = x.bits() } }, ty);
-    };
-    if (pair.ty != ty) return error.TypeMismatch;
-    return pair;
+    const value = try s.coerceExtended(target, input);
+    if (value == .extended_pair) return value.extended_pair.bits;
+    return s.wideOperand(.{ .integer = .{ .literal = value.extended_float.bits() } }, ty);
 }
 
 fn extendedBinary(s: *Sema, op: ir.ExtendedOp, a: Wide, b: Wide) !Wide {
@@ -11268,11 +11293,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (target.extendedFloat() or (tag != .bitcast and target.is(.comptime_float_type))) {
                 const operand = try s.infer(cast.rhs, depth + 1, null);
                 if (tag == .float_from_int and target.extendedFloat()) {
-                    if (s.runtimeInteger(operand)) |ty| {
-                        var result = if (target.is(.f128_type)) try s.runtimeFloat(operand, ty, f128) else try s.runtimeFloat(operand, ty, f80);
-                        result.extended_pair.ty = target.ref;
-                        return result;
-                    }
+                    if (s.runtimeInteger(operand)) |ty| return s.extendedInteger(target.ref, operand, ty, true);
                 }
                 const input: Local = if (tag == .float_from_int) .{ .float_literal = try (try s.comptimeInteger(operand)).toFloat(f128, true) } else operand;
                 if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(input, f128, true) };
@@ -11288,11 +11309,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .int_from_float, .truncate, .int_cast => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const target = try s.boundType(cast.lhs);
-            if (target == .vector) return s.vectorCast(tag, target.vector, try s.infer(cast.rhs, depth + 1, null));
             if (tag == .int_from_float) {
                 const value = try s.infer(cast.rhs, depth + 1, null);
                 return s.intFromFloat(target, arg_type, value, null);
             }
+            if (target == .vector) return s.vectorCast(tag, target.vector, try s.infer(cast.rhs, depth + 1, null));
             if (tag == .int_cast and target.is(.comptime_int_type))
                 return s.integerResult(target, arg_type, try s.comptimeInteger(try s.infer(cast.rhs, depth + 1, null)));
             const ty = if (target == .layout_int) target.layout_int else if (arg_type != null and arg_type.?.bits() > 64) try s.castType(target, arg_type) else break :blk false;
@@ -12120,8 +12141,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(try s.infer(cast.operand, depth + 1, null), f128, false) };
             if (target.extendedFloat()) {
                 const value = try s.infer(cast.operand, depth + 1, null);
-                if (value == .extended_pair and value.extended_pair.bits.ty == extendedCarrier(target.ref)) return value;
-                return .{ .extended_float = try s.extendedCast(target.ref, value, false) };
+                return s.coerceExtended(target.ref, value);
             }
             // An integer destination of @round(@sqrt(x)) does not coerce x.
             if (outer != cast.dest_type and target != .vector and (target != .ref or try s.floatType(target.ref, expected) == null))
@@ -12367,7 +12387,7 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         const result = try s.binaryRefs(try booleanOp(tag), byte, lhs.boolean, rhs.boolean, null, null);
         return .{ .boolean = result.value.ref };
     }
-    if (lhs == .wide or rhs == .wide) {
+    if ((lhs == .wide or rhs == .wide) and lhs.extendedType() == null and rhs.extendedType() == null and lhs != .float and rhs != .float) {
         const ty = widePeer(lhs, rhs);
         const a = try s.wideOperand(lhs, ty);
         const b = try s.wideOperand(rhs, ty);
@@ -12432,7 +12452,7 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
     }
     if (lhs.extendedType() orelse rhs.extendedType()) |first| {
         const target: Inst.Ref = if (rhs.extendedType() == .f128_type) .f128_type else first;
-        if (lhs == .extended_pair or rhs == .extended_pair) {
+        if (lhs == .extended_pair or rhs == .extended_pair or s.runtimeInteger(lhs) != null or s.runtimeInteger(rhs) != null) {
             const a = try s.extendedOperand(target, lhs);
             const b = try s.extendedOperand(target, rhs);
             const operation: ir.ExtendedBinary = .{
@@ -12496,13 +12516,6 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
             for (refs, 0..) |*r, n| {
                 const lane: Operand = .typed(vectorInt(value), try s.vectorLane(value, @intCast(n)));
                 r.* = try s.floatFromInteger(.{ .integer = lane }, elem.float, true);
-            }
-        },
-        .int_from_float => {
-            if (elem != .integer or value != .float_vector) return error.TypeMismatch;
-            for (refs, value.float_vector) |*r, lane| {
-                const result = try s.intFromFloat(dest.lane.child(), null, .{ .float = lane }, null);
-                r.* = result.integer.value.ref;
             }
         },
         .float_cast => {
@@ -14932,8 +14945,8 @@ fn optionalWideOperand(s: *Sema, child: Program.TypeValue, value: Local) !?Local
         return (value.optional_wide.payload orelse return null).*;
     }
     if (child.extendedFloat()) {
-        if (value.extendedType() == child.ref) return value;
-        return .{ .extended_float = try s.extendedCast(child.ref, value, false) };
+        const extended = try s.coerceExtended(child.ref, value);
+        return extended;
     }
     if (child == .vector) {
         const vector = try s.coerceVector(value, child.vector);
@@ -27028,6 +27041,11 @@ fn peerSet(s: *Sema, sets: []const error_flow.Set) !error_flow.Set {
     return error_flow.Set.resolve(sets, try s.errorCodes(), s.arena);
 }
 
+fn extendedPeer(a: ?Inst.Ref, b: Inst.Ref) Inst.Ref {
+    if (a == null or a == b) return b;
+    return if (a == .f128_type or b == .f128_type) .f128_type else .f80_type;
+}
+
 fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter, instance: []const Program.Argument) anyerror!Local {
     if (s.query_depth >= 64) return error.ExpressionTooDeep;
     s.query_depth += 1;
@@ -27066,6 +27084,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         try s.locals.put(s.arena, param.inst.toRef(), value);
     };
     var peers: Program.ScalarPeers = .empty;
+    var extended: ?Inst.Ref = null;
     var enum_peer: ?*const Enum = null;
     var error_peers: ErrorPeers = .{};
     var optional_peer = false;
@@ -27093,10 +27112,19 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         };
         if (arg.toIndex()) |load| if (p.tag(load) == .load) {
             const ptr_ref = p.data(load).un_node.operand;
-            if (args.len == 1) {
-                const binding = s.locals.get(ptr_ref) orelse if (s.outer) |outer| outer.locals.get(ptr_ref) else null;
-                if (binding) |local| if (local == .anonymous_storage) return .{ .struct_type = .{ .anonymous = local.anonymous_storage.ty } };
-            }
+            const binding = s.locals.get(ptr_ref) orelse if (s.outer) |outer| outer.locals.get(ptr_ref) else null;
+            if (binding) |local| switch (local) {
+                .anonymous_storage => if (args.len == 1) return .{ .struct_type = .{ .anonymous = local.anonymous_storage.ty } },
+                .extended_slot => |slot| {
+                    extended = extendedPeer(extended, slot.ty);
+                    continue;
+                },
+                .integer_slot => |slot| {
+                    try peers.add(.{ .integer = slot.ty }, false);
+                    continue;
+                },
+                else => {},
+            };
             const variable = s.variables.get(ptr_ref) orelse if (s.outer) |outer| outer.variables.get(ptr_ref) else null;
             if (variable) |v| if (v.enum_type == null and v.packed_type == null and v.ty != .optional) {
                 if (v.error_type) |slot| {
@@ -27252,10 +27280,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try error_peers.sets.append(s.arena, ty);
             continue;
         }
-        if (args.len == 1) if (local.extendedType()) |ty| {
-            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .type_value = .{ .ref = ty } };
-        };
+        if (local.extendedType()) |ty| {
+            extended = extendedPeer(extended, ty);
+            continue;
+        }
         if (args.len == 1 and local == .sequence) {
             const array = try local.sequence.arrayInfo(s);
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
@@ -27285,6 +27313,11 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         }
     }
     try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+    if (extended) |ty| {
+        if (type_peer or optional_peer or enum_peer != null or error_peers.has_void or error_peers.sets.items.len != 0 or payload != null or has_null) return error.TypeMismatch;
+        if (ty == .f128_type) try peers.checkFloat(f128) else try peers.checkFloat(f80);
+        return .{ .type_value = .{ .ref = if (ty == .c_longdouble_type and peers.float_width != null) .f80_type else ty } };
+    }
     if (error_peers.sets.items.len != 0 or error_peers.has_void) {
         if (type_peer or has_null or payload != null or optional_peer or enum_peer != null) return error.TypeMismatch;
         const success = try error_peers.success(peers);
@@ -27325,17 +27358,21 @@ fn vectorTypeValue(len: u32, elem: Program.Scalar) !Program.TypeValue {
     return .{ .vector = .{ .len = len, .lane = try child.vectorLane() } };
 }
 
+fn floatRef(width: ir.Width) Inst.Ref {
+    return switch (width) {
+        .word => .f16_type,
+        .dword => .f32_type,
+        .qword => .f64_type,
+        .byte => unreachable,
+    };
+}
+
 fn scalarTypeValue(ty: Program.Scalar) !Program.TypeValue {
     return switch (ty) {
         .void_value => .{ .ref = .void_type },
         .integer => |int| (try integerTypeValue(int)).type_value,
         .boolean => .{ .ref = .bool_type },
-        .float => |width| .{ .ref = switch (width) {
-            .word => .f16_type,
-            .dword => .f32_type,
-            .qword => .f64_type,
-            .byte => unreachable,
-        } },
+        .float => |width| .{ .ref = floatRef(width) },
         .optional => |payload| .{ .optional = payload },
     };
 }
@@ -33447,6 +33484,17 @@ fn wideFromFloat(s: *Sema, to: Int, value: Local) !Local {
 }
 
 fn intFromFloat(s: *Sema, target: Program.TypeValue, expected: ?Int, value: Local, round: ?ir.FloatUnary) !Local {
+    if (target == .vector) {
+        const v = target.vector;
+        if (value != .float_vector or value.float_vector.len != v.len) return error.TypeMismatch;
+        const ty = try vectorInteger(v);
+        const refs = try s.arena.alloc(ir.Ref, v.len);
+        for (refs, value.float_vector) |*r, lane| {
+            const result = try s.intFromFloat(v.lane.child(), null, .{ .float = lane }, round);
+            r.* = result.integer.value.ref;
+        }
+        return .{ .int_vector = .{ .lane = ty, .refs = refs } };
+    }
     const known = if (literalNumber(value)) |n| blk: {
         if (round != null) return error.TypeMismatch;
         break :blk try n.toFloat(f128, true);
@@ -35158,7 +35206,8 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     const arg_type = if (context == .scalar) context.scalar else null;
     // As for an if expression, reserve literal definitions in their own arms.
     // Any prong (including else) may supply the first concrete peer type.
-    const Arm = struct { split: ir.Ref, yes: ir.Ref, integer: ?Operand = null, undef: bool = false, identity: ?ir.Ref = null };
+    const float = if (context == .scalar and arg_type == null) s.switchFloat(sw) else null;
+    const Arm = struct { split: ir.Ref, yes: ir.Ref, integer: ?Operand = null, undef: bool = false, second: ?ir.Ref = null };
     var arms = try s.arena.alloc(Arm, sw.cases.len);
     var live: usize = 0;
     var error_codes: ?*ErrorNames = null;
@@ -35191,11 +35240,18 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             try s.beginElse(split);
             continue;
         }
-        const value = try IdentityJoin.operand(context, s, case.arm.result, depth + 1);
+        const input = try IdentityJoin.operand(context, s, case.arm.result, depth + 1);
+        const value = if (float) |target| try s.floatArm(target, input) else input;
+        if (float != null and value == .extended_pair) {
+            const pair = value.extended_pair.bits;
+            arm.* = .{ .split = split, .yes = try s.endArm(pair.lo), .second = pair.hi };
+            try s.beginElse(split);
+            continue;
+        }
         if (live == 1 and (value == .error_identity or value == .identity_union)) identities = .{};
         if (identities) |*join| {
             const pair = try join.arm(s, value);
-            arm.* = .{ .split = split, .yes = try s.endArm(pair[0]), .identity = pair[1] };
+            arm.* = .{ .split = split, .yes = try s.endArm(pair[0]), .second = pair[1] };
             try s.beginElse(split);
             continue;
         }
@@ -35242,15 +35298,20 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (enumeration != null and word != null) return error.TypeMismatch;
     try s.bindSwitchCapture(key, sw, sw.fallback);
     if (live == 0) return context.value(s, sw.fallback.result, depth + 1);
-    if (identities) |*join| {
-        var pair = try join.arm(s, try IdentityJoin.operand(context, s, sw.fallback.result, depth + 1));
-        if (!join.open) return error.UnsupportedExpression;
+    if (identities != null or (float != null and Program.floatWidth(float.?) == null)) {
+        const value = try IdentityJoin.operand(context, s, sw.fallback.result, depth + 1);
+        var pair = if (identities) |*join| try join.arm(s, value) else blk: {
+            const x = try s.extendedOperand(float.?, value);
+            break :blk [2]ir.Ref{ x.lo, x.hi };
+        };
+        if (identities != null and !identities.?.open) return error.UnsupportedExpression;
         var it = std.mem.reverseIterator(arms);
         while (it.next()) |arm| {
             const word_ref = s.blocks.items[arm.yes].exit.jump.value;
-            pair = try s.mergePair(arm.split, arm.yes, try s.endArm(pair[0]), .{ word_ref, arm.identity.? }, pair);
+            pair = try s.mergePair(arm.split, arm.yes, try s.endArm(pair[0]), .{ word_ref, arm.second.? }, pair);
         }
-        const payload = join.payload orelse return .{ .error_identity = pair[1] };
+        if (float) |target| return pairLocal(target, extendedCarrier(target), pair[0], pair[1]);
+        const payload = identities.?.payload orelse return .{ .error_identity = pair[1] };
         return .{ .identity_union = .{ .call = .{ .ty = try .errorScalar(payload, null), .value = pair[0] }, .identity = pair[1] } };
     }
     if (error_codes) |codes| {
@@ -35281,6 +35342,10 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         if (enumeration) |e| if (sw.fallback.result == .null_value)
             break :fallback .{ Program.Scalar{ .optional = .{ .integer = e.tag } }, try s.coerce(.{ .literal = 1 }, usize_type) };
         const other = try context.value(s, sw.fallback.result, depth + 1);
+        if (float) |target| {
+            const width = Program.floatWidth(target).?;
+            break :fallback .{ Program.Scalar{ .float = width }, try s.coerceFloat(other, width) };
+        }
         if (other == .optional_enum) {
             if (word != null or (enumeration != null and enumeration.? != other.optional_enum.ty)) return error.TypeMismatch;
             enumeration = other.optional_enum.ty;
@@ -35383,6 +35448,79 @@ fn addressOperand(s: *Sema, v: Local) !Local {
         }
     }
     return v;
+}
+
+const NumericArm = union(enum) {
+    integer,
+    float: Inst.Ref,
+    unknown,
+
+    fn combine(a: NumericArm, b: NumericArm) NumericArm {
+        if (a == .unknown or b == .unknown) return .unknown;
+        if (a == .integer) return b;
+        if (b == .integer or a.float == b.float) return a;
+        if (Program.floatWidth(a.float)) |x| if (Program.floatWidth(b.float)) |y| {
+            return .{ .float = floatRef(widerFloat(x, y)) };
+        };
+        return .{ .float = extendedPeer(a.float, b.float) };
+    }
+};
+
+// Read only the format. Loads and conversions belong in their own arm.
+fn numericArm(s: *Sema, operand: Inst.Ref, depth: u32) NumericArm {
+    if (depth >= 64) return .unknown;
+    const ref = s.armOperand(operand);
+    if (s.locals.get(ref)) |v| return switch (v) {
+        .float => |r| .{ .float = floatRef(s.values.items[r].width) },
+        .extended_pair, .extended_float => .{ .float = v.extendedType().? },
+        .integer, .wide, .wide_int, .spill => .integer,
+        else => .unknown,
+    };
+    if (ref == .zero or ref == .one) return .integer;
+    const i = ref.toIndex() orelse return .unknown;
+    const p = &s.file.program;
+    switch (p.tag(i)) {
+        .int, .int_big => return .integer,
+        .add, .sub, .mul, .div => {
+            const bin = p.storeOperands(i);
+            return s.numericArm(bin.lhs, depth + 1).combine(s.numericArm(bin.rhs, depth + 1));
+        },
+        .load => {
+            const ptr = p.data(i).un_node.operand;
+            if (s.variables.get(ptr)) |v| return switch (v.ty) {
+                .float => |w| .{ .float = floatRef(w) },
+                .integer => .integer,
+                else => .unknown,
+            };
+            if (s.locals.get(ptr)) |v| return switch (v) {
+                .extended_slot => |slot| .{ .float = slot.ty },
+                .integer_slot => .integer,
+                else => .unknown,
+            };
+        },
+        .as_node => {
+            const dest = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type;
+            const ty = if (s.locals.get(dest)) |v| if (v == .type_value) v.type_value else return .unknown else p.typeValue(dest);
+            if (ty.extendedFloat() or (ty == .ref and Program.floatWidth(ty.ref) != null)) return .{ .float = ty.ref };
+            if (ty == .layout_int or ty == .small) return .integer;
+        },
+        else => {},
+    }
+    return .unknown;
+}
+
+fn floatArm(s: *Sema, target: Inst.Ref, value: Local) !Local {
+    if (Program.floatWidth(target)) |width| return .{ .float = try s.coerceFloat(value, width) };
+    return .{ .extended_pair = .{ .ty = target, .bits = try s.extendedOperand(target, value) } };
+}
+
+fn switchFloat(s: *Sema, sw: switch_cases.Switch) ?Inst.Ref {
+    var peer = s.numericArm(sw.fallback.result, 0);
+    for (sw.cases) |case| {
+        if (peer == .unknown) return null;
+        peer = peer.combine(s.numericArm(case.arm.result, 0));
+    }
+    return if (peer == .float) peer.float else null;
 }
 
 fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scalar, slice: ?Program.Result.Slice) !Local {
@@ -35519,7 +35657,15 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         },
         .join => try value_branch.bindSuccess(s),
     }
-    return s.joinValues(i, edge.runtime, try p.result(cond.yes), try value_branch.fallback(p, cond.no), depth, arg_type, slice);
+    const yes = try p.result(cond.yes);
+    const no = try value_branch.fallback(p, cond.no);
+    // A catch payload is already defined in the success block. Only
+    // independent arms can be reordered to learn the float format first.
+    if (arg_type == null and value_branch.payload == null and no.toIndex() != null and s.numericArm(yes, depth) == .integer and s.numericArm(no, depth) == .unknown) {
+        s.invertBranch(edge.runtime);
+        return s.joinValues(i, edge.runtime, no, yes, depth, arg_type, slice);
+    }
+    return s.joinValues(i, edge.runtime, yes, no, depth, arg_type, slice);
 }
 
 fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else_value: Inst.Ref, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
@@ -35701,7 +35847,7 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         };
         return if (arm_value == .record and other == .record) .{ .record = joined } else .{ .optional_record = joined };
     }
-    if (arg_type != null and arg_type.? == .float and arm_value != .optional) arm_value = .{ .float = try s.coerceFloat(arm_value, arg_type.?.float) };
+    if (arg_type != null and arg_type.? == .float and arm_value != .optional) arm_value = try s.floatArm(floatRef(arg_type.?.float), arm_value);
     if (arm_value == .optional_enum) {
         const yes = try s.endArm(arm_value.optional_enum.ref);
         try s.beginElse(split);
@@ -35733,6 +35879,18 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         const other = try s.enumValue(i, ty, try s.infer(else_ref, depth + 1, null));
         const no = try s.endArm(other.enum_value.ref);
         return .{ .enum_value = .{ .ty = ty, .ref = try s.merge(split, yes, no, Program.storageWidth(ty.tag)) } };
+    }
+    if (arg_type == null and (arm_value == .integer or arm_value == .wide or arm_value == .wide_int or arm_value == .spill)) {
+        const peer = s.numericArm(else_ref, depth);
+        if (peer == .float) arm_value = try s.floatArm(peer.float, arm_value);
+    }
+    if (arm_value.extendedType()) |target| {
+        const a = try s.extendedOperand(target, arm_value);
+        const yes = try s.endArm(a.lo);
+        try s.beginElse(split);
+        const b = try s.extendedOperand(target, try s.conditionalOperand(else_ref, depth + 1, null, null));
+        const pair = try s.mergePair(split, yes, try s.endArm(b.lo), .{ a.lo, a.hi }, .{ b.lo, b.hi });
+        return pairLocal(target, a.ty, pair[0], pair[1]);
     }
     if (arm_value == .boolean or arm_value == .optional or arm_value == .float) {
         const ty, const ref = try s.localWord(arm_value);

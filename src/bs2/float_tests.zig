@@ -225,6 +225,54 @@ fn checkFloatProgram(source: [:0]const u8) !void {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "mixed numeric arms select the float in either order" {
+    try checkFloatProgram(
+        \\fn check(t: bool, x: i65, f: f80) u8 {
+        \\    comptime { if (@TypeOf(x, f) != f80 or @TypeOf(f, x) != f80) @compileError("wrong peer"); }
+        \\    const a = if (t) x else f;
+        \\    if (a != -0x1p64) return 2;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 { return check(true, -0x1p64, 1.25); }
+    );
+    try checkFloatProgram(
+        \\fn check(t: bool) u8 {
+        \\    const known: u64 = 16777218;
+        \\    var y: f32 = -2.5;
+        \\    _ = &y;
+        \\    const c = if (t) known else y;
+        \\    const d = if (t) y else known;
+        \\    if (c != 16777218.0 or d != -2.5) return 3;
+        \\    const v: @Vector(2, f32) = @Vector(2, i25){ -16777216, 16777215 };
+        \\    const r: @Vector(2, i25) = @round(v);
+        \\    if (r[0] != -16777216 or r[1] != 16777215) return 4;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 { return check(true); }
+    );
+}
+
+test "switch converts the selected integer before joining float words" {
+    try checkFloatProgram(
+        \\fn check(n: u8, i: u24, f: f32, g: f80, want_a: f32, want_b: f80) u8 {
+        \\    const a = switch (n) { 0 => i, 1 => f, else => i + 1 };
+        \\    const b = switch (n) { 0 => g, else => i };
+        \\    if (@TypeOf(a) != f32 or @TypeOf(b) != f80) return 1;
+        \\    return @intFromBool(a != want_a or b != want_b);
+        \\}
+        \\export fn main() u8 { return 42 + check(0, 17, 2.5, 3.25, 17, 3.25) + check(1, 17, 2.5, 3.25, 2.5, 17); }
+    );
+}
+
+test "runtime ranges constrain peers while known integers are checked at conversion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const start = "export fn main() u8 { var x: u65 = 1; _ = &x; var y: f80 = 1.25; _ = &y; ";
+    inline for (.{ "@TypeOf(x, y)", "@TypeOf(y, x)", "@as(f80, x)", "@as(f80, @as(u128, 18446744073709551617))" }) |expr| {
+        try testing.expectError(error.TypeMismatch, s.begin(start ++ "_ = " ++ expr ++ "; return 0; }", "main"));
+    }
+}
+
 test "rounding an integer converted to f80 keeps the rounded value" {
     try checkFloatProgram(
         \\fn rounded(x: u128) u80 {

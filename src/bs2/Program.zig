@@ -3876,13 +3876,17 @@ pub const ScalarPeers = struct {
         if (peers.widest == null or ty.bits() > peers.widest.?.bits()) peers.widest = ty;
     }
 
+    pub fn checkFloat(peers: ScalarPeers, comptime F: type) !void {
+        const precision = wide_literal.Number.floatPrecision(F);
+        if (peers.boolean == true or peers.unsigned_bits > precision or peers.signed_bits > precision + 1) return error.TypeMismatch;
+    }
+
     pub fn result(peers: ScalarPeers) !?Scalar {
         if (peers.float_width) |width| {
-            const precision: u16 = switch (width) {
-                inline .word, .dword, .qword => |w| std.math.floatMantissaBits(ir.FloatType(w)) + 1,
+            switch (width) {
+                inline .word, .dword, .qword => |w| try peers.checkFloat(ir.FloatType(w)),
                 .byte => unreachable,
-            };
-            if (peers.unsigned_bits > precision or peers.signed_bits > precision + 1) return error.TypeMismatch;
+            }
             return .{ .float = width };
         }
         if (peers.float_literal) {

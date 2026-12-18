@@ -77,9 +77,14 @@ pub const Number = union(enum) {
         };
     }
 
+    pub fn floatPrecision(comptime F: type) u16 {
+        // f80 stores the leading bit explicitly.
+        return std.math.floatFractionalBits(F) + 1;
+    }
+
     pub fn canCoerceFloat(ty: Int, comptime F: type) bool {
         // The extra negative value in a signed range is a power of two.
-        return ty.bits() <= std.math.floatMantissaBits(F) + 1 + @as(u16, @intFromBool(ty.signedness() == .signed));
+        return ty.bits() <= floatPrecision(F) + @as(u16, @intFromBool(ty.signedness() == .signed));
     }
 
     pub fn toFloat(n: Number, comptime F: type, explicit: bool) !F {
@@ -287,6 +292,15 @@ test "wide reversals agree with Zig on signed and unsigned partial and whole lim
                 const bytes = try input.reverse(arena.allocator(), ty, .byte_swap);
                 try testing.expectEqual(@byteSwap(x), try bytes.view(&buf).toInt(T));
             }
+        }
+    }
+}
+
+test "integer ranges fit through the last consecutive floating point integer" {
+    inline for (.{ f16, f32, f64, f80, f128 }, .{ 11, 24, 53, 64, 113 }) |F, bits| {
+        for (1..130) |width| {
+            try testing.expectEqual(width <= bits, Number.canCoerceFloat(try Int.init(.unsigned, @intCast(width)), F));
+            try testing.expectEqual(width <= bits + 1, Number.canCoerceFloat(try Int.init(.signed, @intCast(width)), F));
         }
     }
 }
