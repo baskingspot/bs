@@ -576,8 +576,9 @@ pub const Value = struct {
         parameter: u8,
         constant: u64,
         return_address,
-        /// Opaque mutable GP cursor immediately after the fixed parameters.
-        va_start,
+        /// Opaque mutable GP cursor, initialized after this many named words.
+        va_start: u8,
+        va_copy: Ref,
         va_arg: Ref,
         /// Block indices of the split and each arm's final jump, in branch order.
         merge: struct { branch: Ref, yes: Ref, no: Ref },
@@ -964,14 +965,16 @@ pub const Function = struct {
                     if (@popCount(a.alignment) != 1) return error.InvalidAlignment;
                 },
                 .data, .return_address => if (v.width != .qword) return error.WidthMismatch,
-                .va_start => {
-                    if (index != 0 or i != parameters or floats.args.count() != 0 or floats.vectors.count() != 0) return error.InvalidRef;
+                .va_start => |prefix| {
+                    if (index != 0 or prefix != parameters or floats.args.count() != 0 or floats.vectors.count() != 0) return error.InvalidRef;
+                    for (f.values[parameters..i]) |prior| if (prior.kind != .constant) return error.InvalidRef;
                     if (v.width != .qword) return error.WidthMismatch;
                 },
-                .va_arg => |cursor| {
+                .va_copy, .va_arg => |cursor| {
                     _ = try f.widthOf(chain, index, i, cursor);
-                    if (f.values[cursor].kind != .va_start) return error.InvalidRef;
-                    if (v.width != .dword and v.width != .qword) return error.WidthMismatch;
+                    const source = f.values[cursor].kind;
+                    if (source != .va_start and source != .va_copy) return error.InvalidRef;
+                    if (v.width != .qword and !(v.kind == .va_arg and v.width == .dword)) return error.WidthMismatch;
                 },
                 inline .load, .store => |access, tag| {
                     if (try f.widthOf(chain, index, i, access.ptr) != .qword) return error.WidthMismatch;
@@ -1381,7 +1384,7 @@ pub const Function = struct {
                     },
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
-                    .syscall, .client_request, .return_address, .va_start, .va_arg => return error.UnsupportedExecution,
+                    .syscall, .client_request, .return_address, .va_start, .va_copy, .va_arg => return error.UnsupportedExecution,
                     .comptime_branch => blk: {
                         try budget.chargeBranch();
                         break :blk 0;

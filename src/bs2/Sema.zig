@@ -12083,11 +12083,28 @@ fn vaArg(s: *Sema, i: Inst.Index) !Local {
 }
 
 fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
-    if (rhs.toIndex()) |i| if (s.file.program.tag(i) == .extended and s.file.program.data(i).extended.opcode == .c_va_start) {
-        if (s.values.items.len != (s.variadic_prefix orelse return error.UnsupportedBody) or s.blocks.items.len != 0) return error.UnsupportedBody;
-        const cursor = try s.add(.{ .width = .qword, .kind = .va_start });
-        try s.locals.put(s.arena, dest, .{ .va_list = cursor });
-        return null;
+    const p = &s.file.program;
+    if (rhs.toIndex()) |i| if (p.tag(i) == .extended) {
+        const ext = p.data(i).extended;
+        switch (ext.opcode) {
+            .c_va_start => {
+                const prefix = s.variadic_prefix orelse return error.UnsupportedBody;
+                if (s.blocks.items.len != 0) return error.UnsupportedBody;
+                // Fixed array pointers introduce length constants after the parameters.
+                for (s.values.items[prefix..]) |v| if (v.kind != .constant) return error.UnsupportedBody;
+                const cursor = try s.add(.{ .width = .qword, .kind = .{ .va_start = prefix } });
+                try s.locals.put(s.arena, dest, .{ .va_list = cursor });
+                return null;
+            },
+            .c_va_copy => {
+                const arg = p.zir.extraData(Inst.UnNode, ext.operand).data;
+                const cursor = try s.vaList(arg.operand);
+                const copy = try s.add(.{ .width = .qword, .kind = .{ .va_copy = cursor } });
+                try s.locals.put(s.arena, dest, .{ .va_list = copy });
+                return null;
+            },
+            else => {},
+        }
     };
     if (s.locals.get(s.recordSource(rhs))) |initial| if (initial == .union_slot or initial == .union_value) {
         try s.bindMutableAggregate(dest, if (initial == .union_slot) try s.unionCopy(initial.union_slot) else try initial.union_value.snapshot(s));
@@ -12178,7 +12195,6 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         return null;
     }
     if (literalNumber(value)) |n| {
-        const p = &s.file.program;
         const alloc = p.data(dest.toIndex().?).un_node.operand.toIndex() orelse return error.UnsupportedBody;
         if (s.evaluation.depth == 0 and p.tag(alloc) != .alloc_inferred_comptime_mut) return error.UnsupportedBody;
         try s.bindComptimeInteger(dest, n);

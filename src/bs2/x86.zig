@@ -93,6 +93,7 @@ const Frame = struct {
                         f.size = (sysv.gp_count - incoming.gp) * 8;
                         try f.reserve(@intCast(i));
                     },
+                    .va_copy => try f.reserve(@intCast(i)),
                     .va_arg => {}, // The cursor always has its own slot.
                     .return_address => {
                         // CALL saved RIP just above the prologue's saved RBP.
@@ -1246,7 +1247,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             const slot = e.frame.slots[i];
             switch (v.kind) {
                 .parameter, .constant, .return_address => continue,
-                .va_start => try e.memory(.{ .lea_rax_rbp = sysv.gpOffset(@intCast(i)) }),
+                .va_start => |prefix| try e.memory(.{ .lea_rax_rbp = sysv.gpOffset(prefix) }),
+                .va_copy => |cursor| try e.load(cursor),
                 .va_arg => |cursor| {
                     const home = e.frame.slots[cursor];
                     try e.put(.{ .load_rax_rbp = home });

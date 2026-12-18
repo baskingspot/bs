@@ -195,6 +195,50 @@ test "C variadic cursor starts after the named words and consumes discarded valu
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "C variadic copies snapshot the current position across the GP boundary" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn pick(_: u64, _: u64, _: u64, _: u64, ...) callconv(.c) u64 {
+        \\    var ap = @cVaStart();
+        \\    defer @cVaEnd(&ap);
+        \\    _ = @cVaArg(&ap, u64);
+        \\    var copy = @cVaCopy(&ap);
+        \\    defer @cVaEnd(&copy);
+        \\    if (@cVaArg(&ap, u64) != 11) return 1;
+        \\    if (@cVaArg(&copy, u64) != 11) return 2;
+        \\    var stack = @cVaCopy(&copy);
+        \\    defer @cVaEnd(&stack);
+        \\    if (@cVaArg(&copy, u64) != 42) return 3;
+        \\    if (@cVaArg(&ap, u64) != 42) return 4;
+        \\    return @cVaArg(&stack, u64);
+        \\}
+        \\export fn start() u64 { return pick(1, 2, 3, 4, @as(u64, 9), @as(u64, 11), @as(u64, 42)); }
+    , "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "C variadic output pointer and named stack word precede the first unnamed word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn fill(out: *[3]u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, ...) callconv(.c) void {
+        \\    var ap = @cVaStart();
+        \\    defer @cVaEnd(&ap);
+        \\    for (out) |*value| value.* = @cVaArg(&ap, u64);
+        \\}
+        \\export fn start() u64 {
+        \\    var out: [3]u64 = undefined;
+        \\    fill(&out, 2, 3, 4, 5, 6, 7, @as(u64, 11), @as(u64, 42), @as(u64, 99));
+        \\    if (out[0] != 11 or out[2] != 99) return 1;
+        \\    return out[1];
+        \\}
+    , "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "C variadic calls infer both arms without a formal argument type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

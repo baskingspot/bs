@@ -5028,7 +5028,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
         const param_body = p.zir.bodySlice(ty.end, ty.data.type.body_len);
         var ref = try p.result(param_body);
-        if (variadic) _ = try varArgInt(try intType(ref));
+        if (variadic) {
+            if (try pointer.decode(&p.zir, ref)) |ptr| {
+                if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return error.UnsupportedSignature;
+            } else _ = try varArgInt(try intType(ref));
+        }
         if (context) |c| if (try c.factory.capturedParameter(p, param_body)) |arg| {
             if (arg == .void_value or (arg == .type_arg and arg.type_arg.is(.void_type))) {
                 sig.void_params.set(index);
