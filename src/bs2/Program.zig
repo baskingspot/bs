@@ -4055,7 +4055,7 @@ pub const Factory = struct {
     fn enumArm(f: *const Factory, p: *const Program, arena: Allocator, block: Zir.UnwrappedSwitchBlock, slot: u16) !?switch_cases.Selection {
         const binding = try f.captureBinding(p, slot);
         if (binding.arg != .enum_arg) return null;
-        const ref = try p.enumParameterType(binding.param);
+        const ref = try p.parameterType(binding.param);
         if (ref.toIndex() == null or p.tag(ref.toIndex().?) != .decl_val) return null;
         return p.selectCapturedEnum(arena, block, p, (try p.enumDecl(ref)).inst, binding.arg.enum_arg);
     }
@@ -4271,13 +4271,24 @@ pub const Factory = struct {
         return f.boundType(p, idx);
     }
 
-    pub fn boundType(f: *const Factory, p: *const Program, idx: Inst.Index) !?Inst.Ref {
+    fn memberInitializer(p: *const Program, idx: Inst.Index) !?Inst.Index {
         const decl = p.zir.getDeclaration(idx);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         const body = decl.value_body orelse return null;
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
         try p.checkDecl(decl);
-        const block = body[0];
+        return body[0];
+    }
+
+    pub fn boundFunction(f: *const Factory, p: *const Program, idx: Inst.Index) !?*const Argument.Callback {
+        const value = try memberInitializer(p, idx) orelse return null;
+        const slot = generic.captureSlot(p.zir, value) orelse return null;
+        const arg = try f.capture(p, slot);
+        return if (arg == .function) arg.function else error.ExpectedFunction;
+    }
+
+    pub fn boundType(f: *const Factory, p: *const Program, idx: Inst.Index) !?Inst.Ref {
+        const block = try memberInitializer(p, idx) orelse return null;
         if (p.tag(block) != .block) return f.typeCapture(p, block);
 
         // Only fold a pure width comparison. No other work in the condition
@@ -4361,7 +4372,7 @@ pub const Factory = struct {
     }
 };
 
-pub fn enumParameterType(p: *const Program, param: Inst.Index) !Inst.Ref {
+pub fn parameterType(p: *const Program, param: Inst.Index) !Inst.Ref {
     const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
     return p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len));
 }
@@ -4445,9 +4456,9 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
     return .{ .ty = ptr, .alignment = try pointer.byteAlignment(try p.integer(ptr.alignment)) };
 }
 
-/// A direct call with literal arguments (including target-selected enum
-/// tags) and an unconditional struct return. Check whole bodies for effects.
-pub fn factory(callee: *const Program, index: usize, file: *const Files.File, arena: Allocator, call: generic.Call, abi: ?std.Target.Abi) !?Factory {
+/// A direct call with constant arguments and an unconditional struct return.
+/// Check whole bodies for effects before binding a value or function name.
+pub fn factory(callee: *const Program, index: usize, file: *const Files.File, arena: Allocator, call: generic.Call, files: *Files, reached: *std.ArrayList(Files.Namespace)) !?Factory {
     const p = &file.program;
     const decl = callee.decls.values()[index];
     var buf: [max_parameters]generic.Parameter = undefined;
@@ -4459,7 +4470,7 @@ pub fn factory(callee: *const Program, index: usize, file: *const Files.File, ar
     for (spec.params, args, 0..) |param, *arg, pos| {
         const expr = call.argument(p.zir, pos);
         if (Signature.namedComptime(callee, param)) {
-            const arm = try p.selectedSwitch(expr, abi);
+            const arm = try p.selectedSwitch(expr, files.abi);
             if (param.optional and arm.len == 1 and try p.result(arm) == .null_value) {
                 arg.* = .null_enum;
                 continue;
@@ -4471,8 +4482,12 @@ pub fn factory(callee: *const Program, index: usize, file: *const Files.File, ar
             arg.* = .{ .enum_arg = p.zir.nullTerminatedString(field.field_name_start) };
             continue;
         }
-        const ref = try p.result(expr);
         if (!param.is_comptime) return null;
+        if (param.ty == .prototype and !param.optional) {
+            arg.* = .{ .function = try files.factoryCallback(arena, file, expr, reached) };
+            continue;
+        }
+        const ref = try p.result(expr);
         if (param.ty == .type_call) {
             arg.* = try callee.factoryOptions(arena, param.ty.type_call, args[0..pos], p, call.inst, expr);
             continue;

@@ -89,6 +89,49 @@ test "a labeled type alias selects the imported factory before specialization" {
     try tests.checkFiles(&s, &files, "start", 31);
 }
 
+test "factory aliases keep callback identity across body edits and rebinding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const choices =
+        \\const lib = @import("lib.zig");
+        \\const ops = @import("ops.zig");
+        \\pub const A: type = lib.Wrap(ops.first);
+        \\pub const B: type = lib.Wrap(
+    ;
+    const first = "pub fn first(x: u8) u8 { return x + 3; }";
+    const second = "pub fn second(x: u8) u8 { return x + 11; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 { return 2 * api.A.call(1) + api.B.call(2) + 3 * api.A.run(4) + 4 * api.B.run(8); }
+        },
+        .{ .path = "api.zig", .bytes = choices ++ "ops.second);" },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Wrap(comptime f: fn (u8) u8) type {
+        \\    return struct {
+        \\        pub const call = f;
+        \\        pub fn run(x: u8) u8 { return f(x); }
+        \\    };
+        \\}
+        },
+        .{ .path = "ops.zig", .bytes = first ++ second },
+        .{ .path = "other.zig", .bytes = "pub fn first(x: u8) u8 { return x + 9; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 118);
+    files[3].bytes = first ++ "pub fn second(x: u8) u8 { return x + 17; }";
+    try tests.checkFiles(&s, &files, "start", 148);
+    try testing.expectEqual(4, s.committed.?.reused);
+    files[1].bytes = choices ++ "ops.first);";
+    try tests.checkFiles(&s, &files, "start", 78);
+    files[1].bytes = choices ++ "@import(\"other.zig\").first);";
+    try tests.checkFiles(&s, &files, "start", 108);
+    files[1].bytes = choices ++ "ops.second);";
+    files[3].bytes = first ++ "pub fn second(x: i8) u8 { return @intCast(x); }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[3].bytes = second ++ first;
+    try tests.checkFiles(&s, &files, "start", 118);
+}
+
 test "nested record parameters preserve padded integers and their file defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -643,8 +643,23 @@ pub fn bindFactory(files: *Files, scratch: Allocator, caller: *const File, body:
 fn resolveFactory(files: *Files, scratch: Allocator, caller: *const File, path: names.Path, call: Program.generic.Call, reached: *std.ArrayList(Namespace)) !?BoundFactory {
     var origin: Origin = .empty;
     const target = try files.bind(.factory, scratch, caller, path, reached, &origin);
-    const value = try target.file.program.factory(target.index, caller, scratch, call, files.abi) orelse return null;
+    const value = try target.file.program.factory(target.index, caller, scratch, call, files, reached) orelse return null;
     return .{ .file = target.file, .value = value };
+}
+
+pub fn factoryCallback(files: *Files, scratch: Allocator, caller: *const File, expr: []const Inst.Index, reached: *std.ArrayList(Namespace)) !*const Program.Argument.Callback {
+    const p = &caller.program;
+    const ref = try p.result(expr);
+    try checkAlias(p, expr[0 .. expr.len - 1], ref);
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = try names.read(&p.zir, ref, null, &fields);
+    var origin: Origin = .empty;
+    const target = try files.bind(.factory, scratch, caller, path, reached, &origin);
+    const owner = &target.file.program;
+    if (owner.decls.values()[target.index].linkage != .normal) return error.UnsupportedSignature;
+    const key = try scratch.create(Program.Argument.Callback);
+    key.* = .{ .file = target.file.path, .name = owner.decls.keys()[target.index], .factory_args = &.{}, .local = null };
+    return key;
 }
 
 fn explicitType(p: *const Program, decl: Program.Decl) !bool {

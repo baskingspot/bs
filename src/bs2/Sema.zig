@@ -3110,6 +3110,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         const owner = &file.program;
         const index = try names.findMember(&owner.zir, e.container().scope, owner.zir.typeDecls(e.owner), target.start.decl) orelse return error.UnknownFunction;
         if (file != s.file and !owner.zir.getDeclaration(index).is_pub) return error.PrivateFunction;
+        if (e.factory) |factory| if (try factory.boundFunction(owner, index)) |key| return s.callback(key);
         return s.bindMethod(file, e, index);
     }
     if (scope == .callback) return s.callback(try s.callbackKey(scope.callback));
@@ -4326,7 +4327,7 @@ fn callbackLocal(s: *Sema, param: Inst.Index, value: Callback) !Local {
     const p = &s.file.program;
     const local: Local = .{ .function = value };
     if (p.tag(param) != .param_comptime) return local;
-    const ty = (try p.enumParameterType(param)).toIndex() orelse return local;
+    const ty = (try p.parameterType(param)).toIndex() orelse return local;
     if (p.tag(ty) != .optional_type) return local;
     const payload = try s.arena.create(Local);
     payload.* = local;
@@ -9460,10 +9461,17 @@ fn literalBits(value: Local, width: ir.Width, explicit: bool) !u64 {
 
 fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory) anyerror!Program.Enclosing {
     try checkFactoryArgs(factory.args);
-    for (factory.args, factory.params) |arg, param| {
-        if (arg != .enum_arg and arg != .null_enum) continue;
+    for (factory.args, factory.params, 0..) |arg, param, pos| {
+        if (arg != .enum_arg and arg != .null_enum and arg != .function) continue;
         const p = &file.program;
-        const ref = try p.enumParameterType(param);
+        const ref = try p.parameterType(param);
+        if (arg == .function) {
+            const func = try functionPrototype(p, ref) orelse return error.UnsupportedSignature;
+            const expected = try s.declaredPrototype(file.declaration(factory.origin.file), .{ .func = func, .outer = factory.params[0..pos] }, factory.args[0..pos]);
+            const actual = try s.functionType(.{ .returned = arg.function });
+            if (!try expected.same(actual.*, s, param)) return error.TypeMismatch;
+            continue;
+        }
         const i = ref.toIndex().?;
         const ty = try s.namedType(file, if (p.tag(i) == .optional_type) p.data(i).un_node.operand else ref, null);
         if (ty != .enum_type) return error.TypeMismatch;
@@ -9477,7 +9485,7 @@ fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory
 
 fn parameterEnum(s: *Sema, param: Inst.Index, name: ?[]const u8) anyerror!Local {
     const p = &s.file.program;
-    const ref = try p.enumParameterType(param);
+    const ref = try p.parameterType(param);
     if (p.tag(ref.toIndex().?) == .optional_type) {
         const named = try s.namedType(s.file, p.data(ref.toIndex().?).un_node.operand, null);
         if (named != .enum_type) return error.TypeMismatch;
