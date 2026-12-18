@@ -8,6 +8,27 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "unbraced try guards preserve C integer types and propagate only taken errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime U: type, x: anytype) !void {
+        \\    if (@TypeOf(@abs(x)) != U) @compileError("wrong magnitude type");
+        \\    if (@abs(x) != 1) return error.Wrong;
+        \\}
+        \\fn run(enabled: bool, x: c_longlong) !u8 {
+        \\    if (!@import("builtin").cpu.arch.isSpirV()) try check(c_ulong, @as(c_ulong, 1));
+        \\    if (enabled) try check(c_ulonglong, x);
+        \\    return 3;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = run(false, -2) catch return 1;
+        \\    const b = run(true, -1) catch return 2;
+        \\    return a + b + (run(true, -2) catch 36);
+        \\}
+    , "start", 42);
+}
+
 test "a fixed anyerror parameter keeps its identity across calls to one generic instance" {
     var s = Session.init(gpa);
     defer s.deinit();

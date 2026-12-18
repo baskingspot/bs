@@ -6708,10 +6708,12 @@ fn selectedStatements(s: *Sema, block: Inst.Index, target: Ast.Node.Index, body:
     const dispatch = p.tree.fullSwitch(target) != null;
     const each = p.tree.fullFor(target) != null;
     const is_loop = each or p.tree.fullWhile(target) != null;
-    if (nested or dispatch or is_loop or error_flow.callSyntax(p.tree, target)) {
+    const is_try = isTry(p.tree, target);
+    if (nested or dispatch or is_loop or is_try or error_flow.callSyntax(p.tree, target)) {
         if (try p.breakTarget(last) != block) return error.UnsupportedBody;
         const expr = p.data(last).@"break".operand.toIndex() orelse return error.UnsupportedBody;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(target))).?;
+        if (is_try) return s.lowerTry(target, expr, result, .statement);
         if (nested) return s.statementIf(expr, target, result, depth + 1);
         if (dispatch) {
             if (p.tag(expr) != .switch_block) return error.UnsupportedBody;
