@@ -1,4 +1,4 @@
-//! Local struct and union namespaces in successful AstGen output. All slices borrow
+//! Local container namespaces in successful AstGen output. All slices borrow
 //! the ZIR. Instruction identities are local to one lowering of one file.
 
 const std = @import("std");
@@ -34,6 +34,7 @@ pub fn ownerIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
 
 pub fn captures(zir: *const Zir, owner: Inst.Index) []const Inst.Capture {
     return switch (zir.instructions.items(.data)[@backingInt(owner)].extended.opcode) {
+        .enum_decl => zir.getEnumDecl(owner).captures,
         .union_decl => zir.getUnionDecl(owner).captures,
         .struct_decl => zir.getStructDecl(owner).captures,
         else => unreachable,

@@ -1987,6 +1987,11 @@ fn registerNamespaces(s: *Sema, i: Inst.Index) !bool {
         return false;
     }
     const block = local.operand.toIndex() orelse return false;
+    if (p.tag(block) == .extended and p.data(block).extended.opcode == .enum_decl) {
+        const decl = p.zir.getEnumDecl(block);
+        if (decl.decls.len != 0) try s.registerLocal(.{ .name = local.getStr(p.zir), .owner = block, .decls = decl.decls, .captures = decl.captures });
+        return false;
+    }
     if (p.tag(block) != .block) return false;
     const cond = p.conditional(block) catch return false;
     for ([_][]const Inst.Index{ cond.yes, cond.no }) |arm| {
@@ -4777,11 +4782,18 @@ const NamedParams = struct {
     splats: std.bit_set.Static(Program.max_parameters) = .empty,
     enums: [Program.max_parameters]?*const Enum = @splat(null),
     records: [Program.max_parameters]?PackedType = @splat(null),
+    unions: [Program.max_parameters]?*UnionArg = @splat(null),
     result: ?*const Enum = null,
+
+    // Known-tag unions have no runtime ABI. Keep them in the expansion.
+    const UnionArg = struct {
+        fields: *const switch_cases.UnionFields,
+        value: Local = undefined,
+    };
 
     fn unsupportedCallback(params: *const NamedParams) bool {
         if (params.result != null) return true;
-        for (params.records, params.vectors) |r, v| if (r != null or v != null) return true;
+        for (params.records, params.vectors, params.unions) |r, v, u| if (r != null or v != null or u != null) return true;
         return false;
     }
 
@@ -4937,13 +4949,30 @@ const NamedParams = struct {
 
     fn signatureType(params: *NamedParams, ref: Inst.Ref) !NamedType {
         const p = &params.file.program;
-        const i = ref.toIndex().?;
-        if (p.tag(i) != .extended or p.data(i).extended.opcode != .this)
-            return params.sema.namedType(params.file, ref, params.call);
+        const s = params.sema;
+        if (!names.isThis(&p.zir, ref)) return s.namedType(params.file, ref, params.call);
         const scope = params.enclosing orelse return error.UnsupportedSignature;
-        if (scope.source != null or p.tag(scope.owner) != .extended or p.data(scope.owner).extended.opcode != .enum_decl) return error.UnsupportedSignature;
-        const name = scope.prefix[params.file.path.len + 1 ..];
-        return .{ .enum_type = try params.sema.observedEnum(params.file, scope.owner, name) };
+        if (p.tag(scope.owner) != .extended) return error.UnsupportedSignature;
+        const name = if (scope.source == null) scope.prefix[params.file.path.len + 1 ..] else null;
+        switch (p.data(scope.owner).extended.opcode) {
+            .enum_decl => return .{ .enum_type = if (name) |n|
+                try s.observedEnum(params.file, scope.owner, n)
+            else
+                try s.fileEnum(params.file, scope.owner, null) },
+            .union_decl => {
+                if (params.call == null or params.file != s.file) return error.UnsupportedSignature;
+                if (name) |n| _ = try s.rootContainer(n);
+                const ty = try s.findLocal(scope.owner.toRef()) orelse return error.UnsupportedSignature;
+                if (ty != .union_type) return error.UnsupportedSignature;
+                return .{ .union_type = ty.union_type };
+            },
+            .struct_decl => {
+                if (p.zir.getStructDecl(scope.owner).layout != .@"packed") return error.UnsupportedSignature;
+                var walk: ScalarWalk = .{};
+                return .{ .packed_type = try s.packedType(.{ .file = params.file, .ref = scope.owner.toRef() }, &walk) };
+            },
+            else => return error.UnsupportedSignature,
+        }
     }
 
     pub fn memberInteger(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref) anyerror!?Int {
@@ -5130,6 +5159,12 @@ const NamedParams = struct {
                 params.records[index] = ty;
                 break :blk ty.carrier;
             },
+            .union_type => |fields| blk: {
+                const arg = try params.sema.arena.create(UnionArg);
+                arg.* = .{ .fields = fields };
+                params.unions[index] = arg;
+                break :blk usize_type;
+            },
             .enum_type => |ty| blk: {
                 params.enums[index] = ty;
                 break :blk try ty.runtimeTag();
@@ -5140,7 +5175,7 @@ const NamedParams = struct {
 };
 
 const PackedType = struct { def: TypeDefinition, carrier: Int };
-const NamedType = union(enum) { integer: Int, slice: pointer.Info, enum_type: *const Enum, packed_type: PackedType, record: *const Program.Record, minimal };
+const NamedType = union(enum) { integer: Int, slice: pointer.Info, enum_type: *const Enum, union_type: *const switch_cases.UnionFields, packed_type: PackedType, record: *const Program.Record, minimal };
 
 fn sliceAlias(p: *const Program, ref: Inst.Ref) !?pointer.Info {
     const ty = try pointer.decode(&p.zir, ref) orelse return null;
@@ -5488,6 +5523,34 @@ fn checkVoidPayload(s: *Sema, operand: Inst.Ref) !void {
     if (p.tag(block) != .block) return error.TypeMismatch;
     const body = p.blockBody(block);
     if (body.len != 1 or try p.voidTarget(body[0]) != block) return error.UnsupportedBody;
+}
+
+fn unionArgument(s: *Sema, call: Inst.Index, ref: Inst.Ref, fields: *const switch_cases.UnionFields, depth: u32, ordinary: bool) !Local {
+    var value = if (try s.argumentFields(call, ref)) |items|
+        try s.unionInit(fields, items, depth)
+    else
+        try s.enumArgument(call, ref, depth, null);
+    if (value == .enum_literal) {
+        if ((fields.get(value.enum_literal) orelse return error.MissingMember) != .void_type) return error.TypeMismatch;
+        return s.unionInit(fields, &.{.{ .name = value.enum_literal, .operand = .void_value }}, depth);
+    }
+    if (value != .union_value or value.union_value.fields != fields) return error.TypeMismatch;
+    // Hide constant payloads from an ordinary runtime callee without
+    // changing the caller's binding, including for nested initializers.
+    if (ordinary) {
+        var leaf = &value;
+        while (leaf.* == .union_value) {
+            const copy = try s.arena.create(Local);
+            copy.* = leaf.union_value.payload.*;
+            leaf.union_value.payload = copy;
+            leaf = copy;
+        }
+        if (leaf.* != .void_value) {
+            const ty, const input = try s.localWord(leaf.*);
+            leaf.* = .typed(ty, try s.runtimeValue(input));
+        }
+    }
+    return value;
 }
 
 fn unionInit(s: *Sema, fields: *const switch_cases.UnionFields, items: []const aggregate.InitField, depth: u32) !Local {
@@ -14988,8 +15051,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
             }
-            if (obj == .enum_value or obj == .incomplete_pointer) {
-                scope = if (obj == .enum_value) try obj.enum_value.ty.scope(s.files) else .{
+            if (obj == .enum_type or obj == .enum_value) {
+                const ty = if (obj == .enum_type) obj.enum_type else obj.enum_value.ty;
+                scope = if (ty.name == null and ty.key.file == s.file) .{ .local = try s.localOrdinal(ty.key.index) } else try ty.scope(s.files);
+                if (obj == .enum_value) namespace_receiver = obj;
+                target = .decl(member);
+                break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
+            }
+            if (obj == .incomplete_pointer) {
+                scope = .{
                     .file_namespace = s.incomplete_types.get(obj.incomplete_pointer.identity orelse return error.TypeMismatch) orelse return error.UnsupportedExpression,
                 };
                 namespace_receiver = obj;
@@ -15396,6 +15466,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 continue;
             }
         }
+        if (named.unions[index]) |u| {
+            u.value = try s.unionArgument(i, arg, u.fields, depth + 1, ordinary);
+            inline_only = true;
+            continue;
+        }
         const span = sig.place(&frame.layout, index) catch |err|
             return s.signatureFailure(decl, .{ .parameter = index }, err);
         if (named.widened.isSet(index)) {
@@ -15642,6 +15717,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             continue;
         }
         if (!sig.runtime(index)) continue;
+        if (named.unions[index]) |u| {
+            try child.locals.put(s.arena, param.toRef(), u.value);
+            continue;
+        }
         const span = try sig.place(&layout, index);
         const slot = span.start;
         if (sig.callbacks.isSet(index)) {
@@ -17268,7 +17347,19 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         const selected = try switch_cases.selectUnion(s.arena, p.zir, block, fields, active);
         if (selected.captures_payload) {
             const capture = block.payload_capture_placeholder.unwrap() orelse i;
-            const payload = if (local == .union_value) local.union_value.payload.* else try s.variantPayload(local, active);
+            var payload = if (local == .union_value) local.union_value.payload.* else try s.variantPayload(local, active);
+            if (selected.capture_items.len > 1) {
+                if (payload != .integer) return error.UnsupportedUnionType;
+                var peer = payload.integer.value.ty;
+                for (selected.capture_items) |item| {
+                    const name = p.zir.nullTerminatedString(item.unwrap().enum_literal);
+                    const ty = try p.typeValue(fields.get(name).?).integer();
+                    if (ty.canCoerceTo(peer)) continue;
+                    if (!peer.canCoerceTo(ty)) return error.UnsupportedMixedSign;
+                    peer = ty;
+                }
+                payload = .typed(.{ .integer = peer }, try s.coerce(payload.integer, peer));
+            }
             try s.locals.put(s.arena, capture.toRef(), payload);
         }
         return selected;

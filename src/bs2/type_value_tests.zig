@@ -819,6 +819,53 @@ test "vector info and tagged union switches bind separate payloads" {
     , "start", 70);
 }
 
+test "@This() binds the declaring record and union even with identical layouts" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\export fn start() u64 {
+        \\    const R = struct {
+        \\        x: u32,
+        \\        fn make(n: u32) @This() { return .{ .x = n }; }
+        \\    };
+        \\    const U = union(enum) {
+        \\        a: u32, b: u64,
+        \\        fn read(u: @This()) u64 { switch (u) { .a, .b => |x| return x } }
+        \\    };
+        \\    const r = R.make(17);
+        \\
+    ;
+    try tests.checkSource(&session, source ++ "return U.read(.{ .a = r.x }) + U.read(U{ .b = 28 }); }", "start", 45);
+    try testing.expectError(error.TypeMismatch, session.compile(source ++ "const V = union(enum) { a: u32, b: u64 }; return U.read(V{ .a = r.x }); }", "start"));
+}
+
+test "@This() preserves the active payload and widens before evaluating a shared prong" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const U = union(enum) {
+        \\    a: u8, b: u16, empty,
+        \\    fn read(u: @This(), n: u16) u16 {
+        \\        return switch (u) { .a, .b => |x| (x + 1) - n, .empty => n };
+        \\    }
+        \\};
+        \\export fn start() u16 { return U.read(.{ .a = 255 }, 230) + U.read(.empty, 7); }
+    , "start", 33);
+}
+
+test "local enum and packed struct signatures use the enclosing declaration" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const E = enum(u8) { a, b, fn id(e: @This()) @This() { return e; } };
+        \\    const P = packed struct { x: u8, fn read(p: @This()) u8 { return p.x; } };
+        \\    if (E.id(.b) != .b) return 1;
+        \\    return P.read(.{ .x = 43 });
+        \\}
+    , "start", 43);
+}
+
 test "local tagged union switch selects the active scalar payload" {
     var session = Session.init(gpa);
     defer session.deinit();

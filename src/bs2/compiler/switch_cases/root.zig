@@ -42,6 +42,7 @@ pub const Selection = struct {
     index: Zir.UnwrappedSwitchBlock.Case.Index,
     body: []const Inst.Index,
     captures_payload: bool,
+    capture_items: []const Item,
 
     pub fn expression(sel: Selection, zir: Zir, target: Inst.Index) !Inst.Ref {
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0 };
@@ -71,7 +72,7 @@ pub fn selectFallback(block: Zir.UnwrappedSwitchBlock) !Selection {
     if (block.prong_infos.len != 0 or block.has_continue or block.has_under) return error.UnsupportedExpression;
     const arm = block.else_case orelse return error.UnsupportedExpression;
     if (arm.is_inline or arm.has_tag_capture or arm.capture == .by_ref) return error.UnsupportedExpression;
-    return .{ .body = arm.body, .index = arm.index, .captures_payload = arm.capture == .by_val };
+    return .{ .body = arm.body, .index = arm.index, .captures_payload = arm.capture == .by_val, .capture_items = &.{} };
 }
 
 /// Validate against the enum carried by the field, not the field tag.
@@ -123,7 +124,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             seen.set(index);
             if (is_union) {
                 if (info.is_inline or info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
-                if (info.capture != .none and (c.item_infos.len != 1 or members.values()[index] == .void_type)) return error.UnsupportedExpression;
+                if (info.capture != .none and members.values()[index] == .void_type) return error.UnsupportedExpression;
                 if (index != key) continue;
             } else {
                 if (members.values()[index] != key) continue;
@@ -131,7 +132,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
                 if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer and key != .@"struct") or
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
-            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .captures_payload = info.capture == .by_val };
+            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .captures_payload = info.capture == .by_val, .capture_items = c.item_infos };
         }
         offset += info.body_len;
     }
@@ -143,7 +144,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
     }
     if (selected) |sel| return sel;
     const other = block.else_case.?;
-    return .{ .index = other.index, .body = other.body, .captures_payload = false };
+    return .{ .index = other.index, .body = other.body, .captures_payload = false, .capture_items = &.{} };
 }
 
 /// Primitive type labels are single breaks to the switch. Never skip
@@ -168,12 +169,12 @@ pub fn selectType(zir: Zir, i: Inst.Index, key: Inst.Ref) !Selection {
             seen.set(@backingInt(label));
             if (label != key) continue;
             if (info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
-            selected = .{ .index = c.index, .body = body, .captures_payload = info.capture == .by_val };
+            selected = .{ .index = c.index, .body = body, .captures_payload = info.capture == .by_val, .capture_items = c.item_infos };
         }
     }
     if (selected) |sel| return sel;
     if (other.has_tag_capture or other.capture == .by_ref) return error.UnsupportedExpression;
-    return .{ .index = other.index, .body = other.body, .captures_payload = other.capture == .by_val };
+    return .{ .index = other.index, .body = other.body, .captures_payload = other.capture == .by_val, .capture_items = &.{} };
 }
 
 /// Cases and ranges live in arena (including partial allocations on error).

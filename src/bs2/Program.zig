@@ -3384,6 +3384,12 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet) !?Result {
 fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
     const i = ref.toIndex() orelse return null;
     switch (p.tag(i)) {
+        .extended => {
+            if (p.data(i).extended.opcode != .this) return null;
+            if (context) |c| return c.factory.selfType(c.arena, p, ref, resolver);
+            if (@TypeOf(resolver) != @TypeOf(null)) return resolver.selfType(ref, false);
+            return null;
+        },
         .decl_val => {
             if (context) |c| {
                 if (try c.factory.selfType(c.arena, p, ref, resolver)) |r| return r;
