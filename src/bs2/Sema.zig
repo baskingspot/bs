@@ -47,6 +47,7 @@ const pointer = @import("pointer.zig");
 const Pointer = pointer.Pointer;
 const PointerMethod = @import("PointerMethod.zig");
 const Program = @import("Program.zig");
+const TupleField = Program.TupleField;
 
 const Sema = @This();
 const RecordValue = struct {
@@ -314,6 +315,45 @@ const UnionSlot = struct {
     writable: bool = false,
 };
 
+const TupleValue = struct {
+    values: []const Local,
+    fields: ?[]const TupleField = null,
+};
+
+// Only a variable owns storage. A by-value read snapshots its live fields;
+// comptime and zero-bit fields keep their original logical positions.
+const TupleStorage = struct {
+    ptr: ir.Ref,
+    offsets: []const u32,
+    fields: []const TupleField,
+    initial: []const Local,
+
+    fn read(t: TupleStorage, s: *Sema, index: usize) !Local {
+        const field = t.fields[index];
+        if ((try field.layout()).size == 0) return t.initial[index];
+        if (field.ty == .pointer) {
+            var seq = t.initial[index].sequence;
+            seq.ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
+            seq.len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] + 8 } } });
+            return .{ .sequence = seq };
+        }
+        const scalar = try field.ty.scalar();
+        return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } }));
+    }
+
+    fn snapshot(t: TupleStorage, s: *Sema) !Local {
+        const values = try s.arena.alloc(Local, t.fields.len);
+        for (values, 0..) |*value, i| value.* = try t.read(s, i);
+        return .{ .tuple = .{ .fields = t.fields, .values = values } };
+    }
+
+    fn writable(t: TupleStorage, index: usize) !Program.Scalar {
+        const field = t.fields[index];
+        if ((try field.layout()).size == 0) return error.TypeMismatch;
+        return field.ty.scalar();
+    }
+};
+
 const Local = union(enum) {
     undef: Program.TypeValue,
     undef_error: error_flow.Set,
@@ -346,6 +386,8 @@ const Local = union(enum) {
     struct_type: Program.StructFields,
     struct_info: Program.StructFields,
     field_names: Program.StructFields,
+    tuple_fields: struct { fields: []const TupleField, attrs: bool },
+    tuple_attrs: TupleField,
     numeric_info: NumericInfo,
     vector_info: Program.Vector,
     byte_vector: struct { mask_width: ir.Width, lane: Int = byte, operand: ir.ByteVector },
@@ -408,7 +450,8 @@ const Local = union(enum) {
         env_len: ir.Ref,
     },
     sequence: Sequence,
-    tuple: []const Local,
+    tuple: TupleValue,
+    tuple_storage: TupleStorage,
 
     // A full-width payload occupies the entire return register. The callee
     // writes its status through a final, caller-owned byte pointer instead.
@@ -1409,7 +1452,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
             return s.rootLocal(i);
         },
         .extended => {
-            if (p.data(i).extended.opcode != .enum_decl) return error.UnsupportedCapture;
+            if (p.data(i).extended.opcode != .enum_decl and !isTupleDecl(p, i)) return error.UnsupportedCapture;
             const local = try s.infer(ref, 0, null);
             try s.locals.put(s.arena, ref, local);
             return local;
@@ -1463,7 +1506,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         try s.locals.put(s.arena, ref, captured);
         return captured;
     }
-    if (local == .record_type or local == .struct_type or local == .struct_info or local == .field_names or local == .error_set or local == .error_literal) return local;
+    if (local == .record_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
     if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
     if (local == .pointer_info or local == .array_info or local == .array_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
@@ -2451,7 +2494,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .function => .{ .function = .{ .parameter = @intCast(index) } },
             .target_cpu => .target_cpu,
             .options => |o| .{ .options = o.fields },
-            .inline_tuple, .tuple => .{ .tuple = tuples[index] },
+            .inline_tuple, .tuple => .{ .tuple = .{ .values = tuples[index] } },
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_vector => |v| .{ .int_vector = v },
@@ -3004,7 +3047,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     var value = initial;
                     if (aligned) |a| try s.alignArray(&value, a.alignment);
                     if (mutable and initial.numericVector()) value = .{ .vector_storage = try s.vectorArray(initial) };
-                    if (mutable and (value == .packed_value or value == .union_value or value == .union_slot)) {
+                    if (mutable and (value == .packed_value or value == .union_value or value == .union_slot or value == .tuple)) {
                         try s.bindMutableAggregate(ref, value);
                         store = null;
                         continue;
@@ -3520,6 +3563,7 @@ const LayoutQuery = struct {
         const ref = try p.typeOperand(operand);
         if (q.selfRecord(ref)) |record| return .{ .layout = record.layout, .bits = null };
         if (q.scalar == null) if (ref.toIndex()) |i| {
+            if (try q.sema.tupleType(ref)) |fields| return .{ .layout = (try q.sema.tupleLayout(fields)).layout, .bits = null };
             if (q.sema.caller.decl.kind == .@"comptime") if (q.sema.caller.context(q.sema.symbols)) |c| {
                 if (try c.factory.isSelf(p, ref)) return q.recordLayout(try q.sema.factoryLayout(&q.sema.caller.enclosing.?));
                 if (p.tag(i) == .decl_val) {
@@ -3646,6 +3690,12 @@ const LayoutQuery = struct {
             if (p.tag(field) != .str) return error.UnsupportedExpression;
             const name = p.data(field).str.get(p.zir);
             const ref = try p.typeOperand(bin.lhs);
+            if (q.scalar == null) if (try q.sema.tupleType(ref)) |fields| {
+                const index = try aggregate.Tuple.memberIndex(fields.len, name);
+                if (fields[index].fixed != null) return error.TypeMismatch;
+                const offset: u64 = (try q.sema.tupleLayout(fields)).offsets[index];
+                return if (p.tag(i) == .bit_offset_of) offset * 8 else offset;
+            };
             if (ref.toIndex()) |idx| if (try q.containerInst(idx)) |inst| {
                 if (p.data(inst).extended.opcode == .struct_decl and p.zir.getStructDecl(inst).layout == .@"packed") {
                     const bits = try q.packedBits(inst, name);
@@ -5885,7 +5935,7 @@ fn assignUnion(s: *Sema, slot: UnionSlot, rhs: Inst.Ref) !void {
 fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
     const p = &s.file.program;
     // Record at most one entry per declaration. Publish reads and bindings
-    // only if the chain actually ends at an enum or union.
+    // only if the chain actually ends at a supported type.
     var aliases: std.array_hash_map.Auto(usize, Inst.Ref) = .empty;
     var current = name;
     const ty = while (true) {
@@ -5894,15 +5944,17 @@ fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         const init_body = decl.value_body orelse return null;
         const body = s.files.selectedBody(p, init_body) catch return null;
-        if (body.len != 2 or (p.result(body) catch return null) != body[0].toRef()) return null;
-        const i = body[0];
+        if (body.len < 2) return null;
+        const i = body[body.len - 2];
+        if ((p.result(body) catch return null) != i.toRef()) return null;
+        if (body.len != 2 and (!isTupleDecl(p, i) or !aggregate.Tuple.validPrefix(&p.zir, body[0 .. body.len - 2], .file))) return null;
         if (body.ptr != init_body.ptr) {
             if (p.tag(i) != .extended or p.data(i).extended.opcode != .enum_decl) return null;
             // The declaration source alone cannot replay the selector's aliases.
             try s.visit(&.{});
         }
         if (try s.findLocal(i.toRef())) |local| {
-            if (local != .enum_type and local != .union_type) return null;
+            if (local != .enum_type and local != .union_type and local != .struct_type) return null;
             break local;
         }
         switch (p.tag(i)) {
@@ -5910,6 +5962,7 @@ fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
                 const ty: Local = switch (p.data(i).extended.opcode) {
                     .enum_decl => .{ .enum_type = try s.fileEnum(s.file, i, current) },
                     .union_decl => try s.unionType(i),
+                    .tuple_decl, .reify_tuple => try s.tupleDecl(i, 0),
                     else => return null,
                 };
                 try s.bindRootContainer(index, i.toRef(), ty);
@@ -6368,7 +6421,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     errdefer s.expressionFailure(s.file, s.baseline, ref);
     if (ref == .void_value) return .void_value;
     if (ref == .null_value) return .null_value;
-    if (ref == .empty_tuple) return .{ .tuple = &.{} };
+    if (ref == .empty_tuple) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
     if (ref == .anyerror_type) return .{ .error_set = .all };
     const arg_type = if (expected != null and expected.? == .integer) expected.?.integer else null;
     const p = &s.file.program;
@@ -6653,7 +6706,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (local == .wide_slot) return s.loadOptional(local.wide_slot.ptr, 0, local.wide_slot.ty);
                 if (local == .integer_slot) return s.loadWide(local.integer_slot.ptr, local.integer_slot.ty);
                 if (local == .vector_storage) return s.loadVector(local.vector_storage);
-                if (local == .integer or local == .packed_value or local == .pointer_attrs or local.numericVector()) return local;
+                if (local == .tuple_storage) return local.tuple_storage.snapshot(s);
+                if (local == .tuple or destructurable(local) or local == .packed_value or local == .pointer_attrs or local.numericVector()) return local;
                 if (local == .comptime_integer) return s.loadVariable(ptr);
                 if (local == .comptime_slice) return .{ .sequence = local.comptime_slice.value.* };
                 if (local == .union_slot) return s.unionCopy(local.union_slot);
@@ -6662,6 +6716,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     if (s.query_depth != 0) return local;
                     return s.arrayCopy(local.sequence);
                 }
+            } else if (s.outer) |outer| {
+                if (outer.locals.get(ptr)) |local| if (destructurable(local)) return s.loadVariable(ptr);
             }
             break :blk false;
         },
@@ -6750,7 +6806,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .elem_ptr_load, .slice_start, .slice_end, .slice_sentinel, .slice_length => return s.lowerSubscript(i, depth),
         .array_init_anon => return s.tupleInit((try aggregate.arrayInit(&p.zir, i)).operands, depth),
-        .array_init_ref => return arrayAddress((try s.aggregateInit(i, depth, null)).sequence),
+        .array_init_ref => {
+            const value = try s.aggregateInit(i, depth, null);
+            if (value != .sequence) return error.UnsupportedExpression;
+            return arrayAddress(value.sequence);
+        },
         .struct_init, .array_init, .struct_init_empty, .union_init => return s.aggregateInit(i, depth, null),
         .block => return s.conditionalValue(i, depth, expected, null),
         .loop => return s.loopValue(i, depth, expected),
@@ -6816,6 +6876,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .bool_not, .bool_br_and, .bool_br_or, .has_decl => true,
         .extended => blk: {
             const opcode = p.data(i).extended.opcode;
+            if (isTupleDecl(p, i)) return s.tupleDecl(i, depth);
             if (opcode == .field_parent_ptr) return s.fieldParentPtr(i, depth);
             if (opcode == .ptr_cast_no_dest) {
                 const ext = p.data(i).extended;
@@ -6898,6 +6959,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const value = try s.infer(cast.operand, depth + 1, null);
                 if (value != .error_literal or !value.error_literal.fits(binding.error_set)) return error.TypeMismatch;
                 return .{ .error_literal = .{ .name = value.error_literal.name, .ty = binding.error_set } };
+            }
+            if (binding == .struct_type and binding.struct_type == .tuple) {
+                const fields = binding.struct_type.tuple.fields orelse return error.UnsupportedExpression;
+                return s.coerceTuple(fields, try s.infer(cast.operand, depth + 1, null));
             }
             if (binding == .info_type) {
                 const info = try s.infer(cast.operand, depth + 1, null);
@@ -7591,7 +7656,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         base = p.zir.extraData(Inst.Bin, p.data(operand).pl_node.payload_index).data.rhs;
     };
     if (try s.findLocal(base)) |local| return local;
-    if (base == .empty_tuple) return .{ .tuple = &.{} };
+    if (base == .empty_tuple) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
     const inst = base.toIndex() orelse return null;
     return switch (p.tag(inst)) {
         .load => blk: {
@@ -7615,26 +7680,26 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (local != .sequence or !local.sequence.array_ptr) return null;
             break :blk local;
         },
-        .abs, .array_init_anon, .as_node, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
+        .abs, .array_cat, .array_init_anon, .as_node, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
         .field_ptr_named, .field_ptr_named_load => try s.indexedField(inst, depth),
         .field_ptr, .field_ptr_load => blk: {
             if (depth >= 64) return error.ExpressionTooDeep;
             const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
             if (try s.localMemberValue(inst, field)) |value| break :blk value;
             if (p.tag(inst) == .field_ptr_load) break :blk try s.importedData(base);
-            if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "field_names")) {
+            const name = p.zir.nullTerminatedString(field.field_name_start);
+            if (std.mem.eql(u8, name, "field_names") or std.mem.eql(u8, name, "field_types") or std.mem.eql(u8, name, "field_attrs")) {
                 if (try s.infoOwner(field.lhs)) |info| {
                     if (info != .struct_info) return error.TypeMismatch;
-                    break :blk .{ .field_names = info.struct_info };
+                    break :blk try structInfoList(info.struct_info, name);
                 }
             }
-            if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "attrs")) {
+            if (std.mem.eql(u8, name, "attrs")) {
                 if (try s.infoOwner(field.lhs)) |info| {
                     break :blk .{ .pointer_attrs = try pointerAttrs(info) };
                 }
             }
             const obj = try s.localAt(field.lhs, depth + 1) orelse break :blk try s.importedData(base);
-            const name = p.zir.nullTerminatedString(field.field_name_start);
             if (obj == .sequence and !obj.sequence.array and std.mem.eql(u8, name, "ptr")) break :blk .{ .slice_ptr = obj.sequence.many() };
             if (obj == .tagged_field or obj == .union_value or obj == .union_slot) return try s.loadVariant(obj, name);
             if (obj == .incomplete_pointer) {
@@ -7700,6 +7765,10 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
     };
     if (try s.bindInferredAggregate(dest, rhs)) return null;
     var value = try s.bindingValue(rhs, 0);
+    if (value == .tuple) {
+        try s.bindMutableAggregate(dest, value);
+        return null;
+    }
     if (value == .undef) return .{ .ty = try value.undef.scalar(), .ref = null };
     if (value == .wide) {
         try s.bindWide(dest, value.wide);
@@ -8082,6 +8151,17 @@ const ElementUse = enum { store, borrow };
 fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !ElementAddress {
     const base = try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch;
     if (base == .mutable_overflow) return .{ .integer = base.mutable_overflow[try s.tupleIndex(target.rhs, depth, 2)] };
+    if (base == .tuple_storage) {
+        const t = base.tuple_storage;
+        const index = try s.tupleIndex(target.rhs, depth, t.fields.len);
+        const scalar = try t.writable(index);
+        const ptr = try s.fieldPtr(t.ptr, t.offsets[index]);
+        return switch (scalar) {
+            .integer => |ty| .{ .integer = .{ .ptr = ptr, .ty = ty, .writable = true, .local_storage = true } },
+            .boolean => .{ .boolean = .{ .ptr = ptr, .writable = true } },
+            else => error.UnsupportedExpression,
+        };
+    }
     const index = try s.coerce(try s.expression(target.rhs, depth + 1, usize_type), usize_type);
     if (base == .slice_ptr) {
         const ptr = base.slice_ptr;
@@ -8425,6 +8505,8 @@ fn bindInferredAggregate(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref) !bool {
     const i = rhs.toIndex() orelse return false;
     const p = &s.file.program;
     const tag = p.tag(i);
+    // A bound tuple is already a snapshot. Let inferVariable store it.
+    if (s.locals.get(rhs)) |value| if (value == .tuple) return false;
     if (s.boundArray(rhs)) |seq| {
         try s.bindMutableAggregate(ref, try s.arrayCopy(seq));
         return true;
@@ -8459,6 +8541,7 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
             return s.variables.put(s.arena, ref, .{ .ty = .{ .integer = v.ty.carrier }, .packed_type = v.ty, .ref = v.ref });
         },
         .record => value.record.writer = ref,
+        .tuple => |tuple| value = try s.storeTuple(tuple),
         .union_slot => value.union_slot.writable = true,
         .union_value => |v| if (v.ty.kind != .tagged) {
             const slot = try s.unionSlot(v.ty, null);
@@ -8801,6 +8884,12 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     const p = &s.file.program;
     if (rhs == .undef) return s.undefinedAggregate(ty);
     const i = rhs.toIndex() orelse return null;
+    const local_rhs = s.locals.get(rhs);
+    const tuple_source = if (local_rhs) |value| value == .tuple else p.tag(i) == .load or p.tag(i) == .array_cat;
+    if (tuple_source) if (try s.tupleType(ty)) |fields| {
+        const tuple = try s.coerceTuple(fields, local_rhs orelse try s.infer(rhs, 0, null));
+        return tuple;
+    };
     if (s.vectorSource(rhs)) |local| {
         if (local.numericVector() or local == .vector_storage) {
             if (try s.literalVector(ty)) |dest| {
@@ -8862,6 +8951,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
             const operands = try s.arena.alloc(Inst.Ref, ptrs.len);
             for (ptrs, operands) |ptr, *operand| operand.* = try stores.take(ptr.toRef());
+            if (try s.tupleType(ty)) |fields| return try s.typedTuple(fields, .{ .positional = operands }, null, 0);
             if (try s.literalVector(ty)) |v| return try s.vectorLiteral(v, operands, 0);
             return try s.initArray(try query.arrayValue(ty, operands), stores, 0);
         },
@@ -8882,6 +8972,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
 
 fn emptyAggregate(s: *Sema, ty: Inst.Ref, declared: ?Inst.Ref, depth: u32) !Local {
     const p = &s.file.program;
+    if (try s.tupleType(ty)) |fields| return s.typedTuple(fields, .{ .positional = &.{} }, declared, depth);
     const ref = try p.typeOperand(ty);
     if (try s.isArrayType(ref.toIndex() orelse return error.TypeMismatch)) {
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -8952,6 +9043,7 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
     if (p.tag(i) == .struct_init) return s.structLiteral(try s.readStruct(p, i), declared, null, depth);
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const literal = try p.arrayInit(i);
+    if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .positional = literal.operands }, declared, depth);
     if (try s.literalVector(literal.ty)) |v| {
         if (declared) |dest| if (!std.meta.eql(v, try s.literalVector(dest) orelse return error.TypeMismatch)) return error.TypeMismatch;
         return s.vectorLiteral(v, literal.operands, depth);
@@ -8972,6 +9064,7 @@ fn readStruct(s: *Sema, p: *const Program, i: Inst.Index) !aggregate.StructInit 
 }
 
 fn structLiteral(s: *Sema, literal: aggregate.StructInit, declared: ?Inst.Ref, stores: ?*aggregate.Stores, depth: u32) !Local {
+    if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .named = literal.fields }, declared, depth);
     if (try s.localUnion(literal.ty)) |ty| {
         if (declared) |dest| if (try s.localUnion(dest) != ty) return error.TypeMismatch;
         return s.unionInit(ty, literal.fields, depth);
@@ -9860,12 +9953,18 @@ fn fieldName(s: *Sema, fields: Program.StructFields, index: usize) ![]const u8 {
     };
 }
 
-fn tupleMember(s: *Sema, tuple: []const Local, name: []const u8) !Local {
-    if (std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(tuple.len, usize_type)));
-    if ((name.len > 1 and name[0] == '0') or std.mem.findScalar(u8, name, '_') != null) return error.MissingMember;
-    const index = std.fmt.parseUnsigned(u32, name, 10) catch return error.MissingMember;
-    if (index >= tuple.len) return error.IndexOutOfBounds;
-    return tuple[index];
+fn tupleLen(obj: Local) usize {
+    return if (obj == .tuple) obj.tuple.values.len else obj.tuple_storage.fields.len;
+}
+
+fn tupleElement(s: *Sema, obj: Local, index: usize) !Local {
+    return if (obj == .tuple) obj.tuple.values[index] else obj.tuple_storage.read(s, index);
+}
+
+fn tupleMember(s: *Sema, obj: Local, name: []const u8) !Local {
+    const len = tupleLen(obj);
+    if (std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(len, usize_type)));
+    return s.tupleElement(obj, try aggregate.Tuple.memberIndex(len, name));
 }
 
 fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
@@ -9874,7 +9973,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const field = try p.namedField(i);
     if (p.tag(field.name) == .str) if (try s.errorField(field.object, p.data(field.name).str.get(p.zir), depth)) |value| return value;
     const obj = try s.localAt(field.object, depth + 1) orelse return error.UnsupportedExpression;
-    if (obj == .tuple and p.tag(field.name) == .str) return s.tupleMember(obj.tuple, p.data(field.name).str.get(p.zir));
+    if ((obj == .tuple or obj == .tuple_storage) and p.tag(field.name) == .str) return s.tupleMember(obj, p.data(field.name).str.get(p.zir));
     if (p.tag(field.name) != .elem_ptr_load) return error.UnsupportedExpression;
     const access = p.storeOperands(field.name);
     const list = try s.localAt(access.lhs, depth + 1) orelse return error.UnsupportedExpression;
@@ -9883,9 +9982,9 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const index = try s.tupleIndex(access.rhs, depth, fields.len());
     // A different record may declare the same fields in another order.
     if (obj == .record) return s.recordMember(obj.record, try s.fieldName(fields, index), field.object, i.toRef());
-    if (obj != .tuple or fields != .tuple) return error.UnsupportedExpression;
-    if (index >= obj.tuple.len) return error.IndexOutOfBounds;
-    return obj.tuple[index];
+    if ((obj != .tuple and obj != .tuple_storage) or fields != .tuple) return error.UnsupportedExpression;
+    if (index >= tupleLen(obj)) return error.IndexOutOfBounds;
+    return s.tupleElement(obj, index);
 }
 
 fn tupleIndex(s: *Sema, ref: Inst.Ref, depth: u32, len: usize) !usize {
@@ -9960,6 +10059,10 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
     return next - index - 1;
 }
 
+fn destructurable(value: Local) bool {
+    return value == .integer or value == .boolean or value == .float or value == .void_value;
+}
+
 fn destructureConstants(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: u32) !usize {
     const p = &s.file.program;
     const check = p.zir.extraData(Inst.ValidateDestructure, p.data(body[0]).pl_node.payload_index).data;
@@ -9968,7 +10071,7 @@ fn destructureConstants(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index
     const base = try s.infer(check.operand, depth + 1, null);
     const len: usize = switch (base) {
         .overflow => 2,
-        .tuple => |fields| fields.len,
+        .tuple => |tuple| tuple.values.len,
         else => return error.UnsupportedBody,
     };
     if (check.expect_len != len) return error.TypeMismatch;
@@ -9988,8 +10091,8 @@ fn destructureConstants(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index
         if (p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody) != .alloc_inferred) return error.UnsupportedBody;
         if (next + 1 >= body.len or p.tag(body[next]) != .resolve_inferred_alloc or p.data(body[next]).un_node.operand != store.lhs or
             p.tag(body[next + 1]) != .dbg_var_ptr or p.data(body[next + 1]).str_op.operand != body[next].toRef()) return error.UnsupportedBody;
-        const value = if (base == .overflow) try s.overflowField(base, field.idx) else base.tuple[field.idx];
-        if (value != .integer) return error.UnsupportedBody;
+        const value = if (base == .overflow) try s.overflowField(base, field.idx) else base.tuple.values[field.idx];
+        if (!destructurable(value)) return error.UnsupportedBody;
         try s.bindConst(body[next].toRef(), value);
         next += 2;
     }
@@ -10028,8 +10131,13 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const n = s.knownInt(index) orelse return error.UnsupportedExpression;
         return s.overflowField(base, n);
     }
-    if (base == .tuple and (op == .elem_ptr_load or op == .elem_ptr_node)) {
-        return base.tuple[try s.tupleIndex(start_ref, depth, base.tuple.len)];
+    if ((base == .tuple or base == .tuple_storage) and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+        return s.tupleElement(base, try s.tupleIndex(start_ref, depth, tupleLen(base)));
+    }
+    if (base == .tuple_fields and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+        const list = base.tuple_fields;
+        const field = list.fields[try s.tupleIndex(start_ref, depth, list.fields.len)];
+        return if (list.attrs) .{ .tuple_attrs = field } else .{ .type_value = field.ty };
     }
     if (base == .vector_arg and op == .elem_ptr_load) {
         const v = base.vector_arg;
@@ -10311,7 +10419,7 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         if (local == .comptime_integer) return numberLocal(local.comptime_integer.value.*);
         // A typed destructured const is read through its result pointer.
         // Copy the constant into this frame before using its IR reference.
-        if (local == .integer) return (try s.findLocal(ptr)).?;
+        if (destructurable(local)) return (try s.findLocal(ptr)).?;
     }
     const current = s.variables.get(ptr) orelse return if (s.outer != null) error.RuntimeArgument else error.UnsupportedExpression;
     const ref = current.ref orelse return error.Uninitialized;
@@ -10446,6 +10554,15 @@ fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, operand: 
 fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
     const left = try s.infer(bin.lhs, depth, null);
     const right = try s.infer(bin.rhs, depth, null);
+    if (left == .tuple and right == .tuple) {
+        const a = left.tuple;
+        const b = right.tuple;
+        if (a.values.len + b.values.len > Comptime.max_values) return error.NoSpaceLeft;
+        return .{ .tuple = .{
+            .values = try std.mem.concat(s.arena, Local, &.{ a.values, b.values }),
+            .fields = if (a.fields != null and b.fields != null) try std.mem.concat(s.evaluation.scratch, TupleField, &.{ a.fields.?, b.fields.? }) else null,
+        } };
+    }
     if (left != .sequence or right != .sequence) return error.UnsupportedExpression;
     const a = left.sequence;
     const b = right.sequence;
@@ -10947,6 +11064,11 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref) !?struct { base: Inst.Ref, ptr: ir.Ref, 
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .enumeration = f.enumeration };
         }
         return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = try f.valueType() };
+    }
+    if (obj == .tuple_storage) {
+        const t = obj.tuple_storage;
+        const index = try aggregate.Tuple.memberIndex(t.fields.len, name);
+        return .{ .base = base, .ptr = t.ptr, .offset = t.offsets[index], .record = null, .ty = .{ .scalar = try t.writable(index) } };
     }
     if (obj != .record or !obj.record.writable(base)) return error.TypeMismatch;
     const r = obj.record;
@@ -11891,8 +12013,8 @@ const ForInputs = struct {
                 },
                 .tuple => |tuple| {
                     if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
-                    item.len = try s.coerce(.{ .literal = tuple.len }, usize_type);
-                    item.value = .{ .tuple = tuple };
+                    item.len = try s.coerce(.{ .literal = tuple.values.len }, usize_type);
+                    item.value = .{ .tuple = tuple.values };
                 },
                 .comptime_array => |a| {
                     if (!elem.by_ref or base != elem.iterable) return error.UnsupportedBody;
@@ -14076,6 +14198,11 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             };
             return .{ .known = (opt.optional_literal == other) == (op == .eq) };
         }
+        if (left == .struct_type and right == .struct_type and left.struct_type == .tuple and right.struct_type == .tuple) {
+            const a = left.struct_type.tuple.fields orelse return error.UnsupportedExpression;
+            const b = right.struct_type.tuple.fields orelse return error.UnsupportedExpression;
+            return .{ .known = TupleField.same(a, b) == (op == .eq) };
+        }
         if (left == .struct_type or right == .struct_type) return error.UnsupportedExpression;
         if (left == .record_type and right == .record_type) return .{ .known = std.mem.eql(u8, left.record_type.symbol, right.record_type.symbol) == (op == .eq) };
         if (left == .type_value and right == .type_value) return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
@@ -14571,6 +14698,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .single_pointer = .{ .child = .{ .integer = local.pointer.ty }, .writable = local.pointer.writable, .optional = false, .alignment = null } } };
         }
+        if (args.len == 1 and local == .void_value) {
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .type_value = .{ .ref = .void_type } };
+        }
         if (local == .undef and args.len == 1) {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = local.undef };
@@ -14697,7 +14828,7 @@ fn typeIdentity(s: *Sema, value: Local) !ir.Ref {
 }
 
 fn structType(s: *Sema, local: Local) !?Local {
-    if (local == .tuple) return .{ .struct_type = .{ .tuple = local.tuple.len } };
+    if (local == .tuple) return .{ .struct_type = .{ .tuple = .{ .count = local.tuple.values.len, .fields = local.tuple.fields } } };
     if (local != .record or local.record.borrow != .none) return null;
     const record = local.record.ty;
     if (record.fileOwned() and record.name.len != 0) {
@@ -14798,7 +14929,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
             .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block => try s.bindLocal(ref),
             // A bare call can be the result location of its own argument.
             .call, .field_call => if (ref != target) try s.bindLocal(ref),
-            else => if (inline_union or isTypeQuery(p, i) or (p.tag(i) == .extended and p.data(i).extended.opcode == .reify_pointer)) try s.bindLocal(ref),
+            else => if (inline_union or isTypeQuery(p, i) or isTupleDecl(p, i) or (p.tag(i) == .extended and p.data(i).extended.opcode == .reify_pointer)) try s.bindLocal(ref),
         }
         if (try s.findLocal(ref)) |local| return local;
     }
@@ -15087,6 +15218,182 @@ fn lookupFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: Ast.
     return err;
 }
 
+fn isTupleDecl(p: *const Program, i: Inst.Index) bool {
+    if (p.tag(i) != .extended) return false;
+    const op = p.data(i).extended.opcode;
+    return op == .tuple_decl or op == .reify_tuple;
+}
+
+fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
+    const p = &s.file.program;
+    const decl = try aggregate.Tuple.read(&p.zir, i);
+    if (decl.len() > Comptime.max_values) return error.NoSpaceLeft;
+    const fields = try s.evaluation.scratch.alloc(TupleField, decl.len());
+    for (fields, 0..) |*field, index| {
+        const item = decl.field(index);
+        if (item.ty.toIndex()) |idx| if (isTupleDecl(p, idx)) return error.UnsupportedSignature;
+        const ty = try s.boundType(item.ty);
+        if (!ty.is(.void_type) and !ty.is(.comptime_int_type) and ty != .pointer and ty != .single_pointer) _ = try ty.scalar();
+        field.* = .{ .ty = ty };
+        if (item.default != .none) {
+            const operand = try aggregate.Tuple.operand(&p.zir, item.default);
+            const value = try s.tupleOperand(ty, operand, depth);
+            field.fixed = try s.tupleConstant(value) orelse return error.RuntimeArgument;
+        }
+    }
+    return .{ .struct_type = .{ .tuple = .{ .count = fields.len, .fields = fields } } };
+}
+
+fn tupleType(s: *Sema, ty: Inst.Ref) !?[]const TupleField {
+    const p = &s.file.program;
+    const ref = try p.typeOperand(ty);
+    const i = ref.toIndex() orelse return null;
+    if (isTupleDecl(p, i) or isTypeQuery(p, i)) try s.bindLocal(ref);
+    if (p.tag(i) == .decl_val and !s.locals.contains(ref)) {
+        const name = try p.declName(ref);
+        if (try s.caller.lookup(name) == .file) {
+            const body = p.decls.get(name).?.value_body orelse return null;
+            if (body.len >= 2 and isTupleDecl(p, body[body.len - 2])) try s.bindLocal(ref);
+        }
+    }
+    if (!s.locals.contains(ref)) {
+        // Other captured containers have their own resolution paths.
+        const slot = Program.generic.captureSlot(p.zir, i) orelse return null;
+        const enclosing = s.caller.enclosing orelse return null;
+        if (enclosing.factory != null) return null;
+        const captured = namespace.captures(&p.zir, enclosing.owner)[slot].unwrap();
+        if (captured != .instruction or !isTupleDecl(p, captured.instruction)) return null;
+    }
+    const local = try s.findLocal(ref) orelse return null;
+    if (local != .struct_type or local.struct_type != .tuple) return null;
+    return local.struct_type.tuple.fields orelse return error.UnsupportedExpression;
+}
+
+fn tupleLayout(s: *Sema, fields: []const TupleField) !struct { layout: Layout, offsets: []const u32 } {
+    const slots = try s.arena.alloc(Layout, fields.len);
+    for (fields, slots) |field, *slot| slot.* = try field.layout();
+    const offsets = try s.arena.alloc(u32, fields.len);
+    return .{ .layout = try Layout.structure(.tuple, slots, offsets), .offsets = offsets };
+}
+
+fn storeTuple(s: *Sema, tuple: TupleValue) !Local {
+    const fields = tuple.fields orelse return error.UnsupportedExpression;
+    const shape = try s.tupleLayout(fields);
+    const ptr = try s.stackSpace(shape.layout);
+    for (fields, tuple.values, shape.offsets) |field, value, offset| {
+        if ((try field.layout()).size == 0) continue;
+        if (value == .sequence) {
+            try s.storePair(ptr, offset, value.sequence.ptr, value.sequence.len);
+            continue;
+        }
+        const scalar, const ref = try s.localWord(value);
+        _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = ref } } });
+    }
+    return .{ .tuple_storage = .{ .ptr = ptr, .offsets = shape.offsets, .fields = fields, .initial = tuple.values } };
+}
+
+// A comptime_int keeps its mathematical value; other constants keep the
+// carrier bits of the coerced field (including the sign of floating zero).
+fn tupleConstant(s: *Sema, value: Local) !?Literal {
+    if (value == .void_value) return 0;
+    if (value == .integer and value.integer == .literal) return value.integer.literal;
+    _, const ref = try s.localWord(value);
+    const kind = s.values.items[ref].kind;
+    return if (kind == .constant) @as(Literal, kind.constant) else null;
+}
+
+fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Local {
+    if (ty == .pointer and ty.pointer.size == .slice) {
+        const ptr = ty.pointer;
+        const elem: Program.Element = .{ .scalar = .{ .integer = ptr.child } };
+        return .{ .sequence = try s.sequenceAs(ref, elem, ptr.passing(), ptr.attrs.alignment, depth + 1) };
+    }
+    if (ty.is(.void_type) or ty.is(.comptime_int_type)) return s.tupleCoercion(ty, try s.infer(ref, depth + 1, null));
+    const scalar = try ty.scalar();
+    return .typed(scalar, try s.scalarValue(scalar, ref, depth + 1));
+}
+
+fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
+    if (ty.is(.void_type)) return if (value == .void_value) value else error.TypeMismatch;
+    if (ty.is(.comptime_int_type)) {
+        if (value != .integer) return error.TypeMismatch;
+        return .{ .integer = .{ .literal = s.knownInt(value.integer) orelse return error.RuntimeArgument } };
+    }
+    const scalar = try ty.scalar();
+    return .typed(scalar, try s.payloadBits(try .fromScalar(scalar), value));
+}
+
+fn checkTupleField(s: *Sema, field: TupleField, value: Local) !void {
+    if (field.fixed) |expected| {
+        const got = try s.tupleConstant(value) orelse return error.RuntimeArgument;
+        if (got != expected) return error.TypeMismatch;
+    }
+}
+
+const TupleInit = union(enum) { positional: []const Inst.Ref, named: []const aggregate.InitField };
+
+fn typedTuple(s: *Sema, fields: []const TupleField, literal: TupleInit, declared: ?Inst.Ref, depth: u32) !Local {
+    const values = try s.arena.alloc(Local, fields.len);
+    const seen = try s.arena.alloc(bool, fields.len);
+    @memset(seen, false);
+    // Evaluate in source order, including when the names permute the slots.
+    switch (literal) {
+        inline else => |items, kind| {
+            if (items.len > fields.len) return error.ArrayLengthMismatch;
+            for (items, 0..) |item, n| {
+                const i = if (kind == .named) try aggregate.Tuple.memberIndex(fields.len, item.name) else n;
+                if (seen[i]) return error.TypeMismatch;
+                seen[i] = true;
+                const operand = if (kind == .named) item.operand else item;
+                values[i] = try s.tupleOperand(fields[i].ty, operand, depth);
+                try s.checkTupleField(fields[i], values[i]);
+            }
+        },
+    }
+    for (fields, values, seen) |field, *value, present| {
+        if (present) continue;
+        const fixed = field.fixed orelse return error.ArrayLengthMismatch;
+        if (field.ty.is(.void_type)) {
+            value.* = .void_value;
+        } else if (field.ty.is(.comptime_int_type)) {
+            value.* = .{ .integer = .{ .literal = fixed } };
+        } else {
+            const scalar = try field.ty.scalar();
+            value.* = .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .constant = @intCast(fixed) } }));
+        }
+    }
+    const result: Local = .{ .tuple = .{ .values = values, .fields = fields } };
+    if (declared) |dest| return s.coerceTuple(try s.tupleType(dest) orelse return error.TypeMismatch, result);
+    return result;
+}
+
+fn coerceTuple(s: *Sema, fields: []const TupleField, source: Local) !Local {
+    if (source != .tuple) return error.TypeMismatch;
+    if (source.tuple.values.len != fields.len) return error.ArrayLengthMismatch;
+    if (source.tuple.fields) |types| if (TupleField.same(types, fields)) return source;
+    const values = try s.arena.alloc(Local, fields.len);
+    for (fields, source.tuple.values, values) |field, input, *value| {
+        value.* = try s.tupleCoercion(field.ty, input);
+        try s.checkTupleField(field, value.*);
+    }
+    return .{ .tuple = .{ .values = values, .fields = fields } };
+}
+
+fn inferredTupleFields(s: *Sema, elements: []const Local) !?[]const TupleField {
+    const fields = try s.evaluation.scratch.alloc(TupleField, elements.len);
+    for (elements, fields) |element, *field| {
+        const ty: Program.TypeValue = switch (element) {
+            .void_value => .{ .ref = .void_type },
+            .integer => |n| if (n == .literal) .{ .ref = .comptime_int_type } else try scalarTypeValue(.{ .integer = n.value.ty }),
+            .boolean => .{ .ref = .bool_type },
+            .float => |ref| try scalarTypeValue(.{ .float = s.values.items[ref].width }),
+            else => return null,
+        };
+        field.* = .{ .ty = ty, .fixed = try s.tupleConstant(element) };
+    }
+    return fields;
+}
+
 fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const elements = try s.arena.alloc(Local, operands.len);
@@ -15098,11 +15405,11 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             if ((try seq.sliceInfo()).child == byte) continue;
         }
         switch (element.*) {
-            .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .tuple => {},
+            .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .tuple, .void_value => {},
             else => return error.UnsupportedExpression,
         }
     }
-    return .{ .tuple = elements };
+    return .{ .tuple = .{ .values = elements, .fields = try s.inferredTupleFields(elements) } };
 }
 
 fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_local: *bool, remaining: *usize, depth: u32) !bool {
@@ -15112,9 +15419,9 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
     remaining.* -= elements.len;
     var nested = false;
     for (elements) |element| switch (element) {
-        .tuple => |fields| {
+        .tuple => |tuple| {
             nested = true;
-            _ = try s.checkTuple(fields, is_comptime, borrows_local, remaining, depth + 1);
+            _ = try s.checkTuple(tuple.values, is_comptime, borrows_local, remaining, depth + 1);
         },
         .sequence => |seq| {
             if (seq.local_storage) borrows_local.* = true;
@@ -16316,15 +16623,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :blk .{ .inferred_pointer = try seq.sliceInfo() };
                 }
                 if (value == .tuple) {
-                    tuples[index] = value.tuple;
+                    tuples[index] = value.tuple.values;
                     var remaining: usize = 4096;
-                    const nested = try s.checkTuple(value.tuple, param.is_comptime, &frame.local.data, &remaining, 0);
+                    const nested = try s.checkTuple(value.tuple.values, param.is_comptime, &frame.local.data, &remaining, 0);
                     if (expansion != null or param.is_comptime or nested) {
                         inline_only = true;
                         break :blk .inline_tuple;
                     }
-                    const shape = try s.symbols.alloc(Program.Argument.Field, value.tuple.len);
-                    for (value.tuple, shape) |element, *field| {
+                    const shape = try s.symbols.alloc(Program.Argument.Field, value.tuple.values.len);
+                    for (value.tuple.values, shape) |element, *field| {
                         if (element == .integer and element.integer == .literal) {
                             field.* = .{ .literal = element.integer.literal };
                             _ = try frame.layout.field(.literal);
@@ -16633,7 +16940,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                     },
                 }
             }
-            try child.locals.put(s.arena, param.toRef(), .{ .tuple = elements });
+            try child.locals.put(s.arena, param.toRef(), .{ .tuple = .{ .values = elements } });
             continue;
         }
         if (!sig.runtime(index)) continue;
@@ -17295,6 +17602,13 @@ fn infoPayload(binding: Local) !Local {
     };
 }
 
+fn structInfoList(info: Program.StructFields, name: []const u8) !Local {
+    if (std.mem.eql(u8, name, "field_names")) return .{ .field_names = info };
+    const attrs = std.mem.eql(u8, name, "field_attrs");
+    if (info != .tuple or (!attrs and !std.mem.eql(u8, name, "field_types"))) return error.UnsupportedExpression;
+    return .{ .tuple_fields = .{ .fields = info.tuple.fields orelse return error.UnsupportedExpression, .attrs = attrs } };
+}
+
 fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     const ptr = ref.toIndex() orelse return null;
     const p = &s.file.program;
@@ -17383,8 +17697,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (try s.infoOwner(field.lhs)) |info| {
         if (info == .struct_info) {
             if (std.mem.eql(u8, name, "is_tuple")) return .{ .boolean = try s.add(try s.constant(@intFromBool(info.struct_info == .tuple), byte)) };
-            if (std.mem.eql(u8, name, "field_names")) return .{ .field_names = info.struct_info };
-            return error.UnsupportedExpression;
+            return structInfoList(info.struct_info, name);
         }
         if (info == .pointer_info or info == .array_pointer_info) {
             if (info == .pointer_info and std.mem.eql(u8, name, "child")) return integerTypeValue(info.pointer_info.child);
@@ -17436,7 +17749,9 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return error.UnsupportedExpression;
     }
     if (obj == .process) return processField(obj, name);
-    if (obj == .tuple) return s.tupleMember(obj.tuple, name);
+    if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
+    if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };
+    if (obj == .tuple_fields and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.tuple_fields.fields.len, usize_type)));
     if (obj == .field_names and std.mem.eql(u8, name, "len")) {
         return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.field_names.len(), usize_type)));
     }

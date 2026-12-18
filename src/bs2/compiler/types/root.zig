@@ -44,7 +44,7 @@ pub const Layout = struct {
         return .{ .size = @divExact(bits, 8) * 2, .alignment = std.zig.target.intAlignment(target, bits) };
     }
 
-    pub const Order = enum { auto, @"extern" };
+    pub const Order = enum { auto, @"extern", tuple };
     const local_capacity = 32;
 
     pub const Union = struct { layout: Layout, payload_offset: u32, tag_offset: ?u32 };
@@ -71,7 +71,8 @@ pub const Layout = struct {
         return if (order == .auto and count > local_capacity) 2 * @as(usize, count) else count;
     }
 
-    /// Pass non-comptime fields with resolved field alignments in declaration order.
+    /// Pass fields with resolved alignments in declaration order. Omit comptime
+    /// fields for records; retain zero-size placeholders for tuples.
     /// On success storage[0..fields.len] contains byte offsets in that same order.
     pub fn structure(order: Order, fields: []const Layout, storage: []u32) error{ Overflow, NoSpaceLeft, InvalidAlignment }!Layout {
         const count = std.math.cast(u32, fields.len) orelse return error.Overflow;
@@ -86,18 +87,25 @@ pub const Layout = struct {
         } else null;
 
         var alignment: u32 = 1;
+        var empty_alignment: u32 = 1;
         var end: u64 = 0;
         for (0..count) |i| {
             const index = if (indices) |sorted| sorted[i] else i;
             const field = fields[index];
             if (@popCount(field.alignment) != 1) return error.InvalidAlignment;
+            if (order == .tuple and field.size == 0) {
+                // A [0]T can raise @alignOf without affecting tail padding.
+                empty_alignment = @max(empty_alignment, field.alignment);
+                storage[index] = 0;
+                continue;
+            }
             alignment = @max(alignment, field.alignment);
             const offset = std.mem.alignForward(u64, end, field.alignment);
             storage[index] = std.math.cast(u32, offset) orelse return error.Overflow;
             end = offset + field.size;
         }
         const size = std.math.cast(u32, std.mem.alignForward(u64, end, alignment)) orelse return error.Overflow;
-        return .{ .size = size, .alignment = alignment };
+        return .{ .size = size, .alignment = @max(alignment, empty_alignment) };
     }
 
     fn greaterAlignment(fields: []const Layout, a: u32, b: u32) bool {
@@ -139,19 +147,23 @@ test "baseline Debug vector storage matches Zig at byte and register boundaries"
 
 fn checkStructure(comptime T: type) !void {
     const info = @typeInfo(T).@"struct";
-    const order: Layout.Order = if (info.layout == .auto) .auto else .@"extern";
+    const order: Layout.Order = if (info.is_tuple) .tuple else if (info.layout == .auto) .auto else .@"extern";
     var fields: [info.field_names.len]Layout = undefined;
     inline for (&fields, info.field_types, info.field_attrs) |*field, F, attrs| {
-        field.* = .{ .size = @sizeOf(F), .alignment = attrs.@"align" orelse @alignOf(F) };
+        field.* = if (attrs.@"comptime") native(void) else .{ .size = @sizeOf(F), .alignment = attrs.@"align" orelse @alignOf(F) };
     }
     var storage: [Layout.storageLen(order, fields.len)]u32 = undefined;
     if (storage.len != 0) try testing.expectError(error.NoSpaceLeft, Layout.structure(order, &fields, storage[0 .. storage.len - 1]));
     try testing.expectEqual(native(T), try Layout.structure(order, &fields, &storage));
-    inline for (info.field_names, 0..) |name, i| try testing.expectEqual(@offsetOf(T, name), storage[i]);
+    inline for (info.field_names, info.field_attrs, 0..) |name, attrs, i| {
+        if (!attrs.@"comptime") try testing.expectEqual(@offsetOf(T, name), storage[i]);
+    }
 }
 
 test "struct sizes, alignments and declaration offsets match native Zig" {
     try checkStructure(struct {});
+    try checkStructure(struct { u8, comptime u64 = 9, u32, void, u8 });
+    try checkStructure(@Tuple(&.{ u8, [0]u64, u16, u0 }));
     try checkStructure(struct { a: void, b: [0]u64, c: u0 });
     try checkStructure(struct { a: u8, b: u64, c: [3]u8, d: u16, e: void, f: []u8 });
     try checkStructure(struct { a: u8 align(8), b: u32, c: [0]u16, d: u8 });

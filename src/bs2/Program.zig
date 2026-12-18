@@ -1742,14 +1742,34 @@ pub const Option = struct {
     }
 };
 
-// A projection for reflection only, never a type identity.
+// Logical fields include void and comptime slots. Types survive @TypeOf's
+// discarded IR, so fixed values must not contain instruction references.
+pub const TupleField = struct {
+    ty: TypeValue,
+    fixed: ?Int.Literal = null,
+
+    pub fn same(a: []const TupleField, b: []const TupleField) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |lhs, rhs| if (!std.meta.eql(lhs, rhs)) return false;
+        return true;
+    }
+
+    pub fn layout(field: TupleField) !Layout {
+        if (field.fixed != null or field.ty.is(.void_type) or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
+        if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
+        if (field.ty == .pointer or field.ty == .single_pointer) return .{ .size = 8, .alignment = 8 };
+        return (try field.ty.scalar()).layout();
+    }
+};
+
+// Names-only projections (including generic tuples) have no type identity.
 pub const StructFields = union(enum) {
-    tuple: usize,
+    tuple: struct { count: usize, fields: ?[]const TupleField = null },
     record: []const []const u8,
 
     pub fn len(fields: StructFields) usize {
         return switch (fields) {
-            .tuple => |n| n,
+            .tuple => |t| t.count,
             .record => |r| r.len,
         };
     }

@@ -601,6 +601,103 @@ test "indexing a tuple literal evaluates even unselected fields once in source o
     , "main", 378);
 }
 
+test "typed tuple stores preserve a snapshot and evaluate initializers once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u16 = 0;
+        \\fn mark(x: u8) u8 { trace = trace * 10 + x; return x; }
+        \\export fn main() u16 {
+        \\    const T = @Tuple(&.{ u8, void, bool, u16 });
+        \\    var t: T = .{ mark(3), {}, true, mark(7) };
+        \\    const copy = t;
+        \\    t[0] = 5;
+        \\    t[2] = false;
+        \\    t[3] += 256;
+        \\    if (!copy[2] or t[2]) return 0;
+        \\    return trace + copy[0] + copy[3] + t[0] + t[3];
+        \\}
+    , "main", 315);
+}
+
+test "tuple aliases don't replay calls when copied into new storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn next() u8 { calls += 1; return calls; }
+        \\export fn main() u32 {
+        \\    const pair = struct { u8, u16 }{ next(), next() };
+        \\    var first = pair;
+        \\    var second: struct { u16, u32 } = first;
+        \\    first[1] = 5;
+        \\    second[1] += 256;
+        \\    const both = first ++ second;
+        \\    if (calls != 2 or pair[1] != 2) return 0;
+        \\    return both[3] + both[1];
+        \\}
+    , "main", 263);
+}
+
+test "named tuple initializers run in source order and destructure in field order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn next() u8 { calls += 1; return calls; }
+        \\export fn main() u16 {
+        \\    const T = struct { u8, comptime bool = true, u16, f32 };
+        \\    const x, const flag, const y, const z = T{ .@"2" = next(), .@"3" = 0.5, .@"0" = next() };
+        \\    if (!flag or z != 0.5) return 0;
+        \\    return y * 10 + x;
+        \\}
+    , "main", 12);
+}
+
+test "tuple type identity and layout follow edits to the declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn main() u16 {
+        \\    const t = T{ 9, 23 };
+        \\    if (@TypeOf(t) != T) return 0;
+        \\    if (T == struct { u8, u32 }) return @offsetOf(T, "1");
+        \\    return @sizeOf(T);
+        \\}
+    ;
+    try tests.checkSource(&s, "const T = @Tuple(&.{ u8, u32 });" ++ source, "main", 4);
+    try tests.checkSource(&s, "const T = struct { u8, u64 };" ++ source, "main", 16);
+}
+
+test "tuple coercion widens runtime fields and retains comptime defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn number() u8 { return 7; }
+        \\export fn main() i16 {
+        \\    const T = struct { i16, comptime i16 = -10 };
+        \\    const info = @typeInfo(T).@"struct";
+        \\    if (!info.field_attrs[1].@"comptime") return 0;
+        \\    if (info.field_types[0] != i16) return 0;
+        \\    const a = T{ 20 };
+        \\    const b = .{ number(), -10 };
+        \\    const c: T = b;
+        \\    return a[0] + a[1] + c[0];
+        \\}
+    , "main", 17);
+}
+
+test "tuple initialization checks even unread fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { const t = struct { u8, u8 }{";
+    const suffix = "}; return t[0]; }";
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(prefix ++ "1" ++ suffix, "main"));
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(prefix ++ "1,2,3" ++ suffix, "main"));
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ "1,256" ++ suffix, "main"));
+    try testing.expectError(error.TypeMismatch, s.compile("export fn main() u8 { const t = struct { u8, comptime u8 = 1 }{ 2, 3" ++ suffix, "main"));
+}
+
 test "tuple literal indices must be static and in range" {
     var s = Session.init(gpa);
     defer s.deinit();

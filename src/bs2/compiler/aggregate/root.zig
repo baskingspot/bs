@@ -36,6 +36,76 @@ pub const InitField = struct { name: []const u8, operand: Inst.Ref };
 pub const StructInit = struct { ty: Inst.Ref, fields: []const InitField };
 pub const ArrayInit = struct { ty: Inst.Ref, operands: []const Inst.Ref };
 
+/// `struct { T, ... }` interleaves types and defaults. `@Tuple(&.{T, ...})`
+/// has only types. Both views borrow the ZIR and preserve logical indices.
+pub const Tuple = struct {
+    refs: []const Inst.Ref,
+    stride: usize,
+
+    // A file-level alias can be replayed from its source alone only if
+    // the type list and defaults don't read other declarations.
+    pub fn validPrefix(zir: *const Zir, prefix: []const Inst.Index, scope: enum { file, local }) bool {
+        for (prefix) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+            .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result => {},
+            .int_type, .ptr_type, .int, .float, .negate => {},
+            .decl_val => if (scope == .file) return false,
+            else => return false,
+        };
+        return true;
+    }
+
+    // AstGen wraps local type lists and defaults in a comptime block. Don't
+    // skip unrelated instructions even if the final result is a literal.
+    pub fn operand(zir: *const Zir, ref: Inst.Ref) !Inst.Ref {
+        const i = ref.toIndex() orelse return ref;
+        const inst = zir.instructions.get(@backingInt(i));
+        if (inst.tag != .block_comptime) return ref;
+        const block = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
+        const body = zir.bodySlice(block.end, block.data.body_len);
+        if (!validPrefix(zir, body[0 .. body.len - 1], .local)) return error.UnsupportedExpression;
+        const end = zir.instructions.get(@backingInt(body[body.len - 1]));
+        if (end.tag != .break_inline) return error.UnsupportedExpression;
+        return end.data.@"break".operand;
+    }
+
+    pub fn read(zir: *const Zir, i: Inst.Index) !Tuple {
+        const inst = zir.instructions.get(@backingInt(i));
+        if (inst.tag != .extended) return error.UnsupportedDeclaration;
+        const ext = inst.data.extended;
+        if (ext.opcode == .tuple_decl) {
+            const header = zir.extraData(Inst.TupleDecl, ext.operand);
+            return .{ .refs = zir.refSlice(header.end, 2 * @as(usize, ext.small)), .stride = 2 };
+        }
+        if (ext.opcode != .reify_tuple) return error.UnsupportedDeclaration;
+        const list = try operand(zir, zir.extraData(Inst.UnNode, ext.operand).data.operand);
+        const arg = list.toIndex() orelse return error.UnsupportedExpression;
+        const tags = zir.instructions.items(.tag);
+        if (tags[@backingInt(arg)] == .struct_init_empty_ref_result) return .{ .refs = &.{}, .stride = 1 };
+        if (tags[@backingInt(arg)] != .array_init_ref) return error.UnsupportedExpression;
+        const array = try arrayInit(zir, arg);
+        const ty = array.ty.toIndex() orelse return error.UnsupportedExpression;
+        if (tags[@backingInt(ty)] != .validate_array_init_ref_ty) return error.UnsupportedExpression;
+        return .{ .refs = array.operands, .stride = 1 };
+    }
+
+    pub fn len(t: Tuple) usize {
+        return t.refs.len / t.stride;
+    }
+
+    pub fn field(t: Tuple, index: usize) struct { ty: Inst.Ref, default: Inst.Ref } {
+        const start = index * t.stride;
+        return .{ .ty = t.refs[start], .default = if (t.stride == 2) t.refs[start + 1] else .none };
+    }
+
+    pub fn memberIndex(count: usize, name: []const u8) !usize {
+        if (name.len > 1 and name[0] == '0') return error.MissingMember;
+        for (name) |c| if (!std.ascii.isDigit(c)) return error.MissingMember;
+        const index = std.fmt.parseUnsigned(u32, name, 10) catch return error.MissingMember;
+        if (index >= count) return error.IndexOutOfBounds;
+        return index;
+    }
+};
+
 /// AstGen closes each result location with a validation listing its
 /// component pointers in source order. Each pointer owns one store or
 /// nested validation. Consume these before publishing the local.
@@ -221,4 +291,32 @@ test "untyped initializers and unsupported shapes" {
     try testing.expectEqual(Inst.Ref.zero, zir.instructions.get(@backingInt(body[body.len - 1])).data.@"break".operand);
     try testing.expect(fs[1].default_body == null);
     try testing.expectError(error.UnsupportedDeclaration, fields(&zir, value(&zir, decls[2]), &buf));
+}
+
+test "tuple declarations and reified type lists preserve void slots and defaults" {
+    var zir = try lower(
+        \\const A = struct { u8, void, comptime u32 = 1 };
+        \\const B = @Tuple(&.{ u8, void, u32 });
+        \\const C = @Tuple(&.{});
+    );
+    defer zir.deinit(testing.allocator);
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    for (decls[0..2], 0..) |decl, index| {
+        const tuple = try Tuple.read(&zir, value(&zir, decl));
+        try testing.expectEqual(3, tuple.len());
+        for ([_]Inst.Ref{ .u8_type, .void_type, .u32_type }, 0..) |ty, i| {
+            try testing.expectEqual(ty, tuple.field(i).ty);
+            try testing.expectEqual(if (index == 0 and i == 2) Inst.Ref.one else Inst.Ref.none, tuple.field(i).default);
+        }
+    }
+    try testing.expectEqual(0, (try Tuple.read(&zir, value(&zir, decls[2]))).len());
+}
+
+test "tuple field names are canonical decimal indices" {
+    try testing.expectEqual(0, try Tuple.memberIndex(1, "0"));
+    try testing.expectEqual(12, try Tuple.memberIndex(13, "12"));
+    try testing.expectError(error.IndexOutOfBounds, Tuple.memberIndex(12, "12"));
+    for ([_][]const u8{ "", "00", "01", "+1", "1_2", "len" }) |name| {
+        try testing.expectError(error.MissingMember, Tuple.memberIndex(13, name));
+    }
 }
