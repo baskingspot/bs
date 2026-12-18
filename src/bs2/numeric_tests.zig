@@ -541,7 +541,8 @@ test "padded integers cannot inherit overflow flags or external ABI from their c
     try tests.checkSource(&s, "fn f(x: u24) u24 { return x -% 1; }" ++ call, "start", 0);
     try tests.checkSource(&s, "fn f(x: u24) u24 { return x *| 2; }" ++ call, "start", 2);
     try tests.checkSource(&s, "fn f(x: u24) u24 { return @addWithOverflow(x, 0xffffff)[0]; }" ++ call, "start", 0);
-    try testing.expectError(error.UnsupportedExpression, s.begin("fn f(x: u24) u24 { return @intFromFloat(@as(f32, @floatFromInt(x))); }" ++ call, "start"));
+    try tests.checkSource(&s, "fn f(x: u24) u24 { return @intFromFloat(@as(f32, @floatFromInt(x))); }" ++ call, "start", 1);
+    try tests.checkSource(&s, "fn f(x: f32) u24 { return @intFromFloat(x); } export fn start() u32 { return f(0x1p24); }", "start", error.OutOfRange);
     inline for (.{ "u1", "u23", "u25", "u47", "u63" }) |ty| {
         try testing.expectError(error.UnsupportedExpression, s.begin("fn f(x: " ++ ty ++ ") u64 { return @byteSwap(x); } export fn start() u64 { return f(1); }", "start"));
     }

@@ -1886,7 +1886,7 @@ pub const TypeValue = union(enum) {
     // Interpreter words preserve the union tag and identity, including
     // distinct C types with identical storage. Never encode file-local refs.
     pub fn identity(ty: TypeValue) !u64 {
-        if (!ty.is(.comptime_int_type) and !ty.is(.type_type) and !ty.is(.void_type) and !ty.extendedFloat()) _ = try ty.scalar();
+        if (!ty.is(.comptime_int_type) and !ty.is(.comptime_float_type) and !ty.is(.type_type) and !ty.is(.void_type) and !ty.extendedFloat()) _ = try ty.scalar();
         return switch (ty) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
@@ -2091,6 +2091,7 @@ pub const Argument = union(enum) {
     null_enum,
     tuple: []const Field,
     literal: Int.Literal,
+    float_literal: u128,
     inferred: Scalar,
     inferred_record: RecordType,
     inferred_array: ArrayInfo,
@@ -2860,7 +2861,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
         },
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.valueScalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -2950,6 +2951,9 @@ pub const Signature = struct {
     floats: ir.FloatAbi,
     // Source positions, before erasure and multi-word expansion. scalars holds the lane.
     vectors: std.bit_set.Static(max_parameters),
+    // A dependent value outside the scalar and SIMD ABIs travels by immutable
+    // address. Retain the source type argument, not an index into the IR.
+    indirect: [max_parameters]?u8,
     count: u8,
     result: Result,
     instance: []const Argument,
@@ -2972,6 +2976,7 @@ pub const Signature = struct {
             .writable_children = .empty,
             .floats = .empty,
             .vectors = .empty,
+            .indirect = @splat(null),
             .count = @intCast(count),
             .result = result_type,
             .instance = instance,
@@ -3145,10 +3150,14 @@ pub const Signature = struct {
         };
     }
 
-    pub fn extendedType(sig: *const Signature, p: *const Program, spec: generic.Type) ?Inst.Ref {
-        if (spec == .type_of and sig.instance[spec.type_of] == .extended_float) return sig.instance[spec.type_of].extended_float.ref();
+    pub fn constantFloatType(sig: *const Signature, p: *const Program, spec: generic.Type) ?Inst.Ref {
+        if (spec == .type_of) return switch (sig.instance[spec.type_of]) {
+            .extended_float => |v| v.ref(),
+            .float_literal => .comptime_float_type,
+            else => null,
+        };
         const ty = sig.boundType(p, spec) orelse return null;
-        return if (ty.extendedFloat()) ty.ref else null;
+        return if (ty.extendedFloat() or ty.is(.comptime_float_type)) ty.ref else null;
     }
 
     pub fn wideInt(sig: *const Signature, p: *const Program, param: generic.Parameter) ?Int {
@@ -3161,9 +3170,10 @@ pub const Signature = struct {
     // replaying their saved type choices against a new declaration.
     pub fn specialize(sig: *Signature, p: *const Program, decl: Decl, param: generic.Parameter, index: usize, resolver: anytype) !void {
         const arg = sig.instance[index];
-        if (arg == .extended_float) {
-            if (!param.is_comptime) return error.UnsupportedSignature;
-            if (param.ty != .any_type and sig.extendedType(p, param.ty) != arg.extended_float.ref()) return error.UnsupportedSignature;
+        if (arg == .extended_float or arg == .float_literal) {
+            if (arg == .extended_float and !param.is_comptime) return error.UnsupportedSignature;
+            const ty: Inst.Ref = if (arg == .extended_float) arg.extended_float.ref() else .comptime_float_type;
+            if (param.ty != .any_type and sig.constantFloatType(p, param.ty) != ty) return error.UnsupportedSignature;
             return;
         }
         if (arg == .vector_arg) {
@@ -3222,7 +3232,7 @@ pub const Signature = struct {
             if (!param.isStringArgument() and !(param.is_comptime and param.ty == .any_type)) return error.UnsupportedSignature;
             return;
         }
-        // A comptime_int has no scalar storage. Replay must infer again
+        // A comptime number has no scalar storage. Replay must infer again
         // if the declaration now supplies a concrete parameter type.
         if (arg.isLiteral()) {
             if (param.ty != .any_type and !sig.comptimeInt(param.ty)) return error.UnsupportedSignature;
@@ -3321,6 +3331,14 @@ pub const Signature = struct {
         } else if (param.ty == .any_type) arg.inferred else blk: {
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
+                if (ty == .type_arg and switch (ty.type_arg) {
+                    .layout_int => |int| int.bits() > 128,
+                    .vector => |v| v.len != 0 and (v.lane == .layout_int or v.lane.child().is(.bool_type)),
+                    else => false,
+                }) {
+                    sig.indirect[index] = @intCast(param.ty.parameter);
+                    break :blk .{ .integer = .usize };
+                }
                 if (ty == .type_arg and ty.type_arg == .vector) break :blk try sig.vectorLane(index, ty.type_arg.vector);
                 if (ty == .type_arg and ty.type_arg == .pointer) {
                     const slice = try Element.Slice.fromInfo(ty.type_arg.pointer);
@@ -3488,7 +3506,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }
 
@@ -3514,7 +3532,7 @@ pub const Signature = struct {
     }
 
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
-        if (sig.passing[index] != .value or sig.error_params.isSet(index) or sig.vectors.isSet(index)) return error.UnsupportedSignature;
+        if (sig.passing[index] != .value or sig.error_params.isSet(index) or sig.vectors.isSet(index) or sig.indirect[index] != null) return error.UnsupportedSignature;
         return sig.scalars[index];
     }
 
@@ -3590,6 +3608,7 @@ pub const Signature = struct {
         if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
         if (!a.vectors.eql(b.vectors)) return false;
+        if (!std.mem.eql(?u8, &a.indirect, &b.indirect)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
@@ -4468,10 +4487,11 @@ pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {
     return p.data(i).int;
 }
 
-fn scalarDeclType(p: *const Program, decl: Decl) !?Scalar {
+fn scalarDeclType(p: *const Program, decl: Decl) !?TypeValue {
     const body = decl.type_body orelse return null;
     if (body.len != 1) return error.UnsupportedExpression;
-    const ty = try p.typeValue(try p.result(body)).scalar();
+    const ty = p.typeValue(try p.result(body));
+    if (!ty.is(.comptime_int_type) and !ty.is(.comptime_float_type)) _ = try ty.scalar();
     return ty;
 }
 
@@ -4486,18 +4506,21 @@ pub fn floatOperandType(p: *const Program, ref: Inst.Ref) Inst.Ref {
     return ty;
 }
 
-pub fn scalarCastType(p: *const Program, ref: Inst.Ref) !Scalar {
+pub fn castTargetType(p: *const Program, ref: Inst.Ref) !TypeValue {
     // A cast can take its result type from the enclosing declaration.
     const ty = p.floatOperandType(ref);
     if (ty.toIndex()) |i| if (p.tag(i) == .declaration)
         return try p.scalarDeclType(p.zir.getDeclaration(i)) orelse error.UnsupportedExpression;
-    return p.typeValue(ty).scalar();
+    return p.typeValue(ty);
 }
 
-pub fn scalarInit(p: *const Program, decl: Decl, site: ?*expression_site.Scalar) !struct { ty: ?Scalar, comptime_integer: bool, operand: Inst.Ref } {
+pub fn scalarCastType(p: *const Program, ref: Inst.Ref) !Scalar {
+    return (try p.castTargetType(ref)).scalar();
+}
+
+pub fn scalarInit(p: *const Program, decl: Decl, site: ?*expression_site.Scalar) !struct { ty: ?TypeValue, operand: Inst.Ref } {
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
-    const comptime_integer = if (decl.type_body) |body| body.len == 1 and try p.result(body) == .comptime_int_type else false;
-    const ty = if (comptime_integer) null else p.scalarDeclType(decl) catch |err| {
+    const ty = p.scalarDeclType(decl) catch |err| {
         if (site) |part| part.* = .annotation;
         return err;
     };
@@ -4505,7 +4528,7 @@ pub fn scalarInit(p: *const Program, decl: Decl, site: ?*expression_site.Scalar)
     errdefer if (site) |part| {
         part.* = .initializer;
     };
-    return .{ .ty = ty, .comptime_integer = comptime_integer, .operand = try p.scalarBody(body) };
+    return .{ .ty = ty, .operand = try p.scalarBody(body) };
 }
 
 pub fn scalarBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
@@ -4550,7 +4573,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             else => return error.UnsupportedExpression,
         },
         .reify_int => {},
-        .float, .float128, .bitcast, .int_cast, .float_cast, .float_from_int, .abs => {},
+        .float, .float128, .bitcast, .int_cast, .float_cast, .float_from_int, .int_from_float, .abs => {},
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bit_not, .shl, .shr, .typeof_log2_int_type, .as_shift_operand => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},

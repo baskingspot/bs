@@ -69,6 +69,43 @@ pub const Number = union(enum) {
         };
     }
 
+    pub fn fits(n: Number, ty: Int) bool {
+        return switch (n) {
+            .small => |x| ty.fits(x),
+            .spill => |x| x.fits(ty),
+        };
+    }
+
+    pub fn canCoerceFloat(ty: Int, comptime F: type) bool {
+        // The extra negative value in a signed range is a power of two.
+        return ty.bits() <= std.math.floatMantissaBits(F) + 1 + @as(u16, @intFromBool(ty.signedness() == .signed));
+    }
+
+    pub fn toFloat(n: Number, comptime F: type, explicit: bool) !F {
+        // Round the entire magnitude to the destination precision, once.
+        var buf: Buffer = undefined;
+        const result, const exactness = n.view(&buf).toFloat(F, .nearest_even);
+        if (!explicit and (exactness != .exact or !std.math.isFinite(result))) return error.TypeMismatch;
+        return result;
+    }
+
+    pub fn fromFloat(arena: Allocator, x: f128, explicit: bool) !Number {
+        if (!std.math.isFinite(x)) return error.OutOfRange;
+        var buf: Buffer = undefined;
+        const len = big.calcLimbLen(x);
+        var result = big.Mutable.init(if (len <= buf.len) &buf else try arena.alloc(Limb, len), 0);
+        if (result.setFloat(x, .trunc) == .inexact and !explicit) return error.TypeMismatch;
+        const v = result.toConst();
+        if (v.fits(Small)) return .{ .small = try v.toInt(Small) };
+        const spill: Spill = .{ .value = v };
+        return .{ .spill = if (len <= buf.len) try spill.clone(arena) else spill };
+    }
+
+    pub fn writeTwosComplement(n: Number, bytes: []u8) void {
+        var buf: Buffer = undefined;
+        n.view(&buf).writeTwosComplement(bytes, .little);
+    }
+
     pub fn order(a: Number, b: Number) std.math.Order {
         if (a == .small and b == .small) return std.math.order(a.small, b.small);
         var left: Buffer = undefined;
@@ -139,6 +176,26 @@ pub const Number = union(enum) {
         return .{ .spill = .{ .value = result.toConst() } };
     }
 };
+
+test "float conversion keeps guard and sticky bits across limbs and checks the rounded range" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one: Number = .{ .small = 1 };
+    const base = try one.shiftLeft(a, 190);
+    const midpoint = try base.arithmetic(a, .add, try one.shiftLeft(a, 137));
+    try testing.expectEqual(0x1p190, try midpoint.toFloat(f64, true));
+    try testing.expectEqual(0x1.0000000000001p190, try (try midpoint.arithmetic(a, .add, one)).toFloat(f64, true));
+    try testing.expectError(error.TypeMismatch, midpoint.toFloat(f64, false));
+    try testing.expectError(error.TypeMismatch, base.toFloat(f32, false));
+    try testing.expectEqual(-0x1p190, try (try base.negate(a)).toFloat(f128, false));
+    const signed = try Int.init(.signed, 191);
+    try testing.expect(!(try Number.fromFloat(a, 0x1p190, true)).fits(signed));
+    try testing.expect((try Number.fromFloat(a, -0x1p190, true)).fits(signed));
+    try testing.expectEqual(-128, (try Number.fromFloat(a, -128.75, true)).small);
+    try testing.expectError(error.TypeMismatch, Number.fromFloat(a, -128.75, false));
+    try testing.expectError(error.OutOfRange, Number.fromFloat(a, std.math.inf(f128), true));
+}
 
 test "arithmetic crosses the inline limit in both directions and enforces the magnitude budget" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

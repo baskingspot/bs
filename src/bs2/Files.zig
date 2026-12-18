@@ -203,6 +203,7 @@ pub const Decl = struct {
             .type_arg => |ty| try writeType(&name.writer, ty),
             .record_type => |ty| try name.writer.print("C{d}:{s}", .{ ty.symbol.len, ty.symbol }),
             .literal => |n| try name.writer.print("l{d}", .{n}),
+            .float_literal => |bits| try name.writer.print("F{x:0>32}", .{bits}),
             .extended_float => |v| try name.writer.print("vr{d}:{d}", .{ try (Program.Lane{ .ref = v.ref() }).bits(), v.bits() }),
             .wide_int => |v| try name.writer.print("w{d}:{d}", .{ @backingInt(v.ty), v.number }),
             .vector_arg => |v| {

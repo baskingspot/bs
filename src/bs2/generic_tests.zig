@@ -3512,6 +3512,38 @@ test "comptime values follow constant edits and parameter type changes" {
     });
 }
 
+test "dependent runtime operands retain high words and lanes after comptime erasure" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Padding = @Vector(16, u8);
+        \\noinline fn same(_: Padding, comptime T: type, comptime x: T, y: T, z: T) bool {
+        \\    return x == y and y != z;
+        \\}
+        \\noinline fn forward(comptime T: type, comptime a: T, comptime b: T) bool {
+        \\    return same(undefined, T, a, a, b);
+        \\}
+        \\noinline fn distinct(comptime T: type, x: T) bool { return x[1] != x[0]; }
+        \\noinline fn vector(comptime T: type, comptime a: T) bool { return distinct(T, a); }
+        \\noinline fn signed(comptime T: type, x: T) bool { return x[1] == -1 and x[0] != -1; }
+        \\fn signedLanes(comptime T: type, comptime a: T) bool { return signed(T, a); }
+        \\export fn start() u8 {
+        \\    if (!forward(i257, -1, -(1 << 256) + 1)) return 1;
+        \\    if (!forward(u129, 1 << 128, 0)) return 2;
+        \\    if (!vector(@Vector(2, u257), .{ 0, 1 << 256 })) return 3;
+        \\    if (!vector(@Vector(3, bool), .{ false, true, false })) return 4;
+        \\    if (!vector(@Vector(4, u32), .{ 1, 2, 3, 4 })) return 5;
+        \\    if (!signedLanes(@Vector(2, i129), .{ (1 << 128) - 1, -1 })) return 6;
+        \\    if (!signedLanes(@Vector(2, i65), .{ (1 << 64) - 1, -1 })) return 7;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.ArgumentOutOfRange, s.compile(
+        \\fn take(comptime T: type, _: T) u8 { return 0; }
+        \\export fn start() u8 { return take(u129, 1 << 129); }
+    , "start"));
+}
+
 test "noinline dependent vectors specialize by type and lane values across edits" {
     const prefix =
         \\noinline fn rank(comptime T: type, comptime a: T, comptime b: T) u8 {

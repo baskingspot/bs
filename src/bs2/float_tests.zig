@@ -835,10 +835,53 @@ test "intFromFloat truncates before checking the integer range in replay and nat
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "comptime f(0xbf800000); }", "answer"));
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "comptime f(0x7fc00000); }", "answer"));
     try testing.expectError(error.OutOfRange, s.begin("export fn answer() u64 { return @intFromFloat(0x1p64); }", "answer"));
-    try testing.expectError(error.TypeMismatch, s.begin("export fn answer() u8 { return @intFromFloat(1); }", "answer"));
+    try tests.checkSource(&s, "export fn answer() u8 { return @intFromFloat(1); }", "answer", 1);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn answer() u8 { return @intFromFloat(@as(u8, 1)); }", "answer"));
     const trap = try s.compile(prefix ++ "f(0x43800000); }", "answer");
     defer testing.allocator.free(trap);
     if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+}
+
+test "known numbers cross the integer carrier limit without changing precision or type" {
+    try checkFloatProgram(
+        \\const root: comptime_float = @floatFromInt(42);
+        \\const result: comptime_int = @intFromFloat(root);
+        \\fn round(comptime F: type, x: F) i10 { return @round(x); }
+        \\fn exact(x: i12) f16 { return x; }
+        \\fn differs(comptime x: comptime_float) bool { return x != 1; }
+        \\fn asFloat(comptime x: i200) comptime_float { return @floatFromInt(x); }
+        \\export fn main() u8 {
+        \\    const min: i200 = @intFromFloat(-0x1p199);
+        \\    if (min != -1 << 199 or @as(f128, @floatFromInt(min)) != -0x1p199) return 1;
+        \\    const high: u200 = (1 << 190) + (1 << 77);
+        \\    if (@as(f128, @floatFromInt(high)) != 0x1p190) return 2;
+        \\    if (@as(f128, @floatFromInt((1 << 190) + (3 << 77))) != 0x1.0000000000000000000000000002p190) return 3;
+        \\    const x = @as(comptime_int, @intFromFloat(0x1p200));
+        \\    const y: comptime_float = x;
+        \\    if (@TypeOf(y) != comptime_float or y != 0x1p200) return 4;
+        \\    if (round(comptime_float, -1.5) != -2 or round(comptime_float, 2.5) != 3) return 5;
+        \\    if (exact(-2048) != -2048.0 or @as(i10, @intFromFloat(-512.9)) != -512) return 6;
+        \\    const above = (1 << 190) + (1 << 137) + 1;
+        \\    if (@as(f64, @floatFromInt(above)) != 0x1p190) return 7;
+        \\    if (@as(f64, @floatCast(above)) != 0x1.0000000000001p190) return 8;
+        \\    const above80 = (1 << 190) + (1 << 126) + 1;
+        \\    if (@as(f80, @floatFromInt(above80)) != 0x1p190) return 9;
+        \\    if (@as(f80, @floatCast(above80)) != 0x1.0000000000000002p190) return 10;
+        \\    if (differs(@floatFromInt(1)) or !differs(0x1.0000000000000000000000000001p0)) return 11;
+        \\    if (asFloat(min) != -0x1p199) return 12;
+        \\    return result;
+        \\}
+    );
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn answer() u8 { const x = ";
+    const suffix = "; return @intFromBool(x == 0); }";
+    inline for (.{ "@as(i200, @intFromFloat(0x1p199))", "@as(u200, @intFromFloat(-1.0))", "@as(u0, @intFromFloat(1.0))", "@as(i10, @intFromFloat(-513.0))" }) |expr| {
+        try testing.expectError(error.OutOfRange, s.begin(prefix ++ expr ++ suffix, "answer"));
+    }
+    inline for (.{ "@as(f128, (1 << 190) + 1)", "@as(comptime_float, (1 << 190) + 1)", "@as(i8, 12.25)" }) |expr| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ expr ++ suffix, "answer"));
+    }
 }
 
 test "floatFromInt rounds once on both sides of unsigned midpoints in replay and native code" {
@@ -1047,7 +1090,8 @@ test "unsupported float signatures and implicit reinterpretation stay rejected" 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@floatFromInt(1.0)" ++ suffix, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@floatFromInt(true)" ++ suffix, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@floatCast(@as(u32, 1))" ++ suffix, "start"));
-    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@as(u32, 1)" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "@as(u32, 1)" ++ suffix, "start", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@as(u32, 16777217)" ++ suffix, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "16777217" ++ suffix, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "-16777217" ++ suffix, "start"));
     try testing.expectError(error.DivisionByZero, s.begin(prefix ++ "0.0 / 0.0" ++ suffix, "start"));
