@@ -4852,6 +4852,7 @@ const NominalType = struct {
     file: *const Files.File,
     index: Inst.Index,
     pointer_mutable: ?bool = null,
+    alignment: ?std.mem.Alignment = null,
 
     fn isOpaque(t: NominalType) bool {
         return t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .opaque_decl;
@@ -5692,6 +5693,7 @@ const LayoutQuery = struct {
                     if (local.union_type.overlay) |record| return q.integerShape(record.carrier.bits());
                     return .{ .layout = (try q.reifiedStorage(local.union_type, depth, shapes)).layout, .bits = null };
                 }
+                if (local == .nominal_type and local.nominal_type.pointer_mutable != null) return pointerShape(false, false);
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
                 if (recordIdentity(local)) |record| {
                     // Local offsets and factories belong to the caller. Neither
@@ -11408,7 +11410,20 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         if (ptr.size != .one or ptr.flags.is_allowzero or (ptr.flags.is_volatile and ptr.flags.has_align))
             return pointerTypeValue(try s.pointerReflection(ptr));
         if (try s.nominalLocal(ref)) |ty| return ty;
-        if (try types.singlePointer(ref, depth)) |one| return pointerTypeValue(try types.singleReflection(one, depth));
+        if (try types.singlePointer(ref, depth)) |one| {
+            if (one.alignment != null) if (try s.nominalLocal(try p.typeOperand(one.child))) |child| {
+                var ty = child.nominal_type;
+                const program = &ty.file.program;
+                if (ty.pointer_mutable == null and program.data(ty.index).extended.opcode == .struct_decl and
+                    program.zir.getStructDecl(ty.index).layout != .@"packed")
+                {
+                    ty.pointer_mutable = one.writable;
+                    ty.alignment = one.alignment;
+                    return .{ .nominal_type = ty };
+                }
+            };
+            return pointerTypeValue(try types.singleReflection(one, depth));
+        }
     };
     if (try types.pointerOrOptionalType(ref, depth)) |ty| return .{ .type_value = ty };
     if (try s.pointerType(ref)) |info| return .{ .type_value = .{ .pointer = info } };
@@ -27506,6 +27521,15 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     var singletons: usize = 0;
     var type_peer = false;
     for (args, 0..) |arg, index| {
+        // A record allocation denotes its address here. A value query uses a load.
+        if (args.len == 1) if (arg.toIndex()) |alloc| if (isAddress(p, alloc)) {
+            const value_at = s.locals.get(arg) orelse if (s.outer) |outer| outer.locals.get(arg) else null;
+            if (value_at) |value| if (value == .record and value.record.borrow == .none) {
+                var record = value.record;
+                record.borrow = if (record.writable(arg)) .writable else .read_only;
+                if (try s.localShape(.{ .record = record })) |ty| return ty;
+            };
+        };
         // Only inspect a bare outer argument's shape. Its runtime operands
         // belong to another frame and cannot enter comptime evaluation.
         if (args.len == 1) if (s.outer) |outer| if (outer.locals.get(arg)) |value| {
@@ -27864,8 +27888,8 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (local != .record) return null;
     const record = local.record.ty;
     if (local.record.borrow != .none) {
-        if (record.factory != null or local.record.field_alignment != null) return null;
-        return .{ .nominal_type = .{ .file = s.files.by_path.get(record.file).?, .index = record.inst, .pointer_mutable = local.record.borrow == .writable } };
+        if (record.factory != null) return null;
+        return .{ .nominal_type = .{ .file = s.files.by_path.get(record.file).?, .index = record.inst, .pointer_mutable = local.record.borrow == .writable, .alignment = local.record.field_alignment } };
     }
     if (record.fileOwned() and record.name.len != 0) {
         const file = s.files.by_path.get(record.file).?;
@@ -32649,7 +32673,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
         if (ty.pointer_mutable) |mutable| return .{ .pointer_info = .{
             .child = .{ .ref = ty.index.toRef() },
             .size = .one,
-            .attrs = .{ .is_const = !mutable, .is_volatile = false, .allow_zero = false },
+            .attrs = .{ .is_const = !mutable, .is_volatile = false, .allow_zero = false, .alignment = ty.alignment },
         } };
     }
     if (binding == .info_type) return .{ .union_type = try s.infoUnion() };

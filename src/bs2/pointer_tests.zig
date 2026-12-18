@@ -3330,6 +3330,24 @@ test "aggregate alignment changes placement but only extern offsets strengthen f
     try tests.checkSource(&s,
         \\export fn probe() u32 {
         \\    const R = extern struct { x: u32, y: u16 };
+        \\    const A = struct { x: u32 };
+        \\    const B = extern struct { a: u8 align(1), b: u16 align(1) };
+        \\    var r: R align(64) = .{ .x = 11, .y = 13 };
+        \\    var a: A align(1) = .{ .x = 17 };
+        \\    var b: B = .{ .a = 2, .b = 1 };
+        \\    if (@TypeOf(&a) != *align(1) A or @TypeOf(&r) != *align(64) R) return 1;
+        \\    if (@TypeOf(&r) == *R or @TypeOf(&r) == *align(64) const R) return 2;
+        \\    if (@typeInfo(@TypeOf(&r)).pointer.attrs.@"align".? != 64) return 3;
+        \\    if (@TypeOf(&a.x) != *align(1) u32 or @TypeOf(&r.y) != *align(4) u16) return 4;
+        \\    if (@TypeOf(&b.b) != *align(1) u16 or @offsetOf(B, "b") != 1 or @sizeOf(B) != 3) return 5;
+        \\    if (@intFromPtr(&r) % 64 != 0 or @intFromPtr(&r.y) % 64 != 4) return 6;
+        \\    if (@sizeOf(@TypeOf(&a)) != 8 or @alignOf(@TypeOf(&r)) != 8) return 7;
+        \\    return r.x + r.y + a.x + b.b;
+        \\}
+    , "probe", 42);
+    try tests.checkSource(&s,
+        \\export fn probe() u32 {
+        \\    const R = extern struct { x: u32, y: u16 };
         \\    var r: R align(64) = .{ .x = 11, .y = 13 };
         \\    var copy align(1) = r;
         \\    var a: struct { x: u32 } align(64) = .{ .x = 17 };
