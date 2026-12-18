@@ -1821,14 +1821,15 @@ test "loop rotates one to fifteen qwords alongside a byte countdown" {
             try testing.expectError(error.InvalidRef, f.validate());
             continue;
         }
+        const replay = try f.prepareReplay();
         var scratch: [values.len]u64 = undefined;
         for (0..2 * size + 1) |n| {
             const inputs = [_]u64{@intCast(n)};
-            const result = try f.execute(&inputs, &.{}, &scratch, 3 + 2 * n);
+            const result = try replay.execute(&inputs, &.{}, &scratch, 3 + 2 * n);
             try testing.expectEqual(base + n % size, result);
             for (scratch[19..next], 0..) |word, i| try testing.expectEqual(base + (i + n) % size, word);
         }
-        try testing.expectError(error.BudgetExceeded, f.execute(&.{1}, &.{}, &scratch, 3));
+        try testing.expectError(error.BudgetExceeded, replay.execute(&.{1}, &.{}, &scratch, 3));
         try testing.expectEqual(1, scratch[18]);
         try testing.expectEqual(base, scratch[19]);
     }
@@ -2502,10 +2503,11 @@ test "binary operations match native results and traps before zero extension" {
             };
             const ret = if (T == u64) 2 else 3;
             const f: Function = .{ .values = values[0 .. ret + 1], .arguments = &.{}, .blocks = &.{returns(ret + 1, ret)}, .result = .qword };
+            const replay = try f.prepareReplay();
             var scratch: [4]u64 = undefined;
             for (inputs) |lhs| {
                 for (inputs) |rhs| {
-                    const actual = f.execute(&.{lhs}, &.{.{ .arguments = &.{}, .result = rhs }}, &scratch, f.blocks.len);
+                    const actual = replay.execute(&.{lhs}, &.{.{ .arguments = &.{}, .result = rhs }}, &scratch, f.blocks.len);
                     if ((op == .div or op == .div_ceil or op == .mod) and rhs == 0) {
                         try testing.expectError(error.DivisionByZero, actual);
                         continue;
