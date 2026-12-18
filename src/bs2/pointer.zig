@@ -157,8 +157,8 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 try result.put(arena, data[i].un_tok.operand, {});
                 continue;
             },
-            // @call passes addresses in a tuple, without argument breaks.
-            .array_init_anon => blk: {
+            // Array and tuple initializers use addresses directly, without argument breaks.
+            .array_init, .array_init_ref, .array_init_anon => blk: {
                 const header = zir.extraData(Inst.MultiOp, data[i].pl_node.payload_index);
                 break :blk zir.refSlice(header.end, header.data.operands_len);
             },

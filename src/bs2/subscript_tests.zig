@@ -10,6 +10,70 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer array peers weaken access without copying pointees or sharing slots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var x: u8 = 4;
+        \\    var y: u8 = 9;
+        \\    const a = [_]*u8{ &x, &y };
+        \\    const b = [_]*const u8{ &y, &x };
+        \\    if (@TypeOf(a, b) != [2]*const u8 or @TypeOf(b, a) != [2]*const u8) return 1;
+        \\    if (@TypeOf(a[0], b[0]) != *const u8 or @sizeOf(@TypeOf(a)) != 16) return 2;
+        \\    var c: @TypeOf(b, a) = a;
+        \\    c[0] = c[1];
+        \\    a[1].* += 3;
+        \\    return a[0].* + c[0].* + b[0].*;
+        \\}
+    , "main", 28);
+    const prefix = "export fn main() u8 { var x: u8 = 3; const a = [1]*const u8{&x}; ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "a[0].* = 9; return x; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const b: [1]*u8 = a; return b[0].*; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var y: u16 = 5; const b = [1]*u16{&y}; return @sizeOf(@TypeOf(a,b)); }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak() *u8 { var x: u8 = 3; const a = [_]*u8{&x}; return a[0]; }
+        \\export fn main() u8 { return leak().*; }
+    , "main"));
+}
+
+test "indexed pointer branches keep the selected address and the weaker permission" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(flag: bool) u8 {
+        \\    var x: u8 = 5;
+        \\    var y: u8 = 8;
+        \\    const a = [_]*u8{&x};
+        \\    const b = [_]*const u8{&y};
+        \\    const p = if (flag) a[0] else b[0];
+        \\    if (@TypeOf(p) != *const u8) return 0;
+        \\    return p.*;
+        \\}
+        \\export fn main() u8 { return choose(true) * 10 + choose(false); }
+    , "main", 58);
+}
+
+test "a global can retain a literal pointer table but not a stack table" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const global = "var table: [*]const [*]const u8 = undefined; ";
+    const source = global ++
+        \\fn set() void { const a = [_][*]const u8{ "ab", "xyz" }; table = &a; }
+        \\export fn main() u8 { set(); return table[1][2] - table[0][0] + table[1][3]; }
+    ;
+    try tests.checkSource(&s, source, "main", 25);
+    try tests.checkSource(&s, source, "main", 25);
+    try testing.expectError(error.UnsupportedBody, s.begin(global ++
+        \\export fn main() u8 {
+        \\    var a: [1][*]const u8 = undefined;
+        \\    a[0] = "local";
+        \\    table = &a;
+        \\    return 0;
+        \\}
+    , "main"));
+}
+
 fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !void {
     const image = try s.compile(source, "main");
     defer gpa.free(image);

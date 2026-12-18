@@ -504,6 +504,15 @@ const Snapshot = struct {
                             function.* = .{ .offset = slot.offset, .decl = sema.queries.items[slot.query].decl };
                         }
                         try queue.table(s, symbol, .{ .bytes = literal.bytes, .alignment = literal.alignment, .functions = functions });
+                        if (literal.first_string) |first| {
+                            const data = s.data.getPtr(symbol).?;
+                            const pointers = try a.alloc(@import("atom").Pointer, index - first);
+                            for (pointers, relocations[first..index], 0..) |*ptr, str, pos| {
+                                ptr.* = .{ .offset = pos * 8, .target = str.target, .target_offset = 0, .encoding = .abs64 };
+                            }
+                            data.pointers = pointers;
+                            try data.validate();
+                        }
                         bindings[index].kind.literal_aggregate.bytes = s.data.get(symbol).?.bytes;
                         bindings[index].kind.literal_aggregate.slots = try a.dupe(Sema.Dependency.TableSlot, literal.slots);
                     },

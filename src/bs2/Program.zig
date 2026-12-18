@@ -1154,8 +1154,33 @@ pub const Element = union(enum) {
     // anyopaque has no container identity.
     incomplete: ?*const Inst.Data,
     slice: Slice,
+    address: Address,
+    address_table: Address,
     callback: *const Signature,
     type_value,
+
+    pub const Address = struct {
+        child: Int,
+        passing: pointer.Passing,
+
+        pub fn decode(ptr: pointer.Type) !Address {
+            if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return error.UnsupportedSignature;
+            return .{ .child = try intType(ptr.elem), .passing = ptr.passing };
+        }
+
+        pub fn peer(a: Address, b: Address) !Address {
+            if (a.child != b.child) return error.TypeMismatch;
+            const x = a.passing;
+            const y = b.passing;
+            if (x.isSingle() != y.isSingle() or x.isC() != y.isC()) return error.TypeMismatch;
+            return .{ .child = a.child, .passing = if (x.isSingle())
+                .forSingle(x.writableSingle() and y.writableSingle(), x.isVolatile() or y.isVolatile())
+            else if (x.isC())
+                if (x == y) x else .c
+            else
+                .forMany(!x.isMutableMany() or !y.isMutableMany(), x.terminated() and y.terminated()) };
+        }
+    };
 
     pub const Slice = struct {
         elem: Int,
@@ -1182,7 +1207,7 @@ pub const Element = union(enum) {
         if (e == .row) return e.row.layout();
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
-        if (e == .type_value or e == .callback) return .{ .size = 8, .alignment = 8 };
+        if (e == .type_value or e == .callback or e == .address or e == .address_table) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
 };
@@ -1364,6 +1389,13 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     const ty = if (decl.type_body) |annotation| blk: {
         const declared = try p.result(annotation);
         if (annotation.len == 1) return p.integerGlobal(decl, body[0 .. body.len - 1], declared, operand);
+        if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
+            if (try pointer.decode(&p.zir, declared)) |outer| {
+                if (outer.passing == .many) if (try pointer.decode(&p.zir, outer.elem)) |inner| {
+                    return .{ .ty = .{ .address_table = try .decode(inner) }, .operand = operand, .owner = owner, .alignment = null, .read_only = false };
+                };
+            }
+        }
         if (annotation.len != 2 or annotation[0].toRef() != declared) return error.UnsupportedDeclaration;
         break :blk declared;
     } else blk: {
@@ -2041,11 +2073,14 @@ pub const TypeValue = union(enum) {
         alignment: ?std.mem.Alignment,
     },
     array: ArrayType,
+    address_array: AddressArray,
     array_pointer: ArrayInfo,
+
+    pub const AddressArray = struct { len: u32, elem: Element.Address };
 
     pub fn vectorLane(ty: TypeValue) !Lane {
         const lane: Lane = switch (ty) {
-            .pointer, .single_pointer, .array, .array_pointer, .vector, .optional_comptime_int, .optional => return error.UnsupportedSignature,
+            .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -2072,7 +2107,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
             .optional => error.UnsupportedSignature,
-            .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .array_pointer, .vector => unreachable,
+            .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector => unreachable,
         };
     }
 
@@ -2091,7 +2126,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| Scalar.fromElementRef(ref),
             .small => |int| .{ .integer = int },
             .optional => |payload| .{ .optional = payload },
-            .pointer, .single_pointer, .array, .array_pointer, .vector, .layout_int, .optional_comptime_int => error.UnsupportedSignature,
+            .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int => error.UnsupportedSignature,
         };
     }
 };
