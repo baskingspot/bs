@@ -3203,6 +3203,37 @@ test "result storage follows every imported tagged union payload across edits" {
     try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
 }
 
+test "fallible file record results follow re-exports and preserve nominal identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("api.zig").Item;
+        \\fn make() !Item { return .{ .id = 17, .size = 42 }; }
+        \\fn forward() !Item.Child { return make(); }
+        \\export fn start() u64 {
+        \\    const item = forward() catch return 1;
+        \\    return item.size;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Item = @import(\"item.zig\");" },
+        .{ .path = "item.zig", .bytes = "" },
+        .{ .path = "other.zig", .bytes = "size: u64, id: u64," },
+    };
+    const child = "pub const Child = @import(\"item.zig\");";
+    files[2].bytes = "id: u64, size: u64," ++ child;
+    try tests.checkFiles(&s, &files, "start", 42);
+    const swapped = "size: u64, id: u64,";
+    files[2].bytes = swapped ++ child;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = swapped ++ "pub const Child = @import(\"other.zig\");";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[2].bytes = swapped ++ "const Child = @import(\"item.zig\");";
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+    files[2].bytes = swapped;
+    try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
+}
+
 test "if captures the imported record or its error across layout and body edits" {
     var s = Session.init(gpa);
     defer s.deinit();

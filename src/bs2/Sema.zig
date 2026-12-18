@@ -9870,11 +9870,7 @@ const NamedParams = struct {
                 }
             }
         }
-        const value = params.signatureType(ref) catch |err| switch (err) {
-            // A bare import or file-level @This() names the file record itself.
-            error.ExpectedFunction => NamedType.file_record,
-            else => return err,
-        };
+        const value = try params.signatureType(ref);
         const int = switch (value) {
             .minimal => blk: {
                 passing.* = .minimal;
@@ -10092,7 +10088,7 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
     const def = try s.typeDefinition(owner, target, &reached);
     if (def.extended()) |i| {
         const opcode = def.file.program.data(i).extended.opcode;
-        if (opcode == .this) return error.ExpectedFunction;
+        if (i == .main_struct_inst or opcode == .this) return .file_record;
         if (isPacked(&def.file.program, def.ref)) {
             var walk: ScalarWalk = .{ .reached = reached };
             return .{ .packed_type = try s.packedType(def, &walk) };
@@ -10214,6 +10210,12 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
     var file = owner;
     for (0..64) |_| {
         var origin: Files.Origin = .empty;
+        // A bare import ends the alias chain at the file's struct. There
+        // is no scalar declaration to bind in that namespace.
+        if (path.start == .import and path.fields.len == 0) {
+            const ns = (try s.files.bind(.alias, s.arena, file, path, reached, &origin)).?;
+            return .{ .file = s.files.by_path.values()[ns.file], .ref = ns.container.toRef() };
+        }
         const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
         file = bound.file;
         const parent = if (bound.index == null) reached.items[reached.items.len - 1] else null;
