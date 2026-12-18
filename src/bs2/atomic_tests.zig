@@ -64,9 +64,10 @@ test "atomic effects alias ordinary accesses and return the old value at runtime
         \\    n += 1;
         \\    if (@atomicLoad(u32, &n, .acquire) != 4) unreachable;
         \\}
+        \\fn store(p: *u8) void { return @atomicStore(u8, p, 254, .seq_cst); }
         \\fn run() u8 {
         \\    var x: u8 = 12;
-        \\    @atomicStore(u8, &x, 254, .seq_cst);
+        \\    store(&x);
         \\    const old = @atomicRmw(u8, &x, .Add, 5, .acq_rel);
         \\    if (old != 254 or x != 3) return 1;
         \\    _ = @atomicRmw(u8, &x, .Sub, 5, .release);
@@ -78,6 +79,33 @@ test "atomic effects alias ordinary accesses and return the old value at runtime
         \\}
         \\export fn start() u8 { return run() + (comptime run()); }
     , "start", 42);
+}
+
+test "atomic enum exchanges share storage with ordinary accesses and preserve the tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u16) { a = 0, b = 500, c = 65535 };
+        \\fn run() u8 {
+        \\    var x: E align(4) = .b;
+        \\    if (@atomicRmw(E, &x, .Xchg, .c, .seq_cst) != .b or x != .c) return 1;
+        \\    x = .a;
+        \\    if (@cmpxchgStrong(E, &x, .b, .c, .acq_rel, .acquire).? != .a) return 2;
+        \\    if (@cmpxchgStrong(E, &x, .a, .b, .seq_cst, .seq_cst) != null or x != .b) return 3;
+        \\    @atomicStore(E, &x, .c, .release);
+        \\    if (@atomicLoad(E, &x, .acquire) != .c) return 4;
+        \\    return 21;
+        \\}
+        \\export fn start() u8 { return run() + (comptime run()); }
+    , "start", 42);
+    const prefix = "const E = enum(u16) { a, b }; const F = enum(u16) { a, b }; export fn start() u8 { ";
+    inline for (.{
+        "var x = E.a; _ = @atomicLoad(F, &x, .monotonic);",
+        "var x = E.a; @atomicStore(F, &x, .b, .release);",
+        "var x = E.a; _ = @atomicRmw(E, &x, .Add, .b, .seq_cst);",
+        "var x = E.a; _ = @cmpxchgStrong(E, &x, .a, @as(F, .b), .seq_cst, .seq_cst);",
+        "var x align(1) = E.a; @atomicStore(E, &x, .b, .release);",
+    }) |bad| try testing.expectError(error.TypeMismatch, s.begin(prefix ++ bad ++ " return 0; }", "start"));
 }
 
 test "atomic order restrictions and pointer identity" {

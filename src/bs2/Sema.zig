@@ -606,7 +606,7 @@ const Local = union(enum) {
     enum_value: EnumValue,
     wide_enum: struct { ty: *const Enum, bits: Wide },
     indexed_enum: EnumValue,
-    enum_slot: struct { ty: *const Enum, ptr: ir.Ref, writable: bool = true },
+    enum_slot: struct { ty: *const Enum, ptr: ir.Ref, alignment: ?std.mem.Alignment = null, writable: bool = true },
     optional_enum: EnumValue,
     info_type,
     type_info: *const Local,
@@ -3853,6 +3853,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             },
             .memset, .memcpy, .memmove, .atomic_store => {
+                // AstGen emits the effect before returning the canonical void value.
+                if (count == statements.len and store == null and p.tag(inst) == .atomic_store and p.tag(body[body.len - 1]) == .ret_node) {
+                    const ret = p.data(body[body.len - 1]).un_node;
+                    const node = ret.src_node.toAbsolute(s.baseline);
+                    if (ret.operand != .void_value or p.tree.nodeTag(node) != .@"return") return unsupported;
+                    try s.lowerMemory(inst, ungroup(p.tree, p.tree.nodeData(node).opt_node.unwrap() orelse return unsupported));
+                    continue;
+                }
                 if (store != null or count >= statements.len) return unsupported;
                 try s.lowerMemory(inst, statements[count]);
                 count += 1;
@@ -4196,8 +4204,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     continue;
                 }
                 if (aligned) |a| {
-                    const scalar = try s.localScalar(try s.boundType(ty));
-                    try s.bindAlignedScalar(ref, a, .{ .ty = scalar, .ref = try s.initialScalar(scalar, rhs) });
+                    if (try s.enumTarget(ty)) |e| {
+                        try s.bindEnumSlot(ref, e, rhs, a);
+                    } else {
+                        const scalar = try s.localScalar(try s.boundType(ty));
+                        try s.bindAlignedScalar(ref, a, .{ .ty = scalar, .ref = try s.initialScalar(scalar, rhs) });
+                    }
                     store = null;
                     continue;
                 }
@@ -11060,6 +11072,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             break :blk false;
         },
+        .atomic_load => return s.lowerAtomic(Inst.AtomicLoad, i, depth),
+        .atomic_rmw => return s.lowerAtomic(Inst.AtomicRmw, i, depth),
         .block_comptime => return s.comptimeValue(i),
         .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => |tag| {
             if (try s.backingQuery(s.file, i)) |int| return integerTypeValue(int);
@@ -13515,7 +13529,11 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         if (local == .enum_type or local == .optional_enum_type) {
             const optional = local == .optional_enum_type;
             const ty = if (optional) local.optional_enum_type else local.enum_type;
-            if (p.addresses.contains(store.lhs) and (optional or ty.tag.bits() > 64)) return error.UnsupportedBody;
+            if (p.addresses.contains(store.lhs)) {
+                if (optional or ty.tag.bits() > 64) return error.UnsupportedBody;
+                try s.bindEnumSlot(store.lhs, ty, store.rhs, null);
+                return null;
+            }
             if (!optional and ty.tag.bits() > 64) {
                 const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
                 try s.locals.put(s.arena, store.lhs, .{ .enum_slot = .{ .ty = ty, .ptr = ptr } });
@@ -13895,6 +13913,17 @@ fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
     try s.variables.put(s.arena, ref, initial);
 }
 
+fn bindEnumSlot(s: *Sema, ref: Inst.Ref, ty: *const Enum, rhs: Inst.Ref, aligned: ?AlignedLocal) !void {
+    const scalar: Program.Scalar = .{ .integer = try ty.runtimeTag() };
+    const alignment = if (aligned) |a| a.alignment else null;
+    var layout = scalar.layout();
+    if (alignment) |a| layout.alignment = @intCast(a.toByteUnits());
+    const ptr = try s.stackSpace(layout);
+    try s.locals.put(s.arena, ref, .{ .enum_slot = .{ .ty = ty, .ptr = ptr, .alignment = alignment, .writable = aligned == null or !aligned.?.is_const } });
+    if (rhs == .undef) return s.poisonElement(ptr, .{ .scalar = scalar });
+    try s.storeTag(ptr, 0, ty, rhs, 0);
+}
+
 fn borrowVariable(s: *Sema, ref: Inst.Ref, value: Variable) !void {
     if (value.comptime_depth != null) return error.UnsupportedBody;
     if (value.ty == .optional) return s.bindOptionalSlot(ref, .{ .ty = value.ty.optional, .ref = value.ref.? });
@@ -13920,10 +13949,11 @@ fn stackScalar(s: *Sema, scalar: Program.Scalar, initial: ?ir.Ref, alignment: u3
 }
 
 fn bindAlignedScalar(s: *Sema, ref: Inst.Ref, a: AlignedLocal, v: Variable) !void {
-    if (v.enum_type != null or v.ty == .optional or v.ty == .void_value) return error.UnsupportedBody;
+    if (v.ty == .optional or v.ty == .void_value) return error.UnsupportedBody;
     if (!a.is_const and !s.file.program.addresses.contains(ref)) return s.bindVariable(ref, v);
     // The address can escape before the first write to an undefined scalar.
     const ptr = try s.stackScalar(v.ty, v.ref, @intCast(a.alignment.toByteUnits()));
+    if (v.enum_type) |ty| return s.locals.put(s.arena, ref, .{ .enum_slot = .{ .ty = ty, .ptr = ptr, .alignment = a.alignment, .writable = !a.is_const } });
     const value: Local = if (v.ty == .integer) .{ .pointer = .{
         .ty = v.ty.integer,
         .ptr = ptr,
@@ -18203,6 +18233,44 @@ fn poisonElement(s: *Sema, dst: ir.Ref, elem: Program.Element) !void {
     try s.poison(dst, try s.coerce(.{ .literal = elem.layout().size }, usize_type));
 }
 
+const AtomicCell = struct {
+    ptr: Pointer,
+    enumeration: ?*const Enum = null,
+
+    fn result(cell: AtomicCell, ref: ir.Ref) Local {
+        if (cell.enumeration) |ty| return .{ .enum_value = .{ .ty = ty, .ref = ref } };
+        return .{ .integer = .typed(cell.ptr.ty, ref) };
+    }
+
+    // AstGen coerces the operand to the requested element type. Require
+    // that exact type even if the value fits a narrower cell.
+    fn operand(cell: AtomicCell, s: *Sema, ref: Inst.Ref, depth: u32) !ir.Ref {
+        if (!cell.ptr.writable) return error.TypeMismatch;
+        if (cell.enumeration) |ty| {
+            const value = try s.infer(ref, depth + 1, null);
+            if (value != .enum_value or value.enum_value.ty != ty) return error.TypeMismatch;
+            return value.enum_value.ref;
+        }
+        const value = try s.expression(ref, depth + 1, null);
+        if (value != .value or value.value.ty != cell.ptr.ty) return error.TypeMismatch;
+        return value.value.ref;
+    }
+};
+
+fn atomicCell(s: *Sema, ref: Inst.Ref, depth: u32) !AtomicCell {
+    if (s.pointerLocal(ref)) |local| if (local == .enum_slot) {
+        const slot = local.enum_slot;
+        return .{ .enumeration = slot.ty, .ptr = .{
+            .ptr = slot.ptr,
+            .ty = try slot.ty.runtimeTag(),
+            .writable = slot.writable,
+            .field_alignment = slot.alignment,
+            .local_storage = true,
+        } };
+    };
+    return .{ .ptr = try s.pointerValue(ref, depth) };
+}
+
 fn atomicWidth(ty: Int) !ir.Width {
     const width = ir.Width.forBits(ty.bits()) orelse return error.UnsupportedExpression;
     if (ty.bits() != @backingInt(width)) return error.UnsupportedExpression;
@@ -18257,27 +18325,34 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
             .local_storage = local,
         } };
     }
-    const ptr = try s.pointerValue(args.ptr, depth);
+    const cell = try s.atomicCell(args.ptr, depth);
+    const ptr = cell.ptr;
     try checkAlignment(ptr.element(), ptr.field_alignment, null);
     const width = try atomicWidth(ptr.ty);
-    const expected = try s.expression(args.expected_value, depth + 1, null);
-    if (!ptr.writable or expected != .value or expected.value.ty != ptr.ty) return error.TypeMismatch;
-    const value = try s.coerce(try s.expression(args.new_value, depth + 1, ptr.ty), ptr.ty);
-    const old = try s.add(.{ .width = width, .kind = .{ .cmpxchg = .{ .ptr = ptr.ptr, .expected = expected.value.ref, .value = value } } });
-    const edge = try s.runtimeCompare(.eq, old, expected.value.ref, ptr.ty);
+    if (cell.enumeration != null and width == .qword) return error.UnsupportedEnum;
+    const expected = try cell.operand(s, args.expected_value, depth);
+    const value = if (cell.enumeration != null)
+        try cell.operand(s, args.new_value, depth)
+    else
+        try s.coerce(try s.expression(args.new_value, depth + 1, ptr.ty), ptr.ty);
+    const old = try s.add(.{ .width = width, .kind = .{ .cmpxchg = .{ .ptr = ptr.ptr, .expected = expected, .value = value } } });
+    const edge = try s.runtimeCompare(.eq, old, expected, ptr.ty);
     const payload: Program.Payload = .{ .integer = ptr.ty };
     if (width == .qword) return .{ .optional = .{ .ty = payload, .ref = old, .status = try s.edgeValue(edge) } };
     const yes = try s.endArm(try s.coerce(.{ .literal = 1 }, usize_type));
     try s.beginElse(edge.runtime);
     const no = try s.endArm(try s.packPayload(old));
-    return .{ .optional = .{ .ty = payload, .ref = try s.merge(edge.runtime, yes, no, .qword) } };
+    const merged = try s.merge(edge.runtime, yes, no, .qword);
+    if (cell.enumeration) |ty| return .{ .optional_enum = .{ .ty = ty, .ref = merged } };
+    return .{ .optional = .{ .ty = payload, .ref = merged } };
 }
 
-fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Operand {
+fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const data = p.data(inst).pl_node;
     const args = p.zir.extraData(Args, data.payload_index).data;
-    const ptr = try s.pointerValue(args.ptr, depth);
+    const cell = try s.atomicCell(args.ptr, depth);
+    const ptr = cell.ptr;
     try checkAlignment(ptr.element(), ptr.field_alignment, null);
     const width = try atomicWidth(ptr.ty);
     const order = try atomicOrder(p, args.ordering);
@@ -18289,24 +18364,25 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Ope
     };
     if (invalid) |message| return s.invalidOrder(data.src_node, 1, message);
     if (Args == Inst.AtomicLoad) {
-        if (try (try s.boundType(args.elem_type)).integer() != ptr.ty) return error.TypeMismatch;
-        return .typed(ptr.ty, try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } }));
+        if (cell.enumeration) |ty| {
+            if (try s.enumTarget(args.elem_type) != ty) return error.TypeMismatch;
+        } else if (try (try s.boundType(args.elem_type)).integer() != ptr.ty) return error.TypeMismatch;
+        return cell.result(try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } }));
     }
-    // AstGen coerces the operand to the requested element type. Require
-    // that exact type even if the value fits a narrower cell.
-    const value = try s.expression(args.operand, depth + 1, null);
-    if (!ptr.writable or value != .value or value.value.ty != ptr.ty) return error.TypeMismatch;
+    const value = try cell.operand(s, args.operand, depth);
     if (Args == Inst.AtomicStore) {
-        return .typed(ptr.ty, try s.add(.{ .width = width, .kind = .{ .atomic_store = .{
+        _ = try s.add(.{ .width = width, .kind = .{ .atomic_store = .{
             .ptr = ptr.ptr,
-            .value = value.value.ref,
+            .value = value,
             .seq_cst = order == .seq_cst,
-        } } }));
+        } } });
+        return .void_value;
     }
     const op = std.meta.stringToEnum(ir.AtomicRmw, try literalName(p, args.operation)) orelse return error.UnsupportedExpression;
-    return .typed(ptr.ty, try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
+    if (cell.enumeration != null and op != .Xchg) return error.TypeMismatch;
+    return cell.result(try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
         .ptr = ptr.ptr,
-        .value = value.value.ref,
+        .value = value,
         .op = op,
         .signed = ptr.ty.signedness() == .signed,
     } } }));
@@ -30578,8 +30654,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const local = try s.comptimeValue(i);
             return if (local == .integer) local.integer else error.TypeMismatch;
         },
-        .atomic_load => return s.lowerAtomic(Inst.AtomicLoad, i, depth),
-        .atomic_rmw => return s.lowerAtomic(Inst.AtomicRmw, i, depth),
+        .atomic_load, .atomic_rmw => return s.integerOperand(ref, try s.infer(ref, depth, null)),
         .load, .deref => |tag| {
             const base_ref = if (tag == .load) s.pointerBase(d.un_node.operand) else d.un_node.operand;
             if (s.sliceDestination(d.un_node.operand) orelse s.sliceAliasAddress(base_ref)) |addr| return s.integerOperand(ref, try addr.load(s));
