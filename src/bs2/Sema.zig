@@ -2059,7 +2059,8 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         .optional_enum => |e| .{ Program.Scalar{ .optional = .{ .integer = e.ty.tag } }, e.ref },
         else => outer.localWord(word) catch return error.RuntimeArgument,
     };
-    const captured_ref = try s.captureWord(outer.values.items[id]);
+    // The producer still runs, but a zero-bit capture needs no runtime input.
+    const captured_ref = if (ty.zeroBit()) try s.add(try s.constant(0, Program.zero_bit)) else try s.captureWord(outer.values.items[id]);
     var captured: Local = switch (word) {
         .packed_value => |v| .{ .packed_value = .{ .ty = v.ty, .ref = captured_ref } },
         .enum_value => |e| .{ .enum_value = .{ .ty = e.ty, .ref = captured_ref } },
@@ -3682,9 +3683,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     if (count == statements.len and s.deferred.items.len == 0 and index + 1 < body.len) {
                         const ret = body[body.len - 1];
-                        // Close an expanded prong's try exits against its success
-                        // return before starting the next prong.
-                        const success = result == .error_void and s.inline_depth != 0 and (p.tag(ret) == .ret_implicit or
+                        // An inline prong can fall through for one capture and
+                        // return for another. Close each against the tail.
+                        const inline_else = if (p.zir.getSwitchBlock(block).else_case) |arm| arm.is_inline else false;
+                        const success = result == .error_void and (s.inline_depth != 0 or inline_else) and (p.tag(ret) == .ret_implicit or
                             (p.tag(ret) == .ret_node and p.data(ret).un_node.operand == .void_value));
                         if (success or (result == .error_scalar and p.tag(ret) == .ret_node and s.locals.contains(p.data(ret).un_node.operand))) {
                             for (body[index + 1 .. body.len - 1]) |part| switch (p.tag(part)) {
@@ -3755,8 +3757,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     {
                         var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = target };
                         if (try s.lowerLoop(stmt, block, result, &value)) return true;
-                        if (value.ty) |ty| {
-                            try s.bindConst(target.toRef(), .typed(ty, value.ref));
+                        if (value.ty != null) {
+                            try s.bindConst(target.toRef(), value.result());
                             try s.emitActions(0, cleanups.firstRun(p.zir, body[index + 1 ..]), false);
                             return true;
                         }
@@ -14031,8 +14033,8 @@ fn packedDefinition(s: *Sema, file: *const Files.File, ty: Inst.Ref, walk: *Scal
     return s.typeDefinition(file, try names.read(&file.program.zir, ref, null, &path), &walk.reached);
 }
 
-// AstGen gives a contextual literal the call itself as its type, except
-// for @memset, where the destination's element type supplies the context.
+// Contextual literals use the call or switch instruction as their type.
+// For @memset the destination's element type supplies the context.
 fn argumentType(p: *const Program, call: Inst.Index, ty: Inst.Ref) bool {
     if (p.tag(call) == .memset) return p.tag(ty.toIndex() orelse return false) == .indexable_ptr_elem_type;
     return ty == call.toRef();
@@ -17878,11 +17880,28 @@ const LoopValue = struct {
     arg_type: ?Program.Scalar,
     outer: ?Inst.Index = null,
     ty: ?Program.Scalar = null,
+    record: ?PackedType = null,
     ref: ir.Ref = undefined,
     literals: std.ArrayList(struct { ref: ir.Ref, n: Literal }) = .empty,
 
+    fn result(v: *const LoopValue) Local {
+        if (v.record) |ty| return .{ .packed_value = .{ .ty = ty, .ref = v.ref } };
+        return .typed(v.ty.?, v.ref);
+    }
+
     fn arm(v: *LoopValue, s: *Sema, operand: Inst.Ref) !ir.Ref {
         const local = try s.infer(s.armOperand(operand), v.depth + 1, v.arg_type);
+        if (v.record) |prior| {
+            if (local != .packed_value or !std.meta.eql(prior.def, local.packed_value.ty.def)) return error.TypeMismatch;
+            return local.packed_value.ref;
+        }
+        if (local == .packed_value) {
+            if (v.literals.items.len != 0 or v.ty != null) return error.TypeMismatch;
+            const p = local.packed_value;
+            v.record = p.ty;
+            v.ty = .{ .integer = p.ty.carrier };
+            return p.ref;
+        }
         // A later break or the else arm can supply a literal's type.
         if (local == .integer and local.integer == .literal) {
             const ref = try s.add(undefined);
@@ -17926,7 +17945,7 @@ fn loopValue(s: *Sema, block: Inst.Index, depth: u32, arg_type: ?Program.Scalar)
     const node = s.file.program.data(block).pl_node.src_node.toAbsolute(s.baseline);
     var value: LoopValue = .{ .depth = depth, .arg_type = arg_type };
     if (try s.lowerLoop(node, block, s.body_result orelse .plain_void, &value)) return error.UnsupportedExpression;
-    return Local.typed(value.ty.?, value.ref);
+    return value.result();
 }
 
 fn loopInput(s: *Sema, ref: Inst.Ref) !Local {
@@ -21821,6 +21840,10 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
     // continue operand, even when the switch itself returns another type.
     if (s.switch_loop) |loop| if (ref == loop.owner.toRef()) {
         if (loop.enumeration) |e| return .{ .enum_type = e };
+        if (loop.record) |ty| {
+            if (ty.def.file != s.file) return error.UnsupportedExpression;
+            return .{ .type_value = .{ .ref = ty.def.ref } };
+        }
         if (loop.ty == .boolean) return .{ .type_value = .{ .ref = .bool_type } };
         return integerTypeValue(loop.ty.integer);
     };
@@ -27108,6 +27131,14 @@ const ScalarLabels = struct {
     owner: Inst.Index,
     boolean: bool,
     ty: ?Int,
+    record: ?PackedType,
+
+    pub fn packedLabel(labels: ScalarLabels, ref: Inst.Ref) anyerror!i128 {
+        const s = labels.sema;
+        const ty = labels.record.?;
+        const bits = try s.packedArgument(labels.owner, ref, .{ .record = ty }, 0);
+        return @intCast(s.knownInt(.typed(ty.carrier, bits)) orelse return error.RuntimeArgument);
+    }
 
     pub fn validate(labels: ScalarLabels, ranges: []const switch_cases.Range) !?u7 {
         if (labels.boolean) return 1;
@@ -27238,6 +27269,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
     const key = switch (operand) {
         .integer => |n| n,
         .enum_value => |v| Operand.typed(v.ty.tag, v.ref),
+        .packed_value => |v| Operand.typed(v.ty.carrier, v.ref),
         .boolean => |v| Operand.typed(byte, v),
         else => return error.UnsupportedExpression,
     };
@@ -27252,8 +27284,12 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
         .sema = s,
         .owner = i,
         .boolean = operand == .boolean,
+        .record = if (operand == .packed_value) operand.packed_value.ty else null,
         .ty = if (key == .value) key.value.ty else null,
     }, depth, arm_mode);
+    // Only the comparisons use the carrier. Each arm rebinds the bits of
+    // this nominal value, including when an inline capture becomes known.
+    if (operand == .packed_value) if (sw.capture) |capture| try s.locals.put(s.arena, capture.ref, operand);
     return .{ key, sw };
 }
 
@@ -27262,6 +27298,10 @@ fn bindSwitchCapture(s: *Sema, key: Operand, sw: switch_cases.Switch, arm: switc
     var value = key;
     if (arm.capture_item) |item| if (key == .value) {
         value = .typed(key.value.ty, try s.add(try s.constant(item.first, key.value.ty)));
+    };
+    if (s.locals.getPtr(capture.ref)) |bound| if (bound.* == .packed_value) {
+        bound.packed_value.ref = value.value.ref;
+        return;
     };
     try s.locals.put(s.arena, capture.ref, if (capture.boolean) .{ .boolean = value.value.ref } else .{ .integer = value });
 }
@@ -27277,6 +27317,7 @@ const SwitchLoop = struct {
     header: ir.Ref,
     ty: Program.Scalar,
     enumeration: ?*const Enum,
+    record: ?PackedType,
     keys: []const Inst.Ref,
     value: ?*LoopValue,
     carried: []const *ir.Ref,
@@ -27304,6 +27345,8 @@ const SwitchLoop = struct {
             .redispatch => |operand| {
                 outgoing = if (loop.enumeration) |e|
                     try s.enumFieldValue(e, operand, depth + 1)
+                else if (loop.record) |ty|
+                    try s.packedArgument(loop.owner, operand, .{ .record = ty }, depth + 1)
                 else
                     try s.scalarValue(loop.ty, operand, depth + 1);
                 refs[0] = &outgoing;
@@ -27327,7 +27370,7 @@ const SwitchLoop = struct {
 fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, expression_form: bool) anyerror!Local {
     const p = &s.file.program;
     const operand = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
-    if (operand != .integer and operand != .enum_value and operand != .boolean) return error.UnsupportedExpression;
+    if (operand == .captured_error) return error.UnsupportedExpression;
     const initial, const sw = try s.typedSwitch(i, depth, .dispatch, operand);
     const writes = try LoopWrites.dispatch(.{ .program = p, .baseline = s.baseline, .snapshot = .none, .outer_block = null }, i, s);
     if (writes.has_return or writes.cursors.len != 0 or writes.scratch.len != 0) return error.UnsupportedBody;
@@ -27367,6 +27410,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, ex
         .carried = carried[0..len],
         .base = s.deferred.items.len,
         .enumeration = if (operand == .enum_value) operand.enum_value.ty else null,
+        .record = if (operand == .packed_value) operand.packed_value.ty else null,
         .value = if (expression_form) &value else null,
     };
     const parent = s.switch_loop;
@@ -27375,6 +27419,8 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, ex
     const capture = p.zir.getSwitchBlock(i).payload_capture_placeholder.unwrap() orelse i;
     try s.bindConst(capture.toRef(), if (loop.enumeration) |e|
         .{ .enum_value = .{ .ty = e, .ref = key.ref } }
+    else if (loop.record) |ty|
+        .{ .packed_value = .{ .ty = ty, .ref = key.ref } }
     else
         .typed(loop.ty, key.ref));
     defer _ = s.locals.remove(capture.toRef());
@@ -27384,7 +27430,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, ex
     if (!expression_form) return .void_value;
     if (value.ty == null) value.ty = expected;
     try value.finish(s, seed, active, null);
-    return .typed(value.ty.?, value.ref);
+    return value.result();
 }
 
 fn armEnd(p: *const Program, block: Inst.Index, arm: switch_cases.Arm) !enum { live, repeat, terminal } {

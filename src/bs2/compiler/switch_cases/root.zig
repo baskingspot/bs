@@ -1,4 +1,4 @@
-//! Integer, enum, error set and type info switches in successful Zig 0.17 AstGen output.
+//! Integer, packed, enum, error set and type info switches in successful Zig 0.17 AstGen output.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -285,10 +285,11 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     const scalar = !named and @TypeOf(labels) != @TypeOf(null);
     const by_value = mode == .dispatch or (scalar and mode != .inline_loop);
     const boolean = scalar and labels.boolean;
+    const record = scalar and labels.record != null;
     var captured = false;
     const count = block.totalItemsLen();
     if (count > max_items) return error.ExpressionTooDeep;
-    if ((named or boolean) and block.anyRanges()) return error.UnsupportedExpression;
+    if ((named or boolean or record) and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const catching = tag == .switch_block_err_union or mode == .error_statement;
     const recovery = tag == .switch_block_err_union and mode == .catch_return;
@@ -296,7 +297,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         !(recovery and zir.instructions.items(.tag)[@backingInt(fallback.body[fallback.body.len - 1])] == .@"break") else false;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
         if (!residual and fallback.capture != .none and !((by_value or recovery) and fallback.capture == .by_val)) return error.UnsupportedExpression;
-        if ((fallback.is_inline and !recovery) or fallback.has_tag_capture) return error.UnsupportedExpression;
+        if (fallback.is_inline and !recovery and (!record or mode == .dispatch)) return error.UnsupportedExpression;
+        if (fallback.has_tag_capture) return error.UnsupportedExpression;
         captured = fallback.capture == .by_val;
         if (residual) break :blk try reader.forward(fallback.body, .@"else", block);
         if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
@@ -358,6 +360,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                     items.len -= 1;
                     continue;
                 },
+            } else if (record) blk: {
+                break :blk try labels.packedLabel(try reader.packedRef(item));
             } else if (boolean) blk: {
                 if (item.bodyLen() != 1) return error.UnsupportedExpression;
                 break :blk switch (try reader.result(reader.take(1), .break_inline)) {
@@ -392,18 +396,42 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         }
     }
     const bits = if (scalar) try labels.validate(ranges[0..used]) else null;
-    const complete = coversDomain(ranges[0..used], bits) catch |err| return if (named or boolean) err else error.UnsupportedExpression;
+    const complete = coversDomain(ranges[0..used], bits) catch |err| return if (named or boolean or record) err else error.UnsupportedExpression;
     if (!named) {
         if (complete != (other == null)) {
-            if (!boolean) return error.UnsupportedExpression;
+            if (!boolean and !record) return error.UnsupportedExpression;
             return if (complete) error.UnreachableElse else error.MissingSwitchCase;
         }
-        const cases = try expandInline(arena, storage, block.prong_infos, max_items - used);
-        const explicit = cases.len - @intFromBool(complete);
+        var cases = try expandInline(arena, storage, block.prong_infos, max_items - used);
+        var fallback = other;
+        // Packed values have one key per bit pattern. Inline else needs a
+        // constant capture for each remaining pattern, within the same budget.
+        if (record and other != null and block.else_case.?.is_inline) {
+            const size = @as(u128, 1) << bits.?;
+            if (size > max_items) return error.ExpressionTooDeep;
+            const missing = try arena.alloc(Range, @as(usize, @intCast(size)) - used);
+            const all = try arena.alloc(Case, cases.len + missing.len);
+            @memcpy(all[0..cases.len], cases);
+            var n = cases.len;
+            for (0..@intCast(size)) |value| {
+                for (ranges[0..used]) |item| {
+                    if (item.first == value) break;
+                } else {
+                    const one = missing[n - cases.len ..][0..1];
+                    one[0] = .{ .first = value, .last = value };
+                    all[n] = .{ .ranges = one, .arm = other.? };
+                    all[n].arm.capture_item = &one[0];
+                    n += 1;
+                }
+            }
+            cases = all;
+            fallback = null;
+        }
+        const explicit = cases.len - @intFromBool(fallback == null);
         return .{
             .operand = block.main_operand,
             .cases = cases[0..explicit],
-            .fallback = other orelse cases[explicit].arm,
+            .fallback = fallback orelse cases[explicit].arm,
             .ranges = ranges[0..used],
             .capture = if (captured and mode != .dispatch) .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = boolean } else null,
         };
@@ -547,10 +575,15 @@ const Reader = struct {
         // Sema lowers it in full after every label has been checked.
         if (raw.len == 0) return error.UnsupportedExpression;
         const first = r.zir.instructions.get(@backingInt(raw[0]));
-        const skip = first.tag == .dbg_var_val and first.data.str_op.operand == (r.zir.getSwitchBlock(r.target).payload_capture_placeholder.unwrap() orelse r.target).toRef();
-        if (r.mode == .known_statement or r.mode == .dispatch) return .init(raw[@intFromBool(skip)..], .void_value, index);
+        const capture = (r.zir.getSwitchBlock(r.target).payload_capture_placeholder.unwrap() orelse r.target).toRef();
+        // A field access can take the capture's address before its debug binding.
+        const offset: usize = @intFromBool(first.tag == .ref and first.data.un_tok.operand == capture and raw.len > 1);
+        const binding = r.zir.instructions.get(@backingInt(raw[offset]));
+        const skip = if (binding.tag == .dbg_var_val and binding.data.str_op.operand == capture) offset + 1 else 0;
+        if (raw.len == skip) return error.UnsupportedBody;
+        if (r.mode == .known_statement or r.mode == .dispatch) return .init(raw[skip..], .void_value, index);
         // AstGen saves the error trace at entry to each catch switch prong.
-        var body = if (skip or first.tag == .save_err_ret_index) raw[1..] else raw;
+        var body = if (first.tag == .save_err_ret_index) raw[1..] else raw[skip..];
         var reader = r;
         // Only prong exits target the enclosing label. Label expressions
         // still break_inline to the switch itself.
@@ -707,6 +740,34 @@ const Reader = struct {
             .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
             else => return error.UnsupportedExpression,
         };
+        return ref;
+    }
+
+    fn packedRef(r: *Reader, item: Item) !Inst.Ref {
+        const body = r.take(item.bodyLen() orelse return error.UnsupportedExpression);
+        const ref = try r.result(body, .break_inline);
+        for (body[0 .. body.len - 1]) |i| {
+            const inst = r.zir.instructions.get(@backingInt(i));
+            switch (inst.tag) {
+                .dbg_stmt, .decl_val, .int, .negate, .struct_init, .struct_init_field_type, .struct_init_empty, .validate_struct_init_result_ty, .validate_struct_init_ty => {},
+                .block_comptime => {
+                    const b = r.zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
+                    if (b.data.reason != .type) return error.UnsupportedExpression;
+                    var nested = r.*;
+                    nested.target = i;
+                    _ = try nested.qualifiedRef(r.zir.bodySlice(b.end, b.data.body_len));
+                },
+                .block => {
+                    // A void field can be spelled `{}`. Never skip statements.
+                    const b = r.zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+                    const inner = r.zir.bodySlice(b.end, b.data.body_len);
+                    var nested = r.*;
+                    nested.target = i;
+                    if (directExit(r.zir, inner, .@"break") == null or try nested.result(inner, .@"break") != .void_value) return error.UnsupportedExpression;
+                },
+                else => return error.UnsupportedExpression,
+            }
+        }
         return ref;
     }
 

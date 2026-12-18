@@ -7,6 +7,134 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed switch labels compare all bits across signed union views" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed union { raw: u2, signed: i2 };
+        \\fn pick(p: P) u8 {
+        \\    return switch (p) {
+        \\        .{ .signed = -2 } => |x| x.raw,
+        \\        .{ .raw = 1 }, .{ .signed = -1 } => 7,
+        \\        .{ .raw = 0 } => 9,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(.{ .raw = 2 }) * 10 + pick(.{ .raw = 3 });
+        \\}
+    , "start", 27);
+}
+
+test "packed switch checks duplicate patterns and nominal types before dispatch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const P = packed union { a: u2, b: i2 };
+        \\const Q = packed union { a: u2, b: i2 };
+        \\export fn start() u8 {
+        \\    const p = P{ .a = 2 };
+        \\    return switch (p) { .{ .a = 2 } => 1,
+    ;
+    const suffix = " => 2, else => 3 }; }";
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(prefix ++ ".{ .b = -2 }" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Q{ .a = 1 }" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const P = packed struct { a: u8 };
+        \\const Q = packed struct { a: u8 };
+        \\export fn start() u8 {
+        \\    again: switch (P{ .a = 1 }) {
+        \\        .{ .a = 1 } => continue :again Q{ .a = 2 },
+        \\        else => {},
+        \\    }
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
+test "packed switch checks the signed field cast only on redispatch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\const P = packed union { raw: u3, signed: i3 };
+        \\export fn run(n: u8) u8 {
+        \\    const p = P{ .raw = @truncate(n) };
+        \\    const result = again: switch (p) {
+        \\        .{ .raw = 2 }, .{ .raw = 3 } => |x| continue :again .{ .signed = @intCast(x.raw + 1) },
+        \\        else => |x| x.raw,
+        \\    };
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return run(7); }
+    , "start");
+    var cells: [4]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "run", &mem);
+    var frames: [1]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    for (0..8) |n| {
+        const value = graph.execute(&.{n}, &frames, &scratch, .{ .blocks = 24 }, &mem);
+        if (n == 2 or n == 3) try testing.expectError(error.OutOfRange, value) else try testing.expectEqual(n, try value);
+    }
+}
+
+test "packed switch loop keeps the result and redispatch key distinct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { lo: u3, hi: u5 };
+        \\fn run(p: P) u8 {
+        \\    const result = again: switch (p) {
+        \\        .{ .hi = 6, .lo = 3 } => |x| x,
+        \\        else => |x| continue :again .{ .lo = x.lo, .hi = x.hi + 1 },
+        \\    };
+        \\    return @bitCast(result);
+        \\}
+        \\export fn start() u8 { return run(.{ .lo = 3, .hi = 4 }); }
+    , "start", 51);
+}
+
+test "packed switch loop redispatches even when the key has zero bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed union { a: u0, b: void };
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\fn count(p: P) u8 {
+        \\    var n: u8 = 0;
+        \\    again: switch (p) {
+        \\        .{ .b = {} } => |x| {
+        \\            comptime check(x.a == 0);
+        \\            if (n == 2) break :again;
+        \\            n += 1;
+        \\            continue :again .{ .a = x.a };
+        \\        },
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return count(.{ .a = 0 }); }
+    , "start", 2);
+}
+
+test "packed switch inline else excludes explicit labels" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { a: u1, b: u1 };
+        \\fn check(p: P) !void {
+        \\    switch (p) {
+        \\        .{ .a = 1, .b = 1 } => return error.Bad,
+        \\        inline else => |x| {
+        \\            if (x != P{ .a = 0, .b = 1 }) return error.Bad;
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    check(.{ .a = 0, .b = 1 }) catch return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a file type switch follows edits to the selector and ignores unselected errors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
