@@ -1,7 +1,8 @@
 //! ELF64 little-endian x86_64 Linux relocatables. Reader and all functions
 //! borrow the caller's immutable bytes. One sorted RELA table per text section.
-//! Either one section with ordered locals and globals or one per function. E8 rel32 calls
-//! (PLT32 or PC32, addend -4), PC32 data references and relaxable GOT loads.
+//! Either one section with ordered locals and globals or one per function.
+//! E8 calls and E9 tail jumps (PLT32 or PC32, addend -4), PC32 data
+//! references and relaxable GOT loads.
 //! Sorted R_X86_64_64 tables patch initialized data with section-relative
 //! addresses or named globals. ELF symbols do not describe C signatures. No allocation.
 
@@ -59,9 +60,15 @@ pub const Calls = struct {
 };
 pub const Error = error{ InvalidObject, UnsupportedObject, UnsupportedRelocation };
 
+// Both instructions count from the end of disp32. Neither opcode can be
+// a RIP-relative ModR/M byte, even when the symbol carries no type.
+fn directBranch(before: []const u8) bool {
+    const opcode = before[before.len - 1];
+    return opcode == 0xe8 or opcode == 0xe9;
+}
+
 fn dataTarget(sym: Elf.Sym, before: []const u8) bool {
-    // Undefined C names are usually NOTYPE. E8 is never a RIP ModR/M.
-    if (before[before.len - 1] == 0xe8) return false;
+    if (directBranch(before)) return false;
     if (sym.shndx == elf.SHN_UNDEF) return sym.info.bind == .GLOBAL and
         (sym.info.type == .NOTYPE or sym.info.type == .OBJECT);
     return definedDataTarget(sym);
@@ -491,7 +498,7 @@ pub const Reader = struct {
                 } else if (at < 0 or at >= (try r.dataSection(target)).size) return error.UnsupportedRelocation;
                 continue;
             }
-            if (got or before[before.len - 1] != 0xe8 or rel.addend != -4) return error.UnsupportedRelocation;
+            if (got or !directBranch(before) or rel.addend != -4) return error.UnsupportedRelocation;
             // zig cc emits PLT32 even for calls within the translation unit.
             // init walks every definition, including forward call targets.
             if (target.info.bind == .LOCAL) {
@@ -665,9 +672,11 @@ fn callFixture() [637]u8 {
     return b;
 }
 
-test "PLT32 and PC32 displacements borrow undefined FUNC or NOTYPE targets" {
-    for ([_]u8{ 0x12, 0x10 }) |info| {
+test "PLT32 and PC32 calls and tail jumps borrow undefined FUNC or NOTYPE targets" {
+    for ([_]u8{ 0x12, 0x10 }) |info| for ([_]u8{ 0xe8, 0xe9 }) |opcode| {
         var b = callFixture();
+        b[564] = opcode;
+        b[569] = opcode;
         b[156] = info;
         var reader = try Reader.init(&b);
         var leaf = (try reader.next()).?;
@@ -680,7 +689,7 @@ test "PLT32 and PC32 displacements borrow undefined FUNC or NOTYPE targets" {
             try testing.expect(call.target.ptr == b[633..].ptr);
         }
         try testing.expectEqual(null, caller.calls.next());
-    }
+    };
 }
 
 test "zig cc calls a global definition and an external declaration from one function" {
@@ -738,7 +747,7 @@ test "reject malformed call tables, unsupported targets and unowned patches" {
     }
     for ([_][2]u16{
         .{ 552, 16 }, .{ 528, 47 }, .{ 505, 8 }, // entry size, truncation, compression
-        .{ 584, 1 }, .{ 592, 0 }, .{ 564, 0xe9 }, // type, addend, jump
+        .{ 584, 1 }, .{ 592, 0 }, .{ 564, 0xeb }, // type, addend, short jump
         .{ 156, 0x22 }, .{ 156, 0x11 }, .{ 156, 2 }, // weak, data, local
         .{ 576, 3 }, .{ 576, 2 }, .{ 600, 5 }, // missing opcode, padding, duplicate
         .{ 216, 10 }, .{ 600, 16 }, .{ 607, 255 }, // overrun, orphan, huge offset
