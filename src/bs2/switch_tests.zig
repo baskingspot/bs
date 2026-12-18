@@ -7,6 +7,63 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "expanded runtime switch joins fallible writes with each prong's success" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\const A = enum { left, center, right };
+        \\fn repeat(b: []u8, pos: *usize, ch: u8, n: usize) error{Full}!void {
+        \\    for (0..n) |_| {
+        \\        if (pos.* == b.len) return error.Full;
+        \\        b[pos.*] = ch;
+        \\        pos.* += 1;
+        \\    }
+        \\}
+        \\inline fn emit(b: []u8, a: A, n: usize) error{Full}!void {
+        \\    var pos: usize = 0;
+        \\    switch (a) {
+        \\        .left => { try repeat(b, &pos, 'a', 1); try repeat(b, &pos, '-', n); },
+        \\        .center => {
+        \\            const before = n / 2;
+        \\            const after = (n + 1) / 2;
+        \\            try repeat(b, &pos, '-', before);
+        \\            try repeat(b, &pos, 'a', 1);
+        \\            try repeat(b, &pos, '-', after);
+        \\        },
+        \\        .right => { try repeat(b, &pos, '-', n); try repeat(b, &pos, 'a', 1); },
+        \\    }
+        \\}
+        \\fn probe(mode: A, n: usize, cap: usize) usize {
+        \\    var b = [_]u8{ 0, 0, 0, 0, 0, 0, 0 };
+        \\    emit(b[0..cap], mode, n) catch return pack(&b, 1);
+        \\    return pack(&b, 0);
+        \\}
+        \\fn pack(b: []const u8, status: usize) usize {
+        \\    return status + (@as(usize, b[0]) << 8) + (@as(usize, b[1]) << 16) +
+        \\        (@as(usize, b[2]) << 24) + (@as(usize, b[3]) << 32) + (@as(usize, b[4]) << 40) +
+        \\        (@as(usize, b[5]) << 48) + (@as(usize, b[6]) << 56);
+        \\}
+        \\export fn run(mode: u8, n: usize, cap: usize) usize {
+        \\    return switch (mode) { 0 => probe(.left, n, cap), 1 => probe(.center, n, cap), else => probe(.right, n, cap) };
+        \\}
+        \\export fn start() usize { return run(1, 5, 6); }
+    , "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [512]u64 = undefined;
+    var cells: [96]memory.Cell = undefined;
+    var constants = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "run", &constants);
+    for (0..3) |mode| for (0..7) |padding| for (0..8) |capacity| {
+        var mem = constants;
+        var bytes: [8]u8 = @splat(0);
+        bytes[0] = @intFromBool(capacity <= padding);
+        const marker = mode * padding / 2;
+        for (0..@min(capacity, padding + 1)) |i| bytes[i + 1] = if (i == marker) 'a' else '-';
+        const actual = try graph.execute(&.{ mode, padding, capacity }, &frames, &scratch, .{ .blocks = 128 }, &mem);
+        try testing.expectEqual(std.mem.readInt(u64, &bytes, .little), actual);
+    };
+}
+
 test "nested comptime switches return or continue through the selected prong only" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -207,8 +207,8 @@ pub const Decl = struct {
             },
             .inferred => |ty| try writeScalar(&name.writer, ty),
             .inferred_array => |array| {
-                try name.writer.print("A{d}:", .{array.len});
-                try writeScalar(&name.writer, array.elem);
+                try name.writer.print("A{d}:{d}:{?d}:{d}:", .{ @backingInt(array.mode), array.ty.len, array.sentinel, if (array.alignment) |a| a.toByteUnits() else 0 });
+                try writeScalar(&name.writer, array.ty.elem);
             },
             .inferred_record => |record| {
                 const prefix = record.local().?.local_prefix.?;

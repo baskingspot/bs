@@ -734,6 +734,70 @@ test "anytype slice results preserve mutability and stride on replay" {
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "anytype specializes array pointers by type, not by address or bytes" {
+    const body =
+        \\fn pick(x: anytype) usize { return x.len + x[0]; }
+        \\export fn start() usize {
+        \\    var a = [_]u8{ 5, 2 };
+        \\    const p: *const [2]u8 = &a;
+        \\    return pick("AB") + pick("CD") + pick("E") + pick(&a) + pick(p) + pick(a);
+        \\}
+    ;
+    // Two string extents, mutable and const pointers without a sentinel, and a value.
+    try checkRevisions(&.{
+        .{ body, 67 + 69 + 70 + 3 * 7, 6, 0 },
+        .{ "const pad = 1;\n" ++ body, 227, 6, 6 },
+    });
+}
+
+test "anytype keeps the sentinel at the logical end across edits" {
+    const body =
+        \\fn end(p: anytype) u8 { return p[p.len]; }
+        \\export fn start() u8 { return end(&a) + end(&[_:7]u8{33}) + end("e") + end(""); }
+    ;
+    try checkRevisions(&.{
+        .{ "const a = [_:3]u8{22};" ++ body, 10, 5, 0 },
+        .{ "const a = [_:3]u8{44};" ++ body, 10, 5, 5 },
+        .{ "const a = [_:7]u8{44};" ++ body, 14, 4, 3 },
+    });
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.IndexOutOfBounds, s.compile("const a = [_]u8{22};" ++ body, "start"));
+}
+
+test "anytype writes through aliased array pointers on every call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "", "inline " }) |prefix| {
+        const bump = prefix ++ "fn bump(x: anytype, y: anytype) u16 { x[1] += 3; return y[1]; }";
+        try tests.checkSource(&s, bump ++
+            \\export fn start() u16 {
+            \\    var a = [_]u16{ 1, 300 };
+            \\    const p: *[2]u16 = &a;
+            \\    const first = bump(&a, p);
+            \\    const second = bump(p, p);
+            \\    return first + second + a[1];
+            \\}
+        , "start", 303 + 306 + 306);
+        try testing.expectError(error.UnsupportedBody, s.compile(bump ++ "export fn start() u16 { return bump(\"ab\", \"cd\"); }", "start"));
+    }
+}
+
+test "anytype forwards tuple strings and named pointers to fixed parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn last(p: *const [2]u8) u8 { return p[1]; }
+        \\fn read(p: anytype) u8 { return last(p); }
+        \\fn pair(args: anytype) u8 { return read(args[0]) + read(args[1]); }
+        \\export fn start() u8 {
+        \\    const a = [_]u8{ 3, 9 };
+        \\    const p = &a;
+        \\    return pair(.{ "AB", "CD" }) + read(p) + last(p);
+        \\}
+    , "start", 'B' + 'D' + 9 + 9);
+}
+
 test "anytype preserves slice borrows and does not coerce array pointers" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

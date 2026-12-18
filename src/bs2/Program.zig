@@ -952,6 +952,7 @@ pub const Parameter = struct {
     passing: pointer.Passing,
     alignment: ?std.mem.Alignment = null,
     array_len: u32,
+    array_sentinel: ?u64 = null,
 
     pub fn words(param: Parameter) usize {
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return 2;
@@ -1448,7 +1449,12 @@ pub const Argument = union(enum) {
     literal: Int.Literal,
     inferred: Scalar,
     inferred_record: *const Record,
-    inferred_array: FixedArray,
+    inferred_array: struct {
+        ty: FixedArray,
+        mode: generic.Array.Mode,
+        sentinel: ?u64,
+        alignment: ?std.mem.Alignment,
+    },
     inferred_pointer: pointer.Info,
 
     // Keep the declared type and mathematical value without an IR carrier.
@@ -2153,7 +2159,7 @@ pub const Signature = struct {
                     const param = p.data(owner).un_tok.operand.toIndex() orelse return error.UnsupportedSignature;
                     const arg = instance[std.mem.findScalar(Inst.Index, params, param) orelse return error.UnsupportedSignature];
                     if (arg != .inferred_array) return error.UnsupportedSignature;
-                    return arg.inferred_array.len;
+                    return arg.inferred_array.ty.len;
                 }
                 return (try infoInt(instance, p, params, i, "bits")).bits();
             },
@@ -2290,7 +2296,9 @@ pub const Signature = struct {
         }
         if (arg == .inferred_array) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            return sig.arrayParameter(index, arg.inferred_array, .value);
+            const array = arg.inferred_array;
+            sig.alignments[index] = array.alignment;
+            return sig.arrayParameter(index, array.ty, array.mode);
         }
         if (arg == .inferred_record) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
@@ -2486,6 +2494,8 @@ pub const Signature = struct {
             .elem = .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
             .array_len = info.array_len,
+            .alignment = sig.alignments[index],
+            .array_sentinel = if (sig.instance.len != 0 and sig.instance[index] == .inferred_array) sig.instance[index].inferred_array.sentinel else null,
         };
         return .{
             .elem = if (sig.incomplete.isSet(index)) .{ .incomplete = info.incomplete } else if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
@@ -2572,7 +2582,7 @@ pub const Signature = struct {
                 if (!std.meta.eql(x.elem, y.elem)) return false;
                 continue;
             }
-            if (x.passing != y.passing or x.alignment != y.alignment or x.array_len != y.array_len or !x.elem.same(y.elem)) return false;
+            if (x.passing != y.passing or x.alignment != y.alignment or x.array_len != y.array_len or x.array_sentinel != y.array_sentinel or !x.elem.same(y.elem)) return false;
         }
         return true;
     }
