@@ -16209,7 +16209,14 @@ fn singleArgument(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Sing
             return (Pointer{ .ptr = ptr, .ty = ty.integer, .writable = false, .local_storage = true }).coerceTo(dest);
         }
     };
-    return (try s.pointerValue(ref, depth, dest.allow_zero)).coerceTo(dest);
+    const aligned = PointerCast.alignOperand(prog, ref);
+    var ptr = try s.pointerValue(aligned orelse ref, depth, dest.allow_zero);
+    if (aligned != null) {
+        const required = alignmentBytes(ptr.element(), dest.alignment);
+        if (required > alignmentBytes(ptr.element(), ptr.field_alignment)) try s.requireAlignment(ptr.ptr, required);
+        ptr.field_alignment = dest.alignment;
+    }
+    return ptr.coerceTo(dest);
 }
 
 fn coerceSingle(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Single) !Local {
@@ -33267,6 +33274,9 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     if (s.locals.get(arg)) |local| {
         if (address and local == .sequence and local.sequence.array_ptr) return local;
     }
+    // A declaration can name a scalar as well as an array. Infer its address
+    // so the singleton view inherits the global's alignment and mutability.
+    if (p.tag(i) == .decl_ref and target.passing.isArray()) return s.infer(arg, depth + 1, null);
     if (try aggregate.referenceOperands(&p.zir, i)) |operands| {
         if (target.passing.isC()) return error.TypeMismatch;
         return arrayAddress((try s.immutableArray(.literal(target.elem, operands, target.sentinel()), depth)).sequence);

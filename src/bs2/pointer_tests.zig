@@ -9,6 +9,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "singleton array coercion preserves alignment only at a known zero slice offset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var cell: u8 align(8) = 41;
+        \\fn read(i: usize) usize {
+        \\    const whole = @as(*align(8) [1]u8, &cell)[0..];
+        \\    const tail = @as(*align(8) [1]u8, &cell)[i..];
+        \\    if (@TypeOf(whole) != *align(8) [1]u8 or @TypeOf(tail) != []align(1) u8) return 1;
+        \\    if (tail.len != 0 or @intFromPtr(tail.ptr) != @intFromPtr(&cell) + 1) return 2;
+        \\    whole[0] += 1;
+        \\    return cell;
+        \\}
+        \\export fn start() usize { return read(1); }
+    , "start", 42);
+}
+
+test "scalar argument alignCast checks the address before strengthening alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn address(p: *align(8) u32) usize { return @intFromPtr(p); }
+        \\fn check(p: *align(1) u32) usize { return address(@alignCast(p)); }
+        \\export fn start() usize { return check(@ptrFromInt(
+    ;
+    try tests.checkSource(&s, head ++ "16)); }", "start", 16);
+    try tests.checkSource(&s, head ++ "12)); }", "start", error.ReachedUnreachable);
+}
+
 test "wrapped scalar pointer casts preserve the backing storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
