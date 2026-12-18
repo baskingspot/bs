@@ -811,7 +811,15 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .{ .scalar = Scalar.fromRef(f.ty) catch return null }
         else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type_sentinel) blk: {
             if (f.fixed) return null;
-            if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) return null;
+            if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) {
+                const init = (try p.result(body)).toIndex() orelse return null;
+                if (p.tag(init) != .splat) return null;
+                for (body) |step| switch (p.tag(step)) {
+                    .splat_op_result_ty, .int, .as_node, .splat, .break_inline => {},
+                    else => return null,
+                };
+                observe_source = true;
+            };
             const array = try p.arrayType(f.ty);
             const int = intType(array.elem_type) catch return null;
             const len = try p.fieldDimension(value, array.len, parent) orelse return null;

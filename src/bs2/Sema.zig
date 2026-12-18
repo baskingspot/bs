@@ -292,6 +292,19 @@ const Many = struct {
     // Only direct casts from sized storage carry an element count. A
     // slice's .ptr and many-pointer parameters are unbounded in Zig.
     extent: ?ir.Ref = null,
+    // A byte cursor may recover an auto-layout element, never reinterpret it.
+    record_array: ?*const Program.Record = null,
+
+    fn displace(ptr: *Many, s: *Sema, index: ir.Ref, op: ir.Op) !void {
+        if (ptr.record_array) |ty| {
+            const bytes = s.knownInt(.typed(usize_type, index));
+            if (bytes == null or @mod(bytes.?, ty.layout.size) != 0) ptr.record_array = null;
+        }
+        const proof = s.offsetProof(ptr.alignment, ptr.allow_zero, ptr.elem, index);
+        ptr.alignment = proof.alignment;
+        ptr.allow_zero = proof.allow_zero;
+        ptr.ptr = try s.offsetPtr(ptr.ptr, index, ptr.elem.layout().size, op);
+    }
 
     fn view(ptr: Many, base: Inst.Ref, len: ir.Ref) Sequence {
         return .{
@@ -929,6 +942,7 @@ const Local = union(enum) {
     tuple_pointer: Sequence,
     type_list: struct { values: []const Local, kind: enum { array, pointer, slice } },
     array_snapshot: struct { cell: *ComptimeArray, slice: bool = false },
+    extern_snapshot: *ComptimeArray,
     empty_tuple_ptr: ir.Ref,
     tuple_storage: TupleStorage,
 
@@ -2369,7 +2383,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     };
     const outer = s.outer orelse return null;
     const local = try outer.findLocal(ref) orelse return null;
-    if (local == .array_snapshot) return local;
+    if (local == .array_snapshot or local == .extern_snapshot) return local;
     if (local == .factory and local.factory.factory_file.?.program.data(local.factory.owner).extended.opcode == .opaque_decl) return local;
     // A null C pointer has no storage to rebase. Other integer addresses
     // must never alias an interpreter allocation.
@@ -4722,7 +4736,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     if (try s.bindComptimeRecord(ref, init_node, target, init_store.rhs, null)) continue;
                     if (addressed_comptime and init_store.rhs == .undef) {
-                        if (try s.zeroStorage(target, ref)) |value| {
+                        if (try s.undefinedComptimeStorage(target, ref)) |value| {
                             try s.locals.put(s.arena, ref, value);
                             continue;
                         }
@@ -13090,10 +13104,7 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         var ptr = lhs.slice_ptr;
         if (ptr.extent != null) return error.UnsupportedExpression;
         const index = try s.coerce(rhs.integer, usize_type);
-        const proof = s.offsetProof(ptr.alignment, ptr.allow_zero, ptr.elem, index);
-        ptr.alignment = proof.alignment;
-        ptr.allow_zero = proof.allow_zero;
-        ptr.ptr = try s.offsetPtr(ptr.ptr, index, ptr.elem.layout().size, if (tag == .sub) .sub else .add);
+        try ptr.displace(s, index, if (tag == .sub) .sub else .add);
         return .{ .slice_ptr = ptr };
     }
     if (lhs.extendedType() orelse rhs.extendedType()) |first| {
@@ -16247,11 +16258,11 @@ fn underaligned(elem: Program.Element, alignment: ?std.mem.Alignment) bool {
 // between the cast and the field access must be visible to the load.
 const CastRecord = struct {
     ptr: ir.Ref,
-    child: union(enum) { external: *const Program.Record, bits: PackedType },
+    child: union(enum) { record: *const Program.Record, bits: PackedType },
 
     fn read(view: CastRecord, s: *Sema, name: []const u8) !Local {
         switch (view.child) {
-            .external => |ty| {
+            .record => |ty| {
                 const field = ty.fields[try ty.fieldIndex(name)];
                 if (field.ty != .scalar) return error.UnsupportedExpression;
                 return s.recordField(.{ .ty = ty, .ptr = view.ptr }, field, .none, .none);
@@ -16301,11 +16312,12 @@ const PointerCast = struct {
         if (p.data(inst).extended.opcode != .struct_decl) return null;
         if (one.is_volatile or cast.flags.const_cast or cast.flags.align_cast) return error.UnsupportedExpression;
         var view: CastRecord = undefined;
-        const layout = switch (p.zir.getStructDecl(inst).layout) {
-            .auto => return null,
-            .@"extern" => blk: {
+        const kind = p.zir.getStructDecl(inst).layout;
+        if (kind == .auto and source != .slice_ptr) return null;
+        const layout = switch (kind) {
+            .auto, .@"extern" => blk: {
                 const ty = try p.recordType(inst) orelse return error.UnsupportedSignature;
-                view.child = .{ .external = ty };
+                view.child = .{ .record = ty };
                 break :blk (try q.recordLayout(ty)).layout;
             },
             .@"packed" => blk: {
@@ -16317,6 +16329,13 @@ const PointerCast = struct {
         };
         const required = if (one.alignment) |a| a.toByteUnits() else layout.alignment;
         switch (source) {
+            .slice_ptr => |ptr| {
+                const original = ptr.record_array orelse return error.UnsupportedExpression;
+                if (view.child != .record or !original.sameType(view.child.record)) return error.TypeMismatch;
+                if (one.writable and !ptr.writable) return error.TypeMismatch;
+                if (required > alignmentBytes(ptr.elem, ptr.alignment)) return error.TypeMismatch;
+                view.ptr = ptr.ptr;
+            },
             .sequence => |seq| {
                 if (!seq.array_ptr or !seq.elem.same(.byte)) return error.UnsupportedExpression;
                 if (one.writable and seq.writer == .none) return error.TypeMismatch;
@@ -16356,9 +16375,14 @@ const PointerCast = struct {
 
     fn single(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
         // A byte view includes the physical sentinel, unlike iteration.
-        if ((source == .record or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
+        if ((source == .extern_snapshot or source == .record or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const dst = target.array_pointer;
             if (dst.alignment != null or dst.sentinel != null) return error.UnsupportedExpression;
+            if (source == .extern_snapshot) {
+                const cell = source.extern_snapshot;
+                if (dst.mode != .writable or dst.ty.len != cell.spec.len) return error.TypeMismatch;
+                return .{ .array_snapshot = .{ .cell = cell } };
+            }
             const ptr, const size, const mutable, const local = if (source == .record) blk: {
                 const r = source.record;
                 if (r.ty.kind != .@"extern" or r.borrow == .none or r.ty.hasBorrow(.any)) return error.TypeMismatch;
@@ -16605,6 +16629,8 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
         if (!mode.isSlice() and scale.div != 1) count = (try s.binary(.div, usize_type, .typed(usize_type, count), .{ .literal = scale.div })).value.ref;
         view.extent = count;
     }
+    view.record_array = if (s.evaluation.depth != 0 and source == .sequence and source.sequence.array_ptr and
+        view.elem == .record and view.elem.record.layout.size != 0 and elem.same(.byte)) view.elem.record else null;
     view.elem = elem;
     view.sentinel = null;
     view.alignment = target.alignment;
@@ -16735,10 +16761,17 @@ fn zeroArray(s: *Sema, a: Program.ArrayType) !?Sequence {
     return seq;
 }
 
-fn zeroStorage(s: *Sema, target: Inst.Ref, ref: Inst.Ref) !?Local {
+fn undefinedComptimeStorage(s: *Sema, target: Inst.Ref, ref: Inst.Ref) !?Local {
+    const p = &s.file.program;
     const binding = try s.typeBinding(target);
-    if (binding == .record_type) {
-        const r = binding.record_type.record;
+    const record = if (binding == .record_type) binding.record_type.record else if (namespace.structIndex(&p.zir, try p.typeOperand(target))) |owner| try p.recordType(owner) else null;
+    if (record) |r| {
+        if (r.kind == .@"extern" and r.layout.size != 0 and !r.hasBorrow(.any)) {
+            _ = try s.observeRecord(r);
+            const cell = try s.arena.create(ComptimeArray);
+            cell.* = .{ .record = r, .spec = .{ .len = r.layout.size, .elem = .byte, .sentinel = null }, .runtime_depth = s.runtime_depth, .contents = .uninitialized };
+            return .{ .extern_snapshot = cell };
+        }
         if (r.layout.size != 0) return null;
         return .{ .record = .{ .ty = r, .ptr = try s.stackSpace(r.layout), .writer = ref } };
     }
@@ -19791,9 +19824,18 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (!overridden) initialized += 1;
             continue;
         }
-        // Undefined arrays and void defaults need no stores.
         if (field.ty == .array or field.ty == .void_value) {
-            if (!overridden) initialized += 1;
+            if (overridden) continue;
+            initialized += 1;
+            const body = field.default_body.?;
+            // Undefined, void and the empty initializer have no stores.
+            // Only a sentinel array admits a splat here.
+            if (body.len == 1 or field.ty.array.sentinel == null) continue;
+            if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedBody;
+            const a = field.ty.array;
+            const dst = try s.fieldPtr(ptr, offset + field.offset);
+            const len = try s.coerce(.{ .literal = a.len }, usize_type);
+            try s.initSplat(.{ .ptr = dst, .len = len, .elem = a.elem, .array = true, .sentinel = a.sentinel }, (try s.file.program.result(body)).toIndex().?, depth + 1);
             continue;
         }
         if (field.ty == .record) {
@@ -20467,10 +20509,26 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const index = try s.tupleIndex(start_ref, depth, base.function_array.len);
         return .{ .function = base.function_array[index] };
     }
+    if (base == .array_snapshot and op == .slice_end) {
+        const cell = base.array_snapshot.cell;
+        if (cell.contents == .types) return error.UnsupportedExpression;
+        const start = try s.tupleIndex(start_ref, depth, cell.spec.len + 1);
+        const end = try s.tupleIndex(op.slice_end.end, depth, cell.spec.len + 1);
+        if (start != end) return error.UnsupportedExpression;
+        var seq = try s.arrayStorage(cell.spec.elem, 0, null);
+        seq.writer = lhs;
+        return arrayAddress(seq);
+    }
     if (base == .array_snapshot and op == .elem_ptr_load) {
         const cell = base.array_snapshot.cell;
         const index = try s.tupleIndex(start_ref, depth, try Program.Array.storageCount(cell.spec.len, cell.spec.sentinel));
+        // A whole-record fill initializes fields, never the gaps between them.
+        if (cell.record) |record| for (record.fields) |field| {
+            if (field.ty != .scalar or field.fixed) continue;
+            if (index -% field.offset < field.ty.scalar.layout().size) break;
+        } else return error.Uninitialized;
         const value = if (index == cell.spec.len) cell.spec.sentinel.? else switch (cell.contents) {
+            .uninitialized => return error.Uninitialized,
             .types => |values| return (values orelse return error.Uninitialized)[index],
             .bytes => |bytes| bytes[index],
             .fill => |b| b,
@@ -20667,10 +20725,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             try s.checkBound(start, .lte, limit);
             ptr.extent = (try s.binary(.sub, usize_type, .typed(usize_type, limit), .typed(usize_type, start))).value.ref;
         }
-        ptr.ptr = try s.indexPtr(ptr.ptr, start, ptr.elem.layout().size);
-        const proof = s.offsetProof(ptr.alignment, ptr.allow_zero, ptr.elem, start);
-        ptr.alignment = proof.alignment;
-        ptr.allow_zero = proof.allow_zero;
+        try ptr.displace(s, start, .add);
         return .{ .slice_ptr = ptr };
     }
     // Keep the fused count: subtracting a runtime start from the checked
@@ -20970,7 +21025,8 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
 const ComptimeArray = struct {
     runtime_depth: u32,
     spec: LayoutQuery.ArraySpec,
-    contents: union(enum) { types: ?[]const Local, fill: u8, bytes: []const u8 },
+    record: ?*const Program.Record = null,
+    contents: union(enum) { uninitialized, types: ?[]const Local, fill: u8, bytes: []const u8 },
 };
 
 fn bindComptimeArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !bool {
@@ -20989,20 +21045,27 @@ fn bindComptimeArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !
         const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
         const body = p.zir.bodySlice(block.end, block.data.body_len);
         for (body) |step| switch (p.tag(step)) {
-            .typeof, .elem_type, .splat_op_result_ty, .as_node, .int, .splat, .break_inline => {},
+            .typeof, .elem_type, .splat_op_result_ty, .as_node, .int, .splat, .str, .deref, .break_inline => {},
             else => return error.UnsupportedBody,
         };
-        const splat = (try p.result(body)).toIndex() orelse return false;
-        if (p.tag(splat) != .splat) return false;
-        if (s.evaluation.depth != 0) {
-            const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel);
-            try s.initSplat(seq, splat, 0);
-            try s.bindMutableAggregate(ref, .{ .sequence = seq });
-            return true;
-        }
-        _ = try spec.elem.layout().array(try Program.Array.storageCount(spec.len, spec.sentinel));
-        const n = try p.integer(s.splatOperand(p.storeOperands(splat).rhs));
-        cell.contents = .{ .fill = std.math.cast(u8, n) orelse return error.Overflow };
+        const value = (try p.result(body)).toIndex() orelse return false;
+        if (p.tag(value) == .deref and s.evaluation.depth == 0) {
+            const str = p.data(value).un_node.operand.toIndex() orelse return false;
+            if (p.tag(str) != .str) return false;
+            const bytes = p.data(str).str.get(p.zir);
+            if (bytes.len != spec.len or (spec.sentinel orelse 0) != 0) return error.TypeMismatch;
+            cell.contents = .{ .bytes = bytes };
+        } else if (p.tag(value) == .splat) {
+            if (s.evaluation.depth != 0) {
+                const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel);
+                try s.initSplat(seq, value, 0);
+                try s.bindMutableAggregate(ref, .{ .sequence = seq });
+                return true;
+            }
+            _ = try spec.elem.layout().array(try Program.Array.storageCount(spec.len, spec.sentinel));
+            const n = try p.integer(s.splatOperand(p.storeOperands(value).rhs));
+            cell.contents = .{ .fill = std.math.cast(u8, n) orelse return error.Overflow };
+        } else return false;
     }
     const storage = try s.arena.create(ComptimeArray);
     storage.* = cell;
@@ -21026,10 +21089,14 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         .field_ptr, .field_ptr_load => try s.infer(bin.lhs, 0, null),
         else => try s.localAt(bin.lhs, 0) orelse return error.UnsupportedBody,
     };
-    if (dest == .array_snapshot and p.tag(inst) == .memcpy) {
+    if (dest == .array_snapshot and (p.tag(inst) == .memcpy or p.tag(inst) == .memset)) {
         const cell = dest.array_snapshot.cell;
         if (s.evaluation.depth != 0 or s.query_depth != 0 or s.runtime_depth != cell.runtime_depth) return error.RuntimeArgument;
-        if (cell.contents == .types) {
+        if (p.tag(inst) == .memset) {
+            if (cell.contents == .types) return error.UnsupportedBody;
+            const n = s.staticInteger(bin.rhs) orelse return error.RuntimeArgument;
+            cell.contents = .{ .fill = std.math.cast(u8, n) orelse return error.Overflow };
+        } else if (cell.contents == .types) {
             const src = try s.infer(bin.rhs, 0, null);
             if (src != .type_list or src.type_list.values.len != cell.spec.len) return error.TypeMismatch;
             if (src.type_list.kind == .array and !isAddress(p, bin.rhs.toIndex() orelse return error.TypeMismatch)) return error.TypeMismatch;
@@ -33118,6 +33185,14 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         if (value == .empty_tuple_ptr) return arrayAddress((try s.immutableArray(.literal(target.elem, &.{}, target.sentinel()), depth)).sequence);
     }
     if ((value == .pointer or value == .slice_ptr or value == .optional_slice or value == .optional_single) and !address) return value;
+    if (value == .array_snapshot and address and s.evaluation.depth != 0 and !value.array_snapshot.slice) {
+        const cell = value.array_snapshot.cell;
+        if (cell.contents != .bytes or cell.spec.sentinel != null or cell.record != null) return error.UnsupportedExpression;
+        // The original string's trailing zero is outside this array's allocation.
+        if (cell.spec.len == 0) return arrayAddress(try s.arrayStorage(.byte, 0, null));
+        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = cell.contents.bytes, .alignment = 1, .slots = &.{} } }));
+        return arrayAddress(.{ .elem = .byte, .ptr = ptr, .len = try s.coerce(.{ .literal = cell.spec.len }, usize_type), .array = true });
+    }
     if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
     return if (address) arrayAddress(value.sequence) else value;
 }
@@ -34679,6 +34754,21 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } }));
     }
     if (obj == .comptime_address) return (try obj.comptime_address.member(name)).load(s);
+    if (obj == .extern_snapshot) {
+        const snap = obj.extern_snapshot;
+        const ty = snap.record.?;
+        const f = ty.fields[try ty.fieldIndex(name)];
+        if (f.fixed or f.ty != .scalar or (f.ty.scalar != .integer and f.ty.scalar != .float)) return error.UnsupportedExpression;
+        const width = f.ty.scalar.storage();
+        if (f.ty.scalar == .integer and f.ty.scalar.integer.bits() != @backingInt(width)) return error.UnsupportedExpression;
+        const bits = switch (snap.contents) {
+            .uninitialized => return error.Uninitialized,
+            .fill => |b| width.mask() / 255 * b,
+            .bytes => |bytes| std.mem.readVarInt(u64, bytes[f.offset..][0..f.ty.scalar.layout().size], .little),
+            .types => unreachable,
+        };
+        return .typed(f.ty.scalar, try s.add(.{ .width = width, .kind = .{ .constant = bits } }));
+    }
     if (obj == .record_state) {
         const state = obj.record_state.value;
         const index = try state.ty.fieldIndex(name);

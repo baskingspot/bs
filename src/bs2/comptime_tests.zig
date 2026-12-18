@@ -338,6 +338,61 @@ test "comptime field and cast aliases cannot escape or write runtime data" {
     try testing.expectError(error.TypeMismatch, s.begin(cast ++ "view.last = 1; return src.tail; }", "start"));
 }
 
+test "comptime byte views initialize extern fields but not padding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    const T = extern struct { tag: u8, data: u32 };
+        \\    comptime var x: T = undefined;
+        \\    const bytes: *[8]u8 = @ptrCast(&x);
+    ;
+    try tests.checkSource(&s, head ++ "@memset(bytes, 53); return x.data; }", "start", 0x35353535);
+    try tests.checkSource(&s, head ++ "@memcpy(bytes, \"abcdefgh\"); return x.data; }", "start", 0x68676665);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "@memset(bytes, 53); return bytes[1]; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "const old = x.data; @memset(bytes, 53); return old; }", "start"));
+}
+
+test "comptime byte cursor recovers whole record elements only" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 { return 1; }
+        \\comptime {
+        \\    const T = struct { a: u16, b: u16 };
+        \\    var arr: [2]T = .{ .{ .a = 1, .b = 2 }, .{ .a = 3, .b = 4 } };
+        \\    const bytes: [*]align(2) u8 = @ptrCast(&arr);
+        \\    const view: *T = @ptrCast(bytes +
+    ++ " ";
+    const tail = "); if (view.a != 3) unreachable; }";
+    try tests.checkSource(&s, head ++ "4" ++ tail, "start", 1);
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "2" ++ tail, "start"));
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "8" ++ tail, "start"));
+}
+
+test "comptime empty writes stop at the endpoint" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { comptime var a: [3]u8 = \"abc\".*; ";
+    try tests.checkSource(&s, head ++ "a[3..3].* = .{}; return a[2]; }", "start", 'c');
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "a[4..4].* = .{}; return a[2]; }", "start"));
+    const past = "fn past(bytes: []const u8) u8 { return bytes.ptr[3]; }";
+    try testing.expectError(error.OutOfBounds, s.begin(past ++ head ++ "a[3..3].* = .{}; return comptime past(&a); }", "start"));
+}
+
+test "an extern array default splats only the payload and stores a distinct sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 { return 1; }
+        \\comptime {
+        \\    var x: extern struct { h: u8, a: [3:7]u16 = @splat(513), t: u8 } = .{ .h = 9, .t = 27 };
+        \\    x.a[1] = 33;
+        \\    if (x.h != 9 or x.a[0] != 513 or x.a[1] != 33 or x.a[2] != 513 or x.a[3] != 7 or x.t != 27) unreachable;
+        \\}
+    , "start", 1);
+}
+
 test "comptime overflow after a nested call reports the logical operands' result at the operator" {
     var s = Session.init(gpa);
     defer s.deinit();
