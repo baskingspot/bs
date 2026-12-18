@@ -573,6 +573,43 @@ fn expandInline(arena: Allocator, cases: []const Case, infos: []const Inst.Switc
     return result[0..n];
 }
 
+// Keep wide endpoints as ZIR references: even one unsigned endpoint can
+// exceed Range's signed carrier. Sema checks them in the operand's domain.
+pub const WideCase = struct {
+    pub const Bounds = struct { first: Inst.Ref, last: Inst.Ref };
+    ranges: []const Bounds,
+    arm: Arm,
+};
+
+pub fn wideDispatch(arena: Allocator, zir: Zir, i: Inst.Index, limit: usize) ![]WideCase {
+    const block = zir.getSwitchBlock(i);
+    if (!block.has_continue or block.has_under) return error.UnsupportedExpression;
+    const other = block.else_case orelse return error.UnsupportedExpression;
+    if (other.is_inline or other.has_tag_capture or other.capture == .by_ref) return error.UnsupportedExpression;
+    if (block.totalItemsLen() > limit) return error.ExpressionTooDeep;
+    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = .dispatch };
+    const cases = try arena.alloc(WideCase, block.prong_infos.len + 1);
+    var it = block.iterateCases();
+    for (cases[0 .. cases.len - 1]) |*case| {
+        const c = it.next().?;
+        const info = c.prong_info;
+        if (info.is_inline or info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
+        const body = reader.take(info.body_len);
+        const ranges = try arena.alloc(WideCase.Bounds, c.item_infos.len + c.range_infos.len);
+        for (c.item_infos, ranges[0..c.item_infos.len]) |item, *range| {
+            const ref = try reader.wideRef(item);
+            range.* = .{ .first = ref, .last = ref };
+        }
+        for (c.range_infos, ranges[c.item_infos.len..]) |pair, *range| {
+            range.first = try reader.wideRef(pair[0]);
+            range.last = try reader.wideRef(pair[1]);
+        }
+        case.* = .{ .ranges = ranges, .arm = try reader.arm(body, c.index, false) };
+    }
+    cases[cases.len - 1] = .{ .ranges = &.{}, .arm = try reader.arm(other.body, .@"else", false) };
+    return cases;
+}
+
 const Reader = struct {
     zir: Zir,
     target: Inst.Index,
@@ -864,6 +901,16 @@ const Reader = struct {
                 else => return error.UnsupportedExpression,
             }
         }
+        return ref;
+    }
+
+    fn wideRef(r: *Reader, item: Item) !Inst.Ref {
+        const body = r.take(item.bodyLen() orelse return error.UnsupportedExpression);
+        const ref = try r.result(body, .break_inline);
+        for (body[0 .. body.len - 1]) |i| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
+            .int, .int_big, .negate, .decl_val => {},
+            else => return error.UnsupportedExpression,
+        };
         return ref;
     }
 

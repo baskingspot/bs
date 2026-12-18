@@ -4012,7 +4012,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             }
             if (p.tag(block) == .switch_block or p.tag(block) == .switch_block_ref) {
                 if (p.zir.getSwitchBlock(block).has_continue) {
-                    _ = try s.switchLoop(block, depth, null, false);
+                    _ = try s.switchLoop(block, depth, null);
                     continue;
                 }
                 const sel = try s.typeSwitch(block) orelse {
@@ -4275,6 +4275,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             }
         };
+        if (ref.toIndex()) |block| if (p.tag(block) == .block and try s.errorLoopBinding(block, init_node, depth)) continue;
         if (isCapture(p.tree, init_node)) {
             if (try s.capturedCatch(init_node, ref, result, depth, .binding)) return true;
             continue;
@@ -11109,7 +11110,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .switch_block, .switch_block_ref => {
             if (p.zir.getSwitchBlock(i).has_continue) {
-                return s.switchLoop(i, depth, expected, true);
+                var value: LoopValue = .{ .depth = depth, .arg_type = expected };
+                return s.switchLoop(i, depth, &value);
             }
             if (try s.typeSwitch(i)) |sel| {
                 defer s.endSelection(i, sel);
@@ -20174,6 +20176,52 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
         arm.result = try p.result(cond.no);
     }
     try s.bindConst(ref, try s.switchArms(key, sw, depth, context));
+    return false;
+}
+
+// AstGen gives a labeled handler a separate switch. Only failures enter
+// its loop; breaks join the success expression in the enclosing block.
+fn errorLoopBinding(s: *Sema, block: Inst.Index, node: Ast.Node.Index, depth: u32) !bool {
+    const p = &s.file.program;
+    const handler = if (isCapture(p.tree, node)) p.tree.nodeData(node).node_and_node[1] else if (p.tree.fullIf(node)) |b| blk: {
+        if (b.error_token == null) return false;
+        break :blk b.ast.else_expr.unwrap() orelse return false;
+    } else return false;
+    const sw = p.tree.fullSwitch(handler) orelse return false;
+    if (sw.label_token == null) return false;
+    const cond = try p.conditional(block);
+    if (try p.breakTarget(cond.yes[cond.yes.len - 1]) != block) return error.UnsupportedBody;
+    const test_inst = cond.condition.toIndex() orelse return error.UnsupportedBody;
+    if (p.tag(test_inst) != .is_non_err) return error.UnsupportedBody;
+    const ref = p.data(test_inst).un_node.operand;
+    const operand = ref.toIndex() orelse return error.UnsupportedBody;
+    const payload = cond.yes[0];
+    if (p.tag(payload) != .err_union_payload_unsafe or p.data(payload).un_node.operand != ref) return error.UnsupportedBody;
+    for (cond.no) |loop| {
+        if (p.tag(loop) != .switch_block or p.data(loop).pl_node.src_node.toAbsolute(s.baseline) != handler) continue;
+        const dispatch = p.zir.getSwitchBlock(loop);
+        if (!dispatch.has_continue) return false;
+        const code = dispatch.main_operand.toIndex() orelse return error.UnsupportedBody;
+        if (p.tag(code) != .err_union_code or p.data(code).un_node.operand != ref) return error.UnsupportedBody;
+        const call, const codes = if (error_flow.isCall(p.tag(operand)) and !s.locals.contains(ref))
+            try s.callWithErrorNames(operand, depth)
+        else
+            try s.savedWithErrorNames(operand);
+        if (call.ty != .error_scalar) return error.UnsupportedBody;
+        const status = try s.errorStatus(call);
+        const split = (try s.runtimeCompare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
+        try s.bindPayload(payload.toRef(), call);
+        const ty, const success = try s.localWord(try s.infer(try p.result(cond.yes), depth + 1, null));
+        const yes = try s.endArm(success);
+        try s.beginElse(split);
+        try s.bindConst(code.toRef(), .{ .captured_error = .{ .names = codes, .ref = status } });
+        var value: LoopValue = .{ .depth = depth, .arg_type = ty, .outer = block };
+        const other, const failure = try s.localWord(try s.switchLoop(loop, depth, &value));
+        if (!std.meta.eql(ty, other)) return error.TypeMismatch;
+        const no = try s.endArm(failure);
+        try s.bindConst(block.toRef(), .typed(ty, try s.merge(split, yes, no, ty.storage())));
+        return true;
+    }
     return false;
 }
 
@@ -30972,6 +31020,66 @@ const UnionDispatch = struct {
     }
 };
 
+const WideDispatch = struct {
+    const Range = struct { first: Number, last: Number };
+
+    fn address(s: *Sema, ty: Int, value: Local) !ir.Ref {
+        if (ty.isWordPair()) return (try s.stackWide(try s.wideOperand(value, ty))).ptr;
+        return s.wordPointer(.{ .integer = ty }, value);
+    }
+
+    // Carry one address, never a truncated integer. Snapshot at the header
+    // before the arm can overwrite storage used by the previous iteration.
+    fn emit(s: *Sema, owner: Inst.Index, node: Ast.Node.Index, ty: Int, ptr: ir.Ref, depth: u32) !void {
+        const p = &s.file.program;
+        const cases = try switch_cases.wideDispatch(s.arena, p.zir, owner, 63 - depth);
+        // closedRepeat needs a back edge last, even for `else => unreachable`.
+        const fallback = &cases[cases.len - 1];
+        const invert = try armEnd(p, owner, fallback.arm) == .terminal;
+        if (invert) {
+            for (cases[0 .. cases.len - 1]) |*case| {
+                if (try armEnd(p, owner, case.arm) == .terminal) continue;
+                const last = &cases[cases.len - 2];
+                std.mem.swap(switch_cases.WideCase, case, last);
+                std.mem.swap(switch_cases.Arm, &last.arm, &fallback.arm);
+                break;
+            } else return error.UnsupportedBody;
+        }
+        const key = try s.loadWide(ptr, ty);
+        const capture = p.zir.getSwitchBlock(owner).payload_capture_placeholder.unwrap() orelse owner;
+        try s.bindConst(capture.toRef(), key);
+        defer _ = s.locals.remove(capture.toRef());
+        const seen = try s.arena.alloc(Range, p.zir.getSwitchBlock(owner).totalItemsLen());
+        var used: usize = 0;
+        for (cases, 0..) |case, index| {
+            var match: ?ir.Ref = null;
+            for (case.ranges) |bounds| {
+                const first = try s.integerNumber(bounds.first, depth + 1);
+                const last = if (bounds.last == bounds.first) first else try s.integerNumber(bounds.last, depth + 1);
+                if (!first.fits(ty) or !last.fits(ty)) return error.OutOfRange;
+                if (first.order(last) == .gt) return error.UnsupportedExpression;
+                for (seen[0..used]) |prev| {
+                    if (first.order(prev.last) != .gt and last.order(prev.first) != .lt) return error.DuplicateSwitchValue;
+                }
+                seen[used] = .{ .first = first, .last = last };
+                used += 1;
+                const single = first.order(last) == .eq;
+                var hit = try s.edgeValue(try s.scalarComparison(owner, if (single) .eq else .gte, key, numberLocal(first)));
+                if (!single) {
+                    const upper = try s.edgeValue(try s.scalarComparison(owner, .lte, key, numberLocal(last)));
+                    hit = (try s.binaryRefs(.bit_and, byte, hit, upper, null, null)).value.ref;
+                }
+                match = if (match) |prev| (try s.binaryRefs(.bit_or, byte, prev, hit, null, null)).value.ref else hit;
+            }
+            const split = if (match) |hit| (try s.compare(.neq, hit, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime else null;
+            if (invert and index + 2 == cases.len) s.invertBranch(split.?);
+            const target = try switch_cases.statement(case.arm.index, p.tree, node);
+            if (try s.statementArm(owner, target, case.arm.body, s.body_result orelse .plain_void, depth, null) != null) return error.UnsupportedBody;
+            if (split) |guard| try s.afterGuard(guard);
+        }
+    }
+};
+
 // A switch loop carries the dispatch key separately from its result. Every
 // arm starts with the same header definitions and sends its own writes back.
 const SwitchLoop = struct {
@@ -30981,6 +31089,7 @@ const SwitchLoop = struct {
     ty: Program.Scalar,
     enumeration: ?*const Enum,
     record: ?PackedType,
+    errors: ?*ErrorNames,
     keys: []const Inst.Ref,
     value: ?*LoopValue,
     carried: []const *ir.Ref,
@@ -30999,7 +31108,8 @@ const SwitchLoop = struct {
             return;
         }
         if (p.tree.nodeTag(target) == .@"return") return s.lowerReturn(end, s.body_result orelse .plain_void);
-        const action = try switch_cases.Transition.read(p.zir, loop.owner, end);
+        const owner = if (p.tag(end) == .@"break" and loop.value != null) loop.value.?.outer orelse loop.owner else loop.owner;
+        const action = try switch_cases.Transition.read(p.zir, owner, end);
         const base = s.deferred.items.len;
         defer s.deferred.shrinkRetainingCapacity(base);
         const result = s.body_result orelse .plain_void;
@@ -31029,6 +31139,10 @@ const SwitchLoop = struct {
                     try s.enumFieldValue(e, operand, depth + 1)
                 else if (loop.record) |ty|
                     try s.packedArgument(loop.owner, operand, .{ .record = ty }, depth + 1)
+                else if (loop.errors) |codes|
+                    try s.fieldErrorCode(codes, try s.infer(operand, depth + 1, null))
+                else if (loop.ty == .integer and loop.ty.integer.bits() > 64)
+                    try WideDispatch.address(s, loop.ty.integer, try s.indirectInput(.{ .layout_int = loop.ty.integer }, operand, depth + 1))
                 else
                     try s.scalarValue(loop.ty, operand, depth + 1);
                 refs[0] = &outgoing;
@@ -31049,13 +31163,24 @@ const SwitchLoop = struct {
     }
 };
 
-fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, expression_form: bool) anyerror!Local {
+fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) anyerror!Local {
+    const expression_form = result_value != null;
     if (depth >= 63) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const main = p.zir.getSwitchBlock(i).main_operand;
     const by_ref = p.tag(i) == .switch_block_ref;
-    const operand = if (by_ref) try s.findLocal(main) orelse return error.UnsupportedBody else try s.infer(main, depth + 1, null);
-    if (operand == .captured_error) return error.UnsupportedExpression;
+    var operand = if (by_ref) try s.findLocal(main) orelse return error.UnsupportedBody else try s.infer(main, depth + 1, null);
+    if (operand == .error_literal) {
+        const set = closedSet(try operand.error_literal.typeOf(s.arena)) orelse return error.UnsupportedExpression;
+        const codes = try set.fieldCodes(s.arena);
+        operand = .{ .captured_error = .{ .names = codes, .ref = try s.fieldErrorCode(codes, operand) } };
+    }
+    if (operand == .captured_error and operand.captured_error.names.open) return error.UnsupportedExpression;
+    const wide = switch (operand) {
+        .wide => |v| v.ty,
+        .wide_int => |v| if (v.ty.bits() > 64) v.ty else null,
+        else => multiwordType(operand),
+    };
     var dispatch: ?UnionDispatch = null;
     var sw: switch_cases.Switch = undefined;
     var initial: Operand = undefined;
@@ -31068,10 +31193,15 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, ex
         initial = .typed(tag.tag, key_ref);
     } else {
         if (by_ref) return error.UnsupportedBody;
-        initial, sw = try s.typedSwitch(i, depth, .dispatch, operand);
+        if (wide) |ty| {
+            initial = .typed(usize_type, try WideDispatch.address(s, ty, operand));
+        } else initial, sw = try s.typedSwitch(i, depth, .dispatch, operand);
     }
     var writes = try LoopWrites.dispatch(.{ .program = p, .baseline = s.baseline, .snapshot = .none, .outer_block = null }, i, s);
-    if (writes.cursors.len != 0 or (dispatch == null and (writes.has_return or writes.scratch.len != 0))) return error.UnsupportedBody;
+    // A handler's writes would also need to join the success path.
+    if (result_value != null and result_value.?.outer != null and writes.scalars.len != 0) return error.UnsupportedBody;
+    if (writes.cursors.len != 0 or (dispatch == null and writes.scratch.len != 0)) return error.UnsupportedBody;
+    if (writes.has_return and dispatch == null and wide == null) return error.UnsupportedBody;
     for (writes.scratch.slice()) |ref| {
         if (writes.scalars.len == ir.max_loop_values) return error.TooManyLoopValues;
         const variable = s.variables.getPtr(ref).?;
@@ -31109,9 +31239,8 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, ex
         carried[len + 1] = &saved_result;
         len += 2;
     }
-    var value: LoopValue = .{ .depth = depth, .arg_type = expected };
     var seed: ir.Ref = undefined;
-    if (expression_form) {
+    if (result_value) |value| {
         seed = try s.coerce(.{ .literal = 0 }, byte);
         value.ref = seed;
         carried[len] = &value.ref;
@@ -31127,13 +31256,14 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, ex
         .dispatch = dispatch,
         .owner = i,
         .header = header,
-        .ty = if (operand == .boolean) .boolean else .{ .integer = key.ty },
+        .ty = if (operand == .boolean) .boolean else .{ .integer = wide orelse key.ty },
         .keys = keys,
         .carried = carried[0..len],
         .base = s.deferred.items.len,
         .enumeration = if (operand == .enum_value) operand.enum_value.ty else null,
         .record = if (operand == .packed_value) operand.packed_value.ty else null,
-        .value = if (expression_form) &value else null,
+        .errors = if (operand == .captured_error) operand.captured_error.names else null,
+        .value = result_value,
     };
     const parent = s.switch_loop;
     const outer_return = s.loop_return;
@@ -31144,12 +31274,16 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, ex
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     if (dispatch) |d| {
         try d.emit(s, i, node, key, depth);
+    } else if (wide) |ty| {
+        try WideDispatch.emit(s, i, node, ty, key.ref, depth);
     } else {
         const capture = p.zir.getSwitchBlock(i).payload_capture_placeholder.unwrap() orelse i;
         try s.bindConst(capture.toRef(), if (loop.enumeration) |e|
             .{ .enum_value = .{ .ty = e, .ref = key.ref } }
         else if (loop.record) |ty|
             .{ .packed_value = .{ .ty = ty, .ref = key.ref } }
+        else if (loop.errors) |codes|
+            .{ .captured_error = .{ .names = codes, .ref = key.ref } }
         else
             .typed(loop.ty, key.ref));
         defer _ = s.locals.remove(capture.toRef());
@@ -31162,8 +31296,8 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, ex
         try s.finishExit(saved_result);
         try s.afterGuard(taken.runtime);
     }
-    if (!expression_form) return .void_value;
-    if (value.ty == null) value.ty = expected;
+    const value = result_value orelse return .void_value;
+    if (value.ty == null) value.ty = value.arg_type;
     try value.finish(s, seed, active, null);
     return value.result();
 }

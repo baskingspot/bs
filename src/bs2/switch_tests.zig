@@ -77,6 +77,47 @@ test "packed switch checks the signed field cast only on redispatch" {
     }
 }
 
+test "wide redispatch carries across limbs and captures the current key" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: @Int(.unsigned, @bitSizeOf(usize) + 1) = 0xffffffffffffffff;
+        \\    var n: u8 = 0;
+        \\    again: switch (x) {
+        \\        0xffffffffffffffff...0x10000000000000001 => |v| {
+        \\            x = 0;
+        \\            n += 1;
+        \\            continue :again v + 1;
+        \\        },
+        \\        0x10000000000000002 => n += 10,
+        \\        2 => n += 20,
+        \\        else => unreachable,
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 13);
+}
+
+test "signed multiword redispatch orders negative spills and ranges across zero" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn visits(x: i193) u8 {
+        \\    var n: u8 = 0;
+        \\    again: switch (x) {
+        \\        -0x10000000000000000000000000000000000000001...-0xffffffffffffffffffffffffffffffffffffffff,
+        \\        -1...0 => |v| { n += 1; continue :again v + 1; },
+        \\        else => {},
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    return visits(-0x10000000000000000000000000000000000000001) * 10 + visits(-1);
+        \\}
+    , "start", 32);
+}
+
 test "packed switch loop keeps the result and redispatch key distinct" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -321,6 +362,70 @@ test "switch loop redispatches the new operand and carries only taken writes acr
         const expected = visits * 100 + if (n >= 4) @as(u32, 1007) else n;
         try tests.checkSource(&s, prefix ++ std.fmt.comptimePrint(" {d}", .{divisor}) ++ suffix, "startHere", expected);
     }
+}
+
+test "a typed error literal keeps its switch domain on continue" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u32 {
+        \\    const e: error{Z, A} = error.Z;
+        \\    const result: u32 = again: switch (e) {
+        \\        error.Z => continue :again error.
+    ;
+    const suffix = ", error.A => 513 }; return result; }";
+    try tests.checkSource(&s, prefix ++ "A" ++ suffix, "start", 513);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "B" ++ suffix, "start"));
+}
+
+test "error redispatch maps the whole replacement domain by name" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn run(e: error{ Z, A, B }, next: Next) u32 {
+        \\    const result: u32 = again: switch (e) {
+        \\        error.Z => continue :again next,
+        \\        error.A => 301,
+        \\        error.B => 702,
+        \\    };
+        \\    return result;
+        \\}
+        \\export fn start() u32 { return run(error.Z, error.B) * 10 + run(error.Z, error.A); }
+    ;
+    try tests.checkSource(&s, "const Next = error{B,A};" ++ body, "start", 7321);
+    try tests.checkSource(&s, "const Next = error{A,B};" ++ body, "start", 7321);
+    try testing.expectError(error.TypeMismatch, s.begin("const Next = error{A,B,C};" ++ body, "start"));
+    try tests.checkSource(&s, "const Next = error{B,A};" ++ body, "start", 7321);
+}
+
+test "labeled error handlers join only success and break across captured set edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u32 { const E = error{";
+    const body =
+        \\};
+        \\    const S = struct {
+        \\        fn run(eu: E!u32) u32 {
+        \\            const x = eu catch |err| a: switch (err) {
+        \\                error.Z => continue :a error.B,
+        \\                error.B => break :a 11,
+        \\                error.A => break :a 22,
+        \\            };
+        \\            const y = if (eu) |v| v * 2 else |err| b: switch (err) {
+        \\                error.Z => continue :b error.A,
+        \\                error.B => break :b 3,
+        \\                error.A => break :b 4,
+        \\            };
+        \\            return x + y;
+        \\        }
+        \\    };
+        \\    return S.run(300) + S.run(error.Z) * 100 + S.run(error.A) * 10 + S.run(error.B);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "Z,B,A" ++ body, "start", 2674);
+    try tests.checkSource(&s, prefix ++ "A,Z,B" ++ body, "start", 2674);
+    try testing.expectError(error.MissingSwitchCase, s.begin(prefix ++ "A,Z,B,C" ++ body, "start"));
+    try tests.checkSource(&s, prefix ++ "Z,B,A" ++ body, "start", 2674);
 }
 
 test "switch loop uses the enum tag for continue and the result type for break" {

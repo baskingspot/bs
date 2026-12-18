@@ -635,10 +635,15 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
                 switch (arg.tag) {
                     .decl_val, .decl_ref, .field_ptr, .dbg_stmt, .decl_literal, .int, .int_type => {},
                     .typeof_builtin, .type_info, .ref => if (tags[@backingInt(last)] != .reify_int) return error.UnsupportedSignature,
-                    .field_ptr_load, .bit_size_of => {
+                    .field_ptr_load, .bit_size_of, .add => {
                         if (tags[@backingInt(last)] != .reify_int) return error.UnsupportedSignature;
                         const ty = zir.instructions.items(.data)[@backingInt(last)].pl_node;
-                        if (zir.extraData(Inst.Bin, ty.payload_index).data.rhs != item.toRef()) return error.UnsupportedSignature;
+                        const width = zir.extraData(Inst.Bin, ty.payload_index).data.rhs;
+                        if (width == item.toRef()) continue;
+                        const sum = zir.instructions.get(@backingInt(width.toIndex() orelse return error.UnsupportedSignature));
+                        if (sum.tag != .add or arg.tag != .bit_size_of) return error.UnsupportedSignature;
+                        const operands = zir.extraData(Inst.Bin, sum.data.pl_node.payload_index).data;
+                        if (operands.lhs != item.toRef() and operands.rhs != item.toRef()) return error.UnsupportedSignature;
                     },
                     .extended => if (arg.data.extended.opcode != .std_lang_value) return error.UnsupportedSignature,
                     else => return error.UnsupportedSignature,

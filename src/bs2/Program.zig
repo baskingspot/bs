@@ -5400,7 +5400,16 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
         }) orelse return null },
         .error_union_type => blk: {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-            const set = try p.errorSet(bin.lhs, null) orelse return error.UnsupportedSignature;
+            var lhs = bin.lhs;
+            if (@TypeOf(resolver) != @TypeOf(null)) if (lhs.toIndex()) |idx| {
+                if (p.tag(idx) == .extended and p.data(idx).extended.opcode == .closure_get) {
+                    const scope = resolver.enclosing orelse return error.UnsupportedSignature;
+                    const capture = namespace.captures(&p.zir, scope.owner)[p.data(idx).extended.small].unwrap();
+                    if (capture != .instruction or p.tag(capture.instruction) != .error_set_decl) return error.UnsupportedSignature;
+                    lhs = capture.instruction.toRef();
+                }
+            };
+            const set = try p.errorSet(lhs, null) orelse return error.UnsupportedSignature;
             const payload = try p.typeValue(bin.rhs).scalar();
             if (payload.storage() == .qword) return error.UnsupportedSignature;
             break :blk try Result.errorScalar(payload, set);
