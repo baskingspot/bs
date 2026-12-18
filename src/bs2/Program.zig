@@ -6531,6 +6531,11 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const payload = generic.Callback.Binding.substitute(outer, bin.rhs);
+        if (payload.toIndex()) |opt| if (p.tag(opt) == .optional_type) {
+            const child = generic.Callback.Binding.substitute(outer, p.data(opt).un_node.operand);
+            const record = try p.callbackRecord(child, resolver, owner) orelse return error.UnsupportedSignature;
+            return .{ .error_record = .{ .payload = record, .errors = try p.errorSet(bin.lhs, resolver), .wrapper = .optional } };
+        };
         const record = try p.callbackRecord(payload, resolver, owner);
         // Cache the spelling of both sides, never an imported set or enum.
         if (payload.toIndex()) |index| if (record == null and p.namedSignatureType(index)) {

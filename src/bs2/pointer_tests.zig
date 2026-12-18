@@ -3454,6 +3454,35 @@ test "fallible callback fields reject distinct enum payloads and incompatible er
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn create() error{Busy}!Status { return error.Busy; }", "start"));
 }
 
+test "fallible optional record callbacks distinguish presence, null and error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const E = error{Busy};
+        \\const Item = struct { value: u32 };
+        \\const Other = struct { value: u32 };
+        \\const Table = struct { get: *const fn (u8) E!?Item };
+        \\fn read(t: *const Table, n: u8) u8 {
+        \\    const item = t.get(n) catch return 71;
+        \\    if (item == null) return 53;
+        \\    return @intCast(item.?.value - 1000);
+        \\}
+    ;
+    const body =
+        \\    if (n == 0) return error.Busy;
+        \\    if (n == 1) return null;
+        \\    return .{ .value = 1037 };
+        \\}
+        \\export fn start() u8 {
+        \\    const t: Table = .{ .get = get };
+    ;
+    const source = types ++ "fn get(n: u8) E!?Item {" ++ body;
+    inline for (.{ "2", "1", "0" }, .{ 37, 53, 71 }) |input, expected| {
+        try tests.checkSource(&s, source ++ "return read(&t, " ++ input ++ "); }", "start", expected);
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ "fn get(n: u8) E!?Other {" ++ body ++ "return read(&t, 2); }", "start"));
+}
+
 test "callback results require matching payloads and closed error sets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
