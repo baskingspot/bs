@@ -9,6 +9,47 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "ZON tuple fields retain both words and extended float precision" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const T = struct { u65, i66, f128, f128 };
+        \\    const expected: T = .{ 36893488147419103231, -36893488147419103232, 36893488147419103231.0, -0.125 };
+        \\    const actual: T = @import("nums.zon");
+        \\    if (actual[0] != expected[0] or actual[1] != expected[1]) return 1;
+        \\    if (actual[2] != expected[2] or actual[3] != expected[3]) return 2;
+        \\    return 42;
+        \\}
+    };
+    const nums: Session.Source = .{ .path = "nums.zon", .bytes = ".{ 0x1ffffffffffffffff, -0x20000000000000000, 0x1ffffffffffffffff, -0x1p-3 }" };
+    try helpers.checkFiles(&s, &.{ root, nums }, "main", 42);
+    try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, .{ .path = "nums.zon", .bytes = ".{ 0x20000000000000000, 0, 0, 0 }" } }, "main"));
+}
+
+test "ZON inferred aggregates, zero lanes and immutable integer addresses survive edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const data = @import("data.zon");
+        \\    const v: @Vector(0, f32) = @import("empty.zon");
+        \\    const expected: @Vector(0, f32) = .{};
+        \\    if (@TypeOf(v) != @TypeOf(expected) or @typeInfo(@TypeOf(v)).vector.child != f32) return 1;
+        \\    if (data[0].flag or data[1][1] != 123) return 2;
+        \\    if (@as(*const i16, @import("n.zon")).* != -1234) return 3;
+        \\    return data[0].label[1];
+        \\}
+    };
+    const empty: Session.Source = .{ .path = "empty.zon", .bytes = ".{}" };
+    const n: Session.Source = .{ .path = "n.zon", .bytes = "-1234" };
+    for ([_]u8{ 'o', 'a' }) |c| {
+        var text = ".{ .{ .flag = false, .label = \"foo\" }, .{ null, 123, .bar, .{} } }".*;
+        text[std.mem.find(u8, &text, "foo").? + 1] = c;
+        try helpers.checkFiles(&s, &.{ root, empty, n, .{ .path = "data.zon", .bytes = &text } }, "main", c);
+    }
+}
+
 test "ZON null has its own type distinct from an absent optional" {
     var s = Session.init(gpa);
     defer s.deinit();

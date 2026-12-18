@@ -778,6 +778,7 @@ const Local = union(enum) {
     widened_bytes: ir.Ref,
     bool_vector: ir.Ref,
     bool_lanes: []const ir.Ref,
+    empty_vector: Program.Vector,
     float_vector: []const ir.Ref,
     int_vector: Program.IntVector,
     wide_vector: Program.WideVector,
@@ -6224,7 +6225,7 @@ fn observeZon(s: *Sema, target: names.Path, order: u32, bytes: []const u8) !void
     try s.imports.append(s.arena, .{ .read = .{ .target = target, .order = order, .query = .{ .zon = bytes }, .result = true }, .reached = &.{} });
 }
 
-fn zonDocument(s: *Sema, i: Inst.Index) !?*const Zoir {
+fn zonDocument(s: *Sema, i: Inst.Index, scalar_pointer: bool) !?*const Zoir {
     const p = &s.file.program;
     const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
     const literal = p.zir.nullTerminatedString(imp.path);
@@ -6233,7 +6234,7 @@ fn zonDocument(s: *Sema, i: Inst.Index) !?*const Zoir {
     const root = Zoir.Node.Index.root.get(z);
     switch (root) {
         .string_literal, .enum_literal, .array_literal, .empty_literal, .struct_literal => {},
-        else => return null,
+        else => if (!scalar_pointer) return null,
     }
     try s.observeZon(.init(.{ .import = literal }, &.{}), s.next_order, input.bytes);
     s.next_order += 1;
@@ -6242,8 +6243,22 @@ fn zonDocument(s: *Sema, i: Inst.Index) !?*const Zoir {
 
 fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     const p = &s.file.program;
-    const z = try s.zonDocument(i) orelse return null;
+    const dest = pointer.decode(&p.zir, ty) catch null;
+    const single = dest != null and dest.?.passing == .read_only;
+    const z = try s.zonDocument(i, single) orelse return null;
     const root = Zoir.Node.Index.root.get(z);
+    if (single) {
+        const child = try p.scalarCastType(dest.?.elem);
+        if (child != .integer or child.integer.bits() == 0) return error.UnsupportedSignature;
+        const layout = child.layout();
+        const value = try zonConvert(child, try zonLeaf(root));
+        if (value != .integer) return error.TypeMismatch;
+        const bits = try s.constant(value.integer.number, child.integer);
+        const bytes = try s.arena.alloc(u8, layout.size);
+        constant_data.writeBits(bytes, bits.kind.constant);
+        const addr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+        return .{ .pointer = .{ .ptr = addr, .ty = child.integer, .writable = false, .local_storage = false } };
+    }
     if (root == .enum_literal) {
         const value: Local = .{ .enum_literal = root.enum_literal.get(z) };
         if (ty == .none or ty == .enum_literal_type) return value;
@@ -6251,9 +6266,8 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
         return tag;
     }
     if (ty == .none) {
-        if (root != .string_literal) return error.UnsupportedZonValue;
-        const str = try s.inlineString(.{ .literal = root.string_literal });
-        return str;
+        const inferred = try s.zonInferred(z, root, 0);
+        return inferred;
     }
     const ref = try p.typeOperand(ty);
     if (try s.pointerType(ref)) |ptr| {
@@ -6282,6 +6296,10 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
             const node = items.at(@intCast(n)).get(z);
             if (field.ty == .pointer) {
                 value.* = try s.zonSlice(z, node, field.ty.pointer);
+            } else if (field.ty.wordPair() != null or field.ty.extendedFloat()) {
+                const leaf = try zonLeaf(node);
+                const input: ScalarValue = if (field.ty.extendedFloat() and leaf == .integer) .literal(@floatFromInt(leaf.integer.number)) else leaf;
+                value.* = try s.tupleCoercion(field.ty, try s.scalarLocal(input));
             } else {
                 const scalar = try field.ty.scalar();
                 value.* = .typed(scalar, try s.zonBits(node, scalar));
@@ -6292,6 +6310,7 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     }
     if (try s.literalVector(ref)) |v| {
         const items = try zonItems(root, v.len);
+        if (v.len == 0) return .{ .empty_vector = v };
         const lane = try vectorScalar(v);
         const refs = try s.arena.alloc(ir.Ref, v.len);
         for (refs, 0..) |*r, n| r.* = try s.zonBits(items.at(@intCast(n)).get(z), lane);
@@ -6303,6 +6322,31 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     const ptr = try s.stackSpace(elem.layout());
     try s.zonRecord(z, root, ptr, 0, elem.record);
     return .{ .record = .{ .ptr = ptr, .ty = elem.record } };
+}
+
+fn zonInferred(s: *Sema, z: *const Zoir, node: Zoir.Node, depth: u32) anyerror!Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    switch (node) {
+        .string_literal => |str| return s.inlineString(.{ .literal = str }),
+        .enum_literal => |name| return .{ .enum_literal = name.get(z) },
+        .struct_literal => |record| {
+            const labels = try s.evaluation.scratch.alloc([]const u8, record.names.len);
+            const values = try s.arena.alloc(Local, labels.len);
+            for (record.names, labels, values, 0..) |name, *label, *value, n| {
+                label.* = name.get(z);
+                value.* = try s.zonInferred(z, record.vals.at(@intCast(n)).get(z), depth + 1);
+            }
+            return .{ .anonymous = .{ .ty = .{ .labels = labels, .fields = try s.inferredTupleFields(values) }, .values = values, .inferred = true } };
+        },
+        .array_literal, .empty_literal => {
+            const items = try zonList(node);
+            const values = try s.arena.alloc(Local, items.len);
+            for (values, 0..) |*value, n| value.* = try s.zonInferred(z, items.at(@intCast(n)).get(z), depth + 1);
+            return .{ .tuple = .{ .values = values, .fields = try s.inferredTupleFields(values), .inferred = true } };
+        },
+        .pos_inf, .neg_inf, .nan => return error.TypeMismatch,
+        else => return s.scalarLocal(try zonLeaf(node)),
+    }
 }
 
 fn zonSlice(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: pointer.Info) !Local {
@@ -11333,7 +11377,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return .{ .wide_enum = .{ .ty = slot.ty, .bits = (try s.loadWide(slot.ptr, slot.ty.tag)).wide } };
                 }
                 if (local == .wide_int or local == .spill) return local;
-                if (local == .indirect_vector or local.extendedVector() != null) return local;
+                if (local == .empty_vector or local == .indirect_vector or local.extendedVector() != null) return local;
                 if (local == .vector_storage) return s.loadVector(local.vector_storage);
                 if (local == .indirect_vector_slot) return .{ .indirect_vector = try local.indirect_vector_slot.snapshot(s) };
                 if (local == .tuple_storage) return local.tuple_storage.snapshot(s);
@@ -16297,6 +16341,14 @@ fn emptyAggregate(s: *Sema, ty: Inst.Ref, declared: ?Inst.Ref, depth: u32) !Loca
     const p = &s.file.program;
     if (try s.tupleType(ty)) |fields| return s.typedTuple(fields, .{ .positional = &.{} }, declared, depth);
     const ref = try p.typeOperand(ty);
+    if (try s.literalVector(ref)) |v| {
+        if (v.len != 0) return error.ArrayLengthMismatch;
+        if (declared) |dest| {
+            const target = try s.literalVector(dest) orelse return error.TypeMismatch;
+            if (!std.meta.eql(target, v)) return error.TypeMismatch;
+        }
+        return .{ .empty_vector = v };
+    }
     if (try s.isArrayType(ref.toIndex() orelse return error.TypeMismatch)) {
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
         return s.initArray(try query.array(.{ .ty = ty, .operands = &.{} }, declared), null, depth);
@@ -25933,6 +25985,7 @@ fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
 }
 
 fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
+    if (local == .empty_vector) return .{ .vector = .{ .len = 0, .elem = try local.empty_vector.lane.child().scalar() } };
     if (local == .undef) switch (local.undef) {
         .array => |array| return .{ .array = array },
         .vector => |v| return .{ .vector = .{ .len = v.len, .elem = try v.lane.child().scalar() } },
@@ -26418,6 +26471,7 @@ fn recordIdentity(local: Local) ?*const Program.Record {
 
 fn localShape(s: *Sema, local: Local) !?Local {
     if (local == .pair_array) return .{ .pair_array_type = .{ .len = @intCast(local.pair_array.lanes.len), .lane = local.pair_array.lane } };
+    if (local == .empty_vector) return .{ .type_value = .{ .vector = local.empty_vector } };
     if (local == .indirect_vector) return .{ .type_value = .{ .vector = local.indirect_vector.ty } };
     if (local == .vector_arg) return .{ .type_value = .{ .vector = local.vector_arg.ty } };
     if (local == .optional_wide) return .{ .type_value = (try optionalScalarType(local.optional_wide.child)).? };
@@ -27073,7 +27127,7 @@ fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
         if (item.ty.toIndex()) |idx| if (isTupleDecl(p, idx)) return error.UnsupportedSignature;
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
         const ty = try query.pointerOrOptionalType(item.ty, depth) orelse try s.boundType(item.ty);
-        if (!ty.is(.void_type) and !ty.is(.comptime_int_type) and ty != .pointer and ty != .single_pointer) _ = try ty.scalar();
+        if (!ty.is(.void_type) and !ty.is(.comptime_int_type) and ty != .pointer and ty != .single_pointer and ty.wordPair() == null and !ty.extendedFloat()) _ = try ty.scalar();
         field.* = .{ .ty = ty };
         if (item.default != .none) {
             const operand = try aggregate.Tuple.operand(&p.zir, item.default);
@@ -27177,12 +27231,15 @@ fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Loc
         const ptr = ty.pointer;
         return .{ .sequence = try s.sequenceAs(ref, Program.Result.fromSlice(ptr).slice, depth + 1) };
     }
-    if (ty.is(.void_type) or ty.is(.comptime_int_type)) return s.tupleCoercion(ty, try s.infer(ref, depth + 1, null));
+    if (ty.wordPair()) |int| return .{ .wide = try s.wideValue(ref, depth + 1, int) };
+    if (ty.is(.void_type) or ty.is(.comptime_int_type) or ty.extendedFloat()) return s.tupleCoercion(ty, try s.infer(ref, depth + 1, null));
     const scalar = try ty.scalar();
     return .typed(scalar, try s.scalarValue(scalar, ref, depth + 1));
 }
 
 fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
+    if (ty.wordPair()) |int| return .{ .wide = try s.wideOperand(value, int) };
+    if (ty.extendedFloat()) return .{ .extended_float = try s.extendedCast(ty.ref, value, false) };
     if (ty.is(.void_type)) return if (value == .void_value) value else error.TypeMismatch;
     if (ty.is(.comptime_int_type)) {
         if (value != .integer) return error.TypeMismatch;
@@ -27302,7 +27359,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             if ((try seq.sliceInfo(s)).child == byte) continue;
         }
         switch (element.*) {
-            .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .enum_value, .tuple, .void_value => {},
+            .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
@@ -30586,7 +30643,7 @@ fn sequenceAs(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32)
     const p = &s.file.program;
     if (arg.toIndex()) |i| if (p.tag(i) == .import and passing.isSlice() and !s.locals.contains(arg)) {
         if (passing.isMutableSlice() or !elem.same(.{ .scalar = .{ .integer = byte } })) return error.TypeMismatch;
-        const z = try s.zonDocument(i) orelse return error.TypeMismatch;
+        const z = try s.zonDocument(i, false) orelse return error.TypeMismatch;
         const str = try s.zonBytes(z, Zoir.Node.Index.root.get(z));
         return s.coerceSequence(arg, str.sequence, target);
     };
