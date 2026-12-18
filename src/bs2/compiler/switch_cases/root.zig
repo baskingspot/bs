@@ -66,7 +66,7 @@ pub const Arm = struct {
     index: ?Zir.UnwrappedSwitchBlock.Case.Index,
     terminal_statements: bool,
     forwarded_error: ?[]const u8,
-    /// Only a single item, not a singleton range, makes a capture known.
+    /// A single label or an inline specialization makes a capture known.
     capture_item: ?*const Range = null,
 
     pub fn init(body: []const Inst.Index, result: Inst.Ref, index: ?Zir.UnwrappedSwitchBlock.Case.Index) Arm {
@@ -79,6 +79,7 @@ pub const Selection = struct {
     body: []const Inst.Index,
     capture: Inst.SwitchBlock.ProngInfo.Capture,
     capture_items: []const Item,
+    tag_capture: bool,
 
     pub fn expression(sel: Selection, zir: Zir, target: Inst.Index) !Inst.Ref {
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0 };
@@ -113,7 +114,7 @@ pub fn selectFallback(block: Zir.UnwrappedSwitchBlock) !Selection {
     if (block.prong_infos.len != 0 or block.has_continue or block.has_under) return error.UnsupportedExpression;
     const arm = block.else_case orelse return error.UnsupportedExpression;
     if (arm.is_inline or arm.has_tag_capture or arm.capture == .by_ref) return error.UnsupportedExpression;
-    return .{ .body = arm.body, .index = arm.index, .capture = arm.capture, .capture_items = &.{} };
+    return .{ .body = arm.body, .index = arm.index, .capture = arm.capture, .capture_items = &.{}, .tag_capture = false };
 }
 
 /// Validate against the enum carried by the field, not the field tag.
@@ -140,11 +141,13 @@ pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, 
     defer seen.deinit(arena);
     var sel = try selectNamed(zir, block, fields, &seen, true, active, labels);
     // Field access can put a ref before the payload's debug binding.
-    if (sel.capture != .none) {
+    if (sel.capture != .none or sel.tag_capture) {
         const tags = zir.instructions.items(.tag);
         const n: usize = @intFromBool(sel.body.len != 0 and tags[@backingInt(sel.body[0])] == .ref);
         if (sel.body.len > n and tags[@backingInt(sel.body[n])] == .dbg_var_val)
             sel.body = sel.body[n + 1 ..];
+        if (sel.capture != .none and sel.tag_capture and sel.body.len != 0 and tags[@backingInt(sel.body[0])] == .dbg_var_val)
+            sel.body = sel.body[1..];
     }
     return sel;
 }
@@ -173,8 +176,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             if (seen.isSet(index)) return error.UnsupportedExpression;
             seen.set(index);
             if (is_union) {
-                if (info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
-                if (info.capture != .none and members.values()[index] == .void_type) return error.UnsupportedExpression;
+                if (!info.is_inline and (info.has_tag_capture or (info.capture != .none and members.values()[index] == .void_type))) return error.UnsupportedExpression;
                 if (index != key) continue;
             } else {
                 if (members.values()[index] != key) continue;
@@ -182,18 +184,18 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
                 if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer and key != .@"struct" and key != .@"enum" and key != .@"union") or
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
-            selected = .{ .index = c.index, .body = arm, .capture = info.capture, .capture_items = c.item_infos };
+            // An inline group binds the active field alone, without peer resolution.
+            selected = .{ .index = c.index, .body = arm, .capture = info.capture, .capture_items = if (is_union and info.is_inline) &.{} else c.item_infos, .tag_capture = info.has_tag_capture };
         }
     }
     const covered = exhaustive and seen.count() == seen.capacity();
     if (covered != (block.else_case == null)) return error.UnsupportedExpression;
     if (block.else_case) |other| {
-        if ((is_union or selected == null) and (other.capture != .none or other.has_tag_capture)) return error.UnsupportedExpression;
-        if (is_union and other.is_inline) return error.UnsupportedExpression;
+        if (!(is_union and other.is_inline) and (is_union or selected == null) and (other.capture != .none or other.has_tag_capture)) return error.UnsupportedExpression;
     }
     if (selected) |sel| return sel;
     const other = block.else_case.?;
-    return .{ .index = other.index, .body = other.body, .capture = .none, .capture_items = &.{} };
+    return .{ .index = other.index, .body = other.body, .capture = other.capture, .capture_items = &.{}, .tag_capture = other.has_tag_capture };
 }
 
 /// Primitive type labels are single breaks to the switch. Never skip
@@ -218,12 +220,12 @@ pub fn selectType(zir: Zir, i: Inst.Index, key: Inst.Ref) !Selection {
             seen.set(@backingInt(label));
             if (label != key) continue;
             if (info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
-            selected = .{ .index = c.index, .body = body, .capture = info.capture, .capture_items = c.item_infos };
+            selected = .{ .index = c.index, .body = body, .capture = info.capture, .capture_items = c.item_infos, .tag_capture = false };
         }
     }
     if (selected) |sel| return sel;
     if (other.has_tag_capture or other.capture == .by_ref) return error.UnsupportedExpression;
-    return .{ .index = other.index, .body = other.body, .capture = other.capture, .capture_items = &.{} };
+    return .{ .index = other.index, .body = other.body, .capture = other.capture, .capture_items = &.{}, .tag_capture = false };
 }
 
 /// Cases and ranges live in arena (including partial allocations on error).
@@ -234,7 +236,9 @@ pub fn decode(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32) !Switch
 
 /// A direct `else => return error.Name` has no value or preceding effects.
 pub fn errorFallback(zir: Zir, block: Zir.UnwrappedSwitchBlock) ?Inst.Index {
-    return directExit(zir, (block.else_case orelse return null).body, .ret_err_value);
+    const other = block.else_case orelse return null;
+    if (other.is_inline) return null;
+    return directExit(zir, other.body, .ret_err_value);
 }
 
 pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index {
@@ -292,12 +296,16 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     if ((named or boolean or record) and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const catching = tag == .switch_block_err_union or mode == .error_statement;
+    const closed_tags: ?[]const i130 = if (named and !catching) labels.closedTags() else null;
+    const specialize = (scalar or closed_tags != null) and mode != .dispatch;
+    const inline_else = specialize and block.else_case != null and block.else_case.?.is_inline;
     const recovery = tag == .switch_block_err_union and mode == .catch_return;
     const residual = if (block.else_case) |fallback| catching and fallback.capture == .by_val and
         !(recovery and zir.instructions.items(.tag)[@backingInt(fallback.body[fallback.body.len - 1])] == .@"break") else false;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
-        if (!residual and fallback.capture != .none and !((by_value or recovery) and fallback.capture == .by_val)) return error.UnsupportedExpression;
-        if (fallback.is_inline and !recovery and (!record or mode == .dispatch)) return error.UnsupportedExpression;
+        const bind = by_value or recovery or (inline_else and mode != .inline_loop);
+        if (!residual and fallback.capture != .none and !(bind and fallback.capture == .by_val)) return error.UnsupportedExpression;
+        if (fallback.is_inline and !recovery and !inline_else) return error.UnsupportedExpression;
         if (fallback.has_tag_capture) return error.UnsupportedExpression;
         captured = fallback.capture == .by_val;
         if (residual) break :blk try reader.forward(fallback.body, .@"else", block);
@@ -323,8 +331,9 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     while (it.next()) |c| {
         const info = c.prong_info;
         const capture = catching and info.capture == .by_val;
-        if (info.capture != .none and !capture and !(by_value and info.capture == .by_val)) return error.UnsupportedExpression;
-        if (info.has_tag_capture or (info.is_inline and !recovery and (!scalar or mode == .dispatch))) return error.UnsupportedExpression;
+        const bind = by_value or (specialize and info.is_inline and mode != .inline_loop);
+        if (info.capture != .none and !capture and !(bind and info.capture == .by_val)) return error.UnsupportedExpression;
+        if (info.has_tag_capture or (info.is_inline and !recovery and !specialize)) return error.UnsupportedExpression;
         captured = captured or info.capture == .by_val;
         const raw = reader.take(info.body_len);
         const forward = capture and !(recovery and zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])] == .@"break");
@@ -396,37 +405,17 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         }
     }
     const bits = if (scalar) try labels.validate(ranges[0..used]) else null;
-    const complete = coversDomain(ranges[0..used], bits) catch |err| return if (named or boolean or record) err else error.UnsupportedExpression;
-    if (!named) {
+    const covered = coversDomain(ranges[0..used], bits) catch |err| return if (named or boolean or record) err else error.UnsupportedExpression;
+    if (!named or closed_tags != null) {
+        const complete = if (closed_tags) |values| used == values.len else covered;
         if (complete != (other == null)) {
-            if (!boolean and !record) return error.UnsupportedExpression;
+            if (!named and !boolean and !record) return error.UnsupportedExpression;
             return if (complete) error.UnreachableElse else error.MissingSwitchCase;
         }
-        var cases = try expandInline(arena, storage, block.prong_infos, max_items - used);
-        var fallback = other;
-        // Packed values have one key per bit pattern. Inline else needs a
-        // constant capture for each remaining pattern, within the same budget.
-        if (record and other != null and block.else_case.?.is_inline) {
-            const size = @as(u128, 1) << bits.?;
-            if (size > max_items) return error.ExpressionTooDeep;
-            const missing = try arena.alloc(Range, @as(usize, @intCast(size)) - used);
-            const all = try arena.alloc(Case, cases.len + missing.len);
-            @memcpy(all[0..cases.len], cases);
-            var n = cases.len;
-            for (0..@intCast(size)) |value| {
-                for (ranges[0..used]) |item| {
-                    if (item.first == value) break;
-                } else {
-                    const one = missing[n - cases.len ..][0..1];
-                    one[0] = .{ .first = value, .last = value };
-                    all[n] = .{ .ranges = one, .arm = other.? };
-                    all[n].arm.capture_item = &one[0];
-                    n += 1;
-                }
-            }
-            cases = all;
-            fallback = null;
-        }
+        if (complete and used == 0) return error.UnsupportedExpression;
+        const missing = if (inline_else) try complement(arena, ranges[0..used], max_items - used, closed_tags, bits, if (scalar and bits != null) labels.minimum() else 0) else &.{};
+        const cases = try expandInline(arena, storage, block.prong_infos, max_items - used - missing.len, missing, other);
+        const fallback = if (inline_else) null else other;
         const explicit = cases.len - @intFromBool(fallback == null);
         return .{
             .operand = block.main_operand,
@@ -487,9 +476,35 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     return .{ .operand = block.main_operand, .cases = storage[0..n_cases], .fallback = other.?, .ranges = ranges };
 }
 
+/// Check the cardinality before walking the complement. Jump over entire
+/// covered intervals, even if one spans almost the whole u64 domain.
+fn complement(arena: Allocator, ranges: []const Range, remaining: usize, tags: ?[]const i130, bits: ?u7, minimum: i128) ![]const Range {
+    var count: i130 = if (tags) |values| values.len else @as(i130, 1) << (bits orelse return error.UnsupportedExpression);
+    for (ranges) |range| count -= @as(i130, range.last) - range.first + 1;
+    if (count > remaining) return error.ExpressionTooDeep;
+    const missing = try arena.alloc(Range, @intCast(count));
+    var cursor: i130 = minimum;
+    for (missing) |*item| {
+        while (true) {
+            const value = if (tags) |values| values[@intCast(cursor)] else cursor;
+            cursor += 1;
+            for (ranges) |range| {
+                if (value < range.first or value > range.last) continue;
+                if (tags == null) cursor = @as(i130, range.last) + 1;
+                break;
+            } else {
+                const n = std.math.cast(i128, value) orelse return error.UnsupportedExpression;
+                item.* = .{ .first = n, .last = n };
+                break;
+            }
+        }
+    }
+    return missing;
+}
+
 /// An inline item supplies its own constant, even when the operand is
 /// runtime. Charge each extra comparison before allocating or iterating.
-fn expandInline(arena: Allocator, cases: []const Case, infos: []const Inst.SwitchBlock.ProngInfo, remaining: usize) ![]const Case {
+fn expandInline(arena: Allocator, cases: []const Case, infos: []const Inst.SwitchBlock.ProngInfo, remaining: usize, missing: []const Range, other: ?Arm) ![]const Case {
     var extra: usize = 0;
     var singles: usize = 0;
     for (cases, infos) |case, info| {
@@ -501,9 +516,9 @@ fn expandInline(arena: Allocator, cases: []const Case, infos: []const Inst.Switc
             singles += 1 + @as(usize, @intCast(span));
         }
     }
-    if (singles == 0) return cases;
+    if (singles == 0 and missing.len == 0) return cases;
     const items = try arena.alloc(Range, singles);
-    const result = try arena.alloc(Case, cases.len + singles);
+    const result = try arena.alloc(Case, cases.len + singles + missing.len);
     var used: usize = 0;
     var n: usize = 0;
     for (cases, infos) |case, info| {
@@ -523,6 +538,11 @@ fn expandInline(arena: Allocator, cases: []const Case, infos: []const Inst.Switc
                 if (value == range.last) break;
             }
         }
+    }
+    for (missing, 0..) |*item, index| {
+        result[n] = .{ .ranges = missing[index..][0..1], .arm = other.? };
+        result[n].arm.capture_item = item;
+        n += 1;
     }
     return result[0..n];
 }
@@ -564,6 +584,7 @@ const Reader = struct {
             if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and tags[@backingInt(r.target)] == .switch_block)) return error.UnsupportedBody;
             switch (tags[@backingInt(i)]) {
                 .block, .switch_block, .loop, .@"try" => {},
+                .block_comptime => if (r.mode == .error_statement) return error.UnsupportedBody,
                 else => return error.UnsupportedBody,
             }
         }
@@ -855,6 +876,64 @@ test "interval coverage agrees with marking each i3 value" {
     try testing.expect(try coversDomain(&.{.{ .first = std.math.minInt(i64), .last = std.math.maxInt(i64) }}, 64));
 }
 
+test "inline else specializes the complement of every pair of disjoint i3 ranges" {
+    const Labels = struct {
+        const Self = @This();
+        const named = false;
+        boolean: bool = false,
+        record: ?void = null,
+
+        fn packedLabel(_: Self, _: Inst.Ref) !i128 {
+            return error.UnsupportedExpression;
+        }
+
+        fn validate(_: Self, _: []const Range) !?u7 {
+            return 3;
+        }
+
+        fn qualified(_: Self, _: Inst.Ref) !i128 {
+            return error.UnsupportedExpression;
+        }
+
+        fn minimum(_: Self) i128 {
+            return -4;
+        }
+    };
+    for (0..8) |a| for (a..8) |b| for (b + 1..8) |c| for (c..8) |d| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const values = [_]i8{ -4, -3, -2, -1, 0, 1, 2, 3 };
+        const pattern = "fn f(x: i3) i3 {{ return switch (x) {{ {d}...{d} => 0, inline {d}...{d} => |v| v, inline else => |v| v }}; }}";
+        const source = try alloc.printSentinel(pattern, .{ values[c], values[d], values[a], values[b] }, 0);
+        const f = try Fixture.init(alloc, source);
+        const Kind = enum { ordinary, specialized, missing };
+        var expected: [8]Kind = @splat(.missing);
+        @memset(expected[a .. b + 1], .specialized);
+        @memset(expected[c .. d + 1], .ordinary);
+        if (std.mem.findScalar(Kind, &expected, .missing) == null) {
+            try testing.expectError(error.UnsupportedExpression, decodeCases(alloc, f.zir, f.index, 8, Labels{}, .expression));
+            continue;
+        }
+        const limit: u32 = @intCast(1 + expected.len - std.mem.countScalar(Kind, &expected, .ordinary));
+        const sw = try decodeCases(alloc, f.zir, f.index, limit, Labels{}, .expression);
+        try testing.expectError(error.ExpressionTooDeep, decodeCases(alloc, f.zir, f.index, limit - 1, Labels{}, .expression));
+        for (expected, values) |kind, x| {
+            const arm = sw.select(x).?;
+            try testing.expectEqual(kind == .missing, std.meta.eql(arm.index.?, .@"else"));
+            if (kind == .ordinary) try testing.expect(arm.capture_item == null) else try testing.expectEqual(x, arm.capture_item.?.first);
+        }
+    };
+}
+
+test "inline else skips a nearly full u64 interval and bounds an empty label list" {
+    const max = std.math.maxInt(u64);
+    const missing = try complement(testing.allocator, &.{.{ .first = 1, .last = max - 1 }}, 2, null, 64, 0);
+    defer testing.allocator.free(missing);
+    try testing.expectEqualSlices(Range, &.{ .{ .first = 0, .last = 0 }, .{ .first = max, .last = max } }, missing);
+    try testing.expectError(error.ExpressionTooDeep, complement(testing.allocator, &.{}, 63, null, 64, 0));
+}
+
 test "switch loop distinguishes replacement from result and checks the owner" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -884,6 +963,9 @@ test "catch switch partitions private codes before choosing a default" {
             return l.names.len;
         }
         fn openTags(_: Self) ?[]const i128 {
+            return null;
+        }
+        fn closedTags(_: Self) ?[]const i130 {
             return null;
         }
         fn errorNames(l: Self) []const []const u8 {

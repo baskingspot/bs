@@ -1255,6 +1255,60 @@ test "exhaustive scalar switches capture the one evaluated operand" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "inline union captures preserve the selected payload, tag and address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn answer() u8 {
+        \\    const Tag = enum(u8) { a = 90, b = 3 };
+        \\    const U = union(Tag) { a: u16, b: u8 };
+        \\    const x = U{ .b = 39 };
+        \\    const One = union(enum) { n: u8 };
+        \\    var y: One = undefined;
+        \\    switch (y) {
+        \\        inline else => |*p, tag| {
+        \\            if (tag != .n) return 1;
+        \\            p.* = 3;
+        \\        },
+        \\    }
+        \\    switch (x) {
+        \\        inline .a, .b => |v, tag| {
+        \\            if (@TypeOf(v) != u8 or @backingInt(tag) != y.n) return 2;
+        \\            return v + y.n;
+        \\        },
+        \\    }
+        \\}
+    , "answer", 42);
+}
+
+test "inline else captures sparse enum tags and the signed gaps at runtime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const E = enum(u8) { a = 90, b = 3, c = 47, d = 1 };
+        \\fn pick(x: E) u8 {
+        \\    switch (x) {
+        \\        .b, .d => {},
+        \\        inline else => |v| comptime if (@backingInt(v) < 47) @compileError("unexpected"),
+        \\    }
+        \\    return switch (x) {
+        \\        inline .b, .d => |v| @backingInt(v) + 10,
+        \\        inline else => |v| @backingInt(v),
+        \\    };
+        \\}
+        \\fn gap(x: i3) i8 { return switch (x) { -3...-1, 1...2 => 7, inline else => |v| v }; }
+        \\export fn answer() u8 {
+        \\    if (pick(.a) != 90 or pick(.b) != 13 or pick(.c) != 47 or pick(.d) != 11) return 1;
+        \\    if (gap(-4) != -4 or gap(-3) != 7 or gap(0) != 0 or gap(3) != 3) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "answer", 42);
+    var bad = source.*;
+    bad[std.mem.find(u8, source, "< 47").? + 3] = '8';
+    try testing.expectError(error.ComptimeError, s.compile(&bad, "answer"));
+}
+
 test "switch checks every label before selecting a constant arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

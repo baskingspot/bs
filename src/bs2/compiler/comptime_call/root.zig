@@ -206,6 +206,14 @@ pub fn valueBlock(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, 
     return .{ .statements = nodes[0 .. nodes.len - @intFromBool(explicit)], .body = body[0 .. body.len - 1], .fallback = fallback };
 }
 
+/// An unbraced comptime if yields the conditional directly instead of
+/// wrapping it in ensure_result_used like a statement inside braces.
+pub fn ifStatement(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) !Inst.Index {
+    const body = try checkedBody(tree, zir, node, block, null);
+    if (body.len != 2 or breakOperand(zir, body) != body[0].toRef() or zir.instructions.items(.tag)[@backingInt(body[0])] != .block) return error.UnsupportedBody;
+    return body[0];
+}
+
 pub fn blockBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) error{UnsupportedBody}![]const Inst.Index {
     const body = try checkedBody(tree, zir, node, block, null);
     if (zir.instructions.items(.data)[@backingInt(body[body.len - 1])].@"break".operand != .void_value) return error.UnsupportedBody;

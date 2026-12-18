@@ -1392,6 +1392,11 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                     try s.infer(plan.fallback, 0, null);
                 break :block;
             }
+            if (p.tree.nodeTag(node) == .@"comptime" and p.tree.fullIf(p.tree.nodeData(node).node) != null) {
+                const conditional = try comptime_call.ifStatement(p.tree, p.zir, node, root);
+                if (try s.statementIf(conditional, p.tree.nodeData(node).node, null, 0)) return s.finish(.qword);
+                return s.wrapBlock(&.{}, &.{});
+            }
             const body = try comptime_call.blockBody(p.tree, p.zir, node, root);
             const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node) orelse return error.UnsupportedBody;
             return s.wrapBlock(statements, body);
@@ -19629,6 +19634,12 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     }
     // An unbraced expression supplies the break operand rather than
     // carrying AstGen's statement flag or an ensure_result_used.
+    if (p.tree.nodeTag(target) == .@"comptime" and p.tree.fullIf(p.tree.nodeData(target).node) != null) {
+        if (try p.breakTarget(last) != block) return error.UnsupportedBody;
+        const expr = p.data(last).@"break".operand.toIndex() orelse return error.UnsupportedBody;
+        if (p.tag(expr) != .block_comptime) return error.UnsupportedBody;
+        return s.checkBlock(s.caller, expr, target, result);
+    }
     const nested = p.tree.fullIf(target) != null or p.tree.nodeTag(target) == .@"catch";
     const dispatch = p.tree.fullSwitch(target) != null;
     const each = p.tree.fullFor(target) != null;
@@ -27372,10 +27383,22 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             const labels: SwitchLabels = .{ .sema = s, .owner = i, .ty = .{ .enumeration = tag.ty } };
             break :blk .{ &ty.fields, tag.index, try switch_cases.selectUnion(s.arena, p.zir, block, &ty.fields, tag.index, labels) };
         };
+        if (selected.tag_capture) {
+            const tag = knownTag(local) orelse return error.UnsupportedUnionTag;
+            const capture = block.tag_capture_placeholder.unwrap() orelse i;
+            try s.locals.put(s.arena, capture.toRef(), try s.enumValue(i, tag.ty, local));
+        }
         if (selected.capture != .none) {
             const capture = block.payload_capture_placeholder.unwrap() orelse i;
             var payload: Local = if (selected.capture == .by_ref) blk: {
-                if (!by_ref or local != .union_value) return error.UnsupportedExpression;
+                if (!by_ref) return error.UnsupportedExpression;
+                if (local == .union_slot) {
+                    const slot = local.union_slot;
+                    const member = try s.unionMember(slot, fields.keys()[active]);
+                    if (member != .scalar or member.scalar != .integer) return error.UnsupportedUnionType;
+                    break :blk .{ .pointer = .{ .ptr = try s.fieldPtr(slot.ptr, slot.storage.payload_offset), .ty = member.scalar.integer, .writable = slot.writable, .local_storage = true } };
+                }
+                if (local != .union_value) return error.UnsupportedExpression;
                 break :blk .{ .pointer = local.union_value.address orelse return error.UnsupportedUnionType };
             } else if (local == .tagged_field) try s.variantPayload(local, active) else try s.loadVariant(local, fields.keys()[active]);
             if (selected.capture_items.len > 1) {
@@ -27506,11 +27529,12 @@ fn selectType(s: *Sema, i: Inst.Index, ty: Program.TypeValue) !switch_cases.Sele
 
 // AstGen normally reuses the switch result instruction for the arm payload.
 fn endSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection) void {
-    if (sel.capture == .none) return;
+    if (sel.capture == .none and !sel.tag_capture) return;
     // expand still has to evaluate the selected return operand in this scope.
     if (s.folded_return) |ret| if (ret.* != null) return;
-    const capture = s.file.program.zir.getSwitchBlock(i).payload_capture_placeholder.unwrap() orelse i;
-    _ = s.locals.remove(capture.toRef());
+    const block = s.file.program.zir.getSwitchBlock(i);
+    if (sel.tag_capture) _ = s.locals.remove((block.tag_capture_placeholder.unwrap() orelse i).toRef());
+    if (sel.capture != .none) _ = s.locals.remove((block.payload_capture_placeholder.unwrap() orelse i).toRef());
 }
 
 const ScalarLabels = struct {
@@ -27531,11 +27555,17 @@ const ScalarLabels = struct {
     pub fn validate(labels: ScalarLabels, ranges: []const switch_cases.Range) !?u7 {
         if (labels.boolean) return 1;
         const ty = labels.ty orelse return null;
+        if (ty.bits() > 64) return error.UnsupportedExpression;
         for (ranges) |range| {
             try labels.sema.checkRange(range.first, ty);
             try labels.sema.checkRange(range.last, ty);
         }
         return @intCast(ty.bits());
+    }
+
+    pub fn minimum(labels: ScalarLabels) i128 {
+        const ty = labels.ty.?;
+        return if (ty.signedness() == .unsigned) 0 else @intCast(-ty.maximum() - 1);
     }
 
     pub fn qualified(labels: ScalarLabels, ref: Inst.Ref) anyerror!i128 {
@@ -27576,6 +27606,11 @@ const SwitchLabels = struct {
 
     pub fn openTags(labels: SwitchLabels) ?[]const Literal {
         if (labels.ty != .enumeration or !labels.ty.enumeration.nonexhaustive) return null;
+        return labels.ty.enumeration.fields.values();
+    }
+
+    pub fn closedTags(labels: SwitchLabels) ?[]const Literal {
+        if (labels.ty != .enumeration or labels.ty.enumeration.nonexhaustive) return null;
         return labels.ty.enumeration.fields.values();
     }
 
@@ -27677,7 +27712,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
     }, depth, arm_mode);
     // Only the comparisons use the carrier. Each arm rebinds the bits of
     // this nominal value, including when an inline capture becomes known.
-    if (operand == .packed_value) if (sw.capture) |capture| try s.locals.put(s.arena, capture.ref, operand);
+    if (operand == .packed_value or operand == .enum_value) if (sw.capture) |capture| try s.locals.put(s.arena, capture.ref, operand);
     return .{ key, sw };
 }
 
@@ -27687,9 +27722,12 @@ fn bindSwitchCapture(s: *Sema, key: Operand, sw: switch_cases.Switch, arm: switc
     if (arm.capture_item) |item| if (key == .value) {
         value = .typed(key.value.ty, try s.add(try s.constant(item.first, key.value.ty)));
     };
-    if (s.locals.getPtr(capture.ref)) |bound| if (bound.* == .packed_value) {
-        bound.packed_value.ref = value.value.ref;
-        return;
+    if (s.locals.getPtr(capture.ref)) |bound| switch (bound.*) {
+        inline .packed_value, .enum_value => |*v| {
+            v.ref = value.value.ref;
+            return;
+        },
+        else => {},
     };
     try s.locals.put(s.arena, capture.ref, if (capture.boolean) .{ .boolean = value.value.ref } else .{ .integer = value });
 }
