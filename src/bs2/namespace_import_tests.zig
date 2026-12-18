@@ -128,6 +128,31 @@ test "local method lookup cannot skip the container's comptime effects" {
     , "answer"));
 }
 
+test "import equality follows the resolved file across alias edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_][:0]const u8{
+        "pub const target = @import(\"a.zig\");",
+        "pub const target = @import(\"b.zig\");",
+    }, [_]u8{ 19, 3 }) |router, expected| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes =
+            \\const chosen = @import("router.zig").target;
+            \\export fn answer() u8 {
+            \\    if (@import("a.zig") != @import("./a.zig")) return 0;
+            \\    return if (chosen == @import("a.zig")) 19 else 3;
+            \\}
+            },
+            .{ .path = "router.zig", .bytes = router },
+            .{ .path = "a.zig", .bytes = "" },
+            .{ .path = "b.zig", .bytes = "" },
+        };
+        try tests.checkFiles(&s, &files, "answer", expected);
+    }
+}
+
 test "@hasDecl on a direct import reaches only the selected namespace" {
     const files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
