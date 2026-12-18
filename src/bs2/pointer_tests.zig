@@ -1894,6 +1894,49 @@ test "imported file record literals project defaults and rebind private callback
     try tests.checkFiles(&s, &files, "start", 38);
 }
 
+test "indirect calls snapshot imported tagged unions and check nominal parameter identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub const Clock = enum { real, pub const Stamp = struct { ticks: u64 }; };
+        \\pub const Timeout = union(enum) { none, duration: u32, deadline: Clock.Stamp };
+        \\pub const Other = union(enum) { none, duration: u32, deadline: Clock.Stamp };
+        \\pub const Table = struct { wait: *const fn (?*anyopaque, *const u32, u32, Timeout) error{Canceled}!void };
+    ;
+    const root =
+        \\const api = @import("api.zig");
+        \\fn wait(_: ?*anyopaque, p: *const u32, expected: u32, timeout: api.Input) error{Canceled}!void {
+        \\    if (timeout == .none) return error.Canceled;
+        \\    if (timeout == .deadline) {
+        \\        if (timeout.deadline.ticks != 0x100000003) return error.Canceled;
+        \\        return;
+        \\    }
+        \\    if (p.* + timeout.duration != expected) return error.Canceled;
+        \\}
+        \\fn invoke(table: api.Table, t: api.Timeout) error{Canceled}!void {
+        \\    const n: u32 = 11;
+        \\    try table.wait(null, &n, 42, t);
+        \\}
+        \\export fn start() u8 {
+        \\    const table = api.Table{ .wait = wait };
+        \\    invoke(table, api.Timeout{ .duration = 31 }) catch return 1;
+        \\    invoke(table, .{ .deadline = .{ .ticks = 0x100000003 } }) catch return 3;
+        \\    invoke(table, .none) catch return 42;
+        \\    return 2;
+        \\}
+    ;
+    const valid = api ++ "pub const Input = Timeout;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = valid },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ "pub const Input = Other;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = valid;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "indirect calls pass nullable contexts and nested records by value" {
     const head =
         \\const File = struct { handle: i32, flags: Flags };

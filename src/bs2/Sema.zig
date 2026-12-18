@@ -497,6 +497,7 @@ const UnionType = struct {
     owner: Inst.Index,
     kind: enum { tagged, ordinary, @"extern" },
     tag_only: bool = false,
+    qualified_payload: bool = false,
     tag: ?*const Enum = null,
     fields: switch_cases.UnionFields = .empty,
     overlay: ?*const PackedType = null,
@@ -507,6 +508,9 @@ const UnionType = struct {
 
     fn addField(ty: *UnionType, name: []const u8, payload: Inst.Ref) !void {
         if (ty.kind == .@"extern") try checkExternField(&ty.file.program, payload);
+        if (payload.toIndex()) |i| if (ty.file.program.tag(i) == .field_ptr_load) {
+            ty.qualified_payload = true;
+        };
         ty.tag_only = ty.tag_only and ty.singleValue(payload);
         const entry = ty.fields.getOrPutAssumeCapacity(name);
         if (entry.found_existing) return error.DuplicateName;
@@ -523,8 +527,21 @@ const UnionType = struct {
         return .{ .tag = ty.tag, .names = ty.fields.keys(), .file = ty.file, .owner = ty.owner, .types = ty.fields.values() };
     }
 
-    fn identity(ty: *const UnionType, s: *const Sema) *const Inst.Data {
-        return &s.file.program.zir.instructions.items(.data)[@backingInt(ty.owner)];
+    fn identity(ty: *const UnionType) *const Inst.Data {
+        return &ty.file.program.zir.instructions.items(.data)[@backingInt(ty.owner)];
+    }
+
+    fn qualifiedRecord(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?*const Program.Record {
+        if (ty.file.program.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&ty.file.program.zir, ref, null, &fields);
+        const def = try s.typeDefinition(ty.file, path, &reached);
+        const inst = namespace.structIndex(&def.file.program.zir, def.ref) orelse return error.UnsupportedUnionType;
+        const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(def.file.path).?, .container = inst, .name = null };
+        const record = try def.file.program.recordType(inst) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.UnsupportedUnionType;
+        try s.visit(reached.items);
+        return record;
     }
 
     fn fieldAlignment(ty: *const UnionType, storage: Layout.Union) ?std.mem.Alignment {
@@ -589,8 +606,8 @@ const UnionSlot = struct {
     ptr: ir.Ref,
     writable: bool = false,
 
-    fn parent(slot: UnionSlot, s: *Sema) Local {
-        return .{ .incomplete_pointer = .{ .ptr = slot.ptr, .identity = slot.ty.identity(s), .writable = slot.writable, .local = true } };
+    fn parent(slot: UnionSlot) Local {
+        return .{ .incomplete_pointer = .{ .ptr = slot.ptr, .identity = slot.ty.identity(), .writable = slot.writable, .local = true } };
     }
 
     fn arrayView(slot: UnionSlot, s: *Sema, member: Program.Record.FieldType) !Sequence {
@@ -3783,6 +3800,8 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             pairLocal(info.signature.extended[index], int, try s.parameter(slot, .qword), try s.parameter(slot + 1, .qword))
         else if (named.enums[index]) |e|
             .enumParameter(e, ty.passing, try s.parameter(slot, if (ty.passing == .value) Program.storageWidth(e.tag) else .qword))
+        else if (named.unions[index]) |u|
+            .{ .union_slot = try s.unionSlot(u.fields, try s.parameter(slot, .qword)) }
         else if (named.records[index]) |ty_info|
             ty_info.parameter(ty.passing, try s.parameter(slot, if (ty.passing == .writable) .qword else Program.storageWidth(ty_info.carrier())))
         else if (ty.passing.isSingle() or ty.passing.isMany() or ty.passing == .many_string)
@@ -5619,7 +5638,7 @@ const LayoutQuery = struct {
         var payload: Layout = .{ .size = 0, .alignment = 1 };
         for (ty.fields.values()) |ref| {
             if (ref == .noreturn_type) continue;
-            const field = (try q.shape(ref, depth + 1, shapes)).layout;
+            const field = if (try ty.qualifiedRecord(q.sema, ref)) |r| r.layout else (try q.shape(ref, depth + 1, shapes)).layout;
             payload.size = @max(payload.size, field.size);
             payload.alignment = @max(payload.alignment, field.alignment);
         }
@@ -8657,7 +8676,8 @@ const NamedParams = struct {
     vector_result: ?Program.Vector = null,
     union_result: ?Inst.Ref = null,
 
-    // Known-tag unions have no runtime ABI. Keep them in the expansion.
+    // Direct calls keep the known tag in the expansion. Callbacks receive
+    // a pointer to a private snapshot including the runtime tag.
     const UnionArg = struct {
         fields: *const UnionType,
         value: Local = undefined,
@@ -8665,7 +8685,7 @@ const NamedParams = struct {
 
     fn unsupportedCallback(params: *const NamedParams) bool {
         if (params.union_result != null) return true;
-        for (params.records, params.vectors, params.unions) |r, v, u| if (r != null or v != null or u != null) return true;
+        for (params.records, params.vectors) |r, v| if (r != null or v != null) return true;
         return false;
     }
 
@@ -9359,7 +9379,7 @@ const NamedParams = struct {
                 break :blk params.records[index].?.carrier();
             },
             .union_type => |fields| blk: {
-                if (passing.* != .value) return error.UnsupportedSignature;
+                if (passing.* != .value or sig.c_abi) return error.UnsupportedSignature;
                 const arg = try params.sema.arena.create(UnionArg);
                 arg.* = .{ .fields = fields };
                 params.unions[index] = arg;
@@ -9568,12 +9588,14 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
             if (call) |ns| try ns.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             return ty;
         }
-        if (opcode == .union_decl and call != null) {
+        if (opcode == .union_decl) {
             const ty = try s.namedUnion(def.file, i);
             if (ty.kind != .tagged) return error.UnsupportedSignature;
-            // Only primitive payload refs have the same meaning in both frames.
+            // Qualified payloads resolve in the union's file, never in the caller.
             if (def.file != s.file or def.file != owner) {
-                for (ty.fields.values()) |field| if (field.toIndex() != null) return error.UnsupportedUnionType;
+                for (ty.fields.values()) |field| if (field.toIndex()) |inst| {
+                    if (def.file.program.tag(inst) != .field_ptr_load) return error.UnsupportedUnionType;
+                };
             }
             try s.visit(reached.items);
             return .{ .union_type = ty };
@@ -9888,7 +9910,7 @@ fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: I
     for (0..64) |_| {
         const i = ty.toIndex() orelse return if (@backingInt(ty) <= @backingInt(Inst.Ref.empty_tuple_type)) ty else error.UnsupportedUnionType;
         switch (p.tag(i)) {
-            .int_type, .ptr_type, .array_type => return ty,
+            .int_type, .ptr_type, .array_type, .field_ptr_load => return ty,
             .extended => return switch (p.data(i).extended.opcode) {
                 .enum_decl, .struct_decl, .tuple_decl, .union_decl => ty,
                 else => error.UnsupportedUnionType,
@@ -10114,16 +10136,28 @@ fn unionFromTag(s: *Sema, u: *const UnionType, value: Local, depth: u32) !Local 
 }
 
 fn unionOperand(s: *Sema, owner: Inst.Index, ref: Inst.Ref, fields: *const UnionType, depth: u32) !Local {
-    const value = if (try s.argumentFields(owner, ref)) |items|
-        try s.unionInit(fields, items, null, depth)
-    else
-        try s.enumArgument(owner, ref, depth, null);
+    const p = &s.file.program;
+    if (ref.toIndex()) |i| if (p.tag(i) == .struct_init and !s.locals.contains(ref)) {
+        const literal = try s.readStruct(p, i);
+        if (argumentType(p, owner, literal.ty)) return s.unionInit(fields, literal.fields, null, depth);
+        const target = try Program.generic.castTarget(p.zir, literal.ty);
+        if (target.toIndex()) |t| if (p.tag(t) == .field_ptr_load) {
+            const ty = try s.namedType(s.file, target, null);
+            if (ty != .union_type or ty.union_type != fields) return error.TypeMismatch;
+            return s.unionInit(fields, literal.fields, null, depth);
+        };
+    };
+    const value = try s.enumArgument(owner, ref, depth, null);
     if (value == .enum_literal or value == .enum_value) return s.unionFromTag(fields, value, depth);
     return value;
 }
 
 fn unionArgument(s: *Sema, call: Inst.Index, ref: Inst.Ref, fields: *const UnionType, depth: u32, ordinary: bool) !Local {
     var value = try s.unionOperand(call, ref, fields, depth);
+    if (value == .union_slot) {
+        if (value.union_slot.ty != fields) return error.TypeMismatch;
+        return s.unionCopy(value.union_slot);
+    }
     if (value == .tagged_field) {
         const tagged = value.tagged_field.ty;
         if (!tagged.declaredBy(fields.file.path, fields.owner)) return error.TypeMismatch;
@@ -10145,6 +10179,8 @@ fn unionArgument(s: *Sema, call: Inst.Index, ref: Inst.Ref, fields: *const Union
         if (leaf.* == .wide) {
             leaf.wide.lo = try s.runtimeValue(leaf.wide.lo);
             leaf.wide.hi = try s.runtimeValue(leaf.wide.hi);
+        } else if (leaf.* == .record) {
+            leaf.* = try s.recordCopy(leaf.record);
         } else if (leaf.* != .void_value) {
             const ty, const input = try s.localWord(leaf.*);
             leaf.* = .typed(ty, try s.runtimeValue(input));
@@ -10162,6 +10198,18 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
     const payload = try s.arena.create(Local);
     const p = &s.file.program;
     const operand = items[0].operand;
+    if (try owner.qualifiedRecord(s, ty)) |record| {
+        const i = operand.toIndex() orelse return error.TypeMismatch;
+        payload.* = init: {
+            if (p.tag(i) == .struct_init and !s.locals.contains(operand)) {
+                const literal = try s.readStruct(p, i);
+                if (literal.ty.toIndex()) |t| if (p.tag(t) == .struct_init_field_type)
+                    break :init try s.recordInit(.{ .record = record }, literal.fields, stores, depth + 1);
+            }
+            break :init .{ .record = try s.recordOperand(operand, record, depth + 1) };
+        };
+        return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
+    }
     const value_type = p.typeValue(ty);
     if (ty == .void_type) {
         try s.checkVoidPayload(operand, depth);
@@ -10256,16 +10304,15 @@ fn unionSlot(s: *Sema, ty: *const UnionType, ptr: ?ir.Ref) !UnionSlot {
 }
 
 fn unionStorage(s: *Sema, ty: *const UnionType) !Layout.Union {
-    if (ty.file != s.file) return error.UnsupportedUnionLayout;
     if (ty.tag_only) {
         if (!ty.reified() and ty.file.program.zir.getUnionDecl(ty.owner).field_align_body_lens != null) return error.UnsupportedUnionAlignment;
         const tag: Program.Scalar = .{ .integer = try ty.tag.?.runtimeTag() };
         return Layout.unionStorage(.{ .size = 0, .alignment = 1 }, tag.layout());
     }
     if (ty.kind == .ordinary and ty.fields.count() > 256) return error.UnsupportedUnionLayout;
-    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const query: LayoutQuery = .{ .sema = s, .file = ty.file };
     var shapes: LayoutQuery.Shapes = .empty;
-    const storage = if (ty.reified()) try query.reifiedStorage(ty, 0, &shapes) else (try query.unionShape(ty.owner, 0, &shapes)).storage;
+    const storage = if (ty.reified() or ty.qualified_payload or ty.file != s.file) try query.reifiedStorage(ty, 0, &shapes) else (try query.unionShape(ty.owner, 0, &shapes)).storage;
     if (storage.layout.alignment > 16) return error.UnsupportedUnionLayout;
     return storage;
 }
@@ -11731,8 +11778,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         };
         if (PackedPointer.constant(local)) |ptr| if (isAddress(&s.file.program, ref.toIndex().?)) return .{ .packed_ptr = ptr };
         if ((local == .union_value or local == .union_slot) and isAddress(&s.file.program, ref.toIndex().?)) {
-            if (local == .union_value) return (local.union_value.address orelse return error.TypeMismatch).parent(s);
-            if (local == .union_slot) return local.union_slot.parent(s);
+            if (local == .union_value) return (local.union_value.address orelse return error.TypeMismatch).parent();
+            if (local == .union_slot) return local.union_slot.parent();
         }
         if (local == .sequence and local.sequence.array and isAddress(&s.file.program, ref.toIndex().?)) return arrayAddress(local.sequence);
         return local;
@@ -12190,8 +12237,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (p.tag(i) == .ref and (base == .pointer or base == .optional_single or base == .incomplete_pointer))
                     return PointerWord.borrow(base);
                 if (PackedPointer.constant(base)) |ptr| return .{ .packed_ptr = ptr };
-                if (base == .union_value) return (base.union_value.address orelse return error.TypeMismatch).parent(s);
-                if (base == .union_slot) return base.union_slot.parent(s);
+                if (base == .union_value) return (base.union_value.address orelse return error.TypeMismatch).parent();
+                if (base == .union_slot) return base.union_slot.parent();
                 if (p.tag(i) == .decl_ref and base == .record) return base;
                 if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
                 if (base == .sequence and !base.sequence.array_ptr and p.tag(i) == .ref) return .{ .slice_address = .{ .base = p.data(i).un_tok.operand, .writable = false } };
@@ -14098,16 +14145,21 @@ fn errorIdentity(s: *Sema, value: Local) !ir.Ref {
     };
 }
 
-// Enum pointers are canonical only within this lowering. Keep them beside
+// Enum and union types are canonical only within this lowering. Keep them beside
 // the ABI signature, never in a cached record or a replay dependency.
 const CallbackParams = struct {
     signature: *const Program.Signature,
     enums: [Program.max_parameters]?*const Enum = @splat(null),
     result_enum: ?*const Enum = null,
+    unions: [Program.max_parameters]?*NamedParams.UnionArg = @splat(null),
 
     fn matches(expected: CallbackParams, s: *Sema, actual: CallbackParams, nested: bool) anyerror!bool {
         if (expected.result_enum != actual.result_enum) return false;
         for (expected.enums, actual.enums) |a, b| if (a != b) return false;
+        for (expected.unions, actual.unions) |a, b| {
+            if (a == null and b == null) continue;
+            if (a == null or b == null or a.?.fields != b.?.fields) return false;
+        }
         const a = expected.signature;
         const b = actual.signature;
         if (!a.callbacks.eql(b.callbacks)) return false;
@@ -14167,9 +14219,10 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
             continue;
         }
         const elem = try params.resolve(sig, index, named.ref, &sig.passing[index]);
-        if (elem != .record and params.enums[index] == null) return error.UnsupportedSignature;
+        if (elem != .record and params.enums[index] == null and params.unions[index] == null) return error.UnsupportedSignature;
         if (reached.items.len != 0) try s.visit(reached.items);
         result.enums[index] = params.enums[index];
+        result.unions[index] = params.unions[index];
         sig.setElement(index, elem);
     }
     return result;
@@ -14411,13 +14464,13 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
     if (use == .infer) {
         if (bound.decl.linkage != .normal or named.unsupportedCallback() or bound.file.program.inlineBody(bound.decl) != null) return error.UnsupportedSignature;
         if (named.result != null) return error.UnsupportedSignature;
-        for (named.enums) |e| if (e != null) return error.UnsupportedSignature;
+        for (named.enums, named.unions) |e, u| if (e != null or u != null) return error.UnsupportedSignature;
     }
     if (use == .check) {
         const params = try s.callbackParams(use.check);
         if (use.check.codeAlignmentBytes() > info.signature.codeAlignmentBytes()) return error.TypeMismatch;
         if (bound.decl.linkage != .normal or named.unsupportedCallback()) return error.TypeMismatch;
-        if (!try params.matches(s, .{ .signature = &info.signature, .enums = named.enums, .result_enum = named.result }, false)) return error.TypeMismatch;
+        if (!try params.matches(s, .{ .signature = &info.signature, .enums = named.enums, .result_enum = named.result, .unions = named.unions }, false)) return error.TypeMismatch;
     }
     return .{
         .decl = bound,
@@ -30669,7 +30722,7 @@ fn addressType(s: *Sema, ty: Inst.Ref) !?AddressType {
     if (p.tag(i) != .ptr_type) return null;
     const dest = try pointer.decode(&p.zir, ref) orelse return null;
     if (dest.passing != .writable and dest.passing != .read_only) return null;
-    if (try s.localUnion(dest.elem)) |u| return .{ .elem = .{ .incomplete = u.identity(s) }, .writable = dest.passing == .writable, .union_type = u };
+    if (try s.localUnion(dest.elem)) |u| return .{ .elem = .{ .incomplete = u.identity() }, .writable = dest.passing == .writable, .union_type = u };
     const elem: Program.Element = if (Program.floatWidth(dest.elem)) |width|
         .{ .scalar = .{ .float = width } }
     else if (dest.elem == .u0_type)
@@ -31483,6 +31536,20 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     for (0..sig.count) |index| {
         const span = try sig.place(&frame.layout, index);
         var op = args.operand(call, index, 0);
+        if (params.unions[index]) |u| {
+            if (op.value != null) return error.UnsupportedSignature;
+            const value = try s.unionArgument(call, op.ref, u.fields, depth + 1, false);
+            frame.inputs[span.start] = if (value == .union_slot) value.union_slot.ptr else blk: {
+                const slot = try s.unionSlot(u.fields, null);
+                if (value == .tagged_field) {
+                    const src = value.tagged_field;
+                    if (src.ty.has_slice or !std.meta.eql(src.ty.layout, slot.storage.layout)) return error.UnsupportedUnionLayout;
+                    try s.copyVariant(slot.ptr, try s.fieldPtr(src.ptr, src.offset), src.ty.layout);
+                } else try s.storeUnion(slot, value);
+                break :blk slot.ptr;
+            };
+            continue;
+        }
         op.enum_type = params.enums[index];
         _ = try frame.lower(s, sig, &op, span, depth);
     }
@@ -34866,6 +34933,7 @@ fn unionMember(s: *Sema, slot: UnionSlot, name: []const u8) !Program.Record.Fiel
 fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program.Record.FieldType {
     const ty = owner.fields.get(name) orelse return error.MissingMember;
     if (ty == .void_type) return .{ .scalar = .void_value };
+    if (try owner.qualifiedRecord(s, ty)) |record| return .{ .record = record };
     const p = &s.file.program;
     if (owner.arrayPayload(ty)) {
         const query: LayoutQuery = .{ .sema = s, .file = s.file };

@@ -94,7 +94,7 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
             .this, .struct_decl, .tuple_decl, .union_decl, .enum_decl => if (kind != .type) return unsupported,
             else => return unsupported,
         },
-        .decl_val, .int_type, .ptr_type, .array_type => if (kind != .type) return unsupported,
+        .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type => if (kind != .type) return unsupported,
         .int => {}, // Also an array length.
         .negate => if (kind != .value) return unsupported,
         else => return unsupported,
