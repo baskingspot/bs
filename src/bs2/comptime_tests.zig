@@ -6,6 +6,48 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime slice assignment updates only the selected elements" {
+    const source =
+        \\fn check(ok: bool) void { @disableInstrumentation(); if (!ok) unreachable; }
+        \\comptime {
+        \\    var dst: [4]u16 = .{ 77, 88, 99, 111 };
+        \\    var src = [2]u16{ 321, 456 };
+        \\    _ = .{ &dst, &src };
+        \\    dst[1..3].* = src;
+        \\    check(dst[0] == 77);
+        \\    check(dst[1] == 321);
+        \\    check(dst[2] == 456);
+        \\    check(dst[3] == 111);
+        \\    dst[2..].* = dst[1..3].*;
+        \\    check(dst[2] == 321);
+        \\    check(dst[3] == 456);
+        \\}
+        \\export fn start() u8 { return 1; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(source, "start");
+    defer gpa.free(image);
+}
+
+test "comptime tuple discards preserve effects and slice assignment checks array length" {
+    const prefix =
+        \\fn fail() u8 { unreachable; }
+        \\fn check(ok: bool) void { @disableInstrumentation(); if (!ok) unreachable; }
+        \\export fn start() u8 { return 1; }
+        \\comptime {
+        \\    var dst = [3]u8{ 1, 2, 3 };
+        \\    var src = [2]u8{ 4, 5 };
+        \\
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ "_ = .{ &dst, fail(), &src }; }", "start"));
+    try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ "_ = .{ &dst, &src }; dst[0..2].* = src; check(dst[1] == 2); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_ = .{ &dst, &src }; dst[0..1].* = src; }", "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "_ = .{ &dst, &src }; dst[2..4].* = src; }", "start"));
+}
+
 test "compileError in an imported guard depends on whether the argument is comptime" {
     const lib =
         \\pub fn pick(x: u8) u8 {

@@ -51,16 +51,19 @@ pub const Stores = struct {
                 else => return false,
             }
         } else {
-            const ptrs = components(zir, i);
-            const first = zir.instructions.get(@backingInt(ptrs[0]));
-            const base = if (inst.tag == .validate_ptr_array_init)
-                zir.extraData(Inst.ElemPtrImm, first.data.pl_node.payload_index).data.ptr
-            else
-                zir.extraData(Inst.Field, first.data.pl_node.payload_index).data.lhs;
-            const dest = zir.instructions.get(@backingInt(base.toIndex().?)).data.un_node.operand;
-            try s.values.putNoClobber(arena, dest, i.toRef());
+            try s.values.putNoClobber(arena, destination(zir, i), i.toRef());
         }
         return true;
+    }
+
+    pub fn destination(zir: *const Zir, i: Inst.Index) Inst.Ref {
+        const ptrs = components(zir, i);
+        const first = zir.instructions.get(@backingInt(ptrs[0]));
+        const base = if (zir.instructions.items(.tag)[@backingInt(i)] == .validate_ptr_array_init)
+            zir.extraData(Inst.ElemPtrImm, first.data.pl_node.payload_index).data.ptr
+        else
+            zir.extraData(Inst.Field, first.data.pl_node.payload_index).data.lhs;
+        return zir.instructions.get(@backingInt(base.toIndex().?)).data.un_node.operand;
     }
 
     pub fn components(zir: *const Zir, i: Inst.Index) []const Inst.Index {

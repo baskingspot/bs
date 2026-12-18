@@ -22,6 +22,63 @@ fn probeProgram(s: *Session) !ir.Program {
     }) };
 }
 
+test "empty arrays and contextual slice borrows have no elements" {
+    const prefix =
+        \\fn count(xs: []const u8) usize {
+        \\    var n: usize = 17;
+        \\    for (xs) |x| n += x + 1;
+        \\    return n + xs.len;
+        \\}
+        \\export fn probe() usize {
+        \\    const a = [_]u8{};
+        \\    const b = [0]u8{};
+        \\    const view: []const u8 = &.{};
+        \\    const borrowed: []const u8 = &b;
+        \\    var n: usize = 2;
+        \\    for (a) |x| n += x + 256;
+        \\    for (b) |x| n += x + 1;
+        \\    for (view) |x| n += x + 1;
+        \\    return n + a.len + b.len + view.len + borrowed.len + count(
+    ;
+    inline for (.{ "&.{}", "&a", "borrowed", "view", "a[0..]", "b[0..0]" }) |arg| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin(prefix ++ arg ++ "); }", "probe");
+        const program = try probeProgram(&s);
+        var stack: [2]ir.Frame = undefined;
+        var scratch: [128]u64 = undefined;
+        var cells: [4]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        try testing.expectEqual(19, try program.execute(1, &.{}, &stack, &scratch, .{ .blocks = 32 }, &mem));
+    }
+}
+
+test "comptime can inspect the length of a contextual empty slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\export fn probe() usize {
+        \\    const a: []const u8 = &.{};
+        \\    comptime check(a.len ==
+    ;
+    try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ " 1); return a.len; }", "probe"));
+    try s.begin(prefix ++ " 0); return a.len; }", "probe");
+}
+
+test "an empty slice still checks its element type, borrow and bounds" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn f(xs: []const u8) usize { return xs.len; } export fn probe() usize { ";
+    inline for (.{ ".{}", "[0]u8{}", "&[0]u16{}" }) |arg| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return f(" ++ arg ++ "); }", "probe"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const a: []const u8 = &[0]u16{}; return a.len; }", "probe"));
+    inline for (.{ "a[0]", "a[1..].len", "a[0..1].len" }) |expr| {
+        try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "const a: []const u8 = &.{}; return " ++ expr ++ "; }", "probe"));
+    }
+}
+
 test "both branches define the borrowed integer and later writes keep its address" {
     const source =
         \\fn bump(p: *u8) void { p.* += 1; }

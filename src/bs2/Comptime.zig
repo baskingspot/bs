@@ -17,6 +17,8 @@ const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
 
 const Comptime = @This();
+pub const max_values = 65536;
+
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const Result = union(enum) { word: Program.Result, literal: i128 };
@@ -64,7 +66,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
     var ty: Result = undefined;
     const wrapper = try graph.lower(parent, parent.caller, .{ .wrapper = .{ .root = root, .ty = &ty } });
     const frames = try a.alloc(ir.Frame, 4);
-    const scratch = try a.alloc(u64, @min(65536, @max(64, wrapper.body.values.len + ir.max_arguments)));
+    const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);
     const bits = while (true) switch (machine.step() catch |err| {
         if (err == error.ReachedUnreachable) {
@@ -91,9 +93,9 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
             // frame holds a pointer into either workspace across a call.
             if (machine.depth + 1 == machine.frames.len and machine.frames.len < 1024)
                 machine.frames = try a.realloc(machine.frames, machine.frames.len * 2);
-            const needed = @min(65536, machine.used + def.body.values.len + ir.max_arguments);
+            const needed = @min(max_values, machine.used + def.body.values.len + ir.max_arguments);
             if (needed > machine.scratch.len)
-                machine.scratch = try a.realloc(machine.scratch, @min(65536, @max(needed, machine.scratch.len * 2)));
+                machine.scratch = try a.realloc(machine.scratch, @min(max_values, @max(needed, machine.scratch.len * 2)));
             try machine.enter(@intCast(slot.index + 1), def.body, def.data);
         },
     };
