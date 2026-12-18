@@ -288,7 +288,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
             if (kind != .alias and rest + 1 == fields.len and body.len == 2 and ref == body[0].toRef()) {
                 if (namespace.structIndex(&p.zir, ref)) |i| {
                     origin.* = origins[rest];
-                    const member = try p.findMember(p.zir.getStructDecl(i).decls, fields[rest]) orelse
+                    const member = try p.findMember(.file, p.zir.getStructDecl(i).decls, fields[rest]) orelse
                         return if (kind == .call) error.UnknownFunction else error.MissingMember;
                     const found = p.zir.getDeclaration(member);
                     if (file != caller and !found.is_pub) return error.PrivateFunction;

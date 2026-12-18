@@ -8,32 +8,57 @@ const tests = @import("tests.zig");
 test "static calls follow re-exports, private siblings and edits without resolving fields" {
     const caller = "export fn answer() u8 { return @import(\"api.zig\").Hash.mix(6); }";
     const api = "pub const Hash = @import(\"lib.zig\").";
-    const first = "pub const A = struct { pub fn mix(v: u8) u8 { return step(v); } fn step(v: u8) u8 { return v * ";
+    const first = "pub const A = struct { comptime {} pub fn mix(v: u8) u8 { return step(v); } fn step(v: u8) u8 { return v * ";
     const second = "pub const B = struct { x: @compileError(\"unused field\"), pub fn mix(v: u8) u8 { return v + 5; } };";
     const original = first ++ "7; } };" ++ second;
     const edited = first ++ "4; } };" ++ second;
+    const failing = first ++ "4; }\ncomptime { @compileError(\"bad mix\"); } };" ++ second;
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    for ([_]struct { [:0]const u8, [:0]const u8, ?u8, usize }{
+    for ([_]struct { [:0]const u8, [:0]const u8, error{ PrivateFunction, ComptimeError }!u8, usize }{
         .{ api ++ "A;", original, 42, 0 },
         .{ api ++ "A;", edited, 24, 2 },
-        .{ api ++ "A;", "pub const A = struct { fn mix(v: u8) u8 { return v; } };", null, 0 },
+        .{ api ++ "A;", failing, error.ComptimeError, 0 },
         .{ api ++ "A;", edited, 24, 3 },
-        .{ api ++ "B;", edited, 11, 1 },
+        .{ api ++ "A;", "pub const A = struct { fn mix(v: u8) u8 { return v; } };", error.PrivateFunction, 0 },
+        .{ api ++ "A;", edited, 24, 3 },
+        .{ api ++ "B;", failing, 11, 1 },
     }) |edit| {
         const files = [_]Session.Source{
             .{ .path = "root.zig", .bytes = caller },
             .{ .path = "api.zig", .bytes = edit[0] },
             .{ .path = "lib.zig", .bytes = edit[1] },
         };
-        const expected = edit[2] orelse {
-            try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "answer"));
-            try testing.expectEqualStrings("mix", s.diagnostic.?.reason.lookup.name);
+        const expected = edit[2] catch |err| {
+            try testing.expectError(err, s.beginFiles(&files, "answer"));
+            switch (err) {
+                error.PrivateFunction => try testing.expectEqualStrings("mix", s.diagnostic.?.reason.lookup.name),
+                error.ComptimeError => {
+                    try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
+                    try testing.expectEqual(2, s.diagnostic.?.location.line);
+                    try testing.expectEqualStrings("bad mix", s.diagnostic.?.reason.lowering);
+                },
+            }
             continue;
         };
         try tests.checkFiles(&s, &files, "answer", expected);
+        try testing.expectEqual(null, s.diagnostic);
         try testing.expectEqual(edit[3], s.committed.?.reused);
     }
+}
+
+test "local method lookup cannot skip the container's comptime effects" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(
+        \\export fn answer() u8 {
+        \\    const Local = struct {
+        \\        fn run() u8 { return 42; }
+        \\        comptime { @compileError("local check"); }
+        \\    };
+        \\    return Local.run();
+        \\}
+    , "answer"));
 }
 
 test "@hasDecl on a direct import reaches only the selected namespace" {

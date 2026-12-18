@@ -839,15 +839,16 @@ pub fn member(p: *const Program, owner: []const u8, name: []const u8) !?Decl {
     const i = (try p.result(ns.value_body orelse return error.ExpectedNamespace)).toIndex() orelse return error.ExpectedNamespace;
     if (p.tag(i) != .extended or p.data(i).extended.opcode != .struct_decl) return error.ExpectedNamespace;
     const container = p.zir.getStructDecl(i);
-    const index = try p.findMember(container.decls, name) orelse return null;
+    const index = try p.findMember(.file, container.decls, name) orelse return null;
     return p.zir.getDeclaration(index);
 }
 
-pub fn findMember(p: *const Program, decls: []const Inst.Index, name: []const u8) !?Inst.Index {
+pub fn findMember(p: *const Program, scope: enum { file, local }, decls: []const Inst.Index, name: []const u8) !?Inst.Index {
     var found: ?Inst.Index = null;
     for (decls) |idx| {
         const decl = p.zir.getDeclaration(idx);
-        if (decl.kind == .@"comptime" or decl.linkage == .@"export") return error.UnsupportedDeclaration;
+        // Queue.reach schedules file-scope struct checks, never local ones.
+        if (decl.linkage == .@"export" or (scope == .local and decl.kind == .@"comptime")) return error.UnsupportedDeclaration;
         if (decl.kind != .@"const" and decl.kind != .@"var") continue;
         if (!std.mem.eql(u8, p.zir.nullTerminatedString(decl.name), name)) continue;
         if (found != null) return error.DuplicateName;

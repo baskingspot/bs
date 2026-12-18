@@ -606,7 +606,7 @@ fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(
     if (local) |ordinal| {
         if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
         const ns = s.namespaces.items[ordinal];
-        const index = try p.findMember(ns.decls, target.start.decl) orelse return error.UnknownFunction;
+        const index = try p.findMember(.local, ns.decls, target.start.decl) orelse return error.UnknownFunction;
         const prefix = try s.symbols.print(":local:{d}:{s}:{d}", .{ s.caller.symbol.len, s.caller.symbol, ordinal });
         return s.bindMethod(s.file, .{ .source = s.caller.source(), .prefix = prefix, .owner = ns.owner }, index);
     }
@@ -615,7 +615,7 @@ fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(
     if (s.caller.enclosing) |e| {
         if (target.start == .decl and target.fields.len == 0) {
             const ns = p.zir.getStructDecl(e.owner);
-            if (try p.findMember(ns.decls, target.start.decl)) |index| return s.bindMethod(s.file, e, index);
+            if (try p.findMember(if (e.source == null) .file else .local, ns.decls, target.start.decl)) |index| return s.bindMethod(s.file, e, index);
         }
     }
     const function = try s.files.bind(.call, s.arena, s.file, target, reached, origin);
