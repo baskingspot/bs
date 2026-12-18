@@ -2790,6 +2790,62 @@ test "array snapshots, live pointers and addressable zero-based counters" {
     , "main", 75 + 12);
 }
 
+test "inline tuple pointer captures project each field in declaration order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    const S = struct { u32, u16, u8 };
+        \\    var data: S = .{ 7, 2, 9 };
+        \\    var n: usize = 0;
+        \\    inline for (&data, 0..) |*x, i| {
+        \\        n = n * 10 + x.*;
+        \\        x.* = i;
+        \\    }
+        \\    inline for (&data) |x| n = n * 10 + x;
+        \\    return n;
+        \\}
+    , "main", 729012);
+}
+
+test "inline value break skips later trips without an else" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    var n: usize = 0;
+        \\    const x = inline for (0..3) |i| {
+        \\        n = n * 10 + i + 1;
+        \\        if (i == 1) {
+        \\            var idx: u32 = 6;
+        \\            idx += 1;
+        \\            break idx;
+        \\        }
+        \\        if (i == 2) @compileError("late");
+        \\    };
+        \\    return n * 10 + x;
+        \\}
+    , "main", 127);
+}
+
+test "for exhaustion distinguishes null from false and zero breaks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn find(target: usize) usize {
+        \\    const opt = for (0..2) |i| {
+        \\        if (i == target) break i != 0;
+        \\    } else null;
+        \\    const index = for (0..2) |i| {
+        \\        if (i == target) break i;
+        \\    } else null;
+        \\    const flag: usize = if (opt) |b| @intFromBool(b) else 3;
+        \\    return flag * 10 + (index orelse 4);
+        \\}
+        \\export fn main() usize { return find(0) * 10000 + find(1) * 100 + find(2); }
+    , "main", 11 * 100 + 34);
+}
+
 test "constant bytes drive inline iteration over a raw pointer and runtime range" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -23884,11 +23884,13 @@ const LoopValue = struct {
     outer: ?Inst.Index = null,
     ty: ?Program.Scalar = null,
     record: ?PackedType = null,
+    status: ?ir.Ref = null,
     ref: ir.Ref = undefined,
     literals: std.ArrayList(struct { ref: ir.Ref, n: Literal }) = .empty,
 
     fn result(v: *const LoopValue) Local {
         if (v.record) |ty| return .{ .packed_value = .{ .ty = ty, .ref = v.ref } };
+        if (v.status) |status| return .{ .optional = .{ .ty = v.ty.?.optional, .ref = v.ref, .status = status } };
         return .typed(v.ty.?, v.ref);
     }
 
@@ -23923,7 +23925,8 @@ const LoopValue = struct {
 
     fn finish(v: *LoopValue, s: *Sema, seed: ir.Ref, active: ir.Ref, fallback: ?Inst.Ref) !void {
         const param = v.ref;
-        if (fallback) |operand| {
+        if (fallback != null and fallback != .null_value) {
+            const operand = fallback.?;
             const zero = try s.coerce(.{ .literal = 0 }, byte);
             const split = (try s.compare(.neq, active, zero, byte)).runtime;
             if (operand == .unreachable_value) {
@@ -23940,6 +23943,18 @@ const LoopValue = struct {
         const ty = try v.resolveLiterals(s);
         s.values.items[seed].width = ty.storage();
         s.values.items[param].width = ty.storage();
+        // Only a break replaces the zero seed and clears active. On
+        // exhaustion active is already the null tag for the saved payload.
+        if (fallback == .null_value) {
+            if (v.record != null) return error.UnsupportedExpression;
+            v.ty = .{ .optional = try Program.Payload.fromScalar(ty) };
+            if (ty.storage() == .qword) {
+                v.status = active;
+            } else {
+                const bits = try s.packPayload(param);
+                v.ref = (try s.binary(.bit_or, usize_type, .typed(usize_type, bits), .typed(byte, active))).value.ref;
+            }
+        }
     }
 
     fn resolveLiterals(v: *LoopValue, s: *Sema) !Program.Scalar {
@@ -24048,6 +24063,7 @@ const ForInput = struct {
         field_names: Program.StructFields,
         record_fields: @FieldType(Local, "record_fields"),
         tuple: []const Local,
+        tuple_storage: TupleStorage,
         array: struct { lane: Int, values: []?Literal },
     },
 };
@@ -24135,6 +24151,11 @@ const ForInputs = struct {
                     if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
                     item.len = try s.coerce(.{ .literal = tuple.values.len }, usize_type);
                     item.value = .{ .tuple = tuple.values };
+                },
+                .tuple_storage => |slots| {
+                    if (!f.unroll) return error.UnsupportedBody;
+                    item.len = try s.coerce(.{ .literal = slots.fields.len }, usize_type);
+                    item.value = .{ .tuple_storage = slots };
                 },
                 .comptime_array => |a| {
                     if (!elem.by_ref or base != elem.iterable) return error.UnsupportedBody;
@@ -24227,6 +24248,10 @@ const ForInputs = struct {
                     name.sequence.array_ptr = false;
                     break :blk name;
                 },
+                .tuple_storage => |slots| if (item.borrow != .none)
+                    (try slots.project(s, @intCast(position.literal))).value()
+                else
+                    try slots.read(s, @intCast(position.literal)),
                 .array => |a| .{ .comptime_element = .{ .lane = a.lane, .value = &a.values[@intCast(position.literal)] } },
             };
             try s.bindConst(item.capture, local);
@@ -24303,7 +24328,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         else if (handler != null) .statements else .plain,
     };
     if (each) |e| {
-        if (value != null and handler == null and e.fallback == null) return error.UnsupportedExpression;
         if (value == null and e.ends_break and p.data(e.body[e.body.len - 1]).@"break".operand != .void_value) return error.UnsupportedBody;
         limit = try captures.prepare(s, inputs);
         if (captures.unroll) {
@@ -24312,6 +24336,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             if (count != 0) try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
             return s.unrollLoop(updates, result, e.statements, null, .{ .count = @intCast(count), .captures = captures }, value);
         }
+        if (value != null and handler == null and e.fallback == null) return error.UnsupportedExpression;
         if (s.knownInt(.typed(usize_type, limit.?)) == 0) switch (flow.exhaustion(false)) {
             .select => return s.selectedStatements(block, handler.?, updates.exhaustion, result, 0),
             .fallback => {
