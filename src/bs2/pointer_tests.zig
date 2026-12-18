@@ -1735,6 +1735,58 @@ test "incomplete pointer field addresses retain identity and constness" {
     }
 }
 
+test "a context cast borrows a defaulted embedded record across layout edits" {
+    const head =
+        \\const State = @import("state.zig");
+        \\fn change(p: *State.Inner) void { p.n = 42; }
+        \\fn edit(ctx: ?*anyopaque) void {
+        \\    const p: *
+    ;
+    const tail =
+        \\State = @ptrCast(@alignCast(ctx));
+        \\    change(&p.inner);
+        \\}
+        \\export fn start() u8 { const p: [*]u8 = @ptrFromInt(32); edit(p); return 0; }
+    ;
+    const state = "inner: Inner = .init, pub const Inner = struct { stamp: i96, n: u32, pub const init: Inner = .{ .stamp = 0, .n = 0 }; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ tail },
+        .{ .path = "state.zig", .bytes = undefined },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const Inner = struct { stamp: i96, n: u32 };
+    inline for (.{ struct { inner: Inner }, struct { pad: i96, inner: Inner } }, .{ state, "pad: i96," ++ state }) |State, source| {
+        files[1].bytes = source;
+        const image = try s.compileFiles(&files, "start");
+        defer testing.allocator.free(image);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try fresh.beginFiles(&files, "start");
+        var cells: [128]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&fresh, "root.zig:edit", &mem);
+        const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
+        const slot = ptr + @offsetOf(State, "inner") + @offsetOf(Inner, "n");
+        try mem.store(slot, 4, 17);
+        var frames: [4]ir.Frame = undefined;
+        var scratch: [64]u64 = undefined;
+        _ = try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem);
+        try testing.expectEqual(42, try mem.load(slot, 4));
+        try fresh.generate();
+        const clean = try fresh.finish();
+        defer testing.allocator.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+    }
+    files[0].bytes = head ++ "const " ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ tail;
+    files[1].bytes = "inner: Inner align(1), pub const Inner = struct { stamp: i96, n: u32 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = "inner: Other, pub const Inner = struct { stamp: i96, n: u32 }; const Other = struct { stamp: i96, n: u32 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "a nested address follows the stored pointer and edits the embedded record in place" {
     const handle = "stamp: i96, target: *@import(\"state.zig\"),";
     var files = [_]Session.Source{

@@ -13604,8 +13604,24 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 }
                 if (obj != .record) return error.TypeMismatch;
                 const ty = obj.record.ty;
-                const member = ty.fields[try ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start))];
+                const index = try ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start));
+                const member = ty.fields[index];
                 if (member.fixed) return error.UnsupportedBody;
+                if (member.ty == .layout_only and ty.factory == null) {
+                    // Taking an embedded address needs its identity, not its default.
+                    const storage = try PointerLayout.recordMember(s, ty, index);
+                    const child = storage.nested orelse return error.TypeMismatch;
+                    if (storage.underaligned) return error.TypeMismatch;
+                    if (obj.record.field_alignment) |a| if (a.toByteUnits() < (try PointerLayout.resolve(s, child, 0)).layout.alignment) return error.TypeMismatch;
+                    var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = null };
+                    return .{ .incomplete_pointer = .{
+                        .identity = (try params.incompleteType(child)).incomplete,
+                        .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
+                        .writable = obj.record.writable(field.lhs),
+                        .local = obj.record.borrow == .none or obj.record.local_projection or obj.record.borrows_local,
+                        .base = obj.record.writer,
+                    } };
+                }
                 if (member.ty == .array) return arrayAddress((try s.recordField(obj.record, member, field.lhs, i.toRef())).sequence);
                 if (member.ty == .vector) return .{ .vector_ptr = .{
                     .slots = try s.vectorField(obj.record, member, field.lhs, i.toRef()),
@@ -16740,10 +16756,9 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     .field_alignment = ty.fieldPointer(obj.record.field_alignment, member),
                 } };
                 if (member.ty == .layout_only) {
-                    const file = s.files.by_path.getIndex(ty.file).?;
-                    const layout = try PointerLayout.resolve(s, .init(file, ty.inst, ty.name), 0);
-                    const owner = s.files.by_path.values()[file];
-                    const ptr = try pointer.decode(&owner.program.zir, layout.fields[index].raw.ty) orelse return null;
+                    const storage = try PointerLayout.recordMember(s, ty, index);
+                    const owner = s.files.by_path.get(ty.file).?;
+                    const ptr = try pointer.decode(&owner.program.zir, storage.raw.ty) orelse return null;
                     return s.loadRecordPointer(owner, ptr, obj.record.ptr, member.offset, obj.record.borrows_local);
                 }
                 if (member.ty == .tagged) return taggedField(obj.record, member);
@@ -24725,6 +24740,13 @@ const PointerLayout = struct {
         underaligned: bool = false,
         enumeration: ?*const Enum = null,
     };
+
+    fn recordMember(s: *Sema, ty: *const Program.Record, index: usize) !Field {
+        const file = s.files.by_path.getIndex(ty.file).?;
+        const layout = try PointerLayout.resolve(s, .init(file, ty.inst, ty.name), 0);
+        try s.visit(layout.reached);
+        return layout.fields[index];
+    }
 
     // Imported field aliases need the current file graph, so keep these
     // layouts out of Program's file-local cache. A result slot needs every
