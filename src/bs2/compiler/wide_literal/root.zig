@@ -286,6 +286,26 @@ pub const Number = union(enum) {
     }
 };
 
+test "freezing a vector slot ignores padding and owns its signed value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rng: std.Random.DefaultPrng = .init(0x5a07);
+    inline for (.{ i65, u80, i128, u129, i130, u130, i131, u192, i257, u258 }) |T| {
+        const U = @Int(.unsigned, @bitSizeOf(T));
+        const ty = try Int.init(@typeInfo(T).int.signedness, @bitSizeOf(T));
+        for (0..64) |_| {
+            var slot: [48]u8 = undefined;
+            rng.random().bytes(&slot);
+            const want: T = @bitCast(@as(U, @truncate(std.mem.readInt(u384, &slot, .little))));
+            const n = try Number.fromSlot(arena.allocator(), &slot, ty);
+            @memset(&slot, 0);
+            var buf: Buffer = undefined;
+            try testing.expectEqual(want, try n.view(&buf).toInt(T));
+            try testing.expectEqual(std.math.cast(Small, want) != null, n == .small);
+        }
+    }
+}
+
 test "wide reversals agree with Zig on signed and unsigned partial and whole limbs" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
