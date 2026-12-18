@@ -649,6 +649,45 @@ test "@Union accepts reflected lists and keeps the source tag identity" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "info.field_attrs, info.field_types);" ++ suffix, "start"));
 }
 
+test "@Union resolves a sibling tag in an imported union initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Other = union(enum) { a: u16, b: u64 };
+        \\pub const Input = union(enum) {
+        \\    a: u16, b: u64,
+    ;
+    const suffix =
+        \\    pub const Output = make: {
+        \\        const info = @typeInfo(Input).@"union";
+        \\        break :make @Union(.auto, Kind, info.field_names, info.field_types, &@splat(.{}));
+        \\    };
+        \\};
+    ;
+    const api = prefix ++ "const Kind = @typeInfo(Input).@\"union\".tag_type.?;" ++ suffix;
+    const root =
+        \\const api = @import("api.zig");
+        \\const Kind = enum { x, y };
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(api.Input.Output).@"union";
+        \\    if (info.tag_type.? != @typeInfo(api.Input).@"union".tag_type.?) return 1;
+        \\    return 42;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = prefix ++ "const Kind = @typeInfo(Other).@\"union\".tag_type.?;" ++ suffix;
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[1].bytes = "const Kind = enum { a, b };" ++ api;
+    try testing.expectError(error.Lowering, s.beginFiles(&files, "start"));
+    try testing.expectEqualStrings("ambiguous reference", s.diagnostic.?.reason.lowering);
+    files[1].bytes = api;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "@Union snapshots names and types written through parallel for captures" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -679,6 +718,73 @@ test "@Union snapshots names and types written through parallel for captures" {
         try tests.checkSource(&s, before ++ "ty.* = if (F == u16) u32 else u64;" ++ after, "start", 1);
         try testing.expectError(error.Uninitialized, s.compile(before ++ "if (F == u16) ty.* = u32;" ++ after, "start"));
     }
+}
+
+test "@Union snapshots projected member types in their declaring scope" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Input = union(enum) {
+        \\    a: A, b: B, c: noreturn,
+        \\    const A = struct { const E = error{First}; pub const Output = E!usize; };
+        \\    const B = struct { const E = error{Second}; pub const Output =
+    ;
+    const suffix =
+        \\    ; };
+        \\};
+        \\const Out = map: {
+        \\    const info = @typeInfo(Input).@"union";
+        \\    var types: [info.field_names.len]type = undefined;
+        \\    for (info.field_types, &types) |F, *ty| {
+        \\        ty.* = if (F == noreturn) noreturn else F.Output;
+        \\    }
+        \\    break :map @Union(.auto, info.tag_type.?, info.field_names, &types, &@splat(.{}));
+        \\};
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(Out).@"union";
+        \\    if (info.field_types[0] != error{First}!usize) return 1;
+        \\    if (info.field_types[1] != error{Second}!u32) return 2;
+        \\    if (info.field_types[2] != noreturn) return 3;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "E!u32" ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ "E!u64" ++ suffix, "start", 2);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "false" ++ suffix, "start"));
+}
+
+test "@Union snapshots imported member types only when visible and portable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Input = @import("types.zig").Input;
+        \\const Out = map: {
+        \\    const info = @typeInfo(Input).@"union";
+        \\    var types: [info.field_names.len]type = undefined;
+        \\    for (info.field_types, &types) |F, *ty| {
+        \\        ty.* = F.Output;
+        \\    }
+        \\    break :map @Union(.auto, info.tag_type.?, info.field_names, &types, &@splat(.{}));
+        \\};
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(Out).@"union";
+        \\    if (info.field_types[0] != u32) return 1;
+        \\    return 42;
+        \\}
+    ;
+    const prefix = "pub const Input = union(enum) { a: A, b: A, const A = struct { ";
+    const suffix = "; }; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "types.zig", .bytes = prefix ++ "pub const Output = u32" ++ suffix },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = prefix ++ "pub const Output = u64" ++ suffix;
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[1].bytes = prefix ++ "const Output = u32" ++ suffix;
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    files[1].bytes = prefix ++ "pub const Output = error{Aaa}!u32" ++ suffix;
+    try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
 }
 
 test "field queries use declared names and types, independent of layout" {

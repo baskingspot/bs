@@ -1989,18 +1989,26 @@ test "indirect calls snapshot imported tagged unions and check nominal parameter
 test "indirect calls return imported tagged unions through the success slot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const api =
+    const operation =
         \\pub const Operation = union(enum) {
         \\    cancel, read: u64, flush,
-        \\    pub const Result = union(enum) { done, count: u64 };
-        \\};
-        \\pub const Result = union(enum) { done, count: u64 };
+        \\    pub const Result =
+    ;
+    const declared = "union(enum) { done, count: u64 };";
+    const computed =
+        \\    result: {
+        \\        const info = @typeInfo(ResultShape).@"union";
+        \\        break :result @Union(.auto, info.tag_type.?, info.field_names, info.field_types, &@splat(.{}));
+        \\    };
+    ;
+    const callbacks =
         \\pub const Cancelable = error{Canceled};
         \\pub const Table = struct { operate: *const fn (?*anyopaque, Operation) Cancelable!Operation.Result };
         \\pub fn dispatch(table: *const Table, op: Operation) Cancelable!Operation.Result {
         \\    return table.operate(null, op);
         \\}
     ;
+    const interface = "};pub const ResultShape = union(enum) { done, count: u64 };" ++ callbacks;
     const root =
         \\const api = @import("api.zig");
         \\const Output = api.Output;
@@ -2019,6 +2027,7 @@ test "indirect calls return imported tagged unions through the success slot" {
         \\    return 5;
         \\}
     ;
+    const api = operation ++ declared ++ interface;
     const valid = api ++ "pub const Output = Operation.Result;";
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = root },
@@ -2028,10 +2037,17 @@ test "indirect calls return imported tagged unions through the success slot" {
     defer s.gpa.free(image);
     try tests.checkImage(&files, "start", 42, image);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
-    files[1].bytes = api ++ "pub const Output = Result;";
+    files[1].bytes = api ++ "pub const Output = ResultShape;";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
-    files[1].bytes = valid;
+    files[1].bytes = operation ++ computed ++ interface ++ "pub const Output = Operation.Result;";
     try tests.checkFiles(&s, &files, "start", 42);
+    const larger =
+        \\pub const ResultShape = union(enum) { done, count: u64, pair: struct { usize, usize } };
+    ;
+    files[1].bytes = operation ++ computed ++ "};" ++ larger ++ callbacks ++ "pub const Output = Operation.Result;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = operation ++ computed ++ interface ++ "pub const Output = ResultShape;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "indirect calls pass nullable contexts and nested records by value" {

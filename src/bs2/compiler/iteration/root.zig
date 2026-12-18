@@ -162,7 +162,7 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
                 input.capture = yes[prefix].toRef();
                 prefix += 1;
             }
-            if (restore) prefix = try z.afterCapture(yes[0..end], prefix, input.capture);
+            prefix = if (restore) try z.afterCapture(yes[0..end], prefix, input.capture) else z.afterRef(yes[0..end], prefix, input.capture);
         }
         if (out) |dest| dest[n] = input;
     }

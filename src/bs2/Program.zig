@@ -686,24 +686,32 @@ pub fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*cons
     if (decl.tag != .inferred or count < 2 or count > 256) return error.UnsupportedSignature;
     const arena = p.local_records.arena;
     const variants = try arena.alloc(Record.Tagged.Variant, count);
-    var payload: Layout = .{ .size = 0, .alignment = 1 };
-    var has_slice = false;
     for (variants, 0..) |*variant, i| {
         const field = (try decl.next()).?;
         if (field.value != null) return error.UnsupportedSignature;
         for (variants[0..i]) |prev| if (std.mem.eql(u8, prev.name, field.name)) return error.DuplicateName;
         variant.* = .{ .name = field.name, .ty = field.payload };
-        if (field.payload == .void_type or field.payload == .noreturn_type) continue;
-        if (try pointer.decode(&p.zir, field.payload)) |ptr| {
+    }
+    const tagged = try p.taggedVariants(arena, name, inst, variants);
+    try p.local_records.tagged.put(arena, inst, tagged);
+    return tagged;
+}
+
+/// Call results use an ordinal byte tag. Reified variants belong to the
+/// analysis, so only the caller of this function may cache a declared type.
+pub fn taggedVariants(p: *const Program, arena: Allocator, name: []const u8, inst: Inst.Index, variants: []Record.Tagged.Variant) !*const Record.Tagged {
+    var payload: Layout = .{ .size = 0, .alignment = 1 };
+    var has_slice = false;
+    for (variants) |*variant| {
+        if (variant.ty == .void_type or variant.ty == .noreturn_type) continue;
+        const layout: Layout = variant.layout_only orelse if (try pointer.decode(&p.zir, variant.ty)) |ptr| blk: {
             if (ptr.elem != .u8_type or ptr.passing != .slice) return error.UnsupportedSignature;
             variant.ty = .slice_const_u8_type;
             has_slice = true;
-            payload = .{ .size = 16, .alignment = 8 };
-        } else {
-            const layout = (try Scalar.fromElementRef(field.payload)).layout();
-            payload.size = @max(payload.size, layout.size);
-            payload.alignment = @max(payload.alignment, layout.alignment);
-        }
+            break :blk .{ .size = 16, .alignment = 8 };
+        } else (try Scalar.fromElementRef(variant.ty)).layout();
+        payload.size = @max(payload.size, layout.size);
+        payload.alignment = @max(payload.alignment, layout.alignment);
     }
     const storage = try Layout.unionStorage(payload, .{ .size = 1, .alignment = 1 });
     const tagged = try arena.create(Record.Tagged);
@@ -718,7 +726,6 @@ pub fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*cons
         .tag_offset = storage.tag_offset.?,
         .layout = storage.layout,
     };
-    try p.local_records.tagged.put(arena, inst, tagged);
     return tagged;
 }
 
@@ -1244,7 +1251,13 @@ pub const Record = struct {
     }
 
     pub const Tagged = struct {
-        pub const Variant = struct { name: []const u8, ty: Inst.Ref };
+        pub const Variant = struct {
+            name: []const u8,
+            ty: Inst.Ref,
+            // Sema resolved the storage in the payload's lexical scope.
+            // The calling convention can forward it, but has no value codec.
+            layout_only: ?Layout = null,
+        };
         captured: bool,
         file: []const u8,
         inst: Inst.Index,
@@ -1274,6 +1287,7 @@ pub const Record = struct {
         }
 
         pub fn payload(t: *const Tagged, i: usize) !FieldType {
+            if (t.variants[i].layout_only != null) return error.UnsupportedBody;
             return switch (t.variants[i].ty) {
                 .void_type => .void_value,
                 .slice_const_u8_type => .{ .slice = .{ .elem = .byte, .writable = false } },
@@ -1355,7 +1369,7 @@ pub const Record = struct {
         fn same(a: FieldType, b: FieldType) bool {
             if (a == .tagged) {
                 if (b != .tagged or !std.mem.eql(u8, a.tagged.file, b.tagged.file) or !std.mem.eql(u8, a.tagged.name, b.tagged.name) or a.tagged.variants.len != b.tagged.variants.len) return false;
-                for (a.tagged.variants, b.tagged.variants) |x, y| if (x.ty != y.ty or !std.mem.eql(u8, x.name, y.name)) return false;
+                for (a.tagged.variants, b.tagged.variants) |x, y| if (x.ty != y.ty or !std.mem.eql(u8, x.name, y.name) or !std.meta.eql(x.layout_only, y.layout_only)) return false;
                 return true;
             }
             if (a == .record) return b == .record and a.record.same(b.record);
@@ -3402,6 +3416,7 @@ pub const UnionInfo = struct {
         reified: struct { layout: std.lang.Type.ContainerLayout, node: Ast.Node.Index },
     },
     types: []const Inst.Ref,
+    payload_scopes: []const ?names.Container,
 };
 
 // One entry per source parameter.
@@ -5863,7 +5878,7 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anyt
             return .{ .error_tagged = .{ .payload = try p.taggedField(name, i), .errors = set } };
         }
     }
-    if (@TypeOf(resolver) == @TypeOf(null) or (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load)) return null;
+    if (@TypeOf(resolver) == @TypeOf(null) or (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load and p.tag(i) != .block)) return null;
     const tagged = try resolver.taggedResult(ref) orelse return null;
     return .{ .error_tagged = .{ .payload = tagged, .errors = set } };
 }
