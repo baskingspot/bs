@@ -237,10 +237,11 @@ test "computed array lengths preserve independent writers through initialization
     defer arena.deinit();
     const f = (try s.next(arena.allocator())).?.input;
     const scratch = try arena.allocator().alloc(u64, f.values.len);
-    var cells: [7]memory.Cell = undefined;
+    // The empty capture must not consume a seventh byte.
+    var cells: [6]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
     try testing.expectEqual(42, try f.executeMemory(&.{}, &.{}, scratch, 16, &mem, &.{}));
-    const expected = [_]?u8{ 1, 20, 20, 20, 1, 1, null };
+    const expected = [_]?u8{ 1, 20, 20, 20, 1, 1 };
     for (cells, expected) |cell, byte| try testing.expectEqual(byte, cell.value);
 }
 

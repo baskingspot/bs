@@ -30,12 +30,10 @@ const wide_literal = @import("wide_literal");
 const Files = @import("Files.zig");
 const pointer = @import("pointer.zig");
 
+pub const CallLayout = @import("call_layout").CallLayout;
+pub const max_parameters = CallLayout.max_parameters;
 pub const Decl = Inst.Declaration.Unwrapped;
 pub const generic = @import("generic");
-
-// Source positions include comptime and void parameters. Only emitted
-// words consume the separate ir.max_arguments budget in afterWords.
-pub const max_parameters = 21;
 
 const Program = @This();
 
@@ -154,7 +152,14 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         const name = zir.nullTerminatedString(decl.name);
         if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
         const value = try p.indexDecl(arena, name, decl) orelse continue;
-        if (p.tag(value) == .extended and (p.data(value).extended.opcode == .struct_decl or try p.isThisAlias(i))) try structures.append(arena, i);
+        if (p.tag(value) != .extended) continue;
+        const container = switch (p.data(value).extended.opcode) {
+            .struct_decl => value,
+            .this => if (try p.isThisAlias(i)) Inst.Index.main_struct_inst else continue,
+            else => continue,
+        };
+        // Most fieldless declarations are namespaces. Wait for a type use.
+        if (zir.getStructDecl(container).field_names.len != 0) try structures.append(arena, i);
     }
     // A field can name an enum declared later in the file.
     for (structures.items) |i| {
@@ -164,10 +169,6 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         if (p.data(value).extended.opcode == .this) {
             // All aliases share the file's nominal type and cached layout.
             if (try p.recordType(.main_struct_inst)) |record| try p.records.put(arena, name, record);
-        } else if (zir.getStructDecl(value).field_names.len == 0) {
-            // Most fieldless declarations are namespaces. Only materialize
-            // their layout when passed as a comptime type argument.
-            continue;
         } else if (try p.namedRecord(name, value)) |record| {
             try p.records.put(arena, name, record);
         }
@@ -480,7 +481,6 @@ fn dependentArray(p: *const Program, field: aggregate.Field) bool {
 
 fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
     const container = p.zir.getStructDecl(value);
-    if (container.field_names.len == 0 and container.name_strategy != .dbg_var and context == null and name.len == 0) return null;
     const count = container.field_names.len;
     // A single integer occupies the entire packed carrier at offset zero.
     // Other packed layouts need bit offsets, not Record's byte offsets.
@@ -967,23 +967,30 @@ pub fn argumentRecord(p: *const Program, name: []const u8) !?*const Record {
     const decl = p.decls.get(name) orelse return null;
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
     const body = decl.value_body orelse return null;
-    if (body.len != 2 or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .struct_decl or
-        p.zir.getStructDecl(body[0]).field_names.len != 0 or try p.result(body) != body[0].toRef()) return null;
+    if (body.len != 2 or p.tag(body[0]) != .extended or try p.result(body) != body[0].toRef()) return null;
+    const value = switch (p.data(body[0]).extended.opcode) {
+        .this => Inst.Index.main_struct_inst,
+        .struct_decl => body[0],
+        else => return null,
+    };
+    if (p.zir.getStructDecl(value).field_names.len != 0) return null;
     try p.checkDecl(decl);
-    return p.namedRecord(name, body[0]);
+    return p.namedRecord(if (value == .main_struct_inst) "" else name, value);
 }
 
 pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {
-    if (p.tag(i) != .extended) return p.records.get(try p.declName(i.toRef()));
+    if (p.tag(i) != .extended) return p.argumentRecord(try p.declName(i.toRef()));
     if (p.data(i).extended.opcode != .struct_decl) return null;
-    // A type argument may have already cached a fieldless namespace.
-    const decl = p.zir.getStructDecl(i);
-    if (decl.field_names.len == 0 and decl.name_strategy != .dbg_var) return null;
-    const cache = p.local_records;
-    if (cache.types.get(i)) |record| return record;
-    const record = try p.makeRecord(cache.arena, "", i, null, null);
-    try cache.types.put(cache.arena, i, record);
-    return record;
+    if (p.local_records.types.get(i)) |record| return record;
+    // An imported alias can reach the container before its declaring name.
+    // Cache it under that name so replay never treats it as a caller local.
+    if (i != .main_struct_inst and p.zir.getStructDecl(i).name_strategy == .parent) {
+        for (p.decls.keys(), p.decls.values()) |name, decl| {
+            const body = decl.value_body orelse continue;
+            if (body.len == 2 and body[0] == i) return p.namedRecord(name, i);
+        }
+    }
+    return p.namedRecord("", i);
 }
 
 pub fn element(p: *const Program, ref: Inst.Ref) !Element {
@@ -1108,17 +1115,15 @@ pub fn arrayType(p: *const Program, ref: Inst.Ref) !Inst.ArrayTypeSentinel {
 
 pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields: []aggregate.InitField) ![]const aggregate.InitField {
     const value = operand.toIndex() orelse return error.UnsupportedExpression;
-    const record = try aggregate.structInit(&p.zir, value, fields);
+    const record: aggregate.StructInit = switch (p.tag(value)) {
+        .struct_init_empty, .struct_init_empty_result => .{ .ty = p.data(value).un_node.operand, .fields = &.{} },
+        else => try aggregate.structInit(&p.zir, value, fields),
+    };
     if (record.ty.toIndex()) |ty| {
         if (p.tag(ty) == .array_init_elem_type) return record.fields;
     }
     if (record.ty != .none and !std.meta.eql(try p.element(record.ty), elem)) return error.TypeMismatch;
     return record.fields;
-}
-
-pub fn afterWords(slots: u8, words: usize) !u8 {
-    if (words > ir.max_arguments - slots) return error.UnsupportedSignature;
-    return @intCast(slots + words);
 }
 
 pub const Parameter = struct {
@@ -1139,10 +1144,11 @@ pub const Parameter = struct {
         return if (ty.isWideUnsigned()) ty else null;
     }
 
-    pub fn words(param: Parameter) usize {
-        if (param.wideInteger() != null or param.optional_c) return 2;
-        if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return 2;
-        return param.passing.words();
+    fn shape(param: Parameter) CallLayout.Shape {
+        if (param.passing == .value and param.elem == .record and param.elem.record.fields.len == 0) return .erased;
+        if (param.wideInteger() != null or param.optional_c) return .wide;
+        if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return .wide;
+        return .{ .passing = param.passing };
     }
 };
 
@@ -1495,6 +1501,7 @@ pub const Result = union(enum) {
     pub fn indirectLayout(r: Result) ?Layout {
         if (r == .optional_single and r.optional_single.is_c) return .{ .size = 8, .alignment = 8 };
         if (r.wideOptional()) return .{ .size = 1, .alignment = 1 };
+        if (r == .record and r.record.fields.len == 0) return null;
         if (r.recordPayload()) |record| return record.layout;
         return switch (r) {
             .wide => .{ .size = 8, .alignment = 8 }, // high word
@@ -1732,7 +1739,7 @@ pub const Argument = union(enum) {
     pub const WideInt = struct { ty: Int, number: Int.Literal };
     pub const Spill = struct { ty: ?Int, number: wide_literal.Spill };
     pub const VectorArg = struct { ty: Vector, lanes: []const wide_literal.Number };
-    pub const Field = union(enum) { literal: Int.Literal, runtime: Scalar, slice: pointer.Info, array_ptr: ArrayInfo };
+    pub const Field = union(CallLayout.Field) { literal: Int.Literal, runtime: Scalar, slice: pointer.Info, array_ptr: ArrayInfo };
     // Only type and scalar arguments, so replay can copy the bindings
     // and re-read the returned member from this revision's ZIR.
     pub const Callback = struct {
@@ -3017,6 +3024,19 @@ pub const Signature = struct {
         };
     }
 
+    pub fn place(sig: *const Signature, layout: *CallLayout, index: usize) !CallLayout.Span {
+        if (sig.instance.len != 0 and sig.instance[index] == .tuple) {
+            var next = layout.*;
+            for (sig.instance[index].tuple) |field| _ = try next.field(field);
+            const start = layout.count;
+            layout.* = next;
+            return .{ .start = start, .len = next.count - start };
+        }
+        if (!sig.runtime(index)) return layout.place(.erased);
+        if (sig.callbacks.isSet(index)) return layout.place(.callback);
+        return layout.place(sig.parameter(index).shape());
+    }
+
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
@@ -3300,24 +3320,17 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         const spec = try p.genericSignature(decl, &buf, resolver, context, site) orelse return error.UnsupportedSignature;
         if (params.len != instance.len) return error.UnsupportedSignature;
         var sig: Signature = .init(params.len, undefined, instance);
-        var slots: u8 = 0;
+        var layout: CallLayout = .empty;
         for (spec.params, instance, 0..) |param, arg, index| {
             errdefer site.* = .{ .parameter = index };
             try sig.specialize(p, decl, param, index, resolver);
-            if (arg == .tuple) {
-                for (arg.tuple) |field| slots = try afterWords(slots, switch (field) {
-                    .literal => 0,
-                    .runtime, .array_ptr => 1,
-                    .slice => 2,
-                });
-            }
-            if (sig.runtime(index)) slots = try afterWords(slots, sig.parameter(index).words());
+            _ = try sig.place(&layout, index);
             // A changed parameter type requires coercing the original expression again.
             if (arg == .value_arg and !std.meta.eql(arg.value_arg.ty, sig.scalars[index])) return error.UnsupportedSignature;
         }
         errdefer site.* = .result;
         try sig.specializeResult(p, decl, spec, resolver, context);
-        if (sig.result.indirectLayout() != null) _ = try afterWords(slots, 1);
+        if (sig.result.indirectLayout() != null) _ = try layout.hiddenReturn();
         return .{ .body = info.body, .params = params, .signature = sig };
     }
     return p.parameters(decl, info, noalias_bits, resolver, context, site);
@@ -3544,8 +3557,14 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     };
 }
 
-fn callbackScalar(p: *const Program, ref: Inst.Ref) !Scalar {
-    const scalar = try p.privateScalar(ref) orelse try Scalar.fromRef(ref);
+fn parameterScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
+    if (ref == .u128_type) return .{ .integer = try Int.init(.unsigned, 128) };
+    return p.privateScalar(ref);
+}
+
+fn callbackScalar(p: *const Program, ref: Inst.Ref, comptime position: enum { parameter, result }) !Scalar {
+    const private = if (position == .parameter) try p.parameterScalar(ref) else try p.privateScalar(ref);
+    const scalar = private orelse try Scalar.fromRef(ref);
     if (scalar == .optional) return error.UnsupportedSignature;
     return scalar;
 }
@@ -3566,9 +3585,9 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !Result {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const set = try p.errorSet(bin.lhs, resolver) orelse return error.UnsupportedSignature;
         if (bin.rhs == .void_type) return .{ .error_void = set };
-        return Result.errorScalar(try p.callbackScalar(bin.rhs), set);
+        return Result.errorScalar(try p.callbackScalar(bin.rhs, .result), set);
     };
-    return .{ .scalar = try p.callbackScalar(ref) };
+    return .{ .scalar = try p.callbackScalar(ref, .result) };
 }
 
 // Cache the syntax of named arguments, never an imported declaration
@@ -3581,8 +3600,8 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
     if (body) |b| if (b.len < 3 or p.tag(b[0]) != .block_inline) return null;
     const cache = p.local_records;
     if (cache.callbacks.get(key)) |sig| return sig;
-    var refs: [ir.max_arguments]Inst.Ref = undefined;
-    const decoded = if (body) |b| generic.Callback.decode(p.zir, b, &refs) else generic.Callback.decodePointer(p.zir, key, &refs);
+    var params: [max_parameters]generic.Callback.Parameter = undefined;
+    const decoded = if (body) |b| generic.Callback.decode(p.zir, b, &params) else generic.Callback.decodePointer(p.zir, key, &params);
     const proto = decoded catch |err| switch (err) {
         error.NoSpaceLeft => return error.UnsupportedSignature,
         else => return err,
@@ -3590,14 +3609,25 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
     if (proto.noalias_bits != 0) return error.UnsupportedSignature;
     const result_type = try p.callbackResult(proto.result, resolver);
     var sig: Signature = .init(proto.params.len, result_type, &.{});
-    var slots: u8 = 0;
-    for (proto.params, 0..) |ref, i| {
+    var layout: CallLayout = .empty;
+    for (proto.params, 0..) |param, i| {
+        if (param == .array) {
+            if (param.array.mode != .value) return error.UnsupportedSignature;
+            sig.arrayParameter(i, try Signature.fixedArray(sig.instance, p, param.array), .value);
+            _ = try sig.place(&layout, i);
+            continue;
+        }
+        const ref = param.ref;
+        if (ref == .void_type) {
+            sig.void_params.set(i);
+            continue;
+        }
         if (try p.optionalPointer(ref)) |opt| {
             if (opt != .optional_single or opt.optional_single.is_c) return error.UnsupportedSignature;
             sig.optional_pointers.set(i);
             sig.passing[i] = if (opt.optional_single.writable) .writable else .read_only;
             sig.setElement(i, opt.optional_single.child);
-            slots = try afterWords(slots, 1);
+            _ = try sig.place(&layout, i);
             continue;
         }
         const ptr = try pointer.decode(&p.zir, ref);
@@ -3616,7 +3646,7 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
                 try Element.sliceType(child)
             else
                 .{ .scalar = .{ .integer = try intType(operand) } },
-            .value => if (is_named) null else .{ .scalar = try p.callbackScalar(ref) },
+            .value => if (is_named) null else .{ .scalar = try p.callbackScalar(ref, .parameter) },
             else => return error.UnsupportedSignature,
         };
         sig.setElement(i, elem orelse {
@@ -3624,12 +3654,14 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
             named.* = .{ .file = p.file_path, .ref = operand };
             sig.named_params.set(i);
             sig.aggregate_info[i] = .{ .named = named };
-            slots = try afterWords(slots, 1);
+            // A named value may be an empty record. Charge its actual
+            // width when the indirect call resolves the prototype.
+            if (sig.passing[i] != .value) _ = try layout.place(.{ .passing = sig.passing[i] });
             continue;
         });
-        slots = try afterWords(slots, sig.parameter(i).words());
+        _ = try sig.place(&layout, i);
     }
-    if (result_type.indirectLayout() != null) _ = try afterWords(slots, 1);
+    if (result_type.indirectLayout() != null) _ = try layout.hiddenReturn();
     const saved = try arena.create(Signature);
     saved.* = sig;
     if (@TypeOf(resolver) == @TypeOf(null)) try cache.callbacks.put(arena, key, saved);
@@ -3649,7 +3681,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
     // Private functions pass binary16 in integer slots. SysV XMM slots
     // still support only single and double precision.
     if (sig.floats.result and sig.result.scalar.float == .word) return error.UnsupportedSignature;
-    var slots: u8 = 0;
+    var layout: CallLayout = .empty;
     for (params, 0..) |param, index| {
         errdefer site.* = .{ .parameter = index };
         if (p.tag(param) != .param) return error.UnsupportedSignature;
@@ -3676,7 +3708,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
                 sig.scalars[index] = if (arg == .inferred) arg.inferred else try arg.type_arg.scalar();
             }
             if (ty.data.name == .empty) sig.discarded.set(index);
-            slots = try afterWords(slots, sig.parameter(index).words());
+            _ = try sig.place(&layout, index);
             continue;
         } else if (try c.factory.capturedType(p, param_body)) |captured| {
             ref = captured;
@@ -3684,7 +3716,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         if (try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 1], ref, &.{})) |array| {
             if (decl.linkage != .normal) return error.UnsupportedSignature;
             sig.arrayParameter(index, try Signature.fixedArray(sig.instance, p, array), array.mode);
-            slots = try afterWords(slots, sig.parameter(index).words());
+            _ = try sig.place(&layout, index);
             continue;
         }
         if (ref == .void_type and decl.linkage == .normal) {
@@ -3695,7 +3727,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             sig.callbacks.set(index);
             sig.aggregate_info[index] = .{ .callback = callback };
             sig.passing[index] = .value;
-            slots = try afterWords(slots, 1);
+            _ = try sig.place(&layout, index);
             continue;
         };
         var passing: pointer.Passing = .value;
@@ -3714,7 +3746,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
                 else => return error.UnsupportedSignature,
             }
             if (ty.data.name == .empty) sig.discarded.set(index);
-            slots = try afterWords(slots, sig.parameter(index).words());
+            _ = try sig.place(&layout, index);
             continue;
         };
         if (!external) if (context) |c| if (try c.factory.memberSlice(p, param_body)) |slice| {
@@ -3755,8 +3787,6 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             null;
         const elem: Element = nested orelse if (ref == .anyerror_type and passing == .value and decl.linkage == .normal)
             .{ .scalar = sig.errorParameter(index) }
-        else if (ref == .u128_type and passing == .value and decl.linkage == .normal)
-            .{ .scalar = .{ .integer = try Int.init(.unsigned, 128) } }
         else if (external)
             try p.externType(ref, passing)
         else if (self) |r| blk: {
@@ -3769,7 +3799,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             break :blk try resolver.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature;
         } else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
-        else if (try p.privateScalar(ref)) |scalar| blk: {
+        else if (try p.parameterScalar(ref)) |scalar| blk: {
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         } else p.element(ref) catch |err| blk: {
@@ -3786,11 +3816,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
         sig.setElement(index, elem);
-        slots = try afterWords(slots, sig.parameter(index).words());
+        _ = try sig.place(&layout, index);
     }
     if (sig.result.indirectLayout() != null) {
         errdefer site.* = .result;
-        _ = try afterWords(slots, 1);
+        _ = try layout.hiddenReturn();
     }
     while (noalias_bits != 0) : (noalias_bits &= noalias_bits - 1) {
         const index = @ctz(noalias_bits);

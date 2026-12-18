@@ -9,6 +9,89 @@ fn repeat(comptime text: []const u8, comptime n: usize) []const u8 {
     return if (n == 0) "" else text ++ repeat(text, n - 1);
 }
 
+test "imported empty arguments materialize only the named record they use" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const A = @import("alias.zig").T;
+        \\fn use(_: A, n: u8) u8 { return n; }
+        \\export fn start() u8 { return use(.{}, 42); }
+    ;
+    const types =
+        \\const Self = @This();
+        \\pub const Unused = struct { pub const n = 1; };
+        \\pub const Token = struct { pub const n = 2; };
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "alias.zig", .bytes = "pub const T = @import(\"types.zig\").Token;" },
+        .{ .path = "types.zig", .bytes = types },
+    }, "start", 42);
+    const p = &s.committed.?.files.by_path.get("types.zig").?.program;
+    try testing.expectEqual(1, p.local_records.types.count());
+    try testing.expectEqualStrings("Token", (try p.argumentRecord("Token")).?.name);
+    const self = (try p.argumentRecord("Self")).?;
+    try testing.expect(self == try p.recordType(.main_struct_inst));
+}
+
+test "empty records need neither storage nor argument or result pointer slots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\const A = struct {
+        \\    fn pass(self: A) A { return self; }
+        \\};
+        \\fn make() A { return .{}; }
+        \\inline fn forward(a: A) A { return a; }
+        \\fn use(_: A) u8 { return 42; }
+        \\export fn start() u8 { const a = make(); _ = use(.{}); return use(forward(a.pass())); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        for (job.input.values) |v| try testing.expect(v.kind != .alloc and v.kind != .parameter);
+        try testing.expect(try s.accept(try job.run()));
+    }
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "empty records preserve argument effects and nominal types across signature edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types = "const A = struct {}; const B = struct {}; ";
+    const caller = "export fn start() u8 { var n: u8 = 2; const v = make(&n); return use(4, pass(v), n); }";
+    const make = "const a = A{}; fn make(n: *u8) A { n.* += 1; return a; } ";
+    const pass = "fn pass(a0: A) A { return a0; } ";
+    const use = "fn use(x: u8, _: A, y: u8) u8 { return x * 10 + y; } ";
+    const good = types ++ make ++ pass ++ use ++ caller;
+    try tests.checkSource(&s, good, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ make ++ pass ++ "fn use(x: u8, _: B, y: u8) u8 { return x * 10 + y; } " ++ caller, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ make ++ "fn pass(_: A) B { return B{}; } " ++ use ++ caller, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ "const a = B{}; fn make(n: *u8) A { n.* += 1; return a; } " ++ pass ++ use ++ caller, "start"));
+    try tests.checkSource(&s, "const A = struct { x: u8 }; fn make(n: *u8) A { n.* += 2; return A{ .x = 5 }; } " ++ pass ++ use ++ caller, "start", 44);
+    try tests.checkSource(&s, good, "start", 43);
+}
+
+test "direct and indirect calls snapshot arrays and evaluate erased arguments in order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prelude =
+        \\const Z = struct {};
+        \\fn bump(p: []u8) void { p[0] += 1; }
+        \\fn pick(before: [2]u8, _: void, _: Z, n: u128, after: []const u8) u8 {
+        \\    return before[0] * 10 + after[0] + @as(u8, @truncate(n >> 64));
+        \\}
+    ;
+    inline for (.{ false, true }) |indirect| {
+        const invoke = if (indirect) "fn run(cb: *const fn ([2]u8, void, Z, u128, []const u8) u8) u8 {" else "fn run() u8 {";
+        const source = prelude ++ invoke ++ "var a = [_]u8{ 3, 8 }; return " ++ (if (indirect) "cb" else "pick") ++
+            "(a, bump(&a), .{}, 0x80000000000000009, &a); } export fn start() u8 { return run(" ++ (if (indirect) "pick" else "") ++ "); }";
+        try tests.checkSource(&s, source, "start", 42);
+    }
+}
+
 test "private argument slots include the final status pointer and recover after overflow" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

@@ -9,14 +9,16 @@ const generic = @import("root.zig");
 const Callback = @This();
 const Inst = Zir.Inst;
 
-params: []const Inst.Ref,
+params: []const Parameter,
 result: Inst.Ref,
 noalias_bits: u32,
+
+pub const Parameter = union(enum) { ref: Inst.Ref, array: generic.Array };
 
 /// Pass a parameter or field type body, including its final break. Null
 /// leaves other types to the caller. params borrows buf (unspecified on
 /// error); all refs belong to zir.
-pub fn decode(zir: Zir, body: []const Inst.Index, buf: []Inst.Ref) !?Callback {
+pub fn decode(zir: Zir, body: []const Inst.Index, buf: []Parameter) !?Callback {
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
     const end = body[body.len - 1];
@@ -30,7 +32,7 @@ pub fn decode(zir: Zir, body: []const Inst.Index, buf: []Inst.Ref) !?Callback {
 }
 
 /// Local annotations have a type operand in the surrounding function body.
-pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Inst.Ref) !?Callback {
+pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter) !?Callback {
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
     if (tags[@backingInt(index)] != .ptr_type) return null;
@@ -59,12 +61,18 @@ pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Inst.Ref) !?Callback {
     if (info.param_body_inst != block or info.body.len != 0 or inner[inner.len - 2] != func) return error.UnsupportedSignature;
     try checkType(zir, inner[n .. inner.len - 2], info.ret_ty_ref);
     if (n > buf.len) return error.NoSpaceLeft;
-    for (inner[0..n], buf[0..n]) |param, *ref| {
+    for (inner[0..n], buf[0..n]) |param, *out| {
         if (tags[@backingInt(param)] != .param) return error.UnsupportedSignature;
         const p = zir.extraData(Inst.Param, data[@backingInt(param)].pl_tok.payload_index);
         const ty = zir.bodySlice(p.end, p.data.type.body_len);
-        ref.* = try generic.operand(zir, param, ty[ty.len - 1]);
-        try checkType(zir, ty[0 .. ty.len - 1], ref.*);
+        const ref = try generic.operand(zir, param, ty[ty.len - 1]);
+        const body = ty[0 .. ty.len - 1];
+        if (try generic.fixedArray(zir, body, ref, &.{})) |array| {
+            out.* = .{ .array = array };
+        } else {
+            try checkType(zir, body, ref);
+            out.* = .{ .ref = ref };
+        }
     }
     return .{ .params = buf[0..n], .result = info.ret_ty_ref, .noalias_bits = generic.noaliasBits(zir, func, info) };
 }

@@ -327,7 +327,7 @@ test "private calls forward both Minimal vectors and rebind an imported alias" {
             \\pub const Other = struct { pub const Minimal = struct {}; };
         ;
         if (revision == 1) {
-            try testing.expectError(error.UnsupportedDeclaration, s.supply(platform));
+            try testing.expectError(error.TypeMismatch, s.supply(platform));
             continue;
         }
         try testing.expectEqual(null, try s.supply(platform));

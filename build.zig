@@ -197,6 +197,10 @@ pub fn build(b: *std.Build) void {
     const call_borrow = domains.add("compiler/call_borrow");
     call_borrow.addImport("ir", ir);
     bs2.addImport("call_borrow", call_borrow);
+    const call_layout = domains.add("compiler/call_layout");
+    call_layout.addImport("ir", ir);
+    call_layout.addImport("pointer_type", bs2.import_table.get("pointer_type").?);
+    bs2.addImport("call_layout", call_layout);
     _ = domains.add("codegen/aarch64");
     const copies = domains.add("codegen/parallel_copies");
     copies.addImport("ir", ir);
@@ -209,6 +213,7 @@ pub fn build(b: *std.Build) void {
     // the frontend out of the other leaf and component tests.
     const codegen = domains.group("codegen_tests");
     codegen.addImport("ir", ir);
+    codegen.addImport("pointer_type", bs2.import_table.get("pointer_type").?);
     codegen.addImport("target", platform);
     codegen.addImport("atom", atom);
     codegen.addImport("import_path", import_path);

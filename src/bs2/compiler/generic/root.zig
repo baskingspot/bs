@@ -614,18 +614,18 @@ test "callback fields preserve the receiver, both slice layers and the explicit 
     );
     defer zir.deinit(testing.allocator);
     var fields = zir.getStructDecl(.main_struct_inst).iterateFields();
-    var buf: [3]Inst.Ref = undefined;
+    var buf: [3]Callback.Parameter = undefined;
     for ([_][]const u8{ "Writer", "Reader" }, 0..) |name, i| {
         const body = fields.next().?.type_body;
         try testing.expectError(error.NoSpaceLeft, Callback.decode(zir, body, buf[0..1]));
         const cb = (try Callback.decode(zir, body, &buf)).?;
         try testing.expectEqual(3 - i, cb.params.len);
-        if (i == 0) try testing.expectEqual(.usize_type, cb.params[2]);
+        if (i == 0) try testing.expectEqual(.usize_type, cb.params[2].ref);
         const data = zir.instructions.items(.data);
-        const receiver = data[@backingInt(cb.params[0].toIndex().?)].ptr_type;
+        const receiver = data[@backingInt(cb.params[0].ref.toIndex().?)].ptr_type;
         const owner = zir.extraData(Inst.PtrType, receiver.payload_index).data.elem_type;
         try testing.expectEqualStrings(name, data[@backingInt(owner.toIndex().?)].str_tok.get(zir));
-        var elem = cb.params[1];
+        var elem = cb.params[1].ref;
         for (0..2) |_| {
             const ptr = data[@backingInt(elem.toIndex().?)].ptr_type;
             try testing.expectEqual(.slice, ptr.size);
@@ -647,10 +647,10 @@ test "callback parameter preserves noalias positions and a direct result" {
     const decl = zir.getDeclaration(zir.getStructDecl(.main_struct_inst).decls[0]);
     const param = decl.value_body.?[0];
     const p = zir.extraData(Inst.Param, zir.instructions.items(.data)[@backingInt(param)].pl_tok.payload_index);
-    var buf: [2]Inst.Ref = undefined;
+    var buf: [2]Callback.Parameter = undefined;
     const cb = (try Callback.decode(zir, zir.bodySlice(p.end, p.data.type.body_len), &buf)).?;
     try testing.expectEqual(2, cb.noalias_bits);
-    try testing.expectEqual(.u8_type, cb.params[0]);
+    try testing.expectEqual(.u8_type, cb.params[0].ref);
     try testing.expectEqual(.bool_type, cb.result);
 }
 
@@ -669,7 +669,7 @@ test "callback decoding distinguishes unsupported features from ordinary fields"
     );
     defer zir.deinit(testing.allocator);
     var fields = zir.getStructDecl(.main_struct_inst).iterateFields();
-    var buf: [1]Inst.Ref = undefined;
+    var buf: [1]Callback.Parameter = undefined;
     try testing.expect(try Callback.decode(zir, fields.next().?.type_body, &buf) == null);
     const empty = (try Callback.decode(zir, fields.next().?.type_body, &buf)).?;
     try testing.expectEqual(0, empty.params.len);

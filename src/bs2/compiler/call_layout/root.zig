@@ -1,0 +1,100 @@
+//! Append arguments in source order, before the result is necessarily known.
+//! The cursor counts emitted words, not source positions. A failed placement
+//! leaves it at the start of the rejected argument.
+
+const std = @import("std");
+
+const ir = @import("ir");
+const Passing = @import("pointer_type").Passing;
+
+pub const CallLayout = struct {
+    count: u8,
+
+    pub const max_parameters = 21;
+    pub const Span = struct { start: u8, len: u8 };
+    pub const Field = enum { literal, runtime, slice, array_ptr };
+    pub const Shape = union(enum) {
+        erased,
+        callback,
+        wide,
+        passing: Passing,
+    };
+
+    pub const empty: CallLayout = .{ .count = 0 };
+
+    pub fn place(layout: *CallLayout, shape: Shape) !Span {
+        return layout.append(switch (shape) {
+            .erased => 0,
+            .callback => 1,
+            .wide => 2,
+            .passing => |mode| mode.words(),
+        });
+    }
+
+    pub fn field(layout: *CallLayout, tag: Field) !Span {
+        return layout.append(switch (tag) {
+            .literal => 0,
+            .runtime, .array_ptr => 1,
+            .slice => 2,
+        });
+    }
+
+    pub fn hiddenReturn(layout: *CallLayout) !u8 {
+        return (try layout.append(1)).start;
+    }
+
+    fn append(layout: *CallLayout, words: usize) !Span {
+        if (words > ir.max_arguments - layout.count) return error.UnsupportedSignature;
+        const span: Span = .{ .start = layout.count, .len = @intCast(words) };
+        layout.count += span.len;
+        return span;
+    }
+};
+
+test "every placement from every reachable prefix matches a flat word list" {
+    const testing = std.testing;
+    const Case = struct { shape: CallLayout.Shape, words: []const u8 };
+    const cases = [_]Case{
+        .{ .shape = .erased, .words = "" },
+        .{ .shape = .callback, .words = "f" },
+        .{ .shape = .wide, .words = "lh" },
+        .{ .shape = .{ .passing = .value }, .words = "v" },
+        .{ .shape = .{ .passing = .read_only }, .words = "p" },
+        .{ .shape = .{ .passing = .const_array }, .words = "p" },
+        .{ .shape = .{ .passing = .mutable_slice }, .words = "pn" },
+        .{ .shape = .{ .passing = .minimal }, .words = "pnen" },
+    };
+    for (0..17) |prefix| {
+        var base: CallLayout = .empty;
+        for (0..prefix) |_| _ = try base.place(.{ .passing = .value });
+        for (cases) |case| {
+            var layout = base;
+            const actual = layout.place(case.shape);
+            try check(&layout, prefix, case.words, actual);
+        }
+        for ([_]CallLayout.Field{ .literal, .runtime, .slice, .array_ptr }, [_][]const u8{ "", "v", "pn", "p" }) |tag, words| {
+            var layout = base;
+            const actual = layout.field(tag);
+            try check(&layout, prefix, words, actual);
+        }
+        if (prefix == 16) {
+            try testing.expectError(error.UnsupportedSignature, base.hiddenReturn());
+            try testing.expectEqual(prefix, base.count);
+        } else {
+            try testing.expectEqual(prefix, try base.hiddenReturn());
+            try testing.expectEqual(prefix + 1, base.count);
+        }
+    }
+}
+
+fn check(layout: *const CallLayout, prefix: usize, words: []const u8, actual: error{UnsupportedSignature}!CallLayout.Span) !void {
+    const testing = std.testing;
+    if (prefix + words.len > 16) {
+        try testing.expectError(error.UnsupportedSignature, actual);
+        try testing.expectEqual(prefix, layout.count);
+    } else {
+        try testing.expectEqual(prefix, (try actual).start);
+        try testing.expectEqual(words.len, (try actual).len);
+        try testing.expectEqual(prefix + words.len, layout.count);
+    }
+}

@@ -6,6 +6,7 @@ pub const sysv_amd64 = @import("codegen/sysv_amd64/root.zig");
 pub const x86_64 = @import("codegen/x86_64/root.zig");
 pub const assignment_join = @import("compiler/assignment_join/root.zig");
 pub const call_borrow = @import("compiler/call_borrow/root.zig");
+pub const call_layout = @import("compiler/call_layout/root.zig");
 pub const cc = @import("interop/cc/root.zig");
 pub const dwarf = @import("link/dwarf/root.zig");
 

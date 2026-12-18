@@ -1413,6 +1413,23 @@ test "indirect writes cannot invalidate a by-value array iteration" {
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "for (a" ++ tail, "start"));
 }
 
+test "callback binding checks array lengths, elements and both words of u128" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn target(_: [4]u8, _: [0]u16, _: u128) void {}
+        \\export fn start() u8 { return bind(target); }
+        \\fn bind(_: *const fn (
+    ;
+    const suffix = ") void) u8 { return 7; }";
+    try tests.checkSource(&s, prefix ++ "[2 * 2]u8, [0]u16, u128" ++ suffix, "start", 7);
+    inline for (.{ "[3]u8, [0]u16, u128", "[4]u8, [0]u8, u128", "[4]u8, [0]u16, u64" }) |params| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ params ++ suffix, "start"));
+    }
+    const seven = "[]u8, []u8, []u8, []u8, []u8, []u8, []u8, ";
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ seven ++ "[0]u8, u128" ++ suffix, "start"));
+}
+
 test "callbacks check parameter identity, argument mutability and expanded slot limits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
