@@ -512,7 +512,12 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     if (p.tag(inst) == .extended) switch (p.data(inst).extended.opcode) {
         .enum_decl => return p.enumField("", inst),
         .struct_decl => return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature },
-        .closure_get => return .{ .record = try p.capturedRecord(container, f.ty, parent) orelse return error.UnsupportedSignature },
+        .closure_get => {
+            if (try p.capturedRecord(container, f.ty, parent)) |record| return .{ .record = record };
+            if (@TypeOf(resolver) != @TypeOf(null) and f.default_body == null)
+                return resolver.capturedUnion(container, f.ty);
+            return error.UnsupportedSignature;
+        },
         .tuple_decl => return .{ .record = try p.tupleRecord(inst, p.zir.getStructDecl(container).fields_baseline_src_node, .auto) },
         else => {},
     };
@@ -581,6 +586,7 @@ fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Re
     const storage = try Layout.unionStorage(payload, .{ .size = 1, .alignment = 1 });
     const tagged = try arena.create(Record.Tagged);
     tagged.* = .{
+        .captured = false,
         .file = p.file_path,
         .inst = inst,
         .name = name,
@@ -1011,6 +1017,7 @@ pub const Record = struct {
 
     pub const Tagged = struct {
         pub const Variant = struct { name: []const u8, ty: Inst.Ref };
+        captured: bool,
         file: []const u8,
         inst: Inst.Index,
         name: []const u8,
@@ -5047,6 +5054,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and
                 (p.tag(last) == .typeof_builtin or (p.tag(last) == .extended and p.data(last).extended.opcode == .typeof_peer)))
                 return resolver.queryResult(decl, last, &.{}, &.{});
+            // A known-tag result stays in the expansion. It has no ABI word.
+            if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and p.tag(last) == .decl_val and try resolver.unionResult(last.toRef())) return .plain_void;
             if (try p.namedResult(last.toRef(), false, resolver, context)) |ty| return ty;
         }
     }

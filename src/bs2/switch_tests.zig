@@ -196,6 +196,60 @@ test "a folded type switch evaluates only the selected return value" {
     , "start", 42);
 }
 
+test "tagged switch replaces the payload on same-tag edges and changes type on exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\const U = union(enum) { done: u32, step: u8 };
+        \\export fn run(n: u8) u32 {
+        \\    const initial = U{ .step = n };
+        \\    var rounds: u32 = 0;
+        \\    const result = again: switch (initial) {
+        \\        .step => |x| {
+        \\            if (x < 3) continue :again .{ .done = @as(u32, x) + 256 };
+        \\            rounds += 1;
+        \\            continue :again .{ .step = x - 3 };
+        \\        },
+        \\        .done => |x| x,
+        \\    };
+        \\    return result + rounds * 10;
+        \\}
+        \\export fn start() u32 { return run(17); }
+    , "start");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var constants = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "run", &constants);
+    for (0..256) |input| {
+        var mem = constants;
+        var budget: u32 = @intCast(input / 3 + 1);
+        const actual = try graph.execute(&.{input}, &frames, &scratch, .{ .blocks = 1024, .branches_left = &budget }, &mem);
+        try testing.expectEqual(256 + input % 3 + 10 * (input / 3), actual);
+        try testing.expectEqual(0, budget);
+    }
+    var mem = constants;
+    var budget: u32 = 5;
+    try testing.expectError(error.BranchQuotaExceeded, graph.execute(&.{17}, &frames, &scratch, .{ .blocks = 1024, .branches_left = &budget }, &mem));
+}
+
+test "tagged switch pointer captures follow the replacement allocation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { left: u8, right: u8 };
+        \\export fn start() u8 {
+        \\    var first: U = .{ .left = 3 };
+        \\    var second: U = .{ .right = 7 };
+        \\    again: switch (first) {
+        \\        .left => |*x| { x.* += 2; continue :again second; },
+        \\        .right => |*x| { x.* += 1; },
+        \\    }
+        \\    return first.left * 10 + second.right;
+        \\}
+    , "start", 58);
+}
+
 test "switch loop evaluates only taken operands and charges only redispatches" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

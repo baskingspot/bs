@@ -15,20 +15,17 @@ pub fn checkTag(fields: []const []const u8, tags: []const []const u8) !void {
     for (fields, tags) |field, tag| if (!std.mem.eql(u8, field, tag)) return error.TypeMismatch;
 }
 
-/// Only a known tag selecting a void payload supplies a complete value.
-pub fn fromTag(values: []const i130, payloads: []const Inst.Ref, value: i130) !usize {
-    const index = std.mem.findScalar(i130, values, value) orelse return error.InvalidEnumTag;
-    if (payloads[index] != .void_type) return error.TypeMismatch;
-    return index;
+/// Map the discriminant to a field. Sema checks whether that field needs
+/// an initializer, just as it does for a tag supplied by name.
+pub fn fromTag(values: []const i130, value: i130) !usize {
+    return std.mem.findScalar(i130, values, value) orelse error.InvalidEnumTag;
 }
 
 test "sparse signed tags select payloads by value, not index" {
     const values: []const i130 = &.{ 2, -3, 42 };
-    const payloads: []const Inst.Ref = &.{ .u8_type, .void_type, .void_type };
-    try testing.expectEqual(1, try fromTag(values, payloads, -3));
-    try testing.expectEqual(2, try fromTag(values, payloads, 42));
-    try testing.expectError(error.TypeMismatch, fromTag(values, payloads, 2));
-    try testing.expectError(error.InvalidEnumTag, fromTag(values, payloads, 1));
+    try testing.expectEqual(1, try fromTag(values, -3));
+    try testing.expectEqual(2, try fromTag(values, 42));
+    try testing.expectError(error.InvalidEnumTag, fromTag(values, 1));
 }
 
 test "a named tag covers the union in declaration order" {

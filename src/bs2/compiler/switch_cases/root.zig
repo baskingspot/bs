@@ -80,6 +80,7 @@ pub const Selection = struct {
     capture: Inst.SwitchBlock.ProngInfo.Capture,
     capture_items: []const Item,
     tag_capture: bool,
+    whole_union: bool,
 
     pub fn expression(sel: Selection, zir: Zir, target: Inst.Index) !Inst.Ref {
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0 };
@@ -114,7 +115,7 @@ pub fn selectFallback(block: Zir.UnwrappedSwitchBlock) !Selection {
     if (block.prong_infos.len != 0 or block.has_continue or block.has_under) return error.UnsupportedExpression;
     const arm = block.else_case orelse return error.UnsupportedExpression;
     if (arm.is_inline or arm.has_tag_capture or arm.capture == .by_ref) return error.UnsupportedExpression;
-    return .{ .body = arm.body, .index = arm.index, .capture = arm.capture, .capture_items = &.{}, .tag_capture = false };
+    return .{ .body = arm.body, .index = arm.index, .capture = arm.capture, .capture_items = &.{}, .tag_capture = false, .whole_union = false };
 }
 
 /// Validate against the enum carried by the field, not the field tag.
@@ -136,6 +137,31 @@ pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Sele
 
 pub const UnionFields = std.array_hash_map.String(Inst.Ref);
 
+pub const UnionArm = struct { field: usize, selection: Selection };
+
+/// A runtime loop can revisit any inhabited field. Specialize each once,
+/// including inline and catch-all prongs, never once per iteration.
+pub fn unionArms(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, limit: usize, labels: anytype) ![]const UnionArm {
+    if (!block.has_continue) return error.UnsupportedExpression;
+    if (fields.count() > limit or block.totalItemsLen() > limit) return error.ExpressionTooDeep;
+    const arms = try arena.alloc(UnionArm, fields.count());
+    var n: usize = 0;
+    for (fields.values(), 0..) |ty, field| {
+        if (ty == .noreturn_type) continue;
+        const sel = try selectUnion(arena, zir, block, fields, field, labels);
+        if (sel.body.len == 0) return error.UnsupportedBody;
+        // A grouped non-inline capture must have a single peer type.
+        if (sel.capture != .none and sel.capture_items.len > 1) for (sel.capture_items) |item| {
+            const name = zir.nullTerminatedString(item.unwrap().enum_literal);
+            if (fields.get(name).? != ty) return error.UnsupportedUnionType;
+        };
+        arms[n] = .{ .field = field, .selection = sel };
+        n += 1;
+    }
+    if (n == 0) return error.UnsupportedExpression;
+    return arms[0..n];
+}
+
 pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, active: usize, labels: anytype) !Selection {
     var seen = try std.bit_set.Dynamic.initEmpty(arena, fields.count());
     defer seen.deinit(arena);
@@ -154,7 +180,7 @@ pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, 
 
 fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen: anytype, exhaustive: bool, key: anytype, labels: anytype) !Selection {
     const is_union = @TypeOf(members) == *const UnionFields;
-    if (block.has_continue or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
+    if ((!is_union and block.has_continue) or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
     var selected: ?Selection = null;
     var offset = block.end;
     var it = block.iterateCases();
@@ -176,7 +202,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             if (seen.isSet(index)) return error.UnsupportedExpression;
             seen.set(index);
             if (is_union) {
-                if (!info.is_inline and (info.has_tag_capture or (info.capture != .none and members.values()[index] == .void_type))) return error.UnsupportedExpression;
+                if (!block.has_continue and !info.is_inline and (info.has_tag_capture or (info.capture != .none and members.values()[index] == .void_type))) return error.UnsupportedExpression;
                 if (index != key) continue;
             } else {
                 if (members.values()[index] != key) continue;
@@ -185,17 +211,17 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
             // An inline group binds the active field alone, without peer resolution.
-            selected = .{ .index = c.index, .body = arm, .capture = info.capture, .capture_items = if (is_union and info.is_inline) &.{} else c.item_infos, .tag_capture = info.has_tag_capture };
+            selected = .{ .index = c.index, .body = arm, .capture = info.capture, .capture_items = if (is_union and info.is_inline) &.{} else c.item_infos, .tag_capture = info.has_tag_capture, .whole_union = false };
         }
     }
     const covered = exhaustive and seen.count() == seen.capacity();
     if (covered != (block.else_case == null)) return error.UnsupportedExpression;
     if (block.else_case) |other| {
-        if (!(is_union and other.is_inline) and (is_union or selected == null) and (other.capture != .none or other.has_tag_capture)) return error.UnsupportedExpression;
+        if (!(is_union and (other.is_inline or block.has_continue)) and (is_union or selected == null) and (other.capture != .none or other.has_tag_capture)) return error.UnsupportedExpression;
     }
     if (selected) |sel| return sel;
     const other = block.else_case.?;
-    return .{ .index = other.index, .body = other.body, .capture = other.capture, .capture_items = &.{}, .tag_capture = other.has_tag_capture };
+    return .{ .index = other.index, .body = other.body, .capture = other.capture, .capture_items = &.{}, .tag_capture = other.has_tag_capture, .whole_union = is_union and !other.is_inline };
 }
 
 /// Primitive type labels are single breaks to the switch. Never skip
@@ -220,12 +246,12 @@ pub fn selectType(zir: Zir, i: Inst.Index, key: Inst.Ref) !Selection {
             seen.set(@backingInt(label));
             if (label != key) continue;
             if (info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
-            selected = .{ .index = c.index, .body = body, .capture = info.capture, .capture_items = c.item_infos, .tag_capture = false };
+            selected = .{ .index = c.index, .body = body, .capture = info.capture, .capture_items = c.item_infos, .tag_capture = false, .whole_union = false };
         }
     }
     if (selected) |sel| return sel;
     if (other.has_tag_capture or other.capture == .by_ref) return error.UnsupportedExpression;
-    return .{ .index = other.index, .body = other.body, .capture = other.capture, .capture_items = &.{}, .tag_capture = false };
+    return .{ .index = other.index, .body = other.body, .capture = other.capture, .capture_items = &.{}, .tag_capture = false, .whole_union = false };
 }
 
 /// Cases and ranges live in arena (including partial allocations on error).
@@ -799,6 +825,15 @@ const Reader = struct {
         const ref = try r.result(body, .break_inline);
         for (body[0 .. body.len - 1]) |inst| switch (r.zir.instructions.items(.tag)[@backingInt(inst)]) {
             .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
+            // A computed namespace such as std.meta.Tag(U).member. The
+            // field lookup must consume the call, including its arguments.
+            .call => {
+                const load = r.zir.instructions.get(@backingInt(ref.toIndex() orelse return error.UnsupportedExpression));
+                if (load.tag != .field_ptr_load) return error.UnsupportedExpression;
+                const lhs = r.zir.extraData(Inst.Field, load.data.pl_node.payload_index).data.lhs;
+                const addr = r.zir.instructions.get(@backingInt(lhs.toIndex() orelse return error.UnsupportedExpression));
+                if (addr.tag != .ref or addr.data.un_tok.operand != inst.toRef()) return error.UnsupportedExpression;
+            },
             else => return error.UnsupportedExpression,
         };
         return ref;
@@ -968,6 +1003,35 @@ test "inline else skips a nearly full u64 interval and bounds an empty label lis
     defer testing.allocator.free(missing);
     try testing.expectEqualSlices(Range, &.{ .{ .first = 0, .last = 0 }, .{ .first = max, .last = max } }, missing);
     try testing.expectError(error.ExpressionTooDeep, complement(testing.allocator, &.{}, 63, null, 64, 0));
+}
+
+test "union loop dispatch covers inhabited fields in declaration order within budget" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixture.init(a,
+        \\const U = union(enum) { a: u8, dead: noreturn, c: u32, b: u32 };
+        \\fn run(u: U) bool {
+        \\    return s: switch (u) {
+        \\        inline .b, .a => |x, tag| { _ = tag; continue :s .{ .c = x }; },
+        \\        else => |un, tag| tag == .c and un.c == 7,
+        \\    };
+        \\}
+    );
+    var fields: UnionFields = .empty;
+    for ([_][]const u8{ "a", "dead", "c", "b" }, [_]Inst.Ref{ .u8_type, .noreturn_type, .u32_type, .u32_type }) |name, ty| try fields.put(a, name, ty);
+    const block = f.zir.getSwitchBlock(f.index);
+    try testing.expectError(error.ExpressionTooDeep, unionArms(a, f.zir, block, &fields, 3, null));
+    const arms = try unionArms(a, f.zir, block, &fields, 4, null);
+    try testing.expectEqual(3, arms.len);
+    for (arms, [_]usize{ 0, 2, 3 }) |arm, field| {
+        try testing.expectEqual(field, arm.field);
+        try testing.expect(arm.selection.tag_capture);
+        try testing.expectEqual(field == 2, arm.selection.whole_union);
+        const body = arm.selection.body;
+        const edge = try Transition.read(f.zir, f.index, body[body.len - 1]);
+        try testing.expect(if (field == 2) edge == .finish else edge == .redispatch);
+    }
 }
 
 test "switch loop distinguishes replacement from result and checks the owner" {

@@ -166,7 +166,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 _ = try w.walk(input, handler, bindings, depth + 1);
             }
         },
-        .switch_block => {
+        .switch_block, .switch_block_ref => {
             var arms = updates;
             arms.ends_break = false;
             const sw = p.zir.getSwitchBlock(inst);

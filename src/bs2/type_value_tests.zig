@@ -1835,13 +1835,95 @@ test "union payload aliases follow file edits without forcing unrelated storage"
     try testing.expectEqual(2, session.committed.?.reused);
 }
 
-test "only a void union alternative accepts a bare tag" {
+test "bare tags initialize single-valued union payloads" {
     var session = Session.init(gpa);
     defer session.deinit();
-    const head = "export fn start() u8 { const U = union(enum) { empty, data: u8, other: Other, const Other = enum { a, b }; }; const v: U = .";
-    const tail = "; return switch (v) { .empty => 7, else => 2 }; }";
+    const head = "export fn start() u8 { const U = union(enum) { empty, data: u8, zero: u0, other: Other, const Other = enum { a, b }; }; const v: U = .";
+    const tail = "; return switch (v) { .empty => 7, .zero => |z| @as(u8, 11) + z, else => 2 }; }";
     try tests.checkSource(&session, head ++ "empty" ++ tail, "start", 7);
+    try tests.checkSource(&session, head ++ "zero" ++ tail, "start", 11);
+    try tests.checkSource(&session, head ++ "{ .zero = undefined }" ++ tail, "start", 11);
     try testing.expectError(error.TypeMismatch, session.compile(head ++ "data" ++ tail, "start"));
+    try testing.expectError(error.OutOfRange, session.compile(head ++ "{ .zero = 1 }" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "{ .empty = 0 }" ++ tail, "start"));
+    try tests.checkSource(&session, reflect_tag ++
+        \\const U = union(enum) { a, b: struct {}, c: u0 };
+        \\export fn start() u8 {
+        \\    const v: U = U.b;
+        \\    return switch (v) { Tag(U).a => 3, Tag(U).b => 5, Tag(U).c => 7 };
+        \\}
+    , "start", 5);
+}
+
+test "zero-sized union payloads evaluate calls and blocks once" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn bump(n: *u8) void { n.* += 3; }
+        \\fn zero(n: *u8) u0 { n.* *= 5; return 0; }
+        \\export fn start() u8 {
+        \\    const U = union(enum) { byte: u8, done, number: u0 };
+        \\    var n: u8 = 2;
+        \\    const a = U{ .done = bump(&n) };
+        \\    const b = U{ .number = zero(&n) };
+        \\    const c = U{ .done = { bump(&n); } };
+        \\    if (a != .done or b != .number or c != .done) return 0;
+        \\    return n;
+        \\}
+    , "start", 28);
+}
+
+test "a mutable tag-only union stores the backing value and checks zero-bit reads" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\export fn start() u16 {
+        \\    const U = union(enum(u16)) { first: void = 529, second: u0 = 273 };
+        \\    var v = U{ .first = {} };
+    ;
+    try tests.checkSource(&session, source ++
+        \\    const saved = v;
+        \\    v = U{ .second = 0 };
+        \\    if (saved != .first or v.second != 0) return 0;
+        \\    return @backingInt(v);
+        \\}
+    , "start", 273);
+    try tests.checkSource(&session, source ++ "_ = &v; return v.second; }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&session,
+        \\const E = enum(u16) { a = 298, b = 42 };
+        \\const U = union(E) { a: u0, b };
+        \\fn select(e: E) u16 {
+        \\    var v: U = undefined;
+        \\    v = e;
+        \\    return @backingInt(v);
+        \\}
+        \\export fn start() u16 { return select(.a) - select(.b); }
+    , "start", 256);
+}
+
+test "local union results and record replacements keep the nested tag" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Blank = struct {};
+        \\        const Mode = union(enum) { off, idle: Blank, ready };
+        \\        const Row = struct { mode: Mode };
+        \\        const State = union(enum) { count: u32, waiting };
+        \\        const Box = union(enum) { state: State };
+        \\        fn make() Box { return Box{ .state = State{ .waiting = {} } }; }
+        \\        fn read() u8 {
+        \\            if (make().state != State.waiting) return 1;
+        \\            var r = Row{ .mode = Mode{ .idle = Blank{} } };
+        \\            if (r.mode != .idle) return 3;
+        \\            r = Row{ .mode = Mode.ready };
+        \\            return @backingInt(r.mode);
+        \\        }
+        \\    };
+        \\    return S.read();
+        \\}
+    , "start", 2);
 }
 
 test "nested tagged unions project through result locations and type fields" {

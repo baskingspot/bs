@@ -213,7 +213,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 const header = zir.extraData(Inst.MultiOp, data[i].pl_node.payload_index);
                 break :blk zir.refSlice(header.end, header.data.operands_len);
             },
-            .break_inline, .@"break" => &.{data[i].@"break".operand},
+            .break_inline, .@"break", .switch_continue => &.{data[i].@"break".operand},
             .cmp_eq, .cmp_neq => blk: {
                 const bin = zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data;
                 break :blk &.{ bin.lhs, bin.rhs };
