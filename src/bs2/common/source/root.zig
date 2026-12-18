@@ -37,12 +37,14 @@ pub const LineIndex = struct {
 
     pub fn init(gpa: Allocator, bytes: []const u8) !LineIndex {
         const len = try checkedLen(bytes.len);
-        const newlines = try gpa.alloc(u32, std.mem.countScalar(u8, bytes, '\n'));
-        var start: usize = 0;
-        for (newlines) |*lf| {
-            const i = std.mem.findScalarPos(u8, bytes, start, '\n').?;
-            lf.* = @intCast(i);
-            start = i + 1;
+        var count: usize = 0;
+        for (bytes) |b| count += @intFromBool(b == '\n');
+        const newlines = try gpa.alloc(u32, count);
+        var n: usize = 0;
+        for (bytes, 0..) |b, i| {
+            if (b != '\n') continue;
+            newlines[n] = @intCast(i);
+            n += 1;
         }
         return .{ .len = len, .newlines = newlines };
     }
