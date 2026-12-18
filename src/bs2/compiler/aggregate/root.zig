@@ -384,6 +384,37 @@ pub fn referenceOperands(zir: *const Zir, i: Inst.Index) !?[]const Inst.Ref {
     return null;
 }
 
+/// Decode @Union's parallel type and attribute lists. Only a contextual
+/// literal gets the element type derived from the names. For now accept
+/// only default attributes, never an arbitrary value with the same layout.
+pub fn unionFields(zir: *const Zir, args: Inst.ReifyUnion, count: usize) ![]const Inst.Ref {
+    const types = try unionList(zir, args.field_types);
+    const attrs = try unionList(zir, args.field_attrs);
+    if (types.len != count or attrs.len != count) return error.ArrayLengthMismatch;
+    for (attrs) |attr| {
+        const initializer = zir.instructions.get(@backingInt(attr.toIndex() orelse return error.TypeMismatch));
+        if (initializer.tag != .struct_init_empty_result) return error.TypeMismatch;
+        const elem = initializer.data.un_node.operand.toIndex() orelse return error.TypeMismatch;
+        if (zir.instructions.items(.tag)[@backingInt(elem)] != .array_init_elem_type) return error.TypeMismatch;
+    }
+    return types;
+}
+
+fn unionList(zir: *const Zir, ref: Inst.Ref) ![]const Inst.Ref {
+    const block = zir.instructions.get(@backingInt(ref.toIndex() orelse return error.TypeMismatch));
+    if (block.tag != .block_comptime) return error.TypeMismatch;
+    const header = zir.extraData(Inst.BlockComptime, block.data.pl_node.payload_index);
+    const body = zir.bodySlice(header.end, header.data.body_len);
+    for (body[0 .. body.len - 1]) |inst| switch (zir.instructions.items(.tag)[@backingInt(inst)]) {
+        .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .struct_init_empty_result, .int_type => {},
+        else => return error.TypeMismatch,
+    };
+    const end = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (end.tag != .break_inline) return error.TypeMismatch;
+    const i = end.data.@"break".operand.toIndex() orelse return error.TypeMismatch;
+    return try referenceOperands(zir, i) orelse error.TypeMismatch;
+}
+
 fn lower(source: [:0]const u8) !Zir {
     const gpa = testing.allocator;
     var tree = try frontend.Ast.parse(gpa, source, .{ .language = .zig_0_17 });

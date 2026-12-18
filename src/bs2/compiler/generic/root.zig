@@ -628,6 +628,10 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(last)]) {
         .block, .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type => if (body.len != 2) return error.UnsupportedSignature,
+        .optional_payload_safe => {
+            if (body.len != 3 or tags[@backingInt(body[0])] != .field_ptr_load or
+                zir.instructions.items(.data)[@backingInt(last)].un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
+        },
         .bit_size_of => if (body.len != 2) {
             const data = zir.instructions.items(.data);
             if (body.len != 3 or captureSlot(zir, body[0]) == null or

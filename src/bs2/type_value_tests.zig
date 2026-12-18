@@ -1577,6 +1577,82 @@ test "local enum and packed struct signatures use the enclosing declaration" {
     , "start", 43);
 }
 
+test "@Union retains the explicit tag and its sparse values across edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const E = @Enum(u8, .exhaustive, &.{"a", "b"}, &.{7, 42});
+    ;
+    const suffix =
+        \\    const info = @typeInfo(U).@"union";
+        \\    if (info.tag_type.? != E) return 1;
+        \\    if (@sizeOf(U) != 8 or @alignOf(U) != 4) return 2;
+        \\    const tagged = U{ .b = 10 };
+        \\    return @backingInt(@as(E, tagged));
+        \\}
+    ;
+    const valid = prefix ++ "const U = @Union(.auto, E, &.{\"a\", \"b\"}, &.{u16, u32}, &.{.{}, .{}});" ++ suffix;
+    try tests.checkSource(&session, valid, "start", 42);
+    inline for (.{
+        .{ ".auto, E, &.{\"b\", \"a\"}, &.{u16, u32}, &.{.{}, .{}}", error.TypeMismatch },
+        .{ ".auto, E, &.{\"a\", \"a\"}, &.{u16, u32}, &.{.{}, .{}}", error.DuplicateName },
+        .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16}, &.{.{}, .{}}", error.ArrayLengthMismatch },
+        .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16, false}, &.{.{}, .{}}", error.UnsupportedUnionType },
+        .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16, u32}, &.{.{}}", error.ArrayLengthMismatch },
+        .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16, u32}, &.{.{}, undefined}", error.TypeMismatch },
+        .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16, u32}, &[2]u8{0, 0}", error.TypeMismatch },
+        .{ ".@\"extern\", E, &.{\"a\", \"b\"}, &.{u16, u32}, &.{.{}, .{}}", error.UnsupportedUnionTag },
+    }) |case| {
+        try testing.expectError(case[1], session.compile(prefix ++ "const U = @Union(" ++ case[0] ++ ");" ++ suffix, "start"));
+    }
+    try tests.checkSource(&session, valid, "start", 42);
+}
+
+test "@Union uses extern storage and packed overlays" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const U = @Union(.@"extern", null, &.{"int", "float"}, &.{i32, f32}, &.{.{}, .{}});
+        \\    var u = U{ .int = 1 };
+        \\    u.float = 2.0;
+        \\    u.int = 3;
+        \\    if (u.int != 3 or @sizeOf(U) != 4) return 1;
+        \\    const P = @Union(.@"packed", null, &.{"signed", "unsigned"}, &.{i8, u8}, &.{.{}, .{}});
+        \\    var p: P = .{ .signed = -2 };
+        \\    _ = &p;
+        \\    return p.unsigned;
+        \\}
+    , "start", 254);
+}
+
+test "@Union accepts anonymous struct arguments and distinguishes empty tags from u0" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn make(comptime T: type) type {
+        \\            return @Union(.auto, null, &.{"field"}, &.{T}, &.{.{}});
+        \\        }
+        \\    };
+        \\    const X = S.make(struct {});
+        \\    if (@sizeOf(X) != 0) return 4;
+        \\    const E = @Enum(noreturn, .exhaustive, &.{}, &.{});
+        \\    const U = @Union(.auto, E, &.{}, &.{}, &.{});
+        \\    const info = @typeInfo(U).@"union";
+        \\    if (info.field_names.len != 0 or info.tag_type.? != E) return 1;
+        \\    if (@typeInfo(info.tag_type.?).@"enum".tag_type != noreturn) return 2;
+        \\    const One = enum { only };
+        \\    const V = @Union(.auto, One, &.{"only"}, &.{u32}, &.{.{}});
+        \\    const v = @typeInfo(V).@"union";
+        \\    if (@typeInfo(v.tag_type.?).@"enum".tag_type != u0) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "local tagged union switch selects the active scalar payload" {
     var session = Session.init(gpa);
     defer session.deinit();

@@ -484,6 +484,25 @@ const UnionType = struct {
     tag_only: bool = false,
     tag: ?*const Enum = null,
     fields: switch_cases.UnionFields = .empty,
+    overlay: ?*const PackedType = null,
+
+    fn reified(ty: *const UnionType) bool {
+        return ty.file.program.data(ty.owner).extended.opcode == .reify_union;
+    }
+
+    fn addField(ty: *UnionType, name: []const u8, payload: Inst.Ref) !void {
+        if (ty.kind == .@"extern") try checkExternField(&ty.file.program, payload);
+        ty.tag_only = ty.tag_only and ty.singleValue(payload);
+        const entry = ty.fields.getOrPutAssumeCapacity(name);
+        if (entry.found_existing) return error.DuplicateName;
+        entry.value_ptr.* = payload;
+    }
+
+    fn explicitTag(ty: *UnionType, e: *const Enum) !void {
+        if (e.nonexhaustive) return error.UnsupportedUnionTag;
+        try union_decl.checkTag(ty.fields.keys(), e.fields.keys());
+        ty.tag = e;
+    }
 
     fn info(ty: *const UnionType) Program.UnionInfo {
         return .{ .tag = ty.tag, .names = ty.fields.keys(), .file = ty.file, .owner = ty.owner, .types = ty.fields.values() };
@@ -5428,11 +5447,27 @@ const LayoutQuery = struct {
             payload.alignment = @max(payload.alignment, child.layout.alignment);
         }
         if (decl.kind.layout() == .@"packed") return .{ .bits = q.integerShape((try overlay.finish(backing)).bits()) };
-        const tag = if (decl.kind.layout() == .auto and decl.field_names.len > 1)
-            q.integerShape(if (explicit_tag) |e| e.tag.bits() else std.math.log2_int(usize, decl.field_names.len - 1) + 1).layout
+        return .{ .storage = try q.finishUnion(payload, decl.kind.layout() == .auto, decl.field_names.len, explicit_tag) };
+    }
+
+    fn finishUnion(q: LayoutQuery, payload: Layout, auto: bool, count: usize, explicit_tag: ?*const Enum) !Layout.Union {
+        const tag = if (auto and count > 1)
+            q.integerShape(if (explicit_tag) |e| e.tag.bits() else std.math.log2_int_ceil(usize, count)).layout
         else
             null;
-        return .{ .storage = try Layout.unionStorage(payload, tag) };
+        return Layout.unionStorage(payload, tag);
+    }
+
+    fn reifiedStorage(q: LayoutQuery, ty: *const UnionType, depth: u32, shapes: *Shapes) anyerror!Layout.Union {
+        if (ty.fields.count() == 0) return error.EmptyUnion;
+        var payload: Layout = .{ .size = 0, .alignment = 1 };
+        for (ty.fields.values()) |ref| {
+            if (ref == .noreturn_type) continue;
+            const field = (try q.shape(ref, depth + 1, shapes)).layout;
+            payload.size = @max(payload.size, field.size);
+            payload.alignment = @max(payload.alignment, field.alignment);
+        }
+        return q.finishUnion(payload, ty.kind != .@"extern", ty.fields.count(), ty.tag);
     }
 
     fn reachContainer(q: LayoutQuery, file: []const u8, inst: Inst.Index, name: []const u8) !void {
@@ -5641,6 +5676,10 @@ const LayoutQuery = struct {
             if (p.tag(i) == .call or p.tag(i) == .field_call or isTypeQuery(p, i)) try q.sema.bindLocal(ref);
             if (try q.sema.errorSetType(ref) != null) return error_shape;
             if (try q.sema.findLocal(ref)) |local| {
+                if (local == .union_type and local.union_type.reified()) {
+                    if (local.union_type.overlay) |record| return q.integerShape(record.carrier.bits());
+                    return .{ .layout = (try q.reifiedStorage(local.union_type, depth, shapes)).layout, .bits = null };
+                }
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
                 if (recordIdentity(local)) |record| {
                     // Local offsets and factories belong to the caller. Neither
@@ -9304,7 +9343,7 @@ fn enumOperands(s: *Sema, ref: Inst.Ref, tag: ?Int) ![]const Inst.Ref {
     const header = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
     const body = p.zir.bodySlice(header.end, header.data.body_len);
     for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
-        .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .str, .int, .negate, .slice_end => {},
+        .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .str, .int, .negate, .slice_end => {},
         else => return error.UnsupportedEnum,
     };
     const i = (try p.result(body)).toIndex() orelse return error.UnsupportedEnum;
@@ -9327,11 +9366,23 @@ fn enumOperands(s: *Sema, ref: Inst.Ref, tag: ?Int) ![]const Inst.Ref {
     return operands[@intCast(start)..@intCast(end)];
 }
 
+fn reifiedNames(s: *Sema, refs: []const Inst.Ref) ![]const []const u8 {
+    const p = &s.file.program;
+    const labels = try s.arena.alloc([]const u8, refs.len);
+    for (labels, refs) |*label, ref| {
+        const str = ref.toIndex() orelse return error.UnsupportedEnum;
+        if (p.tag(str) != .str) return error.UnsupportedEnum;
+        label.* = p.data(str).str.get(p.zir);
+    }
+    return labels;
+}
+
 fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyEnum, p.data(i).extended.operand).data;
     const backing = p.typeValue(args.tag_ty);
-    const tag = if (backing == .layout_int) backing.layout_int else try backing.integer();
+    const empty = args.tag_ty == .noreturn_type;
+    const tag = if (empty) Program.zero_bit else if (backing == .layout_int) backing.layout_int else try backing.integer();
     if (tag.bits() > 64) return error.UnsupportedEnum;
     const mode = std.meta.stringToEnum(std.lang.Type.Enum.Mode, try literalName(p, args.mode)) orelse return error.TypeMismatch;
     const name_refs = try s.enumOperands(args.field_names, null);
@@ -9340,12 +9391,8 @@ fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
     // supported, so the site determines the same fields across inlinings.
     const key: Enum.Key = .{ .file = s.file, .index = i, .capture = null };
     if (s.resolved_enums.get(key)) |ty| return ty;
-    const labels = try s.arena.alloc([]const u8, name_refs.len);
-    for (labels, name_refs) |*label, ref| {
-        const str = ref.toIndex() orelse return error.UnsupportedEnum;
-        if (p.tag(str) != .str) return error.UnsupportedEnum;
-        label.* = p.data(str).str.get(p.zir);
-    }
+    if (empty and (mode != .exhaustive or name_refs.len != 0 or value_refs.len != 0)) return error.TypeMismatch;
+    const labels = try s.reifiedNames(name_refs);
     const values = try s.arena.alloc(Int.Literal, value_refs.len);
     for (values, value_refs) |*value, ref| value.* = try p.integer(ref);
     const ty = try s.arena.create(Enum);
@@ -9354,7 +9401,7 @@ fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
         .name = null,
         .tag = tag,
         .nonexhaustive = mode == .nonexhaustive,
-        .fields = try enum_tags.reify(s.arena, tag, mode == .nonexhaustive, labels, values),
+        .fields = if (empty) .empty else try enum_tags.reify(s.arena, tag, mode == .nonexhaustive, labels, values),
     };
     try s.resolved_enums.put(s.arena, key, ty);
     return ty;
@@ -9577,15 +9624,12 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         try e.fields.ensureTotalCapacity(s.arena, count);
         break :blk e;
     } else null;
-    const fields = &ty.fields;
+    try ty.fields.ensureTotalCapacity(s.arena, count);
     while (try decl.next()) |field| {
-        if (fields.contains(field.name)) return error.DuplicateName;
         if (field.value != null and backing == null) return error.UnsupportedUnionTag;
-        if (generated) |e| e.fields.putAssumeCapacityNoClobber(field.name, try tags.assign(if (field.value) |ref| try p.integer(ref) else null));
         const payload = try s.unionPayloadType(file, i, field.payload);
-        ty.tag_only = ty.tag_only and ty.singleValue(payload);
-        if (ty.kind == .@"extern") try checkExternField(p, payload);
-        try fields.putNoClobber(s.arena, field.name, payload);
+        try ty.addField(field.name, payload);
+        if (generated) |e| e.fields.putAssumeCapacityNoClobber(field.name, try tags.assign(if (field.value) |ref| try p.integer(ref) else null));
     }
     if (generated) |e| {
         if (try tags.finish(s.arena, e.fields.values(), false)) |problem| return switch (problem) {
@@ -9597,10 +9641,51 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     } else if (decl.tag == .explicit) {
         const tag = (try s.unionPayloadType(file, i, decl.tag.explicit)).toIndex() orelse return error.UnsupportedUnionTag;
         if (p.tag(tag) != .extended or p.data(tag).extended.opcode != .enum_decl) return error.UnsupportedUnionTag;
-        const e = try s.fileEnum(file, tag, null);
-        if (e.nonexhaustive) return error.UnsupportedUnionTag;
-        try union_decl.checkTag(fields.keys(), e.fields.keys());
-        ty.tag = e;
+        try ty.explicitTag(try s.fileEnum(file, tag, null));
+    }
+    return .{ .union_type = ty };
+}
+
+fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
+    const p = &s.file.program;
+    const args = p.zir.extraData(Inst.ReifyUnion, p.data(i).extended.operand).data;
+    const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, args.layout)) orelse return error.TypeMismatch;
+    const labels = try s.reifiedNames(try s.enumOperands(args.field_names, null));
+    const types = try aggregate.unionFields(&p.zir, args, labels.len);
+    const tagged = args.arg_ty != .null_value;
+    if (tagged and layout != .auto) return error.UnsupportedUnionTag;
+    const ty = try s.arena.create(UnionType);
+    ty.* = .{
+        .file = s.file,
+        .owner = i,
+        .kind = if (tagged) .tagged else if (layout == .@"extern") .@"extern" else .ordinary,
+        .tag_only = tagged and labels.len > 1,
+    };
+    try ty.fields.ensureTotalCapacity(s.arena, labels.len);
+    for (labels, types) |label, ref| {
+        const payload = if (try s.findLocal(ref)) |local| blk: {
+            if (s.nominalIdentity(local)) |nominal| {
+                if (nominal.file != s.file) return error.UnsupportedUnionType;
+                break :blk nominal.index.toRef();
+            }
+            if (local != .type_value or local.type_value != .ref) return error.TypeMismatch;
+            break :blk try s.unionPayloadType(s.file, i, local.type_value.ref);
+        } else try s.unionPayloadType(s.file, i, ref);
+        try ty.addField(label, payload);
+    }
+    if (tagged) try ty.explicitTag(try s.enumTarget(args.arg_ty) orelse return error.UnsupportedUnionTag);
+    if (layout == .@"packed") {
+        var walk: ScalarWalk = .{};
+        var bits: PackedLayout = .{ .overlay = true };
+        const members = try s.arena.alloc(PackedType.Field, labels.len);
+        for (members, labels, ty.fields.values()) |*member, name, payload| {
+            const field = try s.packedField(s.file, payload, &walk, 0);
+            member.* = .{ .name = name, .slot = .{ .ty = field, .offset = try bits.place(field.carrier()) }, .default = null };
+        }
+        const backing = try bits.finish(null);
+        const record = try s.arena.create(PackedType);
+        record.* = .{ .def = .{ .file = s.file, .ref = i.toRef() }, .carrier = backing, .backing = backing, .fields = members, .overlay = true, .baseline = args.node };
+        ty.overlay = record;
     }
     return .{ .union_type = ty };
 }
@@ -9617,7 +9702,7 @@ fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
         return union_type;
     }
     const local = s.locals.get(ref) orelse try s.rootContainer(p.declName(ref) catch return null) orelse return null;
-    return if (local == .union_type) local.union_type else null;
+    return if (local == .union_type and local.union_type.overlay == null) local.union_type else null;
 }
 
 fn localUnionDecl(s: *Sema, child: Inst.Index) !*const UnionType {
@@ -9804,14 +9889,14 @@ fn unionSlot(s: *Sema, ty: *const UnionType, ptr: ?ir.Ref) !UnionSlot {
 fn unionStorage(s: *Sema, ty: *const UnionType) !Layout.Union {
     if (ty.file != s.file) return error.UnsupportedUnionLayout;
     if (ty.tag_only) {
-        if (ty.file.program.zir.getUnionDecl(ty.owner).field_align_body_lens != null) return error.UnsupportedUnionAlignment;
+        if (!ty.reified() and ty.file.program.zir.getUnionDecl(ty.owner).field_align_body_lens != null) return error.UnsupportedUnionAlignment;
         const tag: Program.Scalar = .{ .integer = try ty.tag.?.runtimeTag() };
         return Layout.unionStorage(.{ .size = 0, .alignment = 1 }, tag.layout());
     }
     if (ty.kind == .ordinary and ty.fields.count() > 256) return error.UnsupportedUnionLayout;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     var shapes: LayoutQuery.Shapes = .empty;
-    const storage = (try query.unionShape(ty.owner, 0, &shapes)).storage;
+    const storage = if (ty.reified()) try query.reifiedStorage(ty, 0, &shapes) else (try query.unionShape(ty.owner, 0, &shapes)).storage;
     if (storage.layout.alignment > 16) return error.UnsupportedUnionLayout;
     return storage;
 }
@@ -12092,6 +12177,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (opcode == .reify_fn) return .{ .function_type = try s.reifyFn(i) };
             if (opcode == .reify_enum) return .{ .enum_type = try s.reifyEnum(i) };
+            if (opcode == .reify_union) return s.reifyUnion(i);
             if (opcode == .enum_decl) return .{ .enum_type = try s.fileEnum(s.file, i, null) };
             if (s.opaqueType(i)) |ty| return ty;
             if (opcode == .union_decl) return s.unionType(s.file, i);
@@ -15984,7 +16070,7 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     if (p.tag(i) == .array_type) {
         const array = try p.arrayType(i.toRef());
-        if (try s.localUnion(array.elem_type)) |u| if (u.kind == .tagged and u.fields.count() <= 256 and u.file.program.zir.getUnionDecl(u.owner).kind == .tagged_enum) {
+        if (try s.localUnion(array.elem_type)) |u| if (u.kind == .tagged and u.fields.count() <= 256 and !u.reified() and u.file.program.zir.getUnionDecl(u.owner).kind == .tagged_enum) {
             const len = try query.length(array.len, 0);
             const storage = try s.unionStorage(u);
             const ptr = try s.stackSpace(try storage.layout.array(len));
@@ -17867,6 +17953,7 @@ fn localPackedType(s: *Sema, ty: Inst.Ref) !?PackedType {
         target = p.data(alloc).un_node.operand;
     };
     const ref = try s.localTypeOperand(target);
+    if (s.locals.get(ref)) |local| if (local == .union_type) return if (local.union_type.overlay) |record| record.* else null;
     var walk: ScalarWalk = .{};
     if (!isPacked(p, ref)) {
         const idx = ref.toIndex() orelse return null;
@@ -17972,6 +18059,9 @@ fn packedProjection(s: *Sema, carrier: Int, ref: ir.Ref, slot: PackedInit.Slot) 
 fn packedDefinition(s: *Sema, file: *const Files.File, ty: Inst.Ref, walk: *ScalarWalk) !TypeDefinition {
     const ref = try file.program.typeOperand(ty);
     // Local aliases refer directly to the same declaration in this file's ZIR.
+    if (file == s.file) if (s.locals.get(ref)) |local| {
+        if (local == .union_type) if (local.union_type.overlay) |record| return record.def;
+    };
     if (namespace.ownerIndex(&file.program.zir, ref) != null) return .{ .file = file, .ref = ref };
     var path: [names.max_fields][]const u8 = undefined;
     return s.typeDefinition(file, try names.read(&file.program.zir, ref, null, &path), &walk.reached);
@@ -18049,6 +18139,10 @@ fn packedLayout(s: *Sema, def: TypeDefinition, walk: *ScalarWalk, depth: u32) !P
     if (depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
     walk.remaining -= 1;
     const i = def.extended() orelse return error.UnsupportedSignature;
+    if (def.file == s.file and p.data(i).extended.opcode == .reify_union) {
+        const local = s.locals.get(def.ref) orelse return error.UnsupportedSignature;
+        return local.union_type.overlay.?.*;
+    }
     if (!isPacked(p, def.ref)) return if (p.data(i).extended.opcode == .struct_decl) error.UnsupportedDeclaration else error.UnsupportedSignature;
     return switch (p.data(i).extended.opcode) {
         .union_decl => s.packedFields(def, p.zir.getUnionDecl(i), walk, depth),
@@ -27862,7 +27956,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
         }
         if (p.tag(i) == .extended) if (s.opaqueType(i)) |ty| return ty;
         const inline_type = p.tag(i) == .extended and switch (p.data(i).extended.opcode) {
-            .union_decl, .reify_pointer, .reify_fn => true,
+            .union_decl, .reify_union, .reify_pointer, .reify_fn => true,
             else => false,
         };
         switch (p.tag(i)) {
@@ -28186,6 +28280,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .function) return .{ .function = .{ .returned = result.function } };
     if (result == .type_value) return .{ .type_value = result.type_value };
     if (result == .enum_type) return .{ .enum_type = result.enum_type };
+    if (result == .union_type) return .{ .union_type = result.union_type };
     if (result == .factory) return .{ .factory = result.factory };
     if (result == .literal) return numberLocal(result.literal);
     if (result == .float_literal) return .{ .float_literal = result.float_literal };
@@ -28776,6 +28871,7 @@ const EnumValue = struct { ty: *const Enum, ref: ir.Ref };
 const CallResult = union(enum) {
     emitted: Emitted,
     union_value: UnionValue,
+    union_type: *const UnionType,
     enum_type: *const Enum,
     aggregate: Comptime.Aggregate,
     field_names: Program.StructFields,
@@ -30773,11 +30869,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 op.inferred = .{ .word = ref };
                 break :blk .{ .inferred = ty };
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
-            if (instance[index] == .inline_enum or instance[index] == .inline_union or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_info) {
+            if (instance[index] == .inline_enum or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_info) {
                 inline_only = true;
                 continue;
             }
-            if (instance[index] == .inline_tuple or instance[index] == .inline_struct or instance[index] == .inline_mask or instance[index] == .inline_vector or instance[index] == .inline_optional) continue;
+            if (instance[index] == .inline_tuple or instance[index] == .inline_mask or instance[index] == .inline_vector or instance[index] == .inline_optional) continue;
             if (param.ty == .parameter and instance[param.ty.parameter] == .inline_callback_type) {
                 if (param.is_comptime or param.optional) return error.UnsupportedSignature;
                 sig.callbacks.set(index);
@@ -31478,6 +31574,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             };
             const local = try child.typeBinding(operand);
             if (local == .enum_type) break :blk .{ .enum_type = local.enum_type };
+            if (local == .union_type and local.union_type.file == s.file and local.union_type.reified()) break :blk .{ .union_type = local.union_type };
             if (local == .factory) break :blk .{ .factory = local.factory };
             if (local != .type_value) return error.TypeMismatch;
             break :blk .{ .type_value = local.type_value };
@@ -32586,7 +32683,10 @@ fn unionInfoField(s: *Sema, ty: Program.UnionInfo, name: []const u8) !Local {
 }
 
 fn enumInfoField(s: *Sema, ty: *const Enum, name: []const u8) !Local {
-    if (std.mem.eql(u8, name, "tag_type")) return integerTypeValue(ty.tag);
+    if (std.mem.eql(u8, name, "tag_type")) {
+        if (!ty.nonexhaustive and ty.fields.count() == 0) return .{ .type_value = .{ .ref = .noreturn_type } };
+        return integerTypeValue(ty.tag);
+    }
     if (std.mem.eql(u8, name, "mode")) return .{ .enum_mode = if (ty.nonexhaustive) .nonexhaustive else .exhaustive };
     if (std.mem.eql(u8, name, "field_names")) return .{ .field_names = .{ .anonymous = .{ .labels = ty.fields.keys() } } };
     if (std.mem.eql(u8, name, "field_values")) return .{ .enum_values = ty };

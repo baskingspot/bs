@@ -28,7 +28,7 @@ pub const Declaration = struct {
 
 pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
     const decl = zir.getEnumDecl(owner);
-    if (decl.field_names.len == 0 and !decl.nonexhaustive) return error.UnsupportedEnum;
+    if (decl.field_names.len == 0 and !decl.nonexhaustive and decl.tag_type_body != null) return error.UnsupportedEnum;
     // Lazy members don't affect the tags. Don't skip comptime blocks.
     for (decl.decls) |i| {
         const member = zir.getDeclaration(i);

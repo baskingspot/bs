@@ -54,7 +54,7 @@ pub const Assignment = struct {
 
     pub fn init(backing: ?Int, count: u32) Assignment {
         return .{
-            .tag = backing orelse (Int.init(.unsigned, std.math.log2_int_ceil(u32, count)) catch unreachable),
+            .tag = backing orelse (Int.init(.unsigned, std.math.log2_int_ceil(u32, @max(count, 1))) catch unreachable),
             .inferred = backing == null,
             .next = 0,
         };
