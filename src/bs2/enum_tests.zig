@@ -25,6 +25,37 @@ test "target byte order arguments retain std.lang.Endian identity" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "integer type queries follow enum aliases and capture comptime integer switch operands" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\fn Width(comptime from: comptime_int, comptime to: comptime_int) type {
+        \\    const sign: api.Kind = if (from < 0) .signed else .unsigned;
+        \\    return @Int(sign, @as(u16, @intFromBool(sign == .signed)) + switch (if (from < 0) 7 else to) {
+        \\        0 => 0,
+        \\        1...3 => |n| n + 1,
+        \\        else => |n| n,
+        \\    });
+        \\}
+        \\export fn widths() u8 {
+        \\    return @as(u8, @bitSizeOf(Width(-1, 4))) * 10 + @bitSizeOf(Width(0, 2)) + @bitSizeOf(Width(0, 0));
+        \\}
+    ;
+    const alias = "pub const Kind = @import(\"std\").lang.Signedness;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Signedness = enum(u1) { signed, unsigned };" },
+        .{ .path = "api.zig", .bytes = alias },
+    };
+    try tests.checkFiles(&s, &files, "widths", 83);
+    files[3].bytes = "pub const Kind = enum(u1) { signed, unsigned };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "widths"));
+    files[3].bytes = alias;
+    try tests.checkFiles(&s, &files, "widths", 83);
+}
+
 test "imported enum constants replay both the selected member and its definition" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -12,14 +12,14 @@ const names = @import("names");
 const arch: std.Target.Cpu.Arch = .x86_64;
 const os: std.Target.Os.Tag = .linux;
 
-pub fn baseline(abi: std.Target.Abi) std.Target {
+pub fn target(abi: std.Target.Abi, model: *const std.Target.Cpu.Model) std.Target {
     const system = os.defaultVersionRange(arch, abi);
-    return .{ .cpu = .baseline(arch, system), .os = system, .abi = abi, .ofmt = .default(os, arch) };
+    return .{ .cpu = model.toCpu(arch), .os = system, .abi = abi, .ofmt = .default(os, arch) };
 }
 
-pub fn x86Feature(abi: std.Target.Abi, name: []const u8) !bool {
+pub fn x86Feature(cpu: *const std.Target.Cpu, name: []const u8) !bool {
     const feature = std.meta.stringToEnum(std.Target.x86.Feature, name) orelse return error.InvalidBackendMember;
-    return baseline(abi).cpu.has(.x86, feature);
+    return cpu.has(.x86, feature);
 }
 
 const Field = union(enum) {

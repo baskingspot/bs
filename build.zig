@@ -173,6 +173,9 @@ pub fn build(b: *std.Build) void {
     const packed_value = domains.add("compiler/packed_value");
     packed_value.addImport("types", types);
     bs2.addImport("packed_value", packed_value);
+    const vector_scan = domains.add("compiler/vector_scan");
+    vector_scan.addImport("types", types);
+    bs2.addImport("vector_scan", vector_scan);
     const names = domains.add("compiler/names");
     names.addImport(frontend.name, frontend.module);
     bs2.addImport("names", names);
@@ -262,7 +265,23 @@ pub fn build(b: *std.Build) void {
             \\const lib = @import("lib.zig");
             \\const std = @import("std");
             \\const linux = std.os.linux;
+            \\fn first(bytes: []const u8) u8 {
+            \\    const V = @Vector(16, u8);
+            \\    const matches = @as(V, bytes[0..16].*) == @as(V, @splat('x'));
+            \\    return std.simd.firstTrue(matches) orelse 16;
+            \\}
+            \\fn find(bytes: []const u8, start: usize, needle: u8) usize {
+            \\    return std.mem.findScalarPos(u8, bytes, start, needle) orelse 255;
+            \\}
             \\pub fn main(init: std.process.Init.Minimal) u8 {
+            \\    if (first("................") != 16) return 8;
+            \\    if (first("...............x") != 15) return 9;
+            \\    if (first("...x.......x....") != 3) return 10;
+            \\    const bytes = "x0123456789abcdef0123456789abcdex0123456xy";
+            \\    if (find(bytes, 1, 'x') != 32) return 11;
+            \\    if (find(bytes, 33, 'x') != 40) return 12;
+            \\    if (find(bytes, 1, 'y') != 41) return 13;
+            \\    if (find(bytes, 41, 'x') != 255) return 14;
             \\    const argv = init.args.vector;
             \\    if (argv.len != 3) return 3;
             \\    const env = init.environ.block.slice;
@@ -287,7 +306,7 @@ pub fn build(b: *std.Build) void {
             \\}
         );
         const smoke = b.addRunArtifact(driver_exe);
-        smoke.addArgs(&.{ "run", "--zig-lib-dir", zig_lib_dir });
+        smoke.addArgs(&.{ "run", "--zig-lib-dir", zig_lib_dir, "-mcpu", "x86_64_v2" });
         smoke.addFileArg(root);
         smoke.addArgs(&.{ "--", "b" });
         smoke.addFileArg(inputs.add("needle", "b"));

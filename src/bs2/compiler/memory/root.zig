@@ -72,9 +72,9 @@ pub const Memory = struct {
         return m.cells[offset..][0..width];
     }
 
-    pub fn loadBytes16(m: *const Memory, address: u64) !@Vector(16, u8) {
-        var bytes: [16]u8 = undefined;
-        for (&bytes, try m.range(address, 16)) |*byte, cell| byte.* = cell.value orelse return error.Uninitialized;
+    pub fn loadBytes(m: *const Memory, address: u64, comptime len: u8) !@Vector(len, u8) {
+        var bytes: [len]u8 = undefined;
+        for (&bytes, try m.range(address, len)) |*byte, cell| byte.* = cell.value orelse return error.Uninitialized;
         return bytes;
     }
 

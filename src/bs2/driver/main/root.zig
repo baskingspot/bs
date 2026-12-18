@@ -172,6 +172,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     const cwd = Dir.cwd();
     var session = Session.init(init.gpa);
     session.abi = platform.abi;
+    session.cpu = opts.cpu orelse platform.cpu.model;
     defer session.deinit();
     if (command.listener() != null) {
         try serve(init, &session, command, root);
@@ -371,6 +372,7 @@ const Revision = struct {
             const hash = &r.check_hash.?;
             hash.addBytes(@tagName(command));
             hash.addBytes(opts.name);
+            hash.addBytes(session.cpu.name);
             switch (command) {
                 .build_exe, .build_obj, .build_lib => |b| {
                     hash.addBytes(b.target);
@@ -474,7 +476,7 @@ const Host = struct {
             const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
             const cache = if (b.listen) |listener| listener.cache_dir else ".zig-cache/bs2";
             var headers: std.ArrayList([]const u8) = .empty;
-            const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers, h.history);
+            const batch = c_sources.compile(r.arena, io, zig, .{ .triple = triple, .cpu = b.cpu }, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers, h.history);
             if (listen) for (headers.items) |header| try r.watch(header);
             for (objects[b.objects.len..], b.c_sources, try batch) |*input, source, bytes| {
                 input.* = .{ .name = source.path, .bytes = bytes };
@@ -631,6 +633,7 @@ test "check-only replies replace watches across failed updates and hash bytes af
 
         lib: enum { missing, broken, plain, embeds } = .embeds,
         blob: ?[]const u8 = "\x00\xff",
+        cpu: *const std.Target.Cpu.Model = &std.Target.x86.cpu.x86_64,
 
         fn readSource(h: Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
             if (std.mem.eql(u8, path, "src/app.zig"))
@@ -687,6 +690,7 @@ test "check-only replies replace watches across failed updates and hash bytes af
         .{ .lib = .plain, .blob = null },
         .{ .blob = null },
         .{ .blob = "\x00\xfe" },
+        .{ .cpu = &std.Target.x86.cpu.x86_64_v2 },
         .{},
     };
     const updates: [revisions.len][8]u8 = @splat(.{ 1, 0, 0, 0, 0, 0, 0, 0 });
@@ -694,6 +698,7 @@ test "check-only replies replace watches across failed updates and hash bytes af
     var input: []const u8 = std.mem.asBytes(&stream);
     var original: ?std.Build.Cache.BinDigest = null;
     for (revisions) |host| {
+        session.cpu = host.cpu;
         // Predict dependencies from the logical files, never from observed reads.
         const sources = "\x01src/app.zig\x00\x01vendor/lib.zig";
         const watches = if (host.lib == .embeds) sources ++ "\x00\x01vendor/assets/data.bin" else sources;
@@ -727,7 +732,7 @@ test "check-only replies replace watches across failed updates and hash bytes af
             const digest = (try reader.takeArray(std.Build.Cache.bin_digest_len)).*;
             // All successes return zero, but only identical inputs restore the digest.
             if (original == null) original = digest;
-            const same = host.lib == .embeds and std.mem.eql(u8, host.blob.?, "\x00\xff");
+            const same = host.cpu == revisions[0].cpu and host.lib == .embeds and std.mem.eql(u8, host.blob.?, "\x00\xff");
             try testing.expectEqual(same, std.mem.eql(u8, &original.?, &digest));
         }
         const end = try client.receiveMessage();

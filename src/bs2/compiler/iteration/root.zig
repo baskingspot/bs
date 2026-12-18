@@ -74,7 +74,6 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     // Comptime scopes have neither a trace restore nor debug bindings.
     const restore = yes.len >= 2 and z.tag(yes[yes.len - 2]) == .restore_err_ret_index_unconditional;
     const discarded = std.mem.eql(u8, tree.tokenSlice(syntax.payload_token), "_");
-    if (!restore and !discarded) return error.UnsupportedBody;
     const end = yes.len - 1 - @as(usize, @intFromBool(restore));
     var prefix: usize = 0;
     var elements = [2]Inst.Ref{ .none, .none };
@@ -86,7 +85,8 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         const elem = z.bin(yes[prefix]);
         if (elem.lhs != refs[2 * n] or elem.rhs != index) return error.UnsupportedBody;
         element.* = yes[prefix].toRef();
-        prefix = try z.afterCapture(yes[0..end], prefix + 1, element.*);
+        prefix += 1;
+        if (restore) prefix = try z.afterCapture(yes[0..end], prefix, element.*);
     }
     var capture: ?Inst.Ref = null;
     var index_start: ?Inst.Ref = null;
@@ -99,7 +99,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
             capture = yes[prefix].toRef();
             prefix += 1;
         }
-        prefix = try z.afterCapture(yes[0..end], prefix, capture.?);
+        if (restore) prefix = try z.afterCapture(yes[0..end], prefix, capture.?);
     }
 
     // A braced body can end with a debug marker after the explicit exit.

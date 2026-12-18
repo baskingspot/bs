@@ -71,7 +71,7 @@ pub const History = depfile.History;
 
 /// Return one ELF image per source. Keep headers and diagnostics even when
 /// compilation fails so Maker can watch the files needed to fix the error.
-pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, sources: []const cc.Source, options: []const cc.Option, cache_dir: []const u8, errors: *Io.Writer, headers: *std.ArrayList([]const u8), history: ?*History) ![]const []const u8 {
+pub fn compile(arena: Allocator, io: Io, zig: []const u8, target: cc.Target, sources: []const cc.Source, options: []const cc.Option, cache_dir: []const u8, errors: *Io.Writer, headers: *std.ArrayList([]const u8), history: ?*History) ![]const []const u8 {
     const cwd = Dir.cwd();
     try cwd.createDirPath(io, cache_dir);
     var nonce: [16]u8 = undefined;
@@ -90,7 +90,7 @@ pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, so
         const deps = try arena.print("{s}/{d}.d", .{ scratch, i });
         const argv = try cc.plan(storage, .{
             .zig = zig,
-            .triple = triple,
+            .target = target,
             .language = cc.language(source.path) orelse return error.UnsupportedSource,
             .source = source.path,
             .extra_flags = source.flags,
@@ -180,7 +180,7 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
         try tmp.dir.writeFile(io, .{ .sub_path = "include/base.h", .data = if (i == 1) "#include \"missing.h\"\n" else "#define BASE 1\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = if (i == 2) "local value.hpp" else "include/local value.hpp", .data = contents });
         var headers: std.ArrayList([]const u8) = .empty;
-        const result = compile(arena, io, zig, "x86_64-linux", &sources, &options, cache, &diagnostics.writer, &headers, &history);
+        const result = compile(arena, io, zig, .{ .triple = "x86_64-linux", .cpu = null }, &sources, &options, cache, &diagnostics.writer, &headers, &history);
         const expected: []const []const u8 = switch (i) {
             0 => &.{ c_header, early, cpp_header, cpp_shadow },
             1 => &.{ c_header, shadow, cpp_header, cpp_shadow },

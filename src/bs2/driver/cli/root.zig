@@ -30,7 +30,7 @@ pub const usage =
     \\Objects and static libraries contain all exports. No entry point is required.
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file.zig)...; the first module is main.
-    \\Executable options: -fentry=<export>, -target <triple> (default native), -O Debug
+    \\Executable options: -fentry=<export>, -target <triple> (default native), -mcpu baseline|x86_64_v2, -O Debug
     \\Additional inputs for build-exe, run and test: [file.c | file.cpp | file.o | lib.a]...
     \\For C and C++ sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
     \\  -isystem dir and -idirafter dir add system and fallback include directories.
@@ -133,6 +133,7 @@ pub const Build = struct {
     no_exec: bool,
     emit: Emit,
     target: []const u8,
+    cpu: ?*const std.Target.Cpu.Model,
     listen: ?Listen,
     run_args: []const []const u8,
 
@@ -226,6 +227,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var no_exec = false;
     var run_args: []const []const u8 = &.{};
     var target: ?[]const u8 = null;
+    var cpu: ?*const std.Target.Cpu.Model = null;
     var debug = false;
     var listen = false;
     var c_options: std.ArrayList(cc.Option) = .empty;
@@ -247,11 +249,21 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingTarget;
             target = args[i];
-        } else if (!translate and std.mem.eql(u8, arg, "-mcpu")) {
-            // Maker makes target.resolve's baseline explicit for non-native targets.
-            i += 1;
-            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
-            if (!std.mem.eql(u8, args[i], "baseline")) return error.UnsupportedOption;
+        } else if (!translate and (std.mem.eql(u8, arg, "-mcpu") or std.mem.startsWith(u8, arg, "-mcpu="))) {
+            const name = std.mem.cutPrefix(u8, arg, "-mcpu=") orelse blk: {
+                i += 1;
+                if (i == args.len) return error.MissingArgument;
+                break :blk args[i];
+            };
+            if (name.len == 0 or name[0] == '-') return error.MissingArgument;
+            const model = if (std.mem.eql(u8, name, "baseline"))
+                &std.Target.x86.cpu.x86_64
+            else if (std.mem.eql(u8, name, "x86_64_v2"))
+                &std.Target.x86.cpu.x86_64_v2
+            else
+                return error.UnsupportedOption;
+            if (cpu != null and cpu != model) return error.UnsupportedOption;
+            cpu = model;
         } else if (std.mem.cutPrefix(u8, arg, "-O")) |mode| {
             if (mode.len == 0) {
                 i += 1;
@@ -416,6 +428,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .no_exec = no_exec or listen,
         .run_args = run_args,
         .target = triple,
+        .cpu = cpu,
         .listen = listener,
     };
     if (is_test) return .{ .@"test" = build };
@@ -561,7 +574,7 @@ test "build-obj accepts a direct destination or a Maker listener but no entry" {
     try testing.expectEqualDeep(Listen{ .name = "lib.o", .cache_dir = "cache" }, cmd.listener().?);
 }
 
-test "Maker spells out the baseline CPU for an explicit target" {
+test "Maker baseline and mixed-source CPU selection" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -575,6 +588,12 @@ test "Maker spells out the baseline CPU for an explicit target" {
         try testing.expectEqualStrings("app.zig", build.root);
         try testing.expect(command.listener() != null);
     }
+    for ([_][]const []const u8{ &.{ "-mcpu", "x86_64_v2" }, &.{"-mcpu=x86_64_v2"} }) |flags| {
+        const command = try parse(a, try std.mem.concat(a, []const u8, &.{ &.{ "run", "app.zig", "file.c", "other.cpp" }, flags }));
+        try testing.expectEqualStrings("x86_64_v2", command.run.cpu.?.name);
+        try testing.expectEqual(2, command.run.c_sources.len);
+    }
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "app.zig", "-mcpu=baseline", "-mcpu=x86_64_v2" }));
     try testing.expectError(error.MissingArgument, parse(a, &.{ "build-lib", "lib.zig", "-mcpu" }));
     for ([_][]const u8{ "native", "baseline+avx", "x86_64_v3" }) |cpu| {
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "app.zig", "-mcpu", cpu }));

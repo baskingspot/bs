@@ -346,14 +346,14 @@ pub const max_loop_values = max_join_values;
 
 pub const Reduce = enum { And, Or };
 
-/// A checked 16-byte range or one byte broadcast to all lanes.
-pub const U8x16 = struct {
+/// A checked range or a broadcast. Each result bit represents one byte.
+pub const ByteVector = struct {
     kind: enum { address, splat },
     ref: Ref,
 
-    fn read(vec: U8x16, scratch: []const u64, mem: *const memory.Memory) !@Vector(16, u8) {
+    fn read(vec: ByteVector, comptime len: u8, scratch: []const u64, mem: *const memory.Memory) !@Vector(len, u8) {
         return switch (vec.kind) {
-            .address => mem.loadBytes16(scratch[vec.ref]),
+            .address => mem.loadBytes(scratch[vec.ref], len),
             .splat => @splat(@as(u8, @truncate(scratch[vec.ref]))),
         };
     }
@@ -386,10 +386,12 @@ pub const Value = struct {
         load: struct { ptr: Ref, offset: u32 },
         store: struct { ptr: Ref, offset: u32, value: Ref },
         /// Copy one unaligned vector into a private allocation and return its address.
-        snapshot_u8x16: struct { src: Ref, dst: Ref },
+        snapshot_bytes: struct { src: Ref, dst: Ref, mask_width: Width },
         /// Bit i records equality at lane i at this point, independent of later writes.
-        eq_u8x16: struct { lhs: U8x16, rhs: U8x16 },
-        reduce_boolx16: struct { mask: Ref, op: Reduce },
+        eq_bytes: struct { lhs: ByteVector, rhs: ByteVector },
+        reduce_mask: struct { mask: Ref, op: Reduce },
+        /// Lowest or highest true lane, or the false-lane splat for an empty mask.
+        scan_mask: struct { mask: Ref, empty: u8, reverse: bool },
         float_unary: struct { op: FloatUnary, operand: Ref },
         float_binary: struct { op: FloatOp, lhs: Ref, rhs: Ref },
         float_compare: struct { op: std.math.CompareOperator, lhs: Ref, rhs: Ref },
@@ -627,9 +629,9 @@ pub const Function = struct {
                     continue;
                 }
             }
-            // A guarded return can itself branch (e.g. return x.?). All
-            // branches are forward, so a closed tree of returns and traps
-            // leaves only the guard's false edge reaching the continuation.
+            // A guarded return can itself branch and rejoin before an
+            // unwrap. Forward branches and jumps confined to this region
+            // leave only the guard's false edge reaching the continuation.
             // An inline return can also leave this arm by repeating an
             // enclosing loop. validateTransfer already checked its arguments.
             const split_at = try f.parent(arm);
@@ -643,7 +645,8 @@ pub const Function = struct {
                     if (loop.guard >= first or loop.back < last) return error.InvalidRef;
                 },
                 .branch => |b| if (b.yes >= arm or b.no >= arm) return error.InvalidRef,
-                else => return error.InvalidRef,
+                .jump => |j| if (j.target >= arm) return error.InvalidRef,
+                .enter => return error.InvalidRef,
             };
             arm = split_at;
         }
@@ -670,10 +673,11 @@ pub const Function = struct {
         }
     }
 
-    fn vectorAddress(f: Function, chain: Chain, index: usize, i: usize, ref: Ref) !void {
+    fn vectorAddress(f: Function, chain: Chain, index: usize, i: usize, ref: Ref, mask_width: Width) !void {
         if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
         const ptr = f.values[ref].kind;
-        if (ptr == .alloc and ptr.alloc.size < 16) return error.OutOfBounds;
+        if (ptr == .alloc and ptr.alloc.size < @backingInt(mask_width)) return error.OutOfBounds;
+        if (ptr == .snapshot_bytes and ptr.snapshot_bytes.mask_width != mask_width) return error.WidthMismatch;
     }
 
     fn validateValues(f: Function, index: usize, chain: Chain) !void {
@@ -700,21 +704,22 @@ pub const Function = struct {
                     if (access.offset > std.math.maxInt(i32)) return error.OutOfRange;
                     if (tag == .store and try f.widthOf(chain, index, i, access.value) != v.width) return error.WidthMismatch;
                 },
-                .snapshot_u8x16 => |r| {
-                    if (v.width != .qword) return error.WidthMismatch;
-                    try f.vectorAddress(chain, index, i, r.src);
-                    try f.vectorAddress(chain, index, i, r.dst);
+                .snapshot_bytes => |r| {
+                    if (v.width != .qword or (r.mask_width != .byte and r.mask_width != .word)) return error.WidthMismatch;
+                    try f.vectorAddress(chain, index, i, r.src, r.mask_width);
+                    try f.vectorAddress(chain, index, i, r.dst, r.mask_width);
                     if (f.values[r.dst].kind != .alloc) return error.InvalidRef;
                 },
-                .eq_u8x16 => |r| {
-                    if (v.width != .word) return error.WidthMismatch;
-                    for ([_]U8x16{ r.lhs, r.rhs }) |vec| switch (vec.kind) {
-                        .address => try f.vectorAddress(chain, index, i, vec.ref),
+                .eq_bytes => |r| {
+                    if (v.width != .byte and v.width != .word) return error.WidthMismatch;
+                    for ([_]ByteVector{ r.lhs, r.rhs }) |vec| switch (vec.kind) {
+                        .address => try f.vectorAddress(chain, index, i, vec.ref, v.width),
                         .splat => if (try f.widthOf(chain, index, i, vec.ref) != .byte) return error.WidthMismatch,
                     };
                 },
-                .reduce_boolx16 => |r| {
-                    if (v.width != .byte or try f.widthOf(chain, index, i, r.mask) != .word) return error.WidthMismatch;
+                inline .reduce_mask, .scan_mask => |r| {
+                    const width = try f.widthOf(chain, index, i, r.mask);
+                    if (v.width != .byte or (width != .byte and width != .word)) return error.WidthMismatch;
                 },
                 .bounds => |b| {
                     const idx = try f.widthOf(chain, index, i, b.index);
@@ -841,7 +846,32 @@ pub const Function = struct {
 
         pub fn execute(r: Replay, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize) !u64 {
             var mem = memory.Memory.init(&.{});
-            return r.body.replay(parameters, calls, scratch, fuel, &mem, &.{});
+            return r.executeMemory(parameters, calls, scratch, fuel, &mem, &.{});
+        }
+
+        pub fn executeMemory(r: Replay, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize, mem: *memory.Memory, data: []const u64) !u64 {
+            const f = r.body;
+            if (scratch.len < f.values.len) return error.NoSpaceLeft;
+            try f.checkArity(parameters.len);
+            f.clearAllocations(scratch);
+            var frame: Frame = .init(0, f, data);
+            var budget: Budget = .{ .blocks = fuel };
+            var remaining = calls;
+            while (true) {
+                if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data)) |result| {
+                    if (remaining.len != 0) return error.CallMismatch;
+                    return result;
+                }
+                const site = frame.next.? - 1;
+                const call = f.values[site].kind.call;
+                if (remaining.len == 0 or remaining[0].arguments.len != call.len) return error.CallMismatch;
+                for (f.arguments[call.start..][0..call.len], remaining[0].arguments) |ref, expected| {
+                    if (scratch[ref] != expected) return error.CallMismatch;
+                }
+                if (remaining[0].result > f.values[site].width.mask()) return error.OutOfRange;
+                scratch[site] = remaining[0].result;
+                remaining = remaining[1..];
+            }
         }
     };
 
@@ -850,32 +880,7 @@ pub const Function = struct {
     /// Apart from clearing allocation slots, only reached definitions write scratch.
     /// Charge one unit of fuel before running each reached block.
     pub fn executeMemory(f: Function, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize, mem: *memory.Memory, data: []const u64) !u64 {
-        try f.validate();
-        return f.replay(parameters, calls, scratch, fuel, mem, data);
-    }
-
-    fn replay(f: Function, parameters: []const u64, calls: []const Call, scratch: []u64, fuel: usize, mem: *memory.Memory, data: []const u64) !u64 {
-        if (scratch.len < f.values.len) return error.NoSpaceLeft;
-        try f.checkArity(parameters.len);
-        f.clearAllocations(scratch);
-        var frame: Frame = .init(0, f, data);
-        var budget: Budget = .{ .blocks = fuel };
-        var remaining = calls;
-        while (true) {
-            if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data)) |result| {
-                if (remaining.len != 0) return error.CallMismatch;
-                return result;
-            }
-            const site = frame.next.? - 1;
-            const call = f.values[site].kind.call;
-            if (remaining.len == 0 or remaining[0].arguments.len != call.len) return error.CallMismatch;
-            for (f.arguments[call.start..][0..call.len], remaining[0].arguments) |ref, expected| {
-                if (scratch[ref] != expected) return error.CallMismatch;
-            }
-            if (remaining[0].result > f.values[site].width.mask()) return error.OutOfRange;
-            scratch[site] = remaining[0].result;
-            remaining = remaining[1..];
-        }
+        return (try f.prepareReplay()).executeMemory(parameters, calls, scratch, fuel, mem, data);
     }
 
     fn checkArity(f: Function, len: usize) !void {
@@ -917,19 +922,27 @@ pub const Function = struct {
                         const address = std.math.add(u64, scratch[l.ptr], l.offset) catch return error.OutOfBounds;
                         break :blk try mem.load(address, @backingInt(v.width) / 8);
                     },
-                    .snapshot_u8x16 => |r| blk: {
-                        const bits: u128 = @bitCast(try mem.loadBytes16(scratch[r.src]));
-                        const dst = scratch[r.dst];
-                        try mem.store(dst, 8, @truncate(bits));
-                        try mem.store(dst + 8, 8, @truncate(bits >> 64));
-                        break :blk dst;
+                    .snapshot_bytes => |r| switch (r.mask_width) {
+                        inline .byte, .word => |width| blk: {
+                            const len = @backingInt(width);
+                            const words: [len / 8]u64 = @bitCast(try mem.loadBytes(scratch[r.src], len));
+                            const dst = scratch[r.dst];
+                            for (words, 0..) |word, j| try mem.store(dst + 8 * j, 8, word);
+                            break :blk dst;
+                        },
+                        else => unreachable,
                     },
-                    .eq_u8x16 => |r| blk: {
-                        const lhs = try r.lhs.read(scratch, mem);
-                        const rhs = try r.rhs.read(scratch, mem);
-                        break :blk @as(u16, @bitCast(lhs == rhs));
+                    .eq_bytes => |r| switch (v.width) {
+                        inline .byte, .word => |width| blk: {
+                            const len = @backingInt(width);
+                            const lhs = try r.lhs.read(len, scratch, mem);
+                            const rhs = try r.rhs.read(len, scratch, mem);
+                            break :blk @as(@Int(.unsigned, len), @bitCast(lhs == rhs));
+                        },
+                        else => unreachable,
                     },
-                    .reduce_boolx16 => |r| @intFromBool(if (r.op == .And) scratch[r.mask] == 0xffff else scratch[r.mask] != 0),
+                    .reduce_mask => |r| @intFromBool(if (r.op == .And) scratch[r.mask] == f.values[r.mask].width.mask() else scratch[r.mask] != 0),
+                    .scan_mask => |r| if (scratch[r.mask] == 0) r.empty else if (r.reverse) 63 - @clz(scratch[r.mask]) else @ctz(scratch[r.mask]),
                     .store => |s| blk: {
                         const address = std.math.add(u64, scratch[s.ptr], s.offset) catch return error.OutOfBounds;
                         try mem.store(address, @backingInt(v.width) / 8, scratch[s.value]);
@@ -1651,7 +1664,7 @@ test "vector snapshots require a readable source and a full local destination" {
     var values = [_]Value{
         .{ .width = .qword, .kind = .{ .parameter = 0 } },
         .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 1 } } },
-        .{ .width = .qword, .kind = .{ .snapshot_u8x16 = .{ .src = 0, .dst = 1 } } },
+        .{ .width = .qword, .kind = .{ .snapshot_bytes = .{ .src = 0, .dst = 1, .mask_width = .word } } },
     };
     const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(3, 2)}, .result = .qword };
     var scratch: [3]u64 = undefined;
@@ -1661,23 +1674,28 @@ test "vector snapshots require a readable source and a full local destination" {
     try testing.expectError(error.OutOfBounds, f.executeMemory(&.{short}, &.{}, &scratch, 1, &mem, &.{}));
     values[1].kind.alloc.size = 15;
     try testing.expectError(error.OutOfBounds, f.validate());
-    values[2].kind.snapshot_u8x16.dst = 0;
+    values[2].kind.snapshot_bytes.mask_width = .byte;
+    values[1].kind.alloc.size = 8;
+    try testing.expectError(error.OutOfBounds, f.executeMemory(&.{short + 8}, &.{}, &scratch, 1, &mem, &.{}));
+    values[1].kind.alloc.size = 7;
+    try testing.expectError(error.OutOfBounds, f.validate());
+    values[2].kind.snapshot_bytes.dst = 0;
     try testing.expectError(error.InvalidRef, f.validate());
 }
 
-test "byte equality requires dominating vector operands and a word result" {
+test "byte equality requires dominating vector operands and a byte or word result" {
     var values = [_]Value{
         .{ .width = .qword, .kind = .{ .parameter = 0 } },
         .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 1 } } },
         .{ .width = .byte, .kind = .{ .constant = 0 } },
         .{ .width = .qword, .kind = .{ .copy = 0 } },
-        .{ .width = .word, .kind = .{ .eq_u8x16 = .{ .lhs = .{ .kind = .address, .ref = 0 }, .rhs = .{ .kind = .address, .ref = 1 } } } },
-        .{ .width = .byte, .kind = .{ .reduce_boolx16 = .{ .mask = 4, .op = .And } } },
+        .{ .width = .word, .kind = .{ .eq_bytes = .{ .lhs = .{ .kind = .address, .ref = 0 }, .rhs = .{ .kind = .address, .ref = 1 } } } },
+        .{ .width = .byte, .kind = .{ .reduce_mask = .{ .mask = 4, .op = .And } } },
     };
     const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{ branches(3, 0, .eq, 1, 1, 2), returns(4, 2), returns(6, 5) }, .result = .byte };
     try f.validate();
     const original = values;
-    const r = &values[4].kind.eq_u8x16;
+    const r = &values[4].kind.eq_bytes;
     for ([_]*Ref{ &r.lhs.ref, &r.rhs.ref }) |ref| {
         for ([_]Ref{ 3, 4, 99 }) |invalid| {
             ref.* = invalid;
@@ -1691,7 +1709,7 @@ test "byte equality requires dominating vector operands and a word result" {
     try testing.expectError(error.WidthMismatch, f.validate());
     r.lhs.ref = 2;
     try f.validate();
-    values[5].kind.reduce_boolx16.mask = 2;
+    values[5].kind.reduce_mask.mask = 0;
     try testing.expectError(error.WidthMismatch, f.validate());
     values = original;
     values[4].width = .dword;
@@ -1707,8 +1725,8 @@ test "byte equality reads both full objects even when lane zero decides the resu
             .values = &.{
                 .{ .width = .qword, .kind = .{ .parameter = 0 } },
                 .{ .width = .qword, .kind = .{ .parameter = 1 } },
-                .{ .width = .word, .kind = .{ .eq_u8x16 = .{ .lhs = .{ .kind = .address, .ref = 0 }, .rhs = .{ .kind = .address, .ref = 1 } } } },
-                .{ .width = .byte, .kind = .{ .reduce_boolx16 = .{ .mask = 2, .op = op } } },
+                .{ .width = .word, .kind = .{ .eq_bytes = .{ .lhs = .{ .kind = .address, .ref = 0 }, .rhs = .{ .kind = .address, .ref = 1 } } } },
+                .{ .width = .byte, .kind = .{ .reduce_mask = .{ .mask = 2, .op = op } } },
             },
             .arguments = &.{},
             .blocks = &.{returns(4, 3)},

@@ -179,7 +179,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = enum { expression, returns, statement };
+pub const Mode = enum { expression, literal_expression, returns, statement };
 
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
     const is_enum = @TypeOf(labels) != @TypeOf(null);
@@ -191,7 +191,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     if (is_enum and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const other: ?Arm = if (block.else_case) |fallback| blk: {
-        if (fallback.capture != .none or fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
+        if (fallback.capture != .none and !(mode == .literal_expression and fallback.capture == .by_val)) return error.UnsupportedExpression;
+        if (fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
         if (!is_enum and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef(), .index = .@"else" };
         break :blk try reader.arm(fallback.body, .@"else");
     } else if (is_enum) null else return error.UnsupportedExpression;
@@ -202,7 +203,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     for (cases) |*case| {
         const c = it.next().?;
         const info = c.prong_info;
-        if (info.capture != .none or info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
+        if (info.capture != .none and !(mode == .literal_expression and info.capture == .by_val)) return error.UnsupportedExpression;
+        if (info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
         const arm = try reader.arm(reader.take(info.body_len), c.index);
         const items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         // The payload follows the arm with all singletons, then endpoint pairs.

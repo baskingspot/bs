@@ -42,6 +42,7 @@ pub const TestSelection = union(enum) {
 
 gpa: Allocator,
 abi: std.Target.Abi,
+cpu: *const std.Target.Cpu.Model,
 jobs: Scheduler,
 committed: ?Snapshot,
 state: union(enum) {
@@ -66,6 +67,7 @@ pub fn init(gpa: Allocator) Session {
     return .{
         .gpa = gpa,
         .abi = Files.empty.abi,
+        .cpu = Files.empty.cpu,
         .jobs = .empty,
         .committed = null,
         .state = .idle,
@@ -327,7 +329,7 @@ const Snapshot = struct {
                 if (index < prev.units.count() and std.mem.eql(u8, prev.units.keys()[index], key)) break :blk &prev.units.values()[index];
                 break :blk prev.units.getPtr(key);
             } else null;
-            const valid = old != null and session.committed.?.files.abi == s.files.abi and
+            const valid = old != null and session.committed.?.files.sameTarget(&s.files) and
                 std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source);
             if (valid and old.?.dependencies.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
                 // A leaf has no demands to replay. Its code and line rows
@@ -509,6 +511,8 @@ pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void
 pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     if (s.state != .idle) return error.Busy;
     s.clearDiagnostic();
+    // Snapshots retain static model identities. Wider CPUs also need AVX layouts.
+    if (s.cpu != &std.Target.x86.cpu.x86_64 and s.cpu != &std.Target.x86.cpu.x86_64_v2) return error.UnsupportedCpu;
     try Files.checkPath(root);
     s.state = .{ .discovering = .{ .snapshot = .{
         .arena = .init(s.gpa),
@@ -519,6 +523,7 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     errdefer s.cancel();
     const d = &s.state.discovering;
     d.snapshot.files.abi = s.abi;
+    d.snapshot.files.cpu = s.cpu;
     const arena = d.snapshot.arena.allocator();
     if (entry) |name| d.snapshot.entry = try arena.dupe(u8, name);
     const first = try arena.dupe(u8, root);
@@ -595,7 +600,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     try files.observe(s.gpa, arena, input, previous, &s.diagnostic);
     if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
     // Unchanged Zig sources say nothing about this revision's embedded bytes.
-    if (d.selection == null and previous.abi == files.abi and previous.embeds.count() == 0 and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
+    if (d.selection == null and previous.sameTarget(files) and previous.embeds.count() == 0 and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
         s.committed.?.tests == null and std.mem.eql(u8, files.by_path.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(&d.snapshot, &s.committed.?))
     {

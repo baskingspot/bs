@@ -54,6 +54,8 @@ pub const Instruction = union(enum) {
     mov_rax_rdx,
     mov_r10_rax,
     mov_rax_r10,
+    movq_xmm_m64_rax: Xmm,
+    movq_m64_rax_xmm0,
     movdqu_xmm_m128_rax: Xmm,
     movdqu_m128_rax_xmm0,
     punpcklbw_self: Xmm,
@@ -318,6 +320,8 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .popcnt_rax_rax => put(out, "\xf3\x48\x0f\xb8\xc0"),
         .mov_ecx_eax => put(out, "\x89\xc1"),
         .shr_ecx => |n| if (n == 1) put(out, "\xd1\xe9") else immediate(out, "\xc1\xe9", n),
+        .movq_xmm_m64_rax => |reg| put(out, &.{ 0xf3, 0x0f, 0x7e, @backingInt(reg) << 3 }),
+        .movq_m64_rax_xmm0 => put(out, "\x66\x0f\xd6\x00"),
         .movdqu_xmm_m128_rax => |reg| put(out, &.{ 0xf3, 0x0f, 0x6f, @backingInt(reg) << 3 }),
         .movdqu_m128_rax_xmm0 => put(out, "\xf3\x0f\x7f\x00"),
         .punpcklbw_self => |reg| put(out, &.{ 0x66, 0x0f, 0x60, if (reg == .xmm0) 0xc0 else 0xc9 }),
@@ -433,6 +437,9 @@ fn put(out: []u8, bytes: []const u8) !usize {
 test "GNU as --64 encodings and exact buffer bounds" {
     const cases = [_]struct { Instruction, []const u8 }{
         .{ .push_rbp, "\x55" },
+        .{ .{ .movq_xmm_m64_rax = .xmm0 }, "\xf3\x0f\x7e\x00" },
+        .{ .{ .movq_xmm_m64_rax = .xmm1 }, "\xf3\x0f\x7e\x08" },
+        .{ .movq_m64_rax_xmm0, "\x66\x0f\xd6\x00" },
         .{ .{ .movdqu_xmm_m128_rax = .xmm0 }, "\xf3\x0f\x6f\x00" },
         .{ .{ .movdqu_xmm_m128_rax = .xmm1 }, "\xf3\x0f\x6f\x08" },
         .{ .movdqu_m128_rax_xmm0, "\xf3\x0f\x7f\x00" },

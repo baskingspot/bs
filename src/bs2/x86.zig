@@ -115,7 +115,7 @@ const Frame = struct {
                     },
                     .data => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
-                    .snapshot_u8x16 => |r| {
+                    .snapshot_bytes => |r| {
                         try f.use(r.src, false);
                         try f.reserve(r.dst);
                     },
@@ -159,11 +159,11 @@ const Frame = struct {
                             try f.use(b.rhs, false);
                         }
                     },
-                    .reduce_boolx16 => |r| try f.use(r.mask, false),
-                    inline .float_binary, .float_compare, .eq_u8x16 => |b, tag| {
-                        try f.use(if (tag == .eq_u8x16) b.lhs.ref else b.lhs, false);
+                    inline .reduce_mask, .scan_mask => |r| try f.use(r.mask, false),
+                    inline .float_binary, .float_compare, .eq_bytes => |b, tag| {
+                        try f.use(if (tag == .eq_bytes) b.lhs.ref else b.lhs, false);
                         f.rax = null; // Loading lhs can overwrite a live rhs.
-                        try f.use(if (tag == .eq_u8x16) b.rhs.ref else b.rhs, false);
+                        try f.use(if (tag == .eq_bytes) b.rhs.ref else b.rhs, false);
                     },
                     .copy, .widen, .widen_signed, .nonnegative, .float_cast => |ref| try f.use(ref, false),
                     .narrow_signed => |n| try f.use(n.operand, false),
@@ -310,6 +310,10 @@ const Emitter = struct {
         });
     }
 
+    fn loadVector(e: *Emitter, width: ir.Width, reg: x86.Xmm) !void {
+        try e.put(if (width == .byte) .{ .movq_xmm_m64_rax = reg } else .{ .movdqu_xmm_m128_rax = reg });
+    }
+
     fn widen(e: *Emitter, from: ir.Width) !void {
         try e.put(switch (from) {
             .byte => .movzx_eax_al,
@@ -384,15 +388,19 @@ const Emitter = struct {
         } else if (width != .qword) try e.widen(width);
         if (c.op == .pop_count) return e.put(.popcnt_rax_rax);
 
-        // BSF/BSR leave the destination undefined for zero. Keep the fallback
-        // in EAX in that case. A highest set bit of -1 gives exactly bits zeros.
-        try e.put(if (c.op == .clz) .bsr_rcx_rax else .bsf_rcx_rax);
-        try e.put(.{ .mov_eax = if (c.op == .clz) 0xffffffff else c.bits });
-        try e.put(.cmovnz_eax_ecx);
+        // A highest set bit of -1 gives exactly bits zeros.
+        try e.bitScan(c.op == .clz, if (c.op == .clz) 0xffffffff else c.bits);
         if (c.op == .clz) {
             try e.put(.neg_eax);
             try e.put(.{ .add_eax = c.bits - 1 });
         }
+    }
+
+    fn bitScan(e: *Emitter, reverse: bool, empty: u32) !void {
+        // BSF/BSR leave the destination undefined for zero. Keep the fallback in EAX.
+        try e.put(if (reverse) .bsr_rcx_rax else .bsf_rcx_rax);
+        try e.put(.{ .mov_eax = empty });
+        try e.put(.cmovnz_eax_ecx);
     }
 
     fn unary(e: *Emitter, width: ir.Width, op: ir.Unary, operand: ir.Ref) !void {
@@ -857,34 +865,41 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         .qword => .{ .load_rax_rax = offset },
                     });
                 },
-                .snapshot_u8x16 => |r| {
+                .snapshot_bytes => |r| {
                     try e.load(r.src);
-                    try e.put(.{ .movdqu_xmm_m128_rax = .xmm0 });
+                    try e.loadVector(r.mask_width, .xmm0);
                     try e.load(r.dst);
-                    try e.put(.movdqu_m128_rax_xmm0);
+                    try e.put(if (r.mask_width == .byte) .movq_m64_rax_xmm0 else .movdqu_m128_rax_xmm0);
                 },
-                .eq_u8x16 => |r| {
-                    for ([_]ir.U8x16{ r.lhs, r.rhs }, [_]x86.Xmm{ .xmm0, .xmm1 }) |vec, reg| {
+                .eq_bytes => |r| {
+                    for ([_]ir.ByteVector{ r.lhs, r.rhs }, [_]x86.Xmm{ .xmm0, .xmm1 }) |vec, reg| {
                         try e.load(vec.ref);
                         switch (vec.kind) {
-                            .address => try e.put(.{ .movdqu_xmm_m128_rax = reg }),
+                            .address => try e.loadVector(v.width, reg),
                             .splat => {
                                 try e.put(.{ .movd_xmm_eax = reg });
                                 // Baseline x86_64 has SSE2, not SSSE3's pshufb.
                                 try e.put(.{ .punpcklbw_self = reg });
                                 try e.put(.{ .pshuflw_zero = reg });
-                                try e.put(.{ .pshufd_zero = reg });
+                                if (v.width == .word) try e.put(.{ .pshufd_zero = reg });
                             },
                         }
                     }
                     try e.put(.pcmpeqb_xmm0_xmm1);
                     try e.put(.pmovmskb_eax_xmm0);
+                    // The zeroed upper halves compare equal, even for a miss.
+                    if (v.width == .byte) try e.widen(.byte);
                 },
-                .reduce_boolx16 => |r| {
+                inline .reduce_mask, .scan_mask => |r, tag| {
                     try e.load(r.mask);
-                    if (input.values[r.mask].kind != .eq_u8x16) try e.put(.movzx_eax_ax);
-                    try e.put(if (r.op == .And) .{ .cmp_eax = 0xffff } else .test_eax_eax);
-                    try e.put(if (r.op == .And) .sete_al else .setne_al);
+                    const mask = input.values[r.mask];
+                    if (mask.kind != .eq_bytes) try e.widen(mask.width);
+                    if (tag == .scan_mask) {
+                        try e.bitScan(r.reverse, r.empty);
+                    } else {
+                        try e.put(if (r.op == .And) .{ .cmp_eax = @intCast(mask.width.mask()) } else .test_eax_eax);
+                        try e.put(if (r.op == .And) .sete_al else .setne_al);
+                    }
                 },
                 .store => |s| {
                     try e.load(s.value);
@@ -1189,8 +1204,8 @@ test "native unaligned byte equality reduces every lane mask across a call" {
                 .{ .width = .qword, .kind = .{ .parameter = 0 } },
                 .{ .width = .qword, .kind = .{ .parameter = 1 } },
                 .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
-                .{ .width = .word, .kind = .{ .eq_u8x16 = .{ .lhs = .{ .kind = .address, .ref = 0 }, .rhs = .{ .kind = .address, .ref = 2 } } } },
-                .{ .width = .byte, .kind = .{ .reduce_boolx16 = .{ .mask = 3, .op = op } } },
+                .{ .width = .word, .kind = .{ .eq_bytes = .{ .lhs = .{ .kind = .address, .ref = 0 }, .rhs = .{ .kind = .address, .ref = 2 } } } },
+                .{ .width = .byte, .kind = .{ .reduce_mask = .{ .mask = 3, .op = op } } },
             },
             .arguments = &.{1},
             .blocks = &.{.{ .end = 5, .exit = .{ .ret = 4 } }},

@@ -193,7 +193,10 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         var payload = body[0 .. body.len - 2];
         if (inst.tag == .optional_type) return .{
             .params = buf[0..params.len],
-            .result = try typeExpr(zir, payload, inst.data.un_node.operand, params),
+            .result = if (payload.len == 3 and tags[@backingInt(payload[2])] == .call)
+                .{ .type_call = try directCall(zir, payload, inst.data.un_node.operand, params) }
+            else
+                try typeExpr(zir, payload, inst.data.un_node.operand, params),
             .wrapper = .optional,
             .error_set = .none,
         };
@@ -213,7 +216,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
     }
     const result: Type = result: {
         if (body.len == 0) break :result try direct(info.ret_ty_ref, params);
-        if (body.len == 2 and captureSlot(zir, body[0]) != null and
+        if (body.len == 2 and (captureSlot(zir, body[0]) != null or tags[@backingInt(body[0])] == .vector_type) and
             try operand(zir, func, body[1]) == body[0].toRef()) break :result .{ .ref = body[0].toRef() };
         if (body.len == 4 and tags[@backingInt(body[2])] == .call)
             break :result .{ .type_call = try directCall(zir, body[0..3], try operand(zir, func, body[3]), params) };
@@ -320,6 +323,7 @@ fn intOperands(zir: Zir, body: []const Inst.Index) Error!void {
         const item = zir.instructions.get(@backingInt(i));
         switch (item.tag) {
             .int, .int_type, .decl_literal, .type_info, .ref, .field_ptr, .field_ptr_load, .add, .mul, .bit_size_of => {},
+            .decl_ref, .decl_val, .import, .enum_literal, .cmp_eq, .cmp_neq, .int_from_bool, .as_node, .block, .dbg_stmt, .switch_block => {},
             .extended => if (item.data.extended.opcode != .std_lang_value) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
@@ -419,7 +423,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
             if (body.len != 3 or captureSlot(zir, body[0]) == null or
                 data[@backingInt(last)].un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
         },
-        .field_ptr_load, .add, .mul => try intOperands(zir, body[0 .. body.len - 2]),
+        .field_ptr_load, .add, .mul, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
         .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .int, .int_type, .decl_val, .add, .sub, .mul => {},
             .type_info, .ref, .field_ptr, .field_ptr_load, .bit_size_of => if (tags[@backingInt(last)] == .vector_type) return error.UnsupportedSignature,

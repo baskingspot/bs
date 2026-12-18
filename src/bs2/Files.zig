@@ -26,6 +26,7 @@ pub const root = "root.zig";
 /// has file pointers; binding starts once the queue is drained.
 by_path: std.array_hash_map.String(*File),
 abi: std.Target.Abi,
+cpu: *const std.Target.Cpu.Model,
 observed: usize,
 owners: std.StringHashMapUnmanaged(usize),
 parsed: usize,
@@ -37,9 +38,14 @@ missing: ?Need,
 
 pub const Need = struct { path: []const u8, kind: enum { source, bytes } };
 
+pub fn sameTarget(files: *const Files, other: *const Files) bool {
+    return files.abi == other.abi and files.cpu == other.cpu;
+}
+
 pub const empty: Files = .{
     .by_path = .empty,
     .abi = .default(.x86_64, .linux),
+    .cpu = &std.Target.x86.cpu.x86_64,
     .observed = 0,
     .owners = .empty,
     .parsed = 0,
@@ -157,7 +163,7 @@ pub const Decl = struct {
             .fixed => try name.writer.writeByte('f'),
             .target_cpu => try name.writer.writeByte('P'),
             .void_value => try name.writer.writeByte('z'),
-            .inline_tuple => unreachable,
+            .inline_tuple, .inline_mask => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
                 try name.writer.print("{c}{d}:{s}{d}:{s}", .{ @as(u8, if (key.factory_type != null) 'G' else 'F'), key.file.len, key.file, key.name.len, key.name });

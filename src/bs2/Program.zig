@@ -856,7 +856,7 @@ pub const Option = struct {
 // One entry per source parameter.
 pub const Argument = union(enum) {
     fixed,
-    // The only CPU value currently constructible is the platform baseline.
+    // The only CPU value currently constructible is the compilation target.
     target_cpu,
     type_arg: TypeValue,
     value_arg: struct { ty: Scalar, bits: u64 },
@@ -865,6 +865,7 @@ pub const Argument = union(enum) {
     string: []const u8,
     options: struct { schema: []const u8, fields: []const Option },
     inline_tuple,
+    inline_mask: ir.Ref,
     enum_arg: []const u8,
     tuple: []const Field,
     literal: i128,
@@ -930,7 +931,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
         if (context) |c| if (try c.factory.capturedType(p, info.ret_ty_body)) |ref| {
             signature.result = .{ .ref = ref };
         };
-        if (signature.result == .type_call) signature.result = try p.helperResult(signature, resolver, context);
+        if (signature.result == .type_call and signature.wrapper != .optional) signature.result = try p.helperResult(signature, resolver, context);
         return signature;
     }
     return null;
@@ -1155,7 +1156,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
         },
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .literal, .string, .options, .inline_tuple, .enum_arg, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .literal, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => if (sig.passing[i] == .value) sig.scalars[i] else error.UnsupportedSignature,
         },
         .peers => |query| blk: {
@@ -1481,7 +1482,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .inferred, .inferred_slice, .inferred_record => true,
-            .target_cpu, .type_arg, .literal, .value_arg, .string, .options, .inline_tuple, .enum_arg, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .literal, .value_arg, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function => false,
         };
     }
 

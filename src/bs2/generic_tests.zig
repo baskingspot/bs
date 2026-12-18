@@ -2029,6 +2029,40 @@ test "forwarded type arguments and unsupported generic work" {
         "export fn start() u8 { return id(u8, 256); }", "start"));
 }
 
+test "a CPU change refolds vector lengths even without a source edit" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    // Use an SSE4.2 gate to distinguish v2 from baseline. std.simd's SSE
+    // gate alone gives the same lengths on both targets.
+    const source =
+        \\const std = @import("std");
+        \\fn lanes(comptime T: type, comptime cpu: std.Target.Cpu) ?comptime_int {
+        \\    if (cpu.hasAny(.x86, &.{ .avx, .avx2 })) return null;
+        \\    const bits: u16 = if (cpu.hasAll(.x86, &.{ .sse, .sse4_2 })) 128 else 64;
+        \\    return @divExact(bits, @bitSizeOf(T));
+        \\}
+        \\export fn answer() u8 {
+        \\    const cpu = @import("builtin").cpu;
+        \\    return 10 * lanes(u8, cpu).? + lanes(u16, cpu).?;
+        \\}
+    ;
+    const cpu = std.Target.x86.cpu;
+    for ([_]*const std.Target.Cpu.Model{ &cpu.x86_64, &cpu.x86_64_v2, &cpu.x86_64 }, [_]u8{ 84, 168, 84 }) |model, expected| {
+        s.cpu = model;
+        const image = try s.compile(source, "answer");
+        defer s.gpa.free(image);
+        var fresh = Session.init(heap.allocator());
+        defer fresh.deinit();
+        fresh.cpu = model;
+        try fresh.begin(source, "answer");
+        try tests.checkScalarRevision(&fresh, image, expected, null);
+    }
+    s.cpu = &cpu.x86_64_v3;
+    try testing.expectError(error.UnsupportedCpu, s.begin(source, "answer"));
+}
+
 test "typed comptime CPU forwarding follows baseline feature and import edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
