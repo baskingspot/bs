@@ -938,6 +938,84 @@ test "borrowed stat projects the enum and size across optional timestamp edits" 
     try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
 }
 
+test "a result slot lends the pointee with the field's current permissions" {
+    const tail = "@import(\"state.zig\"), stamp: i96 }; pub fn get() error{Denied}!R { return error.Denied; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u64 {
+        \\    const r = api.get() catch return 42;
+        \\    const p = &r.target.inner;
+        \\    p.count = 17;
+        \\    return p.count;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const R = struct { target: *" ++ tail },
+        .{ .path = "state.zig", .bytes = "stamp: i96, inner: @import(\"inner.zig\")," },
+        .{ .path = "inner.zig", .bytes = "count: u64," },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const R = struct { target: *const " ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "a nested address follows the stored pointer and edits the embedded record in place" {
+    const handle = "stamp: i96, target: *@import(\"state.zig\"),";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("handle.zig");
+        \\const Ops = struct { edit: *const fn (*const R) u64 = edit };
+        \\fn ops() Ops { return .{}; }
+        \\fn edit(r: *const R) u64 {
+        \\    const p = &r.target.inner;
+        \\    const old = p.count;
+        \\    p.count = old + 3;
+        \\    return old;
+        \\}
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        },
+        .{ .path = "handle.zig", .bytes = handle },
+        .{ .path = "state.zig", .bytes = undefined },
+        .{ .path = "inner.zig", .bytes = "count: u64," },
+    };
+    const Inner = struct { count: u64 };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ struct { stamp: i96, inner: Inner }, struct { inner: Inner, ctx: ?*anyopaque } }, .{
+        "stamp: i96, inner: @import(\"inner.zig\"),",
+        "inner: @import(\"inner.zig\"), ctx: ?*anyopaque,",
+    }, 0..) |State, source, revision| {
+        const Handle = struct { stamp: i96, target: *State };
+        files[2].bytes = source;
+        try s.beginFiles(&files, "start");
+        const attempt = &s.state.building;
+        if (revision != 0) try testing.expect(attempt.reused > 0);
+        const unit = attempt.units.get("root.zig:edit").?;
+        var cells: [128]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const r = try mem.alloc(@sizeOf(Handle), @alignOf(Handle));
+        const targets = [_]u64{ try mem.alloc(@sizeOf(State), @alignOf(State)), try mem.alloc(@sizeOf(State), @alignOf(State)) };
+        var counts = [_]u64{ 17, 61 };
+        for (targets, counts) |target, n| try mem.store(target + @offsetOf(State, "inner"), 8, n);
+        var scratch: [64]u64 = undefined;
+        for ([_]usize{ 0, 1, 0 }) |index| {
+            try mem.store(r + @offsetOf(Handle, "target"), 8, targets[index]);
+            try testing.expectEqual(counts[index], try unit.state.ready.executeMemory(&.{r}, &.{}, &scratch, 12, &mem, &.{}));
+            counts[index] += 3;
+            for (targets, counts) |target, n| try testing.expectEqual(n, try mem.load(target + @offsetOf(State, "inner"), 8));
+        }
+        try s.generate();
+        testing.allocator.free(try s.finish());
+    }
+    files[1].bytes = "stamp: i96, target: *const @import(\"state.zig\"),";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = handle;
+    files[2].bytes = "stamp: i96, inner: @import(\"inner.zig\") align(1),";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "default callback borrows an imported embedded receiver across layout edits" {
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
