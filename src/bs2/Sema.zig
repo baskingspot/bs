@@ -7302,10 +7302,15 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         };
         if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type)) {
             var def: TypeDefinition = .{ .file = file, .ref = ref };
-            if (def.extended() != null and file.program.data(body[0]).extended.opcode == .enum_decl) {
-                const name = file.program.zir.nullTerminatedString(decl.name);
-                def.enum_name = if (parent) |ns| try s.arena.print("{s}:{s}", .{ ns.name.?, name }) else name;
-            }
+            if (def.extended()) |i| switch (file.program.data(i).extended.opcode) {
+                .enum_decl, .union_decl => |op| {
+                    const name = file.program.zir.nullTerminatedString(decl.name);
+                    const qualified = if (parent) |ns| try s.arena.print("{s}:{s}", .{ ns.name.?, name }) else name;
+                    if (op == .enum_decl) def.enum_name = qualified else if (file.program.zir.typeDecls(i).len != 0)
+                        try reached.append(s.arena, .{ .file = s.files.by_path.getIndex(file.path).?, .container = i, .name = qualified });
+                },
+                else => {},
+            };
             return def;
         }
         for (body[0 .. body.len - 1]) |inst| switch (file.program.tag(inst)) {
@@ -15404,6 +15409,8 @@ const PointerLayout = struct {
         }
         const def = try s.typeDefinition(file, path, reached);
         if (def.extended()) |i| {
+            if (def.file.program.data(i).extended.opcode == .union_decl)
+                return taggedStorage(s, def.file, i, reached);
             if (def.file.program.data(i).extended.opcode != .enum_decl) return error.UnsupportedSignature;
             const e = try s.fileEnum(def.file, i, def.enum_name);
             field.enumeration = e;
@@ -15415,6 +15422,38 @@ const PointerLayout = struct {
         }
         field.value = .{ .scalar = try Program.Scalar.fromRef(def.ref) };
         return field.value.scalar.layout();
+    }
+
+    // A result slot needs every variant's storage, even when no code reads
+    // the union. A noreturn payload still contributes a tag, but no bytes.
+    fn taggedStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        const p = &file.program;
+        var decl = try union_decl.read(&p.zir, owner);
+        if (decl.tag != .inferred) return error.UnsupportedSignature;
+        const count = p.zir.getUnionDecl(owner).field_names.len;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var payload: Layout = .{ .size = 0, .alignment = 1 };
+        var walk: ScalarWalk = .{};
+        while (try decl.next()) |variant| {
+            if (variant.value != null) return error.UnsupportedUnionTag;
+            if ((try seen.getOrPut(s.arena, variant.name)).found_existing) return error.DuplicateName;
+            var ref = variant.payload;
+            if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
+                const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), try p.declName(ref)) orelse return error.UnsupportedSignature;
+                const alias = p.zir.getDeclaration(member);
+                try p.checkDecl(alias);
+                if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return error.UnsupportedSignature;
+                var depth: u32 = 0;
+                ref = try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = owner }, &walk, &depth);
+            };
+            if (ref == .void_type or ref == .noreturn_type) continue;
+            const layout = (try Program.Scalar.fromRef(ref)).layout();
+            payload.size = @max(payload.size, layout.size);
+            payload.alignment = @max(payload.alignment, layout.alignment);
+        }
+        try reached.appendSlice(s.arena, walk.reached.items);
+        const tag = enum_tags.Assignment.init(null, @intCast(count)).tag;
+        return (try Layout.unionStorage(payload, integerLayout(s, tag))).layout;
     }
 
     // Only follow the fallback after observing a null ?type initializer

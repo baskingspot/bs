@@ -2209,6 +2209,37 @@ test "fallible record results resolve integer field aliases in their defining fi
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
+test "result storage follows every imported tagged union payload across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const mode =
+        \\const windows = @import("builtin").os.tag == .windows;
+        \\pub const Mode = union(enum) {
+        \\    a, b, c: Extra,
+        \\    const Extra = if (!windows)
+    ;
+    const tail = " else struct { x: u64 }; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() usize {
+        \\    _ = api.get() catch return @sizeOf(api.R);
+        \\    return 0;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const R = struct { p: *u8, mode: @import("mode.zig").Mode };
+        \\pub fn get() error{Denied}!R { return error.Denied; }
+        },
+        .{ .path = "mode.zig", .bytes = mode ++ " noreturn" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 16);
+    files[2].bytes = mode ++ " u64" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 24);
+    files[2].bytes = "pub const Mode = union(enum) { a, b, c: [32]u8 };";
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+}
+
 test "if captures the imported record or its error across layout and body edits" {
     var s = Session.init(gpa);
     defer s.deinit();
