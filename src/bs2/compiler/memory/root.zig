@@ -8,7 +8,7 @@ const testing = std.testing;
 pub const Cell = struct {
     value: ?u8,
     /// Exclusive cell index of the owning allocation, zero in padding.
-    end: u32,
+    end: u32 align(1),
     read_only: bool,
 };
 
@@ -230,6 +230,24 @@ const Model = struct {
         size: usize,
         immutable: bool,
         bytes: [16]?u8 = @splat(null),
+
+        fn range(obj: *Object, offset: isize, len: u8, write: bool) ![]?u8 {
+            if (offset < 0 or offset + len > obj.size) return error.OutOfBounds;
+            if (write and obj.immutable) return error.ReadOnly;
+            return obj.bytes[@intCast(offset)..][0..len];
+        }
+
+        fn scalar(obj: *Object, offset: isize, width: u8, write: ?u64) !u64 {
+            const bytes = try obj.range(offset, width, write != null);
+            var data: [8]u8 = @splat(0);
+            if (write) |value| {
+                std.mem.writeInt(u64, &data, value, .little);
+                for (bytes, 0..) |*byte, i| byte.* = data[i];
+                return 0;
+            }
+            for (bytes, 0..) |byte, i| data[i] = byte orelse return error.Uninitialized;
+            return std.mem.readInt(u64, &data, .little);
+        }
     };
     objects: [48]Object = undefined,
     count: usize = 0,
@@ -252,16 +270,7 @@ const Model = struct {
     fn apply(model: *Model, address: u64, width: u8, write: ?u64) !u64 {
         for (model.objects[0..model.count]) |*obj| {
             if (address < obj.address or address + width > obj.address + obj.size) continue;
-            const bytes = obj.bytes[address - obj.address ..][0..width];
-            var data: [8]u8 = @splat(0);
-            if (write) |value| {
-                if (obj.immutable) return error.ReadOnly;
-                std.mem.writeInt(u64, &data, value, .little);
-                for (bytes, 0..) |*byte, i| byte.* = data[i];
-                return 0;
-            }
-            for (bytes, 0..) |byte, i| data[i] = byte orelse return error.Uninitialized;
-            return std.mem.readInt(u64, &data, .little);
+            return obj.scalar(@intCast(address - obj.address), width, write);
         }
         return error.OutOfBounds;
     }
@@ -297,6 +306,107 @@ test "generated trace agrees with independent bounded objects" {
             } else {
                 try testing.expectEqual(@as(anyerror!u64, model.apply(address, width, null)), m.load(address, width));
             }
+        }
+    }
+}
+
+// Object identity comes from the choice of allocation, never from decoding
+// a pointer. Only the interpreter sees the displaced virtual addresses.
+const Operation = struct {
+    kind: enum { load, store, poison, move },
+    dst: usize,
+    offset: isize,
+    src: usize,
+    from: isize,
+    len: u8,
+    value: u64,
+
+    fn predict(op: Operation, objects: []Model.Object) !u64 {
+        const dst = &objects[op.dst];
+        switch (op.kind) {
+            .load => return dst.scalar(op.offset, op.len, null),
+            .store => return dst.scalar(op.offset, op.len, op.value),
+            .poison => if (op.len != 0) {
+                @memset(try dst.range(op.offset, op.len, true), null);
+            },
+            .move => if (op.len != 0) {
+                var snapshot = objects[op.src];
+                const bytes = try snapshot.range(op.from, op.len, false);
+                @memcpy(try dst.range(op.offset, op.len, true), bytes);
+            },
+        }
+        return 0;
+    }
+
+    fn run(op: Operation, m: *Memory, pointers: []const u64) !u64 {
+        const dst = pointers[op.dst] +% @as(u64, @bitCast(op.offset));
+        const src = pointers[op.src] +% @as(u64, @bitCast(op.from));
+        switch (op.kind) {
+            .load => return m.load(dst, op.len),
+            .store => try m.store(dst, op.len, op.value),
+            .poison => try m.poison(dst, op.len),
+            .move => try m.move(dst, src, op.len),
+        }
+        return 0;
+    }
+};
+
+test "comptime traces preserve object identity, holes and failed operations" {
+    for (0..64) |seed| {
+        var rng: std.Random.DefaultPrng = .init(seed);
+        const random = rng.random();
+        var cells: [48]Cell = undefined;
+        var m: Memory = .initComptime(&cells);
+        var pointers: [3]u64 = undefined;
+        for (0..2) |epoch| {
+            errdefer print("seed {d}, epoch {d}\n", .{ seed, epoch });
+            var model: Model = .{};
+            const input = "0123456789abcdef";
+            for (&pointers, 0..) |*ptr, i| {
+                const alignment: usize = if (i == 0) 32 else 1;
+                _ = try model.add(16, alignment, if (i == 2) input else null);
+                const fresh = if (i == 2) try m.input(input, alignment) else try m.alloc(16, alignment);
+                if (epoch != 0) try testing.expectError(error.OutOfBounds, m.load(ptr.*, 1));
+                ptr.* = fresh;
+            }
+            const objects = model.objects[0..model.count];
+            try testing.expectError(error.Uninitialized, m.load(pointers[0], 8));
+            try m.move(pointers[0], pointers[2], input.len);
+            objects[0].bytes = objects[2].bytes;
+            const full = m;
+            const initial = cells;
+            try testing.expectError(error.Exhausted, m.alloc(1, 1));
+            try testing.expectEqual(full, m);
+            try testing.expectEqualSlices(Cell, &initial, &cells);
+            for (0..24) |step| {
+                const kind = random.enumValue(@FieldType(Operation, "kind"));
+                const dst = random.uintLessThan(usize, objects.len);
+                const op: Operation = .{
+                    .kind = kind,
+                    .dst = dst,
+                    .offset = random.intRangeAtMost(isize, -3, 18),
+                    .src = if (random.boolean()) dst else random.uintLessThan(usize, objects.len),
+                    .from = random.intRangeAtMost(isize, -3, 18),
+                    .len = switch (kind) {
+                        .load, .store => @as(u8, 1) << random.int(u2),
+                        .poison, .move => random.intRangeAtMost(u8, 0, 16),
+                    },
+                    .value = random.int(u64),
+                };
+                errdefer print("step {d}: {any}\n", .{ step, op });
+                const before = cells;
+                const expected: anyerror!u64 = op.predict(objects);
+                try testing.expectEqual(expected, op.run(&m, &pointers));
+                try testing.expectEqual(full, m);
+                if (std.meta.isError(expected)) try testing.expectEqualSlices(Cell, &before, &cells);
+                for (objects, pointers) |obj, ptr| {
+                    for (obj.bytes, 0..) |byte, i| {
+                        const value: anyerror!u64 = byte orelse error.Uninitialized;
+                        try testing.expectEqual(value, m.load(ptr + i, 1));
+                    }
+                }
+            }
+            m.reset();
         }
     }
 }
