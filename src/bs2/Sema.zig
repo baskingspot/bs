@@ -235,12 +235,23 @@ const Variable = struct {
     comptime_depth: ?u32 = null,
     enum_type: ?*const Enum = null,
     packed_type: ?PackedType = null,
+    error_type: ?*const Program.Result = null,
 
     fn fromEnum(ty: *const Enum, ref: ?ir.Ref) !Variable {
         return .{ .ty = .{ .integer = try ty.runtimeTag() }, .ref = ref, .enum_type = ty };
     }
 
     fn operand(v: Variable, s: *Sema, rhs: Inst.Ref) !ir.Ref {
+        if (v.error_type) |ty| {
+            const p = &s.file.program;
+            if (rhs.toIndex()) |i| if (p.tag(i) == .error_value) {
+                const name = p.data(i).str_tok.get(p.zir);
+                const set = ty.error_scalar.errors.?;
+                if (!set.contains(name)) return error.TypeMismatch;
+                return s.add(try s.constant(try set.status(name), usize_type));
+            };
+            return s.packPayload(try s.scalarValue(ty.error_scalar.payload, rhs, 0));
+        }
         if (v.packed_type) |ty| return s.packedRecordOperand(ty, rhs);
         if (v.enum_type) |ty| return s.enumFieldValue(ty, rhs, 0);
         return s.scalarValue(v.ty, rhs, 0);
@@ -2615,6 +2626,18 @@ fn valueBlock(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, re
 
 const ungroup = iteration.ungroup;
 
+// AstGen grants only function and conditional bodies a hint, including
+// labeled RHS blocks. Match that entry, never a later statement or break.
+// Debug consumes the metadata without changing the edge or its operand.
+fn branchHint(s: *Sema, payload: u32, entry: ?Ast.Node.Index) !void {
+    const p = &s.file.program;
+    const hint = p.zir.extraData(Inst.UnNode, payload).data;
+    const node = hint.node.toAbsolute(s.baseline);
+    errdefer s.statementFailure(node);
+    if (node != entry) return error.UnsupportedBody;
+    _ = std.meta.stringToEnum(std.lang.BranchHint, try literalName(p, hint.operand)) orelse return error.MissingMember;
+}
+
 // Pair each source statement with its ZIR result. A comptime-true guard
 // terminates the body; a runtime guard leaves the false arm open.
 fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, label: ?*BreakScope) anyerror!bool {
@@ -2674,9 +2697,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             .extended => {
                 const ext = p.data(inst).extended;
                 if (ext.opcode == .branch_hint) {
-                    const hint = p.zir.extraData(Inst.UnNode, ext.operand).data;
-                    if (count != 0 or statements.len == 0 or hint.node.toAbsolute(s.baseline) != statements[0]) return unsupported;
-                    _ = std.meta.stringToEnum(std.lang.BranchHint, try literalName(p, hint.operand)) orelse return error.MissingMember;
+                    try s.branchHint(ext.operand, if (count == 0 and statements.len != 0) statements[0] else null);
                     count += 1;
                     continue;
                 }
@@ -8315,6 +8336,19 @@ fn optionalNever(s: *Sema, rhs: Inst.Ref, depth: u32) !Local {
 fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeValue {
     const p = &s.file.program;
     const operand = try p.typeOperand(target);
+    if (operand.toIndex()) |i| if (p.tag(i) == .error_union_type) {
+        // A narrow payload and its status travel through SSA joins together,
+        // in the same word a fallible call returns.
+        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        const set = bin.lhs.toIndex() orelse return error.UnsupportedSignature;
+        if (p.tag(set) != .error_set_decl or p.addresses.contains(store.lhs)) return error.UnsupportedSignature;
+        const ty = try s.arena.create(Program.Result);
+        ty.* = .{ .error_scalar = .{ .payload = try Program.Scalar.fromRef(bin.rhs), .errors = try Program.ErrorSet.literal(p, set) } };
+        if (ty.indirectLayout() != null) return error.UnsupportedSignature;
+        try s.variables.put(s.arena, store.lhs, .{ .ty = .{ .integer = usize_type }, .error_type = ty, .ref = null });
+        try s.assign(store, null);
+        return null;
+    };
     if (try p.optionalPointer(operand)) |opt| {
         switch (opt) {
             .optional_single => |ty| try s.bindOptionalSingle(store.lhs, try s.optionalSingleValue(ty, store.rhs, 0)),
@@ -11131,6 +11165,7 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         if (value.kind != .constant) return error.RuntimeArgument;
         return .typed(v.ty, try s.add(value));
     };
+    if (current.error_type != null) return error.UnsupportedExpression;
     const ref = current.ref orelse return error.Uninitialized;
     if (current.comptime_depth != null) return .typed(current.ty, ref);
     // A mutable local is runtime even when its last store was a literal.
@@ -12015,7 +12050,8 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         }
         return;
     };
-    const updated = if (conditional == null and (current.enum_type == null or store.rhs == .undef) and current.packed_type == null)
+    const scalar = current.enum_type == null and current.error_type == null;
+    const updated = if (conditional == null and (scalar or store.rhs == .undef) and current.packed_type == null)
         try s.initialScalar(current.ty, store.rhs) orelse {
             if (current.comptime_depth) |depth| if (depth != s.runtime_depth) return error.UnsupportedBody;
             // A loop back edge holds pointers into the live SSA definitions.
@@ -12293,11 +12329,11 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
     }
     if (p.tag(block) != .block) return error.UnsupportedBody;
     const cond = try p.conditional(block);
-    const unwrap = try error_flow.catchCall(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
+    const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
     var body = cond.no;
     if (p.tag(body[0]) == .save_err_ret_index) body = body[1..];
-    if (!unwrap.capture or body.len < 2 or p.tag(body[0]) != .err_union_code or p.data(body[0]).un_node.operand != unwrap.call.toRef()) return error.UnsupportedBody;
-    const call, const codes = try s.callWithErrorNames(unwrap.call, depth);
+    if (!unwrap.capture or body.len < 2 or p.tag(body[0]) != .err_union_code or p.data(body[0]).un_node.operand != unwrap.operand.toRef()) return error.UnsupportedBody;
+    const call, const codes = try s.callWithErrorNames(unwrap.operand, depth);
     if (use == .statement and call.ty != .error_void) return error.TypeMismatch;
     const status = try s.errorStatus(call);
     const edge = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
@@ -12370,23 +12406,33 @@ fn guardReturn(s: *Sema, edge: Edge, failure: []const Inst.Index, result: Progra
 
 fn valueBranch(s: *Sema, block: Inst.Index, condition: Inst.Ref, yes: []const Inst.Index, depth: u32) !ValueBranch {
     const p = &s.file.program;
-    const unwrap = try error_flow.catchCall(p.tree, p.zir, s.baseline, condition, yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
+    const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, condition, yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
     if (unwrap.capture) return error.UnsupportedExpression;
+    if (p.tag(unwrap.operand) == .load) {
+        const local = s.variables.get(p.data(unwrap.operand).un_node.operand) orelse return error.UnsupportedExpression;
+        const ty = local.error_type orelse return error.TypeMismatch;
+        const value = try s.runtimeValue(local.ref orelse return error.Uninitialized);
+        return s.catchBranch(unwrap.payload, unwrap.traps, .{ .ty = ty.*, .value = value });
+    }
     // A folded function has no runtime frame to execute the call or test
     // its status. Interpret it before selecting the catch arm.
     const call: Emitted = if (s.folded_return != null) blk: {
-        const value = try s.evaluate(s.caller, unwrap.call, p.data(block).pl_node.src_node.toAbsolute(s.baseline));
+        const value = try s.evaluate(s.caller, unwrap.operand, p.data(block).pl_node.src_node.toAbsolute(s.baseline));
         if (value.result != .word or value.result.word != .error_scalar) return error.TypeMismatch;
         if (unwrap.traps and @as(u8, @truncate(value.bits)) != 0) return error.ReachedUnreachable;
         const ty = value.result.word;
         break :blk .{ .ty = ty, .value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }) };
-    } else try s.emitCall(unwrap.call, depth + 1);
+    } else try s.emitCall(unwrap.operand, depth + 1);
+    return s.catchBranch(unwrap.payload, unwrap.traps, call);
+}
+
+fn catchBranch(s: *Sema, payload: Inst.Ref, traps: bool, call: Emitted) !ValueBranch {
     if (!call.ty.hasErrorPayload()) return error.TypeMismatch;
-    const edge: Edge = if (unwrap.traps) blk: {
+    const edge: Edge = if (traps) blk: {
         try s.trapOnError(call);
         break :blk .{ .known = true };
     } else try s.compare(.eq, try s.errorStatus(call), try s.coerce(.{ .literal = 0 }, byte), byte);
-    return .{ .edge = edge, .payload = .{ .ref = unwrap.payload, .call = call } };
+    return .{ .edge = edge, .payload = .{ .ref = payload, .call = call } };
 }
 
 fn catchArm(s: *Sema, block: Inst.Index, failed: Edge, body: []const Inst.Index, result: Program.Result, depth: u32, can_resume: bool) !bool {
@@ -12408,9 +12454,10 @@ fn catchArm(s: *Sema, block: Inst.Index, failed: Edge, body: []const Inst.Index,
 fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u32, use: enum { statement, discard }) !bool {
     const p = &s.file.program;
     const cond = try p.conditional(block);
-    const unwrap = try error_flow.catchCall(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
+    const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
+    if (!error_flow.isCall(p.tag(unwrap.operand))) return error.UnsupportedBody;
     if (!unwrap.traps and (unwrap.capture or result == null)) return error.UnsupportedBody;
-    const call = try s.emitCall(unwrap.call, depth + 1);
+    const call = try s.emitCall(unwrap.operand, depth + 1);
     if (!call.ty.fallible() or (use == .statement and call.ty != .error_void)) return error.TypeMismatch;
     if (unwrap.traps) {
         try s.trapOnError(call);
@@ -19876,10 +19923,6 @@ fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !s
 
 fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, operand: Local) !struct { Operand, switch_cases.Switch } {
     const zir = s.file.program.zir;
-    if (operand == .boolean and mode == .dispatch) {
-        const labels: SwitchLabels = .{ .sema = s, .ty = .boolean, .owner = i };
-        return .{ .typed(byte, operand.boolean), try labels.decode(depth, mode) };
-    }
     if (operand == .captured_error) {
         const labels: SwitchLabels = .{ .sema = s, .ty = .{ .errors = operand.captured_error.names }, .owner = i };
         return .{ .typed(byte, operand.captured_error.ref), try labels.decode(depth, if (mode == .statement or mode == .returns) .error_statement else mode) };
@@ -19887,14 +19930,14 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
     const key = switch (operand) {
         .integer => |n| n,
         .enum_value => |v| Operand.typed(v.ty.tag, v.ref),
+        .boolean => |v| Operand.typed(byte, v),
         else => return error.UnsupportedExpression,
     };
     const known_statement = (mode == .returns or mode == .statement) and s.knownInt(key) != null;
     if (key != .value and mode != .inline_loop and !known_statement) return error.UnsupportedExpression;
     const arm_mode = if (known_statement) switch_cases.Mode.known_statement else mode;
-    const sw = if (operand == .enum_value) blk: {
-        const e = operand.enum_value.ty;
-        const labels: SwitchLabels = .{ .sema = s, .ty = .{ .enumeration = e }, .owner = i };
+    const sw = if (operand == .enum_value or operand == .boolean) blk: {
+        const labels: SwitchLabels = .{ .sema = s, .ty = if (operand == .boolean) .boolean else .{ .enumeration = operand.enum_value.ty }, .owner = i };
         break :blk try labels.decode(depth, arm_mode);
     } else try switch_cases.decodeCases(s.arena, zir, i, 63 - depth, IntegerLabels{ .sema = s }, arm_mode);
     return .{ key, sw };
@@ -20404,8 +20447,20 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     var buf: [2]Ast.Node.Index = undefined;
-    if (p.tree.blockStatements(&buf, node)) |stmts| {
-        const body = p.blockBody(i);
+    if (p.tree.blockStatements(&buf, node)) |all| {
+        var stmts = all;
+        var body = p.blockBody(i);
+        // A labeled branch owns the hint inside its block. Consume only
+        // that first statement, leaving the usual value path in charge.
+        if (all.len != 0 and p.tree.tokenTag(p.tree.nodeMainToken(all[0])) == .builtin) {
+            for (body, 0..) |inst, pos| {
+                if (p.tag(inst) != .extended or p.data(inst).extended.opcode != .branch_hint) continue;
+                try s.branchHint(p.data(inst).extended.operand, all[0]);
+                stmts = all[1..];
+                body = body[pos + 1 ..];
+                break;
+            }
+        }
         if (stmts.len == 1 and p.tree.fullSwitch(stmts[0]) != null) {
             for (body) |inst| if (p.tag(inst) == .switch_block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmts[0]) {
                 const key, const sw = try s.decodeSwitch(inst, depth, .{ .break_value = i });

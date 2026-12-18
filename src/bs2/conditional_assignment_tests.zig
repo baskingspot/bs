@@ -7,6 +7,63 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "branch hints leave short circuit and fallback effects on the selected edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u8 = 0;
+        \\fn mark(n: u8) u8 {
+        \\    @branchHint(.none);
+        \\    trace = trace * 10 + n;
+        \\    return n;
+        \\}
+        \\fn run(t: bool, x: ?u32) u32 {
+        \\    switch (t) {
+        \\        true => { @branchHint(.unlikely); _ = mark(1); },
+        \\        false => { @branchHint(.likely); _ = mark(9); },
+        \\    }
+        \\    if (t or b: { @branchHint(.unlikely); break :b mark(8) == 8; }) {
+        \\        if (t and b: { @branchHint(.unpredictable); break :b mark(2) == 2; }) {
+        \\            const val = x orelse v: { @branchHint(.cold); break :v mark(3); };
+        \\            return val;
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u32 { return run(true, null) + trace; }
+    , "start", 126);
+}
+
+test "hinted catch reads the assigned payload or evaluates the fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(ok: bool) u32 {
+        \\    var x: error{Bad}!u32 = undefined;
+        \\    if (ok) { x = 123; } else { x = error.Bad; }
+        \\    const val = x catch v: { @branchHint(.cold); break :v 456; };
+        \\    return val;
+        \\}
+        \\export fn start() u32 { return choose(true) * 2 + choose(false); }
+    , "start", 702);
+}
+
+test "a hint belongs to one branch entry and needs a BranchHint member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_][:0]const u8{
+        "export fn start() void { @branchHint(.cold); @branchHint(.likely); }",
+        "export fn start() void { { @branchHint(.cold); } }",
+        "export fn start() void { _ = 1; @branchHint(.cold); }",
+        "export fn start() bool { return (b: { @branchHint(.cold); break :b false; }) or true; }",
+    }) |src| try testing.expectError(error.Lowering, s.begin(src, "start"));
+    try testing.expectError(error.MissingMember, s.begin("export fn start() u8 { @branchHint(.hot); return 1; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { @branchHint(true); return 1; }", "start"));
+    const rhs = " or b: { @branchHint(.hot); break :b false; }) return 7; return 0; }";
+    try testing.expectError(error.MissingMember, s.begin("export fn start() u8 { var t: bool = undefined; t = true; if (t" ++ rhs, "start"));
+    try tests.checkSource(&s, "export fn start() u8 { if (true" ++ rhs, "start", 7);
+}
+
 test "grouping a labeled initializer preserves its write and break value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

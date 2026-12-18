@@ -305,20 +305,23 @@ pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{U
 }
 
 /// Match the status test and success projection of a direct catch.
-pub fn catchCall(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?struct { call: Inst.Index, payload: Inst.Ref, traps: bool, capture: bool } {
+pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?struct { operand: Inst.Index, payload: Inst.Ref, traps: bool, capture: bool } {
     const i = condition.toIndex() orelse return null;
     const test_inst = zir.instructions.get(@backingInt(i));
     if (test_inst.tag != .is_non_err) return null;
     const test_data = test_inst.data.un_node;
     const node = test_data.src_node.toAbsolute(baseline);
     if (tree.nodeTag(node) != .@"catch") return error.UnsupportedExpression;
-    if (!callSyntax(tree, tree.nodeData(node).node_and_node[0])) return error.UnsupportedExpression;
-    const call = test_data.operand.toIndex() orelse return error.UnsupportedExpression;
-    if (!isCall(zir.instructions.items(.tag)[@backingInt(call)])) return error.UnsupportedExpression;
+    const operand = test_data.operand.toIndex() orelse return error.UnsupportedExpression;
+    const tag = zir.instructions.items(.tag)[@backingInt(operand)];
+    const lhs = tree.nodeData(node).node_and_node[0];
+    if (tag == .load) {
+        if (tree.nodeTag(lhs) != .identifier) return error.UnsupportedExpression;
+    } else if (!isCall(tag) or !callSyntax(tree, lhs)) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));
     if (payload.tag != .err_union_payload_unsafe or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
     return .{
-        .call = call,
+        .operand = operand,
         .payload = yes[0].toRef(),
         .traps = tree.nodeTag(tree.nodeData(node).node_and_node[1]) == .unreachable_literal,
         .capture = tree.tokenTag(tree.nodeMainToken(node) + 1) == .pipe,
