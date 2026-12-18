@@ -1811,7 +1811,7 @@ test "a forward receiver can erase its global address but not its const qualifie
         \\const frozen: State.View = selected.?.view();
         \\export fn start() u8 {
         \\    const v = frozen;
-        \\    if (v.missing != null or v.data == null) return 0;
+        \\    if (frozen.missing != null or frozen.data == null) return 0;
         \\    if (@intFromPtr(v.data.?) != State.address()) return 1;
         \\    return 42;
         \\}

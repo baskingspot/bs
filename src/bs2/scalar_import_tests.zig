@@ -53,6 +53,8 @@ test "a static optional method receiver follows the selected declaration across 
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkFiles(&s, &files, "start", 17);
+    files[0].bytes = "export fn start() u8 { return @import(\"lib.zig\").Options.result.code; }";
+    try tests.checkFiles(&s, &files, "start", 17);
     files[2].bytes = device ++ "const instance: @This() = .{ .code = 22 };";
     try tests.checkFiles(&s, &files, "start", 23);
     files[0].bytes = root ++ "const instance: lib.Device = .{ .code = 41 }; pub const custom: *const lib.Device = &instance;";

@@ -7855,9 +7855,10 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
 
 fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local {
     const decl = bound.decl;
-    if (bound.field != null or decl.kind != .@"const" or decl.linkage != .normal) return null;
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const p = &bound.file.program;
     const annotation = decl.type_body orelse {
+        if (bound.field != null) return null;
         const body = decl.value_body orelse return null;
         const initializer = (try p.result(body)).toIndex() orelse return null;
         if (bound.index == null or (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty)) return null;
@@ -7891,8 +7892,23 @@ fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local 
     };
     const ty = (p.scalarBody(annotation) catch return null).toIndex() orelse return null;
     if (p.tag(ty) != .decl_val and p.tag(ty) != .field_ptr_load) return null;
+    // Literal fields can be projected without laying out the other fields.
+    // A call produces the whole record, just as when bound to a local first.
+    var depth: u32 = 0;
+    var selection: ScalarWalk = .{};
+    const selected = if (bound.field != null) blk: {
+        const root = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
+        if (p.tag(root) == .struct_init) return null;
+        const i = (try s.selectedInitializer(bound, &selection, &depth)).toIndex() orelse return null;
+        if (p.tag(i) != .call and p.tag(i) != .field_call) return null;
+        break :blk i;
+    } else null;
     const owner = if (bound.index) |index| bound.file.declaration(index) else blk: {
-        const container = bound.owner orelse return null;
+        const container = bound.owner orelse {
+            if (selected == null) return null;
+            const index = p.decls.getIndex(p.zir.nullTerminatedString(decl.name)) orelse return null;
+            break :blk bound.file.declaration(index);
+        };
         // A lexical sibling uses the caller's scope. An imported member
         // belongs to the last namespace reached before resolving its type.
         const scope: Program.Enclosing = if (walk.reached.getLastOrNull()) |ns| .{
@@ -7908,12 +7924,12 @@ fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local 
     const record = try params.fileRecord(ty.toRef(), .value) orelse return null;
     walk.captures = null;
     try s.checkConstantError(bound.file, decl);
-    var depth: u32 = 0;
-    const value = (try s.selectedInitializer(bound, walk, &depth)).toIndex() orelse return error.UnsupportedExpression;
+    const value = selected orelse (try s.selectedInitializer(bound, walk, &depth)).toIndex() orelse return error.UnsupportedExpression;
     errdefer {
         s.expressionFailure(bound.file, decl.src_node, value.toRef());
         if (expression_site.Scalar.initializer.node(p.tree, decl.src_node)) |node| s.conversionFailure(bound.file, node);
     }
+    try walk.reached.appendSlice(s.arena, selection.reached.items);
     try s.visit(walk.reached.items);
     const frozen = try s.frozenReceiver(owner, value, record);
     return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = record } };
@@ -8133,7 +8149,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     if (target.fields.len != 0) if (bound.index) |index| {
         if (try s.dataBinding(target, .lexical, s.next_order, bound.file.declaration(index), walk.reached, null)) |binding| return s.dataLocal(binding);
     };
-    if (try s.recordConstant(bound, &walk)) |local| return local;
+    if (try s.recordConstant(bound, &walk)) |local| {
+        if (bound.field) |name| return s.recordMember(local.record, name, base, i.toRef());
+        return local;
+    }
     const value = s.resolveScalar(bound, &walk, 0) catch |err| {
         if (s.reason == null) s.reason = switch (err) {
             error.TypeMismatch => .constant_type_mismatch,
