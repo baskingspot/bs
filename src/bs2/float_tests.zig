@@ -298,6 +298,46 @@ test "private extended float calls keep both words through comparisons and integ
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "extended unary calls keep Debug precision through the two-word ABI" {
+    if (!tests.native) return error.SkipZigTest;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    // Zig 0.17.1 x86_64 Debug runtime bits, not comptime results:
+    // @exp(2) in f80 differs by one ulp between the two.
+    const image = try s.compile(
+        \\noinline fn root(x: f128) f128 { return @sqrt(x); }
+        \\fn check(comptime T: type, x: T, tiny: T, below: T) bool {
+        \\    if (@floor(-x - tiny) != -3 or @ceil(x + tiny) != 3) return false;
+        \\    if (@trunc(x - tiny) != 1 or @round(-x - 0.5) != -3) return false;
+        \\    if (1 / @round(-below) >= 0 or @round(below) != 0) return false;
+        \\    if (@exp2(x) != 4 or @log2(x) != 1) return false;
+        \\    if (@as(i32, @round(@sqrt(x))) != 1) return false;
+        \\    return @as(i32, @round(-x - 0.5)) == -3;
+        \\}
+        \\fn extended(x: f80) bool {
+        \\    if (@as(u80, @bitCast(@exp(x))) != 0x4001ec7325c6a6ed6e62) return false;
+        \\    if (@as(u80, @bitCast(@sin(x))) != 0x3ffee8c7b7568da22efd) return false;
+        \\    return @as(u80, @bitCast(@log10(x))) == 0x3ffd9a209a84fbcff799;
+        \\}
+        \\fn quad(x: f128) bool {
+        \\    if (@as(u128, @bitCast(root(x))) != 0x3fff6a09e667f3bcc908b2fb1366ea95) return false;
+        \\    if (@as(u128, @bitCast(@cos(x))) != 0xbffdaa22657537204a4332f8acbb72b1) return false;
+        \\    if (@as(u128, @bitCast(@tan(x))) != 0xc00017af62e0950f83b5099087aaf67a) return false;
+        \\    return @as(u128, @bitCast(@log(x))) == 0x3ffe62e42fefa39ef35793c7673007e6;
+        \\}
+        \\export fn main() u8 {
+        \\    if (!check(f80, 2, 0x1p-62, 0x1.fffffffffffffffep-2)) return 1;
+        \\    if (!check(c_longdouble, 2, 0x1p-62, 0x1.fffffffffffffffep-2)) return 2;
+        \\    if (!check(f128, 2, 0x1p-111, 0x1.ffffffffffffffffffffffffffffp-2)) return 3;
+        \\    if (!extended(2)) return 4;
+        \\    if (!quad(2)) return 5;
+        \\    return 42;
+        \\}
+    , "main");
+    defer testing.allocator.free(image);
+    try tests.execute(image, .{ .exited = 42 });
+}
+
 test "extended arithmetic retains the last significand bit through calls and cancellation" {
     // For d = one ulp at 1, (1 + d)² rounds to 1 + 2d. Each halfway
     // sum rounds toward the neighbor with an even low bit.

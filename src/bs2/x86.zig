@@ -119,7 +119,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .word_math or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
+                            if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .extended_unary or body.kind == .word_math or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null) or
                                 (body.kind == .float_binary and body.kind.float_binary.op.libcall(body.width) != null))
                             {
@@ -196,8 +196,8 @@ const Frame = struct {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.args_intact = false;
                     },
-                    inline .divmod, .mul_add, .word_math, .extended_binary => |payload, tag| {
-                        const args = if (tag == .word_math or tag == .extended_binary) payload.args else payload;
+                    inline .divmod, .mul_add, .word_math, .extended_binary, .extended_unary => |payload, tag| {
+                        const args = if (tag == .divmod or tag == .mul_add) payload else payload.args;
                         for (args) |ref| try f.use(ref, true);
                         f.relocations += 1;
                         f.args_intact = false;
@@ -1459,8 +1459,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(operands[0]);
                     try e.put(.syscall);
                 },
-                inline .divmod, .word_math, .extended_binary => |payload, tag| {
-                    const args = if (tag == .word_math or tag == .extended_binary) payload.args else payload;
+                inline .divmod, .word_math, .extended_binary, .extended_unary => |payload, tag| {
+                    const args = if (tag == .divmod) payload else payload.args;
                     for (args, 0..) |ref, reg| {
                         try e.load(ref);
                         try e.put(.{ .mov_arg_rax = @intCast(reg) });
@@ -1937,7 +1937,7 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                 };
                 if (unary) {
                     const folded = if (op != .sqrt and std.math.isNan(a)) args[0] else expected;
-                    try testing.expectEqual(folded, result.kind.float_unary.op.bits(width, args[0], true));
+                    try testing.expectEqual(folded, ir.floatUnaryBits(result.kind.float_unary.op, width, args[0], true));
                 }
                 for ([_]u64{ try replay.execute(&args, &.{}, &scratch, 2), run(args[0], args[1]) }) |actual| {
                     if (unary or op == .min or op == .max) {

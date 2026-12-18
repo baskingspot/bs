@@ -3,7 +3,7 @@ const std = @import("std");
 const zon = @import("build.zig.zon");
 
 const codegen_tests = @import("src/bs2/codegen_tests.zig");
-const ExtendedOp = @import("src/bs2/compiler/ir/extended.zig").Op;
+const extended = @import("src/bs2/compiler/ir/extended.zig");
 const component_tests = @import("src/bs2/component_tests.zig");
 const host_tests = @import("src/bs2/host_tests.zig");
 const leaf_tests = @import("src/bs2/leaf_tests.zig");
@@ -2985,14 +2985,18 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) v
         .optimize = .debug,
     }) });
     tool.incremental = false;
-    inline for (.{ "math.o", "wide_math.o" }, 0..) |name, i| {
+    inline for (.{ "math.o", "wide_math.o", "unary_math.o" }, 0..) |name, i| {
         const math = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-r", "--gc-sections", "-T" });
         math.addFileArg(script);
         inline for (ops) |op| math.addArgs(&.{ "-u", op, "-u", op ++ "f" });
         math.addArgs(&.{ "-u", "__udivmodti4" });
-        if (i == 1) {
+        if (i >= 1) {
             math.addArgs(&.{ "-u", "__bs_word_math" });
-            inline for (std.enums.values(ExtendedOp)) |op|
+            inline for (std.enums.values(extended.Op)) |op|
+                math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
+        }
+        if (i == 2) {
+            inline for (std.enums.values(extended.Unary)) |op|
                 math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
         }
         math.addFileArg(rt.getEmittedBin());

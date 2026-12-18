@@ -133,7 +133,7 @@ const Snapshot = struct {
     startup: elf.Startup = .plain,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
-    math: enum { none, scalar, wide } = .none,
+    math: enum { none, scalar, wide, unary } = .none,
     reused: usize = 0,
 
     fn release(s: *const Snapshot, keep: *const Files) void {
@@ -506,7 +506,11 @@ const Snapshot = struct {
                 switch (binding.dependency.kind) {
                     .call => try queue.demand(binding.decl, binding.dependency.instance_quota),
                     .math => |name| {
-                        if (std.mem.startsWith(u8, name, "__bs")) s.math = .wide else if (s.math == .none) s.math = .scalar;
+                        if (std.mem.startsWith(u8, name, ir.FloatUnary.prefix)) {
+                            s.math = .unary;
+                        } else if (s.math != .unary and std.mem.startsWith(u8, name, "__bs")) {
+                            s.math = .wide;
+                        } else if (s.math == .none) s.math = .scalar;
                     },
                     .error_base => queue.needs_error_table = true,
                     .error_strings => queue.needs_error_names = true,
@@ -995,7 +999,11 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         break :object try writeArchive(s.gpa, obj, direct);
     } else if (direct.len != 0 or archives.len != 0 or attempt.math != .none) linked: {
         const entry = attempt.entry.?;
-        const runtime = [_]LinkInput{.{ .name = "math.o", .bytes = if (attempt.math == .wide) @embedFile("wide_math.o") else @embedFile("math.o") }};
+        const runtime = [_]LinkInput{.{ .name = "math.o", .bytes = switch (attempt.math) {
+            .none, .scalar => @embedFile("math.o"),
+            .wide => @embedFile("wide_math.o"),
+            .unary => @embedFile("unary_math.o"),
+        } }};
         const inputs = if (attempt.math != .none) try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &runtime }) else direct;
         var resolved = try objects.resolve(s.gpa, atoms, inputs, archives, entry);
         defer resolved.deinit();

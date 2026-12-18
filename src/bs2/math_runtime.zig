@@ -2,14 +2,22 @@ const std = @import("std");
 
 const rt = @import("compiler_rt");
 
-const ExtendedOp = @import("compiler/ir/extended.zig").Op;
+const extended = @import("compiler/ir/extended.zig");
 const Plan = @import("compiler/word_math/root.zig").Plan;
 
 comptime {
     rt.symbol(&wordMath, "__bs_word_math");
     // Keep the x87 and compiler_rt binary128 ABIs behind a two-word call.
     for (.{ f80, f128 }) |F| {
-        for (std.enums.values(ExtendedOp)) |op| {
+        for (std.enums.values(extended.Unary)) |op| {
+            const Entry = struct {
+                fn apply(a: u128) callconv(.c) u128 {
+                    return op.bits(F, a);
+                }
+            };
+            rt.symbol(&Entry.apply, op.symbol(F == f128));
+        }
+        for (std.enums.values(extended.Op)) |op| {
             const Entry = struct {
                 fn apply(a: u128, b: u128) callconv(.c) u128 {
                     return op.bits(F, a, b);

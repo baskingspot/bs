@@ -5546,7 +5546,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         }
         if (value == .float_literal) return .literal(b.op.apply(@as(f128, @bitCast(value.float_literal))));
         const x = value.float;
-        return .{ .float = .{ .width = x.width, .bits = b.op.bits(x.width, x.bits, true) } };
+        return .{ .float = .{ .width = x.width, .bits = ir.floatUnaryBits(b.op, x.width, x.bits, true) } };
     };
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .extended => if (Program.generic.captureSlot(p.zir, i)) |slot| {
@@ -10116,9 +10116,22 @@ fn floatBinary(s: *Sema, op: ir.FloatArithmetic, width: ir.Width, lhs: Local, rh
     return if (op.rounding()) |round| s.floatUnary(round, result) else result;
 }
 
+fn extendedUnary(s: *Sema, op: ir.FloatUnary, value: Local) !Local {
+    const x = value.extended_pair;
+    // Precision loss in an integer conversion cannot introduce fractional bits.
+    if (x.integral) switch (op) {
+        .floor, .ceil, .round, .trunc => return value,
+        else => {},
+    };
+    const operation: ir.ExtendedUnary = .{ .args = .{ x.bits.lo, x.bits.hi }, .quad = x.ty == .f128_type, .op = op };
+    try s.bindMath(operation.libcall());
+    const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_unary = operation } });
+    return pairLocal(x.ty, x.bits.ty, lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
+}
+
 fn floatUnary(s: *Sema, op: ir.FloatUnary, operand: ir.Ref) !ir.Ref {
     const input = s.values.items[operand];
-    if (input.kind == .constant) return s.add(.{ .width = input.width, .kind = .{ .constant = op.bits(input.width, input.kind.constant, true) } });
+    if (input.kind == .constant) return s.add(.{ .width = input.width, .kind = .{ .constant = ir.floatUnaryBits(op, input.width, input.kind.constant, true) } });
     if (op.libcall(input.width)) |name| try s.bindMath(name);
     return s.add(.{ .width = input.width, .kind = .{ .float_unary = .{ .op = op, .operand = operand } } });
 }
@@ -10225,7 +10238,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (target.is(.comptime_float_type) or target.extendedFloat()) {
                     const value = try s.infer(b.operand, depth + 1, null);
                     if (target.is(.comptime_float_type)) return .{ .float_literal = b.op.apply(try s.constantFloat(value, f128, false)) };
-                    if (value.extendedType() == target.ref and integralRounding(value, b.op)) return value;
+                    if (value == .extended_pair and value.extended_pair.ty == target.ref) return s.extendedUnary(b.op, value);
                     return b.applyExtended(try s.extendedCast(target.ref, value, false));
                 }
             }
@@ -10239,7 +10252,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             for (value.float_vector, refs) |lane, *r| r.* = try s.floatUnary(b.op, lane);
             return .{ .float_vector = refs };
         }
-        if (dest_width == null and integralRounding(value, b.op)) return value;
+        if (dest_width == null and value == .extended_pair) return s.extendedUnary(b.op, value);
         if (dest_width == null and value == .extended_float) return b.applyExtended(value.extended_float);
         if (value != .float and value != .float_literal) return error.TypeMismatch;
         if (dest_width == null and value == .float_literal) return .{ .float_literal = b.op.apply(value.float_literal) };
@@ -11187,7 +11200,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .splat and p.storeOperands(op).lhs == cast.dest_type and !s.locals.contains(cast.operand)) {
                 if (try s.arraySplat(cast.dest_type, op, depth + 1)) |array| return array;
             };
-            const binding = try s.typeBinding(cast.dest_type);
+            const binding = try s.typeBinding(outer);
             if (binding == .enum_type) return s.enumValue(i, binding.enum_type, try s.infer(cast.operand, depth + 1, null));
             if (binding == .function_type) {
                 const value = try s.infer(cast.operand, depth + 1, null);
@@ -11226,6 +11239,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (value == .extended_pair and value.extended_pair.bits.ty == extendedCarrier(target.ref)) return value;
                 return .{ .extended_float = try s.extendedCast(target.ref, value, false) };
             }
+            // An integer destination of @round(@sqrt(x)) does not coerce x.
+            if (outer != cast.dest_type and target != .vector and (target != .ref or try s.floatType(target.ref, expected) == null))
+                return s.infer(cast.operand, depth + 1, null);
             if (target.is(.void_type) and cast.operand == .undef) return .void_value;
             if (target == .layout_int and target.layout_int.bits() > 128) {
                 const int = target.layout_int;
@@ -29623,14 +29639,6 @@ fn wideFromFloat(s: *Sema, to: Int, value: Local) !Local {
     return s.indirectCast(indirectLocal(.{ .layout_int = signed }, src), to, true);
 }
 
-// Precision loss in an integer conversion cannot introduce fractional bits.
-fn integralRounding(value: Local, op: ir.FloatUnary) bool {
-    return value == .extended_pair and value.extended_pair.integral and switch (op) {
-        .floor, .ceil, .round, .trunc => true,
-        else => false,
-    };
-}
-
 fn intFromFloat(s: *Sema, target: Program.TypeValue, expected: ?Int, value: Local, round: ?ir.FloatUnary) !Local {
     const known = if (literalNumber(value)) |n| blk: {
         if (round != null) return error.TypeMismatch;
@@ -29644,7 +29652,10 @@ fn intFromFloat(s: *Sema, target: Program.TypeValue, expected: ?Int, value: Loca
     if (target.is(.comptime_int_type)) return error.RuntimeArgument;
     const to = if (target == .layout_int) target.layout_int else try s.castType(target, expected);
     if (value == .extended_pair or to.bits() > 64) {
-        if (round) |op| if (!integralRounding(value, op)) return error.UnsupportedExpression;
+        if (round) |op| {
+            if (value != .extended_pair) return error.UnsupportedExpression;
+            return s.wideFromFloat(to, try s.extendedUnary(op, value));
+        }
         return s.wideFromFloat(to, value);
     }
     const width = Program.storageWidth(to);

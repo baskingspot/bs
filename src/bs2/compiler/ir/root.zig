@@ -12,6 +12,7 @@ const Layout = @import("types").Layout;
 pub const word_math = @import("word_math");
 
 pub const ExtendedOp = @import("extended.zig").Op;
+pub const FloatUnary = @import("extended.zig").Unary;
 
 pub const Width = enum(u8) {
     byte = 8,
@@ -256,74 +257,46 @@ pub fn mulAddBits(width: Width, a: u64, b: u64, c: u64) u64 {
     }
 }
 
-pub const FloatUnary = enum {
-    sqrt,
-    floor,
-    ceil,
-    trunc,
-    round,
-    sin,
-    cos,
-    tan,
-    exp,
-    exp2,
-    log,
-    log2,
-    log10,
+pub const ExtendedUnary = struct {
+    args: [2]Ref,
+    quad: bool,
+    op: FloatUnary,
 
-    /// The pinned compiler_rt implements half-precision transcendental
-    /// functions by widening to single, then rounding the result once.
-    pub fn libcall(op: FloatUnary, width: Width) ?[]const u8 {
-        return switch (op) {
-            .sqrt, .floor, .ceil, .trunc, .round => null,
-            inline else => |tag| if (width == .qword) @tagName(tag) else @tagName(tag) ++ "f",
-        };
+    pub fn libcall(u: ExtendedUnary) []const u8 {
+        return u.op.symbol(u.quad);
     }
 
-    pub fn apply(op: FloatUnary, x: anytype) @TypeOf(x) {
-        return switch (op) {
-            .sqrt => @sqrt(x),
-            .floor => @floor(x),
-            .ceil => @ceil(x),
-            .trunc => @trunc(x),
-            .round => @round(x),
-            .sin => @sin(x),
-            .cos => @cos(x),
-            .tan => @tan(x),
-            .exp => @exp(x),
-            .exp2 => @exp2(x),
-            .log => @log(x),
-            .log2 => @log2(x),
-            .log10 => @log10(x),
-        };
-    }
-
-    pub fn bits(op: FloatUnary, width: Width, input: u64, folded: bool) u64 {
-        switch (width) {
-            inline .word, .dword, .qword => |w| {
-                const U = @Int(.unsigned, @backingInt(w));
-                const F = FloatType(w);
-                const x: F = @bitCast(@as(U, @truncate(input)));
-                if (w == .word) {
-                    const single = binary16.widen(f32, @truncate(input));
-                    if (!folded and op.libcall(w) == null) {
-                        if (op == .sqrt and !(single >= 0)) return 0x7e00;
-                        if (op != .round and std.math.isNan(single)) return input;
-                    }
-                    return binary16.narrow(op.apply(single));
-                }
-                // Zig folds rounding operations without quieting signaling NaNs.
-                // SSE rounds quiet them; Debug @round passes them through.
-                if (op != .sqrt and op.libcall(w) == null and std.math.isNan(x)) {
-                    if (folded or op == .round) return input;
-                    return input | (@as(U, 1) << (std.math.floatMantissaBits(F) - 1));
-                }
-                return @as(U, @bitCast(op.apply(x)));
-            },
-            else => unreachable,
-        }
+    fn eval(u: ExtendedUnary, scratch: []const u64) u128 {
+        const x = @as(u128, scratch[u.args[1]]) << 64 | scratch[u.args[0]];
+        return if (u.quad) u.op.bits(f128, x) else u.op.bits(f80, x);
     }
 };
+
+pub fn floatUnaryBits(op: FloatUnary, width: Width, input: u64, folded: bool) u64 {
+    switch (width) {
+        inline .word, .dword, .qword => |w| {
+            const U = @Int(.unsigned, @backingInt(w));
+            const F = FloatType(w);
+            const x: F = @bitCast(@as(U, @truncate(input)));
+            if (w == .word) {
+                const single = binary16.widen(f32, @truncate(input));
+                if (!folded and op.libcall(w) == null) {
+                    if (op == .sqrt and !(single >= 0)) return 0x7e00;
+                    if (op != .round and std.math.isNan(single)) return input;
+                }
+                return binary16.narrow(op.apply(single));
+            }
+            // Zig folds rounding operations without quieting signaling NaNs.
+            // SSE rounds quiet them; Debug @round passes them through.
+            if (op != .sqrt and op.libcall(w) == null and std.math.isNan(x)) {
+                if (folded or op == .round) return input;
+                return input | (@as(U, 1) << (std.math.floatMantissaBits(F) - 1));
+            }
+            return @as(U, @bitCast(op.apply(x)));
+        },
+        else => unreachable,
+    }
+}
 
 pub fn floatValue(width: Width, bits: u64) f64 {
     return switch (width) {
@@ -643,6 +616,7 @@ pub const Value = struct {
         /// Returns the low quotient word; pair_high immediately follows.
         divmod: [5]Ref,
         extended_binary: ExtendedBinary,
+        extended_unary: ExtendedUnary,
         pair_high,
         /// Fresh destination and two operands, all by address. Returns the overflow bit.
         word_math: struct { args: [3]Ref, plan: word_math.Plan },
@@ -1111,7 +1085,7 @@ pub const Function = struct {
                     const dst = f.values[d.args[0]].kind;
                     if (dst != .alloc or dst.alloc.size < d.plan.bytes()) return error.InvalidRef;
                 },
-                inline .divmod, .extended_binary => |value, tag| {
+                inline .divmod, .extended_binary, .extended_unary => |value, tag| {
                     const args = if (tag == .divmod) value else value.args;
                     if (v.width != .qword) return error.WidthMismatch;
                     for (args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
@@ -1123,7 +1097,11 @@ pub const Function = struct {
                 },
                 .pair_high => {
                     if (v.width != .qword) return error.WidthMismatch;
-                    if (i == f.start(index) or (f.values[i - 1].kind != .divmod and f.values[i - 1].kind != .extended_binary)) return error.InvalidRef;
+                    if (i == f.start(index)) return error.InvalidRef;
+                    switch (f.values[i - 1].kind) {
+                        .divmod, .extended_binary, .extended_unary => {},
+                        else => return error.InvalidRef,
+                    }
                 },
 
                 .shift => |s| {
@@ -1401,7 +1379,7 @@ pub const Function = struct {
                         frame.next = @intCast(i + 1);
                         return null;
                     },
-                    .float_unary => |u| u.op.bits(v.width, scratch[u.operand], folded),
+                    .float_unary => |u| floatUnaryBits(u.op, v.width, scratch[u.operand], folded),
                     .mul_add => |a| mulAddBits(v.width, scratch[a[0]], scratch[a[1]], scratch[a[2]]),
                     inline .float_binary, .float_compare => |b| evalFloat(f.values[b.lhs].width, b.op, scratch[b.lhs], scratch[b.rhs], folded),
                     .float_from_int => |c| blk: {
@@ -1450,7 +1428,7 @@ pub const Function = struct {
                         scratch[i + 1] = @intCast(q >> 64);
                         break :blk @truncate(q);
                     },
-                    .extended_binary => |b| blk: {
+                    inline .extended_binary, .extended_unary => |b| blk: {
                         const result = b.eval(scratch);
                         scratch[i + 1] = @intCast(result >> 64);
                         break :blk @truncate(result);
@@ -1781,6 +1759,40 @@ test "folded extrema retain the right zero and NaN payload at each width" {
             const y: U = @bitCast(b);
             try testing.expectEqual(@as(U, @bitCast(comptime @min(a, b))), evalFloat(width, FloatOp.min, x, y, true));
             try testing.expectEqual(@as(U, @bitCast(comptime @max(a, b))), evalFloat(width, FloatOp.max, x, y, true));
+        }
+    }
+}
+
+test "extended rounding preserves signed zero and the last two fractional bits" {
+    inline for (.{ f80, f128 }) |F| {
+        const U = @Int(.unsigned, @bitSizeOf(F));
+        const high = @as(u128, 1) << std.math.floatFractionalBits(F);
+        for ([_]FloatUnary{ .floor, .ceil, .trunc, .round }) |op| {
+            const values = [_]Value{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .extended_unary = .{ .args = .{ 0, 1 }, .quad = F == f128, .op = op } } },
+                .{ .width = .qword, .kind = .pair_high },
+            };
+            const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(4, 2)}, .result = .qword };
+            const replay = try f.prepareReplay();
+            var scratch: [4]u64 = undefined;
+            for ([_]u128{ 0, high }) |base| for (0..64) |n| for ([_]bool{ false, true }) |negative| {
+                const quarters = base + n;
+                const increment = switch (op) {
+                    .floor => negative and quarters % 4 != 0,
+                    .ceil => !negative and quarters % 4 != 0,
+                    .trunc => false,
+                    .round => quarters % 4 >= 2,
+                    else => unreachable,
+                };
+                const x = @as(F, @floatFromInt(quarters)) * 0.25;
+                const y: F = @floatFromInt(quarters / 4 + @intFromBool(increment));
+                const bits: U = @bitCast(if (negative) -x else x);
+                const expected: U = @bitCast(if (negative) -y else y);
+                const lo = try replay.execute(&.{ @truncate(bits), @intCast(bits >> 64) }, &.{}, &scratch, 1);
+                try testing.expectEqual(@as(u128, expected), @as(u128, scratch[3]) << 64 | lo);
+            };
         }
     }
 }

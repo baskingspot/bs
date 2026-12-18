@@ -119,7 +119,7 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
                 .float_unary => |u| u.op.libcall(v.width),
                 .float_binary => |b| b.op.libcall(v.width),
                 .mul_add => if (v.width == .dword) "fmaf" else "fma",
-                .extended_binary => |op| op.libcall(),
+                inline .extended_binary, .extended_unary => |op| op.libcall(),
                 .divmod => "__udivmodti4",
                 .word_math => "__bs_word_math",
                 else => null,
