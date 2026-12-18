@@ -97,6 +97,38 @@ fn checkFloatProgram(source: [:0]const u8) !void {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "extended float locals preserve payloads and snapshot both words before assignment" {
+    try checkFloatProgram(
+        \\fn flip(x: u128) u128 {
+        \\    var f: f128 = @bitCast(x);
+        \\    const old = f;
+        \\    f = -f;
+        \\    if (@TypeOf(f) != f128 or @as(u128, @bitCast(old)) != x) return 1;
+        \\    return @bitCast(f);
+        \\}
+        \\fn magnitude(x: i80) u80 {
+        \\    var f = @as(f80, @bitCast(x));
+        \\    if (@as(i80, @bitCast(f)) != x) return 0;
+        \\    f = @abs(f);
+        \\    return @bitCast(f);
+        \\}
+        \\export fn main() u8 {
+        \\    var zero: f80 = 0.0;
+        \\    zero = -zero;
+        \\    if (@as(u80, @bitCast(zero)) != 0x8000_0000000000000000) return 1;
+        \\    if (flip(0x7fff800000000099_1122334455667788) != 0xffff800000000099_1122334455667788) return 2;
+        \\    if (flip(0x8000000000000000_0000000000000000) != 0) return 3;
+        \\    if (magnitude(-1) != 0x7fff_ffffffffffffffff) return 4;
+        \\    return 42;
+        \\}
+    );
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.InvalidBitCast, s.begin("fn f(x:u128) u80 { var y:f80 = @bitCast(x); y = -y; return @bitCast(y); } export fn main() u8 { return @truncate(f(0)); }", "main"));
+    try testing.expectError(error.InvalidBitCast, s.begin("fn f(x:u80) u128 { var y:f80 = @bitCast(x); y = -y; return @bitCast(y); } export fn main() u8 { return @truncate(f(0)); }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { var y:f80 = 0; y = -%y; return 0; }", "main"));
+}
+
 test "binary80 rounds at each operation and preserves type and bits across specialization" {
     try checkFloatProgram(from_bits ++
         \\fn sign(comptime T: type, comptime x: T) u8 {
@@ -308,13 +340,22 @@ test "repeated closed calls fit both expansion and graph budgets" {
     // a wrapper and its callees. Either path alone used to exhaust 1024.
     const source =
         \\inline fn make(comptime T: type) T { return inner(T); }
-        \\inline fn inner(comptime T: type) T { return 7; }
+        \\inline fn inner(comptime T: type) T {
+        \\    if (T == f80) return 0x1.0000000000000002p0;
+        \\    if (T == f128) return 0x1.0000000000000000000000000003p0;
+        \\    return 7;
+        \\}
+        \\fn low(comptime T: type, comptime x: T) u8 {
+        \\    return @truncate(@as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(x)));
+        \\}
         \\fn score(comptime T: type, comptime v: T) u8 { return @intFromFloat(v[0]); }
         \\export fn start() u8 {
         \\    @setEvalBranchQuota(5000);
         \\    inline for (0..513) |_| {
         \\        if (make(f32) != 7) return 1;
         \\        if (score(@Vector(1, f32), .{make(f32)}) != 7) return 2;
+        \\        if (low(f80, make(f80)) != 1) return 3;
+        \\        if (low(f128, make(f128)) != 3) return 4;
         \\    }
         \\    return 42;
         \\}

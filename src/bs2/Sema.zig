@@ -526,6 +526,9 @@ const Local = union(enum) {
     optional_record_slot: OptionalRecordSlot,
     float_literal: f128,
     extended_float: Program.ExtendedFloat,
+    // Unsigned payload. For f80 the padding above bit 79 is always zero.
+    extended_pair: Wide,
+    extended_slot: struct { ptr: ir.Ref, ty: Inst.Ref },
     float: ir.Ref,
     pointer: Pointer,
     descriptor: Descriptor,
@@ -577,6 +580,14 @@ const Local = union(enum) {
 
     fn isC(local: Local) bool {
         return local == .slice_ptr and local.slice_ptr.is_c;
+    }
+
+    fn extendedType(local: Local) ?Inst.Ref {
+        return switch (local) {
+            .extended_float => |x| x.ref(),
+            .extended_pair => |x| if (x.ty.bits() == 80) .f80_type else .f128_type,
+            else => null,
+        };
     }
 
     fn numericVector(local: Local) bool {
@@ -5901,6 +5912,7 @@ fn byteArray(s: *const Sema, value: Local, bits: u16) !Sequence {
 
 fn wideBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Local {
     const input = try s.bitCastInput(ref, depth);
+    if (input == .extended_pair) return .{ .wide = try s.reinterpretPair(input.extended_pair, to) };
     if (input == .extended_float) switch (input.extended_float) {
         inline else => |x| {
             const bits = @bitSizeOf(@TypeOf(x));
@@ -5913,11 +5925,14 @@ fn wideBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Local {
         const seq = try s.byteArray(input, 128);
         return s.loadWide(seq.ptr, to);
     }
-    if (input != .wide or input.wide.ty.bits() != to.bits()) return error.InvalidBitCast;
-    const w = input.wide;
-    if (w.ty == to) return input;
-    if (to.bits() == 128) return .{ .wide = .{ .ty = to, .lo = w.lo, .hi = w.hi } };
-    return .{ .wide = try s.maskPair(to, w.lo, w.hi) };
+    if (input != .wide) return error.InvalidBitCast;
+    return .{ .wide = try s.reinterpretPair(input.wide, to) };
+}
+
+fn reinterpretPair(s: *Sema, w: Wide, to: Int) !Wide {
+    if (w.ty.bits() != to.bits()) return error.InvalidBitCast;
+    if (w.ty == to or to.bits() == 128) return .{ .ty = to, .lo = w.lo, .hi = w.hi };
+    return s.maskPair(to, w.lo, w.hi);
 }
 
 fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
@@ -5995,13 +6010,36 @@ fn narrowConstant(comptime F: type, x: f128, explicit: bool) !F {
     return result;
 }
 
-fn extendedBits(s: *Sema, target: Inst.Ref, input: Local) !Program.ExtendedFloat {
-    const ty = switch (input) {
+fn extendedCarrier(target: Inst.Ref) Int {
+    return Int.init(.unsigned, if (target == .f80_type) 80 else 128) catch unreachable;
+}
+
+fn extendedBits(s: *Sema, target: Inst.Ref, input: Local) !Local {
+    const ty = extendedCarrier(target);
+    const src = switch (input) {
         inline .wide, .wide_int => |v| v.ty,
         else => return error.InvalidBitCast,
     };
-    if (ty.bits() != try (Program.Lane{ .ref = target }).bits()) return error.InvalidBitCast;
-    return .fromBits(target, (try s.comptimeInteger(input)).small);
+    if (src.bits() != ty.bits()) return error.InvalidBitCast;
+    const bits = if (input == .wide_int) input.wide_int.number else s.knownWide(input.wide) orelse
+        return .{ .extended_pair = try s.reinterpretPair(input.wide, ty) };
+    return .{ .extended_float = .fromBits(target, bits) };
+}
+
+fn bindExtended(s: *Sema, dest: Inst.Ref, target: Inst.Ref) !ir.Ref {
+    const ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 });
+    try s.locals.put(s.arena, dest, .{ .extended_slot = .{ .ptr = ptr, .ty = target } });
+    return ptr;
+}
+
+fn storeExtended(s: *Sema, ptr: ir.Ref, target: Inst.Ref, input: Local) !void {
+    const ty = extendedCarrier(target);
+    const pair = if (input == .extended_pair) input.extended_pair else blk: {
+        const x = try s.extendedCast(target, input, false);
+        break :blk try s.wideOperand(.{ .integer = .{ .literal = x.bits() } }, ty);
+    };
+    if (pair.ty != ty) return error.TypeMismatch;
+    try s.storePair(ptr, 0, pair.lo, pair.hi);
 }
 
 fn extendedCast(s: *Sema, target: Inst.Ref, value: Local, explicit: bool) !Program.ExtendedFloat {
@@ -7995,7 +8033,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const operand = try s.infer(cast.rhs, depth + 1, null);
                 const input: Local = if (tag == .float_from_int) .{ .float_literal = try (try s.comptimeInteger(operand)).toFloat(f128, true) } else operand;
                 if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(input, f128, true) };
-                if (tag == .bitcast) return .{ .extended_float = try s.extendedBits(target.ref, input) };
+                if (tag == .bitcast) return s.extendedBits(target.ref, input);
                 return .{ .extended_float = try s.extendedCast(target.ref, input, true) };
             }
             const width = try s.floatType(target.ref, expected) orelse break :blk false;
@@ -8076,6 +8114,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (value == .integer) return .{ .integer = if (tag == .abs) try s.integerAbs(value.integer) else try s.negate(value.integer, tag == .negate_wrap) };
             if (tag == .negate_wrap) return error.TypeMismatch;
             if (value == .float_literal) return .{ .float_literal = if (tag == .abs) @abs(value.float_literal) else -value.float_literal };
+            if (value == .extended_pair) {
+                var pair = value.extended_pair;
+                const sign = @as(Literal, 1) << @intCast(pair.ty.bits() - 65);
+                const mask = try s.add(try s.constant(if (tag == .abs) sign - 1 else sign, usize_type));
+                pair.hi = try s.wordOp(if (tag == .abs) .bit_and else .xor, pair.hi, mask);
+                return .{ .extended_pair = pair };
+            }
             if (value == .extended_float) return .{ .extended_float = switch (value.extended_float) {
                 inline else => |x, kind| @unionInit(Program.ExtendedFloat, @tagName(kind), if (tag == .abs) @abs(x) else -x),
             } };
@@ -8316,6 +8361,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (local == .optional_noreturn or local == .optional_record) return local;
                 if (local == .optional_slot) return s.loadOptional(local.optional_slot.ptr, 0, local.optional_slot.ty);
                 if (local == .integer_slot) return s.loadWide(local.integer_slot.ptr, local.integer_slot.ty);
+                if (local == .extended_slot) {
+                    const slot = local.extended_slot;
+                    return .{ .extended_pair = (try s.loadWide(slot.ptr, extendedCarrier(slot.ty))).wide };
+                }
                 if (local == .vector_storage) return s.loadVector(local.vector_storage);
                 if (local == .tuple_storage) return local.tuple_storage.snapshot(s);
                 if (local == .tuple or destructurable(local) or local == .packed_words or local == .packed_value or local == .pointer_attrs or local.numericVector()) return local;
@@ -8644,7 +8693,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (binding != .type_value) return error.TypeMismatch;
             const target = binding.type_value;
             if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(try s.infer(cast.operand, depth + 1, null), f128, false) };
-            if (target.extendedFloat()) return .{ .extended_float = try s.extendedCast(target.ref, try s.infer(cast.operand, depth + 1, null), false) };
+            if (target.extendedFloat()) {
+                const value = try s.infer(cast.operand, depth + 1, null);
+                if (value == .extended_pair and value.extended_pair.ty == extendedCarrier(target.ref)) return value;
+                return .{ .extended_float = try s.extendedCast(target.ref, value, false) };
+            }
             if (target.is(.void_type) and cast.operand == .undef) return .void_value;
             if (target == .layout_int and target.layout_int.bits() > 128) {
                 const int = target.layout_int;
@@ -9624,6 +9677,10 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         try s.locals.put(s.arena, dest, .{ .cursor = cursor });
         return null;
     }
+    if (value.extendedType()) |ty| {
+        try s.storeExtended(try s.bindExtended(dest, ty), ty, value);
+        return null;
+    }
     if (value.isC()) {
         const ptr = value.slice_ptr;
         if (ptr.alignment != null) return error.UnsupportedSignature;
@@ -9840,6 +9897,12 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         }
         if (local != .type_value) return error.TypeMismatch;
         const bound = local.type_value;
+        if (bound.extendedFloat()) {
+            // @bitCast in the initializer needs the destination type.
+            const ptr = try s.bindExtended(store.lhs, bound.ref);
+            try s.storeExtended(ptr, bound.ref, try s.infer(store.rhs, 0, null));
+            return null;
+        }
         if (bound != .pointer) return bound;
         const info = bound.pointer;
         if (info.attrs.alignment != null) return error.UnsupportedSignature;
@@ -13867,6 +13930,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         };
     };
     if (s.cursorAt(store.lhs)) |cursor| return s.storePointer(cursor, store.rhs);
+    if (s.locals.get(store.lhs)) |dest| if (dest == .extended_slot) {
+        const slot = dest.extended_slot;
+        return s.storeExtended(slot.ptr, slot.ty, try s.infer(store.rhs, 0, null));
+    };
     if (s.locals.get(store.lhs)) |dest| if (dest == .integer_slot) {
         const slot = dest.integer_slot;
         const value = try s.wideOperand(try s.infer(store.rhs, 0, null), slot.ty);
@@ -17897,10 +17964,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             error_peer = if (error_peer) |prev| try prev.merge(ty, s.arena) else ty;
             continue;
         }
-        if (args.len == 1 and local == .extended_float) {
+        if (args.len == 1) if (local.extendedType()) |ty| {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .type_value = .{ .ref = local.extended_float.ref() } };
-        }
+            return .{ .type_value = .{ .ref = ty } };
+        };
         if (args.len == 1 and local == .sequence) {
             if (local.sequence.array_ptr or local.sequence.array) {
                 const array = try local.sequence.arrayInfo(s);
@@ -18151,6 +18218,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                 };
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
+                    .extended_slot => |slot| return .{ .type_value = .{ .ref = slot.ty } },
                     .integer_slot => |slot| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
                         .{ .small = slot.ty.shiftCount() }
                     else
@@ -18349,7 +18417,11 @@ const ClosedCall = struct {
     argument: Inst.Ref,
     comptime_argument: bool,
 
-    const Result = struct { bits: u64, width: ir.Width, branches: u32 };
+    const Value = union(enum) {
+        word: struct { bits: u64, width: ir.Width },
+        extended: Program.ExtendedFloat,
+    };
+    const Result = struct { value: Value, branches: u32 };
 
     fn key(s: *const Sema, i: Inst.Index) ?ClosedCall {
         const p = &s.file.program;
@@ -18361,7 +18433,7 @@ const ClosedCall = struct {
         // Looking only at the result would skip effects in an argument block.
         if (call.data.flags.args_len != 1 or p.zir.extra[call.end] != 2) return null;
         const arg = p.result(p.zir.bodySlice(call.end + 1, 1)) catch return null;
-        if (Program.floatWidth(arg) == null) return null;
+        if (Program.floatWidth(arg) == null and !(Program.TypeValue{ .ref = arg }).extendedFloat()) return null;
         const name = p.data(callee).str_tok.get(p.zir);
         return .{ .declaration = p.decls.getIndex(name) orelse return null, .argument = arg, .comptime_argument = s.comptime_argument };
     }
@@ -18375,7 +18447,10 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         // Let ordinary evaluation diagnose the exact branch that runs out.
         if (before < hit.branches) return s.contextualCall(i, depth, .{});
         ctx.branches_left -= hit.branches;
-        return .{ .float = try s.add(.{ .width = hit.width, .kind = .{ .constant = hit.bits } }) };
+        return switch (hit.value) {
+            .word => |v| .{ .float = try s.add(.{ .width = v.width, .kind = .{ .constant = v.bits } }) },
+            .extended => |v| .{ .extended_float = v },
+        };
     }
     if (s.closed_calls.count() >= 32) return s.contextualCall(i, depth, .{});
 
@@ -18386,11 +18461,18 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const result = try s.contextualCall(i, depth, .{});
     // The first evaluation retains its ordered dependencies and prevents
     // replay. A constant return alone doesn't rule out a store or a call.
-    if (result != .float or result.float < start or ctx.quota != quota or
-        s.evaluations.items.len == visits or s.blocks.items.len != blocks) return result;
+    if (ctx.quota != quota or s.evaluations.items.len == visits or s.blocks.items.len != blocks) return result;
     for (s.values.items[start..]) |v| if (v.kind != .constant) return result;
-    const value = s.values.items[result.float];
-    try s.closed_calls.put(s.arena, key, .{ .bits = value.kind.constant, .width = value.width, .branches = before - ctx.branches_left });
+    const value: ClosedCall.Value = switch (result) {
+        .float => |ref| blk: {
+            if (ref < start) return result;
+            const v = s.values.items[ref];
+            break :blk .{ .word = .{ .bits = v.kind.constant, .width = v.width } };
+        },
+        .extended_float => |v| .{ .extended = v },
+        else => return result,
+    };
+    try s.closed_calls.put(s.arena, key, .{ .value = value, .branches = before - ctx.branches_left });
     return result;
 }
 
