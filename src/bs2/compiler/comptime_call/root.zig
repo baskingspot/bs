@@ -106,7 +106,10 @@ pub fn scalarExpression(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Ins
     switch (tags[@backingInt(root)]) {
         .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
-        .extended => if (zir.instructions.items(.data)[@backingInt(root)].extended.opcode != .round_op) return null,
+        .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {
+            .round_op, .ret_addr => {},
+            else => return null,
+        },
         else => return null,
     }
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
@@ -119,7 +122,7 @@ pub fn scalarExpression(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Ins
         .int_type, .as_node, .bitcast, .float_cast, .float_from_int => {},
         .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
-            .float_op_result_ty, .round_op_ty, .round_op => {},
+            .float_op_result_ty, .round_op_ty, .round_op, .ret_addr => {},
             else => return error.UnsupportedBody,
         },
         inline .call, .field_call => |tag| {

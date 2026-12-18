@@ -81,6 +81,11 @@ const Frame = struct {
             for (f.values[start..block.end], start..) |v, i| {
                 switch (v.kind) {
                     .constant => continue,
+                    .return_address => {
+                        // CALL saved RIP just above the prologue's saved RBP.
+                        f.slots[i] = 8;
+                        continue;
+                    },
                     .parameter => |index| {
                         // Stack arguments already have stable homes above saved RBP and RIP.
                         const loc = incoming.next(floats_in.args.isSet(index));
@@ -828,7 +833,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             const offset_before = e.bytes.items.len;
             const slot = e.frame.slots[i];
             switch (v.kind) {
-                .parameter, .constant => continue,
+                .parameter, .constant, .return_address => continue,
                 .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) continue,
                 .loop_param => |loop| if (input.blocks[loop.entry].exit.enter.len > 1) continue,
                 .alloc => try e.memory(.{ .lea_rax_rbp = slot + 8 }),

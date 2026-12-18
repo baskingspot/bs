@@ -5,6 +5,36 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const x86 = @import("x86.zig");
 
+test "@returnAddress in an inline function sees the enclosing caller's next instruction" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\inline fn pc() usize { return @returnAddress(); }
+        \\export fn capture() usize {
+        \\    const folded = comptime @returnAddress();
+        \\    return pc() +% folded;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    try testing.expectError(error.UnsupportedExecution, f.execute(&.{}, &.{}, scratch, 10));
+    if (!tests.native) return;
+    const code = try x86.emit(arena.allocator(), f);
+    try testing.expectEqual(0, code.rel32.len);
+    const call = "\x50\xe8\x02\x00\x00\x00"; // push rax for alignment; call capture
+    const stub = call ++ "\x59\xc3"; // pop rcx; ret
+    const page = try std.posix.mmap(null, stub.len + code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page[0..stub.len], stub);
+    @memcpy(page[stub.len..], code.bytes);
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn () callconv(.c) usize = @ptrCast(page.ptr);
+    try testing.expectEqual(@intFromPtr(&page[call.len]), run());
+}
+
 test "Valgrind request follows the builtin binding and rejects an edited template" {
     const body =
         \\fn request(default: usize) usize {

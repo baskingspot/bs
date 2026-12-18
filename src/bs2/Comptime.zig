@@ -75,7 +75,7 @@ pub const RecordOutput = struct {
                 if (ty == .void_value) continue;
                 base += tagged.payloadOffset();
             }
-            if (ty == .record_pointer or ty == .callback) return error.UnsupportedBody;
+            if (ty == .record_pointer or ty == .context or ty == .callback) return error.UnsupportedBody;
             if (ty == .slice) {
                 if (ty.slice.writable or ty.slice.optional or ty.slice.elem != ir.Width.byte.integer()) return error.UnsupportedBody;
                 const len = try mem.load(address + base + 8, 8);

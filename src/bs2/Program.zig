@@ -293,9 +293,11 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
         } else "";
         return .{ .callback = .{ .signature = sig, .default_name = target } };
     }
-    if (f.type_body.len >= 3 and f.type_body[f.type_body.len - 2].toRef() == f.ty and f.default_body == null) {
+    if (f.type_body.len >= 2 and f.type_body[f.type_body.len - 2].toRef() == f.ty and f.default_body == null) {
         if (try pointer.decode(&p.zir, f.ty)) |ptr| {
             if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
+            if (ptr.elem == .anyopaque_type) return .{ .context = ptr.passing == .writable };
+            if (f.type_body.len < 3) return error.UnsupportedSignature;
             const elem = f.type_body[f.type_body.len - 3];
             if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
             const target: ?names.Path = if (p.tag(elem) == .extended and p.data(elem).extended.opcode == .this) null else blk: {
@@ -433,7 +435,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body };
         layout.* = switch (ty) {
             .record => |r| r.layout,
-            .record_pointer, .callback => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .context, .callback => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.elem.layout().array(a.len),
@@ -634,6 +636,7 @@ pub const Record = struct {
         record: *const Record,
         // Resolve in the declaring file only on use. Null denotes @This().
         record_pointer: struct { target: ?names.Path, writable: bool },
+        context: bool, // writable *anyopaque
         callback: struct { signature: *const Signature, default_name: []const u8 },
         scalar: Scalar,
         array: FixedArray,
@@ -671,7 +674,7 @@ pub const Record = struct {
             return switch (ty) {
                 .callback => .qword,
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer => .qword,
+                .record_pointer, .context => .qword,
                 .optional => |int| ir.Width.forBits(int.bits() * 2) orelse .qword,
                 .tag => |backing| storageWidth(backing.ty),
                 .tagged, .record, .array, .slice, .slice_string, .void_value => error.UnsupportedBody,
@@ -680,16 +683,22 @@ pub const Record = struct {
     };
     pub const Field = struct { name: []const u8, ty: FieldType, offset: u32, default_body: ?[]const Inst.Index };
 
-    pub fn hasSlice(r: *const Record, access: enum { any, writable, optional }) bool {
+    pub fn hasBorrow(r: *const Record, access: enum { any, writable, optional, slice, context, writable_context }) bool {
         for (r.fields) |field| switch (field.ty) {
-            .tagged => |t| if (access == .any and t.has_slice) return true,
-            .record => |child| if (child.hasSlice(access)) return true,
+            .tagged => |t| if ((access == .any or access == .slice) and t.has_slice) return true,
+            .record => |child| if (child.hasBorrow(access)) return true,
+            .context => |writable| if (switch (access) {
+                .any, .context => true,
+                .writable, .writable_context => writable,
+                .optional, .slice => false,
+            }) return true,
             .slice => |slice| if (switch (access) {
-                .any => true,
+                .any, .slice => true,
                 .writable => slice.writable,
                 .optional => slice.optional,
+                .context, .writable_context => false,
             }) return true,
-            .slice_string => if (access == .any) return true,
+            .slice_string => if (access == .any or access == .slice) return true,
             else => {},
         };
         return false;
@@ -2721,7 +2730,7 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
         else => return null,
     }
     if (@TypeOf(resolver) == @TypeOf(null)) return null;
-    return resolver.fileRecord(ref, .result);
+    return resolver.fileRecord(ref, .value);
 }
 
 fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anytype, context: ?Context) !?Result {
@@ -2995,7 +3004,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
             if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
-            break :blk try resolver.fileRecord(ref, .parameter) orelse return error.UnsupportedSignature;
+            break :blk try resolver.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature;
         } else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.privateScalar(ref)) |scalar| blk: {
@@ -3004,7 +3013,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         } else p.element(ref) catch |err| blk: {
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
             const i = ref.toIndex() orelse return err;
-            if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return err;
+            if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load and p.tag(i) != .import) return err;
             break :blk try resolver.resolve(index, ref, &passing);
         };
         if (decl.linkage == .@"export" and elem == .record) return error.UnsupportedSignature;

@@ -202,6 +202,28 @@ test "a later argument can change the slice borrowed through an earlier pointer"
     try testing.expectEqual(4, s.committed.?.reused);
 }
 
+test "recovered contexts follow the owner rather than the cast binding" {
+    const prefix =
+        \\const View = struct {
+        \\    path: ?[]u8 = null,
+        \\    fn set(v: *@This(), x: []u8) u8 { v.path = x[1..]; return 1; }
+        \\    fn get(v: *const @This(), _: u8) ?[]u8 { return v.path; }
+        \\};
+        \\export fn start() u8 { var buf = [_]u8{ 5, 8, 9 }; return read(&buf).?[0]; }
+        \\fn read(x: []u8) ?[]u8 {
+        \\    var v = View{};
+        \\    const ctx: *anyopaque = &v;
+        \\    const p: *const View = @ptrCast(@alignCast(ctx));
+        \\    const q: *View = @ptrCast(@alignCast(ctx));
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "_ = q; return p.get(v.set(", "return p.get(q.set(" }) |call| {
+        try tests.checkSource(&s, prefix ++ call ++ "x)); }", "start", 8);
+        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]u8{ 2, 3 }; _ = x; " ++ call ++ "&a)); }", "start"));
+    }
+}
+
 test "a nested pointer receiver observes a later setter through another alias" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -367,6 +367,7 @@ pub const Value = struct {
     kind: union(enum) {
         parameter: u8,
         constant: u64,
+        return_address,
         /// Block indices of the split and each arm's final jump, in branch order.
         merge: struct { branch: Ref, yes: Ref, no: Ref },
         /// Entry supplies the initial values. Back is the last repeat, so
@@ -712,7 +713,7 @@ pub const Function = struct {
                     if (a.size == 0) return error.InvalidSize;
                     if (a.alignment > 16 or @popCount(a.alignment) != 1) return error.InvalidAlignment;
                 },
-                .data => if (v.width != .qword) return error.WidthMismatch,
+                .data, .return_address => if (v.width != .qword) return error.WidthMismatch,
                 inline .load, .store => |access, tag| {
                     if (try f.widthOf(chain, index, i, access.ptr) != .qword) return error.WidthMismatch;
                     if (access.offset > std.math.maxInt(i32)) return error.OutOfRange;
@@ -1006,7 +1007,7 @@ pub const Function = struct {
                     },
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
-                    .syscall, .client_request => return error.UnsupportedExecution,
+                    .syscall, .client_request, .return_address => return error.UnsupportedExecution,
                     .call => {
                         try budget.chargeBranch();
                         frame.block = index;

@@ -8,6 +8,118 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "copied handles dispatch through borrowed contexts across layout edits" {
+    const body =
+        \\const State = struct { n: usize };
+        \\const Ops = struct { bump: *const fn (*anyopaque) void, read: *const fn (*const anyopaque) u8 };
+        \\fn bump(ctx: *anyopaque) void {
+        \\    const state: *State = @ptrCast(@alignCast(ctx));
+        \\    state.n += 7;
+        \\}
+        \\fn read(ctx: *const anyopaque) u8 {
+        \\    const state: *const State = @ptrCast(@alignCast(ctx));
+        \\    return @intCast(state.n);
+        \\}
+        \\fn make(state: *State, other: *const State) Handle {
+        \\    return .{ .ptr = state, .other = other, .ops = &.{ .bump = bump, .read = read } };
+        \\}
+        \\fn apply(h: Handle) u8 {
+        \\    h.ops.bump(h.ptr);
+        \\    const ctx = h.other;
+        \\    return h.ops.read(ctx) + h.ops.read(h.ptr);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = State{ .n = 3 };
+        \\    const b = State{ .n = 21 };
+        \\    var h = make(&a, &b);
+        \\    const copy = h;
+        \\    h.other = &a;
+        \\    return apply(copy) + @as(u8, @intCast(a.n));
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        "const Handle = struct { ptr: *anyopaque, other: *const anyopaque, ops: *const Ops };",
+        "const Handle = struct { ops: *const Ops, ptr: *anyopaque, other: *const anyopaque };",
+    }) |layout| try tests.checkSource(&s, layout ++ body, "start", 41);
+}
+
+test "context records cannot return local addresses or discard const" {
+    const prefix =
+        \\const R = struct { n: usize };
+        \\const H = struct { ptr: *anyopaque };
+        \\const View = struct { ptr: *const anyopaque };
+        \\fn make(r: *R) H { return .{ .ptr = r }; }
+        \\fn wrap(ctx: *const anyopaque) View { return .{ .ptr = ctx }; }
+        \\export fn start() u8 { const h = get(); const r: *const R = @ptrCast(@alignCast(h.ptr)); return @intCast(r.n); }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        "fn get() View { const r = R{ .n = 9 }; return .{ .ptr = &r }; }",
+        "fn get() H { var r = R{ .n = 9 }; return make(&r); }",
+        "fn get() H { var r = R{ .n = 9 }; var h: H = undefined; h.ptr = &r; return h; }",
+        "fn get() View { var r = R{ .n = 9 }; const h = make(&r); return wrap(h.ptr); }",
+        "fn get() View { var r = R{ .n = 9 }; const h = H{ .ptr = &r }; return .{ .ptr = h.ptr }; }",
+    }) |body| try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "fn get() H { const r = R{ .n = 9 }; return .{ .ptr = &r }; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "fn get() H { const r = R{ .n = 9 }; const v = wrap(&r); return .{ .ptr = v.ptr }; }", "start"));
+}
+
+test "a handle to one local owner can save a local slice only in that frame" {
+    const prefix =
+        \\const R = struct { buf: ?[]u8 };
+        \\const H = struct { ptr: *anyopaque };
+        \\fn make(r: *R) H { return .{ .ptr = r }; }
+        \\fn save(h: H, buf: []u8) void {
+        \\    const r: *R = @ptrCast(@alignCast(h.ptr));
+        \\    r.buf = buf;
+        \\}
+        \\fn read(foreign: *R) ?[]u8 {
+        \\    var buf = [_]u8{42};
+        \\    var r = R{ .buf = null };
+    ;
+    const suffix =
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{0};
+        \\    var other = R{ .buf = &bytes };
+        \\    return read(&other).?[0];
+        \\}
+    ;
+    const local = prefix ++ "const h = make(&r); const copy = h; save(copy, &buf); ";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, local ++ "const dst = foreign.buf orelse return null; dst[0] = r.buf.?[0]; return foreign.buf;" ++ suffix, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "_ = foreign; return r.buf;" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var h = make(&r); h.ptr = foreign; const copy = h; save(copy, &buf); return foreign.buf;" ++ suffix, "start"));
+}
+
+test "a copied handle cannot retain a shorter lived slice through its context" {
+    const source =
+        \\const R = struct { buf: ?[]u8 };
+        \\const H = struct { ptr: *anyopaque };
+        \\fn save(h: H, buf: []u8) void {
+        \\    const r: *R = @ptrCast(@alignCast(h.ptr));
+        \\    r.buf = buf;
+        \\}
+        \\fn forward(h: H) void {
+        \\    var buf = [_]u8{42};
+        \\    save(h, &buf);
+        \\}
+        \\export fn start() u8 {
+        \\    var r = R{ .buf = null };
+        \\    const h = H{ .ptr = &r };
+        \\    forward(h);
+        \\    return 0;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(source, "start"));
+}
+
 test "opaque contexts borrow the caller's record across direct and indirect calls" {
     const source =
         \\const R = struct { n: usize };
@@ -25,9 +137,10 @@ test "opaque contexts borrow the caller's record across direct and indirect call
         \\}
         \\export fn start() u8 {
         \\    var r = R{ .n = 3 };
-        \\    bump(&r);
+        \\    const ctx: *anyopaque = &r;
+        \\    bump(ctx);
         \\    const a = read(&r);
-        \\    const b = apply(&r, bump, read);
+        \\    const b = apply(ctx, bump, read);
         \\    return a + b + @as(u8, @intCast(r.n));
         \\}
     ;
@@ -85,6 +198,17 @@ test "opaque context casts check alignment even before a field load" {
 test "opaque contexts preserve access and the lifetime of slice fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const R = struct { n: usize };
+        \\fn write(ctx: *anyopaque) void { _ = ctx; }
+        \\export fn start() u8 {
+        \\    var r = R{ .n = 4 };
+        \\    const ctx: *anyopaque = &r;
+        \\    const view: *const anyopaque = ctx;
+        \\    write(view);
+        \\    return 0;
+        \\}
+    , "start"));
     const head = "const R = struct { n: usize }; export fn start() u8 { const r = R{ .n = 4 }; f(&r); return 0; }";
     inline for (.{
         "fn f(ctx: *anyopaque) void { _ = ctx; }",
@@ -115,7 +239,8 @@ test "opaque contexts preserve access and the lifetime of slice fields" {
         \\fn escape() []u8 {
         \\    var buf = [_]u8{42};
         \\    const r = R{ .buf = &buf };
-        \\    return view(&r);
+        \\    const ctx: *const anyopaque = &r;
+        \\    return view(ctx);
         \\}
         \\export fn start() u8 { return escape()[0]; }
     , "start"));
@@ -361,6 +486,28 @@ test "file records cannot contain a by-value cycle" {
         .{ .path = "Reader.zig", .bytes = "const Reader = @This(); out: @import(\"Writer.zig\"), pub fn size() usize { return @sizeOf(Reader); }" },
         .{ .path = "Writer.zig", .bytes = "in: @import(\"Reader.zig\")," },
     }, "start"));
+}
+
+test "by-value file records forward inline calls through the imported table" {
+    const handle =
+        \\const Handle = @This();
+        \\const Ops = struct { apply: *const fn (u8, u8) u8 };
+        \\ops: *const Ops,
+        \\base: u8,
+        \\pub inline fn run(h: Handle, x: u8) u8 { return h.ops.apply(h.base, x); }
+    ;
+    const root =
+        \\const Handle = @import("Handle.zig");
+        \\fn sub(x: u8, y: u8) u8 { return x - y; }
+        \\fn forward(h: Handle) u8 { return h.run(5); }
+        \\export fn start() u8 { return forward(.{ .ops = &.{ .apply = sub }, .base = 23 }); }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "Handle.zig", .bytes = handle },
+    }, "start", 18);
 }
 
 test "constant record pointers relocate projected callbacks on fresh and replay" {
