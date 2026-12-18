@@ -414,11 +414,10 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
             // Program validates the entire dimension expression with generic.fixedArray.
             if (zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .array_type)
                 return .{ .error_set = set, .payload = ref, .array_body = body, .optional = false };
-            if (body.len != 2) return error.UnsupportedSignature;
-            const elem = body[0];
-            const inst = zir.instructions.get(@backingInt(elem));
-            if (inst.tag != .decl_val and (inst.tag != .extended or inst.data.extended.opcode != .closure_get)) return error.UnsupportedSignature;
-            if (zir.extraData(Inst.PtrType, ty.data.ptr_type.payload_index).data.elem_type != elem.toRef()) return error.UnsupportedSignature;
+            const child = zir.instructions.get(@backingInt(body[0]));
+            if (body.len == 2 and child.tag == .extended and child.data.extended.opcode == .closure_get) {
+                if (zir.extraData(Inst.PtrType, ty.data.ptr_type.payload_index).data.elem_type != body[0].toRef()) return error.UnsupportedSignature;
+            } else try optionalChild(zir, body, ref);
         },
         .field_ptr_load => _ = try names.setPrefix(&zir, body, ref),
         .optional_type => {
@@ -669,6 +668,25 @@ test "explicit sets retain their identity; plain returns are distinct" {
     const e = (try returnType(f.zir, f.function(4))).?;
     try testing.expectEqual(.decl_val, tags[@backingInt(e.error_set.toIndex().?)]);
     try testing.expectEqual(.ptr_type, tags[@backingInt(e.payload.toIndex().?)]);
+}
+
+test "fallible pointers consume the qualified element and reject computed prefixes" {
+    var f = try Fixture.init(
+        \\const Api = @import("api.zig");
+        \\fn open() Api.Error!*Api.Handle { return error.Bad; }
+        \\fn lookup() !*const Api.Nested.Handle { return error.Bad; }
+        \\fn computed() !*const @TypeOf(Api.value) { return error.Bad; }
+    );
+    defer f.deinit();
+    const tags = f.zir.instructions.items(.tag);
+    for (0..2) |i| {
+        const ty = (try returnType(f.zir, f.function(i))).?;
+        const ptr = f.zir.instructions.get(@backingInt(ty.payload.toIndex().?));
+        try testing.expectEqual(.ptr_type, ptr.tag);
+        const elem = f.zir.extraData(Inst.PtrType, ptr.data.ptr_type.payload_index).data.elem_type;
+        try testing.expectEqual(.field_ptr_load, tags[@backingInt(elem.toIndex().?)]);
+    }
+    try testing.expectError(error.UnsupportedSignature, returnType(f.zir, f.function(2)));
 }
 
 test "optional returns consume the whole child type before the wrapper" {

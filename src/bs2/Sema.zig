@@ -8749,6 +8749,24 @@ const NamedParams = struct {
         return .{ .incomplete = identity };
     }
 
+    pub fn pointerIdentity(params: *NamedParams, ref: Inst.Ref) !Program.Element {
+        const s = params.sema;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const target = try names.read(&params.file.program.zir, ref, null, &fields);
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const scope = if (params.enclosing) |e| e.container() else null;
+        const def = try s.files.memberType(s.arena, params.file, scope, target, &reached, &origin);
+        const p = &def.file.program;
+        const owner = namespace.containerIndex(&p.zir, def.ref) orelse return error.UnsupportedSignature;
+        switch (p.data(owner).extended.opcode) {
+            .struct_decl, .opaque_decl => {},
+            else => return error.UnsupportedSignature,
+        }
+        try s.visit(reached.items);
+        return params.incompleteType(.{ .file = s.files.by_path.getIndex(def.file.path).?, .container = owner, .name = def.prefix });
+    }
+
     pub fn fileRecord(params: *NamedParams, ref: Inst.Ref, comptime role: enum { value, pointer, callback, field }) !?(if (role == .value) *const Program.Record else Program.Element) {
         const s = params.sema;
         // selfType already handled complete receivers. Direct @This() has
@@ -8781,7 +8799,7 @@ const NamedParams = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
         const ns = s.files.bind(.alias, s.arena, params.file, target, &reached, &origin) catch |err| switch (err) {
-            error.ExpectedNamespace => return null,
+            error.ExpectedNamespace => return if (role == .pointer or role == .callback) try params.pointerIdentity(ref) else null,
             else => return err,
         } orelse return null;
         const p = &s.files.by_path.values()[ns.file].program;

@@ -5572,7 +5572,7 @@ fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anyty
 
 // An optional pointer needs the child's identity, not its layout. In
 // particular a struct can point back to itself before its layout exists.
-fn optionalChild(p: *const Program, ref: Inst.Ref) !Element {
+fn optionalChild(p: *const Program, ref: Inst.Ref, resolver: anytype) !Element {
     if (floatWidth(ref)) |width| return .{ .scalar = .{ .float = width } };
     if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
     const i = ref.toIndex() orelse return p.pointerElement(ref);
@@ -5580,7 +5580,11 @@ fn optionalChild(p: *const Program, ref: Inst.Ref) !Element {
         try p.result(try p.fieldBody(p.decls.get(try p.declName(ref)) orelse return error.UnsupportedSignature))
     else
         ref;
-    const owner = namespace.containerIndex(&p.zir, ty) orelse return error.UnsupportedSignature;
+    const owner = namespace.containerIndex(&p.zir, ty) orelse {
+        if (!p.namedSignatureType(i)) return error.UnsupportedSignature;
+        if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
+        return resolver.pointerIdentity(ref);
+    };
     switch (p.data(owner).extended.opcode) {
         .struct_decl, .opaque_decl => {},
         else => return error.UnsupportedSignature,
@@ -5589,10 +5593,10 @@ fn optionalChild(p: *const Program, ref: Inst.Ref) !Element {
 }
 
 pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
-    return p.decodeOptionalPointer(ref, false);
+    return p.decodeOptionalPointer(ref, null, false);
 }
 
-fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, parameter: bool) !?Result {
+fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, parameter: bool) !?Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
     var child = p.data(i).un_node.operand;
@@ -5618,7 +5622,7 @@ fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, parameter: bool) !?Re
     const elem: Element = if (ptr.passing.isMany() or ptr.passing.allowZero() or alignment != null)
         .{ .scalar = .{ .integer = try intType(ptr.elem) } }
     else
-        try p.optionalChild(try p.typeOperand(ptr.elem));
+        try p.optionalChild(try p.typeOperand(ptr.elem), resolver);
     return .{ .optional_single = .{ .child = elem, .passing = ptr.passing, .alignment = alignment, .nested = nested } };
 }
 
@@ -5648,7 +5652,7 @@ fn optionalError(p: *const Program, i: Inst.Index, resolver: anytype) !?Result {
 
 fn optionalResult(p: *const Program, i: Inst.Index, resolver: anytype, context: ?Context) !Result {
     if (try p.optionalError(i, resolver)) |ty| return ty;
-    if (try p.optionalPointer(i.toRef())) |ty| return ty;
+    if (try p.decodeOptionalPointer(i.toRef(), resolver, false)) |ty| return ty;
     const child = p.data(i).un_node.operand;
     if (try p.namedResult(child, true, resolver, context)) |ty| return ty;
     return .{ .scalar = .{ .optional = (try p.optionalPayload(i.toRef())).? } };
@@ -5834,15 +5838,15 @@ fn errorSingle(p: *const Program, ptr: pointer.Type, set: ?ErrorSet, resolver: a
                 const container = owner orelse return error.UnsupportedSignature;
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
                 if (resolver.file != resolver.sema.file or !resolver.sema.capturedSelf(container, slot)) return error.UnsupportedSignature;
-                break :child try p.optionalChild(container.toRef());
+                break :child try p.optionalChild(container.toRef(), resolver);
             }
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(elem) == .decl_val) if (resolver.enclosing) |e| {
                 if (try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ptr.elem))) |idx| {
                     const container = namespace.container(&p.zir, p.zir.getDeclaration(idx)) orelse return error.UnsupportedSignature;
-                    break :child try p.optionalChild(container.toRef());
+                    break :child try p.optionalChild(container.toRef(), resolver);
                 }
             };
-            break :child try p.optionalChild(ptr.elem);
+            break :child try p.optionalChild(ptr.elem, resolver);
         };
         break :child .{ .scalar = try singleChild(ptr.elem, ptr.passing) };
     };
@@ -5882,7 +5886,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         return .fromSlice(try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null));
     }
-    if (try p.optionalPointer(ref)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
+    if (try p.decodeOptionalPointer(ref, resolver, false)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const set = try p.errorSet(bin.lhs, resolver);
@@ -5965,7 +5969,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             _ = try sig.place(&layout, i);
             continue;
         };
-        if (try p.optionalPointer(ref)) |opt| {
+        if (try p.decodeOptionalPointer(ref, resolver, true)) |opt| {
             if (opt != .optional_single or opt.optional_single.tagged()) return error.UnsupportedSignature;
             sig.optional_pointers.set(i);
             sig.passing[i] = opt.optional_single.passing;
@@ -6138,7 +6142,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 nested = .{ .record = record };
             }
         };
-        if (decl.linkage == .normal) if (try p.decodeOptionalPointer(ref, true)) |opt| {
+        if (decl.linkage == .normal) if (try p.decodeOptionalPointer(ref, resolver, true)) |opt| {
             sig.optional_pointers.set(index);
             switch (opt) {
                 .optional_single => |single| {

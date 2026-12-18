@@ -1729,6 +1729,37 @@ test "callback enum arguments rebind the prototype, target and value independent
     }
 }
 
+test "qualified opaque callback results retain identity after a failed edit" {
+    const source =
+        \\const Api = @import("api.zig");
+        \\const Ops = struct { open: *const fn () error{Busy}!*Api.Handle };
+        \\fn open() error{Busy}!*Api.Target { return @ptrFromInt(0x102a); }
+        \\export fn start() u8 {
+        \\    const ops = Ops{ .open = open };
+        \\    const handle = ops.open() catch return 1;
+        \\    return @truncate(@intFromPtr(handle));
+        \\}
+    ;
+    const handle = "pub const Handle = opaque {}; ";
+    const good = handle ++ "pub const Target = Handle;";
+    const bad = handle ++ "pub const Target = opaque {};";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "api.zig", .bytes = good },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&files, "start", 42, image);
+    files[1].bytes = bad;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = good;
+    const replay = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(replay);
+    try testing.expectEqualSlices(u8, image, replay);
+}
+
 test "immutable dispatch table replays fallible methods with nested slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
