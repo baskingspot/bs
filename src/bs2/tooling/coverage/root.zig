@@ -44,8 +44,14 @@ fn classify(term: std.process.Child.Term, bytes: []const u8) Outcome {
     };
 }
 
+// A concurrent fork can inherit a writable app descriptor and make exec
+// fail with ETXTBSY. Keep native execution serial while roots compile.
+var execution: Io.Mutex = .init;
+
 fn execute(io: Io, image: []const u8) !Outcome {
     if (!native) return error.RequiresX86_64Linux;
+    try execution.lock(io);
+    defer execution.unlock(io);
     const linux = std.os.linux;
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
@@ -91,7 +97,7 @@ fn execute(io: Io, image: []const u8) !Outcome {
 
 const Outcomes = std.EnumArray(Outcome, usize);
 
-// One sweep owns these immutable copies. Reread every dependency: only exact
+// One range owns these immutable copies. Reread every dependency: only exact
 // bytes can share syntax. Paths, imports and diagnostics stay session-local.
 const DependencySyntax = struct {
     entries: [32]Session.Syntax = undefined,
@@ -374,6 +380,37 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
+fn measureRange(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, jsonl: bool, out: *Io.Writer) anyerror!void {
+    const gpa = std.heap.smp_allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var report: Report = .{ .mode = mode, .jsonl = if (jsonl) out else null };
+    defer report.dependencies.deinit(gpa);
+    for (paths) |path| try report.measure(arena.allocator(), gpa, io, dir, path);
+    if (!jsonl) try report.write(out);
+}
+
+// Only JSONL concatenates without merging counters and blocker examples.
+// Stream the first range and buffer the rest in path order. Cap the number
+// of independent syntax caches and keep neighboring roots together for reuse.
+fn sweep(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, jsonl: bool, out: *Io.Writer) !void {
+    var storage: [3]struct { rows: Io.Writer.Allocating, task: Io.Future(anyerror!void) } = undefined;
+    const count = if (jsonl) @min(paths.len, std.Thread.getCpuCount() catch 1, storage.len + 1) else 1;
+    const workers = storage[0 .. count - 1];
+    for (workers, 1..) |*worker, i| {
+        worker.rows = .init(std.heap.smp_allocator);
+        const range = paths[i * paths.len / count .. (i + 1) * paths.len / count];
+        worker.task = io.async(measureRange, .{ io, dir, range, mode, jsonl, &worker.rows.writer });
+    }
+    defer for (workers) |*worker| worker.rows.deinit();
+    errdefer for (workers) |*worker| worker.task.cancel(io) catch continue;
+    try measureRange(io, dir, paths[0 .. paths.len / count], mode, jsonl, out);
+    for (workers) |*worker| {
+        try worker.task.await(io);
+        try out.writeAll(worker.rows.written());
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -400,10 +437,7 @@ pub fn main(init: std.process.Init) !void {
     std.mem.sort([]const u8, paths.items, {}, lessThan);
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
-    var report: Report = .{ .mode = mode, .jsonl = if (jsonl) &stdout.interface else null };
-    defer report.dependencies.deinit(std.heap.smp_allocator);
-    for (paths.items) |path| try report.measure(arena, std.heap.smp_allocator, init.io, dir, path);
-    if (!jsonl) try report.write(&stdout.interface);
+    try sweep(init.io, dir, paths.items, mode, jsonl, &stdout.interface);
     try stdout.interface.flush();
 }
 
@@ -580,6 +614,9 @@ test "execute isolates linked siblings across traps and retries blocked files" {
         try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, case.path);
     }
     var out = Io.Writer.Allocating.init(arena.allocator());
+    try sweep(testing.io, tmp.dir, &.{ "single.zig", "sub/single.zig", "mixed.zig" }, .execute, true, &out.writer);
+    try testing.expectEqualStrings(rows.written(), out.written());
+    out.clearRetainingCapacity();
     try report.write(&out.writer);
     try testing.expect(std.mem.find(u8, out.written(), "Executed from whole-file singletons: 1; from exact retries: 5\n") != null);
     try testing.expect(std.mem.find(u8, out.written(), "3/7 passed, 1 failed, 1 skipped, 1 trapped, 0 timed out, 0 invalid results\nNot run: 1 blocked, 0 not isolated\n") != null);
