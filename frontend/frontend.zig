@@ -58,6 +58,33 @@ fn countExtended(zir: Zir, opcode: Zir.Inst.Extended) usize {
     return n;
 }
 
+test "omitting source hashes preserves instruction indices and leaves normal lowering hashed" {
+    const std = @import("std");
+    const gpa = std.testing.allocator;
+    const source = "const S = struct { x: u8, fn f(n: u8) u8 { return n + 3; } };";
+    for ([_]Language{ .zig_0_16, .zig_0_17 }) |language| {
+        var tree = try Ast.parse(gpa, source, .{ .language = language });
+        defer tree.deinit(gpa);
+        var plain = try AstGen.generateWithoutSourceHashes(gpa, tree);
+        defer plain.deinit(gpa);
+        var hashed = try AstGen.generate(gpa, tree);
+        defer hashed.deinit(gpa);
+        try std.testing.expect(!plain.hasCompileErrors() and !hashed.hasCompileErrors());
+        try std.testing.expectEqualSlices(Zir.Inst.Tag, hashed.instructions.items(.tag), plain.instructions.items(.tag));
+        try std.testing.expectEqual(hashed.extra.len, plain.extra.len);
+        var count: usize = 0;
+        for (0..hashed.instructions.len) |i| {
+            const index: Zir.Inst.Index = @fromBackingInt(@intCast(i));
+            const hash = hashed.getAssociatedSrcHash(index) orelse continue;
+            try std.testing.expect(@as(u128, @bitCast(hash)) != 0);
+            try std.testing.expectEqual(@as(u128, 0), @as(u128, @bitCast(plain.getAssociatedSrcHash(index).?)));
+            count += 1;
+        }
+        // Two sets of fields, two declarations and a function prototype.
+        try std.testing.expectEqual(5, count);
+    }
+}
+
 test "Zig 0.16 syntax lowers to 0.16's instructions, and 0.17 rejects it" {
     const std = @import("std");
     const gpa = std.testing.allocator;

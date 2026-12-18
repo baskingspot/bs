@@ -50,8 +50,7 @@ pub const Method = struct {
 };
 
 /// Given an entry in Namespace.decls, return the function definition, if
-/// any. Keep the declaration index for its full source hash: the function
-/// instruction's hash covers only the prototype.
+/// any. Anchor comparisons at the full definition, including the body.
 pub fn method(zir: *const Zir, i: Inst.Index) ?Method {
     var decl = zir.getDeclaration(i);
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;

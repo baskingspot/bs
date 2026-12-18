@@ -59,7 +59,8 @@ pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:
     var tree = try Ast.parse(gpa, source, .{ .language = .newest });
     errdefer tree.deinit(gpa);
     // AstGen also renders parser errors, including invalid bytes inside tokens.
-    var zir = try frontend.AstGen.generate(gpa, tree);
+    // Files and Session compare source bytes and replay dependencies directly.
+    var zir = try frontend.AstGen.generateWithoutSourceHashes(gpa, tree);
     errdefer zir.deinit(gpa);
     var p = try borrow(gpa, arena, file_path, &.{ .tree = tree, .zir = zir }, failure);
     p.borrowed = false;

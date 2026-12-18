@@ -80,7 +80,23 @@ ref_table: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty,
 /// Any information which should trigger invalidation of incremental compilation
 /// data should be used to update this hasher. The result is the final source
 /// hash of the enclosing declaration/etc.
-src_hasher: std.zig.SrcHasher,
+src_hasher: SourceHasher,
+
+const SourceHasher = struct {
+    state: ?std.zig.SrcHasher,
+
+    fn reset(self: *SourceHasher) void {
+        if (self.state != null) self.state = .init(.{});
+    }
+
+    fn update(self: *SourceHasher, bytes: []const u8) void {
+        if (self.state) |*h| h.update(bytes);
+    }
+
+    fn final(self: *SourceHasher, out: *std.zig.SrcHash) void {
+        if (self.state) |*h| h.final(out) else out.* = @splat(0);
+    }
+};
 
 const InnerError = error{ OutOfMemory, AnalysisFail };
 
@@ -152,6 +168,16 @@ fn appendRefsAssumeCapacity(astgen: *AstGen, refs: []const Zir.Inst.Ref) void {
 }
 
 pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
+    return generateInner(gpa, tree, true);
+}
+
+/// For consumers that compare source bytes directly. All declaration,
+/// prototype and field hashes are zero; never persist this ZIR in bs's cache.
+pub fn generateWithoutSourceHashes(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
+    return generateInner(gpa, tree, false);
+}
+
+fn generateInner(gpa: Allocator, tree: Ast, hashes: bool) Allocator.Error!Zir {
     assert(tree.mode == .zig);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -165,7 +191,7 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
         .arena = arena.allocator(),
         .tree = &tree,
         .nodes_need_rl = &nodes_need_rl,
-        .src_hasher = undefined, // `structDeclInner` for the root struct will set this
+        .src_hasher = .{ .state = if (hashes) std.zig.SrcHasher.init(.{}) else null },
     };
     defer astgen.deinit(gpa);
 
@@ -4145,7 +4171,7 @@ fn fnDecl(
 
     const old_hasher = astgen.src_hasher;
     defer astgen.src_hasher = old_hasher;
-    astgen.src_hasher = std.zig.SrcHasher.init(.{});
+    astgen.src_hasher.reset();
     // We don't add the full source yet, because we also need the prototype hash!
     // The source slice is added towards the *end* of this function.
     astgen.src_hasher.update(std.mem.asBytes(&astgen.source_column));
@@ -4569,7 +4595,7 @@ fn globalVarDecl(
 
     const old_hasher = astgen.src_hasher;
     defer astgen.src_hasher = old_hasher;
-    astgen.src_hasher = std.zig.SrcHasher.init(.{});
+    astgen.src_hasher.reset();
     astgen.src_hasher.update(tree.getNodeSource(node));
     astgen.src_hasher.update(std.mem.asBytes(&astgen.source_column));
 
@@ -4716,7 +4742,7 @@ fn comptimeDecl(
 
     const old_hasher = astgen.src_hasher;
     defer astgen.src_hasher = old_hasher;
-    astgen.src_hasher = std.zig.SrcHasher.init(.{});
+    astgen.src_hasher.reset();
     astgen.src_hasher.update(tree.getNodeSource(node));
     astgen.src_hasher.update(std.mem.asBytes(&astgen.source_column));
 
@@ -4779,7 +4805,7 @@ fn testDecl(
 
     const old_hasher = astgen.src_hasher;
     defer astgen.src_hasher = old_hasher;
-    astgen.src_hasher = std.zig.SrcHasher.init(.{});
+    astgen.src_hasher.reset();
     astgen.src_hasher.update(tree.getNodeSource(node));
     astgen.src_hasher.update(std.mem.asBytes(&astgen.source_column));
 
@@ -5078,7 +5104,7 @@ fn structDeclInner(
 
     const old_hasher = astgen.src_hasher;
     defer astgen.src_hasher = old_hasher;
-    astgen.src_hasher = .init(.{});
+    astgen.src_hasher.reset();
 
     // Before any field bodies comes the backing int type, if specified.
     const backing_int_type_body_len: ?u32 = if (maybe_backing_int_node.unwrap()) |backing_int_node| len: {
@@ -5375,7 +5401,7 @@ fn unionDeclInner(
 
     const old_hasher = astgen.src_hasher;
     defer astgen.src_hasher = old_hasher;
-    astgen.src_hasher = .init(.{});
+    astgen.src_hasher.reset();
 
     // Before any field bodies comes the tag/backing type, if specified.
     const arg_type_body_len: ?u32 = if (opt_arg_node.unwrap()) |arg_node| len: {
@@ -5597,7 +5623,7 @@ fn containerDecl(
 
             const old_hasher = astgen.src_hasher;
             defer astgen.src_hasher = old_hasher;
-            astgen.src_hasher = .init(.{});
+            astgen.src_hasher.reset();
 
             // Before any field bodies comes the tag type, if specified.
             const tag_type_body_len: ?u32 = if (container_decl.ast.arg.unwrap()) |tag_type_node| len: {

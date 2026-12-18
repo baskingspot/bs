@@ -130,7 +130,7 @@ const DependencySyntax = struct {
         var tree = try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
         errdefer tree.deinit(gpa);
         const entry = &cache.entries[cache.len];
-        entry.* = .{ .tree = tree, .zir = try frontend.AstGen.generate(gpa, tree) };
+        entry.* = .{ .tree = tree, .zir = try frontend.AstGen.generateWithoutSourceHashes(gpa, tree) };
         cache.remaining -= source.len;
         cache.len += 1;
         return entry;
@@ -321,7 +321,7 @@ const Report = struct {
         const n = count orelse 0;
         r.tests += n;
 
-        var zir = if (cached) |p| p.zir else try frontend.AstGen.generate(gpa, tree);
+        var zir = if (cached) |p| p.zir else try frontend.AstGen.generateWithoutSourceHashes(gpa, tree);
         defer if (cached == null) zir.deinit(gpa);
         var failure_path: [Dir.max_path_bytes]u8 = undefined;
         var session = Session.init(gpa);
