@@ -5,6 +5,104 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "lazy defaults keep literal fields known across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    const R = struct { a: u8 = base, b: u8 };
+        \\    const r = R{ .b = 5 };
+        \\    if (r.a + r.b != expected) @compileError("lost constant");
+        \\    var changed = r;
+        \\    changed.b = 7;
+        \\    return changed.a + changed.b;
+        \\}
+    ;
+    try tests.checkSource(&s, "const base = 11; const expected = 16;" ++ body, "start", 18);
+    try testing.expectError(error.ComptimeError, s.begin("const base = 29; const expected = 16;" ++ body, "start"));
+    try tests.checkSource(&s, "const base = 29; const expected = 34;" ++ body, "start", 36);
+}
+
+test "lazy defaults project a sibling constant without demanding other field bodies" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() usize {
+        \\    const Case = struct {
+        \\        const This = @This();
+        \\        const S = struct { a: usize = base, b: fn () void = This.unused };
+        \\        const item: S = .{};
+        \\        fn unused() void { @compileError("unused"); }
+        \\        fn get() usize { return item.a; }
+        \\    };
+        \\    return Case.get();
+        \\}
+    ;
+    try tests.checkSource(&s, "const base = 13;" ++ body, "start", 13);
+    try tests.checkSource(&s, "const base = 31;" ++ body, "start", 31);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, "const base = 31; const extra = 0;" ++ body, "start", 31);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "lazy defaults inspect a field call type without evaluating the receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u32 {
+        \\    const S = struct {
+        \\        x: u32 = blk: { _ = @TypeOf(make().callback()); break :blk base; },
+        \\        callback: *const fn () void = undefined,
+        \\        fn make() @This() { return .{}; }
+        \\    };
+        \\    var s: S = .{};
+        \\    _ = &s;
+        \\    return s.x;
+        \\}
+    ;
+    try tests.checkSource(&s, "const base = 91;" ++ body, "start", 91);
+    try tests.checkSource(&s, "const base = 58;" ++ body, "start", 58);
+}
+
+test "lazy defaults call the captured record constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u16 {
+        \\    const Y = struct {
+        \\        a: u16, b: bool,
+        \\        fn init() @This() { return .{ .a = base, .b = true }; }
+        \\    };
+        \\    const X = struct { y: Y = Y.init() };
+        \\    const x = X{};
+        \\    if (!x.y.b) return 0;
+        \\    return x.y.a;
+        \\}
+    ;
+    try tests.checkSource(&s, "const base = 317;" ++ body, "start", 317);
+    try tests.checkSource(&s, "const base = 531;" ++ body, "start", 531);
+}
+
+test "lazy defaults retain packed field identity and independent constructor values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    const Z = packed struct { n: u32 };
+        \\    const Y = struct {
+        \\        a: Z, b: Z,
+        \\        fn init() @This() { return .{
+        \\            .a = @as(Z, @bitCast(@as(u32, 741))),
+        \\            .b = @as(Z, @bitCast(@as(u32, 39))),
+        \\        }; }
+        \\    };
+        \\    const X = struct { y: Y = Y.init() };
+        \\    const x = X{};
+        \\    return x.y.a.n - x.y.b.n;
+        \\}
+    , "start", 702);
+}
+
 test "record declaration literals replay their own members and static results" {
     const prefix =
         \\export fn start() u8 {

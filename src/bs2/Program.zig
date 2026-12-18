@@ -442,6 +442,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     if (callback) |sig| {
         const target = if (f.default_body) |body| blk: {
             const ref = try p.result(body);
+            if (!f.fixed and body.len == 1 and ref == .undef) break :blk "";
             if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return error.UnsupportedSignature;
             if (ref != body[body.len - 2].toRef()) return error.UnsupportedSignature;
             break :blk try p.declName(ref);
@@ -529,6 +530,20 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                 };
             }
             if (try p.capturedRecord(container, f.ty, parent)) |record| return .{ .record = record };
+            if (!f.fixed and f.default_body == null) {
+                const capture = p.zir.getStructDecl(container).captures[p.data(inst).extended.small].unwrap();
+                if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .struct_decl) {
+                    const child = p.zir.getStructDecl(capture.instruction);
+                    if (child.layout == .@"packed" and child.field_names.len == 1 and child.backing_int_type_body == null) {
+                        var it = child.iterateFields();
+                        const body = it.next().?.type_body;
+                        if (body.len != 1) return error.UnsupportedSignature;
+                        const int = try intType(try p.result(body));
+                        if (int.bits() > 64 or int.bits() != @backingInt(storageWidth(int))) return error.UnsupportedSignature;
+                        return .{ .packed_record = .{ .inst = capture.instruction, .int = int } };
+                    }
+                }
+            }
             if (@TypeOf(resolver) != @TypeOf(null) and f.default_body == null)
                 return resolver.capturedField(container, f.ty);
             return error.UnsupportedSignature;
@@ -862,6 +877,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body, .fixed = f.fixed };
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record => |r| r.layout,
+            .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
             .record_pointer, .context, .optional_context, .callback, .optional_many, .many_z, .layout_only => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .scalar => |scalar| scalar.layout(),
@@ -1149,6 +1165,7 @@ pub const Record = struct {
     pub const FieldType = union(enum) {
         tagged: *const Tagged,
         record: *const Record,
+        packed_record: struct { inst: Inst.Index, int: Int },
         // Resolve in the declaring file only on use. Null denotes @This().
         record_pointer: struct {
             target: ?names.Path,
@@ -1238,6 +1255,7 @@ pub const Record = struct {
         pub fn storage(ty: FieldType) !ir.Width {
             return switch (ty) {
                 .callback => .qword,
+                .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
                 .record_pointer, .context, .optional_context, .optional_many, .many_z => .qword,
                 .optional_error => .word,

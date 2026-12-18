@@ -1780,7 +1780,26 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         },
         else => {},
     }
-    const call: CallResult = if (struct_field)
+    if (struct_field and parent.file == s.file) {
+        try s.namespaces.appendSlice(s.arena, parent.namespaces.items);
+        const value = p.data(root).@"break".operand.toIndex() orelse return error.UnsupportedExpression;
+        if (p.tag(value) == .block) {
+            if (s.localOwner() != field_owner) s.caller.enclosing = try parent.localScope(try parent.localOrdinal(field_owner.?));
+            // AstGen uses the declaring record as the result location of the break.
+            var fields = p.zir.getStructDecl(field_owner.?).iterateFields();
+            while (fields.next()) |field| {
+                const body = field.default_body orelse continue;
+                if (body[body.len - 1] != root) continue;
+                const ty = try p.scalarCastType(try p.scalarBody(field.type_body));
+                try s.locals.put(s.arena, field_owner.?.toRef(), .{ .type_value = try scalarTypeValue(ty) });
+                break;
+            }
+            const node = p.data(value).pl_node.src_node.toAbsolute(s.baseline);
+            const statements = p.tree.blockStatements(&buf, node) orelse return error.UnsupportedBody;
+            block_value = try s.valueBlock(value, statements, .plain_void, 0) orelse return error.UnsupportedBody;
+        }
+    }
+    const call: CallResult = if (struct_field and block_value == null)
         try s.callResult(p.data(root).@"break".operand.toIndex().?, 0, .{ .field_owner = field_owner })
     else if (error_flow.isCall(p.tag(root)))
         try s.callResult(root, 0, .{ .names = parent.error_names })
@@ -1864,7 +1883,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         return s.finish(.byte);
     }
     const emitted = call.emitted;
-    if (emitted.ty == .record and emitted.ty.record.fileOwned()) {
+    if (emitted.ty == .record and (emitted.ty.record.fileOwned() or struct_field)) {
         result.* = .{ .record = emitted.ty.record };
     } else if (emitted.ty == .wide) {
         result.* = .{ .words = emitted.ty.wide };
@@ -5733,6 +5752,7 @@ const LayoutQuery = struct {
         var layout: ?u32 = if (q.scalar == null) try s.observeRecord(record) else null;
         for (record.fields) |field| {
             if (field.ty != .callback or field.default_body == null) continue;
+            if (field.ty.callback.known.default_name.len == 0) continue;
             // A scalar can switch to an equal size without naming this type.
             // Its value alone cannot replay the callback demand.
             if (layout == null) {
@@ -5996,7 +6016,16 @@ const LayoutQuery = struct {
 
 fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *ScalarWalk, expr: ?Ast.Node.Index) !Files.ScalarDecl {
     const p = &file.program;
-    if (try p.lexicalBinding(walk.container, path)) |binding| {
+    const lexical = p.lexicalBinding(walk.container, path) catch |err| {
+        if (err != error.ExpectedNamespace or path.fields.len != 1 or path.start != .decl) return err;
+        const owner = walk.owner() orelse return err;
+        const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), path.start.decl) orelse return err;
+        const decl = p.zir.getDeclaration(member);
+        if (decl.type_body == null) return err;
+        try p.checkDecl(decl);
+        return .{ .file = file, .decl = decl, .index = null, .owner = owner, .field = path.fields[0] };
+    };
+    if (lexical) |binding| {
         const bound: Files.ScalarDecl = switch (binding) {
             .sibling => |index| .{ .file = file, .decl = p.zir.getDeclaration(index), .index = null, .owner = walk.owner() },
             .file => |index| .{ .file = file, .decl = p.decls.values()[index], .index = index },
@@ -6042,7 +6071,19 @@ fn selectedInitializer(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
 /// unrelated fields. Defaults live in the type's file, overrides in the caller's.
 fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *ScalarWalk, initial_depth: u32) !ScalarValue {
     var current = bound;
-    const def = try s.packedDefinition(bound.file, try bound.file.program.scalarBody(bound.decl.type_body orelse return error.UnsupportedExpression), walk);
+    const program = &bound.file.program;
+    const annotation = try program.scalarBody(bound.decl.type_body orelse return error.UnsupportedExpression);
+    const def = sibling: {
+        if (bound.owner) |owner| if (annotation.toIndex()) |i| if (program.tag(i) == .decl_val) {
+            if (try names.findMember(&program.zir, .local, program.zir.typeDecls(owner), try program.declName(annotation))) |member| {
+                const decl = program.zir.getDeclaration(member);
+                try program.checkDecl(decl);
+                const child = namespace.container(&program.zir, decl) orelse return error.ExpectedNamespace;
+                break :sibling TypeDefinition{ .file = bound.file, .ref = child.toRef() };
+            }
+        };
+        break :sibling try s.packedDefinition(bound.file, annotation, walk);
+    };
     const source = &def.file.program;
     const index = def.extended() orelse return error.ExpectedNamespace;
     if (source.data(index).extended.opcode != .struct_decl) return error.ExpectedNamespace;
@@ -6876,7 +6917,19 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     var walk: ScalarWalk = .{ .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file }, .default_record = record };
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
-        .scalar => |ty| try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), ty),
+        .scalar => |ty| blk: {
+            if (initializer.toIndex()) |i| if (p.tag(i) == .block and !record.fileOwned() and file == s.file) {
+                var buf: [2]Ast.Node.Index = undefined;
+                const node = p.data(i).pl_node.src_node.toAbsolute(record.baseline);
+                // Keep simple conditionals on the replayable scalar path.
+                if (p.tree.blockStatements(&buf, node) != null) {
+                    if (s.replaying) return error.UnsupportedExpression;
+                    const result = try s.evaluate(s.caller, default[default.len - 1], node);
+                    break :blk try s.coerceScalar(try evaluatedScalar(result), ty);
+                }
+            };
+            break :blk try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), ty);
+        },
         .optional => |payload| blk: {
             // Only null bypasses scalar evaluation. Preserve annotations and
             // source locations on the original path for integer defaults.
@@ -6892,7 +6945,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const n = try s.tagInitializer(file, ty, initializer, &walk, null);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
-        .record, .tagged, .error_union, .optional_many, .many_z => return error.UnsupportedBody,
+        .record, .packed_record, .tagged, .error_union, .optional_many, .many_z => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -6995,6 +7048,15 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
     const found = p.lexicalBinding(e.container(), path) catch |err| {
         if (err != error.ExpectedNamespace or s.localOwner() == null or path.start != .decl or path.fields.len != 1) return err;
         const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(e.owner), path.start.decl) orelse return err;
+        if (p.zir.getDeclaration(member).type_body != null) {
+            var target = path;
+            target.fields = try s.arena.dupe([]const u8, path.fields);
+            const observation = try s.observe(target, s.next_order);
+            try s.scalars.append(s.arena, observation);
+            s.next_order += 1;
+            const local = try s.scalarLocal(observation.read.value);
+            return local;
+        }
         const child = taggedSibling(p, member) orelse return err;
         const u = try s.localUnionDecl(child);
         const value = try s.enumValue(i, u.tag.?, .{ .enum_literal = path.fields[0] });
@@ -7695,6 +7757,11 @@ fn materializeGlobal(s: *Sema, global: *const Binding) !ir.Ref {
 
 fn materializeRecord(s: *Sema, output: *const Comptime.RecordOutput) !ir.Ref {
     const dest = try s.stackSpace(output.ty.layout);
+    try s.storeFrozenRecord(dest, output);
+    return dest;
+}
+
+fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutput) !void {
     for (output.ty.fields) |field| if (field.ty == .tagged) try s.clearVariant(dest, field.offset, field.ty.tagged.layout);
     if (output.words.items.len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
     for (output.words.items) |word| {
@@ -7706,7 +7773,6 @@ fn materializeRecord(s: *Sema, output: *const Comptime.RecordOutput) !ir.Ref {
             try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } });
         _ = try s.add(.{ .width = word.width, .kind = .{ .store = .{ .ptr = dest, .offset = word.offset, .value = v } } });
     }
-    return dest;
 }
 
 fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
@@ -14621,7 +14687,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     return s.loadRecordPointer(owner, ptr, obj.record.ptr, member.offset, obj.record.borrows_local);
                 }
                 if (member.ty == .tagged) return taggedField(obj.record, member);
-                if (member.ty != .record and member.ty != .record_pointer and member.ty != .context and member.ty != .slice and member.ty != .slice_string and member.ty != .many_z and member.ty != .array) return null;
+                if (member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .context and member.ty != .slice and member.ty != .slice_string and member.ty != .many_z and member.ty != .array) return null;
                 return try s.recordField(obj.record, member, field.lhs, base);
             }
             if (obj != .process) return null;
@@ -18510,6 +18576,11 @@ fn localPackedType(s: *Sema, ty: Inst.Ref) !?PackedType {
     return layout;
 }
 
+fn packedChild(s: *Sema, parent: *const Program.Record, inst: Inst.Index) !PackedType {
+    var walk: ScalarWalk = .{};
+    return s.packedType(.{ .file = s.files.by_path.get(parent.file).?, .ref = inst.toRef() }, &walk);
+}
+
 fn packedType(s: *Sema, def: TypeDefinition, walk: *ScalarWalk) !PackedType {
     const layout = try s.packedLayout(def, walk, 0);
     try s.visit(walk.reached.items);
@@ -18814,7 +18885,25 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
     if (elem != .record) return error.UnsupportedExpression;
     const ptr = try s.stackSpace(elem.layout());
     const borrows_local = try s.initRecord(ptr, 0, elem.record, fields, stores, depth);
-    return .{ .record = .{ .ptr = ptr, .ty = elem.record, .borrows_local = borrows_local } };
+    var record: RecordValue = .{ .ptr = ptr, .ty = elem.record, .borrows_local = borrows_local };
+    for (elem.record.fields) |field| {
+        if (field.ty != .scalar or field.fixed or field.ty.scalar.zeroBit()) return .{ .record = record };
+    }
+    // Reuse the checked, coerced stores rather than evaluating any input twice.
+    const values = s.values.items;
+    var words: std.ArrayList(Comptime.RecordOutput.Word) = .empty;
+    for (values[ptr + 1 ..]) |v| {
+        if (v.kind != .store or v.kind.store.ptr != ptr) continue;
+        const input = values[v.kind.store.value];
+        if (input.kind != .constant) return .{ .record = record };
+        try words.append(s.arena, .{ .offset = v.kind.store.offset, .width = v.width, .bits = input.kind.constant, .bytes = null });
+    }
+    if (words.items.len == elem.record.fields.len) {
+        const output = try s.arena.create(Comptime.RecordOutput);
+        output.* = .{ .ty = elem.record, .words = words };
+        record.frozen = output;
+    }
+    return .{ .record = record };
 }
 
 fn storeSentinel(s: *Sema, ptr: ir.Ref, elem: Program.Scalar, len: u32, bits: u64) !void {
@@ -19261,11 +19350,13 @@ fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.Struct
     var initialized = literal.fields.len;
     for (child.fields) |field| {
         if (field.ty != .callback or field.default_body == null) continue;
-        const query = try s.functionQuery(try s.callbackDefault(layout, field));
+        const query = if (field.ty.callback.known.default_name.len == 0) null else try s.functionQuery(try s.callbackDefault(layout, field));
         for (literal.fields) |item| {
             if (std.mem.eql(u8, item.name, field.name)) break;
         } else {
-            try slots.append(s.arena, .{ .offset = field.offset, .target = .{ .callback = query } });
+            if (query) |target| {
+                try slots.append(s.arena, .{ .offset = field.offset, .target = .{ .callback = target } });
+            } else @memset(bytes[field.offset..][0..8], 0xaa);
             initialized += 1;
         }
     }
@@ -19364,6 +19455,11 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
         }
         switch (field.ty) {
             .record_slice, .sentinel_slice => return error.UnsupportedBody,
+            .packed_record => |r| {
+                const ty = try s.packedChild(record, r.inst);
+                const value = try s.packedInput(ty, init_field.operand, stores, depth + 1);
+                _ = try s.add(.{ .width = try field.ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
+            },
             .tagged => |tagged| {
                 if (try s.initVariant(ptr, offset + field.offset, tagged, init_field.operand, stores, depth)) borrows_local = true;
             },
@@ -19595,6 +19691,13 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             continue;
         }
         if (field.ty == .callback) {
+            if (field.ty.callback.known.default_name.len == 0) {
+                if (!overridden) {
+                    try s.poisonElement(try s.fieldPtr(ptr, offset + field.offset), .{ .scalar = .{ .integer = usize_type } });
+                    initialized += 1;
+                }
+                continue;
+            }
             // Zig demands the default target even when this literal overrides it.
             const binding = try s.callbackDefault(layout, field);
             if (overridden or field.fixed) {
@@ -19616,6 +19719,15 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             const p = &s.files.by_path.get(record.file).?.program;
             const body = field.default_body.?;
             const initializer = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
+            if (p == &s.file.program and p.tag(initializer) == .field_call and !record.fileOwned()) {
+                if (try p.scalarBody(body) != initializer.toRef()) return error.UnsupportedBody;
+                const value = try s.evaluate(s.caller, body[body.len - 1], record.baseline);
+                if (value.result != .record or value.result.record.ty != field.ty.record) return error.TypeMismatch;
+                if (overridden) continue;
+                try s.storeFrozenRecord(try s.fieldPtr(ptr, offset + field.offset), value.result.record);
+                initialized += 1;
+                continue;
+            }
             if (body.len == 2 and p.tag(initializer) == .struct_init_empty_result and initializer == body[0]) {
                 if (overridden) continue;
                 if (try s.initRecord(ptr, offset + field.offset, field.ty.record, &.{}, null, depth + 1)) borrows_local = true;
@@ -31056,6 +31168,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     } else field: {
         const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
         const member = p.zir.nullTerminatedString(call.data.field_name_start);
+        if (call_context.field_owner) |owner| if (call.data.obj_ptr.toIndex()) |addr| if (p.tag(addr) == .ref) {
+            if (try p.capturedRecord(owner, p.data(addr).un_tok.operand, null)) |record| {
+                scope = .{ .local = try s.localOrdinal(record.inst) };
+                target = .decl(member);
+                break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
+            }
+        };
         if (try s.infoOwner(call.data.obj_ptr)) |info| {
             if (info == .pointer_info or info == .array_info or info == .function_pointer_type) {
                 if (call.data.flags.args_len != 0) return error.ArgumentCount;
@@ -34388,6 +34507,10 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
     };
     return switch (f.ty) {
         .layout_only, .record_slice, .sentinel_slice, .error_union => error.UnsupportedBody,
+        .packed_record => |r| .{ .packed_value = .{
+            .ty = try s.packedChild(record.ty, r.inst),
+            .ref = try s.add(.{ .width = try f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
+        } },
         .tagged => |ty| blk: {
             if (ty.captured) {
                 const slot = try s.unionSlot(try s.localUnionDecl(ty.inst), try s.fieldPtr(record.ptr, f.offset));
