@@ -19800,8 +19800,8 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             return s.arraySplat(ty, i, 0);
         },
         .call, .field_call, .builtin_call => {
-            const target = (try p.typeOperand(ty)).toIndex() orelse return null;
-            if (p.tag(target) == .call) {
+            const target = type_ref.toIndex() orelse return null;
+            if (p.tag(target) == .call or p.tag(target) == .field_call) {
                 const owner = try s.typeBinding(ty);
                 if (owner != .factory) return null;
                 if (s.locals.contains(rhs)) return error.UnsupportedBody;

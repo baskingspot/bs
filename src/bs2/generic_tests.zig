@@ -2176,6 +2176,36 @@ test "factory width aliases agree in Self fields, signatures and method bodies a
     try tests.checkSource(&s, prefix ++ " <=" ++ suffix, "start", 66);
 }
 
+test "a qualified factory supplies the type for a local constructor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    var n: lib.Box(u8) = .init(seed);
+        \\    n.raw += 1;
+        \\    return n.raw;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const seed = 41;" },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Box(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(value: T) Self { return .{ .raw = value }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const seed = 256;";
+    try testing.expectError(error.ArgumentOutOfRange, s.beginFiles(&files, "start"));
+    files[0].bytes = root ++ "const seed = 10;";
+    try tests.checkFiles(&s, &files, "start", 11);
+}
+
 test "named comptime enum tags distinguish forwarded factory instances across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
