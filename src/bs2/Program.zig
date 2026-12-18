@@ -2971,8 +2971,10 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
         if (scope == null and call.inst == original.inst and generic.isRegular(p.zir, index) and returnedOwner(p, p.zir.getFnInfo(index)) != null) return null;
         if (scope == null and original.count > 0) switch (try original.typeArgument(p.zir, 0)) {
             .type_of, .type_call => return null,
-            .parameter => |slot| if (original.count == 1 and signature.params[slot].isTypeArgument() and
-                generic.isRegular(p.zir, index) and p.zir.getFnInfo(index).total_params_len == call.count) return null,
+            .parameter => |slot| if (signature.params[slot].isTypeArgument() and generic.isRegular(p.zir, index)) {
+                if (original.count != 1) generic.typeParameters(p.zir, index, buf[0..call.count]) catch return err;
+                if (p.zir.getFnInfo(index).total_params_len == call.count) return null;
+            },
             else => {},
         };
         return err;

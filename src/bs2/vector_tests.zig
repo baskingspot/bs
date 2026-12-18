@@ -879,6 +879,50 @@ test "a folded shuffle resolves the result lane from its anytype argument" {
     , "main", 42);
 }
 
+test "computed vector results preserve reflected counts and logical lane widths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Replace(comptime T: type, comptime U: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .vector => |v| @Vector(v.len, U),
+        \\        else => U,
+        \\    };
+        \\}
+        \\fn make(comptime T: type) Replace(T, i9) { return @Vector(3, i9){ -256, 1, 255 }; }
+        \\inline fn widen(comptime T: type, x: T) Replace(T, i9) { return x; }
+        \\fn check(x: @Vector(3, i8)) i9 { return widen(@Vector(3, i8), x)[1]; }
+        \\fn flags(comptime T: type, a: T, b: T) Replace(T, bool) { return a < b; }
+        \\fn floats(comptime T: type) Replace(T, f32) { return @Vector(2, f32){ 0.5, -3 }; }
+        \\fn inferred(x: anytype) Replace(@TypeOf(x), u10) { return x; }
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\export fn main() u8 {
+        \\    if (Replace(u8, i9) != i9) return 1;
+        \\    if (Replace(@Vector(7, u8), u129) != @Vector(7, u129)) return 2;
+        \\    const x = comptime make(@Vector(3, u8));
+        \\    if (x[0] != -256 or x[2] != 255) return 3;
+        \\    const y = comptime widen(@Vector(2, u8), .{ 255, 0 });
+        \\    if (y[0] != 255 or y[1] != 0) return 4;
+        \\    if (check(.{ 1, -128, 127 }) != -128) return 5;
+        \\    const mask = comptime flags(@Vector(2, i8), .{ -1, 7 }, .{ 0, 2 });
+        \\    if (!mask[0] or mask[1]) return 6;
+        \\    const f = comptime floats(@Vector(2, u8));
+        \\    if (f[0] != 0.5 or f[1] != -3) return 7;
+        \\    const z = comptime inferred(@Vector(2, u9){ 1, 511 });
+        \\    if (z[1] != 511) return 8;
+        \\    return 42;
+        \\}
+    , "main", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++
+        \\export fn main() u8 { const x = comptime make(@Vector(2, u8)); return @intCast(x[1]); }
+    , "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++
+        \\fn bad(x: @Vector(2, u9)) i9 { return widen(@Vector(2, u9), x)[1]; }
+        \\export fn main() u8 { return @intCast(bad(.{ 0, 1 })); }
+    , "main"));
+}
+
 test "a comptime vector result can use a scalar runtime parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

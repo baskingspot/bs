@@ -591,6 +591,23 @@ const Reader = struct {
         return .init(body, .void_value, index);
     }
 
+    fn vectorOperand(r: Reader, ref: Inst.Ref) !void {
+        const i = ref.toIndex() orelse return;
+        const inst = r.zir.instructions.get(@backingInt(i));
+        if (inst.tag != .block_comptime) return;
+        const block = r.zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
+        const body = r.zir.bodySlice(block.end, block.data.body_len);
+        var nested = r;
+        nested.target = i;
+        // Sema follows only the result ref, not statements in the operand.
+        const result_ref = try nested.result(body, .break_inline);
+        if (body.len == 2 and result_ref == body[0].toRef()) switch (r.zir.instructions.items(.tag)[@backingInt(body[0])]) {
+            .int, .int_type => return,
+            else => {},
+        };
+        _ = try nested.qualifiedRef(body);
+    }
+
     fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, forwarding: bool) !Arm {
         // Only the selected body determines whether execution continues.
         // Sema lowers it in full after every label has been checked.
@@ -672,7 +689,19 @@ const Reader = struct {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.FieldCall, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
-            .bool_br_and, .bool_br_or, .reify_int => if (value != i.toRef()) {
+            .bool_br_and, .bool_br_or, .reify_int, .vector_type => |tag| {
+                if (tag == .vector_type) {
+                    const bin = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;
+                    try r.vectorOperand(bin.lhs);
+                    try r.vectorOperand(bin.rhs);
+                    const user = r.zir.instructions.get(@backingInt(value.toIndex() orelse return error.UnsupportedExpression));
+                    if (user.tag == .array_init) {
+                        const init = r.zir.extraData(Inst.MultiOp, user.data.pl_node.payload_index);
+                        if (r.zir.refSlice(init.end, init.data.operands_len)[0] != i.toRef()) return error.UnsupportedExpression;
+                        continue;
+                    }
+                }
+                if (value == i.toRef()) continue;
                 const cast = r.zir.instructions.get(@backingInt(body[next]));
                 if (cast.tag != .as_node or value != body[next].toRef() or
                     r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedExpression;
@@ -709,7 +738,7 @@ const Reader = struct {
                 if (r.zir.instructions.items(.tag)[@backingInt(user)] != .switch_block or
                     r.zir.getSwitchBlock(user).main_operand != i.toRef()) return error.UnsupportedExpression;
             },
-            .array_type, .array_type_sentinel, .vector_type, .validate_array_init_ty, .array_init_elem_type => {
+            .array_type, .array_type_sentinel, .validate_array_init_ty, .array_init_elem_type => {
                 const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
                 if (r.zir.instructions.items(.tag)[@backingInt(result_inst)] != .array_init) return error.UnsupportedExpression;
             },
@@ -739,16 +768,16 @@ const Reader = struct {
                 const query = r.zir.instructions.get(@backingInt(body[consumer]));
                 switch (query.tag) {
                     .block_comptime => {
-                        // @Int can wrap both signedness and width in separate blocks.
+                        // @Int and @Vector can wrap both operands in separate blocks.
                         const user = r.zir.instructions.get(@backingInt(body[consumer + 1]));
-                        if (user.tag != .reify_int) return error.UnsupportedExpression;
+                        if (user.tag != .reify_int and user.tag != .vector_type) return error.UnsupportedExpression;
                         const bin = r.zir.extraData(Inst.Bin, user.data.pl_node.payload_index).data;
                         if (bin.lhs != i.toRef() or bin.rhs != body[consumer].toRef()) return error.UnsupportedExpression;
                     },
                     .as_node => if (r.zir.extraData(Inst.As, query.data.pl_node.payload_index).data.dest_type != i.toRef()) return error.UnsupportedExpression,
                     .size_of, .bit_size_of, .align_of => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .bitcast => if (r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression,
-                    .reify_int => {
+                    .reify_int, .vector_type => {
                         const bin = r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data;
                         if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedExpression;
                     },
@@ -1013,6 +1042,21 @@ test "catch switch partitions private codes before choosing a default" {
     try testing.expectError(error.MissingSwitchCase, decodeCases(a, missing.zir, missing.index, 3, labels, .catch_return));
     const duplicate = try Fixture.init(a, head ++ "error.A => 8, else => |x| return x" ++ tail);
     try testing.expectError(error.DuplicateSwitchValue, decodeCases(a, duplicate.zir, duplicate.index, 3, labels, .catch_return));
+}
+
+test "vector type arms cannot skip work in either operand" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head =
+        \\fn fail() void { @compileError("must run"); }
+        \\fn pick(comptime T: type, comptime n: u32, comptime Lane: type) type {
+        \\    return switch (T) { u8 => @Vector(
+    ;
+    inline for (.{ "blk: { fail(); break :blk n; }, Lane", "n, blk: { fail(); break :blk Lane; }" }) |args| {
+        const f = try Fixture.init(arena.allocator(), head ++ args ++ "), else => Lane }; }");
+        const sel = try selectType(f.zir, f.index, .u8_type);
+        try testing.expectError(error.UnsupportedExpression, sel.expression(f.zir, f.index));
+    }
 }
 
 test "type switch checks duplicate and computed labels after a match" {

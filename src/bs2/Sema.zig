@@ -7420,6 +7420,7 @@ const NamedParams = struct {
     records: [Program.max_parameters]?PackedParam = @splat(null),
     unions: [Program.max_parameters]?*UnionArg = @splat(null),
     result: ?*const Enum = null,
+    vector_result: ?Program.Vector = null,
 
     // Known-tag unions have no runtime ABI. Keep them in the expansion.
     const UnionArg = struct {
@@ -7782,6 +7783,10 @@ const NamedParams = struct {
             .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
             .inferred_extended => |ref| .{ .type_value = .{ .ref = ref } },
             .inferred_vector => |v| .{ .type_value = .{ .vector = v } },
+            .inline_vector => |v| switch (v) {
+                .small => |x| integerVectorType(@intCast(x.refs.len), x.lane),
+                .wide => |x| integerVectorType(x.len, x.lanes[0].ty),
+            },
             .inferred_record => |record| .{ .record_type = record },
             else => error.UnsupportedSignature,
         };
@@ -7864,7 +7869,10 @@ const NamedParams = struct {
     }
 
     pub fn computedResult(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) anyerror!Program.Result {
-        const result = try params.computedType(decl, call, instance);
+        return params.runtimeResult(try params.computedType(decl, call, instance));
+    }
+
+    fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result != .type_value) return error.UnsupportedSignature;
         if (result.type_value != .pointer) return valueResult(result.type_value);
@@ -24312,6 +24320,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     const result = try s.callResult(i, depth, context);
     if (result == .field_names) return .{ .field_names = result.field_names };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
+    if (result == .inline_vector) return result.inline_vector;
     if (result == .vector) return s.constantVector(result.vector);
     if (result == .optional_int) return s.optionalConstant(result.optional_int);
     if (result == .optional_literal_string) return .{ .optional_literal_string = result.optional_literal_string };
@@ -24884,6 +24893,7 @@ const CallResult = union(enum) {
     optional_literal_string: ?[]const u8,
     type_value: Program.TypeValue,
     vector: Comptime.Vector,
+    inline_vector: Local,
     widened_bytes: ir.Ref,
     factory: *const Files.Decl.Enclosing,
     function: *const Program.Argument.Callback,
@@ -25543,23 +25553,23 @@ const CallOperand = struct {
         return s.infer(op.ref, depth + 1, null);
     }
 
+    fn vectorValue(op: *const CallOperand, s: *Sema, lane: Program.Scalar, len: u32, depth: u32) !Local {
+        const ty: Program.Vector = .{ .len = len, .lane = try (try scalarTypeValue(lane)).vectorLane() };
+        const src = try op.vectorInput(s, ty, depth);
+        if ((src == .widened_bytes or (src == .byte_vector and src.byte_vector.operand.kind == .address)) and isWordVector(.{ .vector = ty }))
+            return s.widenValue(src);
+        if (src != .vector_arg) return s.coerceLanes(src, ty.len, lane);
+        if (!std.meta.eql(src.vector_arg.ty, ty)) return error.TypeMismatch;
+        const refs = try s.arena.alloc(ir.Ref, ty.len);
+        for (refs, src.vector_arg.lanes) |*ref, n| {
+            ref.* = try s.add(.{ .width = lane.storage(), .kind = .{ .constant = @intCast(n.small) } });
+        }
+        return .lanes(lane, refs);
+    }
+
     fn vector(op: *const CallOperand, s: *Sema, lane: Program.Scalar, len: u32, depth: u32) !ir.Ref {
         if (op.inferred == .word) return op.inferred.word;
-        const ty: Program.Vector = .{ .len = len, .lane = try (try scalarTypeValue(lane)).vectorLane() };
-        const value = blk: {
-            const src = try op.vectorInput(s, ty, depth);
-            if ((src == .widened_bytes or (src == .byte_vector and src.byte_vector.operand.kind == .address)) and isWordVector(.{ .vector = ty }))
-                break :blk try s.widenValue(src);
-            if (src == .vector_arg) {
-                if (!std.meta.eql(src.vector_arg.ty, ty)) return error.TypeMismatch;
-                const refs = try s.arena.alloc(ir.Ref, ty.len);
-                for (refs, src.vector_arg.lanes) |*ref, n| {
-                    ref.* = try s.add(.{ .width = lane.storage(), .kind = .{ .constant = @intCast(n.small) } });
-                }
-                break :blk if (lane == .float) Local{ .float_vector = refs } else Local{ .int_vector = .{ .lane = lane.integer, .refs = refs } };
-            }
-            break :blk try s.coerceLanes(src, ty.len, lane);
-        };
+        const value = try op.vectorValue(s, lane, len, depth);
         if (value == .byte_vector and value.byte_vector.operand.kind == .address) return value.byte_vector.operand.ref;
         if (value == .widened_bytes) {
             const ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 });
@@ -26496,11 +26506,21 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 s.failed_expr = .{ .file = s.file, .node = op.node(s) };
                 return err;
             };
-            // A folded T -> T call can bind immutable lanes directly. Passing a
+            // A folded call can bind immutable lanes directly. Passing a
             // data address here would lose the numbers before the operator runs.
-            if (sig.indirect_vectors[index]) |source| {
-                if (s.evaluation.depth != 0 and g.wrapper == .plain and g.result == .parameter and g.result.parameter == source and instance[source].type_arg.vector.indirect()) {
-                    instance[index] = try s.vectorArgument(i, arg, depth + 1, instance[source].type_arg.vector);
+            if (s.evaluation.depth != 0 and g.wrapper == .plain) {
+                if (sig.indirect_vectors[index]) |source| {
+                    if (instance[source].type_arg.vector.indirect() and (g.result == .type_call or (g.result == .parameter and g.result.parameter == source))) {
+                        instance[index] = try s.vectorArgument(i, arg, depth + 1, instance[source].type_arg.vector);
+                        if (g.result == .type_call) inline_only = true;
+                        continue;
+                    }
+                }
+                if (g.result == .type_call and instance[index] == .fixed and sig.vector_lens[index] != 0 and sig.scalars[index] == .integer) {
+                    const value = try op.vectorValue(s, sig.scalars[index], sig.vector_lens[index], depth);
+                    if (!value.integerVector()) return error.UnsupportedVectorValue;
+                    instance[index] = try s.inlineVector(value, false);
+                    inline_only = true;
                     continue;
                 }
             }
@@ -26595,7 +26615,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         };
     };
     const slots = frame.layout.count;
-    const kind: std.meta.Tag(CallResult) = result: {
+    var kind: std.meta.Tag(CallResult) = result: {
         const g = spec orelse break :result .emitted;
         if (g.wrapper == .optional and g.result == .type_call) break :result if (slots == 0 and !inline_only) .optional_int else .emitted;
         if (g.wrapper == .optional and sig.comptimeInt(g.result)) break :result .optional_literal;
@@ -26622,12 +26642,26 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // Keep masks in their existing SSA carrier. Resolve the result type
     // in the same expansion, after binding the callee's parameters.
     const computed = if (inline_only and kind == .emitted and spec != null and spec.?.wrapper != .fallible and spec.?.result == .type_call) blk: {
+        for (instance) |arg| {
+            if (arg == .inline_mask) break;
+        } else break :blk null;
         const call = spec.?.result.type_call;
         if (call.count != 1) return error.UnsupportedSignature;
         const arg = try call.typeArgument(callee.zir, 0);
         if (arg != .type_of or instance[arg.type_of] != .inline_mask) return error.UnsupportedSignature;
         break :blk &spec.?;
     } else null;
+    // A computed result can be a vector even when its syntax is just a call.
+    // Resolve it once, before choosing between folded lanes and a runtime ABI.
+    if (kind == .emitted and computed == null) if (spec) |g| {
+        if (!ordinary and g.wrapper == .plain and g.result == .type_call) {
+            const ty = named.computedType(decl.decl, g.result.type_call, instance) catch |err| return s.signatureFailure(decl, .result, err);
+            if (ty == .type_value and ty.type_value == .vector) {
+                named.vector_result = ty.type_value.vector;
+                kind = if (s.evaluation.depth == 0) .inline_vector else .vector;
+            } else sig.result = named.runtimeResult(ty) catch |err| return s.signatureFailure(decl, .result, err);
+        } else sig.specializeResult(callee, decl.decl, g, &named, context) catch |err| return s.signatureFailure(decl, .result, err);
+    };
     if (inline_only and expansion == null) {
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         if (Program.generic.isNoInline(callee.zir, func)) return error.UnsupportedSignature;
@@ -26648,7 +26682,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         return .{ .factory = e };
     }
     if (kind != .emitted) {
-        if (kind != .widened_bytes) {
+        if (kind != .widened_bytes and kind != .inline_vector) {
             if (slots != 0 and kind != .optional_literal and !(kind == .vector and s.evaluation.depth != 0)) return error.RuntimeArgument;
             for (frame.words()) |input| if (s.values.items[input].kind != .constant) return error.RuntimeArgument;
             for (s.values.items[argument_start..]) |v| if (v.kind != .constant) return error.RuntimeArgument;
@@ -26656,8 +26690,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         expansion = callee.zir.getFnInfo(func);
         decl.instance = instance;
-    } else if (spec) |g| {
-        if (computed == null) sig.specializeResult(callee, decl.decl, g, &named, context) catch |err| return s.signatureFailure(decl, .result, err);
+    } else if (spec != null) {
         if (inline_only) decl.instance = instance else decl.instantiate(s.symbols, instance) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
             else => return err,
@@ -26731,7 +26764,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (!sig.result.fallible()) return .enumResult(ty, sig.result, expanded.emitted.value);
                 expanded.emitted.payload_enum = ty;
             }
-        } else if (expanded != .widened_bytes) s.values.shrinkRetainingCapacity(argument_start);
+        } else if (expanded != .widened_bytes and expanded != .inline_vector) s.values.shrinkRetainingCapacity(argument_start);
         return expanded;
     }
     sig.discarded = frame.placeholders;
@@ -26987,7 +27020,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         child.field_names_result = kind == .field_names;
         if (kind == .extended_float or kind == .float_literal) child.extended_result = sig.constantFloatType(p, payload.?.result).?;
         const depth = child.evaluation.depth;
-        if (kind != .widened_bytes) child.evaluation.depth = @max(1, depth);
+        if (kind != .widened_bytes and kind != .inline_vector) child.evaluation.depth = @max(1, depth);
         defer child.evaluation.depth = depth;
         child.type_result = kind == .type_value;
         // Resolve the payload in the callee's scope before selecting a return arm.
@@ -26998,6 +27031,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             break :blk try ty.type_value.integer();
         } else null;
         const vector = if (kind == .vector) blk: {
+            if (named.vector_result) |v| break :blk v;
             if (payload.?.result == .parameter) break :blk decl.instance[payload.?.result.parameter].type_arg.vector;
             const ref = info.ret_ty_body[info.ret_ty_body.len - 2];
             const args = p.storeOperands(ref);
@@ -27023,6 +27057,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             };
         };
         if (kind == .widened_bytes) return .{ .widened_bytes = (try child.widenBytes(operand, 0)).widened_bytes };
+        if (kind == .inline_vector) return .{ .inline_vector = try child.coerceVector(try child.infer(operand, 0, null), named.vector_result.?) };
         if (child.type_result) if (operand.toIndex()) |inst| {
             if (error_flow.isCall(p.tag(inst))) try child.bindLocal(operand);
         };
@@ -27040,11 +27075,19 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 if (!std.meta.eql(vector, value.vector_arg.ty)) return error.TypeMismatch;
                 break :blk .{ .vector = .{ .numbers = value.vector_arg } };
             }
+            const lanes = try child.coerceVector(value, vector);
+            if (lanes == .bool_lanes or lanes == .float_vector) {
+                const numbers = try s.arena.alloc(Number, vector.len);
+                for (numbers, 0..) |*n, j| {
+                    const input = child.values.items[try child.vectorLane(lanes, @intCast(j))].kind;
+                    if (input != .constant) return error.RuntimeArgument;
+                    n.* = .{ .small = input.constant };
+                }
+                break :blk .{ .vector = .{ .numbers = .{ .ty = vector, .lanes = numbers } } };
+            }
             const lane = try vectorInteger(vector);
-            if (value != .int_vector and value != .byte_vector) return error.TypeMismatch;
-            if (vectorLen(value) != vector.len or vectorInt(value) != lane) return error.TypeMismatch;
             const values = try s.arena.alloc(Literal, vector.len);
-            for (values, 0..) |*n, j| n.* = child.knownInt(.typed(lane, try child.vectorLane(value, @intCast(j)))) orelse return error.RuntimeArgument;
+            for (values, 0..) |*n, j| n.* = child.knownInt(.typed(lane, try child.vectorLane(lanes, @intCast(j)))) orelse return error.RuntimeArgument;
             break :blk .{ .vector = .{ .words = .{ .lane = lane, .values = values } } };
         } else if (kind == .type_value) blk: {
             if (operand.toIndex()) |inst| if (p.tag(inst) == .extended and p.data(inst).extended.opcode == .struct_decl) {
@@ -27073,7 +27116,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             .{ .optional_literal = try child.optionalLiteral(operand, 0) }
         else
             .{ .literal = try child.comptimeInteger(try child.infer(operand, 0, null)) };
-        if (result == .type_value and result.type_value != .layout_int and result.type_value != .pointer and result.type_value != .single_pointer and result.type_value != .array and result.type_value != .array_pointer and result.type_value != .optional_comptime_int and !result.type_value.is(.comptime_int_type) and !result.type_value.extendedFloat()) {
+        if (result == .type_value and result.type_value != .vector and result.type_value != .layout_int and result.type_value != .pointer and result.type_value != .single_pointer and result.type_value != .array and result.type_value != .array_pointer and result.type_value != .optional_comptime_int and !result.type_value.is(.comptime_int_type) and !result.type_value.extendedFloat()) {
             errdefer {
                 const ret = p.data(last).un_node.src_node.toAbsolute(child.baseline);
                 if (p.tree.nodeData(ret).opt_node.unwrap()) |expr| child.failed_expr = .{ .file = decl.file, .node = expr };
