@@ -23,6 +23,26 @@ test "packed literals read narrow mutable globals at runtime" {
     , "probe", 0x95);
 }
 
+test "packed enum fields supply the backing type and check the selected tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const P = packed struct(u8) {
+        \\    low: enum(u3) { a = 1, b = 5 },
+        \\    high: enum(u5) { c = 17, d = 23 },
+        \\};
+        \\fn encode(n: u8) u8 {
+        \\    const p = P{ .high = @fromBackingInt(@intCast(17)), .low = @fromBackingInt(@intCast(n)) };
+        \\    return @bitCast(p);
+        \\}
+        \\export fn start() u8 { return encode(
+    ;
+    try tests.checkSource(&s, head ++ "5); }", "start", 0x8d);
+    try tests.checkSource(&s, head ++ "2); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ "9); }", "start", error.OutOfRange);
+    try tests.checkSource(&s, head ++ "1); }", "start", 0x89);
+}
+
 test "a packed root literal initializes an independent mutable copy" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -1481,7 +1481,7 @@ return_ptr: ?ir.Ref,
 record_result: ?ir.Width,
 return_enum: ?*const Enum = null,
 return_packed: ?*const PackedParam = null,
-argument_enum: ?struct { call: Inst.Ref, ty: *const Enum },
+contextual_enum: ?struct { target: Inst.Ref, ty: *const Enum },
 extended_argument: ?struct { call: Inst.Ref, ty: Inst.Ref } = null,
 deferred: std.ArrayList(Ast.Node.Index),
 exit_defers: []const Inst.Index,
@@ -1637,7 +1637,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .field_names_result = false,
         .return_ptr = null,
         .record_result = null,
-        .argument_enum = null,
+        .contextual_enum = null,
         .deferred = .empty,
         .exit_defers = &.{},
         .early_returns = .empty,
@@ -1869,7 +1869,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
     } else {
         s.outer = parent;
-        s.argument_enum = parent.argument_enum;
+        s.contextual_enum = parent.contextual_enum;
         s.baseline = parent.baseline;
         s.location = parent.location;
         try s.namespaces.appendSlice(s.arena, parent.namespaces.items);
@@ -11841,7 +11841,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
         var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = scope };
         return (try params.signatureType(ref)).enum_type;
     }
-    if (s.argument_enum) |arg| if (ref == arg.call) return arg.ty;
+    if (s.contextual_enum) |ctx| if (ref == ctx.target) return ctx.ty;
     if (s.switch_loop) |loop| if (ref == loop.owner.toRef()) return loop.enumeration;
     if (ref.toIndex()) |i| if (p.tag(i) == .ret_type) return s.return_enum;
     if (ref.toIndex()) |i| if (p.tag(i) == .elem_type) {
@@ -20540,10 +20540,20 @@ fn enumLiteral(p: *const Program, ty: *const Enum, ref: Inst.Ref) !i128 {
 
 fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref {
     const p = &s.file.program;
-    const tag = p.tag(ref.toIndex() orelse return error.TypeMismatch);
+    const i = ref.toIndex() orelse return error.TypeMismatch;
+    const tag = p.tag(i);
     if (tag == .decl_literal or tag == .enum_literal) {
         const n = try s.tagMember(s.file, ty, try literalName(p, ref)) orelse return error.MissingMember;
         return s.add(try s.constant(n, ty.tag));
+    }
+    // The conversion and its nested @intCast share the field's result type.
+    const previous = s.contextual_enum;
+    defer s.contextual_enum = previous;
+    if (tag == .from_backing_int) {
+        const target = p.storeOperands(i).lhs;
+        if (target.toIndex()) |idx| if (p.tag(idx) == .struct_init_field_type) {
+            s.contextual_enum = .{ .target = target, .ty = ty };
+        };
     }
     const local = try s.infer(ref, depth + 1, null);
     if (local != .enum_value or local.enum_value.ty != ty) return error.TypeMismatch;
@@ -33513,9 +33523,9 @@ fn enumArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, expected:
     const i = arg.toIndex() orelse return error.TypeMismatch;
     // AstGen uses the call as the result type of @fromBackingInt and its
     // inner @intCast. Each argument can name a different enum.
-    const previous = s.argument_enum;
-    defer s.argument_enum = previous;
-    if (expected) |ty| s.argument_enum = .{ .call = call.toRef(), .ty = ty };
+    const previous = s.contextual_enum;
+    defer s.contextual_enum = previous;
+    if (expected) |ty| s.contextual_enum = .{ .target = call.toRef(), .ty = ty };
     switch (p.tag(i)) {
         .call => if (expected) |ty| {
             if (depth >= 64) return error.ExpressionTooDeep;
