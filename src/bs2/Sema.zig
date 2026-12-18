@@ -26964,6 +26964,7 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
     sw.cases = values;
     if (sw.select(s.knownInt(key))) |arm| {
         if (!yieldsValue(p, arm)) {
+            try s.bindSwitchCapture(key, sw, arm);
             try s.switchExit(block, arm, result, handler, depth, null);
             return true;
         }
@@ -26975,6 +26976,8 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
     // exiting default takes the complement of the remaining labels.
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
+    const capture = (p.zir.getSwitchBlock(block).payload_capture_placeholder.unwrap() orelse block).toRef();
+    const original = s.locals.get(capture).?;
     var count: usize = 1;
     for (cases.cases) |case| {
         if (yieldsValue(p, case.arm)) {
@@ -26982,17 +26985,21 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
             count += 1;
         } else {
             const split = try s.switchBranch(key.value, case.ranges);
+            try s.bindSwitchCapture(key, sw, case.arm);
             try s.switchExit(block, case.arm, result, handler, depth, null);
             try s.afterGuard(split);
         }
     }
     if (!yieldsValue(p, sw.fallback)) {
         const split = try s.catchDefault(key.value, values[0..count]);
+        try s.bindSwitchCapture(key, sw, sw.fallback);
         try s.switchExit(block, sw.fallback, result, handler, depth, null);
         try s.afterGuard(split);
         count -= 1;
         sw.fallback = values[count].arm;
     }
+    // A terminal prong's narrower capture is not live on the recovery edges.
+    try s.locals.put(s.arena, capture, original);
     sw.cases = values[0..count];
     // Keep an inline return outside the value join. Evaluate its condition
     // only on the matching error, then leave the else operand in that prong.
@@ -28963,11 +28970,11 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
 fn scopedAction(tree: Ast, stmt: Ast.Node.Index, publish_locals: bool) bool {
     const action = tree.nodeData(stmt).node;
     if (error_flow.callSyntax(tree, action)) return true;
-    if (tree.nodeTag(stmt) != .@"defer") return false;
-    if (discardRhs(tree, action)) |rhs| return error_flow.callSyntax(tree, rhs);
+    const unconditional = tree.nodeTag(stmt) == .@"defer";
+    if (discardRhs(tree, action)) |rhs| return unconditional and error_flow.callSyntax(tree, rhs);
     if (!iteration.assignment(tree, action)) return false;
     const lhs = tree.nodeTag(tree.nodeData(action).node_and_node[0]);
-    return lhs == .field_access or (publish_locals and lhs == .identifier);
+    return lhs == .field_access or (unconditional and publish_locals and lhs == .identifier);
 }
 
 fn leaveScope(s: *Sema, base: usize) !void {
@@ -41411,6 +41418,20 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
 }
 
 fn bindSwitchCapture(s: *Sema, key: Operand, sw: switch_cases.Switch, arm: switch_cases.Arm) !void {
+    if (arm.error_capture) |errors| {
+        const codes = try s.arena.create(ErrorNames);
+        codes.* = .empty;
+        // Dispatch already excluded the other errors. Densify the surviving
+        // codes using the original status for every comparison.
+        const status = key.value.ref;
+        var mapped = status;
+        for (errors.codes) |item| {
+            const src: usize = @intCast(item.first);
+            const dst = try codes.code(s.arena, errors.names[src - 1]);
+            if (src != dst) mapped = try s.replaceStatus(status, mapped, src, dst);
+        }
+        return s.locals.put(s.arena, errors.ref, .{ .captured_error = .{ .names = codes, .ref = mapped } });
+    }
     const capture = sw.capture orelse return;
     var value = key;
     if (arm.capture_item) |item| if (key == .value) {

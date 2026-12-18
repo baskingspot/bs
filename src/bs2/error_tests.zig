@@ -1776,6 +1776,50 @@ test "optional error switch calls only the matching arm and continues" {
     , "start", 42);
 }
 
+test "a residual catch stores only the unhandled errors and unwinds once in reverse order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn read(n: u8) error{Red, Skip, Blue}!u8 {
+        \\    if (n == 1) return error.Red;
+        \\    if (n == 2) return error.Skip;
+        \\    if (n == 3) return error.Blue;
+        \\    return 9;
+        \\}
+        \\fn write(w: *W, n: u8) error{Failed, Skip}!u8 {
+        \\    defer w.count += 10;
+        \\    const v = read(n) catch |err| switch (err) {
+        \\        error.Skip => |e|
+    ;
+    const tail =
+        \\        else => |e| {
+        \\            errdefer w.count *= 2;
+        \\            defer w.count += 2;
+        \\            w.count += 1;
+        \\            w.saved = e;
+        \\            return error.Failed;
+        \\        },
+        \\    };
+        \\    return v;
+        \\}
+        \\fn run(w: *W, n: u8) u8 {
+        \\    return write(w, n) catch |e| switch (e) { error.Skip => 4, error.Failed => 5 };
+        \\}
+        \\export fn start() u8 {
+        \\    var w: W = .{};
+        \\    if (run(&w, 0) != 9 or w.count != 10 or w.saved != null) return 1;
+        \\    if (run(&w, 1) != 5 or w.count != 36 or w.saved.? != error.Red) return 2;
+        \\    if (run(&w, 2) != 4 or w.count != 46 or w.saved.? != error.Red) return 3;
+        \\    if (run(&w, 3) != 5 or w.count != 108 or w.saved.? != error.Blue) return 4;
+        \\    return 42;
+        \\}
+    ;
+    const state = "const W = struct { saved: ?error{Blue, Red} = null, count: u8 = 0 };";
+    try tests.checkSource(&s, state ++ head ++ " return e," ++ tail, "start", 42);
+    try tests.checkSource(&s, state ++ head ++ " if (e == error.Skip) @as(u8, 4) else 31," ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("const W = struct { saved: ?error{Red} = null, count: u8 = 0 };" ++ head ++ " return e," ++ tail, "start"));
+}
+
 test "catch switch runs stores before a bare return only on failure" {
     var s = Session.init(gpa);
     defer s.deinit();

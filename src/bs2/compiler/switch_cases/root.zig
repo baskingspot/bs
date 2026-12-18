@@ -87,8 +87,15 @@ pub const Arm = struct {
     index: ?Zir.UnwrappedSwitchBlock.Case.Index,
     terminal_statements: bool,
     forwarded_error: ?[]const u8,
+    error_capture: ?*const ErrorCapture = null,
     /// A single label or an inline specialization makes a capture known.
     capture_item: ?*const Range = null,
+
+    pub const ErrorCapture = struct {
+        ref: Inst.Ref,
+        names: []const []const u8,
+        codes: []const Range,
+    };
 
     pub fn init(body: []const Inst.Index, result: Inst.Ref, index: ?Zir.UnwrappedSwitchBlock.Case.Index) Arm {
         return .{ .body = body, .result = result, .index = index, .terminal_statements = false, .forwarded_error = null };
@@ -361,7 +368,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         if (fallback.is_inline and !recovery and !inline_else) return error.UnsupportedExpression;
         if (fallback.has_tag_capture) return error.UnsupportedExpression;
         captured = fallback.capture == .by_val;
-        if (residual) break :blk try reader.forward(fallback.body, .@"else", block);
+        if (residual) break :blk try reader.arm(fallback.body, .@"else", true);
         if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
         if (mode == .loop_statement) if (directExit(zir, fallback.body, .@"break")) |exit| {
             const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
@@ -434,7 +441,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         }
         items.len -= omitted;
         if (omitted != 0 and items.len == 0) continue;
-        const arm = if (forward) try reader.forward(raw, c.index, block) else try reader.arm(raw, c.index, false);
+        const arm = try reader.arm(raw, c.index, forward);
         if (has_under) under = arm;
         for (c.range_infos, items[items.len - c.range_infos.len ..]) |pair, *range| {
             range.first = try reader.integer(pair[0], labels);
@@ -443,11 +450,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         used += items.len;
         if (has_under) continue;
         if (named and forward) {
-            for (items, 0..) |item, n| {
-                storage[n_cases] = .{ .ranges = items[n..][0..1], .arm = arm };
-                storage[n_cases].arm.forwarded_error = labels.errorNames()[@intCast(item.first - 1)];
-                n_cases += 1;
-            }
+            n_cases += try reader.errorCases(arena, storage[n_cases..], arm, labels.errorNames(), items);
         } else {
             storage[n_cases] = .{ .ranges = items, .arm = arm };
             if (value_operand and info.capture == .by_val and c.item_infos.len == 1 and c.range_infos.len == 0)
@@ -525,14 +528,13 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             // Return names, never these codes, to the enclosing catch.
             var seen: std.bit_set.Static(256) = .empty;
             for (ranges[0..used]) |range| seen.set(@intCast(range.first));
-            for (labels.errorNames(), 1..) |name, code| {
+            const start = used;
+            for (1..labels.errorNames().len + 1) |code| {
                 if (seen.isSet(code)) continue;
                 ranges[used] = .{ .first = code, .last = code };
-                storage[n_cases] = .{ .ranges = ranges[used..][0..1], .arm = other.? };
-                storage[n_cases].arm.forwarded_error = name;
                 used += 1;
-                n_cases += 1;
             }
+            n_cases += try reader.errorCases(arena, storage[n_cases..], other.?, labels.errorNames(), ranges[start..used]);
         }
         // Only after proving coverage can the last arm serve as the default.
         if (used == labels.count()) {
@@ -676,10 +678,37 @@ const Reader = struct {
         return br.operand;
     }
 
-    fn forward(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, block: Zir.UnwrappedSwitchBlock) !Arm {
-        const a = try r.arm(body, index, true);
-        if (a.result != (block.payload_capture_placeholder.unwrap() orelse r.target).toRef()) return error.UnsupportedExpression;
-        return a;
+    // Direct returns forward one name per edge. Lower a statement body once,
+    // with a capture covering exactly the errors that reach it.
+    fn errorCases(r: Reader, arena: Allocator, out: []Case, a: Arm, names: []const []const u8, codes: []const Range) !usize {
+        if (!a.terminal_statements) {
+            for (codes, 0..) |item, n| {
+                out[n] = .{ .ranges = codes[n..][0..1], .arm = a };
+                out[n].arm.forwarded_error = names[@intCast(item.first - 1)];
+            }
+            return codes.len;
+        }
+        const capture = try arena.create(Arm.ErrorCapture);
+        capture.* = .{
+            .ref = (r.zir.getSwitchBlock(r.target).payload_capture_placeholder.unwrap() orelse r.target).toRef(),
+            .names = names,
+            .codes = codes,
+        };
+        out[0] = .{ .ranges = codes, .arm = a };
+        out[0].arm.error_capture = capture;
+        return 1;
+    }
+
+    fn forward(r: Reader, body: []const Inst.Index, capture: Inst.Ref) bool {
+        const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
+        if (end.tag != .ret_node or end.data.un_node.operand != capture) return false;
+        // Even `return e` needs statement lowering when the prong registers
+        // a cleanup. AstGen emits its body on the return edge.
+        for (body[0 .. body.len - 1]) |i| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
+            .save_err_ret_index, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry, .dbg_stmt, .dbg_var_val => {},
+            else => return false,
+        };
+        return true;
     }
 
     fn statementArm(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
@@ -737,6 +766,10 @@ const Reader = struct {
         if (r.mode == .known_statement or r.mode == .dispatch) return .init(raw[skip..], .void_value, index);
         // AstGen saves the error trace at entry to each catch switch prong.
         var body = if (first.tag == .save_err_ret_index) raw[1..] else raw[skip..];
+        const exits = r.mode == .returns or r.mode == .catch_return or r.mode == .error_statement;
+        const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union or r.mode == .error_statement;
+        if (forwarding and (!exits or body.len == 0)) return error.UnsupportedExpression;
+        if (forwarding and r.forward(body, capture)) return .init(body, capture, index);
         var reader = r;
         // Only prong exits target the enclosing label. Label expressions
         // still break_inline to the switch itself.
@@ -754,38 +787,26 @@ const Reader = struct {
             reader.target = i;
             body = nested;
         }
-        if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
+        if (!forwarding) if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
         // Sema validates the target against the enclosing loop and visits
         // the entire arm, including any statements before an exit.
         if ((r.mode == .loop_statement or r.mode == .inline_loop) and body.len != 0)
             return .init(body, .void_value, index);
         // Statement lowering visits the whole body, including its stores.
         if (r.mode == .statement) return r.statementArm(body, index);
-        if (body.len != 0) {
+        if (!forwarding and body.len != 0) {
             const last = body[body.len - 1];
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error) return .init(body, last.toRef(), index);
         }
-        const exits = r.mode == .returns or r.mode == .catch_return or r.mode == .error_statement;
-        const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union or r.mode == .error_statement;
         const value = if (exits) blk: {
             if (body.len == 0) return error.UnsupportedBody;
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
-            // Only forwarding needs the return operand for error remapping.
-            // Other exits must visit every statement before the return.
-            if (!forwarding and (end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or (catching and end.tag == .condbr)))
+            if (end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or (catching and end.tag == .condbr))
                 return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
+            if (forwarding) return error.UnsupportedExpression;
             if (end.tag == .@"break" and r.mode == .catch_return) break :blk try r.result(body, .@"break");
-            if (end.tag == .condbr and catching) {
-                const test_ref = r.zir.extraData(Inst.CondBr, end.data.pl_node.payload_index).data.condition;
-                if (body.len < 2 or test_ref != body[body.len - 2].toRef()) return error.UnsupportedBody;
-                const test_inst = r.zir.instructions.get(@backingInt(body[body.len - 2]));
-                if (test_inst.tag != .ret_is_non_err) return error.UnsupportedBody;
-                break :blk test_inst.data.un_node.operand;
-            }
             if (end.tag == .@"break") return r.statementArm(body, index);
-            if (end.tag == .ret_err_value) break :blk body[body.len - 1].toRef();
-            if (end.tag != .ret_node) return error.UnsupportedBody;
-            break :blk end.data.un_node.operand;
+            return error.UnsupportedBody;
         } else try reader.result(body, .@"break");
         if (value == .void_value) return error.UnsupportedExpression;
         // Sema follows the result ref. Never let it skip an independent
