@@ -9608,6 +9608,19 @@ const NamedParams = struct {
         return .{ .incomplete = identity };
     }
 
+    // AstGen rejects ambiguous references. A nested struct's own name
+    // lives in its parent, outside both its member table and the file.
+    pub fn nestedSelfPointer(params: *NamedParams, ref: Inst.Ref) !?Program.Element {
+        const e = params.enclosing orelse return null;
+        if (e.source != null or e.factory != null) return null;
+        const p = &params.file.program;
+        if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+        const path = e.prefix[params.file.path.len + 1 ..];
+        const parts = std.mem.cutScalarLast(u8, path, ':') orelse return null;
+        if (!std.mem.eql(u8, parts[1], try p.declName(ref)) or namespace.structIndex(&p.zir, e.owner.toRef()) == null) return null;
+        return try params.incompleteType(.{ .file = params.sema.files.by_path.getIndex(params.file.path).?, .container = e.owner, .name = path });
+    }
+
     pub fn pointerIdentity(params: *NamedParams, ref: Inst.Ref) !Program.Element {
         return params.scopedPointerIdentity(ref, if (params.enclosing) |e| e.container() else null);
     }
@@ -35579,13 +35592,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (obj == .incomplete_pointer) {
             if (spec != null or !sig.runtime(0) or sig.callbacks.isSet(0)) return error.UnsupportedSignature;
             const first = sig.parameter(0);
-            if (first.passing == .value and first.elem == .record) {
-                // The pointer only established namespace identity. Now that
-                // the signature supplies a complete layout, snapshot it below.
+            if (first.elem == .record and (first.passing == .value or first.passing == .read_only or first.passing == .writable)) {
                 const ns = scope.file_namespace;
                 const record = first.elem.record;
                 if (!ns.identifies(s.files, record)) return error.TypeMismatch;
-                receiver = .{ .ty = record, .ptr = obj.incomplete_pointer.ptr, .borrow = .read_only };
+                const ptr = obj.incomplete_pointer;
+                receiver_writable = ptr.writable;
+                receiver = .{ .ty = record, .ptr = ptr.ptr, .borrow = if (ptr.writable) .writable else .read_only, .writer = ptr.base, .borrows_local = ptr.local };
             } else {
                 const span = try sig.place(&frame.layout, 0);
                 frame.inputs[span.start] = try incompleteArgument(obj, first);

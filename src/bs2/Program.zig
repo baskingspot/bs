@@ -6486,8 +6486,10 @@ fn errorSingle(p: *const Program, ptr: pointer.Type, set: ?ErrorSet, resolver: a
             }
             // A caught pointer can be a method receiver. Register its namespace
             // for file declarations as well as siblings of the callee.
-            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(elem) == .decl_val)
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(elem) == .decl_val) {
+                if (try resolver.nestedSelfPointer(ptr.elem)) |self| break :child self;
                 break :child try resolver.pointerIdentity(ptr.elem);
+            }
             break :child try p.optionalChild(ptr.elem, resolver);
         };
         break :child .{ .scalar = try singleChild(ptr.elem, ptr.passing) };
@@ -6953,6 +6955,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             }
             if (try resolver.enumPointer(index, if (generic.captureSlot(p.zir, i)) |slot| .{ .capture = slot } else .{ .named = i })) |elem| break :blk elem;
             if (generic.captureSlot(p.zir, i)) |slot| if (try resolver.capturedRecord(slot)) |r| break :blk .{ .record = r };
+            if (try resolver.nestedSelfPointer(ref)) |identity| break :blk identity;
             if (p.tag(i) == .decl_val) if (try resolver.siblingResult(ref)) |sibling| if (sibling == .record) break :blk .{ .record = sibling.record };
             if (try resolver.packedPointee(ref, index == 0 and passing == .writable))
                 break :blk try resolver.resolve(&sig, index, ref, &passing);

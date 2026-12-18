@@ -2750,6 +2750,48 @@ test "a callback returns its parent address without needing the parent layout in
     , "run", 42);
 }
 
+test "nested fallible pointers keep their method receiver identity" {
+    const head =
+        \\const E = error{Busy};
+        \\const Outer = struct {
+        \\    inner: Inner,
+        \\    const Inner = struct {
+        \\        n: u8,
+    ;
+    const open = "fn open(p: *Inner) E!*Inner { return p; }";
+    const read = "fn read(p: *const Inner) u8 { return p.n; }";
+    const tail =
+        \\    };
+        \\};
+        \\export fn run() u8 {
+        \\    var outer = Outer{ .inner = .{ .n = 42 } };
+        \\    const p = Outer.Inner.open(&outer.inner) catch return 1;
+        \\    return p.read();
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ open ++ read ++ tail, "run", 42);
+    try testing.expectError(error.Lowering, s.begin(head ++ "const Inner = struct { n: u8 };" ++ open ++ read ++ tail, "run"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ open ++ "fn read(p: *const Other) u8 { return p.n; }" ++ tail ++ "const Other = struct { n: u8 };", "run"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn open(p: *Inner) E!*const Inner { return p; }" ++ "fn read(p: *Inner) u8 { return p.n; }" ++ tail, "run"));
+
+    // No enclosing field has demanded Inner's layout before the call.
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Inner = struct {
+        \\        fn open() error{Busy}!*Inner { return error.Busy; }
+        \\        fn close(_: *Inner) void {}
+        \\    };
+        \\};
+        \\export fn run() u8 {
+        \\    const p = Outer.Inner.open() catch return 17;
+        \\    p.close();
+        \\    return 1;
+        \\}
+    , "run", 17);
+}
+
 test "a nested callback preserves both the error status and the opaque result address" {
     const source =
         \\const Alignment = enum(u6) { one, two, four, _ };
