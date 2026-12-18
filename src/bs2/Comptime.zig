@@ -24,7 +24,7 @@ pub const max_values = 65536;
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
-pub const Result = union(enum) { word: Program.Result, literal: Literal, float_literal: f128, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue };
+pub const Result = union(enum) { word: Program.Result, literal: Literal, float_literal: f128, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, array: struct { lane: Int, bytes: []u8 } };
 pub const Value = struct { result: Result, bits: u64 };
 
 gpa: Allocator,
@@ -132,6 +132,10 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     if (output) |out| {
         try out.read(parent.arena, &graph.mem, bits);
         return .{ .result = .{ .word = .plain_void }, .bits = 0 };
+    }
+    if (ty == .array) {
+        for (ty.array.bytes, 0..) |*byte, i| byte.* = @intCast(try graph.mem.load(bits + i, 1));
+        return .{ .result = ty, .bits = 0 };
     }
     return .{ .result = ty, .bits = bits };
 }

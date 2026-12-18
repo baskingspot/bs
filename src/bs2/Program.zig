@@ -594,6 +594,8 @@ pub const Record = struct {
         for (x.args, y.args) |left, right| {
             if (left == .enum_arg) {
                 if (right != .enum_arg or !std.mem.eql(u8, left.enum_arg, right.enum_arg)) return false;
+            } else if (left == .options) {
+                if (!left.sameOptions(right)) return false;
             } else if (!std.meta.eql(left, right)) return false;
         }
         return true;
@@ -675,15 +677,23 @@ pub fn element(p: *const Program, ref: Inst.Ref) !Element {
 pub const Array = struct {
     elem: Element,
     operands: []const Inst.Ref,
+    /// Instead of ZIR operands, a block initializer supplies the caller's
+    /// immutable copy of the interpreter's little-endian storage.
+    evaluated: ?[]const u8 = null,
     /// Coerced storage bits. The terminator isn't an initializer operand.
     sentinel: ?u64,
 
-    pub fn storageCount(len: u64, sentinel: ?u64) !u64 {
-        return std.math.add(u64, len, @intFromBool(sentinel != null));
+    pub fn storageCount(length: u64, sentinel: ?u64) !u64 {
+        return std.math.add(u64, length, @intFromBool(sentinel != null));
+    }
+
+    pub fn len(a: Array) usize {
+        if (a.evaluated) |bytes| return @divExact(bytes.len, a.elem.layout().size);
+        return a.operands.len;
     }
 
     pub fn layout(a: Array) !Layout {
-        return a.elem.layout().array(try storageCount(a.operands.len, a.sentinel));
+        return a.elem.layout().array(try storageCount(a.len(), a.sentinel));
     }
 };
 
@@ -721,6 +731,24 @@ pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
     if (body.len == 3 and p.tag(body[1]) == .embed_file and p.data(body[1]).un_node.operand == body[0].toRef() and
         try p.result(body) == body[1].toRef()) return .{ .embed = bytes };
     return null;
+}
+
+// Recognize a break loading a local array without executing scalar blocks
+// speculatively. Sema checks the statements and the actual result type.
+pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+    const init_body = decl.value_body orelse return null;
+    if (init_body.len != 2 or p.tag(init_body[0]) != .block) return null;
+    const root = init_body[0];
+    if ((p.result(init_body) catch return null) != root.toRef()) return null;
+    const body = p.blockBody(root);
+    if (body.len == 0) return null;
+    const load = (p.result(body) catch return null).toIndex() orelse return null;
+    if (p.tag(load) != .load) return null;
+    const alloc = p.data(load).un_node.operand.toIndex() orelse return null;
+    if (p.tag(alloc) != .alloc_comptime_mut) return null;
+    const ty = p.data(alloc).un_node.operand.toIndex() orelse return null;
+    return if (p.tag(ty) == .array_type) root else null;
 }
 
 pub fn constantArray(p: *const Program, decl: Decl) !?aggregate.ArrayInit {
@@ -1195,6 +1223,12 @@ pub const Argument = union(enum) {
     // and its type argument. Re-read the member from this revision's ZIR.
     pub const Callback = struct { file: []const u8, name: []const u8, factory_type: ?TypeValue = null };
 
+    fn sameOptions(a: Argument, b: Argument) bool {
+        if (b != .options or a.options.fields.len != b.options.fields.len) return false;
+        for (a.options.fields, b.options.fields) |x, y| if (!x.same(y)) return false;
+        return true;
+    }
+
     // Fresh instances borrow the revision's ZIR. Replay must not keep
     // references into the previous snapshot, even for forwarded arguments.
     pub fn clone(arena: Allocator, args: []const Argument) ![]const Argument {
@@ -1430,9 +1464,50 @@ pub const Factory = struct {
     }
 
     fn capturedType(f: *const Factory, p: *const Program, body: []const Inst.Index) !?Inst.Ref {
-        if (body.len != 2) return null;
-        const slot = generic.captureSlot(p.zir, body[0]) orelse return null;
-        if (try p.result(body) != body[0].toRef()) return null;
+        if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
+        if (p.tag(body[0]) == .decl_val) return f.memberType(p, try p.declName(body[0].toRef()));
+        return f.typeCapture(p, body[0]);
+    }
+
+    pub fn memberType(f: *const Factory, p: *const Program, name: []const u8) !?Inst.Ref {
+        const idx = try p.findMember(.local, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
+        const decl = p.zir.getDeclaration(idx);
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+        const body = decl.value_body orelse return null;
+        if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
+        try p.checkDecl(decl);
+        const block = body[0];
+        if (p.tag(block) != .block) return f.typeCapture(p, block);
+
+        // Only fold a pure width comparison. No other work in the condition
+        // or selected arm may disappear when resolving a signature.
+        const seq = p.blockBody(block);
+        if (seq.len != 4 and seq.len != 5) return null;
+        if (p.tag(seq[seq.len - 1]) != .condbr) return null;
+        const branch = try p.conditional(block);
+        const cmp = seq[seq.len - 2];
+        if (branch.condition != cmp.toRef() or p.tag(seq[1]) != .bit_size_of or p.data(seq[1]).un_node.operand != seq[0].toRef()) return null;
+        const op = comparisonOp(p.tag(cmp)) orelse return null;
+        const bin = p.storeOperands(cmp);
+        if (bin.lhs != seq[1].toRef()) return null;
+        if (seq.len == 5) {
+            if (p.tag(seq[2]) != .int or bin.rhs != seq[2].toRef()) return null;
+        } else if (bin.rhs.toIndex() != null) return null;
+        const ty = try f.typeCapture(p, seq[0]) orelse return null;
+        const bits = (try intType(ty)).bits();
+        const arm = if (std.math.compare(@as(i128, bits), op, try p.integer(bin.rhs))) branch.yes else branch.no;
+        if (try p.breakTarget(arm[arm.len - 1]) != block) return error.UnsupportedSignature;
+        const ref = try p.result(arm);
+        if (arm.len == 1 and ref.toIndex() == null) {
+            _ = try Scalar.fromRef(ref);
+            return ref;
+        }
+        if (arm.len != 2 or ref != arm[0].toRef()) return null;
+        return f.typeCapture(p, arm[0]);
+    }
+
+    fn typeCapture(f: *const Factory, p: *const Program, inst: Inst.Index) !?Inst.Ref {
+        const slot = generic.captureSlot(p.zir, inst) orelse return null;
         const arg = try f.capture(p, slot);
         if (arg != .type_arg or arg.type_arg != .ref) return error.UnsupportedSignature;
         return arg.type_arg.ref;
@@ -1473,6 +1548,58 @@ pub fn selectCapturedEnum(p: *const Program, arena: Allocator, block: Zir.Unwrap
     return selected;
 }
 
+// Bind Config(T) in the factory's file. Only a direct struct return is
+// safe to inspect without evaluating the helper's body.
+fn factoryOptions(p: *const Program, arena: Allocator, schema: generic.Call, args: []const Argument, call: Inst.Index, expr: []const Inst.Index) !Argument {
+    if (schema.count != 1) return error.UnsupportedSignature;
+    const source = try schema.typeArgument(p.zir, 0);
+    if (source != .parameter or args[source.parameter] != .type_arg) return error.UnsupportedSignature;
+    const index = p.decls.getIndex(schema.name) orelse return error.UnknownFunction;
+    const decl = p.decls.values()[index];
+    try p.checkDecl(decl);
+    var buf: [1]generic.Parameter = undefined;
+    var site: generic.Site = .declaration;
+    const spec = try p.genericSignature(decl, &buf, null, null, &site) orelse return error.UnsupportedSignature;
+    if (spec.params.len != 1 or !spec.params[0].isTypeArgument()) return error.UnsupportedSignature;
+    var config = try p.returnedStruct(index, args[source.parameter..][0..1]) orelse return error.UnsupportedSignature;
+    const record = try config.layout(arena, p);
+    const init = (try p.result(expr)).toIndex() orelse return error.TypeMismatch;
+    for (expr[0 .. expr.len - 1]) |i| {
+        if (i == init) continue;
+        switch (p.tag(i)) {
+            .validate_struct_init_result_ty, .struct_init_field_type, .int, .negate => {},
+            else => return error.UnsupportedExpression,
+        }
+    }
+    if (p.tag(init) == .struct_init_empty_result) return error.MissingMember;
+    const literal = aggregate.structInit(&p.zir, init, try arena.alloc(aggregate.InitField, record.fields.len)) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.MissingMember,
+        else => return err,
+    };
+    if (literal.ty != call.toRef()) return error.TypeMismatch;
+    if (literal.fields.len != record.fields.len) return error.MissingMember;
+    // Serialize in declaration order, independent of initializer order.
+    const fields = try arena.alloc(Option, record.fields.len);
+    for (literal.fields, 0..) |item, i| {
+        const field = try record.initField(literal.fields, i);
+        if (field.ty != .scalar or field.default_body != null) return error.UnsupportedSignature;
+        fields[try record.fieldIndex(item.name)] = .{ .name = field.name, .value = try p.scalarOption(field.ty.scalar, item.operand) };
+    }
+    return .{ .options = .{ .schema = p.tree.getNodeSource(p.zir.getStructDecl(config.owner).src_node), .fields = fields } };
+}
+
+pub fn scalarOption(p: *const Program, ty: Scalar, ref: Inst.Ref) !Option.Value {
+    if (ty == .boolean) return switch (ref) {
+        .bool_true, .bool_false => .{ .boolean = ref == .bool_true },
+        else => error.TypeMismatch,
+    };
+    if (ty != .integer) return error.UnsupportedSignature;
+    if (ref == .bool_true or ref == .bool_false) return error.TypeMismatch;
+    const n = try p.integer(ref);
+    if (!ty.integer.fits(n)) return error.OutOfRange;
+    return .{ .integer = .{ .ty = ty.integer, .number = n } };
+}
+
 /// A direct call with literal arguments (including target-selected enum
 /// tags) and an unconditional struct return. Check whole bodies for effects.
 pub fn factory(p: *const Program, arena: Allocator, body: []const Inst.Index, abi: ?std.Target.Abi) !?Factory {
@@ -1499,19 +1626,27 @@ pub fn factory(p: *const Program, arena: Allocator, body: []const Inst.Index, ab
             continue;
         }
         const ref = try p.result(expr);
-        if (!param.is_comptime or (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef()))) return null;
+        if (!param.is_comptime) return null;
+        if (param.ty == .type_call) {
+            arg.* = try p.factoryOptions(arena, param.ty.type_call, args[0..pos], call.inst, expr);
+            continue;
+        }
+        if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
         if (param.isTypeArgument()) {
             _ = try p.typeValue(ref).scalar();
             arg.* = .{ .type_arg = .{ .ref = ref } };
         } else {
             const ty = switch (param.ty) {
-                .parameter => |i| if (args[i] == .type_arg) try args[i].type_arg.integer() else return null,
-                .ref => |ty| try intType(ty),
+                .parameter => |i| if (args[i] == .type_arg) try args[i].type_arg.scalar() else return null,
+                .ref => |ty| try Scalar.fromRef(ty),
                 else => return null,
             };
-            const n = try p.integer(ref);
-            if (!ty.fits(n)) return error.OutOfRange;
-            arg.* = .{ .value_arg = .{ .ty = .{ .integer = ty }, .bits = @intCast(n & storageWidth(ty).mask()) } };
+            const bits: u64 = switch (try p.scalarOption(ty, ref)) {
+                .boolean => |b| @intFromBool(b),
+                .integer => |v| @intCast(v.number & ty.storage().mask()),
+                .tag, .optional_bytes => unreachable,
+            };
+            arg.* = .{ .value_arg = .{ .ty = ty, .bits = bits } };
         }
     }
     return result_factory;
@@ -2109,9 +2244,7 @@ pub const Signature = struct {
                 } else if (a.instance[index] == .enum_arg) {
                     if (b.instance[index] != .enum_arg or !std.mem.eql(u8, a.instance[index].enum_arg, b.instance[index].enum_arg)) return false;
                 } else if (a.instance[index] == .options) {
-                    const fields = a.instance[index].options.fields;
-                    if (b.instance[index] != .options or fields.len != b.instance[index].options.fields.len) return false;
-                    for (fields, b.instance[index].options.fields) |x, y| if (!x.same(y)) return false;
+                    if (!a.instance[index].sameOptions(b.instance[index])) return false;
                 } else if (a.instance[index] == .tuple) {
                     const fields = a.instance[index].tuple;
                     if (b.instance[index] != .tuple or fields.len != b.instance[index].tuple.len) return false;
@@ -2915,6 +3048,18 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], scope);
     try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, .step);
     return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback, .poll = poll };
+}
+
+pub fn comparisonOp(op: Inst.Tag) ?std.math.CompareOperator {
+    return switch (op) {
+        .cmp_eq => .eq,
+        .cmp_neq => .neq,
+        .cmp_lt => .lt,
+        .cmp_lte => .lte,
+        .cmp_gt => .gt,
+        .cmp_gte => .gte,
+        else => null,
+    };
 }
 
 pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {

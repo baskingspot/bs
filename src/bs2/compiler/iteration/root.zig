@@ -228,6 +228,14 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             }
             if (tree.tokenTag(local.ast.mut_token) != .keyword_var) return error.UnsupportedBody;
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
+            // In a comptime scope AstGen omits the debug binding. The
+            // store itself completes the declaration.
+            if (scope == .runtime_body and local.comptime_token == null and z.tag(ptr) == .alloc_comptime_mut and
+                z.data(ptr).un_node.src_node.toAbsolute(scope.runtime_body) == stmt)
+            {
+                n += 1;
+                continue;
+            }
             const expected: Inst.Tag = if (local.comptime_token == null) .alloc_mut else .alloc_comptime_mut;
             pos += 1;
             if (z.tag(ptr) != expected or pos == body.len or z.tag(body[pos]) != .dbg_var_ptr or z.data(body[pos]).str_op.operand != ptr.toRef()) return error.UnsupportedBody;

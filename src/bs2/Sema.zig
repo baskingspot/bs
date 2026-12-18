@@ -500,6 +500,7 @@ scalars: std.ArrayList(Observation),
 imports: std.ArrayList(ImportObservation),
 evaluation: *Comptime,
 receivers: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Comptime.RecordOutput),
+arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Program.Array),
 comptime_argument: bool,
 evaluations: std.ArrayList(struct { order: u32, reached: Target }),
 outer: ?*Sema,
@@ -624,6 +625,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .imports = .empty,
         .evaluation = evaluation,
         .receivers = .empty,
+        .arrays = .empty,
         .comptime_argument = false,
         .evaluations = .empty,
         .outer = null,
@@ -745,6 +747,15 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Comptime
         const value = if (enum_field)
             try s.infer(p.data(root).@"break".operand, 0, null)
         else if (initializer) try s.initializerValue(root) else try s.infer(root.toRef(), 0, null);
+        if (initializer and value == .sequence) {
+            const seq = value.sequence;
+            if (!seq.array or seq.sentinel != .none or seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedExpression;
+            const size = (try seq.elem.layout().array(try seq.fixedLen(s))).size;
+            if (size == 0 or size > Comptime.max_values) return error.NoSpaceLeft;
+            result.* = .{ .array = .{ .lane = seq.elem.scalar.integer, .bytes = try parent.symbols.alloc(u8, size) } };
+            try s.endReturn(seq.ptr);
+            return s.finish(.qword);
+        }
         if (value == .float_literal) break :blk .{ .float_literal = value.float_literal };
         if (value == .integer and value.integer == .literal) break :blk .{ .literal = value.integer.literal };
         const ty, const ref = try s.localWord(value);
@@ -1002,7 +1013,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 } else try s.bindDiscard(ref);
             },
             .ensure_result_used => {
-                if (tree.fullFor(stmt) != null or (s.folded_return != null and tree.fullWhile(stmt) != null)) {
+                if (tree.fullFor(stmt) != null or tree.fullWhile(stmt) != null) {
                     const loop = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                     if (try s.lowerLoop(stmt, loop, .plain_void, null)) return error.UnsupportedBody;
                     continue;
@@ -1344,7 +1355,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         // Rebind on every replay. Arguments identify the specialization;
         // its enclosing definition gates reuse of each demanded method.
         var f = factory;
-        f.args = try s.symbols.dupe(Program.Argument, factory.args);
+        f.args = try Program.Argument.clone(s.symbols, factory.args);
         return s.bindMethod(function.file, try s.factoryScope(function.file, f), member.index);
     }
     return s.bindMethod(function.file, .{ .source = null, .prefix = function.file.symbols[function.index], .owner = member.owner, .factory = null }, member.index);
@@ -1366,6 +1377,18 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
         };
         return s.dataBinding(target, .lexical, order, found.file.declaration(found.index orelse return null), reached);
     }
+    if (s.caller.enclosing) |e| if (e.factory != null) {
+        const p = &s.file.program;
+        const name = target.start.decl;
+        if (try p.findMember(.local, p.zir.typeDecls(e.owner), name)) |index| {
+            const decl = p.zir.getDeclaration(index);
+            if (p.arrayBlock(decl) == null) return null;
+            try p.checkDecl(decl);
+            var bound: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ e.prefix, name }));
+            bound.enclosing = e;
+            return s.dataBinding(target, .lexical, order, bound, .empty);
+        }
+    };
     const index = s.file.program.decls.getIndex(target.start.decl) orelse return null;
     const bound = s.file.declaration(index);
     try s.file.program.checkDecl(bound.decl);
@@ -1480,6 +1503,25 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     return value;
 }
 
+fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index) anyerror!Program.Array {
+    // Charge the initializer once per caller, even for repeated subscripts.
+    // A literal edited into a block needs a new evaluation in source order.
+    if (s.replaying) return error.UnsupportedExpression;
+    const key = .{ bound.file, root };
+    if (s.arrays.get(key)) |array| return array;
+    const node = bound.file.program.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
+    const value = try s.evaluate(bound, root, node);
+    if (value.result != .array) return error.TypeMismatch;
+    const array: Program.Array = .{
+        .elem = .{ .scalar = .{ .integer = value.result.array.lane } },
+        .operands = &.{},
+        .evaluated = value.result.array.bytes,
+        .sentinel = null,
+    };
+    try s.arrays.put(s.arena, key, array);
+    return array;
+}
+
 fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound: Files.Decl, reached: std.ArrayList(Files.Namespace)) !?Binding {
     // Replay rebinds the data, so its length reads belong to this binding,
     // not to separate observations in the caller's instruction stream.
@@ -1487,19 +1529,23 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     const p = &bound.file.program;
     const decl = bound.decl;
     const str = try p.constantString(decl);
-    if (target.fields.len != 0 and str == null) return null;
+    const block = if (scope == .lexical) p.arrayBlock(decl) else null;
+    if (target.fields.len != 0 and str == null and block == null) return null;
+    const computed = if (block) |root| try s.blockArray(bound, root) else null;
     return .{
         .decl = bound,
         .dependency = .{
             .target = target,
             .scope = scope,
-            .order = order,
+            .order = if (computed != null) s.next_order else order,
             .exact_bytes = false,
             .string_form = if (str != null and str.? == .array) .array else if (str != null and decl.type_body != null) .slice else .pointer,
             .inferred_source = null,
             .assigned_from = null,
             .kind = if (decl.kind == .@"var" and scope != .local)
                 .{ .global = try p.global(decl) }
+            else if (computed) |array|
+                .{ .data = array }
             else if (str) |value|
                 .{ .string = switch (value) {
                     .literal, .array => |bytes| .{ .literal = bytes },
@@ -1681,7 +1727,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 const next = current.dependency.kind;
                 switch (old.kind) {
                     .data => |array| {
-                        if (next != .data or array.operands.len != next.data.operands.len or !array.elem.same(next.data.elem)) break;
+                        if (next != .data or array.len() != next.data.len() or !array.elem.same(next.data.elem)) break;
                         if (Sentinel.from(array.sentinel) != Sentinel.from(next.data.sentinel)) break;
                     },
                     .string => |str| {
@@ -2431,11 +2477,16 @@ const LayoutQuery = struct {
         const p = &q.file.program;
         const ref = try p.typeOperand(operand);
         if (try pointer.decode(&p.zir, ref)) |ptr| return Program.Element.sliceType(ptr);
-        if (ref.toIndex()) |i| if (p.tag(i) == .param_comptime) {
-            const ty = try q.resolveType(ref, 0);
-            if (ty == .pointer) return .{ .slice = try Program.Element.Slice.fromInfo(ty.pointer) };
-            return .{ .scalar = try ty.scalar() };
-        };
+        if (ref.toIndex()) |i| {
+            if (p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null) {
+                const ty = try q.resolveType(ref, 0);
+                if (ty == .pointer) return .{ .slice = try Program.Element.Slice.fromInfo(ty.pointer) };
+                return .{ .scalar = try ty.scalar() };
+            }
+            if (p.tag(i) == .decl_val and q.scalar == null) if (q.sema.caller.context(q.sema.symbols)) |c| {
+                if (try c.factory.memberType(p, try p.declName(ref))) |ty| return p.element(ty);
+            };
+        }
         return p.element(ref);
     }
 
@@ -2681,7 +2732,7 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
                     .float => |width| .{ .float = .{ .width = width, .bits = evaluated.bits } },
                     .optional => return error.UnsupportedExpression,
                 },
-                .optional_literal, .optional_int, .type_value => return error.UnsupportedExpression,
+                .optional_literal, .optional_int, .type_value, .array => return error.UnsupportedExpression,
             };
             return s.coerceScalar(value, init_value.ty);
         }
@@ -2812,7 +2863,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
             const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
-            const op = comparisonOp(tag);
+            const op = Program.comparisonOp(tag).?;
             if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, op);
             if (lhs == .boolean and rhs == .boolean and (op == .eq or op == .neq))
                 return .{ .boolean = (lhs.boolean == rhs.boolean) == (op == .eq) };
@@ -3116,7 +3167,7 @@ fn evaluate(s: *Sema, owner: Files.Decl, root: Inst.Index, node: Ast.Node.Index)
         if (s.diagnostic == null and s.reason == null) switch (err) {
             error.BranchQuotaExceeded => s.report(file, file.program.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.quota }),
             error.UnexpectedRemainder => s.report(file, file.program.tree.nodeToSpan(node), .unexpected_remainder),
-            error.RuntimeArgument, error.ComptimeExtern, error.Overflow, error.DivisionByZero, error.ReachedUnreachable, error.OutOfBounds, error.OutOfRange, error.DepthExceeded, error.BudgetExceeded, error.Exhausted, error.NoSpaceLeft => s.report(file, file.program.tree.nodeToSpan(node), .{ .comptime_failure = err }),
+            error.RuntimeArgument, error.ComptimeExtern, error.Overflow, error.DivisionByZero, error.ReachedUnreachable, error.OutOfBounds, error.OutOfRange, error.DepthExceeded, error.BudgetExceeded, error.Exhausted, error.NoSpaceLeft, error.Uninitialized => s.report(file, file.program.tree.nodeToSpan(node), .{ .comptime_failure = err }),
             else => {},
         };
         return err;
@@ -4167,6 +4218,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .array_cat => return s.arrayCat(p.storeOperands(i), depth + 1),
         .decl_val => {
             const name = try p.declName(ref);
+            if (s.caller.context(s.symbols)) |c| if (try c.factory.memberType(p, name)) |ty| {
+                return .{ .type_value = p.typeValue(ty) };
+            };
             if (p.decls.get(name)) |decl| {
                 if (p.tree.nodeTag(decl.src_node) == .fn_decl)
                     return .{ .function = .{ .returned = try s.functionArgument(ref, depth) } };
@@ -4241,7 +4295,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const scalar = try s.scalarValue(.{ .integer = lane }, args.rhs, depth + 1);
             return .{ .byte_vector = .{ .mask_width = width, .lane = lane, .operand = .{ .kind = .splat, .ref = scalar } } };
         },
-        .cmp_eq, .cmp_neq => |tag| return switch (try s.lowerComparison(i, comparisonOp(tag), depth)) {
+        .cmp_eq, .cmp_neq => |tag| return switch (try s.lowerComparison(i, Program.comparisonOp(tag).?, depth)) {
             .mask => |mask| .{ .bool_vector = mask },
             .scalar => |edge| .{ .boolean = try s.edgeValue(edge) },
         },
@@ -4529,7 +4583,7 @@ fn dataLocal(s: *Sema, binding: Binding) !Local {
     const kind = binding.dependency.kind;
     if (kind == .global) return error.TypeMismatch;
     const ptr = try s.dataAddress(binding);
-    const len = try s.coerce(.{ .literal = if (kind == .string) kind.string.bytes().len else kind.data.operands.len }, usize_type);
+    const len = try s.coerce(.{ .literal = if (kind == .string) kind.string.bytes().len else kind.data.len() }, usize_type);
     return .{ .sequence = .{
         .elem = if (kind == .string) .{ .scalar = .{ .integer = byte } } else kind.data.elem,
         .ptr = ptr,
@@ -7126,11 +7180,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             },
             .store_node => {
                 const store = p.storeOperands(inst);
-                const declaration = pos + 1 < parts[0].len and p.tag(parts[0][pos + 1]) == .dbg_var_ptr;
+                const debug_binding = pos + 1 < parts[0].len and p.tag(parts[0][pos + 1]) == .dbg_var_ptr;
                 // Validation paired the private index with the following for.
                 // A user's comptime usize can have the same zero initializer.
-                if (p.tree.fullFor(statements[count]) != null) continue;
-                if (p.tree.nodeTag(statements[count]) == .simple_var_decl and !declaration and iteration.isCounter(p.zir, store)) continue;
+                const node = statements[count];
+                if (p.tree.fullFor(node) != null) continue;
+                const declaration = p.tree.nodeTag(node) == .simple_var_decl;
+                if (declaration and !debug_binding and p.tree.fullFor(p.tree.simpleVarDecl(node).ast.init_node.unwrap().?) != null) continue;
                 count += 1;
                 if (declaration) {
                     const alloc = store.lhs.toIndex().?;
@@ -7141,12 +7197,17 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         }
                     }
                     if (p.addresses.contains(store.lhs)) return error.UnsupportedBody;
-                    if (p.tag(alloc) == .alloc_comptime_mut) {
+                    if (debug_binding and p.tag(alloc) == .alloc_comptime_mut) {
                         s.variables.putAssumeCapacityNoClobber(store.lhs, try s.inlineVariable(alloc, store.rhs));
                         continue;
                     }
                     const ty = try s.localScalar(try s.boundType(p.data(alloc).un_node.operand));
-                    const seed_ref = try s.scalarValue(ty, store.rhs, 0);
+                    // An implicit comptime local can narrow a known index.
+                    // The interpreter checks its actual value on every trip.
+                    const seed_ref = if (!debug_binding and ty == .integer)
+                        try s.intCast(try s.expression(store.rhs, 0, ty.integer), ty.integer, true)
+                    else
+                        try s.scalarValue(ty, store.rhs, 0);
                     s.variables.putAssumeCapacityNoClobber(store.lhs, .{ .ty = ty, .ref = seed_ref });
                 } else try s.assign(store, null);
             },
@@ -7164,7 +7225,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const guard = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                 const node = statements[count - 1];
                 if (!iteration.guardedExit(p.tree, node) and !iteration.simpleIf(p.tree, node, false)) {
-                    if (try s.statementIf(guard, node, result, 0)) return error.UnsupportedBody;
+                    // The initializer's selected arm still lacks dbg_var_*
+                    // bindings. Match its locals at stores, as at the top level.
+                    const arm_result = if (p.arrayBlock(s.caller.decl) != null) null else result;
+                    if (try s.statementIf(guard, node, arm_result, 0)) return error.UnsupportedBody;
                     continue;
                 }
                 const cond = try p.ifBlock(guard);
@@ -7370,7 +7434,7 @@ fn loopWrites(s: *Sema, updates: Program.LoopUpdates, snapshot: Inst.Ref, writes
     const p = &s.file.program;
     var has_break = updates.ends_break;
     for (updates.parts) |part| for (part) |inst| {
-        if (p.tag(inst) == .dbg_var_ptr) writes.locals += 1;
+        if (p.tag(inst) == .dbg_var_ptr or p.tag(inst) == .alloc_comptime_mut) writes.locals += 1;
         if (p.tag(inst) == .block and s.returnGuard(inst.toRef()) != null) writes.has_return = true;
         if (p.tag(inst) == .@"try" or p.tag(inst) == .try_ptr) writes.has_return = true;
         if (p.tag(inst) == .loop or p.tag(inst) == .block_inline) {
@@ -8409,18 +8473,6 @@ fn conditionFailure(s: *Sema, owner: Inst.Index, ref: Inst.Ref, part: enum { fir
     return err;
 }
 
-fn comparisonOp(tag: Inst.Tag) std.math.CompareOperator {
-    return switch (tag) {
-        .cmp_eq => .eq,
-        .cmp_neq => .neq,
-        .cmp_lt => .lt,
-        .cmp_lte => .lte,
-        .cmp_gt => .gt,
-        .cmp_gte => .gte,
-        else => unreachable,
-    };
-}
-
 // Seal the current block. The false edge follows the entire true subtree.
 fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -8525,8 +8577,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             s.next_order += 1;
             return .{ .known = present };
         },
-        .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => |tag| comparisonOp(tag),
-        else => return error.UnsupportedCondition,
+        else => |tag| Program.comparisonOp(tag) orelse return error.UnsupportedCondition,
     };
     return switch (try s.lowerComparison(cmp, op, depth)) {
         .scalar => |edge| edge,
@@ -9453,14 +9504,7 @@ fn optionValue(s: *Sema, body: []const Inst.Index, ref: Inst.Ref) !Program.Optio
             return .{ .tag = .{ .owner = owner, .member = member } };
         }
     } else if (body.len != 1) return error.UnsupportedSignature;
-    if (ty == .bool_type) return switch (ref) {
-        .bool_true, .bool_false => .{ .boolean = ref == .bool_true },
-        else => error.TypeMismatch,
-    };
-    const int = try p.typeValue(ty).integer();
-    const n = try p.integer(ref);
-    if (!int.fits(n)) return error.OutOfRange;
-    return .{ .integer = .{ .ty = int, .number = n } };
+    return p.scalarOption(try p.typeValue(ty).scalar(), ref);
 }
 
 fn optionArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, owner: Inst.Index) !Program.Argument {

@@ -493,6 +493,67 @@ test "anonymous comptime enum members select distinct instances across edits" {
     try testing.expect(s.diagnostic != null);
 }
 
+test "named factory methods rebind typed record captures across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\fn Settings(comptime T: type) type {
+        \\    return struct { seed: T, flip: bool, mask: T };
+        \\}
+        \\fn Make(comptime T: type, comptime config: Settings(T)) type {
+        \\    return struct {
+        \\        fn compute(x: T) T {
+        \\            if (config.flip) return (x + config.seed) ^ config.mask;
+        \\            return x + config.seed;
+        \\        }
+        \\    };
+        \\}
+        \\const A = Make(u8, .{ .seed = 9, .flip = true, .mask = 3 });
+        \\export fn start() u8 { return A.compute(4) + B.compute(4); }
+        \\const B = Make(u8, .{ .mask = 3,
+    ;
+    try tests.checkSource(&s, prefix ++ ".flip = false, .seed = 9 });", "start", 27);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try tests.checkSource(&s, prefix ++ ".flip = true, .seed = 9 });", "start", 28);
+    try testing.expectEqual(2, s.committed.?.units.count());
+    try testing.expectEqual(2, s.committed.?.reused);
+    try testing.expectError(error.MissingMember, s.compile(prefix ++ ".flip = true });", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ ".flip = 1, .seed = 9 });", "start"));
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ ".flip = true, .seed = 256 });", "start"));
+    try tests.checkSource(&s, prefix ++ ".flip = true, .seed = 10 });", "start", 27);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "factory width aliases agree in Self fields, signatures and method bodies across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\fn Make(comptime Word: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: I,
+        \\        fn width(x: I) I { return x + @bitSizeOf(I); }
+        \\        fn init() Self { return .{ .value = width(1) }; }
+        \\        fn read() u8 { const state = Self.init(); return @intCast(state.value); }
+        \\        const I = if (@bitSizeOf(Word)
+    ;
+    const suffix =
+        \\ 16) u32 else Word;
+        \\    };
+        \\}
+        \\const A = Make(u8);
+        \\const B = Make(u16);
+        \\export fn start() u8 { return A.read() + B.read(); }
+    ;
+    try tests.checkSource(&s, prefix ++ " <" ++ suffix, "start", 50);
+    try tests.checkSource(&s, prefix ++ " <=" ++ suffix, "start", 66);
+}
+
 test "named comptime enum tags distinguish forwarded factory instances across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

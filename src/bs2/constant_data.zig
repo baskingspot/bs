@@ -23,6 +23,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     const elem = array.elem;
     const stride = elem.layout();
     const layout = try array.layout();
+    if (array.evaluated) |bytes| return .initialized(symbol, kind, bytes, layout.alignment, &.{});
     // Even a zero-length slice needs an aligned address for the relocation.
     const bytes = try arena.alloc(u8, @max(1, layout.size));
     @memset(bytes, 0);

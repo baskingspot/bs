@@ -6,6 +6,171 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory tables follow record captures and initializer edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const start =
+        \\fn Params(comptime T: type) type { return struct { poly: T, reverse: bool }; }
+        \\fn Code(comptime T: type, comptime cfg: Params(T)) type {
+        \\    return struct {
+        \\        const Lane = if (@bitSizeOf(T) < 8) u8 else T;
+        \\        fn orient(x: Lane) Lane {
+        \\            if (cfg.reverse) return @bitReverse(x) else return x;
+        \\        }
+        \\        const words = make: {
+        \\            @setEvalBranchQuota(
+    ;
+    const loop =
+        \\);
+        \\            const divisor = orient(cfg.poly);
+        \\            var data: [256]Lane = undefined;
+        \\            for (&data, 0..) |*ptr, byte| {
+        \\                var v: Lane = byte;
+        \\                if (cfg.reverse) {
+        \\                    var n: usize = 0;
+        \\                    while (n < 8) : (n += 1) { v = (v >> 1) ^ (divisor * (v & 1)); }
+        \\                } else {
+        \\                    v <<= @bitSizeOf(Lane) - 8;
+        \\                    var n: usize = 0;
+        \\                    while (n < 8) : (n += 1) { v = (v << 1) ^ (divisor * (v >> (@bitSizeOf(Lane) - 1))); }
+        \\                }
+        \\                ptr.* = v
+    ;
+    const prefix = start ++ "2500" ++ loop;
+    const suffix =
+        \\;
+        \\            }
+        \\            break :make data;
+        \\        };
+        \\        inline fn get(index: Lane) Lane { const i: u8 = @truncate(index); return words[i]; }
+        \\    };
+        \\}
+        \\export fn main() u8 { return @truncate(C.get(393)); }
+    ;
+    const a = "const C = Code(u32, .{ .poly = 0x04c11db7, .reverse = true });";
+    const b = "const C = Code(u32, .{ .poly = 0x1edc6f41, .reverse = true });";
+    const c = "const C = Code(u32, .{ .poly = 0x1edc6f41, .reverse = false });";
+    for ([_]struct { [:0]const u8, u32, bool, u32 }{
+        .{ prefix ++ suffix ++ a, 0x04c11db7, true, 0 },
+        .{ prefix ++ suffix ++ b, 0x1edc6f41, true, 0 },
+        .{ prefix ++ suffix ++ c, 0x1edc6f41, false, 0 },
+        .{ prefix ++ " ^ 73" ++ suffix ++ c, 0x1edc6f41, false, 73 },
+    }) |edit| {
+        const source, const poly, const reverse, const mask = edit;
+        const image = try s.compile(source, "main");
+        defer gpa.free(image);
+        try tests.compareFresh(gpa, source, "main", image);
+        const data = s.committed.?.data.values();
+        try testing.expectEqual(1, data.len);
+        try testing.expectEqual(1024, data[0].bytes.len);
+        // Long division in 40 bits, with no truncation during reduction.
+        const divisor = (@as(u64, 1) << 32) | poly;
+        for (0..256) |index| {
+            const byte: u8 = @intCast(index);
+            var dividend = @as(u64, if (reverse) @bitReverse(byte) else byte) << 32;
+            var bit: u6 = 8;
+            while (bit != 0) {
+                bit -= 1;
+                if (dividend >> (32 + bit) != 0) dividend ^= divisor << bit;
+            }
+            const remainder: u32 = @intCast(dividend);
+            const expected = (if (reverse) @bitReverse(remainder) else remainder) ^ mask;
+            try testing.expectEqual(expected, std.mem.readInt(u32, data[0].bytes[index * 4 ..][0..4], .little));
+            if (tests.native and index == 137) try tests.execute(image, .{ .exited = @truncate(expected) });
+        }
+    }
+    try testing.expectError(error.BranchQuotaExceeded, s.compile(start ++ "2303" ++ loop ++ suffix ++ c, "main"));
+    try testing.expectEqual(2303, s.diagnostic.?.reason.branch_quota);
+}
+
+test "factory tables distinguish simultaneous scalar captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Make(comptime T: type, comptime seed: T, comptime flip: bool) type {
+        \\    return struct {
+        \\        const table = fill: {
+        \\            var a: [7]T = undefined;
+        \\            for (&a, 0..) |*p, i| {
+        \\                var n: T = i;
+        \\                if (flip) { n ^= seed; } else { n += seed; }
+        \\                p.* = n;
+        \\            }
+        \\            break :fill a;
+        \\        };
+        \\        fn get(i: u8) T { return table[i]; }
+        \\    };
+        \\}
+        \\const X = Make(u8, 7, true);
+        \\const Y = Make(u8, 7, false);
+        \\export fn main() u8 { return X.get(3) + Y.get(5); }
+    ;
+    try tests.checkSource(&s, source, "main", 16);
+}
+
+test "array initialization publishes one complete table and charges each back edge once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const begin = "const lookup = blk: { @setEvalBranchQuota(";
+    const loop =
+        \\);
+        \\    var table: [256]u32 = undefined;
+        \\    for (&table, 0..) |*e, i| {
+        \\        var crc: u32 = i;
+        \\        var j: usize = 0;
+        \\        while (j < 8) : (j += 1) {
+        \\            crc = (crc >> 1) ^ ((crc & 1) * poly);
+        \\        }
+        \\        e.* = crc;
+    ;
+    const end =
+        \\    }
+        \\    break :blk table;
+        \\};
+        \\export fn main() u8 { return @truncate(lookup[137] ^ lookup[255]); }
+    ;
+    const first = "const poly = 0xedb88320;";
+    const second = "const poly = 0x82f63b78;";
+    for ([_]struct { [:0]const u8, u32 }{
+        .{ first ++ begin ++ "2304" ++ loop ++ end, 0x04c11db7 },
+        .{ second ++ begin ++ "2304" ++ loop ++ end, 0x1edc6f41 },
+    }) |edit| {
+        // Divide the reversed input polynomial MSB first, then reflect the remainder.
+        var expected: [256]u32 = undefined;
+        for (&expected, 0..) |*word, index| {
+            var n: u32 = @bitReverse(@as(u32, @intCast(index)));
+            for (0..8) |_| n = (n << 1) ^ (if (n >> 31 != 0) edit[1] else 0);
+            word.* = @bitReverse(n);
+        }
+        const image = try s.compile(edit[0], "main");
+        defer gpa.free(image);
+        try tests.compareFresh(gpa, edit[0], "main", image);
+        if (tests.native) try tests.execute(image, .{ .exited = @truncate(expected[137] ^ expected[255]) });
+
+        try testing.expectError(error.ReachedUnreachable, s.compile(first ++ begin ++ "2500" ++ loop ++ "if (i == 137) unreachable;" ++ end, "main"));
+        try testing.expectError(error.BranchQuotaExceeded, s.compile(first ++ begin ++ "2303" ++ loop ++ end, "main"));
+        try testing.expectEqual(2303, s.diagnostic.?.reason.branch_quota);
+        // Neither failed attempt may replace or mutate the last good table.
+        const data = s.committed.?.data.values();
+        try testing.expectEqual(1, data.len);
+        try testing.expectEqual(.rodata, data[0].kind);
+        try testing.expectEqual(1024, data[0].bytes.len);
+        for (expected, 0..) |word, i| try testing.expectEqual(word, std.mem.readInt(u32, data[0].bytes[i * 4 ..][0..4], .little));
+    }
+}
+
+test "array block snapshots before cleanup and rejects missing storage bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const use = "export fn main() u16 { return items[5]; }";
+    const start = "const items = make: { var a: [7]u16 = undefined; for (&a, 0..) |*x, i| { ";
+    const end = "x.* = @intCast(i * i * 301 + 17); } defer a[5] = 0; break :make a; };" ++ use;
+    try tests.checkSource(&s, "const items = [_]u16{ 1, 2, 3, 4, 5, 6, 7 };" ++ use, "main", 6);
+    try testing.expectError(error.Uninitialized, s.begin(start ++ "if (i != 3) " ++ end, "main"));
+    try tests.checkSource(&s, start ++ end, "main", 7542);
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
 test "scalar declaration saves a labeled break before cleanup and binds the switch operand" {
     var s = Session.init(gpa);
     defer s.deinit();
