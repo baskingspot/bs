@@ -7,6 +7,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "many destinations move whole overlapping rows, padded records and vectors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const aggregates =
+        \\fn run(i: usize) u8 {
+        \\    var rows = [_][2]u8{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } };
+        \\    @memmove(rows[i..].ptr, rows[0..2]);
+        \\    if (rows[1][0] != 1 or rows[2][1] != 4) return 1;
+        \\    const R = struct { x: u32, y: u8 };
+        \\    var records: [3]R = undefined;
+        \\    @memset(&records, .{ .x = 513, .y = 7 });
+        \\    records[2].y = 8;
+        \\    @memmove(records[0..i].ptr, records[1..]);
+        \\    if (records[0].x != 513 or records[0].y != 7 or records[1].y != 8) return 2;
+        \\    return 0;
+        \\}
+    ;
+    const vectors =
+        \\fn run(i: usize) u8 {
+        \\    var v = [_]@Vector(3, u8){ .{ 1, 2, 3 }, .{ 4, 5, 6 }, .{ 7, 8, 9 }, .{ 10, 11, 12 } };
+        \\    @memmove(v[i..].ptr, v[0..2]);
+        \\    @memcpy(v[3..].ptr, v[2..3]);
+        \\    if (v[1][2] != 3 or v[3][0] != 4) return 3;
+        \\    @memset(v[0..2], v[3]);
+        \\    return v[0][0] * 10 + v[1][2];
+        \\}
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        const entry = "export fn main() u8 { return " ++ mode ++ "run(1); }";
+        try tests.checkSource(&s, aggregates ++ entry, "main", 0);
+        try tests.checkSource(&s, vectors ++ entry, "main", 46);
+    }
+}
+
 test "comptime aggregate writes initialize only their destination" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -169,20 +203,50 @@ fn checkRanges(comptime builtin: []const u8) !void {
     };
 }
 
-test "wide elements trap on memcpy overlap and move from a snapshot with memmove" {
-    try checkWords("@memcpy");
-    try checkWords("@memmove");
+test "many destination evaluates both ranges once and uses the source count within the cast extent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn endpoint(id: u8) usize;
+        \\export fn main() u16 {
+        \\    var a = [_]u16{ 0xabcd, 0x1234 };
+        \\    const src = [_]u8{ 1, 2, 3 };
+        \\    @memcpy(@as([*]u8, @ptrCast(a[endpoint(1)..])), src[0..endpoint(2)]);
+        \\    return a[1];
+        \\}
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    for ([_]u16{ 0x1234, 0x1201, 0x0201, 0x1234 }, 0..) |expected, n| {
+        var cells: [8]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const result = f.executeMemory(&.{}, &.{
+            .{ .arguments = &.{1}, .result = 1 },
+            .{ .arguments = &.{2}, .result = n },
+        }, scratch, 32, &mem, &.{});
+        if (n > 2) try testing.expectError(error.OutOfBounds, result) else try testing.expectEqual(expected, try result);
+        try testing.expectEqual(expected, try mem.load(mem.base + 2, 2));
+    }
 }
 
-fn checkWords(comptime builtin: []const u8) !void {
+test "wide elements trap on memcpy overlap and move from a snapshot with memmove" {
+    inline for (.{ "", ".ptr" }) |suffix| {
+        try checkWords("@memcpy", suffix);
+        try checkWords("@memmove", suffix);
+    }
+}
+
+fn checkWords(comptime builtin: []const u8, comptime suffix: []const u8) !void {
     var s = Session.init(gpa);
     defer s.deinit();
     _ = try s.request("root.zig", null);
     try testing.expectEqual(null, try s.supply(
         \\export fn copy(d: usize, b: usize) i32 {
         \\    var a = [_]i32{ -513, 0x10002, 0x12345678, -4 };
-    ++ "\n    " ++ builtin ++
-        \\(a[d..d + 2], a[b..b + 2]);
+    ++ "\n    " ++ builtin ++ "(a[d..d + 2]" ++ suffix ++
+        \\, a[b..b + 2]);
         \\    return a[d];
         \\}
     ));
@@ -344,6 +408,7 @@ test "bounded copies reject static mismatches and immutable destinations" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix = "export fn main() u8 { var a: [2]u8 = undefined; ";
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "const view: []const u8 = &a; @memcpy(view.ptr, \"ab\"); return 0; }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@memmove(&a, \"x\"); return 0; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "const view: []const u8 = &a; @memmove(view, \"ab\"); return 0; }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@memcpy(&a, \"x\"); return 0; }", "main"));

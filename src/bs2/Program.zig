@@ -1135,6 +1135,7 @@ pub const Element = union(enum) {
 
     scalar: Scalar,
     row: FixedArray,
+    vector: Vector,
     record: *const Record,
     // Only for single-pointer parameters. The container instruction is
     // unique within a live file revision, even without a record layout.
@@ -1167,6 +1168,7 @@ pub const Element = union(enum) {
     pub fn layout(e: Element) Layout {
         assert(e != .incomplete);
         if (e == .row) return e.row.layout();
+        if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
         if (e == .type_value or e == .callback) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
@@ -1939,7 +1941,25 @@ pub const Lane = union(enum) {
     }
 };
 
-pub const Vector = struct { len: u32, lane: Lane };
+pub const Vector = struct {
+    len: u32,
+    lane: Lane,
+
+    // Bound SSA expansion independently of the source-controlled branch quota.
+    pub const max_lanes = 256;
+
+    pub fn layout(v: Vector) !Layout {
+        return Layout.vector(v.len, if (v.lane.child().is(.bool_type)) .boolean else .{ .numeric = try v.lane.bits() });
+    }
+
+    // Parameters and array elements need addressable lanes. Bool vectors pack bits.
+    pub fn storageLane(v: Vector) !Scalar {
+        const lane = try v.lane.child().scalar();
+        if (lane != .integer and lane != .float) return error.UnsupportedSignature;
+        if (v.len == 0 or v.len > max_lanes or lane.zeroBit() or try v.lane.bits() > 64) return error.UnsupportedSignature;
+        return lane;
+    }
+};
 
 pub fn literalVector(p: *const Program, i: Inst.Index) !Vector {
     const args = p.storeOperands(i);
@@ -2279,6 +2299,7 @@ pub const Argument = union(enum) {
     literal: Int.Literal,
     float_literal: u128,
     inferred: Scalar,
+    inferred_vector: Vector,
     inferred_record: RecordType,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
@@ -2973,41 +2994,56 @@ fn returnedOwner(p: *const Program, info: Zir.FnInfo) ?Inst.Index {
     return b[1];
 }
 
-/// Shared by body queries and signature specialization. Null denotes a
-/// comptime_int. A later, wider signed peer can reconcile earlier peers.
+/// Shared by body queries and signature specialization. A null input is
+/// comptime_int. A null result is comptime_float if any literal was a float.
 pub const ScalarPeers = struct {
     boolean: ?bool,
     float_width: ?ir.Width,
+    float_literal: bool,
     widest: ?Int,
     signed_bits: u16,
     unsigned_bits: u16,
     known: bool,
 
-    pub const empty: ScalarPeers = .{ .boolean = null, .float_width = null, .widest = null, .signed_bits = 0, .unsigned_bits = 0, .known = false };
+    pub const empty: ScalarPeers = .{ .boolean = null, .float_width = null, .float_literal = false, .widest = null, .signed_bits = 0, .unsigned_bits = 0, .known = false };
 
     pub fn add(peers: *ScalarPeers, scalar: ?Scalar, known: bool) !void {
-        // Mixed integer/float peers can depend on the integer's value.
         if (scalar != null and scalar.? == .float) {
-            if (peers.boolean != null) return error.UnsupportedSignature;
+            if (peers.boolean == true) return error.TypeMismatch;
             const width = scalar.?.float;
             if (peers.float_width == null or @backingInt(width) > @backingInt(peers.float_width.?)) peers.float_width = width;
             return;
         }
-        if (peers.float_width != null) return error.UnsupportedSignature;
         const boolean = scalar != null and scalar.? == .boolean;
+        if (boolean and peers.float_width != null) return error.TypeMismatch;
         if (peers.boolean) |prev| if (prev != boolean) return error.TypeMismatch;
         peers.boolean = boolean;
         peers.known = peers.known or known;
         if (boolean or scalar == null) return;
         if (scalar.? != .integer) return error.UnsupportedSignature;
         const ty = scalar.?.integer;
-        const bits = if (ty.signedness() == .signed) &peers.signed_bits else &peers.unsigned_bits;
-        bits.* = @max(bits.*, ty.bits());
+        // Known integers participate in integer width selection, but only
+        // runtime ranges constrain a float peer. Coercion checks the value.
+        if (!known) {
+            const bits = if (ty.signedness() == .signed) &peers.signed_bits else &peers.unsigned_bits;
+            bits.* = @max(bits.*, ty.bits());
+        }
         if (peers.widest == null or ty.bits() > peers.widest.?.bits()) peers.widest = ty;
     }
 
     pub fn result(peers: ScalarPeers) !?Scalar {
-        if (peers.float_width) |width| return .{ .float = width };
+        if (peers.float_width) |width| {
+            const precision: u16 = switch (width) {
+                inline .word, .dword, .qword => |w| std.math.floatMantissaBits(ir.FloatType(w)) + 1,
+                .byte => unreachable,
+            };
+            if (peers.unsigned_bits > precision or peers.signed_bits > precision + 1) return error.TypeMismatch;
+            return .{ .float = width };
+        }
+        if (peers.float_literal) {
+            if (peers.widest != null or peers.boolean == true) return error.TypeMismatch;
+            return null;
+        }
         if (peers.boolean.?) return .boolean;
         // Zig 0.17 keeps the first widest integer if any peer is known.
         if (!peers.known and peers.signed_bits != 0 and peers.signed_bits <= peers.unsigned_bits) return error.UnsupportedMixedSign;
@@ -3060,7 +3096,8 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             var it = query;
             var peers: ScalarPeers = .empty;
             while (it.next()) |i| switch (args[i]) {
-                .literal => try peers.add(null, true),
+                .float_literal => peers.float_literal = true,
+                .literal, .spill => if (args[i].isLiteral()) try peers.add(null, true) else return error.UnsupportedSignature,
                 .fixed, .inferred, .value_arg => try peers.add(try sig.scalarParameter(i), args[i] == .value_arg),
                 else => return error.UnsupportedSignature,
             };
@@ -3143,7 +3180,7 @@ pub const Signature = struct {
     writable_children: std.bit_set.Static(max_parameters),
     floats: ir.FloatAbi,
     // Source positions, before erasure and multi-word expansion. scalars holds the lane.
-    vectors: std.bit_set.Static(max_parameters),
+    vector_lens: [max_parameters]u16,
     // A dependent value outside the scalar and SIMD ABIs travels by immutable
     // address. Retain the source type argument, not an index into the IR.
     indirect: [max_parameters]?u8,
@@ -3170,7 +3207,7 @@ pub const Signature = struct {
             .nested_slices = .empty,
             .writable_children = .empty,
             .floats = .empty,
-            .vectors = .empty,
+            .vector_lens = @splat(0),
             .indirect = @splat(null),
             .count = @intCast(count),
             .variadic = false,
@@ -3355,10 +3392,8 @@ pub const Signature = struct {
     }
 
     pub fn vectorLane(sig: *Signature, index: usize, v: Vector) !Scalar {
-        const lane = try v.lane.child().scalar();
-        if (lane != .integer and lane != .float) return error.UnsupportedSignature;
-        if (try v.lane.bits() != @backingInt(lane.storage()) or v.len != 16 / lane.layout().size) return error.UnsupportedSignature;
-        sig.vectors.set(index);
+        const lane = try v.storageLane();
+        sig.vector_lens[index] = @intCast(v.len);
         return lane;
     }
 
@@ -3380,6 +3415,15 @@ pub const Signature = struct {
     }
 
     pub fn constantFloatType(sig: *const Signature, p: *const Program, spec: generic.Type) ?Inst.Ref {
+        if (spec == .peers) {
+            var it = spec.peers;
+            var float_literal = false;
+            while (it.next()) |i| {
+                const arg = sig.instance[i];
+                if (arg == .float_literal) float_literal = true else if (!arg.isLiteral()) return null;
+            }
+            return if (float_literal) .comptime_float_type else null;
+        }
         if (spec == .type_of) return switch (sig.instance[spec.type_of]) {
             .extended_float => |v| v.ref(),
             .float_literal => .comptime_float_type,
@@ -3479,6 +3523,11 @@ pub const Signature = struct {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             sig.passing[index] = .writable;
             sig.scalars[index] = .{ .integer = arg.inferred_packed_pointer.child };
+            return;
+        }
+        if (arg == .inferred_vector) {
+            if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
+            sig.scalars[index] = try sig.vectorLane(index, arg.inferred_vector);
             return;
         }
         if (arg == .inferred_pointer) {
@@ -3595,6 +3644,10 @@ pub const Signature = struct {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
             break :blk try p.resolveType(param.ty, sig);
         } else if (param.ty == .any_type) arg.inferred else blk: {
+            if (param.ty == .type_of) {
+                const source = sig.instance[param.ty.type_of];
+                if (source == .inferred_vector) break :blk try sig.vectorLane(index, source.inferred_vector);
+            }
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
                 if (ty == .type_arg and switch (ty.type_arg) {
@@ -3612,7 +3665,10 @@ pub const Signature = struct {
                     break :blk .{ .integer = slice.elem };
                 }
             }
-            if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .vector_type) break :blk try sig.vectorLane(index, try p.literalVector(i));
+            if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .vector_type) {
+                const v = try sig.dependentVector(p, decl, param, index) orelse try p.literalVector(i);
+                break :blk try sig.vectorLane(index, v);
+            };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
@@ -3763,7 +3819,14 @@ pub const Signature = struct {
             return .{ .start = start, .len = next.count - start };
         }
         if (!sig.runtime(index)) return layout.place(.erased);
-        if (sig.vectors.isSet(index)) return layout.place(.vector);
+        // Only full-width SIMD values cross the call in an SSE slot. Other
+        // private vectors pass one address to a snapshot of the logical lanes.
+        const len = sig.vector_lens[index];
+        if (len != 0) {
+            const lane = sig.scalars[index];
+            if (len * lane.layout().size == 16 and (lane != .integer or lane.integer.bits() == @backingInt(lane.storage()))) return layout.place(.vector);
+            return layout.place(.{ .passing = .read_only });
+        }
         if (sig.callbacks.isSet(index)) return layout.place(.callback);
         // The nullable snapshot address carries presence even for struct {}.
         if (sig.optional_records.isSet(index)) return layout.place(.{ .passing = .value });
@@ -3773,7 +3836,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .fixed, .shared_table, .inferred, .inferred_pointer, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
+            .fixed, .shared_table, .inferred, .inferred_vector, .inferred_pointer, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }
@@ -3800,7 +3863,7 @@ pub const Signature = struct {
     }
 
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
-        if (sig.passing[index] != .value or sig.callbacks.isSet(index) or sig.error_params.isSet(index) or sig.vectors.isSet(index) or sig.indirect[index] != null) return error.UnsupportedSignature;
+        if (sig.passing[index] != .value or sig.callbacks.isSet(index) or sig.error_params.isSet(index) or sig.vector_lens[index] != 0 or sig.indirect[index] != null) return error.UnsupportedSignature;
         return sig.scalars[index];
     }
 
@@ -3876,7 +3939,7 @@ pub const Signature = struct {
         if (!a.optional_records.eql(b.optional_records)) return false;
         if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
-        if (!a.vectors.eql(b.vectors)) return false;
+        if (!std.mem.eql(u16, &a.vector_lens, &b.vector_lens)) return false;
         if (!std.mem.eql(?u8, &a.indirect, &b.indirect)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {

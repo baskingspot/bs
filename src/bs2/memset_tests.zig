@@ -264,10 +264,10 @@ test "memset snapshots rows and padded records before overwriting aliased elemen
     }
 }
 
-test "memset evaluates row fields once after the bounds even for an empty range" {
+test "memset evaluates row and vector lanes once after the bounds even for an empty range" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try tests.checkSource(&s,
+    inline for (.{ "[2]u8", "@Vector(2, u8)" }) |elem| try tests.checkSource(&s,
         \\fn step(n: *u8, id: u8) u8 {
         \\    n.* += 1;
         \\    if (n.* != id) unreachable;
@@ -275,7 +275,7 @@ test "memset evaluates row fields once after the bounds even for an empty range"
         \\}
         \\export fn main() u8 {
         \\    var n: u8 = 0;
-        \\    var a: [3][2]u8 = undefined;
+    ++ "\n    var a: [3]" ++ elem ++ " = undefined;\n" ++
         \\    @memset(a[step(&n, 1)..step(&n, 2) + 1], .{ step(&n, 3), step(&n, 4) });
         \\    @memset(a[0..0], .{ step(&n, 5), step(&n, 6) });
         \\    return a[1][0] * 10 + a[2][1] + n;

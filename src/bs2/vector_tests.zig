@@ -8,6 +8,80 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a moved vector keeps its reflected shape and uses the scalar float peer for each lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn inspect(v: anytype, f: anytype) u8 {
+        \\    const T = @TypeOf(v, f);
+        \\    switch (@typeInfo(T)) {
+        \\        .vector => |info| {
+        \\            if (info.child != @TypeOf(f[1], v[1])) return 1;
+        \\            var values: [2]T = undefined;
+        \\            @memset(&values, v);
+        \\            const lanes: [info.len]info.child = values[1];
+        \\            values[1] = f;
+        \\            if (values[1][1] != 0.5 or lanes[0] != 13 or lanes[2] != 16777215) return 2;
+        \\            return @intFromFloat(lanes[1]);
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\fn run(x: u24) u8 {
+        \\    var a = [_]@Vector(3, u24){ .{ 13, x, 16777215 }, .{ 4, 5, 6 }, .{ 7, 8, 9 } };
+        \\    @memmove(a[1..], a[0..2]);
+        \\    return inspect(a[1], @Vector(3, f32){ 1, 0.5, 3 });
+        \\}
+        \\export fn main() u8 { return run(42); }
+    , "main", 42);
+
+    const prefix =
+        \\fn run(x: u25) void {
+        \\    const a = [_]@Vector(3, u25){ .{ 13, x, 23 } };
+        \\    var b = [_]@Vector(3, f32){ .{ 1, 2, 3 } };
+    ;
+    const suffix = "} export fn main() u8 { run(42); return 0; }";
+    inline for (.{ "@memset(&b, a[0]);", "@memcpy(&b, &a);", "b[0] = @as(@TypeOf(b[0], a[0]), a[0]);" }) |stmt| {
+        try testing.expectError(error.TypeMismatch, s.compile(prefix ++ stmt ++ suffix, "main"));
+    }
+}
+
+test "vector slice stores preserve neighbors and previously loaded lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(i: usize) u8 {
+        \\    var a = [_]@Vector(3, u8){ .{ 1, 2, 3 }, .{ 4, 5, 6 }, .{ 7, 8, 9 } };
+        \\    const view: []@Vector(3, u8) = &a;
+        \\    const old = view[i];
+        \\    view[i] = view[2];
+        \\    view[i][1] = 13;
+        \\    if (a[1][0] != 7 or a[1][1] != 13 or a[1][2] != 9) return 1;
+        \\    if (a[0][2] != 3 or a[2][0] != 7 or a[2][1] != 8) return 2;
+        \\    return old[1];
+        \\}
+        \\export fn main() u8 { return probe(1); }
+    , "main", 5);
+}
+
+test "vector fill snapshots narrow lanes and leaves array copies alone" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a = [_]@Vector(2, i9){ .{ 1, 2 }, .{ -201, 173 }, .{ 7, 8 } };
+        \\    const copy = a;
+        \\    var saved: [3]@Vector(2, i9) = undefined;
+        \\    saved = a;
+        \\    @memset(&a, a[1]);
+        \\    if (a[0][0] != -201 or a[2][1] != 173) return 1;
+        \\    if (copy[0][1] != 2 or copy[2][0] != 7) return 2;
+        \\    if (saved[0][1] != 2 or saved[2][0] != 7) return 3;
+        \\    return 0;
+        \\}
+    , "main", 0);
+}
+
 const bool_bits =
     \\fn bits(comptime T: type, a: []const T) u8 {
     \\    var result: u8 = 0;
@@ -326,7 +400,66 @@ test "private vector spill follows eight SSE inputs including discarded operands
     defer testing.allocator.free(image);
     try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 42, image);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
-    try testing.expectError(error.UnsupportedSignature, s.begin("const V = @Vector(32, u8);" ++ body, "main"));
+    const wide = try s.compile("const V = @Vector(32, u8);" ++ body, "main");
+    defer testing.allocator.free(wide);
+    if (tests.native) try tests.execute(wide, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedSignature, s.begin("const V = @Vector(257, u8);" ++ body, "main"));
+}
+
+test "inferred vectors forward through a peer type and keep native and private slots distinct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\noinline fn pair(comptime T: type, a: T, comptime n: u32, middle: @Vector(n, i32), b: T, tail: u8) u8 {
+        \\    if (middle[0] != -17 or middle[3] != 52) return 1;
+        \\    if (a[0] != 9 or a[1] != 401 or b[0] != 21 or b[1] != 3) return 2;
+        \\    return tail;
+        \\}
+        \\noinline fn forward(a: anytype, b: anytype) u8 {
+        \\    return pair(@TypeOf(a, b), a, 4, .{ -17, 7, 18, 52 }, b, 42);
+        \\}
+        \\fn run(x: u7) u8 {
+        \\    const a = @Vector(2, u32){ 9, 401 };
+        \\    const b = @Vector(2, u7){ x, 3 };
+        \\    if (forward(a, b) != 42) return 3;
+        \\    return forward(@Vector(2, f32){ 9, 401 }, @Vector(2, f32){ 21, 3 });
+        \\}
+        \\export fn main() u8 { return run(21); }
+    ;
+    const image = try s.compile(source, "main");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "a vector parameter inferred from another argument checks count and runtime lane range" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const start =
+        \\noinline fn pick(a: anytype, b: @TypeOf(a)) u8 { return @intCast(b[1]); }
+        \\fn run(x: i32) u8 { return pick(@Vector(2, u32){ 9, 401 },
+    ;
+    const end = "); } export fn main() u8 { return run(42); }";
+    try testing.expectError(error.TypeMismatch, s.begin(start ++ "@Vector(3, u32){ 1, @intCast(x), 3 }" ++ end, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(start ++ "@Vector(2, i32){ 1, x }" ++ end, "main"));
+}
+
+test "reflected length and child form the destination array of a vector parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn check(v: anytype) u8 {
+        \\    switch (@typeInfo(@TypeOf(v))) {
+        \\        .vector => |info| {
+        \\            const a: [info.len]info.child = v;
+        \\            if (a.len != 3 or a[0] != -15 or a[2] != 402) return 1;
+        \\            return @intCast(a[1]);
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\export fn main() u8 { return check(@Vector(3, i16){ -15, 42, 402 }); }
+    , "main", 42);
 }
 
 test "generic native vectors follow erased and two-word inputs" {

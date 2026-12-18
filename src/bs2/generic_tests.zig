@@ -4560,6 +4560,39 @@ test "specializing a scalar type does not freeze its runtime value" {
     , "start"));
 }
 
+test "anytype forwarding keeps float peers concrete only when a peer supplies a width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const helpers =
+        \\fn choose(a: anytype, b: anytype, x: @TypeOf(a, b)) @TypeOf(b, a) { return x; }
+        \\fn relay(x: anytype) @TypeOf(x) { return choose(1.0, x, x); }
+        \\fn equal(a: anytype, b: anytype) bool { return inner(@TypeOf(a, b), a, b); }
+        \\fn inner(comptime T: type, a: T, b: T) bool { return a == b; }
+    ;
+    try tests.checkSource(&s, helpers ++
+        \\export fn start() u8 {
+        \\    const v: @Vector(4, f32) = .{ 1.5, -0.0, 3, 4 };
+        \\    if (!equal(1.5, v[0]) or !equal(v[2], 3)) return 1;
+        \\    if (@as(u32, @bitCast(relay(v[1]))) != 0x80000000) return 2;
+        \\    const nan: f64 = @bitCast(@as(u64, 0x7ff8000000001234));
+        \\    if (@as(u64, @bitCast(relay(nan))) != 0x7ff8000000001234) return 3;
+        \\    if (@as(u16, @bitCast(relay(@as(f16, -0.0)))) != 0x8000) return 4;
+        \\    const precise = choose(1, 1.0, 0x1.00000000000001p0);
+        \\    if (@TypeOf(precise) != comptime_float or precise == 1.0) return 5;
+        \\    if (!equal(1, 1.0) or !equal(@as(u24, 42), @as(f32, 42))) return 6;
+        \\    if (@TypeOf(@as(u25, 1), v[0]) != f32) return 7;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    inline for (.{ "true, 1.0", "1.5, @as(u8, 1)", "@as(u25, 1), @as(f32, 1)" }) |args| {
+        try testing.expectError(error.TypeMismatch, s.compile(helpers ++ "export fn start() u8 { _ = choose(" ++ args ++ ", 1); return 0; }", "start"));
+    }
+    try testing.expectError(error.RuntimeArgument, s.compile(helpers ++
+        \\fn bad(x: f32) void { _ = choose(1, 1.0, x); }
+        \\export fn start() u8 { bad(1); return 0; }
+    , "start"));
+}
+
 test "float peer instances follow ordered parameter types across edits" {
     const head =
         \\fn pick(a: anytype, b: anytype) @TypeOf(a, b) { return if (a > b) a else b; }

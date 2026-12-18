@@ -274,6 +274,10 @@ pub const Decl = struct {
             },
             .value_arg => |v| try writeValue(&name.writer, v.ty, v.bits),
             .inferred => |ty| try writeScalar(&name.writer, ty),
+            .inferred_vector => |v| {
+                try name.writer.writeByte('v');
+                try writeType(&name.writer, .{ .vector = v });
+            },
             .inferred_array => |array| try writeArray(&name.writer, array),
             .inferred_record => |ty| try name.writer.print("R{d}:{s}", .{ ty.symbol.len, ty.symbol }),
             .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
