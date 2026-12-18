@@ -5,6 +5,27 @@ const Session = @import("Session.zig");
 const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 
+test "root constants complement and shift at the declared integer width" {
+    const check = @import("tests.zig").checkSource;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try check(&s,
+        \\const pad: usize = 63;
+        \\const last = ~@as(u64, 0) >> pad;
+        \\const narrow = ~@as(u5, 4) >> 1;
+        \\const signed = ~@as(i5, 4) >> 1;
+        \\const zero = ~@as(u0, 0) >> 0;
+        \\export fn main() u32 {
+        \\    if (last != 1) return 1;
+        \\    if (narrow != 13) return 2;
+        \\    if (signed != -3) return 3;
+        \\    if (zero != 0) return 4;
+        \\    return 0;
+        \\}
+    , "main", 0);
+    try testing.expectError(error.OutOfRange, s.compile("const x = @as(u5, 1) >> 5; export fn main() u32 { return x; }", "main"));
+}
+
 test "a labeled switch binds the shift count only on the break path" {
     const check = @import("tests.zig").checkSource;
     var s = Session.init(testing.allocator);

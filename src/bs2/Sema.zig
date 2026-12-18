@@ -3795,6 +3795,28 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             const value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
             return .{ .boolean = !(try s.coerceScalar(value, .boolean)).boolean };
         },
+        .bit_not => {
+            var value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
+            if (value != .integer) return error.TypeMismatch;
+            const ty = value.integer.ty orelse {
+                s.reason = .untyped_bit_not;
+                return error.UntypedBitNot;
+            };
+            if (ty.bits() > 128) return error.UnsupportedExpression;
+            const mask: Literal = if (ty.signedness() == .signed) -1 else (@as(Literal, 1) << @intCast(ty.bits())) - 1;
+            value.integer.number ^= mask;
+            return value;
+        },
+        .shr => {
+            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            var lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
+            const rhs = try s.scalarExpr(file, shiftOperand(p, bin.rhs), walk, depth + 1, baseline);
+            if (lhs != .integer or rhs != .integer) return error.TypeMismatch;
+            const n = rhs.integer.number;
+            if (lhs.integer.ty) |ty| if (n >= @max(1, ty.bits())) return error.OutOfRange;
+            lhs.integer.number = try shiftLiteralRight(lhs.integer.number, n);
+            return lhs;
+        },
         .bool_br_and, .bool_br_or => |tag| {
             const b = p.zir.extraData(Inst.BoolBr, p.data(i).pl_node.payload_index);
             const lhs = try s.coerceScalar(try s.scalarExpr(file, b.data.lhs, walk, depth + 1, baseline), .boolean);
@@ -16757,6 +16779,19 @@ fn reverseBits(s: *Sema, operand: Operand, op: ir.Unary) !Operand {
     return Operand.typed(ty, try s.restorePadding(ty, reversed, .high));
 }
 
+fn shiftOperand(p: *const Program, ref: Inst.Ref) Inst.Ref {
+    if (ref.toIndex()) |rhs| if (p.tag(rhs) == .as_shift_operand) {
+        return p.zir.extraData(Inst.As, p.data(rhs).pl_node.payload_index).data.operand;
+    };
+    return ref;
+}
+
+fn shiftLiteralRight(x: Literal, n: Literal) !Literal {
+    if (n < 0) return error.OutOfRange;
+    if (n >= @bitSizeOf(Literal)) return if (x < 0) -1 else 0;
+    return x >> @intCast(n);
+}
+
 fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const tag = p.tag(i);
@@ -16769,16 +16804,11 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     }
     if (literalNumber(lhs)) |x| {
         if (tag != .shl and tag != .shr) return error.UnsupportedExpression;
-        var count = bin.rhs;
-        if (count.toIndex()) |rhs| if (p.tag(rhs) == .as_shift_operand) {
-            count = p.zir.extraData(Inst.As, p.data(rhs).pl_node.payload_index).data.operand;
-        };
+        const count = shiftOperand(p, bin.rhs);
         const n = s.knownInt(try s.expression(count, depth + 1, null)) orelse return error.UnsupportedExpression;
         if (tag == .shl) return numberLocal(try x.shiftLeft(s.arena, n));
         if (x == .spill) return error.UnsupportedExpression;
-        if (n < 0) return error.OutOfRange;
-        if (n >= @bitSizeOf(Literal)) return numberLocal(.{ .small = if (x.small < 0) -1 else 0 });
-        return numberLocal(.{ .small = x.small >> @intCast(n) });
+        return numberLocal(.{ .small = try shiftLiteralRight(x.small, n) });
     }
     if (lhs != .integer) return error.UnsupportedExpression;
     return .{ .integer = try s.typedShift(tag, lhs.integer.value, bin.rhs, depth) };
