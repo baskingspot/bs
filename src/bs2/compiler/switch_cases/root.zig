@@ -623,13 +623,13 @@ pub const WideCase = struct {
     arm: Arm,
 };
 
-pub fn wideDispatch(arena: Allocator, zir: Zir, i: Inst.Index, limit: usize) ![]WideCase {
+pub fn wideDispatch(arena: Allocator, zir: Zir, i: Inst.Index, limit: usize, mode: Mode) ![]WideCase {
     const block = zir.getSwitchBlock(i);
-    if (!block.has_continue or block.has_under) return error.UnsupportedExpression;
+    if (block.has_continue != (mode == .dispatch) or block.has_under) return error.UnsupportedExpression;
     const other = block.else_case orelse return error.UnsupportedExpression;
     if (other.is_inline or other.has_tag_capture or other.capture == .by_ref) return error.UnsupportedExpression;
     if (block.totalItemsLen() > limit) return error.ExpressionTooDeep;
-    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = .dispatch };
+    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const cases = try arena.alloc(WideCase, block.prong_infos.len + 1);
     var it = block.iterateCases();
     for (cases[0 .. cases.len - 1]) |*case| {
@@ -915,7 +915,7 @@ const Reader = struct {
         const ref = try r.result(body, .break_inline);
         for (body[0 .. body.len - 1]) |inst| switch (r.zir.instructions.items(.tag)[@backingInt(inst)]) {
             .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
-            .int, .negate, .add, .sub, .mul, .as_node, .block_comptime, .size_of, .align_of, .bit_size_of, .int_type => if (kind == .name) return error.UnsupportedExpression,
+            .int, .int_big, .negate, .add, .sub, .mul, .as_node, .block_comptime, .size_of, .align_of, .bit_size_of, .int_type => if (kind == .name) return error.UnsupportedExpression,
             .from_backing_int_arg_ty, .from_backing_int => if (kind != .enumeration) return error.UnsupportedExpression,
             .int_cast => {
                 const cast = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(inst)].pl_node.payload_index).data;
@@ -925,6 +925,7 @@ const Reader = struct {
             // A computed namespace such as std.meta.Tag(U).member. The
             // field lookup must consume the call, including its arguments.
             .call => {
+                if (kind == .integer and ref == inst.toRef()) continue;
                 const load = r.zir.instructions.get(@backingInt(ref.toIndex() orelse return error.UnsupportedExpression));
                 if (load.tag != .field_ptr_load) return error.UnsupportedExpression;
                 const lhs = r.zir.extraData(Inst.Field, load.data.pl_node.payload_index).data.lhs;
@@ -966,12 +967,7 @@ const Reader = struct {
 
     fn wideRef(r: *Reader, item: Item) !Inst.Ref {
         const body = r.take(item.bodyLen() orelse return error.UnsupportedExpression);
-        const ref = try r.result(body, .break_inline);
-        for (body[0 .. body.len - 1]) |i| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
-            .int, .int_big, .negate, .decl_val => {},
-            else => return error.UnsupportedExpression,
-        };
-        return ref;
+        return r.itemRef(body, .integer);
     }
 
     fn integer(r: *Reader, item: Item, labels: anytype) !i128 {

@@ -7,6 +7,132 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "wide switch items call integer limit functions with the generic type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn maxInt(comptime T: type) comptime_int {
+        \\    const info = @typeInfo(T).int;
+        \\    return (1 << (info.bits - @intFromBool(info.signedness == .signed))) - 1;
+        \\}
+        \\fn minInt(comptime T: type) comptime_int {
+        \\    const info = @typeInfo(T).int;
+        \\    return switch (info.signedness) { .unsigned => 0, .signed => -(1 << (info.bits - 1)) };
+        \\}
+        \\fn pick(comptime T: type, x: T) u32 {
+        \\    return switch (x) { minInt(T) => 0, 10...15 => 1, maxInt(T) => 2, else => 3 };
+        \\}
+        \\export fn answer() u8 {
+        \\    if (pick(u64, 0) != 0 or pick(i64, -1000) != 3) return 1;
+        \\    if (pick(u128, 0xffffffffffffffffffffffffffffffff) != 2) return 2;
+        \\    if (pick(i128, -170141183460469231731687303715884105728) != 0) return 3;
+        \\    if (pick(i128, 12) != 1) return 4;
+        \\    return 42;
+        \\}
+    , "answer", 42);
+}
+
+test "wide switch items retain grouped ranges and captures at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn pick(a: u128, b: i500) u8 {
+        \\    switch (a) {
+        \\        0, 3...0xffffffffffffffffffffabcd, 0xffffffffffffffffffffef00 => return 1,
+        \\        0xffffffffffffffffffffffffffff0000...0xfffffffffffffffffffffffffffffff0 => |v| {
+        \\            if (v != 0xffffffffffffffffffffffffffff1234) return 2;
+        \\        },
+        \\        else => return 3,
+        \\    }
+        \\    switch (b) {
+        \\        0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000...0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1234 => return 4,
+        \\        0xffff1234, 0xffffffffffffffffffff0123...0xffffffffffffffffffff4567 => |v| {
+        \\            if (v != 0xffff1234) return 5;
+        \\        },
+        \\        else => return 6,
+        \\    }
+        \\    return 42;
+        \\}
+        \\export fn answer() u8 {
+        \\    if ((comptime pick(0xffffffffffffffffffffffffffff1234, 0xffff1234)) != 42) return 7;
+        \\    return pick(0xffffffffffffffffffffffffffff1234, 0xffff1234);
+        \\}
+    , "answer");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [1024]u64 = undefined;
+    var cells: [1024]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "answer", &mem);
+    try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
+}
+
+test "wide switch items validate both endpoints even after a constant match" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { return switch (@as(i129, 0)) { 0 => 42, ";
+    const suffix = " => 1, else => 2 }; }";
+    const top = "0xffffffffffffffffffffffffffffffff";
+    const bottom = "-0x100000000000000000000000000000000";
+    try tests.checkSource(&s, prefix ++ "@intCast(" ++ bottom ++ ")...-1, 1..." ++ top ++ " - 1" ++ suffix, "start", 42);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ bottom ++ " - 1...-1" ++ suffix, "start"));
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "1..." ++ top ++ " + 1" ++ suffix, "start"));
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(prefix ++ top ++ ", 1..." ++ top ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ top ++ "...1" ++ suffix, "start"));
+}
+
+test "wide switch items match native integers around carries and signed limits" {
+    inline for (.{ i65, u65, i127, u128, i129, u129, i192, u193, i500 }) |T| {
+        const bits = @bitSizeOf(T);
+        const U = @Int(.unsigned, bits);
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        const center = if (min < 0) 0 else 1 << 63;
+        const edge = switch (T) {
+            i65 => -(1 << 63),
+            u65, i127, u128, i129 => 1 << 64,
+            u129 => 1 << 128,
+            i192 => -(1 << 128),
+            u193 => 1 << 192,
+            i500 => -(1 << 448),
+            else => unreachable,
+        };
+        const source = try testing.allocator.printSentinel(
+            \\fn pick(x: {s}) u8 {{
+            \\    return switch (x) {{
+            \\        {d}, {d}...{d} => 7,
+            \\        {d}...{d} => 11,
+            \\        {d} => 19,
+            \\        else => 23,
+            \\    }};
+            \\}}
+            \\export fn start() u8 {{ return pick(0); }}
+        , .{ @typeName(T), min, center - 1, center + 2, edge - 2, edge + 1, max }, 0);
+        defer testing.allocator.free(source);
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin(source, "start");
+        var frames: [2]ir.Frame = undefined;
+        var scratch: [1024]u64 = undefined;
+        var cells: [1024]memory.Cell = undefined;
+        var constants = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&s, s.state.building.units.keys()[1], &constants);
+        for ([_]T{ min, min + 1, center - 2, center - 1, center, center + 2, center + 3, edge - 3, edge - 2, edge - 1, edge, edge + 1, edge + 2, max - 1, max }) |x| {
+            const expected: u8 = if (x == min or (x >= center - 1 and x <= center + 2)) 7 else if (x >= edge - 2 and x <= edge + 1) 11 else if (x == max) 19 else 23;
+            var mem = constants;
+            var args: [if (bits <= 128) 2 else 1]u64 = undefined;
+            if (bits <= 128) {
+                const pair: u128 = @bitCast(@as(if (min < 0) i128 else u128, x));
+                args = .{ @truncate(pair), @truncate(pair >> 64) };
+            } else {
+                var bytes: [@divCeil(bits, 64) * 8]u8 = @splat(0);
+                std.mem.writePackedInt(U, &bytes, 0, @bitCast(x), .little);
+                args[0] = try mem.input(&bytes, 8);
+            }
+            try testing.expectEqual(expected, try graph.execute(&args, &frames, &scratch, .{ .blocks = 128 }, &mem));
+        }
+    }
+}
+
 test "selected enum arm evaluates locals before breaking to the enclosing type switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

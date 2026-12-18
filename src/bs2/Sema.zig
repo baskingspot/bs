@@ -39811,32 +39811,35 @@ const ScalarLabels = struct {
 
     pub fn qualified(labels: ScalarLabels, ref: Inst.Ref) anyerror!i128 {
         const s = labels.sema;
-        const p = &s.file.program;
-        const start = s.values.items.len;
         if (labels.boolean) {
+            const start = s.values.items.len;
             const value = try s.infer(ref, 0, null);
             if (value != .boolean) return error.TypeMismatch;
             const n = s.knownInt(.typed(byte, value.boolean)) orelse return error.RuntimeArgument;
             try s.discardComptimeArgument(start);
             return @intCast(n);
         }
-        // AstGen uses the switch itself as the result type of @intCast.
-        // Check its input here; validate checks the destination range.
-        const n = blk: {
-            if (ref.toIndex()) |i| if (p.tag(i) == .int_cast) {
-                const cast = p.storeOperands(i);
-                if (cast.lhs == labels.owner.toRef()) {
-                    const input = try s.comptimeInteger(try s.infer(cast.rhs, 0, null));
-                    try s.discardComptimeArgument(start);
-                    break :blk input;
-                }
-            };
-            break :blk try s.integerNumber(ref, 0);
-        };
+        const n = try s.switchNumber(labels.owner, ref, 0);
         if (n == .spill) return error.OutOfRange;
         return std.math.cast(i128, n.small) orelse error.OutOfRange;
     }
 };
+
+// AstGen uses the switch itself as the result type of @intCast.
+// Check its input here; the caller checks the destination range.
+fn switchNumber(s: *Sema, owner: Inst.Index, ref: Inst.Ref, depth: u32) anyerror!Number {
+    const p = &s.file.program;
+    if (ref.toIndex()) |i| if (p.tag(i) == .int_cast) {
+        const cast = p.storeOperands(i);
+        if (cast.lhs == owner.toRef()) {
+            const start = s.values.items.len;
+            const input = try s.comptimeInteger(try s.infer(cast.rhs, depth, null));
+            try s.discardComptimeArgument(start);
+            return input;
+        }
+    };
+    return s.integerNumber(ref, depth);
+}
 
 const SwitchLabels = struct {
     pub const named = true;
@@ -39936,6 +39939,7 @@ fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !s
 }
 
 fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, operand: Local) !struct { Operand, switch_cases.Switch } {
+    if (WideDispatch.intType(operand)) |ty| return WideDispatch.decode(s, i, depth, mode, operand, ty);
     if (operand == .captured_error) {
         const labels: SwitchLabels = .{ .sema = s, .ty = .{ .errors = operand.captured_error.names }, .owner = i };
         return .{ .typed(byte, operand.captured_error.ref), try decodeLabels(labels, depth, if (mode == .statement or mode == .returns) .error_statement else mode) };
@@ -39974,6 +39978,7 @@ fn bindSwitchCapture(s: *Sema, key: Operand, sw: switch_cases.Switch, arm: switc
         value = .typed(key.value.ty, try s.add(try s.constant(item.first, key.value.ty)));
     };
     if (s.locals.getPtr(capture.ref)) |bound| switch (bound.*) {
+        .wide, .wide_int, .spill, .packed_words => return,
         inline .packed_value, .enum_value => |*v| {
             v.ref = value.value.ref;
             return;
@@ -40066,6 +40071,87 @@ const UnionDispatch = struct {
 
 const WideDispatch = struct {
     const Range = struct { first: Number, last: Number };
+    seen: []Range,
+    used: usize = 0,
+
+    fn intType(operand: Local) ?Int {
+        return switch (operand) {
+            .wide => |v| v.ty,
+            .wide_int => |v| if (v.ty.bits() > 64) v.ty else null,
+            else => multiwordType(operand),
+        };
+    }
+
+    fn resolve(d: *WideDispatch, s: *Sema, owner: Inst.Index, ty: Int, bounds: []const switch_cases.WideCase.Bounds, depth: u32) ![]const Range {
+        const start = d.used;
+        for (bounds) |pair| {
+            const first = try s.switchNumber(owner, pair.first, depth + 1);
+            const last = if (pair.last == pair.first) first else try s.switchNumber(owner, pair.last, depth + 1);
+            if (!first.fits(ty) or !last.fits(ty)) return error.OutOfRange;
+            if (first.order(last) == .gt) return error.UnsupportedExpression;
+            for (d.seen[0..d.used]) |prev| {
+                if (first.order(prev.last) != .gt and last.order(prev.first) != .lt) return error.DuplicateSwitchValue;
+            }
+            d.seen[d.used] = .{ .first = first, .last = last };
+            d.used += 1;
+        }
+        return d.seen[start..d.used];
+    }
+
+    fn matches(s: *Sema, owner: Inst.Index, key: Local, ranges: []const Range) !ir.Ref {
+        var match: ?ir.Ref = null;
+        for (ranges) |range| {
+            const single = range.first.order(range.last) == .eq;
+            var hit = try s.edgeValue(try s.scalarComparison(owner, if (single) .eq else .gte, key, numberLocal(range.first)));
+            if (!single) {
+                const upper = try s.edgeValue(try s.scalarComparison(owner, .lte, key, numberLocal(range.last)));
+                hit = (try s.binaryRefs(.bit_and, byte, hit, upper, null, null)).value.ref;
+            }
+            match = if (match) |prev| (try s.binaryRefs(.bit_or, byte, prev, hit, null, null)).value.ref else hit;
+        }
+        return match.?;
+    }
+
+    // Disjoint prongs give a byte-sized ordinal (at most 63 items, zero
+    // for else). Only this ordinal enters scalar control flow; captures
+    // always refer to the original operand.
+    fn decode(s: *Sema, owner: Inst.Index, depth: u32, mode: switch_cases.Mode, key: Local, ty: Int) !struct { Operand, switch_cases.Switch } {
+        const zir = s.file.program.zir;
+        const block = zir.getSwitchBlock(owner);
+        const known: ?Number = if (key == .packed_words) null else s.comptimeInteger(key) catch null;
+        const arm_mode = if (known != null and (mode == .returns or mode == .statement)) switch_cases.Mode.known_statement else mode;
+        const raw = try switch_cases.wideDispatch(s.arena, zir, owner, 63 - depth, arm_mode);
+        var d: WideDispatch = .{ .seen = try s.arena.alloc(Range, block.totalItemsLen()) };
+        const cases = try s.arena.alloc(switch_cases.Case, raw.len - 1);
+        const labels = try s.arena.alloc(switch_cases.Range, cases.len);
+        var ordinal: Operand = .{ .literal = 0 };
+        var capture = block.else_case.?.capture == .by_val;
+        for (cases, raw[0..cases.len], block.prong_infos, 0..) |*case, item, info, i| {
+            const ranges = try d.resolve(s, owner, ty, item.ranges, depth);
+            capture = capture or info.capture == .by_val;
+            const index = i + 1;
+            labels[i] = .{ .first = index, .last = index };
+            case.* = .{ .arm = item.arm, .ranges = labels[i..][0..1] };
+            if (known) |n| {
+                for (ranges) |range| {
+                    if (n.order(range.first) != .lt and n.order(range.last) != .gt) ordinal = .{ .literal = index };
+                }
+            } else {
+                const hit = try matches(s, owner, key, ranges);
+                const code = try s.binary(.mul_wrap, byte, .typed(byte, hit), .{ .literal = index });
+                ordinal = try s.binary(.bit_or, byte, ordinal, code);
+            }
+        }
+        const ref = (block.payload_capture_placeholder.unwrap() orelse owner).toRef();
+        if (capture) try s.bindConst(ref, key);
+        return .{ ordinal, .{
+            .operand = block.main_operand,
+            .cases = cases,
+            .ranges = labels,
+            .fallback = raw[cases.len].arm,
+            .capture = if (capture) .{ .ref = ref, .boolean = false } else null,
+        } };
+    }
 
     fn address(s: *Sema, ty: Int, value: Local) !ir.Ref {
         if (ty.isWordPair()) return (try s.stackWide(try s.wideOperand(value, ty))).ptr;
@@ -40076,7 +40162,7 @@ const WideDispatch = struct {
     // before the arm can overwrite storage used by the previous iteration.
     fn emit(s: *Sema, owner: Inst.Index, node: Ast.Node.Index, ty: Int, ptr: ir.Ref, depth: u32) !void {
         const p = &s.file.program;
-        const cases = try switch_cases.wideDispatch(s.arena, p.zir, owner, 63 - depth);
+        const cases = try switch_cases.wideDispatch(s.arena, p.zir, owner, 63 - depth, .dispatch);
         // closedRepeat needs a back edge last, even for `else => unreachable`.
         const fallback = &cases[cases.len - 1];
         const invert = try armEnd(p, owner, fallback.arm) == .terminal;
@@ -40093,28 +40179,10 @@ const WideDispatch = struct {
         const capture = p.zir.getSwitchBlock(owner).payload_capture_placeholder.unwrap() orelse owner;
         try s.bindConst(capture.toRef(), key);
         defer _ = s.locals.swapRemove(capture.toRef());
-        const seen = try s.arena.alloc(Range, p.zir.getSwitchBlock(owner).totalItemsLen());
-        var used: usize = 0;
+        var d: WideDispatch = .{ .seen = try s.arena.alloc(Range, p.zir.getSwitchBlock(owner).totalItemsLen()) };
         for (cases, 0..) |case, index| {
-            var match: ?ir.Ref = null;
-            for (case.ranges) |bounds| {
-                const first = try s.integerNumber(bounds.first, depth + 1);
-                const last = if (bounds.last == bounds.first) first else try s.integerNumber(bounds.last, depth + 1);
-                if (!first.fits(ty) or !last.fits(ty)) return error.OutOfRange;
-                if (first.order(last) == .gt) return error.UnsupportedExpression;
-                for (seen[0..used]) |prev| {
-                    if (first.order(prev.last) != .gt and last.order(prev.first) != .lt) return error.DuplicateSwitchValue;
-                }
-                seen[used] = .{ .first = first, .last = last };
-                used += 1;
-                const single = first.order(last) == .eq;
-                var hit = try s.edgeValue(try s.scalarComparison(owner, if (single) .eq else .gte, key, numberLocal(first)));
-                if (!single) {
-                    const upper = try s.edgeValue(try s.scalarComparison(owner, .lte, key, numberLocal(last)));
-                    hit = (try s.binaryRefs(.bit_and, byte, hit, upper, null, null)).value.ref;
-                }
-                match = if (match) |prev| (try s.binaryRefs(.bit_or, byte, prev, hit, null, null)).value.ref else hit;
-            }
+            const ranges = try d.resolve(s, owner, ty, case.ranges, depth);
+            const match = if (ranges.len == 0) null else try matches(s, owner, key, ranges);
             const split = if (match) |hit| (try s.compare(.neq, hit, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime else null;
             if (invert and index + 2 == cases.len) s.invertBranch(split.?);
             const target = try switch_cases.statement(case.arm.index, p.tree, node);
@@ -40237,11 +40305,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
         operand = .{ .captured_error = .{ .names = codes, .ref = try s.fieldErrorCode(codes, operand) } };
     }
     if (operand == .captured_error and operand.captured_error.names.open) return error.UnsupportedExpression;
-    const wide = switch (operand) {
-        .wide => |v| v.ty,
-        .wide_int => |v| if (v.ty.bits() > 64) v.ty else null,
-        else => multiwordType(operand),
-    };
+    const wide = WideDispatch.intType(operand);
     var dispatch: ?UnionDispatch = null;
     var sw: switch_cases.Switch = undefined;
     var initial: Operand = undefined;
