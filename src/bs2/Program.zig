@@ -3289,7 +3289,7 @@ pub const Argument = union(enum) {
     pub const WideInt = struct { ty: Int, number: Int.Literal };
     pub const Spill = struct { ty: ?Int, number: wide_literal.Spill };
     pub const VectorArg = struct { ty: Vector, lanes: []const wide_literal.Number };
-    pub const Field = union(CallLayout.Field) { literal: Int.Literal, runtime: Scalar, slice: pointer.Info, array_ptr: ArrayInfo };
+    pub const Field = union(CallLayout.Field) { literal: Int.Literal, runtime: Scalar, indirect: TypeValue, slice: pointer.Info, array_ptr: ArrayInfo };
     // Only type and scalar arguments, so replay can copy the bindings
     // and re-read the returned member from this revision's ZIR.
     pub const Callback = struct {
@@ -4707,7 +4707,12 @@ pub const Signature = struct {
             return;
         }
         if (arg == .tuple) {
-            if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
+            if (param.is_comptime) return error.UnsupportedSignature;
+            if (param.ty == .type_of) {
+                const peer = sig.instance[param.ty.type_of];
+                if (peer != .tuple or peer.tuple.len != arg.tuple.len) return error.TypeMismatch;
+                for (peer.tuple, arg.tuple) |a, b| if (!std.meta.eql(a, b)) return error.TypeMismatch;
+            } else if (param.ty != .any_type) return error.UnsupportedSignature;
             return;
         }
         if (arg == .string) {

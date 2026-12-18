@@ -9,6 +9,43 @@ const tests = @import("tests.zig");
 
 const Operation = enum { add, sub, mul };
 
+test "inline overflow tuple keeps its computed flag type and independent fields" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn ChangeScalar(comptime T: type, comptime U: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        else => U,
+        \\        .vector => |v| @Vector(v.len, U),
+        \\    };
+        \\}
+        \\inline fn add(comptime T: type, x: T, y: T) struct { T, ChangeScalar(T, u1) } {
+        \\    return @addWithOverflow(x, y);
+        \\}
+        \\noinline fn lanes(a: anytype, b: @TypeOf(a)) u8 {
+        \\    if (a[0][0] != 17 or a[0][1] != 1) return 4;
+        \\    if (a[1][0] != 0 or a[1][1] != 1) return 5;
+        \\    if (b[0][0] != 2 or b[0][1] != 21) return 6;
+        \\    if (b[1][0] != 1 or b[1][1] != 0) return 7;
+        \\    return 0;
+        \\}
+        \\fn check(x: u8) u8 {
+        \\    const a = comptime add(u8, 250, 13);
+        \\    if (a[0] != 7 or a[1] != 1) return 1;
+        \\    const b = add(u8, x, 13);
+        \\    if (b[0] != 7 or b[1] != 1) return 2;
+        \\    const c = add(u8, x, 4);
+        \\    if (c[0] != 254 or c[1] != 0) return 3;
+        \\    const V = @Vector(2, u8);
+        \\    const d = comptime add(V, .{ 15, 251 }, .{ 2, 6 });
+        \\    return lanes(d, add(V, .{ x, 14 }, .{ 8, 7 }));
+        \\}
+        \\export fn start() u8 { return check(250); }
+    , "start", 0);
+}
+
 test "vector overflow returns wrapped lanes and independent u1 flags" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

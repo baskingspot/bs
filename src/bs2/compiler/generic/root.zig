@@ -314,6 +314,21 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                 break :result .{ .ref = query.toRef() };
             }
         }
+        if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .extended and isInline(zir, func)) {
+            const tuple = body[body.len - 2];
+            const ext = zir.instructions.items(.data)[@backingInt(tuple)].extended;
+            if (ext.opcode == .tuple_decl) {
+                if (try operand(zir, func, body[body.len - 1]) != tuple.toRef()) return error.UnsupportedSignature;
+                const header = zir.extraData(Inst.TupleDecl, ext.operand);
+                const fields = zir.refSlice(header.end, 2 * @as(usize, ext.small));
+                for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
+                    .decl_val, .dbg_stmt, .int_type => {},
+                    .call => if (std.mem.findScalar(Inst.Ref, fields, i.toRef()) == null) return error.UnsupportedSignature,
+                    else => return error.UnsupportedSignature,
+                };
+                break :result .{ .ref = tuple.toRef() };
+            }
+        }
         if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .vector_type) {
             const vector = body[body.len - 2];
             if (try operand(zir, func, body[body.len - 1]) != vector.toRef()) return error.UnsupportedSignature;

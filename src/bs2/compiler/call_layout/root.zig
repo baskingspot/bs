@@ -13,7 +13,7 @@ pub const CallLayout = struct {
 
     pub const max_parameters = 21;
     pub const Span = struct { start: u8, len: u8 };
-    pub const Field = enum { literal, runtime, slice, array_ptr };
+    pub const Field = enum { literal, runtime, indirect, slice, array_ptr };
     pub const Shape = union(enum) {
         erased,
         callback,
@@ -40,7 +40,7 @@ pub const CallLayout = struct {
     pub fn field(layout: *CallLayout, tag: Field) !Span {
         return layout.append(switch (tag) {
             .literal => 0,
-            .runtime, .array_ptr => 1,
+            .runtime, .indirect, .array_ptr => 1,
             .slice => 2,
         });
     }
@@ -81,7 +81,7 @@ test "every placement from every reachable prefix matches a flat word list" {
             try check(&layout, prefix, case.words, actual);
             try testing.expectEqual(if (case.shape == .vector and prefix < ir.max_arguments) @as(?usize, prefix) else null, layout.vectors.findFirstSet());
         }
-        for ([_]CallLayout.Field{ .literal, .runtime, .slice, .array_ptr }, [_][]const u8{ "", "v", "pn", "p" }) |tag, words| {
+        for ([_]CallLayout.Field{ .literal, .runtime, .indirect, .slice, .array_ptr }, [_][]const u8{ "", "v", "p", "pn", "p" }) |tag, words| {
             var layout = base;
             const actual = layout.field(tag);
             try check(&layout, prefix, words, actual);

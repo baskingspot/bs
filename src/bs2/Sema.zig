@@ -1858,7 +1858,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             for (fields, values, refs) |field, item, *ref| {
                 ref.* = if (field.fixed == null) (try s.localWord(item))[1] else null;
             }
-            result.* = .{ .aggregate = .{ .shape = .{ .labels = labels, .fields = fields }, .refs = refs } };
+            result.* = .{ .aggregate = .{ .shape = .{ .labels = labels, .fields = fields, .declared = null }, .refs = refs } };
         }
         if (block_value != null and (inferred or value == .void_value)) {
             try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
@@ -1887,6 +1887,19 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         result.* = .{ .direct = .{ .packed_decl = .{ .file = v.ty.def.file, .ref = v.ty.def.ref } } };
         try s.endReturn(v.ref);
         return s.finish(Program.storageWidth(v.ty.carrier));
+    }
+    if (call == .inline_tuple) {
+        const tuple = call.inline_tuple;
+        const refs = try s.arena.alloc(?ir.Ref, tuple.values.len);
+        for (tuple.fields.?, tuple.values, refs) |field, value, *ref| {
+            ref.* = if (field.fixed != null) null else if (field.ty == .vector or field.ty == .layout_int)
+                try s.tupleAddress(field.ty, value)
+            else
+                (try s.localWord(value))[1];
+        }
+        result.* = .{ .aggregate = .{ .shape = .{ .labels = null, .fields = tuple.fields.?, .declared = tuple.fields }, .refs = refs } };
+        try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+        return s.finish(.qword);
     }
     if (call == .enum_value or call == .optional_enum) {
         // Resolve the declaration in the parent so its identity survives
@@ -3752,6 +3765,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
                 element.* = switch (field) {
                     .literal => |n| .{ .integer = .{ .literal = n } },
                     .runtime => |ty| .typed(ty, try s.parameter(slot, ty.storage())),
+                    .indirect => |ty| indirectLocal(ty, try s.parameter(slot, .qword)),
                     .array_ptr => |array| .sequenceParameter(.{
                         .elem = .{ .scalar = array.ty.elem },
                         .passing = if (array.mode == .writable) .mutable_array else .const_array,
@@ -3867,6 +3881,11 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         if (s.caller.instance.len != 0 and s.caller.instance[index] == .tuple) {
             for (s.caller.instance[index].tuple, tuples[index]) |field, *element| {
                 if (field == .array_ptr) element.sequence.len = try s.coerce(.{ .literal = field.array_ptr.ty.len }, usize_type);
+                // Parameter instructions must precede all loads.
+                if (field == .indirect) {
+                    const ptr = if (field.indirect == .vector) element.indirect_vector.ptr else element.packed_words.ptr;
+                    element.* = try s.loadTupleField(field.indirect, ptr);
+                }
             }
             try s.locals.put(s.arena, param.toRef(), .{ .tuple = .{ .values = tuples[index] } });
         }
@@ -8027,7 +8046,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const values = try s.arena.alloc(Local, shape.fields.len);
         for (shape.fields, values) |field, *item| item.* = try s.tupleDefault(field);
         if (shape.labels) |labels| return .{ .anonymous = .{ .ty = .{ .labels = labels, .fields = shape.fields }, .values = values } };
-        return .{ .tuple = .{ .fields = shape.fields, .values = values } };
+        return .{ .tuple = .{ .fields = shape.declared orelse shape.fields, .values = values } };
     }
     if (value == .field_names) return .{ .field_names = value.field_names };
     if (value == .packed_value) return .{ .packed_value = value.packed_value };
@@ -13007,7 +13026,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (try s.floatType(dest, expected)) |width| return .{ .float = try s.scalarValue(.{ .float = width }, cast.operand, depth + 1) };
             if (dest == .type_type) {
                 const value = try s.infer(cast.operand, depth + 1, null);
-                return if (value == .type_value or value == .type_id or value == .enum_type or value == .error_set or value == .inferred_set or value == .optional_error_type) value else error.TypeMismatch;
+                return if (value == .type_value or value == .type_id or value == .enum_type or value == .struct_type or value == .error_set or value == .inferred_set or value == .optional_error_type) value else error.TypeMismatch;
             }
             if (try pointer.decode(&p.zir, dest)) |ty| {
                 if (try s.callbackType(dest, ty)) |sig| return .{ .function_pointer = .{
@@ -20184,6 +20203,10 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
     };
     const bin = p.zir.extraData(Inst.BinNode, ext.operand).data;
     const left = try s.unaryInput(bin.lhs, depth + 1);
+    if (left == .indirect_vector or left == .vector_arg) {
+        const value = try s.indirectOverflow(tag, try s.runtimeVector(left), try s.unaryInput(bin.rhs, depth + 1));
+        return value;
+    }
     if (left.integerVector()) {
         const value = try s.vectorOverflow(tag, left, try s.unaryInput(bin.rhs, depth + 1));
         return value;
@@ -20210,6 +20233,25 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
         return .{ .overflow = .{ .wrapped = .{ .scalar = wrapped }, .flag = flag } };
     }
     const right = try s.unaryInput(bin.rhs, depth + 1);
+    if (try s.wideOverflow(tag, left, right)) |pair| return pair;
+    const lhs = try s.integerOperand(bin.lhs, left);
+    const rhs = try s.integerOperand(bin.rhs, right);
+    const ty = try commonType(lhs, rhs) orelse return error.TypeMismatch;
+    var args: [2]ir.Ref = undefined;
+    for ([_]Operand{ lhs, rhs }, 0..) |operand, index| {
+        args[index] = s.coerce(operand, ty) catch |err| {
+            var buf: [2]Ast.Node.Index = undefined;
+            const params = p.tree.builtinCallParams(&buf, bin.node.toAbsolute(s.baseline)).?;
+            s.conversionFailure(s.file, params[index]);
+            return err;
+        };
+    }
+    const wrapped = try s.overflowRefs(tag, .{ .ty = ty, .ref = args[0] }, args[1], &flag);
+    return .{ .overflow = .{ .wrapped = .{ .scalar = wrapped }, .flag = flag } };
+}
+
+fn wideOverflow(s: *Sema, tag: Inst.Tag, left: Local, right: Local) !?Local {
+    var flag: ir.Ref = undefined;
     if (try multiwordPeer(left, right)) |ty| {
         if (tag == .mul) {
             if (s.runtimeInteger(left) != null or s.runtimeInteger(right) != null) {
@@ -20232,20 +20274,37 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
         const wrapped = try s.wideArithmetic(tag, try s.wideOperand(left, ty), try s.wideOperand(right, ty), &flag);
         return .{ .overflow = .{ .wrapped = .{ .wide = wrapped }, .flag = flag } };
     }
-    const lhs = try s.integerOperand(bin.lhs, left);
-    const rhs = try s.integerOperand(bin.rhs, right);
-    const ty = try commonType(lhs, rhs) orelse return error.TypeMismatch;
-    var args: [2]ir.Ref = undefined;
-    for ([_]Operand{ lhs, rhs }, 0..) |operand, index| {
-        args[index] = s.coerce(operand, ty) catch |err| {
-            var buf: [2]Ast.Node.Index = undefined;
-            const params = p.tree.builtinCallParams(&buf, bin.node.toAbsolute(s.baseline)).?;
-            s.conversionFailure(s.file, params[index]);
-            return err;
+    return null;
+}
+
+fn indirectOverflow(s: *Sema, tag: Inst.Tag, a: IndirectVector, rhs: Local) !Local {
+    if (a.ty.lane != .layout_int) return error.UnsupportedVectorValue;
+    const b = if (tag == .shl) null else try s.runtimeVector(rhs);
+    var lane = a.ty.lane.layout_int;
+    if (b) |v| {
+        if (a.ty.len != v.ty.len or v.ty.lane != .layout_int) return error.TypeMismatch;
+        lane = try lane.peer(v.ty.lane.layout_int);
+    } else if (!rhs.integerVector() or vectorLen(rhs) != a.ty.len) return error.TypeMismatch;
+    const out = try IndirectVector.init(s, .{ .len = a.ty.len, .lane = .{ .layout_int = lane } });
+    const flags = try s.arena.alloc(ir.Ref, a.ty.len);
+    for (flags, 0..) |*flag, j| {
+        const left = try a.read(s, j);
+        const wrapped = if (b) |v| blk: {
+            const pair = (try s.wideOverflow(tag, left, try v.read(s, j))).?;
+            flag.* = pair.overflow.flag;
+            break :blk try s.overflowField(pair, 0);
+        } else blk: {
+            const raw: Operand = .typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(j)));
+            const count: Operand = .typed(lane.shiftCount(), try s.checkedShiftCount(lane, raw));
+            if (left == .wide) break :blk Local{ .wide = try s.checkedShiftLeft(left.wide, try s.coerce(count, usize_type), flag) };
+            break :blk try s.checkedShiftWords(lane, left.packed_words.ptr, count, true, flag);
         };
+        try out.write(s, j, wrapped);
     }
-    const wrapped = try s.overflowRefs(tag, .{ .ty = ty, .ref = args[0] }, args[1], &flag);
-    return .{ .overflow = .{ .wrapped = .{ .scalar = wrapped }, .flag = flag } };
+    const pair = try s.arena.alloc(Local, 2);
+    pair[0] = .{ .indirect_vector = out };
+    pair[1] = .{ .int_vector = .{ .lane = s.file.program.countType(.u1_type).?, .refs = flags } };
+    return .{ .tuple = .{ .values = pair } };
 }
 
 fn overflowRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, rhs: ir.Ref, flag: *ir.Ref) !Typed {
@@ -24645,7 +24704,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (value == null and e.ends_break and p.data(e.body[e.body.len - 1]).@"break".operand != .void_value) return error.UnsupportedBody;
         limit = try captures.prepare(s, inputs);
         if (captures.unroll) {
-            if (updates.exhaustion.len != 0 and value == null) return error.UnsupportedBody;
+            if (updates.exhaustion.len != 0 and value == null and (e.ends_break or handler == null or p.tree.nodeTag(handler.?) != .@"return")) return error.UnsupportedBody;
             const count = s.knownInt(.typed(usize_type, limit.?)) orelse return error.UnsupportedCondition;
             if (count != 0) try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
             return s.unrollLoop(updates, result, e.statements, null, .{ .count = @intCast(count), .captures = captures }, value);
@@ -25388,6 +25447,15 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
             return false;
         }
         v.ref = try v.arm(s, updates.fallback orelse return error.UnsupportedExpression);
+    } else if (range != null and updates.exhaustion.len != 0) {
+        const last = updates.exhaustion[updates.exhaustion.len - 1];
+        if (!exitsFunction(s.file.program.tag(last))) return error.UnsupportedBody;
+        if (loop.pending.items.len == 0) {
+            try s.lowerReturn(last, result);
+            return true;
+        }
+        try loop.terminate(s, last, result);
+        return false;
     }
     try loop.finish(s);
     return false;
@@ -29266,7 +29334,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         .reflected_union => |info| .{ .inline_union = info },
         .record_type => |r| .{ .record_type = r },
         .factory => |e| .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
-        .struct_type => |fields| if (returns_names or (fields == .declared and fields.declared.schema().layout == .@"packed"))
+        .struct_type => |fields| if (returns_names or fields == .tuple or (fields == .declared and fields.declared.schema().layout == .@"packed"))
             .{ .inline_struct = fields }
         else if (fields == .record)
             .{ .record_type = try s.recordTypeArgument(fields.record.ty) }
@@ -29689,6 +29757,8 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .field_names) return .{ .field_names = result.field_names };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
     if (result == .inline_packed) return result.inline_packed;
+    if (result == .inline_tuple) return .{ .tuple = result.inline_tuple };
+    if (result == .tuple_type) return .{ .struct_type = result.tuple_type };
     if (result == .inline_vector) return result.inline_vector;
     if (result == .inline_optional) return result.inline_optional;
     if (result == .vector) return s.constantVector(result.vector);
@@ -29804,9 +29874,10 @@ fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
     for (fields, 0..) |*field, index| {
         const item = decl.field(index);
         if (item.ty.toIndex()) |idx| if (isTupleDecl(p, idx)) return error.UnsupportedSignature;
+        if (item.ty.toIndex()) |idx| if (p.tag(idx) == .call) try s.bindLocal(item.ty);
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
         const ty = try query.pointerOrOptionalType(item.ty, depth) orelse try s.boundType(item.ty);
-        if (!ty.is(.void_type) and !ty.is(.comptime_int_type) and ty != .pointer and ty != .single_pointer and ty.wordPair() == null and !ty.extendedFloat()) _ = try ty.scalar();
+        if (!ty.is(.void_type) and !ty.is(.comptime_int_type) and ty != .vector and ty != .pointer and ty != .single_pointer and ty != .layout_int and !ty.extendedFloat()) _ = try ty.scalar();
         field.* = .{ .ty = ty };
         if (item.default != .none) {
             const operand = try aggregate.Tuple.operand(&p.zir, item.default);
@@ -29918,6 +29989,8 @@ fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Loc
 }
 
 fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
+    if (ty == .vector) return s.coerceVector(value, ty.vector);
+    if (ty.indirectInt()) |int| return indirectLocal(ty, try s.wordPointer(.{ .integer = int }, value));
     if (ty.wordPair()) |int| return .{ .wide = try s.wideOperand(value, int) };
     if (ty.extendedFloat()) return .{ .extended_float = try s.extendedCast(ty.ref, value, false) };
     if (ty.is(.void_type)) return if (value == .void_value) value else error.TypeMismatch;
@@ -29936,9 +30009,31 @@ fn checkTupleField(s: *Sema, field: TupleField, value: Local) !void {
     }
 }
 
+// Calls and the comptime interpreter both pass a snapshot for fields
+// that cannot travel as one register. Vectors use addressable lanes.
+fn tupleAddress(s: *Sema, ty: Program.TypeValue, value: Local) !ir.Ref {
+    if (ty == .vector) {
+        if (ty.vector.indirect()) return s.indirectValue(ty, value);
+        _ = try ty.vector.storageLane();
+        return (try s.vectorArray(value)).ptr;
+    }
+    if (ty.wordPair() != null) return (try s.stackWide(value.wide)).ptr;
+    return s.wordPointer(.{ .integer = ty.layout_int }, value);
+}
+
+fn loadTupleField(s: *Sema, ty: Program.TypeValue, ptr: ir.Ref) !Local {
+    if (ty == .vector and !ty.vector.indirect()) return s.vectorParameter(ptr, try ty.vector.storageLane(), ty.vector.len);
+    if (ty.wordPair()) |int| return s.loadWide(ptr, int);
+    return indirectLocal(ty, ptr);
+}
+
 fn tupleDefault(s: *Sema, field: TupleField) !Local {
     const fixed = field.fixed orelse return error.ArrayLengthMismatch;
     if (fixed == .type_value) return .{ .type_value = fixed.type_value };
+    if (fixed == .bytes and (field.ty == .layout_int or field.ty == .vector)) {
+        const ptr = try s.dataAddress(s.inlineData(.{ .string = .{ .literal = fixed.bytes } }));
+        return s.loadTupleField(field.ty, ptr);
+    }
     if (fixed == .bytes) return s.comptimeBytes(fixed.bytes);
     if (field.ty.is(.void_type)) return .void_value;
     if (field.ty.is(.comptime_int_type)) return .{ .integer = .{ .literal = fixed.bits } };
@@ -29981,11 +30076,13 @@ fn typedTuple(s: *Sema, fields: []const TupleField, literal: TupleInit, declared
 }
 
 fn coerceTuple(s: *Sema, fields: []const TupleField, source: Local) !Local {
-    if (source != .tuple) return error.TypeMismatch;
-    if (source.tuple.values.len != fields.len) return error.ArrayLengthMismatch;
-    if (source.tuple.fields) |types| if (TupleField.same(types, fields)) return source;
+    if (source == .tuple) {
+        if (source.tuple.fields) |types| if (TupleField.same(types, fields)) return source;
+    } else if (source != .overflow) return error.TypeMismatch;
+    if (fields.len != (if (source == .overflow) @as(usize, 2) else source.tuple.values.len)) return error.ArrayLengthMismatch;
     const values = try s.arena.alloc(Local, fields.len);
-    for (fields, source.tuple.values, values) |field, input, *value| {
+    for (fields, values, 0..) |field, *value, index| {
+        const input = if (source == .overflow) try s.overflowField(source, index) else source.tuple.values[index];
         value.* = try s.tupleCoercion(field.ty, input);
         try s.checkTupleField(field, value.*);
     }
@@ -30365,6 +30462,8 @@ const CallResult = union(enum) {
     type_value: Program.TypeValue,
     vector: Comptime.Vector,
     inline_packed: Local,
+    inline_tuple: TupleValue,
+    tuple_type: Program.StructFields,
     inline_vector: Local,
     inline_optional: Local,
     widened_bytes: ir.Ref,
@@ -32232,7 +32331,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     s.conversionFailure(s.file, op.node(s));
                     return err;
                 };
-            } else if (param.ty == .any_type) blk: {
+            } else if (param.ty == .any_type or (param.ty == .type_of and instance[param.ty.type_of] == .tuple)) blk: {
                 if (view) |v| if (v.params[index]) |ty| {
                     if (param.is_comptime or op.value != null) return error.UnsupportedSignature;
                     if (ty.is(.comptime_int_type)) break :blk try s.integerArgument(arg, depth + 1, null);
@@ -32270,6 +32369,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 var captured: ErrorNames = .empty;
                 const direct = if (!param.is_comptime and op.value == null) try s.inferredCall(arg, depth + 1, &captured) else null;
                 const value = if (op.value) |v| v.* else direct orelse try s.inferArgument(i, arg, depth + 1);
+                if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
                 if (value == .float_literal) break :blk .{ .float_literal = @bitCast(value.float_literal) };
                 if (!param.is_comptime) if (value.extendedType()) |ty| {
                     op.inferred = .{ .wide = try s.extendedOperand(ty, value) };
@@ -32412,7 +32512,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                         break :blk .{ .inline_tuple = null };
                     }
                     const shape = try s.symbols.alloc(Program.Argument.Field, value.tuple.values.len);
-                    for (value.tuple.values, shape) |element, *field| {
+                    for (value.tuple.values, shape, 0..) |element, *field, n| {
+                        if (value.tuple.fields) |types| {
+                            const ty = types[n].ty;
+                            if (ty == .vector or ty == .layout_int) {
+                                const slot = (try frame.layout.field(.indirect)).start;
+                                field.* = .{ .indirect = ty };
+                                frame.inputs[slot] = try s.tupleAddress(ty, element);
+                                continue;
+                            }
+                        }
                         if (element == .integer and element.integer == .literal) {
                             field.* = .{ .literal = element.integer.literal };
                             _ = try frame.layout.field(.literal);
@@ -32489,6 +32598,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 s.failed_expr = .{ .file = s.file, .node = op.node(s) };
                 return err;
             };
+            // A computed parameter reads its type helper in this caller.
+            if (param.ty == .type_call and !param.is_comptime) inline_only = true;
             // Bind immutable lanes directly in expanded calls. Passing an
             // address would lose the numbers before a comptime reduction.
             const folding = s.evaluation.depth != 0 and g.wrapper == .plain;
@@ -32661,6 +32772,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             inline_only = true;
             break :result .inline_vector;
         }
+        if (g.result == .ref) if (g.result.ref.toIndex()) |v| if (isTupleDecl(callee, v)) break :result .inline_tuple;
         break :result if (sig.comptimeInt(g.result)) .literal else .emitted;
     };
     // Keep masks in their existing SSA carrier. Resolve the result type
@@ -32730,7 +32842,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         return .{ .factory = e };
     }
     if (kind != .emitted) {
-        if (kind != .widened_bytes and kind != .inline_vector) {
+        if (kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple) {
             if (slots != 0 and kind != .optional_literal and !(kind == .vector and s.evaluation.depth != 0)) return error.RuntimeArgument;
             for (frame.words()) |input| if (s.values.items[input].kind != .constant) return error.RuntimeArgument;
             for (s.values.items[argument_start..]) |v| if (v.kind != .constant) return error.RuntimeArgument;
@@ -32822,7 +32934,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (runtime_call and expanded == .inline_vector and expanded.inline_vector.integerVector()) {
             const result = try s.inlineVector(expanded.inline_vector, true);
             expanded.inline_vector = .{ .int_vector = result.inline_vector.small };
-        } else if (expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_optional and expanded != .union_value) s.values.shrinkRetainingCapacity(argument_start);
+        } else if (expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_tuple and expanded != .inline_optional and expanded != .union_value) s.values.shrinkRetainingCapacity(argument_start);
         return expanded;
     }
     sig.discarded = frame.placeholders;
@@ -32977,6 +33089,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 switch (field) {
                     .literal => {},
                     .runtime => |ty| element.* = .typed(ty, inputs[slot]),
+                    .indirect => |ty| element.* = try child.loadTupleField(ty, inputs[slot]),
                     .array_ptr, .slice => {
                         element.sequence.ptr = inputs[slot];
                         if (field == .slice) element.sequence.len = inputs[slot + 1];
@@ -33096,7 +33209,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         child.field_names_result = kind == .field_names;
         if (kind == .extended_float or kind == .float_literal) child.extended_result = sig.constantFloatType(p, payload.?.result) orelse sig.result.extended;
         const depth = child.evaluation.depth;
-        if (kind != .widened_bytes and kind != .inline_vector and kind != .inline_optional and kind != .packed_value) child.evaluation.depth = @max(1, depth);
+        if (kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple and kind != .inline_optional and kind != .packed_value) child.evaluation.depth = @max(1, depth);
         defer child.evaluation.depth = depth;
         child.type_result = kind == .type_value;
         // Resolve the payload in the callee's scope before selecting a return arm.
@@ -33139,14 +33252,19 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             };
         };
         if (kind == .widened_bytes) return .{ .widened_bytes = (try child.widenBytes(operand, 0)).widened_bytes };
-        if (kind == .inline_optional) {
-            const ty = decl.instance[payload.?.result.parameter].type_arg.optional_wide.child();
+        if (kind == .inline_optional or kind == .inline_tuple) {
             if (operand.toIndex()) |idx| if (p.tag(idx) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ret_type) {
                     operand = cast.operand;
                 };
             };
+            if (kind == .inline_tuple) {
+                const fields = (try child.tupleType(info.ret_ty_body[info.ret_ty_body.len - 2].toRef())).?;
+                const value = try child.coerceTuple(fields, try child.infer(operand, 0, null));
+                return .{ .inline_tuple = value.tuple };
+            }
+            const ty = decl.instance[payload.?.result.parameter].type_arg.optional_wide.child();
             return .{ .inline_optional = try child.optionalWideCast(ty, operand, 0) };
         }
         if (kind == .inline_vector) return .{ .inline_vector = try child.coerceVector(try child.infer(operand, 0, null), child.vector_result.?) };
@@ -33205,6 +33323,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             };
             const local = try child.typeBinding(operand);
             if (local == .struct_type and local.struct_type == .reified) break :blk .{ .reified_struct = local.struct_type.reified };
+            if (local == .struct_type and local.struct_type == .tuple) break :blk .{ .tuple_type = local.struct_type };
             if (local == .enum_type) break :blk .{ .enum_type = local.enum_type };
             if (local == .union_type and local.union_type.file == s.file and local.union_type.reified()) break :blk .{ .union_type = local.union_type };
             if (local == .factory) break :blk .{ .factory = local.factory };
@@ -37312,6 +37431,13 @@ fn switchValue(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, cont
 fn switchInitializer(s: *Sema, i: Inst.Index, node: Ast.Node.Index, sel: switch_cases.Selection, result: Program.Result, depth: u32) !?Local {
     defer s.endSelection(i, sel);
     const p = &s.file.program;
+    if (sel.body.len >= 2 and p.tag(sel.body[sel.body.len - 2]) == .block_inline) {
+        const target = try switch_cases.statement(sel.index, p.tree, node);
+        if (p.tree.fullFor(target)) |loop| if (loop.ast.else_expr != .none) {
+            if (!try s.selectedStatements(i, target, sel.body, result, depth)) return error.UnsupportedBody;
+            return null;
+        };
+    }
     if (sel.body.len == 0 or p.tag(sel.body[sel.body.len - 1]) != .ret_node) {
         const ref = try sel.expression(p.zir, i);
         if (ref.toIndex()) |inner| if (p.tag(inner) == .switch_block) {
