@@ -21080,7 +21080,14 @@ fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.Struct
             try constant_data.write(p, bytes[field.offset..], field.ty.scalar, item.operand);
             continue;
         }
-        const binding = try s.resolveFunctionBinding(item.operand, try s.fieldSignature(child, field.ty.callback), .table) orelse return error.TypeMismatch;
+        var operand = item.operand;
+        if (operand.toIndex()) |i| if (p.tag(i) == .switch_block) {
+            const sel = try s.platformSwitch(p.zir.getSwitchBlock(i)) orelse return error.TypeMismatch;
+            // AstGen pushes the field coercion into each arm. Check it against
+            // the callback signature below, just as for a direct initializer.
+            operand = try p.scalarResult(sel.body, try sel.expression(p.zir, i));
+        };
+        const binding = try s.resolveFunctionBinding(operand, try s.fieldSignature(child, field.ty.callback), .table) orelse return error.TypeMismatch;
         try slots.append(s.arena, .{ .offset = field.offset, .target = .{ .callback = try s.functionQuery(binding) } });
     }
     var initialized = literal.fields.len;

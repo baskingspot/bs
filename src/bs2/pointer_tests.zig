@@ -2424,6 +2424,27 @@ test "named constant tables keep one symbol and rebind slots across failed edits
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "inline target switch rebinds the selected table callback across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const builtin = @import("builtin");
+        \\const T = struct { call: *const fn(u8) u8 };
+        \\const R = struct { ops: *const T };
+        \\fn make() R { return .{ .ops = &.{ .call = switch (os) { .windows => wrong, else => selected } } }; }
+        \\fn wrong(_: i8) u8 { return 0; }
+        \\fn add(x: u8) u8 { return x + 2; }
+        \\fn mul(x: u8) u8 { return x * 3; }
+        \\export fn start() u8 { return make().ops.call(5); }
+    ;
+    const linux = source ++ "const os = builtin.os.tag;";
+    try tests.checkSource(&s, linux ++ "const selected = add;", "start", 7);
+    try testing.expectError(error.UnsupportedExpression, s.begin(source ++ "const os = builtin.cpu.arch; const selected = add;", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(linux ++ "const selected = wrong;", "start"));
+    try tests.checkSource(&s, linux ++ "const selected = mul;", "start", 15);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "constant record pointers relocate projected callbacks on fresh and replay" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
