@@ -1488,6 +1488,53 @@ test "user enum members do not shadow builtin and signedness comparison paths" {
     , "start", 42);
 }
 
+test "record layout follows sibling enums and aliases through edits in their declaring files" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\pub const Options = struct {
+        \\    mode: Mode = .read,
+        \\    handle: Handle,
+        \\    const Handle = Descriptor;
+        \\    const Descriptor = @import("os.zig").Fd;
+        \\    const Mode =
+    ;
+    const root =
+        \\const api = @import("api.zig");
+        \\fn scale(n: u8) u8 { return n * 10; }
+        \\export fn start() u8 { return scale(@sizeOf(api.Options)) + @offsetOf(api.Options, "mode"); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api ++ "enum { read, write }; };" },
+        .{ .path = "os.zig", .bytes = "pub const Fd = i32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 84);
+    files[2].bytes = "pub const Fd = u8;";
+    try tests.checkFiles(&s, &files, "start", 20);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[1].bytes = api ++ "enum(u16) { read, write }; };";
+    try tests.checkFiles(&s, &files, "start", 40);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[1].bytes = api ++ "enum(u8) { read = 1, write = 1 }; };";
+    try testing.expectError(error.DuplicateEnumTag, s.compileFiles(&files, "start"));
+    files[1].bytes = api ++ "enum { read, write }; };";
+    files[2].bytes = "pub const Fd = 7;";
+    try testing.expectError(error.ExpectedNamespace, s.compileFiles(&files, "start"));
+}
+
+test "record layout includes a sibling scalar alias and a tagged union of records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Address = union(enum) { short: u16, long: Long };
+        \\const Socket = struct { handle: Handle, address: Address, const Handle = i32; };
+        \\export fn start() u8 { return @sizeOf(Socket) + @offsetOf(Socket, "address"); }
+    ;
+    try tests.checkSource(&s, "const Long = struct { bytes: [16]u8, port: u32 };" ++ body, "start", 32);
+    try tests.checkSource(&s, "const Long = struct { bytes: [4]u8, port: u32 };" ++ body, "start", 20);
+}
+
 test "layout-only enum reads follow alias retargeting and tag width changes" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -5608,7 +5608,7 @@ const LayoutQuery = struct {
     pub fn globalRecord(q: LayoutQuery, container: Inst.Index, name: ?[]const u8) !*const Program.Record {
         const p = &q.file.program;
         if (p.zir.getStructDecl(container).field_align_body_lens != null) return error.UnsupportedSignature;
-        if (name != null or try selectedFields(p, container)) {
+        if (name != null or try needsFieldLookup(p, container, .global)) {
             const s = q.sema;
             const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(q.file.path).?, .container = container, .name = name };
             const layout = try PointerLayout.resolve(s, ns, 0);
@@ -6093,7 +6093,7 @@ const LayoutQuery = struct {
         return .{ .layout = layout.layout, .bits = null };
     }
 
-    fn selectedFields(p: *const Program, container: Inst.Index) !bool {
+    fn needsFieldLookup(p: *const Program, container: Inst.Index, mode: enum { global, layout }) !bool {
         const decl = p.zir.getStructDecl(container);
         if (decl.layout != .auto) return false;
         var fields = decl.iterateFields();
@@ -6101,6 +6101,11 @@ const LayoutQuery = struct {
             const i = (try p.result(field.type_body)).toIndex() orelse continue;
             if (p.tag(i) == .block or p.tag(i) == .switch_block) return true;
             if (alignedSlice(p, i)) return true;
+            if (mode == .global or decl.decls.len == 0) continue;
+            if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) continue;
+            var parts: [names.max_fields][]const u8 = undefined;
+            const path = names.read(&p.zir, i.toRef(), null, &parts) catch continue;
+            if (try PointerLayout.siblingDecl(p, .{ .owner = container, .scope = .file }, path) != null) return true;
         }
         return false;
     }
@@ -6119,7 +6124,7 @@ const LayoutQuery = struct {
             else => return err,
         } orelse return null;
         const p = &s.files.by_path.values()[ns.file].program;
-        if (!try selectedFields(p, ns.container)) return null;
+        if (!try needsFieldLookup(p, ns.container, .layout)) return null;
         const layout = try PointerLayout.resolve(s, ns, depth);
         try s.visit(reached.items);
         try s.visit(layout.reached);
@@ -6391,7 +6396,7 @@ const LayoutQuery = struct {
                         const ty = local.nominal_type;
                         if (try ty.file.program.recordType(ty.index)) |r| return q.recordLayout(r);
                         if (ty.file == q.file) if (try q.containerShape(ty.index, depth, shapes)) |info| return info;
-                        if (ty.file != q.file) if (try q.conditionalShape(ref, depth)) |info| return info;
+                        if (try q.conditionalShape(ref, depth)) |info| return info;
                     }
                 }
             },
@@ -24600,11 +24605,24 @@ const PointerLayout = struct {
         const ns: ?Files.Namespace = if (try siblingDecl(p, scope, path) != null) blk: {
             if (child != ref) break :blk null;
             const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
-            break :blk .{
-                .file = s.files.by_path.getIndex(member.file.path).?,
-                .container = namespace.structIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature,
-                .name = member.prefix,
-            };
+            if (member.ref.toIndex() == null) {
+                field.value = .{ .scalar = try Program.Scalar.fromRef(member.ref) };
+                return field.value.scalar.layout();
+            }
+            const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
+            switch (member.file.program.data(index).extended.opcode) {
+                .struct_decl => break :blk .{
+                    .file = s.files.by_path.getIndex(member.file.path).?,
+                    .container = index,
+                    .name = member.prefix,
+                },
+                .enum_decl => {
+                    const e = try s.fileEnum(member.file, index, null);
+                    field.enumeration = e;
+                    return integerLayout(s, e.tag);
+                },
+                else => return error.UnsupportedSignature,
+            }
         } else s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| switch (err) {
             error.ExpectedNamespace => null,
             error.UnsupportedExpression => {
@@ -24653,9 +24671,7 @@ const PointerLayout = struct {
             // A nested record such as net.Stream.ReadResult resolves through
             // its parent namespace, not as a file-level record alias.
             if (field == null and def.file.program.data(i).extended.opcode == .struct_decl) {
-                const nested = try PointerLayout.resolve(s, .{ .file = s.files.by_path.getIndex(def.file.path).?, .container = i, .name = null }, depth + 1);
-                try reached.appendSlice(s.arena, nested.reached);
-                return nested.layout;
+                return recordStorage(s, .{ .file = s.files.by_path.getIndex(def.file.path).?, .container = i, .name = null }, null, depth, reached);
             }
             if (def.file.program.data(i).extended.opcode != .enum_decl) return error.UnsupportedSignature;
             const e = try s.fileEnum(def.file, i, def.enum_name);
@@ -24701,7 +24717,7 @@ const PointerLayout = struct {
         const count = p.zir.getUnionDecl(owner).field_names.len;
         // Record.Tagged represents a one-byte inferred discriminant.
         const arena = s.evaluation.symbols;
-        const variants = if (field != null and count >= 2 and count <= 256) try arena.alloc(Program.Record.Tagged.Variant, count) else null;
+        var variants = if (field != null and count >= 2 and count <= 256) try arena.alloc(Program.Record.Tagged.Variant, count) else null;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         var payload: Layout = .{ .size = 0, .alignment = 1 };
         var walk: ScalarWalk = .{};
@@ -24710,7 +24726,16 @@ const PointerLayout = struct {
             if ((try seen.getOrPut(s.arena, variant.name)).found_existing) return error.DuplicateName;
             var ref = variant.payload;
             if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
-                const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), try p.declName(ref)) orelse return error.UnsupportedSignature;
+                const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), try p.declName(ref)) orelse {
+                    // Record payloads contribute storage but cannot be read as scalar variants.
+                    var origin: Files.Origin = .empty;
+                    const ns = try s.files.bind(.alias, s.arena, file, .decl(try p.declName(ref)), reached, &origin) orelse return error.UnsupportedSignature;
+                    const layout = try recordStorage(s, ns, null, depth, reached);
+                    variants = null;
+                    payload.size = @max(payload.size, layout.size);
+                    payload.alignment = @max(payload.alignment, layout.alignment);
+                    continue;
+                };
                 const alias = p.zir.getDeclaration(member);
                 try p.checkDecl(alias);
                 if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return error.UnsupportedSignature;
@@ -24890,6 +24915,10 @@ const PointerLayout = struct {
             if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call) {
                 field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, f.*, &reached);
                 layout.* = field.factory.?.layout;
+            } else if (order == .auto and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type) {
+                const array = try p.arrayType(try p.scalarBody(f.type_body));
+                const len = std.math.cast(u32, try p.integer(array.len)) orelse return error.Overflow;
+                layout.* = try (try Program.Scalar.fromRef(array.elem_type)).layout().array(len);
             } else if (f.type_body.len == 2 and first.toRef() == f.ty and p.tag(first) == .extended and
                 p.data(first).extended.opcode == .union_decl and p.zir.getUnionDecl(first).kind == .@"extern")
             {
