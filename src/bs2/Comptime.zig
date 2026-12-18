@@ -78,6 +78,9 @@ checked_namespaces: std.StringHashMapUnmanaged(void),
 reified_enums: Enum.Reification.Map,
 active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
+// One declaration's scratch cache, keyed by the specialized symbol. Null
+// inside an inference query so a recursive call cannot start another one.
+frame_errors: ?std.StringHashMapUnmanaged(Program.ErrorSet),
 depth: usize,
 active_receivers: [8]?*const Inst.Data = undefined,
 remaining: usize,
@@ -97,6 +100,7 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
         .reified_enums = .empty,
         .active_layouts = .empty,
         .overflow_sites = .empty,
+        .frame_errors = .empty,
         .depth = 0,
         .remaining = 1024,
         .quota = quota,

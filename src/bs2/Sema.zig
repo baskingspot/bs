@@ -34437,8 +34437,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         .init(instance.len, undefined, instance)
     else
         (callee.resolveFunction(decl.decl, &.{}, expansion, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err)).signature;
-    // Inferred sets have no stable name table. Expand through a capture
-    // until a runtime callback supplies its declared error codes.
+    // Inferred sets normally collect names during expansion. A noinline
+    // call needs the specialized body before we can interpret its status.
     const fallible = if (spec) |g| g.wrapper == .fallible else sig.result.fallible();
     // An open union carries a caller-local status, never a truncated address.
     const forward_error = call_context.forward_error and spec == null and sig.result == .bare_error;
@@ -34461,11 +34461,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         g.error_set != .none and g.error_set != .anyerror_type
     else
         sig.result.errors() != null);
+    var infer_frame = false;
     if ((forced or forward_error or (codes != null and !stable_codes) or narrow) and expansion == null) {
         if (decl.decl.linkage != .normal) return error.UnsupportedSignature;
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
-        if (s.evaluation.depth == 0 and Program.generic.isNoInline(callee.zir, func)) return error.UnsupportedSignature;
-        expansion = callee.zir.getFnInfo(func);
+        const info = callee.zir.getFnInfo(func);
+        if (s.evaluation.depth == 0 and Program.generic.isNoInline(callee.zir, func)) {
+            if (forced or narrow or codes == null or !info.inferred_error_set) return error.UnsupportedSignature;
+            infer_frame = true;
+        } else expansion = info;
     }
     const skip: u8 = @intFromBool(receiver != null or namespace_receiver != null);
     if (sig.variadic) {
@@ -35435,9 +35439,38 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         .reached = reached.items,
     });
     const raw = try s.callValue(null, &sig, &frame);
+    if (infer_frame) {
+        if (sig.result != .error_void) return error.UnsupportedSignature;
+        sig.result.error_void = try s.frameErrors(decl);
+    }
     const value = if (codes != null) try s.translateErrors(sig.result, raw, sig.result.storage(), call_context) else raw;
     if (named.result) |ty| if (!sig.result.fallible()) return .enumResult(ty, sig.result, value);
     return .{ .emitted = .{ .ty = sig.result, .value = value, .payload_enum = named.result, .result_ptr = output.result_ptr, .borrows_local = result_borrow.local, .owns_table = output.owns_table, .context_owner = result_borrow.context_owner, .binding = s.bindings.items.len - 1 } };
+}
+
+fn frameErrors(s: *Sema, decl: Files.Decl) !Program.ErrorSet {
+    const cache = if (s.evaluation.frame_errors) |*map| map else return error.UnsupportedSignature;
+    // The call binding observes only the signature. Recheck callers after
+    // edits because even a helper can change which exits are reachable.
+    try s.visit(&.{});
+    if (cache.get(decl.symbol)) |set| return set;
+
+    // Analyze with runtime parameters and a private quota, never the
+    // caller's arguments or capture order. Only the names escape.
+    const scratch = s.evaluation.scratch;
+    var evaluation = Comptime.init(s.evaluation.gpa, scratch, s.symbols);
+    if (decl.instance.len != 0) ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, s.evaluation.quota);
+    evaluation.frame_errors = null;
+    var child = init(scratch, s.symbols, s.files, decl, &evaluation);
+    var inferred: ErrorNames = .empty;
+    child.error_names = &inferred;
+    _ = try child.analyze(null);
+    // returnStatus collapses ordinary inferred failures to one. Never
+    // attribute that status to one of several possible names.
+    if ((inferred.count() orelse return error.UnsupportedSignature) > 1) return error.UnsupportedSignature;
+    const set: Program.ErrorSet = .{ .members = inferred.names.keys(), .owners = &.{} };
+    try cache.put(scratch, decl.symbol, set);
+    return set;
 }
 
 // Only one frame writes the IR and ordered dependencies at a time. Pointer

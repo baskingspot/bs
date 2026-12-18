@@ -2161,6 +2161,34 @@ test "noinline calls keep separate bodies across edits" {
     }
 }
 
+test "noinline error comparisons use the specialization's exits across calls and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const calls =
+        \\export fn start() u8 {
+        \\    if (check(@as(u8, 0)) == error.First) return 1;
+        \\    if (check(@as(u16, 1)) != error.Second) return 2;
+        \\    if (check(@as(u8, 1)) == error.Second) return 3;
+        \\    if (error.First != check(@as(u8, 1))) return 4;
+        \\    return 0;
+        \\}
+        \\noinline fn check(x: anytype) !void {
+        \\    if (@TypeOf(x) == u16) return error.Second;
+        \\    if (x != 0) return error.
+    ;
+    inline for (.{ "First", "Second" }, .{ 0, 3 }) |name, expected| {
+        try tests.checkSource(&s, calls ++ name ++ "; }", "start", expected);
+        try testing.expectEqual(3, s.committed.?.units.count());
+    }
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\noinline fn check(x: u8) !void {
+        \\    if (x == 0) return error.First;
+        \\    return error.Second;
+        \\}
+        \\export fn start() u8 { return @intFromBool(check(0) == error.First); }
+    , "start"));
+}
+
 test "noinline preserves noalias checks and runtime arguments" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
