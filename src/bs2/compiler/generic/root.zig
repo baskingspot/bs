@@ -742,6 +742,7 @@ test "callback decoding distinguishes unsupported features from ordinary fields"
         \\variadic: *const fn (u8, ...) callconv(.c) void,
         \\aligned: *align(8) const fn () void,
         \\foreign: *const fn () callconv(.c) void,
+        \\other: *const fn () callconv(.@"inline") void,
         \\mutable: *fn () void,
         \\generic: *const fn (anytype) void,
         \\constant: *const fn (comptime u8) void,
@@ -758,6 +759,7 @@ test "callback decoding distinguishes unsupported features from ordinary fields"
     try testing.expectError(error.UnsupportedVarArgs, Callback.decode(zir, fields.next().?.type_body, &buf));
     const aligned = (try Callback.decode(zir, fields.next().?.type_body, &buf)).?;
     try testing.expectEqual(8, zir.instructions.items(.data)[@backingInt(aligned.alignment.?.toIndex().?)].int);
+    try testing.expect((try Callback.decode(zir, fields.next().?.type_body, &buf)).?.c_convention);
     try testing.expectError(error.UnsupportedCallConv, Callback.decode(zir, fields.next().?.type_body, &buf));
     for (0..4) |_| try testing.expectError(error.UnsupportedSignature, Callback.decode(zir, fields.next().?.type_body, &buf));
 }

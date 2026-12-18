@@ -3024,9 +3024,11 @@ pub const Argument = union(enum) {
     // Expanded tuple arguments borrow the caller's fields. A reference
     // additionally retains the address, even for a zero-bit tuple.
     inline_tuple: ?ir.Ref,
+    inline_info,
     inline_struct: StructFields,
     inline_enum: *const Enum,
     inline_union: UnionInfo,
+    inline_callback_type: *const Signature,
     inline_mask: ir.Ref,
     inline_vector: union(enum) { small: IntVector, wide: WideVector, array: PairLanes },
     enum_arg: []const u8,
@@ -3875,7 +3877,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -4007,6 +4009,29 @@ pub const Signature = struct {
         return if (sig.code_alignment) |a| a.toByteUnits() else 1;
     }
 
+    fn checkCSlot(ty: Scalar) !void {
+        if (ty == .boolean or ty == .float) return;
+        if (ty != .integer) return error.UnsupportedSignature;
+        switch (ty.integer.bits()) {
+            8, 16, 32, 64 => {},
+            else => return error.UnsupportedSignature,
+        }
+    }
+
+    fn checkCScalars(sig: *const Signature) !void {
+        for (0..sig.count) |i| try checkCSlot(try sig.callbackScalarParameter(i));
+        switch (sig.result) {
+            .plain_void => {},
+            .scalar => |ty| try checkCSlot(ty),
+            else => return error.UnsupportedSignature,
+        }
+    }
+
+    pub fn useCConvention(sig: *Signature) void {
+        sig.c_abi = true;
+        sig.floats.result = sig.result == .scalar and sig.result.scalar == .float;
+    }
+
     pub fn init(count: usize, result_type: Result, instance: []const Argument) Signature {
         return .{
             .aggregate_info = undefined,
@@ -4075,7 +4100,8 @@ pub const Signature = struct {
     pub fn checkCallback(sig: *const Signature, p: *const Program, proto: generic.Prototype, actual: *const Signature) !void {
         const zir = p.zir;
         const info = zir.getFnInfo(proto.func);
-        if (info.total_params_len != actual.count) return error.TypeMismatch;
+        // generic.Prototype only decodes ordinary fn types.
+        if (actual.c_abi or actual.variadic or info.total_params_len != actual.count) return error.TypeMismatch;
         for (info.param_body[0..actual.count], 0..) |param, i| {
             const ty = try proto.parameter(zir, param);
             if (sig.isVoid(ty) != actual.void_params.isSet(i)) return error.TypeMismatch;
@@ -4786,7 +4812,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
 
@@ -4840,6 +4866,12 @@ pub const Signature = struct {
         const scalar = try ty.scalar();
         if (scalar != .integer and scalar != .float and scalar != .boolean) return error.UnsupportedSignature;
         return .{ .word = scalar };
+    }
+
+    pub fn callbackScalarParameter(sig: *const Signature, index: usize) !Scalar {
+        if (sig.named_params.isSet(index) or sig.void_params.isSet(index) or sig.callbacks.isSet(index)) return error.UnsupportedSignature;
+        if (sig.parameter(index).elem != .scalar) return error.UnsupportedSignature;
+        return sig.scalarParameter(index);
     }
 
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
@@ -4922,13 +4954,18 @@ pub const Signature = struct {
     }
 
     pub fn eql(a: *const Signature, b: *const Signature) bool {
+        return a.sameCall(b, true);
+    }
+
+    // A direct call can relink to another convention if its slots agree.
+    // Taking the address observes the convention even for integer-only calls.
+    pub fn sameCall(a: *const Signature, b: *const Signature, address: bool) bool {
+        if (address and a.c_abi != b.c_abi) return false;
         return a.code_alignment == b.code_alignment and a.result.same(b.result) and a.sameParameters(b, .replay);
     }
 
     fn sameParameters(a: *const Signature, b: *const Signature, comptime mode: enum { replay, callback }) bool {
         if (a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
-        // Relinking can reuse equal register layouts. A callback must also
-        // match the declared calling convention, even for integer-only calls.
         if (mode == .callback and a.c_abi != b.c_abi) return false;
         if (a.variadic != b.variadic or a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
@@ -5002,13 +5039,11 @@ fn checkCPrototype(p: *const Program, decl: Decl, i: Inst.Index) !bool {
     if (proto.ast.callconv_expr.unwrap()) |cc| {
         if (p.tree.nodeTag(cc) != .enum_literal or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(cc)), "c")) return error.UnsupportedSignature;
     } else if (decl.linkage == .normal) return error.UnsupportedSignature;
-    const variadic = p.zir.extraData(Inst.FuncFancy, p.data(i).pl_node.payload_index).data.bits.is_var_args;
-    if (decl.linkage == .normal and !variadic) return error.UnsupportedSignature;
-    return variadic;
+    return p.zir.extraData(Inst.FuncFancy, p.data(i).pl_node.payload_index).data.bits.is_var_args;
 }
 
 // AstGen puts an extern prototype in a type block rather than a value body.
-fn externPrototype(p: *const Program, decl: Decl) !Inst.Index {
+pub fn externPrototype(p: *const Program, decl: Decl) !Inst.Index {
     const block = (try p.result(decl.type_body.?)).toIndex().?;
     return (try p.result(p.blockBody(block))).toIndex().?;
 }
@@ -5107,6 +5142,7 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
     const external = decl.linkage == .@"extern";
     var noalias_bits: u32 = 0;
     var variadic = false;
+    var c_convention = decl.linkage != .normal;
     const info = expansion orelse if (external) blk: {
         const func = try p.externPrototype(decl);
         variadic = try p.checkCPrototype(decl, func);
@@ -5117,12 +5153,13 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
         const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
         if (!generic.isRegular(p.zir, func)) {
-            if (p.tag(func) != .func_fancy) return error.UnsupportedSignature;
+            if (p.tag(func) != .func_fancy or instance.len != 0) return error.UnsupportedSignature;
             variadic = try p.checkCPrototype(decl, func);
+            c_convention = true;
         }
         const info = p.zir.getFnInfo(func);
         if (instance.len == 0 and p.tag(func) == .func_fancy) {
-            if (!variadic and decl.linkage != .@"export" and !generic.isNoInline(p.zir, func)) return error.UnsupportedSignature;
+            if (!c_convention and !generic.isNoInline(p.zir, func)) return error.UnsupportedSignature;
             noalias_bits = generic.noaliasBits(p.zir, func, info);
         }
         break :blk info;
@@ -5149,7 +5186,9 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         if (sig.result.indirectLayout() != null) _ = try layout.hiddenReturn();
         return .{ .body = info.body, .params = params, .signature = sig };
     }
-    return p.parameters(decl, info, noalias_bits, variadic, resolver, context, site);
+    const function_info = try p.parameters(decl, info, noalias_bits, variadic, c_convention, resolver, context, site);
+    if (c_convention and decl.linkage == .normal and !variadic) try function_info.signature.checkCScalars();
+    return function_info;
 }
 
 /// Only already-promoted integers occupying one GP slot.
@@ -5498,6 +5537,10 @@ fn pointerElement(p: *const Program, ref: Inst.Ref) !Element {
 
 fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !Result {
     if (ref == .void_type) return .plain_void;
+    if (try pointer.decode(&p.zir, ref)) |ptr| {
+        if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
+        return .fromSlice(try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null));
+    }
     if (try p.optionalPointer(ref)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -5544,6 +5587,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         break :result try p.callbackResult(proto.result, resolver);
     };
     var sig: Signature = .init(proto.params.len, result_type, &.{});
+    if (proto.c_convention) sig.useCConvention();
     if (proto.alignment) |ref| sig.code_alignment = try p.codeAlignment(proto.alignment_body, ref);
     var layout: CallLayout = .empty;
     for (proto.params, 0..) |param, i| {
@@ -5608,6 +5652,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         _ = try sig.place(&layout, i);
     }
     if (result_type.indirectLayout() != null) _ = try layout.hiddenReturn();
+    if (proto.c_convention) try sig.checkCScalars();
     const saved = try arena.create(Signature);
     saved.* = sig;
     return saved;
@@ -5649,7 +5694,7 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
     return saved;
 }
 
-fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variadic: bool, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
+fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variadic: bool, c_abi: bool, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits = bits;
     const params = info.param_body[0..info.total_params_len];
@@ -5665,8 +5710,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         if (info.ret_ty_ref != .void_type) _ = try varArgInt(try intType(info.ret_ty_ref));
         sig.variadic = true;
     }
-    sig.c_abi = decl.linkage != .normal;
-    sig.floats.result = sig.c_abi and sig.result == .scalar and sig.result.scalar == .float;
+    if (c_abi) sig.useCConvention();
     var layout: CallLayout = .empty;
     for (params, 0..) |param, index| {
         errdefer site.* = .{ .parameter = index };

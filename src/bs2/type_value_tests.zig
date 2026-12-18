@@ -144,6 +144,56 @@ test "reified functions reject mismatched or invalid attributes" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "&.{.{ .@\"noalias\" = true }}, u8, .{}" ++ suffix, "start"));
 }
 
+test "C callback types retain convention and alignment across erased addresses and generic calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(x: u32) align(32) callconv(.c) u32 { return x + 3; }
+        \\fn sub(x: u32) callconv(.c) u32 { return x - 3; }
+        \\fn same(comptime T: type, a: T, b: T) bool { return a == b; }
+        \\fn equal(a: anytype, b: anytype) bool { return same(@TypeOf(a, b), a, b); }
+        \\export fn probe() u32 {
+        \\    if (@typeInfo(@TypeOf(&add)).pointer.attrs.@"align".? != 32) return 1;
+        \\    if (@typeInfo(@TypeOf(&sub)).pointer.attrs.@"align" != null) return 2;
+        \\    if (@TypeOf(&sub) == *const fn (u32) u32) return 3;
+        \\    const bytes: *align(32) const u8 = @ptrCast(&add);
+        \\    const f: *const fn (u32) callconv(.c) u32 = @ptrCast(bytes);
+        \\    const g: *const fn (u32) callconv(.c) u32 = @ptrFromInt(@intFromPtr(f));
+        \\    const h: *const fn (u32) callconv(.c) u32 = &sub;
+        \\    if (!equal(f, g) or equal(g, h)) return 4;
+        \\    return g(39);
+        \\}
+    , "probe", 42);
+    const head = "fn f() callconv(.c) void {} export fn probe() u8 { ";
+    try testing.expectError(error.TypeMismatch, s.begin("fn take(comptime op: fn () void) u8 { op(); return 0; }" ++ head ++ "return take(f); }", "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const p: *const fn () void = &f; p(); return 0; }", "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const p: *align(2) const u8 = @ptrCast(&f); return p.*; }", "probe"));
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "const p: *align(16) const fn () callconv(.c) void = @ptrFromInt(24); p(); return 0; }", "probe"));
+}
+
+test "a C callback field keeps its reflected prototype and alignment across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Ops = struct { call: *align(16) const fn (u32) callconv(.c) u32 };
+        \\extern fn external(_: u32) align(16) callconv(.c) u32;
+        \\export fn probe() u32 {
+        \\    const ops = Ops{ .call = add };
+        \\    const saved = ops.call;
+        \\    const ptr = @typeInfo(@TypeOf(saved)).pointer;
+        \\    if (ptr.attrs.@"align".? != 16 or ptr.child != @TypeOf(add)) return 1;
+        \\    if (@TypeOf(saved) != @TypeOf(&external)) return 2;
+        \\    if (@TypeOf(saved) == @TypeOf(&add)) return 3;
+        \\    return saved(39);
+        \\}
+    ;
+    const good = "fn add(x: u32) align(32) callconv(.c) u32 { return x + 3; }" ++ body;
+    try tests.checkSource(&s, good, "probe", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("fn add(x: u32) align(8) callconv(.c) u32 { return x + 3; }" ++ body, "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn add(x: u32) align(32) u32 { return x + 3; }" ++ body, "probe"));
+    try tests.checkSource(&s, good, "probe", 42);
+}
+
 test "function reflection reads prototypes without analyzing bodies" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -188,6 +238,35 @@ test "function type queries follow prototype edits and defer inferred error sets
     ;
     try tests.checkSource(&s, "fn f() callconv(.c) u8 { unreachable; }" ++ body, "probe", 8);
     try tests.checkSource(&s, "fn f() callconv(.c) u16 { unreachable; }" ++ body, "probe", 16);
+}
+
+test "extern reflection observes signature and address edits without a definition" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn probe() usize {
+        \\    const f = @typeInfo(@TypeOf(target)).@"fn";
+        \\    const ptr = @typeInfo(@TypeOf(&target)).pointer;
+        \\    if (ptr.child != @TypeOf(target) or !ptr.attrs.@"const") return 1;
+        \\    if (!f.attrs.@"callconv".eql(.c) or f.is_generic) return 11;
+        \\    if (f.param_types[0].? != u16 or f.return_type.? != u32) return 3;
+        \\    if (f.attrs.varargs) return ptr.attrs.@"align".?;
+        \\    return f.param_types.len;
+        \\}
+    ;
+    try tests.checkSource(&s, "extern fn target(_: u16, ...) align(8) callconv(.c) u32;" ++ body, "probe", 8);
+    try tests.checkSource(&s, "extern fn target(_: u16, ...) align(16) callconv(.c) u32;" ++ body, "probe", 16);
+    try tests.checkSource(&s, "extern fn target(_: u16, _: bool) align(16) callconv(.c) u32;" ++ body, "probe", 2);
+}
+
+test "closed local exports are analyzed even when only their namespace is reached" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "extern fn value() u8; export fn probe() u8 { const Impl = struct { export fn value() u8 { return ";
+    const suffix = "; } }; _ = Impl; return value(); }";
+    try tests.checkSource(&s, prefix ++ "19" ++ suffix, "probe", 19);
+    try tests.checkSource(&s, prefix ++ "37" ++ suffix, "probe", 37);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "256; } }; _ = Impl; return 1; }", "probe"));
 }
 
 test "type name follows the defining file and invalidates a retargeted alias" {
@@ -587,6 +666,49 @@ fn reflectionFiles(root: [:0]const u8) [3]Session.Source {
         .{ .path = "std:std.zig", .bytes = lang_import },
         .{ .path = "std:lang.zig", .bytes = lang_source },
     };
+}
+
+test "comptime reflection arguments carry the prototype rather than a runtime value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Info = @import("std").lang.Type;
+        \\fn Result(comptime info: Info) type { return info.@"fn".return_type.?; }
+        \\fn First(comptime info: @import("std").lang.Type) type { return info.@"fn".param_types[0].?; }
+        \\export fn probe() usize {
+        \\    comptime var info = @typeInfo(@TypeOf(target));
+        \\    _ = &info;
+        \\    if (!info.@"fn".is_generic or info.@"fn".attrs.@"callconv".eql(.c)) return 1;
+        \\    const copy = @typeInfo(@TypeOf(target));
+        \\    if (First(copy) != f32) return 2;
+        \\    return @sizeOf(Result(copy));
+        \\}
+    ;
+    var files = reflectionFiles("fn target(comptime _: f32) u32 { @compileError(\"unused\"); }" ++ body);
+    try tests.checkFiles(&s, &files, "probe", 4);
+    files[0].bytes = "fn target(comptime _: f32) u64 { @compileError(\"unused\"); }" ++ body;
+    try tests.checkFiles(&s, &files, "probe", 8);
+    files[0].bytes =
+        \\const Info = union(enum) { int: void };
+        \\fn accept(comptime _: Info) type { return void; }
+        \\export fn probe() u8 { _ = accept(@typeInfo(u8)); return 0; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "probe"));
+}
+
+test "tuple default retains literal bytes across comptime frame and equal length edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn probe() u8 { const t = @typeInfo(@TypeOf(.{true, \"";
+    const suffix =
+        \\"})).@"struct";
+        \\    const attrs = t.field_attrs[1];
+        \\    const text = attrs.defaultValue(t.field_types[1]).?;
+        \\    return comptime text[2];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "abcd" ++ suffix, "probe", 'c');
+    try tests.checkSource(&s, prefix ++ "abXd" ++ suffix, "probe", 'X');
 }
 
 test "typed reflection retains the active payload through aliases" {

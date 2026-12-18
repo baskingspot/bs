@@ -1431,6 +1431,33 @@ test "C float arguments follow their declared slots across a reordered call" {
     return error.MissingCall;
 }
 
+test "stored C callbacks and computed extern addresses share float slots and reflection" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn leaf(n: u32, x: f64) f64 { return x - @as(f64, @floatFromInt(n)); }
+        \\fn local(n: u32, x: f64) callconv(.c) f64 { return x + @as(f64, @floatFromInt(n)); }
+        \\const Ops = struct { call: *const fn (u32, f64) callconv(.c) f64 };
+        \\fn Id(comptime T: type) type { return T; }
+        \\export fn start() u8 {
+        \\    const external = @extern(*const fn (u32, Id(f64)) callconv(.c) Id(f64), .{ .name = "leaf" });
+        \\    const ops = Ops{ .call =
+    ;
+    const tail =
+        \\    };
+        \\    const saved = ops.call;
+        \\    if (@TypeOf(saved) != @TypeOf(external)) return 1;
+        \\    return @intFromFloat(saved(7, 35.5));
+        \\}
+    ;
+    for ([_][:0]const u8{ body ++ "local" ++ tail, body ++ "external" ++ tail }, [_]u8{ 42, 28 }) |source, expected| {
+        const image = try s.compile(source, "start");
+        defer testing.allocator.free(image);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", expected, image);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+    }
+}
+
 test "@extern resolves a computed name and calls the exported C signature" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

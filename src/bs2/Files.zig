@@ -235,7 +235,7 @@ pub const Decl = struct {
             .void_value => try name.writer.writeByte('z'),
             .singleton => |kind| try name.writer.writeByte(if (kind == .null) 'n' else 'u'),
             .null_enum => try name.writer.writeByte('N'),
-            .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector => unreachable,
+            .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_mask, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
                 if (key.local) |e| try name.writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });

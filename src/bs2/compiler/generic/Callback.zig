@@ -2,6 +2,8 @@
 //! Program resolves the operands in their original file and checks the
 //! signature, including the noalias constraints and any error union.
 
+const std = @import("std");
+
 const Zir = @import("frontend").Zir;
 
 const generic = @import("root.zig");
@@ -12,6 +14,7 @@ const Inst = Zir.Inst;
 params: []const Parameter,
 result: Inst.Ref,
 noalias_bits: u32,
+c_convention: bool,
 alignment: ?Inst.Ref,
 alignment_body: []const Inst.Index,
 
@@ -60,21 +63,36 @@ pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []co
     const extra = zir.extraData(Inst.Block, data[@backingInt(block)].pl_node.payload_index);
     const inner = zir.bodySlice(extra.end, extra.data.body_len);
     const func = (try generic.operand(zir, block, inner[inner.len - 1])).toIndex() orelse return null;
-    switch (tags[@backingInt(func)]) {
-        .func => {},
-        .func_fancy => {
-            const bits = zir.extraData(Inst.FuncFancy, data[@backingInt(func)].pl_node.payload_index).data.bits;
-            if (bits.is_var_args) return error.UnsupportedVarArgs;
-            if (bits.has_cc_body or bits.has_cc_ref) return error.UnsupportedCallConv;
-        },
-        else => return null,
+    if (tags[@backingInt(func)] != .func and tags[@backingInt(func)] != .func_fancy) return null;
+    const info = zir.getFnInfo(func);
+    const n = info.total_params_len;
+    var result_start = n;
+    if (tags[@backingInt(func)] == .func_fancy) {
+        const fancy = zir.extraData(Inst.FuncFancy, data[@backingInt(func)].pl_node.payload_index);
+        const bits = fancy.data.bits;
+        if (bits.is_var_args) return error.UnsupportedVarArgs;
+        if (bits.has_cc_body) return error.UnsupportedCallConv;
+        if (bits.has_cc_ref) {
+            if (inner.len < n + 4 or inner[n + 1].toRef() != zir.refSlice(fancy.end, 1)[0]) return error.UnsupportedCallConv;
+            const ty = zir.instructions.get(@backingInt(inner[n]));
+            if (ty.tag != .extended or ty.data.extended.opcode != .std_lang_value or ty.data.extended.small != @backingInt(Inst.StdLangValue.calling_convention)) return error.UnsupportedCallConv;
+            var cc = inner[n + 1];
+            if (tags[@backingInt(cc)] == .block_comptime) {
+                const b = zir.extraData(Inst.BlockComptime, data[@backingInt(cc)].pl_node.payload_index);
+                const body = zir.bodySlice(b.end, b.data.body_len);
+                if (body.len != 2 or try generic.operand(zir, cc, body[1]) != body[0].toRef()) return error.UnsupportedCallConv;
+                cc = body[0];
+            }
+            if (tags[@backingInt(cc)] != .decl_literal) return error.UnsupportedCallConv;
+            const field = zir.extraData(Inst.Field, data[@backingInt(cc)].pl_node.payload_index).data;
+            if (field.lhs != inner[n].toRef() or !std.mem.eql(u8, zir.nullTerminatedString(field.field_name_start), "c")) return error.UnsupportedCallConv;
+            result_start += 2;
+        }
     }
     // fnProtoExprInner emits the return expression between the parameters
     // and the function, rather than in a separate declaration return body.
-    const info = zir.getFnInfo(func);
-    const n = info.total_params_len;
     if (info.param_body_inst != block or info.body.len != 0 or inner[inner.len - 2] != func) return error.UnsupportedSignature;
-    const result = try checkType(zir, inner[n .. inner.len - 2], info.ret_ty_ref, outer);
+    const result = try checkType(zir, inner[result_start .. inner.len - 2], info.ret_ty_ref, outer);
     if (n > buf.len) return error.NoSpaceLeft;
     for (inner[0..n], buf[0..n]) |param, *out| {
         if (tags[@backingInt(param)] != .param) return error.UnsupportedSignature;
@@ -91,7 +109,7 @@ pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []co
             out.* = .{ .ref = try checkType(zir, body, ref, outer) };
         }
     }
-    return .{ .params = buf[0..n], .result = result, .noalias_bits = generic.noaliasBits(zir, func, info), .alignment = null, .alignment_body = &.{} };
+    return .{ .params = buf[0..n], .result = result, .noalias_bits = generic.noaliasBits(zir, func, info), .c_convention = result_start != n, .alignment = null, .alignment_body = &.{} };
 }
 
 // Do not drop comptime work when handing just the final operand to Program.

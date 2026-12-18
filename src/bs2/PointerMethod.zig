@@ -8,7 +8,7 @@ const names = @import("names");
 
 const Program = @import("Program.zig");
 
-pub const Receiver = struct { kind: enum { Pointer, Array }, child: Program.Scalar, sentinel: ?u64 };
+pub const Receiver = struct { kind: enum { Pointer, Array }, child: ?Program.Scalar, sentinel: ?u64 };
 
 const PointerMethod = @This();
 const Value = enum { receiver, address, child, optional_child, const_ptr, sentinel_ptr, present, opaque_ptr, typed_ptr, loaded, returned };
@@ -86,8 +86,9 @@ fn run(f: *PointerMethod, body: []const Inst.Index, owner: Inst.Index, depth: us
                     return .returned;
                 }
                 const n = p.integer(ref) catch return error.UnsupportedSignature;
-                if (f.info.child != .integer) return error.UnsupportedSignature;
-                if (!f.info.child.integer.fits(n)) return error.OutOfRange;
+                const child = f.info.child orelse return error.UnsupportedSignature;
+                if (child != .integer) return error.UnsupportedSignature;
+                if (!child.integer.fits(n)) return error.OutOfRange;
                 f.result = @truncate(@as(u128, @bitCast(n)));
                 return .returned;
             },

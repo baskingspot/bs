@@ -1953,6 +1953,54 @@ test "record callbacks forward loaded pointers and snapshot before reassignment"
     if (tests.native) try tests.execute(image, .{ .exited = 36 });
 }
 
+test "record copies keep slice callback identity across pointer writes and edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\const Ops = struct { get: *const fn () []const u8 };
+        \\fn first() []const u8 { return "A"; }
+        \\fn replace(p: *Ops) void { p.get = second; }
+        \\export fn start() u8 {
+        \\    var ops = Ops{ .get = first };
+        \\    const copy = ops;
+        \\    const saved = ops.get;
+        \\    replace(&ops);
+        \\    if (copy.get != saved or ops.get == saved) return 0;
+        \\    return copy.get()[0] + ops.get()[1] + @as(u8, @intCast(saved().len));
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "fn second() []const u8 { return \"BC\"; }", "start", 133);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "fn second() []const u16 { return &.{}; }", "start"));
+    try tests.checkSource(&s, prefix ++ "fn second() []const u8 { return \"DE\"; }", "start", 135);
+}
+
+test "slice callback results borrow the receiver's storage through a copied table" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\const Buffer = struct { bytes: [3]u8 };
+        \\const Ops = struct { view: *const fn (*Buffer) []u8 };
+        \\fn tail(b: *Buffer) []u8 { return b.bytes[1..]; }
+        \\fn read(ops: Ops, b: *Buffer) []u8 {
+    ;
+    const body =
+        \\}
+        \\export fn start() u8 {
+        \\    var b = Buffer{ .bytes = .{ 1, 2, 3 } };
+        \\    const view = read(.{ .view = tail }, &b);
+        \\    view[1] = 42;
+        \\    return b.bytes[1] + b.bytes[2];
+        \\}
+    ;
+    const local = prefix ++ "var copy = b.*; const tmp = ops.view(&copy);";
+    try tests.checkSource(&s, local ++ "tmp[0] = 9; return ops.view(b);" ++ body, "start", 44);
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return tmp;" ++ body, "start"));
+}
+
 test "fallible writer callbacks preserve receiver, descriptor, trailing count and wide payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
