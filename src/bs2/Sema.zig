@@ -36155,6 +36155,23 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     inline_only = true;
                     break :blk .{ .inline_vector = .{ .empty = value.empty_vector } };
                 }
+                if (value == .error_literal) {
+                    // The status alone cannot distinguish two singleton sets.
+                    inline_only = true;
+                    const ty = try s.arena.create(Program.Result);
+                    ty.* = .{ .bare_error = closedSet(try value.error_literal.typeOf(s.arena)) };
+                    sig.error_params.set(index);
+                    sig.aggregate_info[index] = .{ .error_type = ty };
+                    if (param.is_comptime) {
+                        try s.discardComptimeArgument(start);
+                        const local = try s.arena.create(Local);
+                        local.* = value;
+                        named.inline_locals[index] = local;
+                        break :blk .inline_local;
+                    }
+                    op.inferred = .{ .word = try s.bareErrorWord(ty.bare_error, value) };
+                    break :blk .fixed;
+                }
                 if (param.is_comptime and value != .tuple) {
                     const ty, const ref = try s.localWord(value);
                     if (ty == .optional) return error.UnsupportedSignature;
@@ -36620,6 +36637,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (named.packed_result) |ty| {
             if (g.wrapper != .plain) return error.UnsupportedSignature;
             sig.result = .{ .scalar = .{ .integer = ty.carrier() } };
+        } else if (g.wrapper == .plain and g.result == .type_of and sig.error_params.isSet(g.result.type_of)) {
+            sig.result = (sig.aggregate_info[g.result.type_of].error_type orelse return error.UnsupportedSignature).*;
         } else if (g.wrapper == .plain and g.result == .type_call) {
             const ty = named.computedType(decl.decl, g.result.type_call, instance) catch |err| return s.signatureFailure(decl, .result, err);
             if (ty == .type_value and ty.type_value == .vector) {

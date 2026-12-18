@@ -81,6 +81,31 @@ test "named comptime record arguments reject runtime fields" {
     , "start"));
 }
 
+test "anytype preserves singleton error identity across calls and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const fail = "fn fail(err: anytype) @TypeOf(err) { return err; }";
+    const prefix =
+        \\fn choose(first: bool) error{Red, Blue}!void {
+        \\    if (first) return fail(
+    ;
+    const suffix =
+        \\);
+        \\    return fail(error.Red);
+        \\}
+        \\fn code(first: bool) u32 {
+        \\    choose(first) catch |err| return if (err == error.Red) 2 else 7;
+        \\    return 0;
+        \\}
+        \\export fn start() u32 { return code(true) * 10 + code(false); }
+    ;
+    try tests.checkSource(&s, fail ++ prefix ++ "error.Blue" ++ suffix, "start", 72);
+    try testing.expectError(error.TypeMismatch, s.begin(fail ++ prefix ++ "@as(error{Blue, Green}, error.Blue)" ++ suffix, "start"));
+    try tests.checkSource(&s, fail ++ prefix ++ "error.Red" ++ suffix, "start", 22);
+    const known = "fn fail(comptime err: anytype) @TypeOf(err) { return err; }";
+    try tests.checkSource(&s, known ++ prefix ++ "error.Blue" ++ suffix, "start", 72);
+}
+
 test "anytype forwards an error union peer type and both values" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
