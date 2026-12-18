@@ -1614,6 +1614,44 @@ test "a result slot lends the pointee with the field's current permissions" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a record initializer borrows an imported incomplete pointee by identity" {
+    const source = struct {
+        fn edit(comptime ty: []const u8) [:0]const u8 {
+            return "const R = @import(\"state.zig\"); const View = struct { ptr: *R };" ++
+                "const Other = @import(\"other.zig\");" ++
+                "const Ops = struct { change: *const fn (" ++ ty ++ ") void = edit };" ++
+                "fn ops() Ops { return .{}; }" ++
+                "export fn start() u8 { const o = ops(); _ = o; return 37; }" ++
+                "fn edit(r: " ++ ty ++ ") void { const v: View = .{ .ptr = r }; v.ptr.n = 42; }";
+        }
+    };
+    const state = "n: u32, stamp: i96,";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source.edit("*R") },
+        .{ .path = "state.zig", .bytes = state },
+        .{ .path = "other.zig", .bytes = state },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&files, "start");
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+    const State = struct { n: u32, stamp: i96 };
+    const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
+    const n = ptr + @offsetOf(State, "n");
+    try mem.store(n, 4, 11);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    _ = try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem);
+    try testing.expectEqual(42, try mem.load(n, 4));
+    s.cancel();
+    inline for (.{ "*const R", "*Other" }) |ty| {
+        files[0].bytes = source.edit(ty);
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    }
+}
+
 test "incomplete pointer field addresses retain identity and constness" {
     const head =
         \\const R = @import("state.zig");

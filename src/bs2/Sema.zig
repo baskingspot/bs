@@ -18909,7 +18909,7 @@ fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.Fi
     return .{ .slice = .{ .elem = child, .writable = slice.writable } };
 }
 
-const RecordUse = enum { value, pointer };
+const RecordUse = enum { value, pointer, identity };
 
 fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer"), use: RecordUse) !Program.Element {
     if (field.local_child) |child| return .{ .record = try s.bodyRecord(child) orelse return error.UnsupportedSignature };
@@ -18928,10 +18928,14 @@ fn importRecord(s: *Sema, target: names.Path, order: u32, previous: ?u32, scope:
     const owner = if (scope == .field) s.files.by_path.get(s.reads.items[scope.field].fact.record.file).? else s.file;
     const ns = try s.files.bind(.alias, s.arena, owner, target, &reached, &origin) orelse return error.UnsupportedSignature;
     const file = s.files.by_path.values()[ns.file];
-    const record = try file.program.recordType(ns.container) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse {
-        // Defaults can prevent a value copy without preventing a borrow.
-        // Use the same declaration identity as a pointer parameter.
-        if (use != .pointer) return error.UnsupportedSignature;
+    const record = layout: {
+        // A borrowed parameter already carries its declaration identity. Storing
+        // it doesn't require the pointee to have a materializable value layout.
+        if (use != .identity) {
+            if (try file.program.recordType(ns.container)) |r| break :layout r;
+            if (try PointerLayout.valueRecord(s, ns, &reached)) |r| break :layout r;
+            if (use == .value) return error.UnsupportedSignature;
+        }
         try s.visit(reached.items);
         var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
         return params.incompleteType(ns);
@@ -21766,6 +21770,12 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             local = addr.local;
             break :blk addr.ptr;
         }
+        if (field.target != null and field.alignment == null) if (s.locals.get(operand)) |obj| if (obj == .incomplete_pointer) {
+            const elem = try s.pointee(record, field, .identity);
+            const addr = try s.recordAddress(operand, elem, field.writable, field.optional, null, depth);
+            local = addr.local;
+            break :blk addr.ptr;
+        };
         const child = (try s.pointee(record, field, .value)).record;
         if (!field.optional and field.target == null) if (s.locals.get(operand)) |obj| if (obj == .record and obj.record.borrow == .none) {
             const r = obj.record;
