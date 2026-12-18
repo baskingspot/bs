@@ -691,7 +691,7 @@ const Reader = struct {
             const tags = r.zir.instructions.items(.tag);
             if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and tags[@backingInt(r.target)] == .switch_block)) return error.UnsupportedBody;
             switch (tags[@backingInt(i)]) {
-                .block, .switch_block, .loop, .@"try" => {},
+                .block, .switch_block, .loop, .@"try", .call, .field_call, .builtin_call => {},
                 .block_comptime => if (r.mode == .error_statement) return error.UnsupportedBody,
                 else => return error.UnsupportedBody,
             }

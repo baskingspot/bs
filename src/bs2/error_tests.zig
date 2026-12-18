@@ -1628,6 +1628,82 @@ test "catch switch returns only the captured errors and resumes on handled error
     , "start"));
 }
 
+test "nested catch switch forwards a narrowed error or resumes after the catch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cause = error{Other, Canceled};
+        \\fn attempt(fail: bool) error{Failed}!void {
+        \\    if (fail) return error.Failed;
+        \\}
+        \\fn run(fail: bool, cause: ?Cause, count: *u8) error{Canceled}!void {
+        \\    attempt(fail) catch |err| switch (err) {
+        \\        error.Failed => switch (cause.?) {
+        \\            error.Canceled => |e| return e,
+        \\            else => {},
+        \\        },
+        \\    };
+        \\    count.* += 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    run(false, null, &n) catch return 1;
+        \\    run(true, error.Other, &n) catch return 2;
+        \\    run(true, error.Canceled, &n) catch return 40 + n;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
+test "catch switch joins assignments from live handlers and success only" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn attempt(n: u8) error{A,B,C}!void {
+        \\    if (n == 1) return error.A;
+        \\    if (n == 2) return error.B;
+        \\    if (n == 3) return error.C;
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    var x: u8 = 1;
+        \\    attempt(n) catch |err| switch (err) {
+        \\        error.A => x = 4,
+        \\        error.B => x = 8,
+        \\        error.C => return 13,
+        \\    };
+        \\    return x * 2 + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 3 or run(1) != 9 or run(2) != 17) return 1;
+        \\    return 29 + run(3);
+        \\}
+    , "start", 42);
+}
+
+test "optional error switch calls only the matching arm and continues" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn bump() void { n += 40; }
+        \\fn run(cause: ?error{Other, Canceled}) void {
+        \\    if (cause) |err| {
+        \\        switch (err) {
+        \\            error.Canceled => bump(),
+        \\            else => {},
+        \\        }
+        \\        n += 1;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    run(null);
+        \\    run(error.Other);
+        \\    run(error.Canceled);
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
 test "catch switch runs stores before a bare return only on failure" {
     var s = Session.init(gpa);
     defer s.deinit();

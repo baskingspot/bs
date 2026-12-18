@@ -26672,7 +26672,12 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
             try s.locals.put(s.arena, ref, captured);
             if (sw.payload_capture_placeholder.unwrap()) |slot| try s.locals.put(s.arena, slot.toRef(), captured);
         }
-        const cases = try decodeLabels(labels, depth, if (use == .returned or binding) .catch_return else .returns);
+        const mode: switch_cases.Mode = switch (use) {
+            .statement => .error_statement,
+            .returned => .catch_return,
+            else => if (binding) .catch_return else .returns,
+        };
+        const cases = try decodeLabels(labels, depth, mode);
         if (use == .discard and s.knownInt(.typed(byte, status)) != null)
             return s.statementSwitch(block, handler, .typed(byte, status), cases, result, depth);
         if (use == .statement) if (try cases.forwarding(s.arena, p.zir)) |returns| {
@@ -26698,19 +26703,19 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
             }
             return false;
         };
-        // If coverage leaves a single live handler, a failure resumes after
-        // the catch just like success. Neither edge unwinds the caller.
-        if (cases.fallback.result == .void_value) {
-            if (use != .statement or cases.cases.len != 0) return error.UnsupportedBody;
+        if (use == .statement) {
             if (known_success) return false;
-            const arm = cases.fallback;
-            const target = try switch_cases.statement(arm.index, p.tree, handler);
+            const key = Operand.typed(byte, status);
             const failed = try s.failureEdge(call.ty, status);
-            if (failed == .known) return failed.known and try s.selectedStatements(block, target, arm.body, result, depth);
+            if (failed == .known) return failed.known and try s.statementSwitch(block, handler, key, cases, result, depth);
+            // Join live error arms first, then merge their definitions with
+            // the untouched success edge. A nested return skips both joins.
             s.runtime_depth += 1;
             defer s.runtime_depth -= 1;
-            return s.guardedStatements(block, failed.runtime, target, arm.body, result, depth);
+            const source: ArmSource = .{ .dispatch = .{ .node = handler, .key = key, .cases = cases } };
+            return s.guardedStatements(block, failed.runtime, source, &.{}, result, depth);
         }
+        if (cases.fallback.result == .void_value) return error.UnsupportedBody;
         var recovers = yieldsValue(p, cases.fallback);
         for (cases.cases) |case| {
             if (case.arm.result == .void_value) return error.UnsupportedBody;
@@ -26723,7 +26728,7 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
             if (edge == .known) return true;
             try s.afterGuard(edge.runtime);
         }
-        if (use == .statement or use == .discard) return false;
+        if (use == .discard) return false;
         if (address) {
             try s.bindConst(ref, try payloadPointer(call, p.tag(i)));
             return false;
@@ -26933,7 +26938,7 @@ fn catchArm(s: *Sema, block: Inst.Index, failed: Edge, body: []const Inst.Index,
     defer s.runtime_depth -= @intFromBool(failed == .runtime);
     if (can_resume) return switch (failed) {
         .known => s.selectedStatements(block, handler, body, result, depth),
-        .runtime => |split| s.guardedStatements(block, split, handler, body, result, depth),
+        .runtime => |split| s.guardedStatements(block, split, .{ .node = handler }, body, result, depth),
     };
     if (try s.statementArm(block, handler, body, result, depth, null) != null) return error.UnsupportedBody;
     if (failed == .known) return true;
@@ -28637,7 +28642,11 @@ fn statementArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const
     return vars;
 }
 
-const ArmSource = union(enum) { node: Ast.Node.Index, statements: []const Ast.Node.Index };
+const ArmSource = union(enum) {
+    node: Ast.Node.Index,
+    statements: []const Ast.Node.Index,
+    dispatch: struct { node: Ast.Node.Index, key: Operand, cases: switch_cases.Switch },
+};
 
 // Lower in source order: each store is visible to the rest of this arm,
 // but the other arm starts with the original bindings and definitions.
@@ -28654,6 +28663,7 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
     const terminated = switch (source) {
         .node => |node| try s.selectedStatements(block, node, body, result, depth),
         .statements => |stmts| try s.lowerStatements(stmts, body, result, depth + 1),
+        .dispatch => |d| try s.statementSwitch(block, d.node, d.key, d.cases, result, depth),
     };
     if (!terminated) if (tail) |ret| try s.lowerReturn(ret, result);
     if (terminated or tail != null) {
@@ -28882,7 +28892,7 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
                 taken.len == 1 and p.tag(then_last) == .@"break" and try p.voidTarget(then_last) == block)
             {
                 s.invertBranch(edge.runtime);
-                return s.guardedStatements(block, edge.runtime, fallback, other, ty, depth);
+                return s.guardedStatements(block, edge.runtime, .{ .node = fallback }, other, ty, depth);
             }
             // A nested else-if may still fall through. Prefer a definite
             // loop exit on the then edge over that possible exit.
@@ -28899,7 +28909,7 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
         }
         // Inversion changes emission order, but only the then arm may load the payload.
         if (first == branch_ast.ast.then_expr) try split.bindSuccess(s);
-        const fallback = second orelse return s.guardedStatements(block, edge.runtime, first, taken, ty, depth);
+        const fallback = second orelse return s.guardedStatements(block, edge.runtime, .{ .node = first }, taken, ty, depth);
         if (try s.statementArm(block, first, taken, ty, depth, null)) |left| {
             const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
             const yes = try s.endArm(operand);
@@ -28928,10 +28938,10 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
 
 // A statement catch and an if without an else both keep the incoming
 // definitions on the skipped edge. Only a live handler can change them.
-fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, node: Ast.Node.Index, body: []const Inst.Index, ty: Program.Result, depth: u32) !bool {
+fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, source: ArmSource, body: []const Inst.Index, ty: Program.Result, depth: u32) !bool {
     const before = s.early_returns.items.len;
     const flag = if (s.inline_depth != 0) try s.coerce(.{ .literal = 1 }, byte) else null;
-    if (try s.lowerArm(block, .{ .node = node }, body, ty, depth, null)) |left| {
+    if (try s.lowerArm(block, source, body, ty, depth, null)) |left| {
         if (before != s.early_returns.items.len) {
             const plan = try assignment_join.plan(s.variables, left, s.variables);
             if (plan.len != 0) return error.UnsupportedBody;
@@ -41289,6 +41299,15 @@ fn armEnd(p: *const Program, block: Inst.Index, arm: switch_cases.Arm) !enum { l
     return if (try p.breakTarget(end) == block) .live else .repeat;
 }
 
+fn switchStatementArm(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, arm: switch_cases.Arm, result: Program.Result, depth: u32) !?Variables {
+    if (arm.forwarded_error != null) {
+        try s.switchExit(block, arm, result, stmt, depth, null);
+        return null;
+    }
+    const node = try switch_cases.statement(arm.index, s.file.program.tree, stmt);
+    return s.statementArm(block, node, arm.body, result, depth, null);
+}
+
 fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_key: Operand, sw: switch_cases.Switch, result: Program.Result, depth: u32) anyerror!bool {
     // Explicit returns coerce to the function result independently. Only
     // arms breaking to this switch can contribute to an assignment join.
@@ -41303,15 +41322,14 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
     defer s.endSwitchCapture(sw);
     if (sw.select(s.knownInt(operand_key))) |arm| {
         try s.bindSwitchCapture(operand_key, sw, arm);
+        if (arm.forwarded_error != null or (s.switch_loop != null and s.switch_loop.?.owner == block))
+            return try s.switchStatementArm(block, stmt, arm, result, depth) == null;
         const node = try switch_cases.statement(arm.index, s.file.program.tree, stmt);
-        if (s.switch_loop != null and s.switch_loop.?.owner == block)
-            return try s.statementArm(block, node, arm.body, result, depth, null) == null;
         return s.selectedStatements(block, node, arm.body, result, depth);
     }
     const key = operand_key.value;
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
-    const tree = s.file.program.tree;
     const Pending = struct { split: ir.Ref, yes: ir.Ref, vars: Variables };
     const pending = try s.arena.alloc(Pending, sw.cases.len);
     // Leave a live arm last to join earlier assignments. If all paths
@@ -41332,8 +41350,7 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
         if (i == postponed) continue;
         const split = try s.switchBranch(key, case.ranges);
         try s.bindSwitchCapture(operand_key, sw, case.arm);
-        const target = try switch_cases.statement(case.arm.index, tree, stmt);
-        const vars = try s.statementArm(block, target, case.arm.body, result, depth, null) orelse {
+        const vars = try s.switchStatementArm(block, stmt, case.arm, result, depth) orelse {
             try s.afterGuard(split);
             continue;
         };
@@ -41347,14 +41364,12 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
         const split = try s.switchBranch(key, case.ranges);
         s.invertBranch(split);
         try s.bindSwitchCapture(operand_key, sw, final);
-        const target = try switch_cases.statement(final.index, tree, stmt);
-        if (try s.statementArm(block, target, final.body, result, depth, null) != null) return error.UnsupportedBody;
+        if (try s.switchStatementArm(block, stmt, final, result, depth) != null) return error.UnsupportedBody;
         try s.afterGuard(split);
         final = case.arm;
     }
     try s.bindSwitchCapture(operand_key, sw, final);
-    const fallback = try switch_cases.statement(final.index, tree, stmt);
-    var right = try s.statementArm(block, fallback, final.body, result, depth, null) orelse {
+    var right = try s.switchStatementArm(block, stmt, final, result, depth) orelse {
         if (n != 0) return error.UnsupportedBody;
         // The final arm has no split of its own. Its stores supply the
         // fallthrough definitions when earlier break arms close.
