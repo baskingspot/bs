@@ -1726,6 +1726,62 @@ test "sentinel slice calls and moves preserve logical lengths and the end byte" 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return at(&[_:7]u8{1}, 1); }", "main"));
 }
 
+test "a writable byte view of an empty array aliases its sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { var a: [0:37]u8 = undefined; var bytes: *[";
+    const suffix = "]u8 = @ptrCast(&a); bytes[0] = 37; return a[a.len]; }";
+    try tests.checkSource(&s, prefix ++ "1" ++ suffix, "main", 37);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "2" ++ suffix, "main"));
+    try testing.expectError(error.TypeMismatch, s.compile("export fn main() u8 { const a = [_:37]u8{}; var p: *[1]u8 = @ptrCast(&a); _ = &p; return p[0]; }", "main"));
+}
+
+test "extern array fields retain physical endpoints across copies and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const T = extern struct { pre: u8, data: [0:";
+    const body =
+        \\]u8, post: u8 };
+        \\export fn main() u8 {
+        \\    const x = T{ .pre = 19, .data = .{}, .post = 71 };
+        \\    var y = x;
+        \\    const bytes = @as(*const [@sizeOf(T)]u8, @ptrCast(&y));
+        \\    if (bytes.len != 3 or bytes[0] != 19 or bytes[2] != 71) return 1;
+        \\    if (y.data.len != 0 or y.data[0] != bytes[1]) return 2;
+        \\    return bytes[1];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "37" ++ body, "main", 37);
+    try tests.checkSource(&s, prefix ++ "89" ++ body, "main", 89);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "89" ++ body, "main", 89);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s,
+        \\const W = extern struct { data: [1:0x5319]u16, post: u16 };
+        \\export fn main() u8 {
+        \\    var x = W{ .data = .{0x1234}, .post = 0x7632 };
+        \\    const b = @as(*const [@sizeOf(W)]u8, @ptrCast(&x));
+        \\    if (x.data.len != 1 or b.len != 6 or b[2] != 0x19 or b[3] != 0x53) return 1;
+        \\    return b[4];
+        \\}
+    , "main", 0x32);
+}
+
+test "array fields copy only the destination extent and check the required sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const T = extern struct { data: [2]u8, post: u8 }; export fn main() u8 { const t = T{ .post = 17, .data = ";
+    const suffix = " }; return t.data[1] + t.post; }";
+    try tests.checkSource(&s, prefix ++ "\"ab\".*" ++ suffix, "main", 115);
+    try tests.checkSource(&s, prefix ++ "[2:99]u8{ 5, 8 }" ++ suffix, "main", 25);
+    const required = "const T = extern struct { data: [2:73]u8 }; export fn main() u8 { const t = T{ .data = ";
+    const read = " }; return t.data[t.data.len]; }";
+    try tests.checkSource(&s, required ++ ".{ 3, 5 }" ++ read, "main", 73);
+    try tests.checkSource(&s, required ++ "[2:73]u8{ 3, 5 }" ++ read, "main", 73);
+    inline for (.{ "[2:74]u8{ 3, 5 }", "[2]u8{ 3, 5 }", "[1:73]u8{3}", "\"ab\".*" }) |src|
+        try testing.expectError(error.TypeMismatch, s.compile(required ++ src ++ read, "main"));
+}
+
 test "sentinel type and physical size are checked even for empty arrays" {
     var s = Session.init(gpa);
     defer s.deinit();

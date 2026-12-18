@@ -750,7 +750,20 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .{ .scalar = .{ .integer = zero_bit } }
         else if (f.type_body.len == 1)
             .{ .scalar = Scalar.fromRef(f.ty) catch return null }
-        else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.dependentArray(f))
+        else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type_sentinel) blk: {
+            if (f.fixed) return null;
+            if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) return null;
+            const array = try p.arrayType(f.ty);
+            const int = intType(array.elem_type) catch return null;
+            const len = try p.fieldDimension(value, array.len, parent) orelse return null;
+            const end = p.integer(array.sentinel) catch return null;
+            if (!int.fits(end)) return null;
+            break :blk .{ .array = .{
+                .elem = .{ .scalar = .{ .integer = int } },
+                .len = len,
+                .sentinel = @intCast(end & storageWidth(int).mask()),
+            } };
+        } else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.dependentArray(f))
             try resolver.factoryArray(context.?, f)
         else if (generic.fixedArray(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{}) catch return null) |array| blk: {
             if (array.mode != .value) return null;
@@ -804,7 +817,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .record_pointer, .context, .optional_context, .callback, .optional_many, .many_z, .layout_only => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .scalar => |scalar| scalar.layout(),
-            .array => |a| try a.elem.layout().array(a.len),
+            .array => |a| try a.elem.layout().array(try Array.storageCount(a.len, a.sentinel)),
             .optional => |payload| try payload.optionalLayout(),
             .optional_error => ErrorSet.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
@@ -1060,9 +1073,11 @@ pub const Record = struct {
     const FieldArray = struct {
         elem: Element,
         len: u32,
+        sentinel: ?u64 = null,
 
         pub fn count(a: FieldArray) u32 {
-            return if (a.elem == .row) a.len * a.elem.row.count() else a.len;
+            if (a.elem == .row) return a.len * a.elem.row.count();
+            return a.len + @as(u32, @intFromBool(a.sentinel != null));
         }
 
         pub fn scalar(a: FieldArray) !Scalar {
@@ -1107,7 +1122,7 @@ pub const Record = struct {
                 return true;
             }
             if (a == .record) return b == .record and a.record.same(b.record);
-            if (a == .array) return b == .array and a.array.len == b.array.len and a.array.elem.same(b.array.elem);
+            if (a == .array) return b == .array and a.array.len == b.array.len and a.array.sentinel == b.array.sentinel and a.array.elem.same(b.array.elem);
             if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.elem.same(b.slice.elem);
             if (a == .optional_error) {
                 // Member order determines the stored code even when layout is unchanged.

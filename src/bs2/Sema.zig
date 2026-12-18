@@ -13425,10 +13425,25 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         return null;
     };
     const decoded = try pointer.decode(&p.zir, operand);
-    if (decoded) |ptr| if (try s.callbackType(operand, ptr)) |sig| {
-        try s.bindFunctionSlot(store.lhs, .{ .signature = sig, .ptr = try s.callbackArgument(store.rhs, sig, 0) });
-        return null;
-    };
+    if (decoded) |ptr| {
+        if (try s.callbackType(operand, ptr)) |sig| {
+            try s.bindFunctionSlot(store.lhs, .{ .signature = sig, .ptr = try s.callbackArgument(store.rhs, sig, 0) });
+            return null;
+        }
+        if (ptr.passing == .writable or ptr.passing == .read_only) {
+            if (ptr.elem.toIndex()) |child| if (try s.isArrayType(child)) {
+                const query: LayoutQuery = .{ .sema = s, .file = s.file };
+                const array = try query.arraySpec(ptr.elem);
+                if (array.elem != .scalar) return error.UnsupportedSignature;
+                const slot = try s.newCursor(array.elem, if (ptr.passing == .writable) .mutable_array else .const_array, false);
+                slot.array_len = std.math.cast(u32, array.len) orelse return error.Overflow;
+                slot.array_sentinel = array.sentinel;
+                try s.storePointer(slot, store.rhs, 0);
+                try s.locals.put(s.arena, store.lhs, .{ .cursor = slot });
+                return null;
+            };
+        }
+    }
     const cursor = if (try s.addressType(operand)) |address| blk: {
         const slot = try s.newCursor(address.elem, if (address.writable) .writable else .read_only, false);
         slot.field_alignment = address.alignment;
@@ -13501,6 +13516,17 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
 fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
     if (rhs == .undef) return s.poison(cursor.slot, try s.coerce(.{ .literal = if (cursor.passing.isSlice()) 16 else 8 }, usize_type));
     if (cursor.passing.isArray()) {
+        if (PointerCast.read(&s.file.program, rhs)) |cast| {
+            if (cast.flags.volatile_cast) return error.UnsupportedExpression;
+            const view = try cast.single(s, rhs, try cast.operand(s, depth), .{ .array_pointer = .{
+                .ty = .{ .elem = cursor.elem.scalar, .len = cursor.array_len },
+                .mode = if (cursor.passing == .mutable_array) .writable else .read_only,
+                .sentinel = cursor.array_sentinel,
+                .allow_zero = false,
+                .alignment = cursor.field_alignment,
+            } });
+            return s.storeCursorAddress(cursor, view.sequence.ptr, view.sequence.local_storage);
+        }
         const seq = try s.sequenceAs(rhs, .{ .elem = cursor.elem, .passing = cursor.passing, .sentinel_bits = cursor.array_sentinel, .alignment = cursor.field_alignment }, 0);
         if (try seq.fixedLen(s) != cursor.array_len) return error.ArrayLengthMismatch;
         return s.storeCursorAddress(cursor, seq.ptr, seq.local_storage);
@@ -14189,14 +14215,30 @@ const PointerCast = struct {
 
     fn single(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
         // A byte view includes the physical sentinel, unlike iteration.
-        if (source == .sequence and source.sequence.array_ptr and target == .array_pointer and target.array_pointer.mode == .read_only and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
-            const seq = source.sequence;
+        if ((source == .record or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const dst = target.array_pointer;
             if (dst.alignment != null or dst.sentinel != null) return error.UnsupportedExpression;
-            if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedExpression;
-            const count = try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel);
-            if (dst.ty.len > count * seq.elem.layout().size) return error.TypeMismatch;
-            return .{ .sequence = .{ .ptr = seq.ptr, .len = try s.coerce(.{ .literal = dst.ty.len }, usize_type), .elem = .byte, .array = false, .array_ptr = true, .local_storage = seq.local_storage } };
+            const ptr, const size, const mutable, const local = if (source == .record) blk: {
+                const r = source.record;
+                if (r.ty.kind != .@"extern" or r.borrow == .none or r.ty.hasBorrow(.any)) return error.TypeMismatch;
+                break :blk .{ r.ptr, r.ty.layout.size, r.borrow == .writable, r.local_projection };
+            } else blk: {
+                const seq = source.sequence;
+                if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedExpression;
+                const count = try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel);
+                break :blk .{ seq.ptr, count * seq.elem.layout().size, seq.writer != .none, seq.local_storage };
+            };
+            if (dst.mode == .writable and !mutable and !cast.flags.const_cast) return error.TypeMismatch;
+            if (dst.ty.len > size) return error.TypeMismatch;
+            return .{ .sequence = .{
+                .ptr = ptr,
+                .len = try s.coerce(.{ .literal = dst.ty.len }, usize_type),
+                .elem = .byte,
+                .array = false,
+                .array_ptr = true,
+                .local_storage = local,
+                .writer = if (dst.mode == .writable) owner else .none,
+            } };
         }
         const child, const writable, const alignment = switch (target) {
             .single_pointer => |one| if (!one.optional and one.child == .scalar) .{ one.child.scalar, one.writable, one.alignment } else return error.UnsupportedExpression,
@@ -14278,7 +14320,7 @@ const PointerCast = struct {
 
     fn operand(cast: PointerCast, s: *Sema, depth: u32) !Local {
         var value = try s.infer(cast.source, depth + 1, null);
-        if (s.evaluation.depth != 0 and value == .record and value.record.borrow == .none and value.record.writer == cast.source) {
+        if (value == .record and value.record.borrow == .none and value.record.writer == cast.source) {
             value.record.borrow = .writable;
             value.record.local_projection = true;
         }
@@ -16542,7 +16584,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
         const offset: u32 = @intCast(layout.size * index);
         switch (elem) {
             .incomplete => unreachable,
-            .row => |row| try s.copyArray(try s.fieldPtr(ptr, offset), row.element(), row.len(), operand, depth + 1),
+            .row => |row| try s.copyArray(try s.fieldPtr(ptr, offset), row.element(), row.len(), null, operand, depth + 1),
             .vector => |v| try s.assignVector(try s.vectorSlots(try s.fieldPtr(ptr, offset), v), operand, depth + 1),
             .address => |ty| {
                 var slot = Cursor.element(try s.fieldPtr(ptr, offset), ty, true);
@@ -16982,6 +17024,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             .array => |a| if (init_field.operand != .undef) {
                 const p = &s.file.program;
                 const rhs = init_field.operand.toIndex() orelse return error.TypeMismatch;
+                const dst = try s.fieldPtr(ptr, offset + field.offset);
                 if (a.elem != .row and p.tag(rhs) == .array_init and !s.locals.contains(init_field.operand)) {
                     const literal = try aggregate.arrayInit(&p.zir, rhs);
                     if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) == .struct_init_field_type) {
@@ -16993,22 +17036,24 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                                 if (try s.initRecordElement(ptr, pos, a.elem.record, operand, scratch, stores, depth + 1)) borrows_local = true;
                             } else try s.storeScalar(ptr, pos, a.elem.scalar, operand, depth + 1);
                         }
+                        if (a.sentinel) |bits| try s.storeSentinel(dst, a.elem.scalar, a.len, bits);
                         continue;
                     }
                 }
-                const dst = try s.fieldPtr(ptr, offset + field.offset);
                 if (p.tag(rhs) == .validate_ptr_array_init) {
                     const ptrs = aggregate.Stores.components(&p.zir, rhs);
                     if (ptrs.len != a.len) return error.ArrayLengthMismatch;
                     if (try s.storeArrayElements(dst, a.elem, ptrs, stores orelse return error.UnsupportedBody, depth + 1)) borrows_local = true;
-                    continue;
-                }
-                if (p.tag(rhs) == .splat) {
+                } else if (p.tag(rhs) == .splat) {
                     const len = try s.coerce(.{ .literal = a.len }, usize_type);
                     try s.fillSplat(.{ .ptr = dst, .len = len, .elem = a.elem, .array = true }, rhs, depth + 1);
+                } else if (p.tag(rhs) == .struct_init_empty_result and !s.locals.contains(init_field.operand)) {
+                    if (a.len != 0) return error.ArrayLengthMismatch;
+                } else {
+                    try s.copyArray(dst, a.elem, a.len, a.sentinel, init_field.operand, depth + 1);
                     continue;
                 }
-                try s.copyArray(dst, a.elem, a.len, init_field.operand, depth + 1);
+                if (a.sentinel) |bits| try s.storeSentinel(dst, a.elem.scalar, a.len, bits);
             },
             .void_value => if (try s.infer(init_field.operand, depth + 1, null) != .void_value) return error.TypeMismatch,
             .layout_only => return error.UnsupportedBody,
@@ -18645,18 +18690,19 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         }
         return true;
     }
-    try s.copyArray(dst.ptr, dst.elem, @intCast(len), store.rhs, 0);
+    try s.copyArray(dst.ptr, dst.elem, @intCast(len), dst.sentinel, store.rhs, 0);
     return true;
 }
 
-fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, operand: Inst.Ref, depth: u32) !void {
+fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sentinel: ?u64, operand: Inst.Ref, depth: u32) !void {
     const src = try s.arraySource(null, operand, elem, len, depth);
     if (len != try src.fixedLen(s)) return error.TypeMismatch;
+    if (sentinel != null and sentinel != src.exactSentinel(s)) return error.TypeMismatch;
     if (elem == .record) {
         if (src.elem != .record or !src.elem.record.sameType(elem.record)) return error.TypeMismatch;
         if (elem.record.hasBorrow(.any)) return error.UnsupportedBody;
     }
-    try s.snapshotElements(dst, src.ptr, elem, len);
+    try s.snapshotElements(dst, src.ptr, elem, try Program.Array.storageCount(len, sentinel));
 }
 
 fn snapshotElements(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Element, len: usize) !void {
@@ -18833,7 +18879,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         }
         if (field.ty == .array) {
             const array = field.ty.array;
-            try s.snapshotElements(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), array.elem, array.len);
+            try s.snapshotElements(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), array.elem, try Program.Array.storageCount(array.len, array.sentinel));
             continue;
         }
         if (field.ty == .optional) {
@@ -19681,7 +19727,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (try s.packedTarget(store.lhs, 0)) |dest| return dest.store(s, store.rhs, null);
     if (s.locals.get(store.lhs)) |dest| if (dest.arrayValue() and dest.sequence.writer == store.lhs) {
         const seq = dest.sequence;
-        if (seq.elem == .vector) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), store.rhs, 0);
+        if (seq.elem == .vector) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), null, store.rhs, 0);
         if (s.vectorSource(store.rhs)) |src| if (src.vectorValue()) return s.storeVector(dest.sequence, src);
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .tuple_storage) {
@@ -19846,7 +19892,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (try s.bindData(.decl(try p.declName(store.lhs)), s.next_order)) |binding| if (binding.dependency.kind == .data) {
             const array = binding.dependency.kind.data;
             if (binding.decl.decl.kind != .@"var" or array.sentinel != null) return error.TypeMismatch;
-            return s.copyArray(try s.dataAddress(binding), array.elem, array.len(), store.rhs, 0);
+            return s.copyArray(try s.dataAddress(binding), array.elem, array.len(), null, store.rhs, 0);
         };
     };
     if (try s.globalBinding(store.lhs)) |binding| {
@@ -23318,7 +23364,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(value.lo);
     }
     if (result == .array) {
-        try s.copyArray(s.return_ptr.?, .{ .scalar = result.array.elem }, result.array.len, ref, depth + 1);
+        try s.copyArray(s.return_ptr.?, .{ .scalar = result.array.elem }, result.array.len, null, ref, depth + 1);
         return s.endReturn(s.return_ptr.?);
     }
     if (result == .const_record_ptr) return s.endReturn(try s.staticRecordAddress(result.const_record_ptr, false, ref, depth));
@@ -29860,6 +29906,7 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
         .array => |a| .{ .sequence = .{
             .elem = a.elem,
             .array = true,
+            .sentinel = a.sentinel,
             .ptr = try s.fieldPtr(record.ptr, f.offset),
             .len = try s.coerce(.{ .literal = a.len }, usize_type),
             .alignment = record.ty.fieldPointer(record.field_alignment, f),
