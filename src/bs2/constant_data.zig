@@ -50,12 +50,16 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     const elem = array.elem;
     const stride = elem.layout();
     const layout = try array.layout();
-    if (array.evaluated) |bytes| return .initialized(symbol, kind, bytes, layout.alignment, &.{});
+    const operands = switch (array.storage) {
+        .operands => |items| items,
+        .evaluated => |bytes| return .initialized(symbol, kind, bytes, layout.alignment, &.{}),
+        .uninitialized => return .bss(symbol, @max(1, layout.size), layout.alignment),
+    };
     // Even a zero-length slice needs an aligned address for the relocation.
     const bytes = try arena.alloc(u8, @max(1, layout.size));
     @memset(bytes, 0);
     const fields = try scratch.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
-    for (array.operands, 0..) |operand, i| {
+    for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
             .type_value, .slice, .incomplete, .row => return error.UnsupportedSignature,
@@ -125,7 +129,7 @@ test "constant data matches little-endian fields, row stride and zero padding wi
     for (cases) |case| {
         const array = (try p.constantArray(p.decls.get(case[0]).?)).?.init;
         const ty = try p.arrayType(array.ty);
-        const data = try encode(a, a, &p, case[0], .rodata, .{ .elem = try p.element(ty.elem_type), .operands = array.operands, .sentinel = null });
+        const data = try encode(a, a, &p, case[0], .rodata, .literal(try p.element(ty.elem_type), array.operands, null));
         try testing.expectEqual(case[1], data.alignment);
         try testing.expectEqualSlices(u8, case[2], data.bytes);
     }

@@ -16,6 +16,7 @@ const error_flow = @import("error_flow");
 const frontend = @import("frontend");
 const import_path = @import("import_path");
 const ir = @import("ir");
+const namespace = @import("local_namespace");
 const objects = @import("objects");
 const scheduler = @import("scheduler");
 const Location = @import("source").Location;
@@ -144,15 +145,19 @@ const Snapshot = struct {
         checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index, enclosing: ?Files.Decl.Enclosing = null }) = .empty,
         checked: usize = 0,
 
+        fn addExport(q: *Queue, function: Files.Decl) !void {
+            const slot = try q.work.getOrPut(q.scratch, function.symbol);
+            if (slot.found_existing) return error.DuplicateSymbol;
+            if (q.selection != null) try q.roots.append(q.scratch, slot.index);
+            slot.value_ptr.* = .{ .function = function };
+        }
+
         fn exports(q: *Queue, file: *const Files.File) !void {
             if (file.export_count == 0) return;
             if (q.selection != null) try q.work.ensureUnusedCapacity(q.scratch, file.export_count);
-            for (file.program.decls.keys(), file.program.decls.values(), 0..) |name, decl, index| {
+            for (file.program.decls.values(), 0..) |decl, index| {
                 if (decl.linkage != .@"export") continue;
-                const slot = q.work.getOrPutAssumeCapacity(name);
-                if (slot.found_existing) return error.DuplicateSymbol;
-                if (q.selection != null) try q.roots.append(q.scratch, slot.index);
-                slot.value_ptr.* = .{ .function = file.declaration(index) };
+                try q.addExport(file.declaration(index));
             }
         }
 
@@ -173,12 +178,18 @@ const Snapshot = struct {
             } else {
                 for (zir.typeDecls(container)) |i| {
                     const decl = zir.getDeclaration(i);
-                    if (decl.linkage == .@"export") return error.UnsupportedDeclaration;
-                    if (decl.kind == .@"comptime") try q.checks.append(q.scratch, .{
-                        .file = file,
-                        .index = i,
-                        .enclosing = .{ .owner = container, .prefix = try q.scratch.print("{s}:{s}", .{ file.path, owner.? }), .source = null, .factory = null },
-                    });
+                    if (decl.linkage != .@"export" and decl.kind != .@"comptime") continue;
+                    const enclosing: Files.Decl.Enclosing = .{ .owner = container, .prefix = try q.scratch.print("{s}:{s}", .{ file.path, owner.? }), .source = null, .factory = null };
+                    if (decl.kind == .@"comptime") {
+                        try q.checks.append(q.scratch, .{ .file = file, .index = i, .enclosing = enclosing });
+                    } else {
+                        try file.program.checkDecl(decl);
+                        const method = namespace.method(zir, i) orelse return error.UnsupportedDeclaration;
+                        if (std.mem.findScalar(u8, method.name, ':') != null) return error.UnsupportedName;
+                        var function: Files.Decl = .init(file, method.decl, method.name);
+                        function.enclosing = enclosing;
+                        try q.addExport(function);
+                    }
                 }
             }
             const selection = q.selection orelse return;
@@ -212,6 +223,16 @@ const Snapshot = struct {
             for (targets.items) |target| for (target) |ns| {
                 try q.reach(s, ns.file, ns.container, ns.name);
             };
+            // Rebinding a layout may reuse the caller even when a new export
+            // or comptime block appeared in the record's namespace.
+            for (sema.reads.items) |read| {
+                if (read.fact != .record) continue;
+                const r = read.fact.record;
+                if (!r.fileOwned() or r.inst == .main_struct_inst) continue;
+                const file = s.files.by_path.getIndex(r.file).?;
+                if (s.files.by_path.values()[file].program.zir.typeDecls(r.inst).len != 0)
+                    try q.reach(s, file, r.inst, r.name);
+            }
             for (sema.evaluation.queries.items) |decl| try q.demand(decl);
         }
 

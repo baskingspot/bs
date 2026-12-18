@@ -71,7 +71,7 @@ pub const Method = struct {
 /// any. Anchor comparisons at the full definition, including the body.
 pub fn method(zir: *const Zir, i: Inst.Index) ?Method {
     var decl = zir.getDeclaration(i);
-    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
+    if (decl.kind != .@"const" or decl.linkage == .@"extern") return null;
     const body = decl.value_body.?;
     const last = zir.instructions.get(@backingInt(body[body.len - 1]));
     if (last.tag != .break_inline) return null;

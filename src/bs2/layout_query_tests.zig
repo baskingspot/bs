@@ -5,6 +5,172 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "result queries resolve extern peers without emitting calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const R = extern struct { x: u8 };
+        \\extern fn left([*c]R) c_long;
+        \\extern fn right([*c]const u8, noalias [*c]R) c_int;
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\fn choose() @TypeOf(left(null), right(null, null)) { return 42; }
+        \\export fn start() u8 { return @intCast(choose()); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\fn bad() @TypeOf(left(true)) { return 1; }
+        \\export fn start() u8 { return @intCast(bad()); }
+    , "start"));
+}
+
+test "result queries preserve the identity and fields of C record pointees" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = extern struct { x: u8 };
+        \\extern fn open([*c]const u8) [*c]R;
+        \\fn read(a: c_long) @TypeOf(open("test").*) { _ = a; return .{ .x = 12 }; }
+        \\fn field(a: anytype) @TypeOf(open("test").*.x) { _ = a; return 3; }
+        \\export fn start() u8 {
+        \\    const item = read(0);
+        \\    if (@TypeOf(item) != R) return 0;
+        \\    return item.x + field(0);
+        \\}
+    , "start", 15);
+}
+
+test "result queries index comptime string parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn second(comptime items: anytype) @TypeOf(items[1]) { return items[1]; }
+        \\export fn start() u8 { return second("ab"); }
+    , "start", 'b');
+    try testing.expectError(error.IndexOutOfBounds, s.begin(
+        \\fn bad(comptime items: anytype) @TypeOf(items[3]) { return 0; }
+        \\export fn start() u8 { return bad("ab"); }
+    , "start"));
+}
+
+test "a null peer makes the self pointer optional without resolving its pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const Node = struct { next: ";
+    const suffix = " }; var n: Node = .{ .next = null }; _ = &n; return @intFromBool(n.next == null); }";
+    try tests.checkSource(&s, prefix ++ "?*const @This()" ++ suffix, "start", 1);
+    try tests.checkSource(&s, prefix ++ "@TypeOf(@as(*const @This(), undefined), null)" ++ suffix, "start", 1);
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(prefix ++ "@TypeOf(@as(*const @This(), true), null)" ++ suffix, "start"));
+}
+
+test "result queries index an unevaluated slice dereference" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn item() @TypeOf(@as(*[]u8, @ptrFromInt(0x10)).*[0]) { return 8; }
+        \\export fn start() u8 { return item(); }
+    , "start", 8);
+}
+
+test "peer queries read variable types and never dereference null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a: u8 = undefined;
+        \\    var b: u32 = undefined;
+        \\    _ = &a;
+        \\    _ = &b;
+        \\    if (@TypeOf(a, b) != u32) return 1;
+        \\    if (@TypeOf(@as([*c]u16, null).*) != u16) return 2;
+        \\    if (@TypeOf(&@as([*c]const u16, null).*) != *const u16) return 3;
+        \\    return 4;
+        \\}
+    , "start", 4);
+}
+
+test "local static array uses its declared extent across replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    const S = struct { var buf: [3]u8 = undefined; };
+        \\    S.buf[@sizeOf(u16)..][0] = 43;
+        \\    return S.buf[2];
+        \\}
+    ;
+    try tests.checkSource(&s, body, "start", 43);
+    try tests.checkSource(&s, "const changed = true;" ++ body, "start", 43);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "optional union layout and padded field offsets agree with Zig" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const U = union { x: usize };
+    const R = struct { x: u3, y: u9, z: u32 };
+    // C pointers can hold zero, so the optional needs its own tag.
+    try check(&s,
+        \\export fn start() usize { return @sizeOf(?*u8) * 10000 + @sizeOf(?[*c]u8) * 100 + @sizeOf(?[]u16); }
+    , @sizeOf(?*u8) * 10000 + @sizeOf(?*allowzero u8) * 100 + @sizeOf(?[]u16));
+    try check(&s,
+        \\const U = union { x: usize };
+        \\const R = struct { x: u3, y: u9, z: u32 };
+        \\export fn start() usize { return @sizeOf(?U) * 100 + @bitOffsetOf(R, "x"); }
+    , @sizeOf(?U) * 100 + @bitOffsetOf(R, "x"));
+}
+
+test "discarded function address checks both runtime arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn checkSize(b: bool) void { const n: usize = 7; _ = if (b) n else ";
+    const suffix = "; } export fn start() u8 { _ = &checkSize; return 3; }";
+    try tests.checkSource(&s, prefix ++ "@sizeOf(u64)" ++ suffix, "start", 3);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "@as(u8, 256)" ++ suffix, "start"));
+}
+
+test "packed offsets need no runtime carrier and check the entire backing type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const at = @bitOffsetOf(P, "z");
+        \\export fn start() usize {
+        \\    return @bitSizeOf(P) * 10000 + at * 100 + @offsetOf(P, "tail");
+        \\}
+    ;
+    const P = packed struct { head: u64, b: u5, z: u0, tail: u3 };
+    try check(&s, "const P = packed struct { head: u64, b: u5, z: u0, tail: u3 };" ++ body, @bitSizeOf(P) * 10000 + @bitOffsetOf(P, "z") * 100 + @offsetOf(P, "tail"));
+    const query = "export fn start() usize { return @bitOffsetOf(P, \"a\"); }";
+    try testing.expectError(error.TypeMismatch, s.begin("const P = packed struct(u8) { a: u3, b: u4 };" ++ query, "start"));
+    try testing.expectError(error.MissingMember, s.begin("const P = packed struct { b: u4 };" ++ query, "start"));
+}
+
+test "reached namespace exports are roots even without a call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\extern fn stride() u8;
+        \\comptime { _ = Impl; }
+        \\const Impl = struct {
+        \\    const Word = u32;
+        \\    export fn stride() u8 { return
+    ;
+    const suffix = "; } }; export fn start() u8 { return stride(); }";
+    try tests.checkSource(&s, prefix ++ " @sizeOf(Word)" ++ suffix, "start", 4);
+    try tests.checkSource(&s, prefix ++ " 17" ++ suffix, "start", 17);
+    const invalid = "const Impl = struct { export fn bad() u8 { return 256; } }; export fn start() u8 { return 1; }";
+    try tests.checkSource(&s, invalid, "start", 1);
+    try testing.expectError(error.OutOfRange, s.begin("comptime { _ = Impl; }" ++ invalid, "start"));
+    try testing.expectError(error.DuplicateSymbol, s.begin("comptime { _ = Impl; } const Impl = struct { export fn start() u8 { return 2; } }; export fn start() u8 { return 1; }", "start"));
+}
+
+test "layout-only demand rechecks exports after an equal-layout edit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body = "export fn start() u8 { return @sizeOf(R); }";
+    try tests.checkSource(&s, "const R = struct { n: u8 };" ++ body, "start", 1);
+    try testing.expectError(error.OutOfRange, s.begin("const R = struct { n: u8, export fn bad() u8 { return 256; } };" ++ body, "start"));
+}
+
 test "field defaults query the layout of each factory instance" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

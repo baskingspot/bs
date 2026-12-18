@@ -29,7 +29,7 @@ pub fn findMember(zir: *const Zir, scope: Scope, decls: []const Inst.Index, name
     for (decls) |idx| {
         const decl = zir.getDeclaration(idx);
         // Queue.reach checks files; Sema checks reached local and factory scopes.
-        if (decl.linkage == .@"export" or (scope == .local and decl.kind == .@"comptime")) return error.UnsupportedDeclaration;
+        if ((scope != .file and decl.linkage == .@"export") or (scope == .local and decl.kind == .@"comptime")) return error.UnsupportedDeclaration;
         if (decl.kind != .@"const" and decl.kind != .@"var") continue;
         if (!std.mem.eql(u8, zir.nullTerminatedString(decl.name), name)) continue;
         if (found != null) return error.DuplicateName;

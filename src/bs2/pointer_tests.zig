@@ -3199,13 +3199,28 @@ test "extern signature edits recheck pointer access and identity at equal ABI wi
     try testing.expectError(error.UnsupportedExpression, s.supply("extern fn f(u64) u64;" ++ caller));
 }
 
-test "C signatures reject pointer results, non-ABI borrows and aggregate conventions" {
+test "C signatures preserve C record pointers and validate noalias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const record = "const R = extern struct { x: u8 };";
+    try tests.checkSource(&s, record ++
+        \\const Api = struct {
+        \\    export fn relay(_: u8, noalias p: [*c]R) [*c]R { return p; }
+        \\};
+        \\export fn start() u8 { return @intCast(@intFromPtr(Api.relay(7, 24))); }
+    , "start", 24);
+    const start = "export fn start() u8 { return 0; }";
+    try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(noalias a: u8, p: [*c]R) [*c]R { _ = a; return p; }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("const R = struct { x: u8 }; export fn f(_: [*c]R) u8 { return 0; }" ++ start, "start"));
+}
+
+test "C signatures reject single pointer results, non-ABI borrows and aggregate conventions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const start = "export fn start() u8 { return 0; }";
     const record = "const R = extern struct { x: u8 };";
+    try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: *R) u8 { return 0; }" ++ start, "start"));
     inline for (.{ "*R", "[*c]R" }) |ty| {
-        try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
         try testing.expectError(error.UnsupportedSignature, s.begin("const R = struct { x: u8 }; extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }
     try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f([*]u8) u8; export fn start() u8 { return f(); }", "start"));

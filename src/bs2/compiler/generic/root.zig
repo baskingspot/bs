@@ -117,14 +117,15 @@ pub fn isNoInline(zir: Zir, func: Inst.Index) bool {
     return inst.tag == .func_fancy and zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index).data.bits.is_noinline;
 }
 
-/// For regular functions the optional noalias mask follows the return type.
+/// The optional noalias mask follows the calling convention and return type.
 pub fn noaliasBits(zir: Zir, func: Inst.Index, info: Zir.FnInfo) u32 {
     const inst = zir.instructions.get(@backingInt(func));
     if (inst.tag != .func_fancy) return 0;
     const extra = zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index);
     if (!extra.data.bits.has_any_noalias) return 0;
+    const cc_len = if (extra.data.bits.has_cc_body) 1 + zir.extra[extra.end] else @intFromBool(extra.data.bits.has_cc_ref);
     const ret_len = if (extra.data.bits.has_ret_ty_body) 1 + info.ret_ty_body.len else @intFromBool(extra.data.bits.has_ret_ty_ref);
-    return zir.extra[extra.end + ret_len];
+    return zir.extra[extra.end + cc_len + ret_len];
 }
 
 /// AstGen spells `inline fn` as a two-instruction calling convention
@@ -269,6 +270,24 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         }
         if (body.len == 2 and captureSlot(zir, body[0]) != null and
             try operand(zir, func, body[1]) == body[0].toRef()) break :result .{ .ref = body[0].toRef() };
+        // Leave result projections to ordinary @TypeOf inference.
+        // AstGen can hoist the address of a parameter out of the query.
+        if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .typeof_builtin) {
+            const query = body[body.len - 2];
+            const block = zir.extraData(Inst.Block, zir.instructions.items(.data)[@backingInt(query)].pl_node.payload_index);
+            if (block.data.body_len > 1) {
+                const steps = zir.bodySlice(block.end, block.data.body_len);
+                const projection = (try operand(zir, query, steps[steps.len - 1])).toIndex() orelse return error.UnsupportedSignature;
+                const tag = tags[@backingInt(projection)];
+                if (tag != .elem_ptr_load and tag != .field_ptr_load) return error.UnsupportedSignature;
+                for (body[0 .. body.len - 2]) |i| {
+                    if (tags[@backingInt(i)] != .ref or try direct(zir.instructions.items(.data)[@backingInt(i)].un_tok.operand, params) != .parameter)
+                        return error.UnsupportedSignature;
+                }
+                if (try operand(zir, func, body[body.len - 1]) != query.toRef()) return error.UnsupportedSignature;
+                break :result .{ .ref = query.toRef() };
+            }
+        }
         if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .vector_type) {
             const vector = body[body.len - 2];
             if (try operand(zir, func, body[body.len - 1]) != vector.toRef()) return error.UnsupportedSignature;

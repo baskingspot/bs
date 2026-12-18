@@ -63,10 +63,6 @@ pub fn aligned(zir: *const Zir, ty: @FieldType(Inst.Data, "ptr_type")) !Aligned 
 }
 
 pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
-    return decodeParameter(zir, ref, false);
-}
-
-pub fn decodeParameter(zir: *const Zir, ref: Inst.Ref, external: bool) !?Type {
     if (ref == .slice_const_u8_type) return .{ .passing = .slice, .elem = .u8_type };
     if (ref == .slice_const_u8_sentinel_0_type) return .{ .passing = .slice_z, .elem = .u8_type };
     if (ref == .manyptr_const_u8_type) return .{ .passing = .many, .elem = .u8_type };
@@ -99,8 +95,7 @@ pub fn decodeParameter(zir: *const Zir, ref: Inst.Ref, external: bool) !?Type {
         if (ptr.size != .many or ptr.flags.is_mutable) return error.UnsupportedSignature;
         return .{ .passing = .many_z, .elem = .u8_type };
     }
-    // Extern signatures use the single-borrow ABI, including record pointers.
-    const passing: Passing = switch (if (external and ptr.size == .c) Size.one else ptr.size) {
+    const passing: Passing = switch (ptr.size) {
         .one => if (ptr.flags.is_mutable) .writable else .read_only,
         .c => if (ptr.flags.is_mutable) .mutable_c else .c,
         .many => .forMany(!ptr.flags.is_mutable, false),
