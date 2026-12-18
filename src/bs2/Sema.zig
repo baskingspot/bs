@@ -8527,7 +8527,7 @@ fn castType(s: *Sema, target: Program.TypeValue, arg_type: ?Int) !Int {
             if (ty.tag.bits() < 8 and ty.tag.signedness() == .signed) return error.UnsupportedExpression;
             return ty.runtimeTag();
         },
-        .call, .field_call, .typeof_log2_int_type, .ret_type, .splat_op_result_ty => return arg_type orelse error.UnsupportedExpression,
+        .call, .field_call, .typeof_log2_int_type, .ret_type, .splat_op_result_ty, .array_init_elem_type => return arg_type orelse error.UnsupportedExpression,
         .elem_type, .typeof, .extended => {
             const ty = try s.resultLocationType(dest, arg_type);
             return if (ty == .integer) ty.integer else error.TypeMismatch;

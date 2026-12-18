@@ -165,6 +165,20 @@ test "sentinel storage survives edits without extending iteration" {
     try testing.expectError(error.IndexOutOfBounds, s.compile("const a = [_]u16{3, 11};" ++ body, "main"));
 }
 
+test "explicit array elements give checked and truncating casts their width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn pair(x: usize, y: u32) u8 {
+        \\    const a = [2]u8{ @truncate(y), @intCast(x) };
+        \\    return a[1] -% a[0];
+        \\}
+        \\export fn main() u8 { return pair(
+    ;
+    try tests.checkSource(&s, prefix ++ "255, 263); }", "main", 248);
+    try run(&s, prefix ++ "256, 263); }", .{ .signal = .ILL });
+}
+
 test "local sentinel is populated after runtime elements and writable at len" {
     var s = Session.init(gpa);
     defer s.deinit();
