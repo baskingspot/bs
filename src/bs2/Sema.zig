@@ -42330,14 +42330,20 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             defer s.restoreLocals(locals);
             return try s.valueBlock(i, all, s.body_result orelse return error.UnsupportedExpression, depth) orelse error.UnsupportedExpression;
         }
-        if (!iteration.assignment(p.tree, stmts[stmts.len - 2])) return error.UnsupportedExpression;
         const prefix = stmts[0 .. stmts.len - 2];
+        const effect = stmts[prefix.len];
         for (prefix) |stmt| if (p.tree.nodeTag(stmt) != .simple_var_decl or p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) != .keyword_const) return error.UnsupportedExpression;
-        for (body, 0..) |inst, pos| if (p.tag(inst) == .store_node and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmts[prefix.len]) {
+        for (body, 0..) |inst, pos| {
+            switch (p.tag(inst)) {
+                .store_node => if (!iteration.assignment(p.tree, effect)) continue,
+                .memcpy, .memmove, .memset, .atomic_store => {},
+                else => continue,
+            }
+            if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != effect) continue;
             if (prefix.len != 0 and try s.statementsBeforeReturn(prefix, body[0..pos], s.body_result orelse return error.UnsupportedExpression, depth + 1, null)) return error.UnsupportedExpression;
-            try s.assignMemory(p.storeOperands(inst));
-            return s.infer(try p.result(body), depth + 1, arg_type);
-        };
+            if (p.tag(inst) == .store_node) try s.assignMemory(p.storeOperands(inst)) else try s.lowerMemory(inst, effect);
+            return s.conditionalOperand(fallback, depth + 1, arg_type, slice);
+        }
         return error.UnsupportedExpression;
     }
     const cond = try p.conditional(i);
@@ -42392,6 +42398,8 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
 
 fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else_value: Inst.Ref, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
     const p = &s.file.program;
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
     var buf: [2]Ast.Node.Index = undefined;
     var then_ref = then_value;
     var else_ref = else_value;
@@ -42454,8 +42462,6 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         const left = arm_value.captured_error;
         const yes = try s.endArm(left.ref);
         try s.beginElse(split);
-        s.runtime_depth += 1;
-        defer s.runtime_depth -= 1;
         const incoming = s.variables;
         s.variables = try incoming.clone(s.arena);
         const pending = s.early_returns.items.len;

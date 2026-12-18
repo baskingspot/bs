@@ -9,6 +9,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "error fallback copies the suffix only when its labeled arm runs" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(fail: bool) error{Full}!void {
+        \\    if (fail) return error.Full;
+        \\}
+        \\fn render(fail: bool, short: []const u8) u8 {
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    const msg = if (write(fail)) |_| short else |_| blk: {
+        \\        @memcpy(buf[2..], "xy");
+        \\        break :blk &buf;
+        \\    };
+        \\    if (!fail) {
+        \\        if (buf[2] != 3 or buf[3] != 4) return 1;
+        \\        return if (msg.len == 1 and msg[0] == 's') 20 else 2;
+        \\    }
+        \\    if (msg.len != 4 or msg[1] != 2) return 3;
+        \\    return if (msg[2] == 'x' and msg[3] == 'y') 22 else 4;
+        \\}
+        \\export fn start() u8 { return render(false, "s") + render(true, "s"); }
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn render(ok: bool, n: u8) u8 {
+        \\    comptime var buf: [3]u8 = "abc".*;
+        \\    const result = if (ok) n else blk: {
+        \\        @memcpy(&buf, "xyz");
+        \\        break :blk n + 1;
+        \\    };
+        \\    return result + buf[0];
+        \\}
+        \\export fn start() u8 { return render(false, 1); }
+    , "start"));
+}
+
 test "try destructures tuple results only on success" {
     var s = Session.init(gpa);
     defer s.deinit();
