@@ -1024,6 +1024,45 @@ test "folded extended float vectors capture immediate lanes but reject a runtime
     try testing.expectError(error.RuntimeArgument, s.compile(prefix ++ "noinline fn probe(comptime T: type, comptime a: T, b: T) u8 {" ++ body, "start"));
 }
 
+test "mutable indirect vectors own their lanes and forward snapshots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn read(comptime T: type, original: T, saved: T, current: T) u8 {
+        \\    if (original[1] != -7 or saved[1] != 31 or current[1] != 11) return 1;
+        \\    if (saved[0] != -(1 << 64) or current[0] != -(1 << 64)) return 2;
+        \\    return 42;
+        \\}
+        \\noinline fn edit(comptime T: type, input: T) u8 {
+        \\    var v = input;
+        \\    v[1] = 31;
+        \\    const saved = v;
+        \\    v[1] = 11;
+        \\    return read(T, input, saved, v);
+        \\}
+        \\fn known(comptime T: type, comptime input: T) u8 { return edit(T, input); }
+        \\export fn start() u8 { return known(@Vector(2, i65), .{ -(1 << 64), -7 }); }
+    , "start", 42);
+}
+
+test "indirect vector reassignment preserves a saved multiword lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn edit(comptime T: type, a: T, b: T) u8 {
+        \\    var v = a;
+        \\    const saved = v[1];
+        \\    v = b;
+        \\    v[0] = saved;
+        \\    if (v[0] != (1 << 128) + 5 or v[1] != 42) return 1;
+        \\    if (a[0] != 3 or b[0] != 7) return 2;
+        \\    return 42;
+        \\}
+        \\fn known(comptime T: type, comptime a: T, comptime b: T) u8 { return edit(T, a, b); }
+        \\export fn start() u8 { return known(@Vector(2, u129), .{ 3, (1 << 128) + 5 }, .{ 7, 42 }); }
+    , "start", 42);
+}
+
 test "indirect extended float vectors preserve signed zero and the last significand bit across calls" {
     inline for (.{ f80, f128 }, .{ "0x1.0000000000000002p0", "0x1.0000000000000000000000000001p0" }) |F, next| {
         const U = @Int(.unsigned, @bitSizeOf(F));
@@ -1093,6 +1132,124 @@ test "extended vector predicates preserve unordered lanes, signed zeros and adja
             if (tests.native) try tests.execute(image, .{ .exited = expected });
         }
     }
+}
+
+test "folded vector arithmetic wraps and saturates at the signed lane width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn add(comptime T: type, a: T, b: T) T { return a +% b; }
+        \\inline fn sub(comptime T: type, a: T, b: T) T { return a -| b; }
+        \\inline fn mul(comptime T: type, a: T, b: T) T { return a *| b; }
+        \\fn check(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    const sum = comptime add(T, a, b);
+        \\    const diff = comptime sub(T, a, b);
+        \\    const product = comptime mul(T, a, b);
+        \\    if (sum[0] != -(1 << 256) + 1 or sum[1] != -(1 << 256) + 2 or sum[2] != -8) return 1;
+        \\    if (diff[0] != (1 << 256) - 3 or diff[1] != -(1 << 256) or diff[2] != -2) return 2;
+        \\    if (product[0] != (1 << 256) - 1 or product[1] != -(1 << 256) or product[2] != 15) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(@Vector(3, i257), .{ (1 << 256) - 1, -(1 << 256), -5 }, .{ 2, 2, -3 }); }
+    , "start", 42);
+    try testing.expectError(error.Overflow, s.begin(
+        \\inline fn add(comptime T: type, a: T, b: T) T { return a + b; }
+        \\fn check(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    const sum = comptime add(T, a, b);
+        \\    return @intCast(sum[0]);
+        \\}
+        \\export fn start() u8 { return check(@Vector(2, u257), .{ 3, 1 << 256 }, .{ 4, 1 << 256 }); }
+    , "start"));
+}
+
+test "runtime vector multiplication observes writes before saturation and preserves a wrapped snapshot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\inline fn product(comptime T: type, a: T, b: T) T {
+        \\    var input = a;
+        \\    input[2] = 7;
+        \\    return input *| b;
+        \\}
+        \\noinline fn run(comptime T: type, a: T, b: T) u8 {
+        \\    const wrapped = a *% b;
+        \\    const saturated = product(T, a, b);
+        \\    if (saturated[0] != (1 << 128) - 1 or saturated[1] != -(1 << 128) or saturated[2] != -21) return 1;
+        \\    if (wrapped[0] != -2 or wrapped[1] != 0 or wrapped[2] != 15 or a[2] != -5) return 2;
+        \\    return 42;
+        \\}
+        \\fn known(comptime T: type, comptime a: T, comptime b: T) u8 { return run(T, a, b); }
+        \\export fn start() u8 { return known(@Vector(3, i129), .{ (1 << 128) - 1, -(1 << 128), -5 }, .{ 2, 2, -3 }); }
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "folded and runtime vector extrema widen before subtraction in a return arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn Replace(comptime T: type, comptime U: type) type {
+        \\    return switch (@typeInfo(T)) { .vector => |v| @Vector(v.len, U), else => U };
+        \\}
+        \\inline fn distance(comptime T: type, a: T, b: T) Replace(T, u258) {
+        \\    return switch (@typeInfo(T)) {
+        \\        .vector => @as(Replace(T, u258), @max(a, b)) - @min(a, b),
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\noinline fn same(expected: anytype, actual: @TypeOf(expected)) bool {
+        \\    const different = expected != actual;
+        \\    if (switch (@typeInfo(@TypeOf(expected))) { .vector => @reduce(.Or, different), else => different }) return false;
+        \\    return true;
+        \\}
+        \\fn check(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    const v = comptime distance(T, a, b);
+        \\    if (v[0] != (1 << 256) - 5 or v[1] != 7) return 1;
+        \\    if (!same(v, distance(T, a, b))) return 2;
+        \\    if (same(v, distance(T, b, b))) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(@Vector(2, u257), .{ 1 << 256, 2 }, .{ 5, 9 }); }
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "folded extended float vector arguments keep their lanes through a computed result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Same(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) { .vector => |v| @Vector(v.len, v.child), else => T };
+        \\}
+        \\inline fn product(comptime T: type, a: T, b: T) Same(T) { return @as(Same(T), a) * b; }
+        \\fn check(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    const v = comptime product(T, a, b);
+        \\    if (v[0] != -3.75 or v[1] != 0.125) return 1;
+        \\    const w = product(T, a, b);
+        \\    if (w[0] != -3.75 or w[1] != 0.125) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(@Vector(2, f128), .{ -1.5, 0.25 }, .{ 2.5, 0.5 }); }
+    , "start", 42);
+}
+
+test "mutable indirect vector copies preserve the parameter and earlier loads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: anytype, y: @TypeOf(x)) u8 {
+        \\    var v = x;
+        \\    const saved = v;
+        \\    v = y;
+        \\    if (saved[1] != 17 or x[1] != 17) return 1;
+        \\    if (v[0] != 11 or v[1] != 9) return 2;
+        \\    return 42;
+        \\}
+        \\fn forward(comptime T: type, comptime x: T, comptime y: T) u8 { return read(x, y); }
+        \\export fn start() u8 { return forward(@Vector(2, u257), .{ 5, 17 }, .{ 11, 9 }); }
+    , "start", 42);
 }
 
 test "folded vector bitwise results preserve signed spill limbs and unsigned width" {
@@ -1713,6 +1870,68 @@ test "a scoped mask exit reads the updated padded accumulator before the back ed
         \\    return @intCast(scan(a, '6'));
         \\}
     , "main", 42);
+}
+
+test "signed reductions agree with Zig for every leading byte, including wraparound" {
+    inline for (comptime std.meta.tags(std.lang.ReduceOp)) |op| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin("fn probe(x: i8) i8 { return @reduce(." ++ @tagName(op) ++ ", @Vector(3, i8){ x, -7, 13 }); }" ++
+            "export fn main() i8 { return probe(1); }", "main");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = while (try s.next(arena.allocator())) |candidate| {
+            if (std.mem.eql(u8, s.state.building.units.keys()[candidate.ticket.index], "root.zig:probe")) break candidate;
+        } else return error.MissingProbe;
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const replay = try job.input.prepareReplay();
+        const page = if (tests.native) try mapLeaf(job) else undefined;
+        defer if (tests.native) std.posix.munmap(page);
+        for (0..256) |bits| {
+            const x: i8 = @bitCast(@as(u8, @intCast(bits)));
+            const expected = @reduce(op, @Vector(3, i8){ x, -7, 13 });
+            const actual = try replay.execute(&.{bits}, &.{}, scratch, 16);
+            try testing.expectEqual(@as(u8, @bitCast(expected)), @as(u8, @truncate(actual)));
+            if (tests.native) {
+                const run: *const fn (i8) callconv(.c) i8 = @ptrCast(page.ptr);
+                try testing.expectEqual(expected, run(x));
+            }
+        }
+    }
+}
+
+test "float reductions keep the last constant zero and ignore a leading extended NaN" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn maximum(a: anytype) f128 {
+        \\    const N = @typeInfo(@TypeOf(a)).array.len;
+        \\    const T = @typeInfo(@TypeOf(a)).array.child;
+        \\    return @reduce(.Max, @as(@Vector(N, T), a));
+        \\}
+        \\export fn main() u8 {
+        \\    const bits: u32 = @bitCast(@reduce(.Min, @Vector(2, f32){ 0.0, -0.0 }));
+        \\    if (bits != 0x80000000) return 1;
+        \\    const nan: f128 = @bitCast(@as(u128, 0x7fff8000000000000000000000000000));
+        \\    if (maximum([2]f128{ nan, -3.0 }) != -3.0) return 2;
+        \\    return 0;
+        \\}
+    , "main", 0);
+}
+
+test "a comparison mask and its reduction retain their types across a comptime capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const v = @Vector(3, i32){ 3, -1, 4 };
+        \\    const mask = v > @as(@Vector(3, i32), @splat(0));
+        \\    comptime { if (@TypeOf(mask) != @Vector(3, bool)) @compileError("mask"); }
+        \\    const parity = @reduce(.Xor, mask);
+        \\    comptime { if (@TypeOf(parity) != bool) @compileError("parity"); }
+        \\    return @intFromBool(parity);
+        \\}
+    , "main", 0);
 }
 
 test "byte search packs lane zero first and shares one comparison for all three uses" {

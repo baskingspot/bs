@@ -752,7 +752,7 @@ const Reader = struct {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.FieldCall, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
-            .bool_br_and, .bool_br_or, .reify_int, .vector_type => |tag| {
+            .bool_br_and, .bool_br_or, .reify_int, .vector_type, .reduce => |tag| {
                 if (tag == .vector_type) {
                     const bin = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;
                     try r.vectorOperand(bin.lhs);
@@ -810,7 +810,7 @@ const Reader = struct {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {
                     .restore_err_ret_index, .int_from_error => {},
-                    .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness)) return error.UnsupportedExpression,
+                    .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op)) return error.UnsupportedExpression,
                     .@"asm", .asm_expr => {
                         // Never skip a volatile instruction independent of the arm result.
                         if (value == i.toRef()) continue;

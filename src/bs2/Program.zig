@@ -2939,6 +2939,10 @@ pub const Wide = struct { ty: Int, lo: ir.Ref, hi: ir.Ref };
 // does not emit the same two-word computation once per logical lane.
 pub const WideVector = struct { len: u32, lanes: []const Wide };
 
+// An inline argument borrows the caller's SSA pairs. Keep the source
+// element type: f128 and u128 use the same carrier.
+pub const PairLanes = struct { lane: Lane, lanes: []const Wide };
+
 // A typed undefined argument has specialization identity but no readable bits.
 pub const ScalarArgument = struct {
     ty: Scalar,
@@ -3024,7 +3028,7 @@ pub const Argument = union(enum) {
     inline_enum: *const Enum,
     inline_union: UnionInfo,
     inline_mask: ir.Ref,
-    inline_vector: union(enum) { small: IntVector, wide: WideVector },
+    inline_vector: union(enum) { small: IntVector, wide: WideVector, array: PairLanes },
     enum_arg: []const u8,
     null_enum,
     tuple: []const Field,
@@ -4252,6 +4256,14 @@ pub const Signature = struct {
         return lane;
     }
 
+    fn vectorParameter(sig: *Signature, index: usize, source: usize, v: Vector) !Scalar {
+        if (v.indirect()) {
+            sig.indirect_vectors[index] = @intCast(source);
+            return .{ .integer = .usize };
+        }
+        return sig.vectorLane(index, v);
+    }
+
     pub fn comptimeVector(sig: *const Signature, param: generic.Parameter) ?Vector {
         if (!param.is_comptime or param.ty != .parameter) return null;
         const arg = sig.instance[param.ty.parameter];
@@ -4410,7 +4422,7 @@ pub const Signature = struct {
         }
         if (arg == .inferred_vector) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            sig.scalars[index] = try sig.vectorLane(index, arg.inferred_vector);
+            sig.scalars[index] = try sig.vectorParameter(index, index, arg.inferred_vector);
             return;
         }
         if (arg == .inferred_pointer) {
@@ -4545,7 +4557,7 @@ pub const Signature = struct {
             if (sig.boundType(p, param.ty)) |ty| if (ty.indirectInt()) |int| break :blk sig.indirectInteger(index, int);
             if (param.ty == .type_of) {
                 const source = sig.instance[param.ty.type_of];
-                if (source == .inferred_vector) break :blk try sig.vectorLane(index, source.inferred_vector);
+                if (source == .inferred_vector) break :blk try sig.vectorParameter(index, param.ty.type_of, source.inferred_vector);
             }
             if (sig.constantFloatType(p, param.ty)) |ref| {
                 if (ref == .comptime_float_type or param.optional) return error.UnsupportedSignature;
@@ -4554,12 +4566,7 @@ pub const Signature = struct {
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
                 if (ty == .type_arg and ty.type_arg == .vector) {
-                    const v = ty.type_arg.vector;
-                    if (v.indirect()) {
-                        sig.indirect_vectors[index] = @intCast(param.ty.parameter);
-                        break :blk .{ .integer = .usize };
-                    }
-                    break :blk try sig.vectorLane(index, v);
+                    break :blk try sig.vectorParameter(index, param.ty.parameter, ty.type_arg.vector);
                 }
                 if (ty == .type_arg and ty.type_arg == .pointer) {
                     const slice = try Element.Slice.fromInfo(ty.type_arg.pointer);
@@ -4807,6 +4814,7 @@ pub const Signature = struct {
     pub fn indirectType(sig: *const Signature, index: usize) ?TypeValue {
         if (sig.indirect_ints.isSet(index)) return .{ .layout_int = sig.scalars[index].integer };
         const source = sig.indirect_vectors[index] orelse return null;
+        if (sig.instance[source] == .inferred_vector) return .{ .vector = sig.instance[source].inferred_vector };
         return sig.instance[source].type_arg;
     }
 

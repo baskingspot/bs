@@ -10,17 +10,19 @@ const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 const prepareGraph = @import("tests.zig").prepareGraph;
 
-test "indirect saturating shifts clamp exact results at the declared width" {
+test "indirect saturating products and shifts clamp exact results at the declared width" {
     inline for (.{ u129, i129, u140, i140, u192, i192, u200, i200, u256, i256 }) |T| {
         var s = Session.init(testing.allocator);
         defer s.deinit();
         try s.begin(comptime std.fmt.comptimePrint(
-            \\fn probe(comptime T: type, x: T, n: u64, shifted: T) u8 {{
+            \\fn probe(comptime T: type, x: T, y: T, n: u64, product: T, shifted: T) u8 {{
             \\    var a = x;
-            \\    a <<|= n;
-            \\    return @intFromBool(a != shifted);
+            \\    a *|= y;
+            \\    if (a != product) return 1;
+            \\    if (x <<| n != shifted) return 2;
+            \\    return 0;
             \\}}
-            \\export fn start() u8 {{ return probe({s}, 0, 0, 0); }}
+            \\export fn start() u8 {{ return probe({s}, 0, 0, 0, 0, 0); }}
         , .{@typeName(T)}), "start");
         var cells: [1024]memory.Cell = undefined;
         var constants = memory.Memory.init(&cells);
@@ -33,14 +35,13 @@ test "indirect saturating shifts clamp exact results at the declared width" {
         const max = std.math.maxInt(T);
         const inputs = [_]T{ min, min + 1, min >> 1, 0, 1, 2, @bitCast(~@as(U, 0)), 1 << 64, max >> 1, (max >> 1) + 1, max };
         const counts = [_]u64{ 0, 1, 63, 64, 65, 128, bits - 2, bits - 1, bits, bits + 1, std.math.maxInt(u64) };
-        for (inputs) |x| for (counts) |n| {
-            const shifted: T = if (n > bits)
-                (if (x == 0) 0 else if (x < 0) min else max)
-            else
-                @intCast(std.math.clamp(@as(i513, x) << @intCast(n), min, max));
+        for (inputs) |x| for (inputs, counts) |y, n| {
+            // One extra bit beyond a full double-width unsigned product.
+            const product = @as(i513, x) * y;
+            const shifted = @as(i513, x) << @intCast(@min(n, bits));
             var mem = constants;
-            var args: [3]u64 = .{ undefined, n, undefined };
-            for ([_]T{ x, shifted }, [_]usize{ 0, 2 }) |v, i| {
+            var args: [5]u64 = .{ undefined, undefined, n, undefined, undefined };
+            for ([_]T{ x, y, @intCast(std.math.clamp(product, min, max)), @intCast(std.math.clamp(shifted, min, max)) }, [_]usize{ 0, 1, 3, 4 }) |v, i| {
                 var bytes: [@divCeil(bits, 64) * 8]u8 = @splat(0);
                 std.mem.writePackedInt(U, &bytes, 0, @bitCast(v), .little);
                 args[i] = try mem.input(&bytes, 8);
