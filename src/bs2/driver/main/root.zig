@@ -76,7 +76,9 @@ fn build(init: std.process.Init, command: cli.Command) !u8 {
         });
         try argv.appendSlice(arena, args);
     }
-    return std.process.replace(io, .{ .argv = argv.items });
+    // Keep Zig tools launched by the build in Debug even outside the dev shell.
+    try init.environ_map.put("ZIG_DEBUG_CMD", "1");
+    return std.process.replace(io, .{ .argv = argv.items, .environ_map = init.environ_map });
 }
 
 fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8 {

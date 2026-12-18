@@ -136,10 +136,23 @@ fn isConfigurer(args: []const []const u8) bool {
     if (!eql(u8, args[0], "build-exe") or !eql(u8, args[args.len - 1], "--listen=-")) return false;
     var lib: ?[]const u8 = null;
     var matched = false;
-    for (args[0 .. args.len - 1], 0..) |arg, i| {
-        if (std.mem.startsWith(u8, arg, "-O")) return false;
-        if (eql(u8, arg, "--zig-lib-dir")) lib = args[i + 1];
-        if (matched or !std.mem.startsWith(u8, arg, "-M")) continue;
+    // Only forward Maker's options. Zig expands standalone @files (which can
+    // contain -O), while @build and @dependencies are literal --dep operands.
+    var i: usize = 1;
+    while (i < args.len - 1) : (i += 1) {
+        const arg = args[i];
+        if (eql(u8, arg, "--dep") or eql(u8, arg, "--cache-dir") or eql(u8, arg, "--global-cache-dir") or
+            eql(u8, arg, "--build-root") or eql(u8, arg, "--zig-lib-dir") or eql(u8, arg, "--name") or
+            eql(u8, arg, "-target") or eql(u8, arg, "--libc"))
+        {
+            i += 1;
+            if (i == args.len - 1) return false;
+            if (eql(u8, arg, "--zig-lib-dir")) lib = args[i];
+            continue;
+        }
+        if (eql(u8, arg, "-fsingle-threaded") or eql(u8, arg, "--debug-compile-errors") or
+            std.mem.startsWith(u8, arg, "-freference-trace=")) continue;
+        if (matched and std.mem.startsWith(u8, arg, "-M")) continue;
         const path = std.mem.cutPrefix(u8, arg, "-Mroot=") orelse return false;
         const suffix = std.mem.cutPrefix(u8, path, lib orelse return false) orelse return false;
         if (!eql(u8, suffix, "/compiler/configurer.zig") or i < 4) return false;
@@ -156,6 +169,7 @@ test "only Maker's Debug configurer goes to Zig" {
     try testing.expect(isConfigurer(&(.{"build-exe"} ++ tool)));
     try testing.expect(!isConfigurer(&(.{"test"} ++ tool)));
     try testing.expect(!isConfigurer(&(.{ "build-exe", "-Ofast" } ++ tool)));
+    try testing.expect(!isConfigurer(&(.{ "build-exe", "@options" } ++ tool)));
     try testing.expect(!isConfigurer(&.{ "build-exe", "--name", "configurer", "-Mroot=app.zig", "--listen=-" }));
 }
 
