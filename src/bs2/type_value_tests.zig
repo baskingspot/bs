@@ -363,6 +363,31 @@ test "record reflection reads typed defaults in field order across edits" {
     try tests.checkSource(&s, "const amount = 589;" ++ source, "start", 589);
 }
 
+test "metadata projections preserve layout, field order and literal defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct(i16) { x: u7, y: u9 = 325 };
+        \\const U = extern union { n: u32, p: *anyopaque };
+        \\export fn start() u8 {
+        \\    const p = @typeInfo(P).@"struct";
+        \\    if (p.layout != .@"packed" or p.backing_integer != i16) return 1;
+        \\    if (p.field_attrs[1].defaultValue(p.field_types[1]).? != 325) return 2;
+        \\    const u = @typeInfo(U).@"union";
+        \\    if (u.layout != .@"extern" or u.field_types[1] != *anyopaque) return 3;
+        \\    if (u.field_types[0] != u32 or u.field_attrs[1].@"align" != null) return 4;
+        \\    const t = @typeInfo(@TypeOf(.{"zig", @as(u16, 511)})).@"struct";
+        \\    const text = t.field_attrs[0].defaultValue(t.field_types[0]).?;
+        \\    if (text[1] != 'i') return 5;
+        \\    if (t.field_attrs[1].defaultValue(t.field_types[1]).? != 511) return 6;
+        \\    const f = @typeInfo(fn (u8, u32) void).@"fn";
+        \\    if (f.param_types[1].? != u.field_types[0]) return 7;
+        \\    const a = @typeInfo(@TypeOf(.{ .n = @as(u8, 43) })).@"struct";
+        \\    return @as(*const u8, @ptrCast(a.field_attrs[0].default_value_ptr)).*;
+        \\}
+    , "start", 43);
+}
+
 test "field queries use declared names and types, independent of layout" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2185,6 +2210,70 @@ test "a mutable tag-only union stores the backing value and checks zero-bit read
         \\}
         \\export fn start() u16 { return select(.a) - select(.b); }
     , "start", 256);
+}
+
+test "union payload reads snapshot records and arrays before element stores" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u32 {
+        \\    const U = union(enum) { r: struct { x: u8, y: u32 }, a: [3]u32 };
+        \\    var v = U{ .r = .{ .x = 3, .y = 19 } };
+        \\    const old = v.r;
+        \\    v.r.y = 7;
+        \\    var w = U{ .a = undefined };
+        \\    w.a[1] = 11;
+        \\    const a = w.a;
+        \\    w.a[1] = 5;
+        \\    if (v.r.y != 7 or w.a[1] != 5 or old.x != 3) return 0;
+        \\    return old.y + a[1];
+        \\}
+    , "start", 30);
+}
+
+test "union layout is available to inline record defaults before initialization" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u32 {
+        \\    const N = struct {
+        \\        const U = union { a: struct { x: u32 = @alignOf(U) + 1 }, b: struct { y: u16 = @sizeOf(U) + 2 } };
+        \\    };
+        \\    const a: N.U = .{ .a = .{} };
+        \\    const b: N.U = .{ .b = .{} };
+        \\    return a.a.x * 100 + b.b.y;
+        \\}
+    , "start", 510);
+}
+
+test "union payload alignment and extent come from different variants" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const U = union(enum) { x: u128, y: [17]u8 };
+        \\    const u = U{ .x = 18446744073709551619 };
+        \\    if (u.x != 18446744073709551619) return 0;
+        \\    if (@alignOf(U) != 16) return 1;
+        \\    return @sizeOf(U);
+        \\}
+    , "start", 32);
+}
+
+test "switch assignment selects the previous union tag in both directions" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a, b: u8 };
+        \\    var v: U = .a;
+        \\    v = switch (v) { .a => .{ .b = 7 }, .b => .a };
+        \\    const n = v.b;
+        \\    v = switch (v) { .a => .{ .b = 7 }, .b => .a };
+        \\    if (v != .a) return 0;
+        \\    return n;
+        \\}
+    , "start", 7);
 }
 
 test "local union results and record replacements keep the nested tag" {

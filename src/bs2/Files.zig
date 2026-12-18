@@ -398,6 +398,11 @@ pub const ScalarDecl = struct {
     field: ?[]const u8 = null,
     receiver: ?Receiver = null,
 
+    pub fn isTypeId(bound: ScalarDecl) bool {
+        const name = bound.file.program.decls.keys()[bound.index orelse return false];
+        return std.mem.eql(u8, name, "TypeId") and std.mem.eql(u8, import_path.stdRelative(bound.file.path) orelse return false, "lang.zig");
+    }
+
     // Match the compiler's nominal reflection type after resolving aliases.
     pub fn isTypeInfo(bound: ScalarDecl) bool {
         const path = import_path.stdRelative(bound.file.path) orelse return false;
@@ -719,6 +724,10 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
             }
             const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
             const ref = try p.result(body);
+            if (kind == .projection and rest + 1 == fields.len) {
+                const bound: ScalarDecl = .{ .file = file, .decl = decl, .index = index, .field = fields[rest] };
+                if (bound.isTypeId()) return bound;
+            }
             // A literal member of a returned struct needs no capture bindings.
             // Leave computed members to specialization in Sema.
             if (kind == .projection and rest + 1 == fields.len and decl.linkage == .normal and ref.toIndex() != null and p.tag(ref.toIndex().?) == .call) {

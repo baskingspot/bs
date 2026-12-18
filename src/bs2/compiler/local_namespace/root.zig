@@ -129,6 +129,27 @@ pub fn capturedSelf(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Inde
     return declaringName(zir, decls, owner) == name;
 }
 
+/// A default in an inline payload can capture the union's own name through
+/// its parent. Check both the declaration and the exact field instruction.
+pub fn payloadOwner(zir: *const Zir, decls: []const Inst.Index, record: Inst.Index, slot: u16) ?Inst.Index {
+    const cap = captures(zir, record)[slot].unwrap();
+    if (cap != .nested) return null;
+    for (decls) |index| {
+        const decl = zir.getDeclaration(index);
+        const owner = container(zir, decl) orelse continue;
+        if (zir.instructions.items(.data)[@backingInt(owner)].extended.opcode != .union_decl) continue;
+        const u = zir.getUnionDecl(owner);
+        if (cap.nested >= u.captures.len) continue;
+        const parent = u.captures[cap.nested].unwrap();
+        if (parent != .decl_val or parent.decl_val != decl.name) continue;
+        var fields = u.iterateFields();
+        while (fields.next()) |field| if (field.type_body) |body| {
+            if (body.len == 2 and body[0] == record) return owner;
+        };
+    }
+    return null;
+}
+
 pub fn declaringName(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Index) ?Zir.NullTerminatedString {
     for (decls) |index| {
         const decl = zir.getDeclaration(index);

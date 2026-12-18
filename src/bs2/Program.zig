@@ -719,7 +719,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     const parent = if (@TypeOf(resolver) != @TypeOf(null) and context == null) resolver.enclosing else null;
     const local_types = for (container.captures) |capture| {
         const item = capture.unwrap();
-        if (item == .nested and parent != null) continue;
+        // An inline union payload can refer to the outer declaration in a
+        // default. Resolve that capture when evaluating the default, not here.
+        if (item == .nested and (parent != null or (container.name_strategy == .anon and container.layout == .auto and container.field_default_body_lens != null))) continue;
         if (name.len != 0 and item == .instruction and p.tag(item.instruction) == .array_type) continue;
         if (item != .instruction or p.tag(item.instruction) != .extended or p.data(item.instruction).extended.opcode != .struct_decl) break false;
     } else true;
@@ -3033,11 +3035,13 @@ pub const ExtendedFloat = union(enum) {
     }
 };
 
-/// Only these facts may cross a folded call. Payload ZIR belongs to the
-/// declaring file and must not be interpreted in the callee's namespace.
+/// Payload refs crossing a folded call still belong to the declaring file.
 pub const UnionInfo = struct {
     tag: ?*const Enum,
     names: []const []const u8,
+    file: *const Files.File,
+    owner: Inst.Index,
+    types: []const Inst.Ref,
 };
 
 // One entry per source parameter.
