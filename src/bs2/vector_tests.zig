@@ -52,6 +52,146 @@ test "vector and snapshots bytes before a mutating right splat and widens once" 
     , "main", 0);
 }
 
+test "runtime array vector conversions require the entire lane range in both directions" {
+    const lanes = .{ u3, i3, i4, u8, i8, i16 };
+    inline for (lanes) |From| {
+        inline for (lanes) |To| {
+            const fits = std.math.minInt(From) >= std.math.minInt(To) and std.math.maxInt(From) <= std.math.maxInt(To);
+            inline for (.{ true, false }) |to_vector| {
+                const src = if (to_vector) [2]From else @Vector(2, From);
+                const dst = if (to_vector) @Vector(2, To) else [2]To;
+                const program = std.fmt.comptimePrint(
+                    \\export fn main() u8 {{
+                    \\    var a: {s} = .{{ 0, 1 }};
+                    \\    _ = &a;
+                    \\    const b: {s} = a;
+                    \\    return @intFromBool(b[1] == 1);
+                    \\}}
+                , .{ @typeName(src), @typeName(dst) });
+                var s = Session.init(testing.allocator);
+                defer s.deinit();
+                if (fits) try s.begin(program, "main") else try testing.expectError(error.TypeMismatch, s.begin(program, "main"));
+            }
+        }
+    }
+}
+
+test "array vector conversions check length and distinguish bool from u1" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const start = "export fn main() u8 { var a = [2]bool{true, false}; _ = &a; const v: ";
+    const end = " = a; return @intFromBool(v[0]); }";
+    try testing.expectError(error.TypeMismatch, s.begin(start ++ "@Vector(3, bool)" ++ end, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(start ++ "@Vector(2, u1)" ++ end, "main"));
+    const vector = "export fn main() u8 { const v = @Vector(2, u1){1, 0}; const a: ";
+    try testing.expectError(error.TypeMismatch, s.begin(vector ++ "[2]bool = v; return @intFromBool(a[0]); }", "main"));
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(vector ++ "[3]u1 = v; return a[0]; }", "main"));
+}
+
+test "packed comparison masks expand to one bool per array element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a = [16]u8{ 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1 };
+        \\    const v: @Vector(16, u8) = a;
+        \\    a[15] = 0;
+        \\    const mask = v == @as(@Vector(16, u8), @splat(1));
+        \\    const b: [16]bool = mask;
+        \\    if (!b[0] or b[1] or !b[7] or b[8] or !b[9] or !b[15]) return 1;
+        \\    return 42;
+        \\}
+    , "main", 42);
+}
+
+test "array vector conversions coerce each constant and append only the destination sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const v: @Vector(2, u8) = [2:99]i16{ 255, 42 };
+        \\    const b: [2:7]i16 = v;
+        \\    if (b[2] != 7 or b[0] != 255) return 1;
+        \\    return @intCast(b[1]);
+        \\}
+    , "main", 42);
+}
+
+test "array vector conversions widen floats without sharing mutable storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a = [3]f16{ -1.5, 0.25, 42.5 };
+        \\    var v: @Vector(3, f32) = a;
+        \\    a[0] = 0;
+        \\    const b: [3]f64 = v;
+        \\    v[2] = 0;
+        \\    if (b[0] != -1.5 or b[1] != 0.25 or b[2] != 42.5) return 1;
+        \\    return 42;
+        \\}
+    , "main", 42);
+}
+
+test "array vector conversions widen logical lanes before storing independent snapshots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: u8) u8 {
+        \\    var a = [3]u8{ x, 0, 128 };
+        \\    var v: @Vector(3, i16) = a;
+        \\    a[0] = 0;
+        \\    v[1] = -32768;
+        \\    const b: [3]i32 = v;
+        \\    v[2] = -1;
+        \\    if (b[0] != 255 or b[1] != -32768 or b[2] != 128) return 1;
+        \\    v = a;
+        \\    if (v[0] != 0 or v[2] != 128) return 2;
+        \\    var c: [3]i32 = undefined;
+        \\    c = v;
+        \\    return @intCast(c[2] - 86);
+        \\}
+        \\export fn main() u8 { return probe(255); }
+    , "main", 42);
+}
+
+test "bool array vector conversions preserve the ninth lane and copy both ways" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a = [9]bool{ false, true, true, false, false, false, true, false, true };
+        \\    var v: @Vector(9, bool) = a;
+        \\    a[8] = false;
+        \\    const b = @as([9]bool, v);
+        \\    v[1] = false;
+        \\    if (b[0] or !b[1] or b[7] or !b[8] or v[1]) return 1;
+        \\    var w: @Vector(3, bool) = undefined;
+        \\    w = .{ true, false, true };
+        \\    const c: [3]bool = w;
+        \\    if (!c[0] or c[1] or !c[2]) return 2;
+        \\    return 42;
+        \\}
+    , "main", 42);
+}
+
+test "array vector conversions respect non-byte lane widths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a = [3]u24{ 0x010203, 0x040506, 0xff0000 };
+        \\    const v: @Vector(3, u24) = a;
+        \\    a[2] = 0;
+        \\    const b: [3]i32 = v;
+        \\    if (b[0] != 0x010203 or b[1] != 0x040506 or b[2] != 0xff0000) return 1;
+        \\    const small: @Vector(3, i4) = [3]u3{ 7, 0, 5 };
+        \\    if (small[0] != 7 or small[2] != 5) return 2;
+        \\    return 42;
+        \\}
+    , "main", 42);
+}
+
 test "a private vector argument snapshots both halves before a later call writes the source" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
