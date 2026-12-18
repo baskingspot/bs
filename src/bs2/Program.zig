@@ -794,8 +794,9 @@ pub fn scalarBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
             // AstGen pushes the declaration's coercion into each switch arm.
             // resolveScalar applies it once, after evaluating the selected arm.
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-            const dest = cast.dest_type.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(dest) != .declaration or result_ref != i.toRef()) return error.UnsupportedExpression;
+            const dest = cast.dest_type.toIndex() orelse continue;
+            if (p.tag(dest) != .declaration) continue;
+            if (result_ref != i.toRef()) return error.UnsupportedExpression;
             result_ref = cast.operand;
         },
         .switch_block, .dbg_stmt => {},

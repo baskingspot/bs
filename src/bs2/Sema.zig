@@ -1133,7 +1133,10 @@ fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, walk: *Sca
     };
     const init_value = try p.scalarInit(bound.decl);
     const value = try s.scalarExpr(bound.file, init_value.operand, walk, depth, bound.decl.src_node);
-    const ty = init_value.ty;
+    return s.coerceScalar(value, init_value.ty);
+}
+
+fn coerceScalar(s: *Sema, value: ScalarValue, ty: ?Program.Scalar) !ScalarValue {
     if (value == .type_value) return if (ty == null) value else error.TypeMismatch;
     if (value == .boolean) {
         if (ty != null and ty.? != .boolean) {
@@ -1158,6 +1161,13 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     if (ref == .bool_true or ref == .bool_false) return .{ .boolean = ref == .bool_true };
     if (Program.Scalar.fromRef(ref)) |_| return .{ .type_value = ref } else |_| {}
     if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .as_node => {
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            const dest = try s.scalarExpr(file, cast.dest_type, walk, depth + 1, baseline);
+            if (dest != .type_value) return error.TypeMismatch;
+            const value = try s.scalarExpr(file, cast.operand, walk, depth + 1, baseline);
+            return s.coerceScalar(value, try Program.Scalar.fromRef(dest.type_value));
+        },
         .bool_not => {
             const value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
             if (value == .integer) s.reason = .{ .expected_bool = if (value.integer.ty) |t| diagnosticInt(t) else null };

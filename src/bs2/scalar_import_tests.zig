@@ -66,6 +66,41 @@ test "target switches require a builtin binding, valid labels and a valid select
     try testing.expectError(error.OutOfRange, s.begin(binding ++ "const n: u8 = switch (builtin.os.tag) { .linux => 256, " ++ end, "main"));
 }
 
+test "imported @as constants replay type and value and recover from invalid casts" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const steps = [_]struct { expr: []const u8, result: anyerror!u8, reused: usize = 0 }{
+        .{ .expr = "@as(c_int, 42)", .result = 42 },
+        .{ .expr = "@as(c_int, 17)", .result = 17 },
+        .{ .expr = "@as(c_int, true)", .result = error.TypeMismatch },
+        .{ .expr = "@as(bool, 17)", .result = error.TypeMismatch },
+        .{ .expr = "@as(c_int, 2147483648)", .result = error.OutOfRange },
+        .{ .expr = "@as(c_int, 17)", .result = 17, .reused = 1 },
+        .{ .expr = "@as(u8, 17)", .result = 17 },
+        .{ .expr = "@as(u8, 255) +% 2", .result = 1 },
+    };
+    for (steps) |step| {
+        var buf: [96]u8 = undefined;
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = "export fn main() u8 { return @import(\"api.zig\").ANSWER; }" },
+            .{ .path = "api.zig", .bytes = try std.mem.printSentinel(&buf, "pub const ANSWER = {s};", .{step.expr}, 0) },
+        };
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        const expected = step.result catch |err| {
+            try testing.expectError(err, s.beginFiles(&files, "main"));
+            try testing.expectError(err, fresh.beginFiles(&files, "main"));
+            try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+            continue;
+        };
+        const image = try s.compileFiles(&files, "main");
+        defer gpa.free(image);
+        try testing.expectEqual(step.reused, s.committed.?.reused);
+        try fresh.beginFiles(&files, "main");
+        try tests.checkScalarRevision(&fresh, image, expected, null);
+    }
+}
+
 const Edit = struct {
     enabled: bool = true,
     right: bool = false,
