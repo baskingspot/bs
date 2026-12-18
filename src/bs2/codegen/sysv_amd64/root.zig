@@ -7,16 +7,27 @@ const testing = std.testing;
 pub const gp_count = 6;
 const xmm_count = 8;
 
-/// One naturally aligned 32-bit integer fills the record. Its INTEGER
-/// eightbyte uses the same low bits as the scalar, including in EAX.
-pub const record_bits = 32;
+pub fn integerSlot(bits: u16) bool {
+    return switch (bits) {
+        8, 16, 32, 64 => true,
+        else => false,
+    };
+}
 
+/// A single INTEGER eightbyte carries the record in its low bits. Only
+/// accept natural integer widths that fill the record without padding.
 pub fn integerRecord(size: u32, alignment: u32, offset: u32, bits: u16) bool {
-    return size == 4 and alignment == 4 and offset == 0 and bits == record_bits;
+    return integerSlot(bits) and size == bits / 8 and alignment == size and offset == 0;
 }
 
 test "only the supported padding-free integer record uses a scalar slot" {
-    try testing.expect(integerRecord(4, 4, 0, 32));
+    for ([_]u16{ 8, 16, 32, 64 }) |bits| {
+        const size = bits / 8;
+        try testing.expect(integerRecord(size, size, 0, bits));
+        try testing.expect(!integerRecord(size, size, 0, bits - 1));
+    }
+    try testing.expect(!integerRecord(3, 3, 0, 24));
+    try testing.expect(!integerRecord(16, 16, 0, 128));
     try testing.expect(!integerRecord(4, 4, 0, 24));
     try testing.expect(!integerRecord(8, 4, 0, 32));
     try testing.expect(!integerRecord(4, 1, 0, 32));

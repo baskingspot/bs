@@ -1170,7 +1170,11 @@ test "extern declarations enforce the supported C signature before linking" {
         try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f" ++ sig ++ ";" ++ caller, "main"));
     }
     try testing.expectError(error.ArgumentCount, s.begin("extern fn f(u32) u8;" ++ caller, "main"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("const Pair = extern struct { a: i8, b: i16 }; extern fn f(Pair) i8;" ++ caller, "main"));
+    inline for (.{ "struct { x: u8 }", "extern struct { a: i8, b: i16 }", "extern struct { x: f32 }", "extern struct { x: u24 }", "extern struct { x: u128 }" }) |record| {
+        const prefix = "const R = " ++ record ++ "; extern fn f";
+        try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "(R) u8;" ++ caller, "main"));
+        try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "() R;" ++ caller, "main"));
+    }
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern const f: u8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern \"c\" fn f() u8;" ++ caller, "main"));
 }
@@ -1206,16 +1210,19 @@ test "changing only the convention invalidates record argument and return transf
     try checkSource(&s, bar ++ start ++ make ++ "fn read(b: Bar) callconv(.c) u8 { return @intCast(b.handle); }", "start", 42);
 }
 
-test "C integer records cross the last GP register, first stack slot and EAX by value" {
+test "C integer records cross the last GP register, first stack slot and RAX by value" {
     if (!native) return error.SkipZigTest;
+    inline for (.{ i8, u8, i16, u16, i32, u32, i64, u64 }) |T| try checkIntegerRecord(T);
+}
+
+fn checkIntegerRecord(comptime T: type) !void {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     _ = try s.request("root.zig", null);
-    try testing.expectEqual(null, try s.supply(
-        \\const Bar = extern struct { handle: i32 };
+    try testing.expectEqual(null, try s.supply("const Bar = extern struct { handle: " ++ @typeName(T) ++ " };\n" ++
         \\extern fn probe(i32, i32, i32, i32, i32, Bar, Bar, i32) Bar;
-        \\export fn wrap(x: Bar, y: Bar) Bar {
-        \\    const z = probe(11, 22, 33, 44, 55, y, x, 88);
+        \\export fn wrap(a: i32, b: i32, c: i32, d: i32, e: i32, x: Bar, y: Bar) Bar {
+        \\    const z = probe(a, b, c, d, e, y, x, 88);
         \\    return Bar{ .handle = z.handle + 1 };
         \\}
     ));
@@ -1223,28 +1230,30 @@ test "C integer records cross the last GP register, first stack slot and EAX by 
     defer arena.deinit();
     const job = (try s.next(arena.allocator())).?;
     // A native callee could silently ignore a trailing hidden argument.
-    try testing.expectEqual(ir.Width.dword, job.input.result);
+    try testing.expectEqual(@bitSizeOf(T), @backingInt(job.input.result));
     var params: usize = 0;
     for (job.input.values) |v| switch (v.kind) {
         .parameter => params += 1,
         .call => |call| try testing.expectEqual(8, call.len),
         else => {},
     };
-    try testing.expectEqual(2, params);
-    const Bar = extern struct { handle: i32 };
+    try testing.expectEqual(7, params);
+    const Bar = extern struct { handle: T };
+    const x_bytes = "\xa8\x96\xb4\xc2\xe1\x85\xf7\xd3"[0..@sizeOf(T)];
+    const y_bytes = "\x90\xb2\xd4\xf6\x87\xa5\xc3\xe1"[0..@sizeOf(T)];
     const Probe = struct {
         fn probe(a: i32, b: i32, c: i32, d: i32, e: i32, y: Bar, x: Bar, tail: i32) callconv(.c) Bar {
             if (a != 11 or b != 22 or c != 33 or d != 44 or e != 55 or tail != 88) return .{ .handle = 0 };
-            if (!std.mem.eql(u8, std.mem.asBytes(&x), "\x78\x56\x34\x12")) return .{ .handle = 0 };
-            if (!std.mem.eql(u8, std.mem.asBytes(&y), "\x10\x32\x54\xf6")) return .{ .handle = 0 };
-            return .{ .handle = @bitCast(@as(u32, 0x89abcdef)) };
+            if (!std.mem.eql(u8, std.mem.asBytes(&x), x_bytes)) return .{ .handle = 0 };
+            if (!std.mem.eql(u8, std.mem.asBytes(&y), y_bytes)) return .{ .handle = 0 };
+            return .{ .handle = std.mem.readInt(T, "\xef\xcd\xab\x89\xf1\xd2\xb3\x94"[0..@sizeOf(T)], .little) };
         }
     };
     const page = try x86.testWrapper((try job.run()).code, @intFromPtr(&Probe.probe));
     defer std.posix.munmap(page);
-    const run: *const fn (Bar, Bar) callconv(.c) Bar = @ptrCast(page.ptr);
-    const result = run(.{ .handle = 0x12345678 }, .{ .handle = @bitCast(@as(u32, 0xf6543210)) });
-    try testing.expectEqualSlices(u8, "\xf0\xcd\xab\x89", std.mem.asBytes(&result));
+    const run: *const fn (i32, i32, i32, i32, i32, Bar, Bar) callconv(.c) Bar = @ptrCast(page.ptr);
+    const result = run(11, 22, 33, 44, 55, .{ .handle = std.mem.readInt(T, x_bytes, .little) }, .{ .handle = std.mem.readInt(T, y_bytes, .little) });
+    try testing.expectEqualSlices(u8, "\xf0\xcd\xab\x89\xf1\xd2\xb3\x94"[0..@sizeOf(T)], std.mem.asBytes(&result));
 }
 
 test "extern bool results decode as a boolean byte" {

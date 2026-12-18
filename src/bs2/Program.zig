@@ -4525,9 +4525,10 @@ pub const Signature = struct {
     count: u8,
     variadic: bool,
     c_abi: bool,
-    // Supported C signatures have one slot per argument.
+    // Supported C signatures have one slot per argument. For by-value
+    // records, scalars holds the carrier and aggregate_info the source type.
     record_slots: std.bit_set.Static(max_parameters),
-    record_result: bool,
+    record_result: ?ir.Width,
     result: Result,
     instance: []const Argument,
     // Explicit align(1) and the x86 default are distinct pointer types
@@ -4540,20 +4541,15 @@ pub const Signature = struct {
 
     fn checkCSlot(ty: Scalar) !void {
         if (ty == .boolean or ty == .float) return;
-        if (ty != .integer) return error.UnsupportedSignature;
-        switch (ty.integer.bits()) {
-            8, 16, 32, 64 => {},
-            else => return error.UnsupportedSignature,
-        }
+        if (ty != .integer or !sysv.integerSlot(ty.integer.bits())) return error.UnsupportedSignature;
     }
 
-    pub const record_width: ir.Width = @fromBackingInt(sysv.record_bits);
-
-    fn checkCRecord(record: *const Record) !void {
+    fn cRecordScalar(record: *const Record) !Scalar {
         if (record.kind != .@"extern" or record.fields.len != 1) return error.UnsupportedSignature;
         const field = record.fields[0];
         if (field.ty != .scalar or field.ty.scalar != .integer or
             !sysv.integerRecord(record.layout.size, record.layout.alignment, field.offset, field.ty.scalar.integer.bits())) return error.UnsupportedSignature;
+        return field.ty.scalar;
     }
 
     fn checkCScalars(sig: *const Signature) !void {
@@ -4564,7 +4560,7 @@ pub const Signature = struct {
                 (sig.passing[i] == .read_only or sig.passing[i] == .writable)) continue;
             try checkCSlot(try sig.callbackScalarParameter(i));
         }
-        if (sig.record_result) return;
+        if (sig.record_result != null) return;
         switch (sig.result) {
             .plain_void => {},
             .scalar => |ty| try checkCSlot(ty),
@@ -4607,7 +4603,7 @@ pub const Signature = struct {
             .variadic = false,
             .c_abi = false,
             .record_slots = .empty,
-            .record_result = false,
+            .record_result = null,
             .result = result_type,
             .instance = instance,
         };
@@ -6506,8 +6502,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
     if (c_abi) sig.useCConvention();
     if (c_abi and result_type == .record) {
         errdefer site.* = .result;
-        try Signature.checkCRecord(result_type.record);
-        sig.record_result = true;
+        sig.record_result = (try Signature.cRecordScalar(result_type.record)).storage();
     }
     var layout: CallLayout = .empty;
     for (params, 0..) |param, index| {
@@ -6703,7 +6698,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         };
         if (c_abi and elem == .record and passing == .value) {
             if (sig.optional_records.isSet(index) or layout.count != index) return error.UnsupportedSignature;
-            try Signature.checkCRecord(elem.record);
+            sig.scalars[index] = try Signature.cRecordScalar(elem.record);
             sig.record_slots.set(index);
         } else if (decl.linkage == .@"export" and elem == .record and !passing.isC()) return error.UnsupportedSignature;
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);

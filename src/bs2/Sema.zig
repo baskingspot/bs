@@ -1450,7 +1450,7 @@ value_block: ?Inst.Index = null,
 inline_loop: ?*InlineLoop = null,
 inline_transfer: ?InlineLoop.Transfer = null,
 return_ptr: ?ir.Ref,
-record_result: bool,
+record_result: ?ir.Width,
 return_enum: ?*const Enum = null,
 return_packed: ?*const PackedParam = null,
 argument_enum: ?struct { call: Inst.Ref, ty: *const Enum },
@@ -1608,7 +1608,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .widened_result = false,
         .field_names_result = false,
         .return_ptr = null,
-        .record_result = false,
+        .record_result = null,
         .argument_enum = null,
         .deferred = .empty,
         .exit_defers = &.{},
@@ -4059,7 +4059,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         const ty = info.signature.parameter(index);
         try s.observeElement(ty.elem);
         if (info.signature.record_slots.isSet(index)) {
-            pending_slots[index] = try s.parameter(slot, Program.Signature.record_width);
+            pending_slots[index] = try s.parameter(slot, info.signature.scalars[index].storage());
             continue;
         }
         if (span.len == 0) {
@@ -4101,7 +4101,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     if (result.recordPayload()) |ty| _ = try s.observeRecord(ty);
     if (result.slicePayload()) |slice| try s.observeElement(slice.elem);
     s.record_result = info.signature.record_result;
-    if (!s.record_result and result.indirectLayout() != null) {
+    if (s.record_result == null and result.indirectLayout() != null) {
         s.return_ptr = try s.parameter(try layout.hiddenReturn(), .qword);
     }
     // IR numbers parameters by value index. Emit constants only after
@@ -4118,7 +4118,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             try s.bindKnown(local, words);
         }
     }
-    if (s.record_result or (result == .record and result.record.fields.len == 0)) s.return_ptr = try s.stackSpace(result.record.layout);
+    if (s.record_result != null or (result == .record and result.record.fields.len == 0)) s.return_ptr = try s.stackSpace(result.record.layout);
     for (info.params, 0..) |param, index| {
         if (info.signature.record_slots.isSet(index)) {
             const record = info.signature.parameter(index).elem.record;
@@ -27679,7 +27679,7 @@ fn finishExit(s: *Sema, result: ir.Ref) anyerror!void {
         s.inline_result = result;
         return;
     }
-    const value = if (s.record_result) try s.loadRecordBits(result) else result;
+    const value = if (s.record_result) |width| try s.loadRecordBits(result, width) else result;
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .ret = value } });
 }
@@ -27711,7 +27711,7 @@ pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped, name: []const u8)
 
 fn lowerBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Index, result: Program.Result) !ir.Function {
     try s.emitBody(statements, all, result);
-    return s.finish(if (s.record_result) Program.Signature.record_width else result.storage());
+    return s.finish(s.record_result orelse result.storage());
 }
 
 fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Index, result: Program.Result) !void {
@@ -32863,21 +32863,21 @@ const CallContext = struct {
     dest: ?Program.ErrorSet = null,
 };
 
-fn loadRecordBits(s: *Sema, ptr: ir.Ref) !ir.Ref {
-    return s.add(.{ .width = Program.Signature.record_width, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } });
+fn loadRecordBits(s: *Sema, ptr: ir.Ref, width: ir.Width) !ir.Ref {
+    return s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } });
 }
 
 fn storeRecordBits(s: *Sema, ptr: ir.Ref, bits: ir.Ref) !void {
-    _ = try s.add(.{ .width = Program.Signature.record_width, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = bits } } });
+    _ = try s.add(.{ .width = s.values.items[bits].width, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = bits } } });
 }
 
 fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *CallArguments) !ir.Ref {
     // Expansion uses record addresses. Only an actual call transfers the
     // bits, leaving the trailing result destination in the caller.
     const words = frame.words();
-    const inputs = words[0 .. words.len - @intFromBool(sig.record_result)];
+    const inputs = words[0 .. words.len - @intFromBool(sig.record_result != null)];
     var slots = sig.record_slots.iterator(.{});
-    while (slots.next()) |slot| inputs[slot] = try s.loadRecordBits(inputs[slot]);
+    while (slots.next()) |slot| inputs[slot] = try s.loadRecordBits(inputs[slot], sig.scalars[slot].storage());
     // Both direct and indirect calls can write through an alias of a
     // by-value iterable. Only direct calls leave a binding to inspect.
     if (s.snapshot_loop) for (0..sig.count) |arg| {
@@ -32889,7 +32889,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     };
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs);
-    const raw = try s.add(.{ .width = if (sig.record_result) Program.Signature.record_width else sig.result.storage(), .kind = .{ .call = .{
+    const raw = try s.add(.{ .width = sig.record_result orelse sig.result.storage(), .kind = .{ .call = .{
         .target = target,
         .extended_result = frame.extended_result,
         .variadic = sig.variadic,
@@ -32898,7 +32898,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
         .signed = frame.signed,
         .floats = .{ .args = sig.floats.args, .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 },
     } } });
-    if (!sig.record_result) return raw;
+    if (sig.record_result == null) return raw;
     const dest = words[inputs.len];
     try s.storeRecordBits(dest, raw);
     return dest;
