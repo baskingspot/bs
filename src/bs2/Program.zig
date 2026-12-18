@@ -3527,7 +3527,12 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
             const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
             if (!ty.data.type.is_generic) {
                 const ref = p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)) catch continue;
-                if (ref != .type_type and !p.cpuType(ref)) continue;
+                if (ref != .type_type and !p.cpuType(ref)) {
+                    const block = ref.toIndex() orelse continue;
+                    if (p.tag(block) != .block_inline) continue;
+                    const proto = (p.result(p.blockBody(block)) catch continue).toIndex() orelse continue;
+                    if (p.tag(proto) != .func and p.tag(proto) != .func_fancy) continue;
+                }
             }
         }
         var signature = try generic.decodeAt(p.zir, func, buf, site);

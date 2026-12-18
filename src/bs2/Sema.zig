@@ -793,6 +793,7 @@ const Local = union(enum) {
     undef_integer: struct { ty: Int, address: ir.Ref },
     undef_error: error_flow.Set,
     undef_union: Program.Result,
+    extern_function: FunctionPointer,
     function_pointer: FunctionPointer,
     optional_callback: FunctionPointer,
     function_slot: FunctionPointer,
@@ -2800,9 +2801,21 @@ fn checkNamespace(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !
     }
 }
 
+// Extern prototypes have no body and keep the linker's unqualified name.
+fn bindExtern(file: *const Files.File, decl: Program.Decl) !Files.Decl {
+    try file.program.checkDecl(decl);
+    const name = file.program.zir.nullTerminatedString(decl.name);
+    if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
+    return .init(file, decl, name);
+}
+
 fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, index: Inst.Index) !Files.Decl {
     const p = &file.program;
-    const method = namespace.method(&p.zir, index) orelse return error.ExpectedFunction;
+    const method = namespace.method(&p.zir, index) orelse {
+        const decl = p.zir.getDeclaration(index);
+        if (decl.linkage != .@"extern") return error.ExpectedFunction;
+        return bindExtern(file, decl);
+    };
     try p.checkDecl(method.decl);
     return .{
         .file = file,
@@ -2982,6 +2995,8 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         const ns = s.namespaces.items[ordinal];
         const index = try names.findMember(&p.zir, .checked, ns.decls, target.start.decl) orelse return error.UnknownFunction;
         if (namespace.method(&p.zir, index) == null) {
+            const member = p.zir.getDeclaration(index);
+            if (member.linkage == .@"extern") return bindExtern(s.file, member);
             const decl = try s.localMember(ordinal, target.start.decl);
             const rhs = (try p.result(decl.value_body orelse return error.ExpectedFunction)).toIndex() orelse return error.ExpectedFunction;
             if (p.tag(rhs) != .decl_val) return error.ExpectedFunction;
@@ -3145,6 +3160,7 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     try s.checkConstantError(s.file, decl);
     var ref = try p.result(body);
+    if (decl.type_body == null) if (builtinExtern(p, ref)) |idx| return s.externAddress(idx, depth);
     var lane: ?Program.TypeValue = null;
     var instructions = body[0 .. body.len - 1];
     if (ref.toIndex()) |idx| if (p.tag(idx) == .vector_type) {
@@ -14815,6 +14831,17 @@ fn externString(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?[]const u8 {
     }
 }
 
+fn builtinExtern(p: *const Program, ref: Inst.Ref) ?Inst.Index {
+    const i = ref.toIndex() orelse return null;
+    return if (p.tag(i) == .extended and p.data(i).extended.opcode == .builtin_extern) i else null;
+}
+
+fn externPointer(s: *Sema, symbol: []const u8, sig: *const Program.Signature) !FunctionPointer {
+    var binding = s.inlineData(.{ .extern_address = symbol });
+    binding.dependency.function_address = true;
+    return .{ .signature = sig, .ptr = try s.dataAddress(binding) };
+}
+
 fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
     if (s.evaluation.depth != 0) return error.ComptimeExtern;
     const p = &s.file.program;
@@ -14865,9 +14892,7 @@ fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
     if (symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidSymbol;
     // The linker reserves colon-qualified names for file-local definitions.
     if (std.mem.findScalar(u8, symbol, ':') != null) return error.UnsupportedLinkage;
-    var binding = s.inlineData(.{ .extern_address = symbol });
-    binding.dependency.function_address = true;
-    return .{ .function_pointer = .{ .signature = sig, .ptr = try s.dataAddress(binding) } };
+    return .{ .function_pointer = try s.externPointer(symbol, sig) };
 }
 
 fn runtimeCallback(s: *Sema, value: Callback) !FunctionPointer {
@@ -14883,8 +14908,7 @@ fn localCallee(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     if (try s.findLocal(ref)) |value| return value;
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
-    const extern_symbol = p.tag(i) == .extended and p.data(i).extended.opcode == .builtin_extern;
-    if (extern_symbol or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
+    if (builtinExtern(p, ref) != null or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
         const value = try s.infer(ref, depth + 1, null);
         return value;
     }
@@ -29725,6 +29749,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .ref = .void_type } };
         }
+        if (args.len == 1 and local == .extern_function) return .{ .function_type = try s.callbackPrototype(local.extern_function.signature) };
         if (index == 0 and local == .function_pointer) {
             for (args[1..]) |other| {
                 const v = try s.queryOperand(other);
@@ -31318,7 +31343,10 @@ fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototyp
 }
 
 fn callbackSignature(s: *Sema, key: *const Program.Argument.Callback) !Program.Signature {
-    const decl = try s.callback(key);
+    return s.declSignature(try s.callback(key));
+}
+
+fn declSignature(s: *Sema, decl: Files.Decl) !Program.Signature {
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing };
     var site: Program.generic.Site = .declaration;
     const actual = decl.file.program.resolveFunction(decl.decl, &.{}, null, &named, decl.context(s.symbols), &site) catch |err| return s.signatureFailure(decl, site, err);
@@ -31336,6 +31364,32 @@ fn fileCallback(s: *Sema, decl: Files.Decl) !*const Program.Argument.Callback {
         key.local = local;
     }
     return key;
+}
+
+// An anonymous container has no local binding ordinal. An extern needs
+// only its prototype and symbol, just like a dereferenced @extern.
+fn externArgument(s: *Sema, arg: Inst.Ref, depth: u32) !?FunctionPointer {
+    const p = &s.file.program;
+    const idx = arg.toIndex() orelse return null;
+    if (try s.findLocal(arg)) |local| return if (local == .extern_function) local.extern_function else null;
+    if (p.tag(idx) == .deref) {
+        const source = builtinExtern(p, p.data(idx).un_node.operand) orelse return null;
+        return (try s.externAddress(source, depth)).function_pointer;
+    }
+    const field = namespace.projection(&p.zir, arg) orelse return null;
+    const owner = p.zir.getStructDecl(field.owner);
+    const scope: names.Scope = for (s.namespaces.items) |ns| {
+        if (ns.owner == field.owner) break .checked;
+    } else .local;
+    const member = try names.findMember(&p.zir, scope, owner.decls, field.name) orelse return null;
+    const decl = p.zir.getDeclaration(member);
+    if (decl.linkage != .@"extern") return null;
+    if (s.evaluation.depth != 0) return error.ComptimeExtern;
+    const bound = try bindExtern(s.file, decl);
+    const sig = try s.arena.create(Program.Signature);
+    sig.* = try s.declSignature(bound);
+    const fp = try s.externPointer(bound.symbol, sig);
+    return fp;
 }
 
 fn functionArgument(s: *Sema, arg: Inst.Ref, depth: u32) !*const Program.Argument.Callback {
@@ -32784,7 +32838,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     if (direct_callee) |ref| {
         if (try s.localCallee(ref, depth)) |value| {
             switch (value) {
-                .function_pointer => |fp| {
+                .extern_function, .function_pointer => |fp| {
                     if (forced) return error.UnsupportedExpression;
                     return s.indirectCall(fp, i, &args, depth, call_context);
                 },
@@ -32838,6 +32892,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| {
             // A file receiver's initializer may have diagnosed its own call.
             if (s.diagnostic != null) return failure;
+            // A local @extern constant is a pointer value, not a method.
+            if (failure == error.ExpectedFunction and scope == .local and !forced and receiver == null) {
+                const member = try s.localMember(scope.local, target.start.decl);
+                if (member.kind == .@"const" and member.type_body == null) if (builtinExtern(p, try p.result(member.value_body.?))) |rhs| {
+                    const value = try s.externAddress(rhs, depth);
+                    return s.indirectCall(value.function_pointer, i, &args, depth, call_context);
+                };
+            }
             var call_buf: [1]Ast.Node.Index = undefined;
             const expr = if (builtin_call) p.tree.builtinCallParams(&builtin_buf, node).?[1] else p.tree.fullCall(&call_buf, node).?.ast.fn_expr;
             return s.pathFailure(failure, s.file, expr, origin);
@@ -33044,8 +33106,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (!try expected.acceptsCallback(&try s.callbackSignature(key))) return error.TypeMismatch;
                 break :blk .{ .function = key };
             } else if (param.ty == .prototype) blk: {
-                const key = try s.functionArgument(arg, depth + 1);
                 const proto = param.ty.prototype;
+                if (try s.externArgument(arg, depth + 1)) |f| {
+                    try sig.checkCallback(callee, proto, f.signature);
+                    const local = try s.arena.create(Local);
+                    local.* = .{ .extern_function = f };
+                    named.inline_locals[index] = local;
+                    break :blk .inline_local;
+                }
+                const key = try s.functionArgument(arg, depth + 1);
                 if (param.optional or key.view != null or !param.is_comptime or Program.generic.hasGenericParameters(callee.zir, proto.func)) {
                     const expected = try s.declaredPrototype(decl, proto, instance[0..index]);
                     break :blk .{ .function = try s.coerceFunction(key, expected, i) };
@@ -34928,6 +34997,7 @@ fn coerceFunction(s: *Sema, key: *const Program.Argument.Callback, expected: *co
 fn functionType(s: *Sema, value: Callback) anyerror!*const FunctionType {
     const key = try s.callbackKey(value);
     const decl = try s.callback(key);
+    if (decl.decl.linkage == .@"extern") return s.callbackPrototype(&try s.declSignature(decl));
     const p = &decl.file.program;
     if (decl.enclosing == null and decl.file == s.file) {
         const index = p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)) orelse return error.UnknownFunction;

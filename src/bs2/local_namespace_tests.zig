@@ -5,6 +5,45 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a local extern prototype and a named function pointer call the same export" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        extern fn adjust(u8) u8;
+        \\        const indirect = @extern(*const fn (u8) callconv(.c) u8, .{ .name = "adjust" });
+        \\        fn sibling() u8 { return @This().adjust(9); }
+        \\    };
+        \\    const saved = S.indirect;
+        \\    return S.adjust(5) + S.indirect(7) + S.sibling() + saved(11);
+        \\}
+    ;
+    try tests.checkSource(&s, body ++ "export fn adjust(x: u8) u8 { return x + 7; }", "start", 60);
+    try tests.checkSource(&s, body ++ "export fn adjust(x: u8) u8 { return x * 3; }", "start", 96);
+    try testing.expectError(error.MissingSymbol, s.compile(body, "start"));
+}
+
+test "bare C function parameters accept local extern declarations and dereferenced symbols" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const apply =
+        \\fn apply(f: fn (u8) callconv(.c) u8, x: u8) u8 {
+        \\    if (@TypeOf(f) != fn (u8) callconv(.c) u8) @compileError("expected bare function");
+        \\    return f(x);
+        \\}
+        \\export fn add(x: u8) u8 { return x + 5; }
+        \\export fn start() u8 {
+    ;
+    try tests.checkSource(&s, apply ++
+        \\    const a = apply(struct { extern fn add(u8) u8; }.add, 7);
+        \\    const b = apply(@extern(*const fn (u8) callconv(.c) u8, .{ .name = "add" }).*, 21);
+        \\    return a + b;
+        \\}
+    , "start", 38);
+    try testing.expectError(error.TypeMismatch, s.begin(apply ++ "return apply(struct { extern fn add(u16) u8; }.add, 7); }", "start"));
+}
+
 test "lazy defaults keep literal fields known across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
