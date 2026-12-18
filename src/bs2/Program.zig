@@ -494,6 +494,9 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
         else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
             if (f.default_body != null) return null;
             break :blk slice;
+        } else if (f.type_body.len == 1 and f.ty == .void_type) blk: {
+            if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .void_value) return null;
+            break :blk .void_value;
         } else if (f.type_body.len == 1)
             .{ .scalar = Scalar.fromRef(f.ty) catch return null }
         else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.dependentArray(f))

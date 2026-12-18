@@ -2932,9 +2932,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (aligned) |a| try s.alignArray(&value, a.alignment);
                     if (mutable and (initial == .int_vector or initial == .byte_vector)) value = .{ .vector_storage = try s.vectorArray(initial) };
                     if (mutable and value == .packed_value) {
-                        if (p.addresses.contains(ref)) return unsupported;
-                        const v = value.packed_value;
-                        try s.variables.put(s.arena, ref, .{ .ty = .{ .integer = v.ty.carrier }, .packed_type = v.ty, .ref = v.ref });
+                        try s.bindMutableAggregate(ref, value);
                         store = null;
                         continue;
                     }
@@ -3425,9 +3423,6 @@ const LayoutQuery = struct {
         const ref = try p.typeOperand(operand);
         if (q.selfRecord(ref)) |record| return .{ .layout = record.layout, .bits = null };
         if (q.scalar == null) if (ref.toIndex()) |i| {
-            if (q.sema.caller.decl.kind == .@"comptime" and p.tag(i) == .extended and p.data(i).extended.opcode == .this) {
-                if (q.sema.caller.enclosing) |e| if (e.factory == null) return q.shape(e.owner.toRef(), depth + 1, shapes);
-            }
             if (q.sema.caller.decl.kind == .@"comptime") if (q.sema.caller.context(q.sema.symbols)) |c| {
                 if (try c.factory.isSelf(p, ref)) return q.recordLayout(try q.sema.factoryLayout(&q.sema.caller.enclosing.?));
                 if (p.tag(i) == .decl_val) {
@@ -3526,7 +3521,8 @@ const LayoutQuery = struct {
             return elem.record.fields[index].offset;
         }
         var shapes: Shapes = .empty;
-        const info = try q.shape(p.data(i).un_node.operand, depth, &shapes);
+        const operand = p.data(i).un_node.operand;
+        const info = try q.shape(if (q.scalar == null) try q.sema.localTypeOperand(operand) else operand, depth, &shapes);
         return switch (p.tag(i)) {
             .size_of => info.layout.size,
             .align_of => info.layout.alignment,
@@ -7864,6 +7860,10 @@ fn bindInferredAggregate(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref) !bool {
 fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
     var value = initial;
     switch (value) {
+        .packed_value => |v| {
+            if (s.file.program.addresses.contains(ref)) return error.UnsupportedBody;
+            return s.variables.put(s.arena, ref, .{ .ty = .{ .integer = v.ty.carrier }, .packed_type = v.ty, .ref = v.ref });
+        },
         .record => value.record.writer = ref,
         .union_value => {},
         .int_vector, .byte_vector => value = .{ .vector_storage = try s.vectorArray(initial) },
@@ -7923,10 +7923,29 @@ fn recordFromPath(s: *Sema, target: names.Path) !?*const Program.Record {
     return record;
 }
 
+// Resolve body-local types from this revision's ZIR, not the enclosing
+// function's locals, which may have been replayed. Factories bind their own
+// captures and need the specialization as well as the declaration.
+fn localTypeOperand(s: *Sema, ty: Inst.Ref) !Inst.Ref {
+    const p = &s.file.program;
+    const ref = try p.typeOperand(ty);
+    const i = ref.toIndex() orelse return ref;
+    if (p.tag(i) != .extended) return ref;
+    const ext = p.data(i).extended;
+    const scope = s.caller.enclosing orelse return if (ext.opcode == .this) Inst.Index.main_struct_inst.toRef() else ref;
+    if (scope.factory != null) return ref;
+    if (ext.opcode == .this) return scope.owner.toRef();
+    if (ext.opcode != .closure_get) return ref;
+    const capture = namespace.captures(&p.zir, scope.owner)[ext.small].unwrap();
+    if (capture != .instruction) return ref;
+    const owner = namespace.structIndex(&p.zir, capture.instruction.toRef()) orelse return ref;
+    return owner.toRef();
+}
+
 fn recordElement(s: *Sema, ty: Inst.Ref) !Program.Element {
     const p = &s.file.program;
     if (try s.localRecord(ty)) |record| return .{ .record = record };
-    const ref = try p.typeOperand(ty);
+    const ref = try s.localTypeOperand(ty);
     return p.element(ref) catch |err| {
         if (err != error.ExpectedName and err != error.UnsupportedSignature) return err;
         return .{ .record = try s.tryImportRecord(ref) orelse return err };
@@ -8349,8 +8368,8 @@ fn structLiteral(s: *Sema, literal: aggregate.StructInit, declared: ?Inst.Ref, s
     const elem = s.recordElement(literal.ty) catch |err| switch (err) {
         error.ExpectedName, error.UnsupportedSignature => {
             var walk: ScalarWalk = .{};
-            const def = try s.packedDefinition(s.file, literal.ty, &walk);
-            if (declared) |dest| if (!std.meta.eql(def, try s.packedDefinition(s.file, dest, &walk))) return error.TypeMismatch;
+            const def = try s.packedDefinition(s.file, try s.localTypeOperand(literal.ty), &walk);
+            if (declared) |dest| if (!std.meta.eql(def, try s.packedDefinition(s.file, try s.localTypeOperand(dest), &walk))) return error.TypeMismatch;
             return s.packedLocal(def, literal.fields, &walk, depth);
         },
         else => return err,
@@ -8360,12 +8379,14 @@ fn structLiteral(s: *Sema, literal: aggregate.StructInit, declared: ?Inst.Ref, s
 }
 
 const PackedField = union(enum) {
+    void_value,
     boolean,
     integer: Int,
     tag: *const Enum,
 
     fn carrier(f: PackedField) Int {
         return switch (f) {
+            .void_value => Program.zero_bit,
             .boolean => Int.init(.unsigned, 1) catch unreachable,
             .integer => |ty| ty,
             .tag => |e| e.tag,
@@ -8375,6 +8396,7 @@ const PackedField = union(enum) {
 
 fn packedField(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk) !PackedField {
     const p = &file.program;
+    if (ref == .void_type) return .void_value;
     if (ref == .bool_type) return .boolean;
     if (walk.factory(file)) |f| {
         const value = try s.scalarExpr(file, ref, walk, 0, p.zir.getStructDecl(f.owner).fields_baseline_src_node);
@@ -8420,6 +8442,7 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
 }
 
 fn packedNumber(s: *Sema, ty: PackedField, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) !i128 {
+    if (ty == .void_value) return if (ref == .void_value) 0 else error.TypeMismatch;
     if (ty == .tag) return enumLiteral(&file.program, ty.tag, ref);
     const value = try s.scalarExpr(file, ref, walk, depth + 1, baseline);
     if (ty == .boolean and value == .boolean) return @intFromBool(value.boolean);
@@ -8452,6 +8475,10 @@ fn packedLocal(s: *Sema, def: TypeDefinition, fields: []const aggregate.InitFiel
         const ty = slot.ty.carrier();
         const ref = field.operand;
         const input = switch (slot.ty) {
+            .void_value => {
+                if (try s.infer(ref, depth + 1, null) != .void_value) return error.TypeMismatch;
+                continue;
+            },
             .boolean => blk: {
                 const local = try s.infer(ref, depth + 1, .boolean);
                 if (local != .boolean) return error.TypeMismatch;
@@ -8486,11 +8513,10 @@ fn packedLocal(s: *Sema, def: TypeDefinition, fields: []const aggregate.InitFiel
 
 fn localPackedType(s: *Sema, ty: Inst.Ref) !?PackedType {
     const p = &s.file.program;
-    const idx = namespace.structIndex(&p.zir, try p.typeOperand(ty)) orelse return null;
+    const idx = namespace.structIndex(&p.zir, try s.localTypeOperand(ty)) orelse return null;
     if (p.zir.getStructDecl(idx).layout != .@"packed") return null;
     var walk: ScalarWalk = .{};
-    const def = try s.packedDefinition(s.file, ty, &walk);
-    const result = try s.packedType(def, &walk);
+    const result = try s.packedType(.{ .file = s.file, .ref = idx.toRef() }, &walk);
     return result;
 }
 
@@ -8512,7 +8538,7 @@ fn packedRecordOperand(s: *Sema, ty: PackedType, rhs: Inst.Ref) anyerror!ir.Ref 
             if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return error.TypeMismatch;
             target = p.data(alloc).un_node.operand;
         };
-        if (try p.typeOperand(target) != ty.def.ref) return error.TypeMismatch;
+        if (ty.def.file != s.file or try s.localTypeOperand(target) != ty.def.ref) return error.TypeMismatch;
         return (try s.integerBitCast(cast.rhs, ty.carrier, 1)).value.ref;
     }
     const value = try s.infer(rhs, 0, null);
@@ -8520,18 +8546,32 @@ fn packedRecordOperand(s: *Sema, ty: PackedType, rhs: Inst.Ref) anyerror!ir.Ref 
     return value.packed_value.ref;
 }
 
+fn packedFieldType(s: *Sema, file: *const Files.File, decls: []const Inst.Index, body: []const Inst.Index, walk: *ScalarWalk) !PackedField {
+    const p = &file.program;
+    var ref = try p.scalarBody(body);
+    if (ref.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+        if (try names.findMember(&p.zir, .local, decls, try p.declName(ref))) |member| {
+            const alias = try p.nestedAlias(.local, decls, p.zir.getDeclaration(member), s.files.abi);
+            ref = try p.scalarBody(alias.value_body.?);
+        }
+    };
+    return s.packedField(file, ref, walk);
+}
+
 fn packedMember(s: *Sema, ty: PackedType, ref: ir.Ref, name: []const u8) !Local {
     const p = &ty.def.file.program;
-    var fields = p.zir.getStructDecl(ty.def.extended().?).iterateFields();
+    const decl = p.zir.getStructDecl(ty.def.extended().?);
+    var fields = decl.iterateFields();
     var walk: ScalarWalk = .{};
     var offset: u16 = 0;
     while (fields.next()) |field| {
-        const member = try s.packedField(ty.def.file, try p.scalarBody(field.type_body), &walk);
+        const member = try s.packedFieldType(ty.def.file, decl.decls, field.type_body, &walk);
         const lane = member.carrier();
         if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.name), name)) {
             offset += lane.bits();
             continue;
         }
+        if (member == .void_value) return .void_value;
         var shifted = ref;
         if (offset != 0 and lane.bits() != 0) {
             const count = try s.add(try s.constant(offset, byte));
@@ -8540,6 +8580,7 @@ fn packedMember(s: *Sema, ty: PackedType, ref: ir.Ref, name: []const u8) !Local 
         const raw = try s.intCast(.typed(ty.carrier, shifted), try Int.init(.unsigned, lane.bits()), false);
         const bits = if (lane.signedness() == .signed) try s.restorePadding(lane, raw, .low) else raw;
         return switch (member) {
+            .void_value => unreachable,
             .boolean => .{ .boolean = bits },
             .integer => .{ .integer = .typed(lane, bits) },
             .tag => |e| .{ .enum_value = .{ .ty = e, .ref = bits } },
@@ -8602,14 +8643,7 @@ fn packedRecord(s: *Sema, def: TypeDefinition, literal: ?PackedInit, walk: *Scal
     var value: PackedValue = .empty;
     var fields = decl.iterateFields();
     while (fields.next()) |field| {
-        var ref = try p.scalarBody(field.type_body);
-        if (ref.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
-            if (try names.findMember(&p.zir, .local, decl.decls, try p.declName(ref))) |member| {
-                const alias = try p.nestedAlias(.local, decl.decls, p.zir.getDeclaration(member), s.files.abi);
-                ref = try p.scalarBody(alias.value_body.?);
-            }
-        };
-        const ty = try s.packedField(def.file, ref, walk);
+        const ty = try s.packedFieldType(def.file, decl.decls, field.type_body, walk);
         const input = literal orelse {
             // Layout queries don't evaluate defaults.
             try value.append(ty.carrier(), 0);
@@ -9029,8 +9063,8 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             }
             continue;
         }
-        // Array defaults are undefined. Leave their storage untouched.
-        if (field.ty == .array) {
+        // Undefined arrays and void defaults need no stores.
+        if (field.ty == .array or field.ty == .void_value) {
             if (!overridden) initialized += 1;
             continue;
         }

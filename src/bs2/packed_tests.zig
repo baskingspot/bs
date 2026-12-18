@@ -5,6 +5,92 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "captured packed types keep their declaration through bitcasts and replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const Full = packed struct { n: u8 };
+        \\    const Parts = packed struct {
+    ;
+    const body =
+        \\        const Half = u4;
+        \\    };
+        \\    const Reader = struct {
+        \\        fn read(n: u8) u8 {
+        \\            var full = Full{ .n = n };
+        \\            _ = &full;
+        \\            const parts: Parts = @bitCast(full);
+        \\            return parts.hi;
+        \\        }
+        \\    };
+        \\    return Reader.read(0xb3);
+        \\}
+    ;
+    const source = prefix ++ "lo: Half, hi: Half," ++ body;
+    try tests.checkSource(&s, source, "start", 11);
+    try tests.checkSource(&s, "const pad = 42;" ++ source, "start", 11);
+    // Replay start, then resolve the captured types again in read.
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "hi: Half, lo: Half," ++ body, "start", 3);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const A = packed struct { x: u8 };
+        \\    const B = packed struct { x: u8 };
+        \\    const Reader = struct {
+        \\        fn read() u8 {
+        \\            var a = A{ .x = 1 };
+        \\            a = B{ .x = 2 };
+        \\            return a.x;
+        \\        }
+        \\    };
+        \\    return Reader.read();
+        \\}
+    , "start"));
+}
+
+test "void initializers run once in source order without occupying bits or bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\marker: void, n: u8,
+        \\fn mark(p: *u8, n: u8) void { p.* = p.* * 10 + n; }
+        \\export fn start() u8 {
+        \\    const Bits = packed struct(u8) {
+        \\        lo: u3, first: void, hi: u5, last: void,
+        \\        fn make(p: *u8) u8 {
+        \\            const bits = @as(@This(), .{ .last = mark(p, 1), .hi = 6, .first = mark(p, 2), .lo = 5 });
+        \\            return @bitCast(bits);
+        \\        }
+        \\    };
+        \\    var count: u8 = 0;
+        \\    const raw = Bits.make(&count);
+        \\    const v = @This(){ .marker = mark(&count, 3), .n = raw };
+        \\    if (@sizeOf(@This()) != 1) return 0;
+        \\    return count + v.n;
+        \\}
+    , "start", 176);
+}
+
+test "void fields retain their type and require an initializer or default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Item = struct { marker: void = {}, n: u8 };
+        \\export fn start() u8 {
+        \\    const Bits = packed struct { marker: void, n: u8, end: void = {} };
+        \\    const item = Item{ .n = 87 };
+    ;
+    try tests.checkSource(&s, types ++
+        \\    const b = Bits{ .marker = item.marker, .n = item.n };
+        \\    const copy = Item{ .marker = b.end, .n = b.n };
+        \\    return copy.n;
+        \\}
+    , "start", 87);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ "return @bitCast(Bits{ .marker = 0, .n = item.n }); }", "start"));
+    try testing.expectError(error.MissingMember, s.begin(types ++ "return @bitCast(Bits{ .n = item.n }); }", "start"));
+}
+
 test "local packed literals follow their declaration across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
