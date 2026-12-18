@@ -38,13 +38,13 @@ pub fn byteAlignment(n: Int.Literal) !std.mem.Alignment {
 }
 
 pub const Aligned = struct {
-    child: Int,
+    child: Inst.Ref,
     size: Size,
     is_const: bool,
     alignment: Inst.Ref,
 
-    pub fn resolve(ty: Aligned, alignment: std.mem.Alignment) !Info {
-        return Info.init(ty.child, ty.size, .{ .is_const = ty.is_const, .alignment = alignment });
+    pub fn resolve(ty: Aligned, child: Int, alignment: std.mem.Alignment) !Info {
+        return Info.init(child, ty.size, .{ .is_const = ty.is_const, .alignment = alignment });
     }
 };
 
@@ -55,7 +55,7 @@ pub fn aligned(zir: *const Zir, ty: @FieldType(Inst.Data, "ptr_type")) !Aligned 
     if (!ty.flags.has_align or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedExpression;
     const extra = zir.extraData(Inst.PtrType, ty.payload_index);
     return .{
-        .child = try Program.intType(extra.data.elem_type),
+        .child = extra.data.elem_type,
         .size = ty.size,
         .is_const = !ty.flags.is_mutable,
         .alignment = zir.refSlice(extra.end, 1)[0],

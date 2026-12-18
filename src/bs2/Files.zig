@@ -163,6 +163,7 @@ pub const Decl = struct {
             .target_cpu => try name.writer.writeByte('P'),
             .void_value => try name.writer.writeByte('z'),
             .inline_tuple, .inline_struct, .inline_mask => unreachable,
+            .null_enum => try name.writer.writeByte('N'),
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
                 try name.writer.print("{c}{d}:{s}{d}:{s}", .{ @as(u8, if (key.factory_type != null) 'G' else 'F'), key.file.len, key.file, key.name.len, key.name });

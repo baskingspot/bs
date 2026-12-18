@@ -32,6 +32,7 @@ pub const Slice = struct {
     parameter: ?usize,
     elem: Inst.Ref,
     writable: bool,
+    aligned: ?Inst.Index = null,
 
     fn isString(slice: Slice) bool {
         return slice.parameter == null and slice.elem == .u8_type and !slice.writable;
@@ -81,6 +82,7 @@ pub const Prototype = struct {
 pub const Parameter = struct {
     inst: Inst.Index,
     is_comptime: bool,
+    optional: bool,
     ty: Type,
 
     pub fn isTypeArgument(param: Parameter) bool {
@@ -162,11 +164,23 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
     for (params, 0..) |param, i| {
         errdefer site.* = .{ .parameter = i };
         const inst = zir.instructions.get(@backingInt(param));
+        var optional = false;
         const ty: Type = switch (inst.tag) {
             .param_anytype, .param_anytype_comptime => .any_type,
             .param, .param_comptime => blk: {
                 const p = zir.extraData(Inst.Param, inst.data.pl_tok.payload_index);
                 const body = zir.bodySlice(p.end, p.data.type.body_len);
+                if (inst.tag == .param_comptime and body.len >= 3 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
+                    const wrapper = body[body.len - 2];
+                    if (try operand(zir, param, body[body.len - 1]) != wrapper.toRef()) return error.UnsupportedSignature;
+                    const child = zir.instructions.items(.data)[@backingInt(wrapper)].un_node.operand;
+                    const ty = try typeExpr(zir, body[0 .. body.len - 2], child, params[0..i]);
+                    if (ty != .ref) return error.UnsupportedSignature;
+                    const tag = tags[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)];
+                    if (tag != .decl_val and tag != .field_ptr_load) return error.UnsupportedSignature;
+                    optional = true;
+                    break :blk ty;
+                }
                 if (inst.tag == .param_comptime and body.len >= 4) {
                     const expr = body[0 .. body.len - 1];
                     const last = expr[expr.len - 1];
@@ -199,6 +213,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         noalias_bits >>= 1;
         buf[i] = .{
             .inst = param,
+            .optional = optional,
             .is_comptime = inst.tag == .param_comptime or inst.tag == .param_anytype_comptime,
             .ty = ty,
         };
@@ -224,6 +239,13 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .optional_payload = false,
         };
         const bin = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
+        // AstGen hoists the address of a method receiver before the error set.
+        if (payload.len != 0 and tags[@backingInt(payload[0])] == .ref) {
+            const receiver = zir.instructions.items(.data)[@backingInt(payload[0])].un_tok.operand;
+            if (receiver.toIndex()) |i| if (std.mem.findScalar(Inst.Index, params, i) != null) {
+                payload = payload[1..];
+            };
+        }
         payload = try names.setPrefix(&zir, payload, bin.lhs);
         return fallibleResult(zir, payload, bin.rhs, bin.lhs, params, buf[0..params.len]);
     }
@@ -260,6 +282,26 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
 }
 
 fn fallibleResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Ref, params: []const Inst.Index, args: []const Parameter) Error!Signature {
+    if (body.len >= 2 and body[body.len - 1].toRef() == ref) {
+        const last = body[body.len - 1];
+        const inst = zir.instructions.get(@backingInt(last));
+        if (inst.tag == .ptr_type and inst.data.ptr_type.flags.has_align) {
+            const ptr = inst.data.ptr_type;
+            var flags = ptr.flags;
+            flags.has_align = false;
+            flags.is_mutable = false;
+            if (@as(u8, @bitCast(flags)) != 0 or (ptr.size != .slice and ptr.size != .many)) return error.UnsupportedSignature;
+            const extra = zir.extraData(Inst.PtrType, ptr.payload_index);
+            if (zir.refSlice(extra.end, 1)[0] != body[body.len - 2].toRef()) return error.UnsupportedSignature;
+            for (body[0 .. body.len - 2]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+                .ref, .dbg_stmt => {},
+                else => return error.UnsupportedSignature,
+            };
+            const child = try direct(extra.data.elem_type, params);
+            const slice: Slice = .{ .parameter = if (child == .parameter) child.parameter else null, .elem = extra.data.elem_type, .writable = ptr.flags.is_mutable, .aligned = last };
+            return .{ .params = args, .result = .{ .slice = slice }, .wrapper = .fallible, .error_set = set, .optional_payload = false };
+        }
+    }
     const optional = body.len != 0 and zir.instructions.items(.tag)[@backingInt(body[body.len - 1])] == .optional_type;
     const result = if (optional) blk: {
         const last = body[body.len - 1];

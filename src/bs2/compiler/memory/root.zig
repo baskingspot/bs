@@ -86,6 +86,13 @@ pub const Memory = struct {
         return cells;
     }
 
+    pub fn poison(m: *Memory, dst: u64, len: usize) !void {
+        if (len == 0) return;
+        const cells = try m.copyRange(dst, len);
+        if (cells[0].read_only) return error.ReadOnly;
+        for (cells) |*cell| cell.value = null;
+    }
+
     /// Copy storage, including undefined bytes, without moving the allocation's
     /// bounds or permissions. Validate both ranges before the first write.
     pub fn move(m: *Memory, dst: u64, src: u64, len: usize) !void {
@@ -141,6 +148,9 @@ test "adjacent objects, partial writes and reuse" {
     try testing.expectError(error.OutOfBounds, m.store(b - 1, 2, 0));
     try testing.expectError(error.OutOfBounds, m.load(b - 1, 2));
     try testing.expectError(error.ReadOnly, m.store(b, 1, 0));
+    try m.poison(b + 1, 0);
+    try testing.expectError(error.OutOfBounds, m.poison(b - 1, 2));
+    try testing.expectError(error.ReadOnly, m.poison(b, 1));
     try testing.expectEqual(0xfe, try m.load(b - 1, 1));
     try testing.expectEqual('b', try m.load(b, 1));
     m.reset();

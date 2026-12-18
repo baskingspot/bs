@@ -8,6 +8,169 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try inside an aligned many pointer cast returns a borrowed typed slice" {
+    const source =
+        \\const A = enum(u6) {
+        \\    word = 2, _,
+        \\    fn toByteUnits(a: A) usize { return @as(usize, 1) << @backingInt(a); }
+        \\};
+        \\const Error = error{Empty};
+        \\fn bytes(buf: []u32, comptime size: usize, comptime a: A, n: usize) Error![*]align(a.toByteUnits()) u8 {
+        \\    if (n * size > buf.len * 4) return error.Empty;
+        \\    const raw: [*]align(4) u8 = @ptrCast(buf.ptr);
+        \\    return raw;
+        \\}
+        \\inline fn view(buf: []u32, comptime T: type, comptime alignment: A, n: usize) Error![]align(alignment.toByteUnits()) T {
+        \\    const a: A = alignment;
+        \\    const ptr: [*]align(a.toByteUnits()) T = @ptrCast(try bytes(buf, @sizeOf(T), a, n));
+        \\    return ptr[0..n];
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]u32{0x0017000b, 29, 37};
+        \\    const result = view(&data, u16, .word, 2) catch return 1;
+        \\    if (result.len != 2) return 2;
+        \\    if (result[1] != 23) return 3;
+        \\    result[1] = 41;
+        \\    if (data[0] != 0x0029000b) return 4;
+        \\    _ = view(&data, u16, .word, 7) catch return 42;
+        \\    return 5;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "generic method takes its file record by value through a This alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Pool = @import("Pool.zig");
+        \\export fn start() usize {
+        \\    var data = [_]u8{11,23};
+        \\    const pool = Pool{ .data = &data };
+        \\    const a = pool.take(u8, 2);
+        \\    return a[1];
+        \\}
+        },
+        .{ .path = "Pool.zig", .bytes =
+        \\const Pool = @This();
+        \\data: []u8,
+        \\pub fn take(self: Pool, comptime T: type, n: usize) []T { return self.data[0..n]; }
+        },
+    }, "start", 23);
+}
+
+test "comptime enum fallback feeds a dependent pointer cast and a fallible generic call" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\const E = enum(u6) {
+        \\    weak = 0, half = 1, full = 2, _,
+        \\    pub fn bytes(a: E) usize { return @as(usize, 1) << @backingInt(a); }
+        \\    pub inline fn of(comptime T: type) E { return comptime fromBytes(@alignOf(T)); }
+        \\    fn fromBytes(n: usize) E { return @fromBackingInt(@intCast(@ctz(n))); }
+        \\};
+        \\const Error = error{Short};
+        \\fn many(xs: []u32, comptime size: usize, comptime a: E, n: usize, ret: usize) Error![*]align(a.bytes()) u8 {
+        \\    if (size * n > xs.len * 4 or ret != 37) return error.Short;
+        \\    const p: [*]align(4) u8 = @ptrCast(xs.ptr);
+        \\    return p;
+        \\}
+        \\inline fn take(xs: []u32, comptime T: type, comptime opt: ?E, n: usize, ret: usize) Error![]align(if (opt) |a| a.bytes() else @alignOf(T)) T {
+        \\    const a: E = opt orelse comptime .of(T);
+        \\    const p: [*]align(a.bytes()) T = @ptrCast(try many(xs, @sizeOf(T), a, n, ret));
+        \\    return p[0..n];
+        \\}
+        \\export fn start() usize {
+        \\    var words = [_]u32{7, 23};
+        \\    const x = take(&words,
+    ;
+    const suffix =
+        \\    , 37) catch return 99;
+        \\    return 10 * @typeInfo(@TypeOf(x)).pointer.attrs.@"align".? + x.len + x[1];
+        \\}
+    ;
+    const words = [_]u32{ 7, 23 };
+    inline for (.{ u32, u16, u32, u16, u32 }, .{ "null", "null", ".half", ".full", "null" }, .{ 4, 2, 2, 4, 4 }, .{ 2, 4, 2, 4, 3 }) |T, opt, alignment, n| {
+        const source = prefix ++ std.fmt.comptimePrint("{s}, {s}, {d}", .{ @typeName(T), opt, n }) ++ suffix;
+        const elements = std.mem.bytesAsSlice(T, std.mem.asBytes(&words));
+        const expected = if (n > elements.len) 99 else 10 * alignment + n + elements[1];
+        try tests.checkSource(&s, source, "start", expected);
+    }
+}
+
+test "edited enum methods determine fallible slice and many pointer alignments" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\const E = enum(u6) {
+        \\    small = 1, large = 4, _,
+        \\    pub fn bytes(a: E) usize { return @as(usize,
+    ;
+    const suffix =
+        \\    ) << @backingInt(a); }
+        \\};
+        \\const Error = error{Oops};
+        \\inline fn take(self: []u32, comptime T: type, comptime alignment: ?E, n: usize, address: usize) Error![]align(if (alignment) |a| a.bytes() else @alignOf(T)) T {
+        \\    _ = n; _ = address; return self;
+        \\}
+        \\fn many(self: []u32, comptime size: usize, comptime alignment: E, n: usize, address: usize) Error![*]align(alignment.bytes()) u8 {
+        \\    _ = size; _ = n; _ = address;
+        \\    const ptr: [*]align(4) u8 = @ptrCast(self.ptr);
+        \\    return ptr;
+        \\}
+        \\fn forward(self: []u32, comptime T: type, comptime alignment: ?E, n: usize) Error![]align(if (alignment) |a| a.bytes() else @alignOf(T)) T {
+        \\    return take(self, T, alignment, n, 0);
+        \\}
+        \\export fn start() usize {
+        \\    var x = [_]u32{11,22};
+        \\    const a = forward(&x, u32, .small, 2) catch return 9;
+        \\    const b = many(&x, 4, .small, 2, 0) catch return 8;
+        \\    const c = forward(&x, u32, null, 2) catch return 7;
+        \\    return 10 * @typeInfo(@TypeOf(a)).pointer.attrs.@"align".? + @typeInfo(@TypeOf(b)).pointer.attrs.@"align".? + b[0] + a.len + @typeInfo(@TypeOf(c)).pointer.attrs.@"align".?;
+        \\}
+    ;
+    // Natural alignment stays four even as the explicit alignments change.
+    inline for (.{ "1", "2", "1" }, .{ 2, 4, 2 }) |base, explicit| {
+        try tests.checkSource(&s, prefix ++ base ++ suffix, "start", 11 * explicit + 11 + 2 + @alignOf(u32));
+    }
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "3" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "4" ++ suffix, "start"));
+}
+
+test "generic methods distinguish null from an optional enum with tag zero" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const A = enum(u6) {
+        \\    zero = 0, _,
+        \\    pub fn units(a: A) usize { return @as(usize, 1) << @backingInt(a); }
+        \\};
+        \\const Pool = struct {
+        \\    data: []u8,
+        \\    fn get(self: Pool, comptime T: type, comptime opt: ?A, n: usize, address: usize) error{Empty}![]align(if (opt) |a| a.units() else @alignOf(T)) T {
+        \\        _ = n; _ = address;
+        \\        if (opt == null) return error.Empty;
+        \\        return self.data;
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    var data = [_]u8{19};
+        \\    const pool = Pool{ .data = &data };
+        \\    const a = pool.get(u8, .zero, 1, 0) catch return 1;
+        \\    const b = pool.get(u8, null, 1, 0) catch return a[0];
+        \\    return b.len;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 19);
+}
+
 test "inline tuple edits bind fresh locals and reuse distinct type specializations" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

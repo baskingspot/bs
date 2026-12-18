@@ -101,7 +101,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .syscall) {
+                            if (body.kind == .call or body.kind == .syscall or body.kind == .poison) {
                                 f.args_intact = false;
                                 break;
                             }
@@ -121,6 +121,11 @@ const Frame = struct {
                     },
                     .data => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
+                    .poison => |r| {
+                        try f.reserve(r.dst);
+                        try f.reserve(r.bytes);
+                        f.args_intact = false; // REP STOSB advances RDI.
+                    },
                     .comptime_call, .comptime_move, .comptime_snapshot => return error.UnsupportedExecution,
                     inline .snapshot_bytes, .store_widened_bytes => |r| {
                         try f.use(r.src, false);
@@ -851,6 +856,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         .dword => .{ .load_eax_rax = offset },
                         .qword => .{ .load_rax_rax = offset },
                     });
+                },
+                .poison => |r| {
+                    try e.load(r.dst);
+                    try e.put(.{ .mov_arg_rax = 0 });
+                    try e.loadRcx(r.bytes);
+                    try e.put(.{ .mov_al = 0xaa });
+                    try e.put(.rep_stosb);
+                    try e.load(r.dst);
                 },
                 .comptime_call, .comptime_move, .comptime_snapshot => unreachable, // Rejected by Frame.plan.
                 .store_widened_bytes => |r| {

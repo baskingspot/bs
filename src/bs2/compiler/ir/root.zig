@@ -395,6 +395,8 @@ pub const Value = struct {
         store: struct { ptr: Ref, offset: u32, value: Ref },
         /// Enter an expanded call without pushing an interpreter frame.
         comptime_call,
+        /// Mark storage undefined and return dst. Only native Debug code chooses a byte pattern.
+        poison: struct { dst: Ref, bytes: Ref },
         /// Interpreter-only storage transfer. Returns dst without observing the bytes.
         comptime_move: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Fresh byte array on each execution, owned by this evaluation.
@@ -722,6 +724,10 @@ pub const Function = struct {
                     if (access.offset > std.math.maxInt(i32)) return error.OutOfRange;
                     if (tag == .store and try f.widthOf(chain, index, i, access.value) != v.width) return error.WidthMismatch;
                 },
+                .poison => |r| {
+                    if (v.width != .qword or try f.widthOf(chain, index, i, r.dst) != .qword or
+                        try f.widthOf(chain, index, i, r.bytes) != .qword) return error.WidthMismatch;
+                },
                 .comptime_move => |r| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
                         try f.widthOf(chain, index, i, r.dst) != .qword) return error.WidthMismatch;
@@ -963,6 +969,10 @@ pub const Function = struct {
                     .load => |l| blk: {
                         const address = std.math.add(u64, scratch[l.ptr], l.offset) catch return error.OutOfBounds;
                         break :blk try mem.load(address, @backingInt(v.width) / 8);
+                    },
+                    .poison => |r| blk: {
+                        try mem.poison(scratch[r.dst], scratch[r.bytes]);
+                        break :blk scratch[r.dst];
                     },
                     .comptime_move => |r| blk: {
                         try mem.move(scratch[r.dst], scratch[r.src], r.bytes);

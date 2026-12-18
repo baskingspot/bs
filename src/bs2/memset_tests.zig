@@ -4,8 +4,78 @@ const gpa = testing.allocator;
 
 const memory = @import("memory");
 
+const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "undefined memset poisons only the selected Debug bytes and leaves replay storage undefined" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn wipe(byte_ptr: [*]u8, count: usize) u8 {
+        \\    @memset(byte_ptr[0..count], undefined);
+        \\    return byte_ptr[0..count + 1][count];
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const page = if (tests.native) try mapLeaf(job) else undefined;
+    defer if (tests.native) std.posix.munmap(page);
+    for (0..34) |count| {
+        var cells: [35]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const base = try mem.alloc(cells.len, 1);
+        var bytes: [cells.len]u8 = undefined;
+        for (&bytes, 0..) |*byte, i| {
+            byte.* = @intCast(i);
+            try mem.store(base + i, 1, byte.*);
+        }
+        try testing.expectEqual(count + 1, try job.input.executeMemory(&.{ base + 1, count }, &.{}, scratch, 16, &mem, &.{}));
+        if (tests.native) {
+            const run: *const fn ([*]u8, usize) callconv(.c) u8 = @ptrCast(page.ptr);
+            try testing.expectEqual(count + 1, run(bytes[1..].ptr, count));
+        }
+        for (cells, bytes, 0..) |cell, byte, i| {
+            const selected = i > 0 and i <= count;
+            try testing.expectEqual(if (selected) null else @as(?u8, @intCast(i)), cell.value);
+            // Inspect the native ABI buffer, never compare undefined in the source program.
+            if (tests.native) try testing.expectEqual(if (selected) @as(u8, 0xaa) else @as(u8, @intCast(i)), byte);
+        }
+    }
+}
+
+test "undefined memset through nested slices permits reinitialization but not comptime reads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn clear(bytes: []u8) void { @memset(bytes, undefined); }
+        \\fn check() u8 {
+        \\    var a = [_]u8{ 10, 20, 30, 40, 50 };
+        \\    const view: []u8 = a[1..];
+        \\    clear(view[1..3]);
+        \\    clear(view[4..]);
+        \\    view[1] = 3;
+        \\    view[2] = 4;
+        \\    return a[0] + a[1] + a[2] + a[3] + a[4];
+        \\}
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        const image = try s.compile(source ++ "export fn main() u8 { return " ++ mode ++ "check(); }", "main");
+        defer gpa.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = 87 });
+    }
+    try testing.expectError(error.Uninitialized, s.begin(
+        \\comptime {
+        \\    var a = [_]u16{ 1, 2, 3, 4 };
+        \\    @memset(a[1..3], undefined);
+        \\    if (a[2] == 3) unreachable;
+        \\}
+        \\export fn main() u8 { return 0; }
+    , "main"));
+}
 
 test "memset snapshots an aliased fill and updates existing views at runtime and comptime" {
     var s = Session.init(gpa);
@@ -134,6 +204,7 @@ test "memset rejects immutable views, invalid ranges and overflowing fills" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix = "export fn main() u8 { var a: [3]u8 = undefined; ";
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "const bytes: []const u8 = &a; @memset(bytes, undefined); return 0; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.begin("export fn main() u8 { const a = [_]u8{1}; @memset(a[0..], 2); return a[0]; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "const b = a[1..]; @memset(&b, 2); return 0; }", "main"));
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "@memset(a[1..4], 1); return 0; }", "main"));

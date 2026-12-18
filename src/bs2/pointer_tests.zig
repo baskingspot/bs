@@ -8,6 +8,58 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible many pointers preserve high addresses and check the specialized alignment" {
+    const source =
+        \\const E = error{Full};
+        \\fn from(n: usize) E![*]u8 {
+        \\    if (n == 1) return error.Full;
+        \\    return @ptrFromInt(n);
+        \\}
+        \\const A = enum(u8) {
+        \\    small, large,
+        \\    fn bytes(a: A) usize { return if (a == .small) 2 else 16; }
+        \\    fn last(a: A) usize { return 0xffffffffffffffff - (a.bytes() - 1); }
+        \\};
+        \\const Pool = struct {
+        \\    n: usize,
+        \\    fn get(self: Pool, comptime a: A) E![*]align(a.bytes()) u8 {
+        \\        if (self.n == 0) {
+        \\            const n = comptime a.last();
+        \\            return @as([*]align(a.bytes()) u8, @ptrFromInt(n));
+        \\        }
+        \\        const ptr = try from(self.n);
+        \\        return @alignCast(ptr);
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const empty = Pool{ .n = 0 };
+        \\    const z = empty.get(.large) catch return 1;
+        \\    if (@intFromPtr(z) != 18446744073709551600) return 2;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "32", "large", @as(tests.Outcome, 32) },
+        .{ "34", "small", @as(tests.Outcome, 34) },
+        .{ "34", "large", @as(tests.Outcome, error.ReachedUnreachable) },
+        .{ "1", "large", @as(tests.Outcome, 3) },
+    }) |case| try tests.checkSource(&s, source ++ "const pool = Pool{ .n = " ++ case[0] ++ " }; const ptr = pool.get(." ++ case[1] ++ ") catch return 3; return @intCast(@intFromPtr(ptr)); }", "start", case[2]);
+}
+
+test "integer addresses must be nonzero and aligned before use" {
+    const source =
+        \\fn read(n: usize) u8 {
+        \\    const p: [*]align(8) u8 = @ptrFromInt(n);
+        \\    return @intCast(@intFromPtr(p));
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return read(8); }", "start", 8);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return read(9); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return read(0); }", "start", error.ReachedUnreachable);
+}
+
 test "copied handles dispatch through borrowed contexts across layout edits" {
     const body =
         \\const State = struct { n: usize };

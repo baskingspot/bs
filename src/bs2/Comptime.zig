@@ -23,7 +23,7 @@ pub const max_values = 65536;
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
-pub const Result = union(enum) { word: Program.Result, literal: Literal, float_literal: f128, null_value, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, record: *RecordOutput };
+pub const Result = union(enum) { word: Program.Result, enumeration: *const Sema.Enum, literal: Literal, float_literal: f128, null_value, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, record: *RecordOutput };
 pub const Value = struct { result: Result, bits: u64 };
 
 gpa: Allocator,
