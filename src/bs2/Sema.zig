@@ -9429,7 +9429,12 @@ const NamedParams = struct {
         var origin: Files.Origin = .empty;
         const def = try s.files.memberType(s.arena, params.file, scope, target, &reached, &origin);
         const p = &def.file.program;
-        const owner = namespace.containerIndex(&p.zir, def.ref) orelse return error.UnsupportedSignature;
+        // A scalar pointee depends on the alias value, not a container identity.
+        const owner = namespace.containerIndex(&p.zir, def.ref) orelse return switch (try params.signatureType(ref)) {
+            .integer => |int| if (int.bits() <= 64) .{ .scalar = .{ .integer = int } } else error.UnsupportedSignature,
+            .parameter_scalar => |ty| .{ .scalar = ty },
+            else => error.UnsupportedSignature,
+        };
         switch (p.data(owner).extended.opcode) {
             .struct_decl, .opaque_decl => {},
             else => return error.UnsupportedSignature,
@@ -10483,6 +10488,13 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         };
         const ref = try file.program.result(body);
         if (ref.toIndex() == null and body.len == 1) return .{ .file = file, .ref = ref };
+        if (ref.toIndex()) |i| if (file.program.tag(i) == .field_type_ref) {
+            var walk: ScalarWalk = .{ .reached = reached.* };
+            const value = try s.resolveScalar(bound, &walk, 0);
+            reached.* = walk.reached;
+            if (value != .type_value or value.type_value != .ref) return error.UnsupportedSignature;
+            return .{ .file = file, .ref = value.type_value.ref };
+        };
         if (body.len == 2 and body[0].toRef() == ref and file.program.tag(body[0]) == .block) {
             const initializer = if (parent) |ns| blk: {
                 const prefix = try s.symbols.print("{s}:{s}", .{ file.path, ns.name.? });

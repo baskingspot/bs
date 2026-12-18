@@ -7672,7 +7672,7 @@ pub fn membershipType(p: *const Program, body: []const Inst.Index, ref: Inst.Ref
             else => false,
         };
     }
-    if (p.tag(i) != .ptr_type and p.tag(i) != .array_type and p.tag(i) != .array_type_sentinel) return false;
+    if (p.tag(i) != .ptr_type and p.tag(i) != .array_type and p.tag(i) != .array_type_sentinel and p.tag(i) != .field_type_ref) return false;
     _ = try p.scalarResult(body, ref);
     return true;
 }

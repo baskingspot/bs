@@ -970,6 +970,36 @@ test "field type aliases resolve in the declaring container" {
     , "start", 42);
 }
 
+test "field type aliases in signatures follow imported field edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\const Count = @FieldType(api.Header, "count");
+        \\fn bump(n: *Count, step: Count) Count {
+        \\    n.* +%= step;
+        \\    return n.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: Count = 255;
+        \\    return if (bump(&n, 1) == 0) 11 else 22;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "pub const Header = extern struct { count: u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 11);
+    files[1].bytes = "pub const Header = extern struct { other: u32, count: u8 };";
+    try tests.checkFiles(&s, &files, "start", 11);
+    try testing.expectEqual(2, s.committed.?.reused);
+    files[1].bytes = "pub const Header = extern struct { count: u16 };";
+    try tests.checkFiles(&s, &files, "start", 22);
+    try testing.expectEqual(0, s.committed.?.reused);
+    files[1].bytes = "pub const Header = extern struct { other: u16 };";
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+}
+
 test "field queries rebind imported containers and field aliases across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
