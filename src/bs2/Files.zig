@@ -818,7 +818,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
             }
             if (kind == .scalar or kind == .projection or (kind == .call and rest + 1 == fields.len)) {
                 const owner = if (body.len == 2 and ref == body[0].toRef()) blk: {
-                    if (kind != .projection and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
+                    if (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
                     break :blk namespace.ownerIndex(&p.zir, ref);
                 } else null;
                 var container = owner;

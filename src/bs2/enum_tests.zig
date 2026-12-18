@@ -6,6 +6,49 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "enum namespace constants preserve the signed bits of unnamed tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(i32) {
+        \\    _,
+        \\    const neg: E = @bitCast(@as(u32, 0xffffffff));
+        \\    const pair = .{ .val = @as(E, .neg), .int = @as(@typeInfo(E).@"enum".tag_type, -1) };
+        \\};
+        \\export fn start() u8 { return if (@backingInt(E.pair.val) == E.pair.int) 42 else 1; }
+    , "start", 42);
+}
+
+test "large enum parameters expose signed backing values, not field indices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(i200) { other = 7, min = -(1 << 199) };
+        \\fn read(e: E) u8 {
+        \\    const n = @backingInt(e);
+        \\    if (@TypeOf(n) != i200) return 1;
+        \\    return if (n == -(1 << 199)) 42 else 2;
+        \\}
+        \\export fn start() u8 { return read(.min); }
+    , "start", 42);
+}
+
+test "large reflected enum tags check the full integer before selecting a field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = enum(i200) { zero = 0, min = -(1 << 199) };
+        \\fn decode(n: @typeInfo(E).@"enum".tag_type) u8 {
+        \\    const e: E = @fromBackingInt(n);
+        \\    return if (e == .min) 42 else 1;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return decode(-(1 << 199)); }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return decode(1 << 198); }", "start", error.ReachedUnreachable);
+    try testing.expectError(error.InvalidEnumTag, s.begin(source ++ "export fn start() u8 { const e: E = @fromBackingInt(1); return if (e == .min) 42 else 1; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Other = enum(i200){zero = 0, min = -(1 << 199)}; export fn start() u8 { const e: Other = @fromBackingInt(0); return if (e == E.zero) 42 else 1; }", "start"));
+}
+
 test "anonymous enum parameters keep their declaration identity across calls" {
     var s = Session.init(gpa);
     defer s.deinit();
