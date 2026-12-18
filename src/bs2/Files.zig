@@ -2,6 +2,7 @@
 //! shared by the committed revision and its one in-flight successor.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -22,13 +23,13 @@ pub const root = "root.zig";
 /// Discovery queues paths in this same index. Only the observed prefix
 /// has file pointers; binding starts once the queue is drained.
 by_path: std.array_hash_map.String(*File),
-observed: usize = 0,
+observed: usize,
 owners: std.StringHashMapUnmanaged(usize),
 parsed: usize,
 /// Borrowed from the importing file until the next observation or rollback.
-missing: ?[]const u8 = null,
+missing: ?[]const u8,
 
-pub const empty: Files = .{ .by_path = .empty, .owners = .empty, .parsed = 0 };
+pub const empty: Files = .{ .by_path = .empty, .observed = 0, .owners = .empty, .parsed = 0, .missing = null };
 
 pub const Input = union(enum) { bytes: [:0]const u8, syntax: *const Program.Syntax };
 
@@ -293,7 +294,7 @@ pub fn enqueue(files: *Files, arena: Allocator, path: []const u8) !void {
 /// Body edits usually preserve discovery order. A changed import can
 /// move a shared file, so the position is only a hint.
 fn lookup(files: *const Files, path: []const u8, index: usize) ?*File {
-    std.debug.assert(files.observed == files.by_path.count());
+    assert(files.observed == files.by_path.count());
     if (index < files.observed and std.mem.eql(u8, files.by_path.keys()[index], path)) return files.by_path.values()[index];
     return files.by_path.get(path);
 }
