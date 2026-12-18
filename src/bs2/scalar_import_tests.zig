@@ -6,6 +6,26 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a quoted method and a nested method have distinct symbols" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct {
+        \\    inner: Inner,
+        \\    fn @"Inner:read"(b: Box) u8 { return b.inner.x + 1; }
+        \\    const Inner = struct {
+        \\        x: u8,
+        \\        fn init() Inner { return .{ .x = 3 }; }
+        \\        fn read(i: Inner) u8 { return i.x + 2; }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const b = Box{ .inner = .init() };
+        \\    return b.@"Inner:read"() * 10 + b.inner.read();
+        \\}
+    , "start", 45);
+}
+
 test "nested constructors and mutable methods follow the selected record across edits" {
     const lib =
         \\pub fn open(n: u8) !Box { return .create(n); }

@@ -1146,7 +1146,11 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, index:
     return .{
         .file = file,
         .decl = method.decl,
-        .symbol = try s.symbols.print("{s}:{s}", .{ e.prefix, method.name }),
+        // A quoted method name can spell a whole nested path.
+        .symbol = if (std.mem.findScalar(u8, method.name, ':') != null)
+            try s.symbols.print(":method:{d}:{s}:{s}", .{ e.prefix.len, e.prefix, method.name })
+        else
+            try s.symbols.print("{s}:{s}", .{ e.prefix, method.name }),
         .enclosing = e,
         .instance = &.{},
     };
