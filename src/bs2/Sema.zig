@@ -2966,10 +2966,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (tag != .@"defer" and tag != .@"errdefer") break;
             errdefer s.statementFailure(stmt);
             if (s.folded_return != null) return unsupported;
-            if (depth != 0 and !scopedAction(p.tree, stmt)) return unsupported;
             if (tag == .@"errdefer" and !result.fallible()) return unsupported;
             const action = p.tree.nodeData(stmt).node;
-            if (!iteration.assignment(p.tree, action) and !error_flow.callSyntax(p.tree, action)) return unsupported;
+            if (depth != 0 and !scopedAction(p.tree, stmt, s.loop_continue == null and s.switch_loop == null)) return unsupported;
+            if (!iteration.assignment(p.tree, action) and !error_flow.callSyntax(p.tree, action)) {
+                var buf: [2]Ast.Node.Index = undefined;
+                const inner = p.tree.blockStatements(&buf, action) orelse return unsupported;
+                if (inner.len != 0) return unsupported;
+            }
             try s.deferred.append(s.arena, stmt);
         }
         if (count < statements.len and p.tree.nodeTag(statements[count]) == .assign_destructure) {
@@ -3038,6 +3042,16 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 try s.endCompileError(inst);
                 return true;
             },
+            .validate_array_init_ty => {
+                if (count >= statements.len) continue;
+                const rhs = ungroup(p.tree, discardRhs(p.tree, statements[count]) orelse continue);
+                if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != rhs) continue;
+                if (store != null or discarded != 0) return unsupported;
+                errdefer s.statementFailure(statements[count]);
+                index += try s.discardArray(body[index..], depth);
+                count += 1;
+                continue;
+            },
             .block => {
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
                 if (p.tree.nodeTag(node) == .@"orelse" and fallbackTag(p.tree, node) == .@"return" and count < statements.len and discardRhs(p.tree, statements[count]) == node) {
@@ -3065,6 +3079,19 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 }
                 var buf: [2]Ast.Node.Index = undefined;
                 const nested = p.tree.blockStatements(&buf, node) orelse continue;
+                // The aggregate evaluates its fields in order. Running a block
+                // here would move its writes ahead of earlier field reads.
+                if (count < statements.len and p.tree.nodeTag(statements[count]) == .simple_var_decl) {
+                    const initializer = ungroup(p.tree, p.tree.simpleVarDecl(statements[count]).ast.init_node.unwrap().?);
+                    var fields_buf: [2]Ast.Node.Index = undefined;
+                    const fields = if (p.tree.fullArrayInit(&fields_buf, initializer)) |a|
+                        a.ast.elements
+                    else if (p.tree.fullStructInit(&fields_buf, initializer)) |r|
+                        r.ast.fields
+                    else
+                        &.{};
+                    if (std.mem.findScalar(Ast.Node.Index, fields, node) != null) continue;
+                }
                 if (count < statements.len and p.tree.nodeTag(statements[count]) == .simple_var_decl and
                     ungroup(p.tree, p.tree.simpleVarDecl(statements[count]).ast.init_node.unwrap().?) == node and
                     p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon }))
@@ -5479,6 +5506,35 @@ fn tryImport(s: *Sema, ref: Inst.Ref, other: ?Inst.Ref) !?bool {
     };
     s.next_order += 1;
     return result;
+}
+
+// AstGen omits the array value in discard context. Each element still
+// has a coercion to its indexed result type, including Debug checks.
+fn discardArray(s: *Sema, body: []const Inst.Index, depth: u32) !usize {
+    const p = &s.file.program;
+    const array = p.zir.extraData(Inst.ArrayInit, p.data(body[0]).pl_node.payload_index).data;
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const spec = try query.arraySpec(try p.typeOperand(array.ty));
+    if (spec.len != array.init_count) return error.ArrayLengthMismatch;
+    if (spec.elem != .scalar) return error.UnsupportedBody;
+    var buf: [2]Ast.Node.Index = undefined;
+    const node = p.data(body[0]).pl_node.src_node.toAbsolute(s.baseline);
+    const elements = p.tree.fullArrayInit(&buf, node).?.ast.elements;
+    var next: usize = 0;
+    for (body[1..], 1..) |inst, pos| {
+        if (p.tag(inst) != .as_node) continue;
+        const cast = p.zir.extraData(Inst.As, p.data(inst).pl_node.payload_index).data;
+        const dest = cast.dest_type.toIndex() orelse continue;
+        if (p.tag(dest) != .array_init_elem_type or p.data(dest).bin.lhs != array.ty) continue;
+        const element = ungroup(p.tree, elements[next]);
+        if (@backingInt(p.data(dest).bin.rhs) != next or p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != element) return error.UnsupportedBody;
+        s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(element))).?;
+        errdefer s.conversionFailure(s.file, element);
+        _ = try s.aggregateScalar(spec.elem.scalar, cast.operand, depth);
+        next += 1;
+        if (next == array.init_count) return pos;
+    }
+    return error.UnsupportedBody;
 }
 
 fn discardValue(s: *Sema, operand: Inst.Ref) !void {
@@ -12322,8 +12378,29 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
     return borrows_local;
 }
 
+fn aggregateScalar(s: *Sema, ty: Program.Scalar, operand: Inst.Ref, depth: u32) !ir.Ref {
+    const p = &s.file.program;
+    // A straight-line field block can update SSA locals. Keep the break
+    // operand in the field's result location rather than inferring it alone.
+    const value = blk: {
+        const i = operand.toIndex() orelse break :blk operand;
+        if (p.tag(i) != .block or s.locals.contains(operand)) break :blk operand;
+        var buf: [2]Ast.Node.Index = undefined;
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        const stmts = p.tree.blockStatements(&buf, node) orelse break :blk operand;
+        if (stmts.len < 2 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break") break :blk operand;
+        const prefix = stmts[0 .. stmts.len - 1];
+        for (prefix) |stmt| if (!iteration.assignment(p.tree, stmt)) break :blk operand;
+        const body = p.blockBody(i);
+        if (try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedBody;
+        if (try s.statementsBeforeReturn(prefix, body, s.body_result orelse return error.UnsupportedBody, depth + 1, null)) return error.UnsupportedBody;
+        break :blk try p.result(body);
+    };
+    return s.scalarValue(ty, value, depth + 1);
+}
+
 fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: Inst.Ref, depth: u32) !void {
-    const value = try s.scalarValue(ty, operand, depth + 1);
+    const value = try s.aggregateScalar(ty, operand, depth);
     if (ty.zeroBit()) return;
     _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
 }
@@ -15258,7 +15335,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             // An assignment immediately before return cannot change the
             // next iteration's inputs. Other exits need a visible effect.
             const registration = statements[count];
-            if (!scopedAction(p.tree, registration)) {
+            if (!scopedAction(p.tree, registration, false)) {
                 if (!ends_return or count + 2 != statements.len) return error.UnsupportedBody;
                 if (!iteration.assignment(p.tree, p.tree.nodeData(registration).node)) return error.UnsupportedBody;
             }
@@ -15720,18 +15797,21 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
     return back;
 }
 
-// emitActions restores the caller's SSA bindings. Calls and field stores
+// Loop exits restore the caller's SSA bindings. Calls and field stores
 // leave effects in memory that survive that restoration.
-fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
+fn scopedAction(tree: Ast, stmt: Ast.Node.Index, publish_locals: bool) bool {
     const action = tree.nodeData(stmt).node;
     if (error_flow.callSyntax(tree, action)) return true;
     if (tree.nodeTag(stmt) != .@"defer") return false;
     if (discardRhs(tree, action)) |rhs| return error_flow.callSyntax(tree, rhs);
-    return iteration.assignment(tree, action) and tree.nodeTag(tree.nodeData(action).node_and_node[0]) == .field_access;
+    if (!iteration.assignment(tree, action)) return false;
+    const lhs = tree.nodeTag(tree.nodeData(action).node_and_node[0]);
+    return lhs == .field_access or (publish_locals and lhs == .identifier);
 }
 
 fn leaveScope(s: *Sema, base: usize) !void {
-    try s.emitActions(base, s.exit_defers, false);
+    // Unlike a return, a block exit has a successor that reads the writes.
+    try s.runActions(base, s.exit_defers, false);
     s.exit_defers = &.{};
 }
 
@@ -15754,11 +15834,19 @@ fn emitActions(s: *Sema, base: usize, actions: []const Inst.Index, failure: bool
     const variables = s.variables;
     s.variables = try variables.clone(s.arena);
     defer s.variables = variables;
+    try s.runActions(base, actions, failure);
+}
+
+fn runActions(s: *Sema, base: usize, actions: []const Inst.Index, failure: bool) anyerror!void {
+    if (s.deferred.items.len == base and actions.len == 0) return;
     const locals = s.locals;
     s.locals = try locals.clone(s.arena);
     defer s.restoreLocals(locals);
     const p = &s.file.program;
     const location = s.location;
+    const outer = s.exit_defers;
+    s.exit_defers = &.{};
+    defer s.exit_defers = outer;
     var pending: cleanups.Actions = .{ .pending = s.deferred.items[base..], .emitted = actions, .failure = failure };
     while (try pending.next(p.tree, p.zir)) |action| {
         if (try s.statementsBeforeReturn(&.{action.node}, action.body, .plain_void, 1, null)) return error.UnsupportedBody;
@@ -16202,6 +16290,9 @@ fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
             const target = s.value_block.?;
             if (try p.breakTarget(last) != target) return error.UnsupportedBody;
             try s.bindConst(target.toRef(), try s.infer(p.data(last).@"break".operand, depth + 1, null));
+            // valueBlock starts with no pending actions. Save the break
+            // value before unwinding every scope up to that target.
+            try s.leaveScope(0);
         } else if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
             if (p.tag(last) != .@"unreachable") return error.UnsupportedTest;
             try s.endTrap();
@@ -18341,7 +18432,7 @@ fn castType(s: *Sema, target: Program.TypeValue, arg_type: ?Int) !Int {
             const ty = try s.enumTarget(s.file.program.data(dest).un_node.operand) orelse return error.UnsupportedEnum;
             return ty.runtimeTag();
         },
-        .call, .field_call, .typeof_log2_int_type, .ret_type, .splat_op_result_ty, .array_init_elem_type, .slice_sentinel_ty => return arg_type orelse error.UnsupportedExpression,
+        .call, .field_call, .typeof_log2_int_type, .ret_type, .splat_op_result_ty, .array_init_elem_type, .struct_init_field_type, .slice_sentinel_ty => return arg_type orelse error.UnsupportedExpression,
         .elem_type, .typeof, .extended => {
             const ty = try s.resultLocationType(dest, arg_type);
             return if (ty == .integer) ty.integer else error.TypeMismatch;

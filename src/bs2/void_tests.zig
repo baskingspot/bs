@@ -104,6 +104,49 @@ test "grouped calls and tuple discards run once in statement order" {
     , "start", 123);
 }
 
+test "discarded array elements keep their result types and effects" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn digit(p: *u8, n: u8) u16 { p.* = p.* * 10 + n; return n; }
+        \\export fn start() u8 {
+        \\    var x: u8 = 0;
+        \\    _ = [2]u8{ @intCast(digit(&x, 1)), @intCast(digit(&x, 2)) };
+        \\    return x;
+        \\}
+    , "start", 12);
+    const trap = try s.compile("fn check(x: u16) void { _ = [1]u8{@intCast(x)}; } export fn start() u8 { check(256); return 0; }", "start");
+    defer gpa.free(trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+    try testing.expectError(error.ArrayLengthMismatch, s.begin("export fn start() u8 { _ = [2]u8{1}; return 0; }", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { _ = [1]u8{true}; return 0; }", "start"));
+}
+
+test "aggregate blocks update later fields in initializer order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\test "effects" {
+        \\    var x: u8 = 1;
+        \\    const a = [2]u8{ x, blk: { x += 2; break :blk x; } };
+        \\    const S = struct { a: u8, b: u8 };
+        \\    const b = S{ .b = blk: { x *= 2; break :blk x; }, .a = blk: { x += 7; break :blk x; } };
+        \\    if (a[0] != 1 or a[1] != 3 or b.b != 6 or b.a != 13 or x != 13) unreachable;
+        \\}
+        \\fn fail(b: bool) !void { errdefer {} if (b) return error.Bad; }
+        \\test "empty cleanup" {
+        \\    try fail(false);
+        \\    fail(true) catch return;
+        \\    unreachable;
+        \\}
+    ));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00\x00");
+}
+
 test "grouping control flow preserves the loop target and the live switch edge" {
     var s = Session.init(gpa);
     defer s.deinit();

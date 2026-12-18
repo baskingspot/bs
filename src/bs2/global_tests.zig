@@ -315,10 +315,29 @@ test "inline ranges leave each iteration before repeating or breaking" {
     , "start", 1);
 }
 
+test "block exits publish deferred assignments in reverse order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\export fn start() u8 {
+        \\    { defer n += 1; }
+        \\    var x: u8 = n;
+        \\    blk: {
+        \\        defer x += 3;
+        \\        defer x *= 5;
+        \\        break :blk;
+        \\    }
+        \\    const before = value: { defer x += 1; break :value x; };
+        \\    if (before != 8) return 0;
+        \\    return x;
+        \\}
+    , "start", 9);
+}
+
 test "unsupported scopes cannot bypass cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; export fn start() u8 { { defer n += 1; } return n; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; export fn start() u8 { defer { n += 1; } return n; }", "start"));
     inline for (.{ "errdefer { n += 1; }", "if (n == 0) { errdefer n += 1; return error.Inner; }" }) |stmt| {
         try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; fn fail() !u8 { " ++ stmt ++
