@@ -388,7 +388,6 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                     discarded -= 1;
                     if (discarded != 0) count -= 1;
                 }
-                if (try s.discardNamespace(ref)) continue;
                 if (tree.nodeTag(rhs) == .@"try") {
                     if (try s.lowerTry(rhs, ref.toIndex() orelse return error.UnsupportedBody, null, .discard)) return true;
                 } else try s.bindLocal(ref);
@@ -433,22 +432,6 @@ fn assignComptimeRecord(s: *Sema, record: *ComptimeRecord, rhs: Inst.Ref) !void 
         values[index] = s.knownInt(try s.expression(field.operand, 0, null)) orelse return error.RuntimeArgument;
     }
     record.values = values;
-}
-
-fn discardNamespace(s: *Sema, ref: Inst.Ref) !bool {
-    const p = &s.file.program;
-    const name = p.declName(ref) catch return false;
-    const decl = p.decls.get(name) orelse return false;
-    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return false;
-    const body = decl.value_body orelse return false;
-    if (body.len != 2 or (p.result(body) catch return false) != body[0].toRef()) return false;
-    const container = body[0];
-    if (p.tag(container) != .extended or p.data(container).extended.opcode != .struct_decl) return false;
-    try p.checkDecl(decl);
-    const target = try s.arena.create(Files.Namespace);
-    target.* = .{ .file = s.files.by_path.getIndex(s.file.path).?, .name = name, .container = container };
-    try s.visit(target[0..1]);
-    return true;
 }
 
 fn blockFailure(s: *Sema, i: Inst.Index) !void {
@@ -817,7 +800,6 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (p.tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(lhs)), "_")) return unsupported;
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(rhs))).?;
             var ref = p.data(inst).un_node.operand;
-            if (try s.discardNamespace(ref)) continue;
             if (isTry(p.tree, rhs)) {
                 if (try s.lowerTry(rhs, ref.toIndex() orelse return unsupported, result, .discard)) return true;
                 continue;

@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Inst = @import("frontend").Zir.Inst;
 const import_path = @import("import_path");
+const namespace = @import("local_namespace");
 const names = @import("names");
 
 const Program = @import("Program.zig");
@@ -18,7 +19,10 @@ const Files = @This();
 pub const Inputs = std.StringHashMapUnmanaged([:0]const u8);
 pub const root = "root.zig";
 
+/// Discovery queues paths in this same index. Only the observed prefix
+/// has file pointers; binding starts once the queue is drained.
 by_path: std.array_hash_map.String(*File),
+observed: usize = 0,
 owners: std.StringHashMapUnmanaged(usize),
 parsed: usize,
 /// Borrowed from the importing file until the next observation or rollback.
@@ -163,7 +167,7 @@ pub const Namespace = struct {
 };
 
 /// A scalar stops at its declaration so Sema checks each alias initializer.
-/// A local alias needs only the files reached by a namespace or function.
+/// A local alias needs only the namespaces reached along its path.
 /// Its calls resolve the same path separately and record the callee.
 pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(switch (kind) {
     .call => Decl,
@@ -221,6 +225,11 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                 // Only follow plain aliases. A final name alone cannot prove
                 // that discarding the initializer preserves its effects.
                 if (decl.linkage != .normal) return error.ExpectedNamespace;
+                if (rest == fields.len and body.len == 2 and ref == body[0].toRef()) {
+                    if (namespace.structIndex(&p.zir, ref)) |i| {
+                        return reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] });
+                    }
+                }
                 for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
                     .import, .decl_val, .decl_ref, .ref, .field_ptr, .field_ptr_load => {},
                     else => return error.ExpectedNamespace,
@@ -277,10 +286,22 @@ fn claim(files: *Files, gpa: Allocator, arena: Allocator, modules: *const import
     return error.ModuleConflict;
 }
 
-pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, input: Input, modules: *const import_path.Modules, previous: *const Files, failure: *?Diagnostic) ![]const []const u8 {
-    try files.by_path.ensureUnusedCapacity(arena, 1);
+pub fn enqueue(files: *Files, arena: Allocator, path: []const u8) !void {
+    _ = try files.by_path.getOrPut(arena, path);
+}
+
+/// Body edits usually preserve discovery order. A changed import can
+/// move a shared file, so the position is only a hint.
+fn lookup(files: *const Files, path: []const u8, index: usize) ?*File {
+    std.debug.assert(files.observed == files.by_path.count());
+    if (index < files.observed and std.mem.eql(u8, files.by_path.keys()[index], path)) return files.by_path.values()[index];
+    return files.by_path.get(path);
+}
+
+pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, modules: *const import_path.Modules, previous: *const Files, failure: *?Diagnostic) !void {
+    const path = files.by_path.keys()[files.observed];
     const file = reuse: {
-        if (previous.by_path.get(path)) |prev| {
+        if (previous.lookup(path, files.observed)) |prev| {
             const bytes = switch (input) {
                 .bytes => |source| source,
                 .syntax => |parsed| parsed.tree.source,
@@ -290,12 +311,14 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8
         files.parsed += 1;
         break :reuse try File.parse(gpa, path, input, modules, failure);
     };
-    files.by_path.putAssumeCapacity(file.path, file);
+    files.by_path.keys()[files.observed] = file.path;
+    files.by_path.values()[files.observed] = file;
+    files.observed += 1;
     files.missing = null;
     // Ownership follows syntactic imports, even unused ones. A new graph can
     // move a module without changing any cached logical import targets.
     if (modules.count() > 1 and import_path.stdRelative(path) == null) {
-        if (files.by_path.count() == 1) try files.claim(gpa, arena, modules, path, failure);
+        if (files.observed == 1) try files.claim(gpa, arena, modules, path, failure);
         for (file.program.imports) |literal| {
             const target = file.named.get(literal) orelse file.imports.get(literal) orelse continue;
             try files.claim(gpa, arena, modules, target, failure);
@@ -303,13 +326,14 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8
     }
     // Only demand pulls files from library namespaces. Loading std.zig
     // must not read every std module or register their tests.
-    if (!import_path.isMain(path)) return &.{};
-    return file.imports.values();
+    if (import_path.isMain(path)) {
+        for (file.imports.values()) |dep| try files.enqueue(arena, dep);
+    }
 }
 
 pub fn releaseExcept(files: *const Files, keep: *const Files) void {
-    for (files.by_path.values()) |file| {
-        if (keep.by_path.get(file.path) != file) {
+    for (files.by_path.values()[0..files.observed], 0..) |file, index| {
+        if (keep.lookup(file.path, index) != file) {
             const arena = file.arena;
             file.program.deinit(arena.child_allocator);
             arena.deinit();

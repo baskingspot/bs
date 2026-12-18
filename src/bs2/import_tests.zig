@@ -323,6 +323,35 @@ test "canonical requests collapse aliases and cycles without admitting package e
     ));
 }
 
+test "reordered siblings survive rollback with a pending request and reuse by path" {
+    const a = "const a = @import(\"a.zig\");\n";
+    const b = "const b = @import(\"b.zig\");\n";
+    const body = "export fn answer() u8 { return a.leaf() + b.leaf(); }";
+    const leaf = "pub fn leaf() u8 { return 7; }";
+    var sources = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = a ++ b ++ body },
+        .{ .path = "a.zig", .bytes = leaf },
+        .{ .path = "b.zig", .bytes = leaf },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    gpa.free(try s.compileFiles(&sources, "answer"));
+    sources[0].bytes = b ++ a ++ body;
+    _ = try s.request("root.zig", "answer");
+    try testing.expectEqualStrings("b.zig", (try s.supply(sources[0].bytes)).?);
+    try testing.expectEqualStrings("a.zig", (try s.supply(leaf)).?);
+    try testing.expectError(error.UnsupportedImport, s.supply("const x = @import(\"../bad.zig\");"));
+
+    const edited = try s.compileFiles(&sources, "answer");
+    defer gpa.free(edited);
+    try testing.expectEqual(1, s.committed.?.files.parsed);
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    const clean = try fresh.compileFiles(&sources, "answer");
+    defer gpa.free(clean);
+    try testing.expectEqualSlices(u8, clean, edited);
+}
+
 test "rebinding an imported call to builtin cannot reuse the old implementation" {
     var s = Session.init(gpa);
     defer s.deinit();

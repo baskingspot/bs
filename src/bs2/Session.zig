@@ -46,7 +46,6 @@ state: union(enum) {
     idle,
     discovering: struct {
         snapshot: Snapshot,
-        paths: std.array_hash_map.String(void),
         selection: ?TestSelection = null,
         modules: import_path.Modules = .empty,
         queue: ?Snapshot.Queue = null,
@@ -451,13 +450,13 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
         .pending = .init(s.gpa),
         .output = if (entry == null) .object else .explicit,
         .entry = entry,
-    }, .paths = .empty } };
+    } } };
     errdefer s.cancel();
     const d = &s.state.discovering;
     const arena = d.snapshot.arena.allocator();
     if (entry) |name| d.snapshot.entry = try arena.dupe(u8, name);
     const first = try arena.dupe(u8, root);
-    try d.paths.put(arena, first, {});
+    try d.snapshot.files.enqueue(arena, first);
     return first;
 }
 
@@ -496,7 +495,7 @@ pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelect
 /// it until the final supply or cancellation. Files own resolved edges.
 pub fn setModules(s: *Session, modules: import_path.Modules) void {
     const d = &s.state.discovering;
-    assert(d.snapshot.files.by_path.count() == 0);
+    assert(d.snapshot.files.observed == 0);
     d.modules = modules;
 }
 
@@ -519,13 +518,11 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     const d = &s.state.discovering;
     const arena = d.snapshot.arena.allocator();
     const files = &d.snapshot.files;
-    const path = d.paths.keys()[files.by_path.count()];
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
-    const imports = try files.observe(s.gpa, arena, path, input, &d.modules, previous, &s.diagnostic);
-    for (imports) |dep| try d.paths.put(arena, dep, {});
-    if (files.by_path.count() < d.paths.count()) return d.paths.keys()[files.by_path.count()];
+    try files.observe(s.gpa, arena, input, &d.modules, previous, &s.diagnostic);
+    if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
     if (d.selection == null and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
-        s.committed.?.tests == null and std.mem.eql(u8, d.paths.keys()[0], previous.by_path.keys()[0]) and
+        s.committed.?.tests == null and std.mem.eql(u8, files.by_path.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(&d.snapshot, &s.committed.?))
     {
         d.snapshot.release(previous);
@@ -536,7 +533,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
     if (try d.snapshot.prepare(s, &d.queue.?, scratch.allocator())) |needed| {
-        try d.paths.put(arena, needed, {});
+        try files.enqueue(arena, needed);
         return needed;
     }
     s.state = .{ .building = d.snapshot };

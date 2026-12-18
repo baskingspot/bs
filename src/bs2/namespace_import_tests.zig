@@ -50,6 +50,24 @@ test "a scalar read reaches the imported file then its container, including on r
     }
 }
 
+test "discarding a public alias discovers the defining struct's tests on replay" {
+    const owners =
+        \\const A = struct { test {} };
+        \\const B = struct { test {} };
+        \\pub const target =
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_][:0]const u8{ owners ++ " A;", owners ++ " B;" }, 0..) |router, i| {
+        const image = try build(&s, router, &.{"none"});
+        defer s.gpa.free(image);
+        const selected = s.committed.?.tests.?;
+        try testing.expectEqual(3, selected.len);
+        try testing.expectEqualStrings(if (i == 0) "router.A.test_0" else "router.B.test_0", selected[1].name);
+        if (i == 1) try testing.expectEqual(2, s.committed.?.reused);
+    }
+}
+
 test "namespace discards follow only selected tests and rebind aliases on replay" {
     const a = "pub const target = @import(\"a.zig\"); test \"keep\" {}";
     const b = "pub const target = @import(\"b.zig\"); test \"keep\" {}";
