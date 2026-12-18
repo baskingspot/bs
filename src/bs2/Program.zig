@@ -324,7 +324,7 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
             if (ref != body[body.len - 2].toRef()) return error.UnsupportedSignature;
             break :blk try p.declName(ref);
         } else "";
-        return .{ .callback = .{ .signature = sig, .default_name = target } };
+        return .{ .callback = .{ .known = .{ .signature = sig, .default_name = target } } };
     }
     if (f.type_body.len >= 2 and f.type_body[f.type_body.len - 2].toRef() == f.ty and f.default_body == null) {
         if (try pointer.decode(&p.zir, f.ty)) |ptr| {
@@ -731,6 +731,11 @@ pub const Record = struct {
         }
     };
 
+    pub const CallbackField = union(enum) {
+        known: struct { signature: *const Signature, default_name: []const u8 },
+        deferred: []const Inst.Index,
+    };
+
     pub const FieldType = union(enum) {
         tagged: *const Tagged,
         record: *const Record,
@@ -738,7 +743,7 @@ pub const Record = struct {
         record_pointer: struct { target: ?names.Path, writable: bool },
         context: bool, // writable *anyopaque
         optional_context: bool, // nullable pointer, copied without unwrapping
-        callback: struct { signature: *const Signature, default_name: []const u8 },
+        callback: CallbackField,
         scalar: Scalar,
         array: FieldArray,
         optional: Int,
@@ -775,8 +780,13 @@ pub const Record = struct {
                     .import => |path| y.start == .import and std.mem.eql(u8, path, y.start.import),
                 };
             }
-            if (a == .callback) return b == .callback and a.callback.signature.eql(b.callback.signature) and
-                std.mem.eql(u8, a.callback.default_name, b.callback.default_name);
+            if (a == .callback) {
+                if (b != .callback) return false;
+                return switch (a.callback) {
+                    .known => |x| b.callback == .known and x.signature.eql(b.callback.known.signature) and std.mem.eql(u8, x.default_name, b.callback.known.default_name),
+                    .deferred => |body| b.callback == .deferred and body.ptr == b.callback.deferred.ptr,
+                };
+            }
             if (a == .tag) return b == .tag and a.tag.ty == b.tag.ty and std.mem.eql(u8, a.tag.name, b.tag.name);
             return std.meta.eql(a, b);
         }
@@ -1363,6 +1373,7 @@ pub const Result = union(enum) {
     never,
     error_void: ?ErrorSet,
     error_scalar: struct { payload: Scalar, errors: ?ErrorSet },
+    error_wide: struct { payload: Int, errors: ?ErrorSet },
     error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
     error_record: struct { payload: *const Record, errors: ?ErrorSet },
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet },
@@ -1414,12 +1425,13 @@ pub const Result = union(enum) {
     }
 
     pub fn hasErrorPayload(r: Result) bool {
-        return r == .error_scalar or r == .error_single or r == .error_slice or r == .error_record or r == .error_tagged;
+        return r == .error_scalar or r == .error_wide or r == .error_single or r == .error_slice or r == .error_record or r == .error_tagged;
     }
 
     pub fn errors(r: Result) ?ErrorSet {
         return switch (r) {
             .error_scalar => |ty| ty.errors,
+            .error_wide => |ty| ty.errors,
             .error_single => |ty| ty.errors,
             .error_slice => |ty| ty.errors,
             .error_record => |ty| ty.errors,
@@ -1433,6 +1445,7 @@ pub const Result = union(enum) {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .wide) return a.wide == b.wide;
+        if (a == .error_wide and a.error_wide.payload != b.error_wide.payload) return false;
         if (a == .array) return std.meta.eql(a.array, b.array);
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
@@ -1463,6 +1476,7 @@ pub const Result = union(enum) {
         if (r.recordPayload()) |record| return record.layout;
         return switch (r) {
             .wide => .{ .size = 8, .alignment = 8 }, // high word
+            .error_wide => .{ .size = 16, .alignment = 8 }, // status occupies the return register
             .error_single => .{ .size = 8, .alignment = 8 },
             .array => |a| a.layout(),
             .slice, .optional_slice => |ty| if (ty.passing.isMany()) null else .{ .size = 8, .alignment = 8 }, // length
@@ -1480,7 +1494,7 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .never, .plain_void, .error_void, .error_single, .error_slice, .error_record, .error_tagged => .byte,
+            .never, .plain_void, .error_void, .error_wide, .error_single, .error_slice, .error_record, .error_tagged => .byte,
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
@@ -2915,20 +2929,25 @@ pub const Signature = struct {
             };
             return;
         }
-        if (spec.wrapper == .plain and spec.result == .parameter) {
-            const arg = sig.instance[spec.result.parameter];
-            if (arg == .type_arg and arg.type_arg == .layout_int and arg.type_arg.layout_int.isWideUnsigned()) {
-                sig.result = .{ .wide = arg.type_arg.layout_int };
-                return;
-            }
-        }
-        if (spec.wrapper == .plain and spec.result == .reify_int) {
-            const int = try p.reifiedInt(spec.result, sig);
-            if (int.bits() > 64 and !int.isWideUnsigned()) return error.UnsupportedSignature;
-            sig.result = if (int.bits() > 64) .{ .wide = int } else .{ .scalar = .{ .integer = int } };
+        const result_int: ?Int = switch (spec.result) {
+            .ref => |ref| if (ref == .u128_type) try Int.init(.unsigned, 128) else null,
+            .parameter => |i| blk: {
+                const arg = sig.instance[i];
+                break :blk if (arg == .type_arg and arg.type_arg == .layout_int) arg.type_arg.layout_int else null;
+            },
+            .reify_int => try p.reifiedInt(spec.result, sig),
+            else => null,
+        };
+        if (result_int) |int| if (int.bits() > 64) {
+            if (!int.isWideUnsigned()) return error.UnsupportedSignature;
+            sig.result = switch (spec.wrapper) {
+                .plain => .{ .wide = int },
+                .fallible => .{ .error_wide = .{ .payload = int, .errors = set } },
+                .optional => return error.UnsupportedSignature,
+            };
             return;
-        }
-        const ty = try p.resolveType(spec.result, sig);
+        };
+        const ty: Scalar = if (result_int) |int| .{ .integer = int } else try p.resolveType(spec.result, sig);
         sig.result = switch (spec.wrapper) {
             .plain => .{ .scalar = ty },
             .fallible => try Result.errorScalar(ty, set),
@@ -3427,6 +3446,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             break :blk .arrayPointer(try Signature.fixedArray(&.{}, p, array), array.mode, set);
         }
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
+        if (ty.payload == .u128_type) break :blk .{ .error_wide = .{ .payload = try Int.init(.unsigned, 128), .errors = set } };
         if (try p.taggedResult(ty.payload, set)) |tagged| break :blk tagged;
         if (try p.optionalSlice(ty.payload)) |slice| break :blk .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } };
         if (context) |c| if (try c.factory.sliceAlias(p, ty.payload)) |slice| {
@@ -3472,12 +3492,12 @@ fn pointerElement(p: *const Program, ref: Inst.Ref) !Element {
     return .{ .scalar = .{ .integer = try intType(ref) } };
 }
 
-fn callbackResult(p: *const Program, ref: Inst.Ref) !Result {
+fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !Result {
     if (ref == .void_type) return .plain_void;
     if (try p.optionalPointer(ref)) |ty| return if (ty == .optional_many) ty else error.UnsupportedSignature;
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-        const set = try p.errorSet(bin.lhs, null) orelse return error.UnsupportedSignature;
+        const set = try p.errorSet(bin.lhs, resolver) orelse return error.UnsupportedSignature;
         if (bin.rhs == .void_type) return .{ .error_void = set };
         return Result.errorScalar(try p.callbackScalar(bin.rhs), set);
     };
@@ -3487,6 +3507,10 @@ fn callbackResult(p: *const Program, ref: Inst.Ref) !Result {
 // Cache the syntax of named arguments, never an imported declaration
 // that can change while this file's ZIR survives.
 pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index) !?*const Signature {
+    return p.resolveCallback(key, body, null, p.local_records.arena);
+}
+
+pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index, resolver: anytype, arena: Allocator) !?*const Signature {
     if (body) |b| if (b.len < 3 or p.tag(b[0]) != .block_inline) return null;
     const cache = p.local_records;
     if (cache.callbacks.get(key)) |sig| return sig;
@@ -3497,10 +3521,18 @@ pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Inde
         else => return err,
     } orelse return null;
     if (proto.noalias_bits != 0) return error.UnsupportedSignature;
-    const result_type = try p.callbackResult(proto.result);
+    const result_type = try p.callbackResult(proto.result, resolver);
     var sig: Signature = .init(proto.params.len, result_type, &.{});
     var slots: u8 = 0;
     for (proto.params, 0..) |ref, i| {
+        if (try p.optionalPointer(ref)) |opt| {
+            if (opt != .optional_single or opt.optional_single.is_c) return error.UnsupportedSignature;
+            sig.optional_pointers.set(i);
+            sig.passing[i] = if (opt.optional_single.writable) .writable else .read_only;
+            sig.setElement(i, opt.optional_single.child);
+            slots = try afterWords(slots, 1);
+            continue;
+        }
         const ptr = try pointer.decode(&p.zir, ref);
         sig.passing[i] = if (ptr) |ty| ty.passing else .value;
         const operand = if (ptr) |ty| ty.elem else ref;
@@ -3521,7 +3553,7 @@ pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Inde
             else => return error.UnsupportedSignature,
         };
         sig.setElement(i, elem orelse {
-            const named = try cache.arena.create(Signature.Named);
+            const named = try arena.create(Signature.Named);
             named.* = .{ .file = p.file_path, .ref = operand };
             sig.named_params.set(i);
             sig.aggregate_info[i] = .{ .named = named };
@@ -3531,10 +3563,9 @@ pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Inde
         slots = try afterWords(slots, sig.parameter(i).words());
     }
     if (result_type.indirectLayout() != null) _ = try afterWords(slots, 1);
-    try cache.callbacks.ensureUnusedCapacity(cache.arena, 1);
-    const saved = try cache.arena.create(Signature);
+    const saved = try arena.create(Signature);
     saved.* = sig;
-    cache.callbacks.putAssumeCapacity(key, saved);
+    if (@TypeOf(resolver) == @TypeOf(null)) try cache.callbacks.put(arena, key, saved);
     return saved;
 }
 

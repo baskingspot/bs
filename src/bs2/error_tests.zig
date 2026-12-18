@@ -9,6 +9,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible wide reads preserve both words and remap errors through inline and private calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn load(comptime T: type, p: *const [16]u8) T {
+        \\    const n: T = @bitCast(p.*);
+        \\    return @byteSwap(n);
+        \\}
+        \\inline fn read(comptime T: type, b: []const u8) error{Short,Bad}!T {
+        \\    if (b.len < 17) return error.Short;
+        \\    if (b[0] == 0) return error.Bad;
+        \\    return load(T, b[1..17]);
+        \\}
+        \\fn get(b: []const u8) error{Bad,Other,Short}!u128 { return read(u128, b); }
+        \\inline fn relay(b: []const u8) !u128 { return try get(b); }
+        \\fn code(b: []const u8) u8 {
+        \\    const x = relay(b) catch |e| return if (e == error.Bad) 2 else if (e == error.Short) 3 else 4;
+        \\    if (x != 0x8001020304050607890a0b0c0d0e0f10) return 5;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if (code("_\x80\x01\x02\x03\x04\x05\x06\x07\x89\x0a\x0b\x0c\x0d\x0e\x0f\x10") != 1) return 11;
+        \\    if (code("\x000123456789abcdef") != 2) return 12;
+        \\    return code("_0123456789abcde");
+        \\}
+    , "start", 3);
+}
+
 test "a conditional return preserves the selected error in a void error union" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -128,6 +156,75 @@ test "explicit catch exits and the success payload each run the outer defer once
         \\    return a + b + x;
         \\}
     , "start", 42);
+}
+
+test "a labeled orelse returns on success and joins the captured error with the cached one" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { saved: ?error{Busy, Lost} = null, calls: u8 = 0 };
+        \\fn attempt(r: *R, x: u8) error{Lost, Busy}!void {
+        \\    r.calls += 1;
+        \\    if (x == 1) return error.Lost;
+        \\    if (x == 2) return error.Busy;
+        \\}
+        \\fn run(r: *R, x: u8) error{Other, Lost, Busy}!void {
+        \\    const saved = r.saved orelse fallback: {
+        \\        if (attempt(r, x)) |_| {
+        \\            r.calls += 10;
+        \\            return;
+        \\        } else |err| {
+        \\            r.saved = err;
+        \\            break :fallback err;
+        \\        }
+        \\    };
+        \\    return saved;
+        \\}
+        \\fn code(r: *R, x: u8) u8 {
+        \\    run(r, x) catch |err| return if (err == error.Lost) 2 else 3;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var r = R{};
+        \\    if (code(&r, 0) != 1 or r.calls != 11) return 1;
+        \\    if (code(&r, 1) != 2 or r.saved.? != error.Lost) return 2;
+        \\    if (code(&r, 2) != 2 or r.calls != 12) return 3;
+        \\    r.saved = null;
+        \\    if (code(&r, 2) != 3 or r.calls != 13) return 4;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "a fallback joins scalar writes and a new error name before a mutable orelse guard" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { saved: ?error{Old} = null };
+        \\fn amount(x: u8) ?u8 { if (x == 0) return null; return x; }
+        \\fn run(r: *R, x: u8) error{New, Old}!u8 {
+        \\    var n: u8 = 5;
+        \\    const saved = r.saved orelse fallback: {
+        \\        n += 11;
+        \\        break :fallback error.New;
+        \\    };
+        \\    var remaining = amount(x) orelse return saved;
+        \\    remaining += n;
+        \\    return remaining;
+        \\}
+        \\fn code(r: *R, x: u8) u8 {
+        \\    return run(r, x) catch |err| return if (err == error.New) 2 else 3;
+        \\}
+        \\export fn start() u8 {
+        \\    var r = R{};
+        \\    if (code(&r, 0) != 2) return 1;
+        \\    if (code(&r, 1) != 17) return 2;
+        \\    r.saved = error.Old;
+        \\    if (code(&r, 0) != 3) return 3;
+        \\    if (code(&r, 1) != 6) return 4;
+        \\    return 0;
+        \\}
+    , "start", 0);
 }
 
 test "return orelse unwinds only the selected path and forwards captured errors" {

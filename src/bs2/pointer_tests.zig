@@ -627,7 +627,7 @@ test "default callback borrows an imported embedded receiver across layout edits
         try testing.expectEqualSlices(u8, image, edited);
     }
     files[2].bytes = "const Self = @This(); ctx: ?*anyopaque, pub fn count(i: Self) usize { _ = i.ctx; return 0; }";
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 37);
     files[2].bytes = "const Self = @This(); time: i96, pub fn count(_: Self) usize { return 0; }";
     try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
     files[2].bytes = "ctx: ?*anyopaque, pub fn count(_: *@This()) usize { return 0; }";
@@ -887,6 +887,76 @@ test "imported file record literals project defaults and rebind private callback
     try tests.checkFiles(&s, &files, "start", 17);
     files[1].bytes = sink ++ " other } };";
     try tests.checkFiles(&s, &files, "start", 38);
+}
+
+test "indirect calls pass nullable contexts and nested records by value" {
+    const head =
+        \\const File = struct { handle: i32, flags: Flags };
+        \\const Other = struct { handle: i32, flags: Flags };
+        \\const Flags = struct { nonblocking: bool };
+        \\const Io = struct { userdata: ?*anyopaque, vtable: *const Table };
+        \\const Reader = struct { io: Io, file: File };
+        \\const Table = struct { other: *const fn () u8, seek: *const fn (?*anyopaque, File, i64) error{Denied}!void };
+        \\fn other() u8 { return 9; }
+        \\fn go(r: *Reader, offset: i64) error{Denied}!void {
+        \\    const io = r.io;
+        \\    return io.vtable.seek(io.userdata, r.file, offset);
+        \\}
+        \\export fn start() u8 {
+        \\    var r: Reader = .{ .io = .{ .userdata = null, .vtable = &.{ .other = other, .seek = seek } }, .file = .{ .handle = 31, .flags = .{ .nonblocking = true } } };
+        \\    go(&r, -7) catch return 1;
+        \\    go(&r, 7) catch return 42;
+        \\    return 2;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++
+        \\fn seek(ctx: ?*anyopaque, f: File, n: i64) error{Denied}!void {
+        \\    _ = ctx;
+        \\    if (f.handle != 31 or !f.flags.nonblocking or n != -7) return error.Denied;
+        \\}
+    , "start", 42);
+    inline for (.{
+        "fn seek(_: *anyopaque, _: File, _: i64) error{Denied}!void {}",
+        "fn seek(_: ?*anyopaque, _: Other, _: i64) error{Denied}!void {}",
+        "fn seek(_: ?*anyopaque, _: File, _: u64) error{Denied}!void {}",
+        "fn seek(_: ?*anyopaque, _: File, _: i64) error{Closed}!void {}",
+    }) |bad| try testing.expectError(error.TypeMismatch, s.begin(head ++ bad, "start"));
+}
+
+test "projected table entries resolve imported value and error types only on use" {
+    const table =
+        \\const File = @import("file.zig");
+        \\userdata: ?*anyopaque, ops: *const Table,
+        \\const Table = struct {
+        \\    unused: *const fn (fn () void) void,
+        \\    seek: *const fn (?*anyopaque, File, i64) File.Failure!void,
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("reader.zig");
+        \\const Ops = struct { run: *const fn (*R, i64) u8 = run };
+        \\fn ops() Ops { return .{}; }
+        \\fn run(r: *R, offset: i64) u8 {
+        \\    const io = r.io;
+        \\    if (io.ops.seek(io.userdata, r.file, offset)) |_| { return 0; } else |err| { return if (err == error.Denied) 1 else 2; }
+        \\}
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        },
+        .{ .path = "reader.zig", .bytes = "io: @import(\"io.zig\"), file: @import(\"file.zig\")," },
+        .{ .path = "io.zig", .bytes = table },
+        .{ .path = "file.zig", .bytes = "handle: @import(\"types.zig\").Handle, pub const Failure = error{Denied, Closed};" },
+        .{ .path = "types.zig", .bytes = "pub const Handle = i32;" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[4].bytes = "pub const Handle = i64;";
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[2].bytes = "userdata: ?*anyopaque, ops: *const Table, const Table = struct { seek: *const fn (*anyopaque, @import(\"file.zig\"), i64) error{Denied, Closed}!void };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "file records can point back to themselves and each other across edits" {
