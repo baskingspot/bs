@@ -9,6 +9,92 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "integer error codes follow names across private calls and membership edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn encode(x: error{Z,A}) u16 { return @intFromError(x); }
+        \\fn check(x: anyerror, y: error{A,Z}) u8 {
+        \\    const code = @intFromError(x);
+        \\    if (@TypeOf(code) != u16 or code == 0) return 1;
+        \\    if (code != encode(error.Z) or code != @intFromError(y)) return 2;
+        \\    if (code == @intFromError(error.A)) return 3;
+        \\    if (@intFromError(anyerror.Only) == @intFromError(@field(anyerror, "Other"))) return 7;
+        \\    const decoded = @errorFromInt(code);
+        \\    if (@TypeOf(decoded) != anyerror or decoded != error.Z) return 4;
+        \\    const narrowed: Dest = @errorCast(decoded);
+        \\    if (narrowed != error.Z) return 5;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { if (check(error.Z, error.Z) != 42) return 6; return comptime check(error.Z, error.Z); }
+    ;
+    const good = "const Dest = error{B,Z};" ++ body;
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.ReachedUnreachable, s.begin("const Dest = error{B,A};" ++ body, "start"));
+    try tests.checkSource(&s, good, "start", 42);
+    if (tests.native) {
+        const image = try s.compile(good, "start");
+        defer gpa.free(image);
+        try tests.execute(image, .{ .exited = 42 });
+    }
+}
+
+test "edits recheck folded error integers and reuse both runtime conversions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn encode(x: anyerror) u16 { return @intFromError(x); }
+        \\fn decode(n: u16) bool { return @errorFromInt(n) == error.Z; }
+        \\export fn start() u8 {
+        \\    const folded = comptime encode(error.Z);
+        \\    const runtime = encode(error.Z);
+        \\    if (folded != runtime or !decode(runtime)) return 1;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, "const E = error{Z};" ++ body, "start", 42);
+    try tests.checkSource(&s, "const E = error{B,Z};" ++ body, "start", 42);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, "const E = error{Z,B};" ++ body, "start", 42);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "runtime error decoders accept names from later lazy imports" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn decode(n: u16) bool { return @errorFromInt(n) != error.First; }
+        \\fn late() u16 { return @import("std").code(); }
+        \\export fn start() u8 {
+        \\    if (decode(@intFromError(error.First))) return 1;
+        \\    return if (decode(late())) 42 else 2;
+        \\}
+    };
+    for ([_][:0]const u8{
+        "pub fn code() u16 { return @intFromError(error.Later); }",
+        "pub fn code() u16 { return @intFromError(error.Other); }",
+    }) |source| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "std:std.zig", .bytes = source } }, "start", 42);
+    }
+}
+
+test "errorFromInt rejects zero and unassigned codes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const check = "fn check(n: u16) u8 { return @intFromBool(@errorFromInt(n) == error.A); }";
+    inline for (.{ "0", "65535" }) |n| {
+        const source = check ++ "export fn start() u8 { return check(" ++ n ++ "); }";
+        try tests.checkSource(&s, source, "start", error.ReachedUnreachable);
+        if (tests.native) {
+            const image = try s.compile(source, "start");
+            defer gpa.free(image);
+            try tests.execute(image, .{ .signal = .ILL });
+        }
+        try testing.expectError(error.ReachedUnreachable, s.begin(check ++ "export fn start() u8 { return comptime check(" ++ n ++ "); }", "start"));
+        try testing.expectError(error.ReachedUnreachable, s.begin("export fn start() u8 { return @intFromBool(@errorFromInt(" ++ n ++ ") == error.A); }", "start"));
+    }
+}
+
 test "optional errors preserve null and names across private calls" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -66,6 +152,95 @@ test "optional errors reject implicit narrowing and nonmembers" {
     }
     try testing.expectError(error.TypeMismatch, s.begin("fn f(x: ?anyerror) ?error{} { return x; }" ++ entry, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("fn f(x: ?error{}) ?error{} { return x; } export fn start() u8 { return @intFromBool(f(error.A) == null); }", "start"));
+}
+
+test "a successful error union can hold a null optional or a record snapshot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn check(n: u8) !u8 {
+        \\    const empty: anyerror!?u8 = null;
+        \\    if ((try empty) != null) return 1;
+        \\    const zero: anyerror!?u8 = 0;
+        \\    if ((try zero).? != 0) return 2;
+        \\    var item = Item{ .n = n };
+        \\    const saved: anyerror!?Item = item;
+        \\    item.n = 9;
+        \\    return (saved catch unreachable).?.n;
+        \\}
+        \\export fn start() u8 { return check(37) catch unreachable; }
+    , "start", 37);
+}
+
+test "typed error union locals keep the full payload and switch by error name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{ Z, A, M };
+        \\fn check(n: u64) u8 {
+        \\    var x: E!u64 = n;
+        \\    const first: u64 = x catch |e| switch (e) { error.A => 1, else => 2 };
+        \\    if (first != n) return 3;
+        \\    x = error.Z;
+        \\    const second: u64 = if (x) |*v| v.* else |e| switch (e) {
+        \\        error.A => 4, error.M, error.Z => |err| @intFromError(err),
+        \\    };
+        \\    if (second != @intFromError(error.Z) or second == @intFromError(error.A)) return 5;
+        \\    x = error.M;
+        \\    const third: u64 = x catch |e| switch (e) { error.A => 6, error.Z => 7, error.M => 42 };
+        \\    return @intCast(third);
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(0xfedcba9876543210) != 42) return 8;
+        \\    return comptime check(0);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "catch unreachable borrows the live scalar payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: anyerror!u8 = 15;
+        \\    const ptr = &(x catch unreachable);
+        \\    ptr.* += 27;
+        \\    return x catch unreachable;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: anyerror!u8 = error.Missing;
+        \\    const ptr = &(x catch unreachable);
+        \\    return ptr.*;
+        \\}
+    , "start", error.ReachedUnreachable);
+}
+
+test "typed error union locals use the same nonzero error number across functions and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn number() u16 {
+        \\    var x: error{ Other, Lost }!u16 = error.Lost;
+        \\    _ = &x;
+        \\    const n = x catch |e| switch (e) { error.Other => 0, inline else => @intFromError(e) };
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+    ;
+    const tail =
+        \\    const x: anyerror!u64 = error.Lost;
+        \\    const n = if (x) |v| v else |e| switch (e) { else => |err| @intFromError(err) };
+        \\    if (n == 0 or n != number()) return 1;
+        \\    if (n == @intFromError(error.Other)) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, body ++ tail, "start", 42);
+    try tests.checkSource(&s, body ++ "if (@intFromError(error.New) == 0) return 3;" ++ tail, "start", 42);
 }
 
 test "errorCast preserves packed payloads and remaps only active errors" {

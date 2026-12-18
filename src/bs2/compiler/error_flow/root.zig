@@ -12,12 +12,62 @@ const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 const names = @import("names");
 
-/// Private calls pass the address of one byte per distinct error. Own
-/// the decoded name for replay and let each link assign fresh addresses.
-pub fn identity(arena: Allocator, name: []const u8) !struct { symbol: []const u8, name: []const u8 } {
-    const prefix = ":error:";
-    const symbol = try arena.print(prefix ++ "{s}", .{name});
-    return .{ .symbol = symbol, .name = symbol[prefix.len..] };
+/// One byte per decoded name in the link's identity table. Private calls
+/// carry addresses; only offsets in this table are Zig error integers.
+pub const Codes = struct {
+    names: std.array_hash_map.String(void),
+
+    pub const empty: Codes = .{ .names = .empty };
+    pub const symbol = ":errors";
+
+    /// Only the base is dereferenced. The first two bytes can hold the
+    /// final count even though the first error's address is base + 1.
+    pub fn table(c: *const Codes, arena: Allocator) ![]const u8 {
+        const bytes = try arena.alloc(u8, @max(2, c.names.count() + 1));
+        std.mem.writeInt(u16, bytes[0..2], @intCast(c.names.count()), .little);
+        @memset(bytes[2..], 0);
+        return bytes;
+    }
+
+    pub fn sameMapping(c: *const Codes, other: *const Codes) bool {
+        const set: Set = .{ .members = c.names.keys() };
+        return set.sameNames(.{ .members = other.names.keys() });
+    }
+
+    pub fn add(c: *Codes, arena: Allocator, name: []const u8) !void {
+        if (c.names.count() == std.math.maxInt(u16) and !c.names.contains(name)) return error.BudgetExceeded;
+        try c.names.put(arena, name, {});
+    }
+
+    pub fn encode(c: *const Codes, name: []const u8) !u16 {
+        return @intCast(1 + (c.names.getIndex(name) orelse return error.MissingMember));
+    }
+
+    pub fn decode(c: *const Codes, code: u16) ?[]const u8 {
+        if (code == 0 or code > c.names.count()) return null;
+        return c.names.keys()[code - 1];
+    }
+};
+
+test "global codes reserve zero, deduplicate names and exceed status width" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var codes: Codes = .empty;
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, try codes.table(a));
+    try testing.expectEqual(null, codes.decode(0));
+    for (1..301) |i| {
+        const name = try a.print("E{d}", .{i});
+        try codes.add(a, name);
+        try codes.add(a, name);
+        try testing.expectEqual(i, try codes.encode(name));
+        try testing.expectEqualStrings(name, codes.decode(@intCast(i)).?);
+    }
+    const table = try codes.table(a);
+    try testing.expectEqual(301, table.len);
+    try testing.expectEqualSlices(u8, &.{ 0x2c, 0x01 }, table[0..2]);
+    try testing.expectEqual(null, codes.decode(301));
+    try testing.expectEqual(null, codes.decode(65535));
 }
 
 /// One catch and the calls expanded into it borrow names from their ZIR.

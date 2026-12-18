@@ -9,6 +9,53 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional arrays snapshot the payload and keep writes on the taken path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(take: bool) u8 {
+        \\    var a: ?[3]f32 = @splat(2.5);
+        \\    const saved = a.?;
+        \\    a.?[0] = 15.0;
+        \\    var b: ?[3]f32 = null;
+        \\    if (take) b = a;
+        \\    a.?[0] = 9.0;
+        \\    if (saved[0] != 2.5) unreachable;
+        \\    if (b == null) return 4;
+        \\    if (b.?[0] != 15.0 or b.?[2] != 2.5) unreachable;
+        \\    return 7;
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(true) * 10 + pick(false);
+        \\}
+    , "start", 74);
+    try tests.checkSource(&s,
+        \\fn bump(p: *u8) u8 {
+        \\    p.* += 1;
+        \\    return p.*;
+        \\}
+        \\fn run(take: bool) u8 {
+        \\    var n: u8 = 3;
+        \\    var a: ?[3]u8 = null;
+        \\    if (take) a = @splat(bump(&n));
+        \\    const b = a;
+        \\    a = .{ 2, 6, 9 };
+        \\    if (b == null) return n;
+        \\    return b.?[2] + n + a.?[1];
+        \\}
+        \\export fn start() u8 {
+        \\    return run(true) * 10 + run(false);
+        \\}
+    , "start", 143);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a: ?[2]u8 = null;
+        \\    a.?[1] = 3;
+        \\    return 0;
+        \\}
+    , "start", error.ReachedUnreachable);
+}
+
 test "optional locals keep presence separate from payload writes" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -90,6 +137,65 @@ test "optional type peers resolve in either order without reordering comparisons
         \\    return state + pick(u8, 9, true) * 10 + pick(u8, 9, false);
         \\}
     , "start", 30);
+}
+
+test "optional record parameters preserve presence even without payload bits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Empty = struct {};
+        \\fn echo(x: ?Empty) ?Empty {
+        \\    if (x) |_| return Empty{};
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    if (echo(null) != null) unreachable;
+        \\    if (echo(Empty{}) == null) unreachable;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "optional records snapshot mutable sources and keep nominal identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn read(x: ?@This()) u8 {
+        \\        var y: ?@This() = null;
+        \\        y = .{ .n = 7 };
+        \\        if (x) |v| return v.n;
+        \\        return y.?.n;
+        \\    }
+        \\};
+        \\fn identity(x: ?Item) ?Item { return x; }
+        \\export fn start() u8 {
+        \\    var item = Item{ .n = 3 };
+        \\    var x: ?Item = item;
+        \\    const saved = x;
+        \\    const payload = x.?;
+        \\    item.n = 9;
+        \\    x.?.n = 5;
+        \\    if (payload.n != 3 or x.?.n != 5 or item.n != 9) unreachable;
+        \\    x = null;
+        \\    return Item.read(identity(saved)) * 10 + Item.read(identity(x));
+        \\}
+    , "start", 37);
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    var x: ?Item = null;
+        \\    x.?.n = 1;
+        \\    return 0;
+        \\}
+    , "start", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const A = struct { n: u8 };
+        \\const B = struct { n: u8 };
+        \\fn read(x: ?A) u8 { return x.?.n; }
+        \\export fn start() u8 { return read(B{ .n = 4 }); }
+    , "start"));
 }
 
 test "typed optional records retain the old value across a guarded replacement" {

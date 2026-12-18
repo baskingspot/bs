@@ -3122,6 +3122,7 @@ pub const Signature = struct {
     void_params: std.bit_set.Static(max_parameters),
     error_params: std.bit_set.Static(max_parameters),
     optional_pointers: std.bit_set.Static(max_parameters),
+    optional_records: std.bit_set.Static(max_parameters),
     discarded: std.bit_set.Static(max_parameters),
     type_slices: std.bit_set.Static(max_parameters),
     nested_slices: std.bit_set.Static(max_parameters),
@@ -3149,6 +3150,7 @@ pub const Signature = struct {
             .void_params = .empty,
             .error_params = .empty,
             .optional_pointers = .empty,
+            .optional_records = .empty,
             .discarded = .empty,
             .type_slices = .empty,
             .nested_slices = .empty,
@@ -3743,6 +3745,8 @@ pub const Signature = struct {
         if (!sig.runtime(index)) return layout.place(.erased);
         if (sig.vectors.isSet(index)) return layout.place(.vector);
         if (sig.callbacks.isSet(index)) return layout.place(.callback);
+        // The nullable snapshot address carries presence even for struct {}.
+        if (sig.optional_records.isSet(index)) return layout.place(.{ .passing = .value });
         return layout.place(sig.parameter(index).shape());
     }
 
@@ -3849,6 +3853,7 @@ pub const Signature = struct {
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
         if (!a.optional_pointers.eql(b.optional_pointers)) return false;
+        if (!a.optional_records.eql(b.optional_records)) return false;
         if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
         if (!a.vectors.eql(b.vectors)) return false;
@@ -4560,6 +4565,14 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         };
         var passing: pointer.Passing = .value;
         var nested: ?Element = null;
+        if (decl.linkage == .normal) if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
+            const child = try p.typeOperand(p.data(i).un_node.operand);
+            if (try p.resultRecord(child, resolver, context)) |record| {
+                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                sig.optional_records.set(index);
+                nested = .{ .record = record };
+            }
+        };
         if (decl.linkage == .normal) if (try p.optionalPointer(ref)) |opt| {
             sig.optional_pointers.set(index);
             switch (opt) {

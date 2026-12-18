@@ -283,10 +283,12 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     if ((named or boolean) and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const catching = tag == .switch_block_err_union or mode == .error_statement;
-    const residual = catching and block.else_case != null and block.else_case.?.capture == .by_val;
+    const recovery = tag == .switch_block_err_union and mode == .catch_return;
+    const residual = if (block.else_case) |fallback| catching and fallback.capture == .by_val and
+        !(recovery and zir.instructions.items(.tag)[@backingInt(fallback.body[fallback.body.len - 1])] == .@"break") else false;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
-        if (!residual and fallback.capture != .none and !(by_value and fallback.capture == .by_val)) return error.UnsupportedExpression;
-        if (fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
+        if (!residual and fallback.capture != .none and !((by_value or recovery) and fallback.capture == .by_val)) return error.UnsupportedExpression;
+        if ((fallback.is_inline and !recovery) or fallback.has_tag_capture) return error.UnsupportedExpression;
         captured = fallback.capture == .by_val;
         if (residual) break :blk try reader.forward(fallback.body, .@"else", block);
         if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
@@ -306,29 +308,44 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     var n_cases: usize = 0;
     var used: usize = 0;
     var under: ?Arm = null;
+    var outside_set: ?[]const u8 = null;
     var it = block.iterateCases();
     while (it.next()) |c| {
         const info = c.prong_info;
         const capture = catching and info.capture == .by_val;
         if (info.capture != .none and !capture and !(by_value and info.capture == .by_val)) return error.UnsupportedExpression;
-        if (info.has_tag_capture or (info.is_inline and (!scalar or mode == .dispatch))) return error.UnsupportedExpression;
+        if (info.has_tag_capture or (info.is_inline and !recovery and (!scalar or mode == .dispatch))) return error.UnsupportedExpression;
         captured = captured or info.capture == .by_val;
         const raw = reader.take(info.body_len);
-        const arm = if (capture) try reader.forward(raw, c.index, block) else try reader.arm(raw, c.index, false);
+        const forward = capture and !(recovery and zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])] == .@"break");
         var items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         var has_under = false;
+        var omitted: usize = 0;
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
             const value = if (named) switch (item.unwrap()) {
-                .error_value => |name| try labels.errorValue(zir.nullTerminatedString(name)),
+                .error_value => |name| blk: {
+                    const key = zir.nullTerminatedString(name);
+                    // A catch switch may mention errors outside its operand's
+                    // closed set. Never demand an impossible prong's body.
+                    if (recovery and labels.count() != null) {
+                        for (labels.errorNames()) |member| {
+                            if (std.mem.eql(u8, member, key)) break;
+                        } else {
+                            if (outside_set == null) outside_set = key;
+                            omitted += 1;
+                            continue;
+                        }
+                    }
+                    break :blk try labels.errorValue(key);
+                },
                 .enum_literal => |name| try labels.member(zir.nullTerminatedString(name)),
                 .body_len => |len| blk: {
                     const body = reader.take(len);
                     break :blk try reader.qualified(body, try reader.result(body, .break_inline), labels);
                 },
                 .under => {
-                    if (under != null) return error.DuplicateSwitchValue;
-                    under = arm;
+                    if (has_under or under != null) return error.DuplicateSwitchValue;
                     has_under = true;
                     items.len -= 1;
                     continue;
@@ -341,15 +358,19 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                     else => return error.TypeMismatch,
                 };
             } else try reader.integer(item, labels);
-            items[n - @intFromBool(has_under)] = .{ .first = value, .last = value };
+            items[n - @intFromBool(has_under) - omitted] = .{ .first = value, .last = value };
         }
+        items.len -= omitted;
+        if (omitted != 0 and items.len == 0) continue;
+        const arm = if (forward) try reader.forward(raw, c.index, block) else try reader.arm(raw, c.index, false);
+        if (has_under) under = arm;
         for (c.range_infos, items[items.len - c.range_infos.len ..]) |pair, *range| {
             range.first = try reader.integer(pair[0], labels);
             range.last = try reader.integer(pair[1], labels);
         }
         used += items.len;
         if (has_under) continue;
-        if (named and capture) {
+        if (named and forward) {
             for (items, 0..) |item, n| {
                 storage[n_cases] = .{ .ranges = items[n..][0..1], .arm = arm };
                 storage[n_cases].arm.forwarded_error = labels.errorNames()[@intCast(item.first - 1)];
@@ -403,6 +424,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             // Zig permits a simple noreturn else on an exhausted error set.
             if (other != null and !(catching and block.else_case.?.is_simple_noreturn)) return error.UnreachableElse;
         } else if (other == null) {
+            // For an incomplete switch, diagnose a misspelled member first.
+            if (outside_set) |name| _ = try labels.errorValue(name);
             return error.MissingSwitchCase;
         } else if (residual) {
             // Codes start at one and are private to the expanded call.
@@ -628,7 +651,7 @@ const Reader = struct {
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {
-                    .restore_err_ret_index => {},
+                    .restore_err_ret_index, .int_from_error => {},
                     .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness)) return error.UnsupportedExpression,
                     .@"asm", .asm_expr => {
                         // Never skip a volatile instruction independent of the arm result.

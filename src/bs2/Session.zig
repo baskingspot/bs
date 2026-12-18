@@ -96,6 +96,7 @@ const Unit = struct {
     aliases: std.ArrayList([]const u8) = .empty,
     retention: Sema.Retention,
     evaluated: bool,
+    reads_error_codes: bool,
     state: Scheduler.State,
 
     pub fn bindings(u: *const Unit) []const Sema.Dependency {
@@ -152,6 +153,7 @@ const Snapshot = struct {
         checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index, enclosing: ?Files.Decl.Enclosing = null }) = .empty,
         checked: usize = 0,
         assembly: module_asm.Symbols = .empty,
+        needs_error_table: bool = false,
 
         fn addExport(q: *Queue, function: Files.Decl) !void {
             const slot = try q.work.getOrPut(q.scratch, function.symbol);
@@ -386,7 +388,8 @@ const Snapshot = struct {
                 break :blk prev.units.getPtr(key);
             } else null;
             const valid = old != null and old.?.instance_quota == quota and session.committed.?.files.sameTarget(&s.files) and
-                std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source);
+                std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source) and
+                (!old.?.reads_error_codes or session.committed.?.files.codes.sameMapping(try s.files.errorCodes(a)));
             if (valid and old.?.dependencies.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
                 // A leaf has no demands to replay. Its code and line rows
                 // must outlive the previous snapshot, even after a move.
@@ -455,11 +458,7 @@ const Snapshot = struct {
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
                 const symbol = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
                     .math => |name| name,
-                    .error_name => |name| blk: {
-                        const id = try error_flow.identity(a, name);
-                        bindings[index].kind.error_name = id.name;
-                        break :blk id.symbol;
-                    },
+                    .error_name, .error_base => error_flow.Codes.symbol,
                     else => try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index }),
                 };
                 relocations[index] = .{
@@ -472,9 +471,11 @@ const Snapshot = struct {
                 switch (binding.dependency.kind) {
                     .call => try queue.demand(binding.decl, binding.dependency.instance_quota),
                     .math => s.needs_math = true,
-                    .error_name => {
-                        const slot = try s.data.getOrPut(a, symbol);
-                        if (!slot.found_existing) slot.value_ptr.* = .rodata(symbol, &.{0}, 1);
+                    .error_base => queue.needs_error_table = true,
+                    .error_name => |name| {
+                        queue.needs_error_table = true;
+                        bindings[index].kind.error_name = try a.dupe(u8, name);
+                        relocations[index].target_offset = try (try s.files.errorCodes(a)).encode(name);
                     },
                     .literal_aggregate => |literal| {
                         const functions = try scratch.alloc(constant_data.Table.Function, literal.slots.len);
@@ -541,8 +542,14 @@ const Snapshot = struct {
                 .relocations = relocations,
                 .retention = if (reuse) old.?.retention else sema.retention,
                 .evaluated = sema.evaluations.items.len != 0,
+                .reads_error_codes = if (reuse) old.?.reads_error_codes else evaluation.reads_error_codes,
                 .state = state,
             });
+        }
+        if (queue.needs_error_table) {
+            const codes = try s.files.errorCodes(a);
+            const name = error_flow.Codes.symbol;
+            try s.data.put(a, name, .rodata(name, try codes.table(a), 2));
         }
         for (queue.assembly.keys(), queue.assembly.values()) |name, symbol| {
             const target = try symbol.resolve(s.units.contains(name) or s.data.contains(name));

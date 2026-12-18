@@ -146,8 +146,9 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 const a = zir.extraData(Inst.Cmpxchg, ext.operand).data;
                 break :blk &.{ a.ptr, a.expected_value, a.new_value };
             },
-            .switch_block_ref => {
+            .switch_block_ref, .switch_block_err_union => {
                 const block = zir.getSwitchBlock(@fromBackingInt(@intCast(i)));
+                if (tag == .switch_block_err_union and !block.non_err_case.?.operand_is_ref) continue;
                 try result.put(arena, block.main_operand, {});
                 continue;
             },
@@ -167,7 +168,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 break :blk &.{ bin.lhs, bin.rhs };
             },
             .dbg_var_val => &.{data[i].str_op.operand},
-            .ref_deref, .deref, .int_from_ptr, .optional_payload_safe_ptr, .optional_payload_unsafe_ptr => &.{data[i].un_node.operand},
+            .ref_deref, .deref, .int_from_ptr, .optional_payload_safe_ptr, .optional_payload_unsafe_ptr, .err_union_payload_unsafe_ptr => &.{data[i].un_node.operand},
             .as_node => &.{zir.extraData(Inst.As, data[i].pl_node.payload_index).data.operand},
             .ptr_cast, .store_node, .store_to_inferred_ptr => &.{zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data.rhs},
             else => continue,

@@ -43,6 +43,7 @@ active_receivers: [8]?*const Inst.Data = undefined,
 remaining: usize,
 quota: u32,
 branches_left: u32,
+reads_error_codes: bool,
 
 pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     const quota = 1000;
@@ -59,6 +60,7 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
         .remaining = 1024,
         .quota = quota,
         .branches_left = quota,
+        .reads_error_codes = false,
     };
 }
 
@@ -257,7 +259,6 @@ const Graph = struct {
     instances: std.array_hash_map.Auto(Key, ir.Program.Definition) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     mem: memory.Memory = .init(&.{}),
-    errors: std.array_hash_map.String(u64) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(Files.Namespace) = .empty,
 
@@ -323,11 +324,10 @@ const Graph = struct {
                 data[cursor] = switch (kind) {
                     .call, .math, .global => unreachable,
                     .literal_aggregate => |literal| try g.mem.input(literal.bytes, literal.alignment),
-                    .error_name => |name| blk: {
-                        const slot = try g.errors.getOrPut(a, name);
-                        if (!slot.found_existing) slot.value_ptr.* = try g.mem.input(&.{0}, 1);
-                        break :blk slot.value_ptr.*;
-                    },
+                    // Identities are opaque, never dereferenced. The virtual
+                    // table can start at zero since no error has offset zero.
+                    .error_base => 0,
+                    .error_name => |name| try (try parent.files.errorCodes(ctx.symbols)).encode(name),
                     .data => |array| blk: {
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         break :blk try g.mem.input(input.bytes, input.alignment);

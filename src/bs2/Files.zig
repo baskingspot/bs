@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 
 const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
+const error_flow = @import("error_flow");
 const Ast = @import("frontend").Ast;
 const Inst = @import("frontend").Zir.Inst;
 const Zoir = @import("frontend").Zoir;
@@ -41,6 +42,41 @@ embeds: Inputs,
 zon: std.array_hash_map.String(Zoir),
 zon_observed: usize,
 missing: ?Need,
+codes: error_flow.Codes,
+coded_files: usize,
+
+/// A lazy import may arrive after a caller has folded an error integer.
+/// Append names in observation order so existing codes never move.
+pub fn errorCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
+    const codes = &files.codes;
+    for (files.by_path.values()[files.coded_files..files.observed]) |file| {
+        const p = &file.program;
+        for (p.zir.instructions.items(.tag), 0..) |tag, index| {
+            const i: Inst.Index = @fromBackingInt(@as(u32, @intCast(index)));
+            switch (tag) {
+                .error_value, .ret_err_value => try codes.add(arena, p.data(i).str_tok.get(p.zir)),
+                .error_set_decl => for ((try Program.ErrorSet.literal(p, i)).members) |name| try codes.add(arena, name),
+                inline .field_ptr_load, .field_ptr_named_load => |kind| {
+                    // anyerror.X and @field(anyerror, "X") can introduce
+                    // a name without a corresponding error set declaration.
+                    const Field = if (kind == .field_ptr_load) Inst.Field else Inst.FieldNamed;
+                    const field = p.zir.extraData(Field, p.data(i).pl_node.payload_index).data;
+                    const lhs = field.lhs.toIndex() orelse continue;
+                    if (p.tag(lhs) != .ref or p.data(lhs).un_tok.operand != .anyerror_type) continue;
+                    if (kind == .field_ptr_load) {
+                        try codes.add(arena, p.zir.nullTerminatedString(field.field_name_start));
+                    } else {
+                        const named = p.namedField(i) catch continue;
+                        if (p.tag(named.name) == .str) try codes.add(arena, p.data(named.name).str.get(p.zir));
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    files.coded_files = files.observed;
+    return codes;
+}
 
 pub const Need = struct { path: []const u8, kind: enum { source, bytes } };
 
@@ -61,6 +97,8 @@ pub const empty: Files = .{
     .zon = .empty,
     .zon_observed = 0,
     .missing = null,
+    .codes = .empty,
+    .coded_files = 0,
 };
 
 pub const Input = union(enum) { bytes: [:0]const u8, syntax: *const Program.Syntax };
