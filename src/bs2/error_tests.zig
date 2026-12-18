@@ -9,6 +9,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional error union order distinguishes absent, failed and present zero" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn get(n: u8) anyerror!?Item {
+        \\    if (n == 1) return null;
+        \\    if (n == 2) return error.Bad;
+        \\    return Item{ .n = n };
+        \\}
+        \\fn read(n: u8) !u8 {
+        \\    const x: Item = (try get(n)) orelse return error.Absent;
+        \\    return x.n;
+        \\}
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |n| return n else |e| return if (e == error.Bad) 2 else 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if (?(anyerror!i32) != ?(anyerror!i32)) return 99;
+        \\    if (?(anyerror!i32) == anyerror!?i32) return 98;
+        \\    return check(read(0)) * 100 + check(read(1)) * 10 + check(read(2));
+        \\}
+    , "start", 12);
+}
+
 test "fallible branch values select a void success or an error" {
     var s = Session.init(gpa);
     defer s.deinit();

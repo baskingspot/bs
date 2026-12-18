@@ -808,6 +808,7 @@ const Local = union(enum) {
     error_set: error_flow.Set,
     inferred_set: Inst.Index,
     error_union_type: ErrorUnionType,
+    optional_union_type: ErrorUnionType,
     error_union_info: ErrorUnionType,
     error_set_info: error_flow.Set,
     error_names: ?[]const []const u8,
@@ -12710,6 +12711,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (try s.infer(cast.operand, depth + 1, null) != .void_value) return error.TypeMismatch;
                 return .void_value;
             }
+            if (cast.operand.toIndex()) |op| if (p.tag(op) == .optional_payload_unsafe) {
+                if (try s.contextRecordType(try p.typeOperand(cast.dest_type))) |ty|
+                    return .{ .record = try s.recordOperand(cast.operand, ty, depth + 1) };
+            };
             // resolveScalar coerces the selected result to the declaration type.
             if (try s.unionTarget(cast.dest_type)) |ty| return s.convertUnion(ty, cast.operand, depth + 1, .implicit);
             if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .declaration)
@@ -15269,6 +15274,10 @@ const OptionalSingle = struct {
     fn fromLocal(value: Local) !OptionalSingle {
         return switch (value) {
             .optional_single => |v| v,
+            .record => blk: {
+                const addr = try FieldAddress.fromLocal(value);
+                break :blk .{ .ty = .{ .child = addr.elem, .passing = .forSingle(addr.writable, false), .alignment = addr.alignment, .nested = false }, .ptr = addr.ptr, .local_storage = addr.local };
+            },
             .scalar_ptr => |v| .{ .ty = .{ .child = .{ .scalar = v.ty }, .passing = .forSingle(v.writable, false), .alignment = v.alignment, .nested = false }, .ptr = v.ptr, .local_storage = v.local_storage },
             .slice_ptr => |v| if (v.is_c) .{ .ty = .{ .child = v.elem, .passing = .forSingle(v.writable, false), .alignment = v.alignment, .nested = false }, .ptr = v.ptr, .local_storage = v.local_storage } else error.TypeMismatch,
             .pointer => |v| if (!v.is_volatile) .{ .ty = .{ .child = v.element(), .passing = try pointer.Passing.forSingle(v.writable, false).qualified(v.allow_zero), .alignment = v.field_alignment, .nested = false }, .ptr = v.ptr, .local_storage = v.local_storage } else error.TypeMismatch,
@@ -27666,9 +27675,13 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = left == .function_type and right == .function_type and try left.function_type.same(right.function_type.*, s, cmp);
             return .{ .known = equal == (op == .eq) };
         }
-        if (left == .error_union_type and right == .error_union_type) {
-            const a = left.error_union_type;
-            const b = right.error_union_type;
+        if ((left == .optional_union_type) != (right == .optional_union_type)) {
+            _ = try typeId(if (left == .optional_union_type) right else left);
+            return .{ .known = op == .neq };
+        }
+        if (left == .optional_union_type or (left == .error_union_type and right == .error_union_type)) {
+            const a = if (left == .optional_union_type) left.optional_union_type else left.error_union_type;
+            const b = if (right == .optional_union_type) right.optional_union_type else right.error_union_type;
             const equal = a.sameSet(b) and try FunctionType.sameSlot(s, cmp, a.payload, b.payload);
             return .{ .known = equal == (op == .eq) };
         }
@@ -28865,7 +28878,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .function_type = ty };
         }
-        const is_type = local == .function_type or local == .function_pointer_type or local == .type_value or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
+        const is_type = local == .function_type or local == .function_pointer_type or local == .type_value or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
         if (index == singletons and !has_null) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;
         if (type_peer) continue;
@@ -29263,10 +29276,11 @@ fn optionalType(s: *Sema, i: Inst.Index) !?Local {
     const child = try p.typeOperand(p.data(i).un_node.operand);
     if (try s.errorSetType(child)) |set| return .{ .optional_error_type = set };
     if (try s.optionalAggregateType(child)) |ty| return ty;
-    if (child.toIndex()) |idx| if (p.tag(idx) == .decl_val or p.tag(idx) == .field_ptr_load or isTypeQuery(p, idx)) try s.bindLocal(child);
+    if (child.toIndex()) |idx| if (p.tag(idx) == .decl_val or p.tag(idx) == .field_ptr_load or p.tag(idx) == .error_union_type or isTypeQuery(p, idx)) try s.bindLocal(child);
     const ty = if (try s.findLocal(child)) |local| switch (local) {
         .enum_type => |e| return .{ .optional_enum_type = e },
         .error_set => |set| return .{ .optional_error_type = set },
+        .error_union_type => |eu| return .{ .optional_union_type = eu },
         .type_value => |ty| ty,
         else => return null,
     } else p.typeValue(child);
@@ -29492,6 +29506,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         .elem_ptr_load => try s.lowerSubscript(inst, depth),
         .decl_val => try s.rootLocal(inst),
         .field_ptr_load => try s.fieldLocal(inst, depth),
+        .optional_payload_unsafe => try s.infer(arg, depth, null),
         .call, .field_call, .builtin_call => try s.contextualCall(inst, depth, .{ .record = ty }),
         .struct_init, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => return error.TypeMismatch,
@@ -32265,11 +32280,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (value == .fallible) {
                     const call = value.fallible;
-                    // The status and indirect slice belong to this expansion.
-                    if (call.ty == .error_slice and call.ty.errors() != null) {
+                    // An open set needs its identity beside the status, just as at a branch join.
+                    if (captured.open or (call.ty == .error_slice and call.ty.errors() != null)) {
                         if (call.borrows_local) frame.local.data = true;
                         const saved = try s.arena.create(Local);
-                        saved.* = value;
+                        saved.* = if (captured.open) try s.identityUnion(call, &captured) else value;
                         named.inline_locals[index] = saved;
                         break :blk .inline_local;
                     }
@@ -36514,7 +36529,7 @@ fn typeId(local: Local) !std.lang.TypeId {
         .error_union_type => return .error_union,
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",
-        .optional_pointer_type => return .optional,
+        .optional_pointer_type, .optional_union_type => return .optional,
         .nominal_type => |t| return if (t.pointer_mutable != null) .pointer else if (t.isOpaque()) .@"opaque" else error.TypeMismatch,
         .union_type, .reflected_union => return .@"union",
         .type_value => |value| value,
@@ -37478,8 +37493,13 @@ fn errorPeerCode(s: *Sema, value: Local, codes: *ErrorNames) !ir.Ref {
     }
 }
 
-// An anyerror identity cannot fit in the private status byte. Keep it
-// beside the packed payload across the join, with zero for success.
+// The private status byte only identifies an error inside its capture.
+// Keep the identity beside the packed payload, with zero for success.
+fn identityUnion(s: *Sema, call: Emitted, codes: *ErrorNames) !Local {
+    const identity = try s.captureIdentity(.{ .names = codes, .ref = try s.errorStatus(call) });
+    return .{ .identity_union = .{ .call = call, .identity = identity } };
+}
+
 const IdentityJoin = struct {
     payload: ?Program.Scalar = null,
     open: bool = false,
@@ -37489,9 +37509,7 @@ const IdentityJoin = struct {
             var codes: ErrorNames = .empty;
             const value = try s.contextualCall(i, depth, .{ .names = &codes });
             if (value != .fallible) return value;
-            const call = value.fallible;
-            const identity = try s.captureIdentity(.{ .names = &codes, .ref = try s.errorStatus(call) });
-            return .{ .identity_union = .{ .call = call, .identity = identity } };
+            return s.identityUnion(value.fallible, &codes);
         };
         return ctx.value(s, ref, depth);
     }

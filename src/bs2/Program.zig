@@ -5628,6 +5628,9 @@ fn optionalChild(p: *const Program, ref: Inst.Ref, resolver: anytype) !Element {
     if (floatWidth(ref)) |width| return .{ .scalar = .{ .float = width } };
     if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
     const i = ref.toIndex() orelse return p.pointerElement(ref);
+    if (@TypeOf(resolver) != @TypeOf(null) and p.tag(i) == .decl_val) {
+        if (try resolver.siblingResult(ref)) |ty| return if (ty == .record) .{ .record = ty.record } else error.UnsupportedSignature;
+    }
     const ty = if (p.tag(i) == .decl_val)
         try p.result(try p.fieldBody(p.decls.get(try p.declName(ref)) orelse return error.UnsupportedSignature))
     else
@@ -6289,7 +6292,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
             if (try resolver.enumPointer(index, if (generic.captureSlot(p.zir, i)) |slot| .{ .capture = slot } else .{ .named = i })) |elem| break :blk elem;
-            if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
+            if (p.tag(i) == .decl_val) {
+                if (try resolver.siblingResult(ref)) |sibling| if (sibling == .record) break :blk .{ .record = sibling.record };
+                if (try p.recordType(i)) |record| break :blk .{ .record = record };
+            }
             if (index == 0 and passing == .writable and resolver.packedSelf(ref))
                 break :blk try resolver.resolve(&sig, index, ref, &passing);
             break :blk try resolver.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature;
