@@ -2771,6 +2771,47 @@ test "layout queries demand callback defaults even when a scalar keeps the same 
     try testing.expectError(error.ComptimeError, s.begin(record ++ invalid ++ "export fn start() u8 { return @sizeOf(T); }", "start"));
 }
 
+test "callback pointees distinguish generic records without laying out their fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\fn lookup(_: *api.Queue(api.Host.Result)) u8 { return 37; }
+        \\export fn start() u8 {
+        \\    const table = api.Table{ .cb = lookup };
+        \\    _ = table;
+        \\    return 37;
+        \\}
+    ;
+    const host =
+        \\pub const Host = struct {
+        \\    pub const Result = union(enum) { ok: u32, err: u8 };
+        \\    pub const Other = union(enum) { ok: u32, err: u8 };
+        \\};
+    ;
+    const api = host ++ "\n" ++
+        \\pub fn Queue(T: type) type { return struct { item: T, next: ?*@This() }; }
+        \\pub fn Stack(T: type) type { return struct { item: T, next: ?*@This() }; }
+        \\pub const Table = struct { cb: *const fn (*
+    ;
+    const tail = ") u8 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api ++ "Queue(Host.Result)" ++ tail },
+        .{ .path = "other.zig", .bytes = host },
+    };
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[1].bytes = api ++ "Queue(Host.Other)" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    // Same ZIR index, different defining file.
+    files[1].bytes = api ++ "Queue(@import(\"other.zig\").Host.Result)" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = api ++ "Stack(Host.Result)" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = api ++ "Queue(Host.Result)" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 37);
+}
+
 test "record callbacks retain their signatures and rebind default targets" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

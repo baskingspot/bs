@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const Zir = @import("frontend").Zir;
+const names = @import("names");
 
 const generic = @import("root.zig");
 
@@ -121,6 +122,8 @@ pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []co
         } else if (body.len >= 2 and tags[@backingInt(body[0])] == .block_inline) {
             // Keep the whole type body for decode, including any alignment.
             out.* = .{ .callback = ty };
+        } else if (try factoryPointer(&zir, body, ref)) {
+            out.* = .{ .ref = ref };
         } else if (body.len == 1 and body[0].toRef() == ref and generic.captureSlot(zir, body[0]) != null) {
             // Only the enclosing record can identify this parameter.
             out.* = .{ .ref = ref };
@@ -129,6 +132,21 @@ pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []co
         }
     }
     return .{ .params = buf[0..n], .result = result, .noalias_bits = generic.noaliasBits(zir, func, info), .c_convention = result_start != n, .alignment = null, .alignment_body = &.{}, .outer = outer };
+}
+
+/// Accept only the call forming the pointee. Its argument body is checked
+/// when resolving the factory in the parameter's defining file.
+pub fn factoryPointer(zir: *const Zir, body: []const Inst.Index, ref: Inst.Ref) !bool {
+    const i = ref.toIndex() orelse return false;
+    const tags = zir.instructions.items(.tag);
+    if (tags[@backingInt(i)] != .ptr_type) return false;
+    const ptr = zir.instructions.items(.data)[@backingInt(i)].ptr_type;
+    const elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+    const child = elem.toIndex() orelse return false;
+    if (tags[@backingInt(child)] != .call and tags[@backingInt(child)] != .field_call) return false;
+    const tail = try names.setPrefix(zir, body, elem);
+    if (tail.len != 1 or tail[0] != i) return error.UnsupportedSignature;
+    return true;
 }
 
 // Do not drop comptime work when handing just the final operand to Program.

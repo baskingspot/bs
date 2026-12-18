@@ -47,6 +47,18 @@ zon_observed: usize,
 missing: ?Need,
 codes: error_flow.Codes,
 coded_files: usize,
+factory_pointees: std.AutoHashMapUnmanaged(struct { *const Inst.Data, ?*const File, Inst.Ref }, *const Inst.Data),
+
+/// Intern an incomplete identity in the snapshot, never in either file's
+/// reusable arena. Builtin refs are global; instruction refs are file-local.
+pub fn factoryPointee(files: *Files, arena: Allocator, factory: *const Inst.Data, arg: MemberType) !Program.Element {
+    const key = .{ factory, if (arg.ref.toIndex() != null) arg.file else null, arg.ref };
+    if (files.factory_pointees.get(key)) |id| return .{ .incomplete = id };
+    const id = try arena.create(Inst.Data);
+    id.* = factory.*;
+    try files.factory_pointees.put(arena, key, id);
+    return .{ .incomplete = id };
+}
 
 /// A lazy import may arrive after a caller has folded an error integer.
 /// Append names in observation order so existing codes never move.
@@ -106,6 +118,7 @@ pub const empty: Files = .{
     .missing = null,
     .codes = .empty,
     .coded_files = 0,
+    .factory_pointees = .empty,
 };
 
 pub const Input = union(enum) { bytes: [:0]const u8, syntax: *const Program.Syntax };

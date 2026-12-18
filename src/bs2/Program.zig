@@ -4490,7 +4490,7 @@ pub fn returnedStruct(p: *const Program, index: usize, args: []const Argument) !
     return .init(.{ .file = index }, p.returnedOwner(info) orelse return null, info.param_body[0..args.len], args);
 }
 
-fn returnedOwner(p: *const Program, info: Zir.FnInfo) ?Inst.Index {
+pub fn returnedOwner(p: *const Program, info: Zir.FnInfo) ?Inst.Index {
     const b = info.body;
     if (info.ret_ty_ref != .type_type or info.inferred_error_set or b.len != 5 or p.tag(b[0]) != .dbg_stmt or
         p.tag(b[2]) != .restore_err_ret_index_unconditional or p.tag(b[3]) != .dbg_stmt or
@@ -6629,7 +6629,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         sig.passing[i] = if (ptr) |ty| ty.passing else .value;
         const operand = if (ptr) |ty| ty.elem else ref;
         const is_named = if (operand.toIndex()) |index| switch (p.tag(index)) {
-            .decl_val, .field_ptr_load, .import => true,
+            .decl_val, .field_ptr_load, .import, .call, .field_call => true,
             else => false,
         } else false;
         const elem: ?Element = switch (sig.passing[i]) {
@@ -6895,6 +6895,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (ref == .bool_type or floatWidth(ref) != null) break :blk .{ .scalar = try singleChild(ref, passing) };
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
+            if (p.tag(i) == .call or p.tag(i) == .field_call) {
+                if (!try generic.Callback.factoryPointer(&p.zir, param_body[0 .. param_body.len - 1], try p.result(param_body))) return error.UnsupportedSignature;
+                break :blk try resolver.factoryPointee(i);
+            }
             if (try resolver.enumPointer(index, if (generic.captureSlot(p.zir, i)) |slot| .{ .capture = slot } else .{ .named = i })) |elem| break :blk elem;
             if (generic.captureSlot(p.zir, i)) |slot| if (try resolver.capturedRecord(slot)) |r| break :blk .{ .record = r };
             if (p.tag(i) == .decl_val) if (try resolver.siblingResult(ref)) |sibling| if (sibling == .record) break :blk .{ .record = sibling.record };

@@ -9533,8 +9533,40 @@ const NamedParams = struct {
         return params.incompleteType(.{ .file = s.files.by_path.getIndex(def.file.path).?, .container = owner, .name = def.prefix });
     }
 
+    pub fn factoryPointee(params: *NamedParams, i: Inst.Index) !Program.Element {
+        const s = params.sema;
+        const p = &params.file.program;
+        const scope = if (params.enclosing) |e| e.container() else null;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const target = try PointerLayout.bindFactory(s, params.file, scope, i, &reached);
+        const factory = &target.file.program.zir.instructions.items(.data)[@backingInt(target.owner)];
+
+        const body = target.argument;
+        const arg = try Program.generic.operand(p.zir, i, body[body.len - 1]);
+        var ty: Files.MemberType = .{ .file = params.file, .ref = arg };
+        if (body.len != 1) {
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try SetWalk.path(p, body[0 .. body.len - 1], arg, &fields);
+            var origin: Files.Origin = .empty;
+            ty = try s.files.memberType(s.arena, params.file, scope, path, &reached, &origin);
+        }
+        if (namespace.containerIndex(&ty.file.program.zir, ty.ref) == null) {
+            if (ty.ref.toIndex() != null) return error.UnsupportedSignature;
+            _ = try ty.file.program.typeValue(ty.ref).scalar();
+        }
+        try s.visit(reached.items);
+        return s.files.factoryPointee(s.evaluation.symbols, factory, ty);
+    }
+
     pub fn fileRecord(params: *NamedParams, ref: Inst.Ref, comptime role: enum { value, pointer, callback, field }) !?(if (role == .value) *const Program.Record else Program.Element) {
         const s = params.sema;
+        if (role == .callback) if (ref.toIndex()) |i| {
+            const tag = params.file.program.tag(i);
+            if (tag == .call or tag == .field_call) {
+                const elem = try params.factoryPointee(i);
+                return elem;
+            }
+        };
         // selfType already handled complete receivers. Direct @This() has
         // no alias to follow, but denotes the same namespace as a named one.
         if (role == .pointer) if (ref.toIndex()) |i| {
@@ -24774,37 +24806,52 @@ const PointerLayout = struct {
         return shape.layout;
     }
 
-    // Layout needs the carrier. Preserve the declaration separately so the
-    // initializer never interprets a caller instruction in the factory.
-    fn factoryRecord(s: *Sema, arena: Allocator, file: *const Files.File, owner: Inst.Index, field: aggregate.Field, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
+    fn bindFactory(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !struct {
+        file: *const Files.File,
+        index: usize,
+        owner: Inst.Index,
+        params: []const Inst.Index,
+        argument: []const Inst.Index,
+    } {
         const p = &file.program;
-        const i = field.ty.toIndex().?;
-        if ((try names.setPrefix(&p.zir, field.type_body, field.ty)).len != 1) return error.UnsupportedSignature;
         const call = try names.setCall(&p.zir, i);
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, call.callee, call.field, &fields);
-        const scope: ?names.Container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
         if (path.start == .decl and try names.lookup(&p.zir, &p.decls, scope, path.start.decl) != .file) return error.UnsupportedSignature;
         var origin: Files.Origin = .empty;
         const target = try s.files.bind(.factory, s.arena, file, path, reached, &origin);
         const callee = &target.file.program;
         var params: [Program.max_parameters]Program.generic.Parameter = undefined;
         var site: Program.generic.Site = .declaration;
-        const sig = try callee.genericSignature(callee.decls.values()[target.index], &params, null, null, &site) orelse return error.UnsupportedSignature;
+        const decl = callee.decls.values()[target.index];
+        const sig = try callee.genericSignature(decl, &params, null, null, &site) orelse return error.UnsupportedSignature;
         if (sig.params.len != 1 or !sig.params[0].is_comptime or !sig.params[0].isTypeArgument()) return error.UnsupportedSignature;
-
-        var nominal: ?Program.Factory.Nominal = null;
-        const arg = try factoryArgument(s, file, scope, i, call.argument, reached, &nominal);
-        const args = try arena.dupe(Program.Argument, &.{.{ .type_arg = arg }});
-        const factory = try arena.create(Program.Factory);
-        factory.* = try callee.returnedStruct(target.index, args) orelse return error.UnsupportedSignature;
-        factory.nominal = nominal;
-        const decl = callee.zir.getStructDecl(factory.owner);
-        if (decl.layout != .@"extern") return error.UnsupportedSignature;
-        for (decl.decls) |member| {
+        const info = callee.zir.getFnInfo((try callee.result(decl.value_body.?)).toIndex().?);
+        const owner = callee.returnedOwner(info) orelse return error.UnsupportedSignature;
+        for (callee.zir.typeDecls(owner)) |member| {
             const d = callee.zir.getDeclaration(member);
             if (d.kind == .@"comptime" or d.linkage == .@"export") return error.UnsupportedDeclaration;
         }
+        return .{ .file = target.file, .index = target.index, .owner = owner, .params = info.param_body[0..1], .argument = call.argument };
+    }
+
+    // Layout needs the carrier. Preserve the declaration separately so the
+    // initializer never interprets a caller instruction in the factory.
+    fn factoryRecord(s: *Sema, arena: Allocator, file: *const Files.File, owner: Inst.Index, field: aggregate.Field, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
+        const p = &file.program;
+        const i = field.ty.toIndex().?;
+        if ((try names.setPrefix(&p.zir, field.type_body, field.ty)).len != 1) return error.UnsupportedSignature;
+        const scope: ?names.Container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
+        const target = try bindFactory(s, file, scope, i, reached);
+        const callee = &target.file.program;
+        var nominal: ?Program.Factory.Nominal = null;
+        const arg = try factoryArgument(s, file, scope, i, target.argument, reached, &nominal);
+        const args = try arena.dupe(Program.Argument, &.{.{ .type_arg = arg }});
+        const factory = try arena.create(Program.Factory);
+        factory.* = .init(.{ .file = target.index }, target.owner, target.params, args);
+        factory.nominal = nominal;
+        const decl = callee.zir.getStructDecl(factory.owner);
+        if (decl.layout != .@"extern") return error.UnsupportedSignature;
         const record = try factory.layout(arena, callee);
         for (record.fields) |f| if (f.ty != .scalar and f.ty != .layout_only) return error.UnsupportedSignature;
         return record;
