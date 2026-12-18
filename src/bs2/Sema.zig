@@ -318,6 +318,7 @@ reason: ?Reason,
 baseline: Ast.Node.Index,
 diagnostic: ?Diagnostic,
 failed_decl: ?Failure,
+failed_expr: ?Failure,
 rejected: ?struct { ref: Inst.Ref, value: Local },
 
 // Unlike location (the lowering cursor), this identifies a declaration
@@ -333,6 +334,28 @@ pub const Failure = struct {
 
 pub fn failedDeclaration(s: *const Sema) Failure {
     return s.failed_decl orelse .init(s.caller);
+}
+
+// Save the innermost source-bearing instruction only on failure. Outer
+// conversions and lookups can still supply a more specific diagnostic.
+fn expressionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, ref: Inst.Ref) void {
+    if (s.diagnostic != null or s.failed_expr != null or s.failed_decl != null) return;
+    const i = ref.toIndex() orelse return;
+    const p = &file.program;
+    const offset = switch (Inst.Tag.data_tags[@backingInt(p.tag(i))]) {
+        .un_node => p.data(i).un_node.src_node,
+        .pl_node => p.data(i).pl_node.src_node,
+        .node => p.data(i).node,
+        else => return,
+    };
+    if (offset != .zero) s.failed_expr = .{ .file = file, .node = offset.toAbsolute(baseline) };
+}
+
+pub fn failureDiagnostic(s: *const Sema, err: anyerror) ?Diagnostic {
+    if (s.diagnostic) |d| return d;
+    const expr = s.failed_expr orelse return null;
+    if (err == error.OutOfMemory) return null;
+    return sourceDiagnostic(expr.file, expr.file.program.tree.nodeToSpan(expr.node), s.reason orelse .{ .expression_failure = err });
 }
 
 fn signatureFailure(s: *Sema, decl: Files.Decl, err: anyerror) anyerror {
@@ -378,6 +401,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .baseline = undefined,
         .diagnostic = null,
         .failed_decl = null,
+        .failed_expr = null,
         .rejected = null,
     };
 }
@@ -1748,6 +1772,7 @@ fn coerceScalar(s: *Sema, value: ScalarValue, expected: ?Program.Scalar) !Scalar
 }
 
 fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!ScalarValue {
+    errdefer s.expressionFailure(file, baseline, ref);
     if (depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
     walk.remaining -= 1;
     const p = &file.program;
@@ -2516,6 +2541,7 @@ fn enumValue(s: *Sema, i: Inst.Index, ty: *const Enum, value: Local) !Local {
 fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(ref)) |local| return local;
+    errdefer s.expressionFailure(s.file, s.baseline, ref);
     if (ref == .void_value) return .void_value;
     if (ref == .empty_tuple) return .{ .tuple = &.{} };
     const arg_type = if (expected != null and expected.? == .integer) expected.?.integer else null;
@@ -5034,6 +5060,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     }
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
+    errdefer s.expressionFailure(s.file, s.baseline, condition);
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
         .compile_error => return s.compileError(cmp),
         .is_non_null => {
@@ -5772,6 +5799,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Emitted {
 }
 
 fn callResult(s: *Sema, i: Inst.Index, depth: u32, forward_payload: ?ir.Ref) anyerror!CallResult {
+    errdefer s.expressionFailure(s.file, s.baseline, i.toRef());
     const p = &s.file.program;
     const d = p.data(i);
     var target: names.Path = undefined;
@@ -5868,7 +5896,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, forward_payload: ?ir.Ref) any
     }
     const skip: u8 = @intFromBool(receiver != null);
     if (args.len + skip != sig.count) {
-        s.reason = .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len + skip) } };
+        // Point at the callee, not the call node's opening parenthesis.
+        s.report(s.file, p.tree.tokenToSpan(p.tree.firstToken(node)), .{ .argument_count = .{ .expected = sig.count, .found = @intCast(args.len + skip) } });
         return error.ArgumentCount;
     }
     // Infer and emit each argument once. Nested calls precede the outer
@@ -6088,6 +6117,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Pro
     errdefer {
         s.diagnostic = child.diagnostic;
         s.failed_decl = child.failedDeclaration();
+        s.failed_expr = child.failed_expr;
         s.reason = child.reason;
         s.location = child.location;
         s.error_file = child.error_file orelse decl.file;
@@ -6501,6 +6531,7 @@ fn syscall(s: *Sema, i: Inst.Index, depth: u32) !Operand {
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(ref)) |local| return if (local == .integer) local.integer else error.UnsupportedExpression;
+    errdefer s.expressionFailure(s.file, s.baseline, ref);
     if (ref == .zero or ref == .one) return .{ .literal = @intFromBool(ref == .one) };
     if (ref == .negative_one) return .{ .literal = -1 };
     if (ref == .zero_u1 or ref == .one_u1) return Operand.typed(s.file.program.countType(.u1_type).?, try s.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(ref == .one_u1) } }));

@@ -9,6 +9,39 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "unsupported nested expression follows the imported function across revisions" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn main() u8 { return @intFromFloat(lib.run(4)); }
+    };
+    const good = "pub fn run(x: f32) f32 { return x; }";
+    const bad =
+        \\pub fn run(x: f32) f32 {
+        \\    return 1.0 +
+        \\        @sqrt(x);
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var path: [64]u8 = undefined;
+    s.failure_path = &path;
+    inline for (.{ "", "const pad = 1;\n\n" }, .{ 3, 5 }) |prefix, line| {
+        const image = try s.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = prefix ++ good } }, "main");
+        defer gpa.free(image);
+        try testing.expect(s.diagnostic == null);
+        const source = prefix ++ bad;
+        try testing.expectError(error.UnsupportedExpression, s.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = source } }, "main"));
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expect(s.failed_decl == null);
+        try testing.expectEqualStrings("@sqrt(x)", source[d.span.start..d.span.end]);
+        try testing.expectEqual(d.span.start, d.span.main);
+        var buf: [128]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try d.write(&w);
+        try testing.expectFmt(w.buffered(), "lib.zig:{d}:9: error: UnsupportedExpression while analyzing expression\n", .{line});
+    }
+}
+
 test "a redirected type query demands its body without taking the runtime call slot" {
     const body = "export fn main() usize { return @sizeOf(@TypeOf(lib.probe())) + lib.run(); }";
     const left = "const lib = @import(\"a.zig\");\n";

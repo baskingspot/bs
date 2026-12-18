@@ -134,6 +134,7 @@ const Graph = struct {
             // Locations and diagnostic names borrow the revision's source.
             parent.diagnostic = sema.diagnostic;
             parent.failed_decl = sema.failedDeclaration();
+            parent.failed_expr = sema.failed_expr;
             if (sema.reason) |reason| {
                 parent.reason = reason;
                 parent.location = sema.location;

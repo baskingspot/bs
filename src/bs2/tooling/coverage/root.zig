@@ -692,12 +692,17 @@ test "isolated blockers follow the failing declaration across files and reset be
         \\    @compileError("first");
         \\}
         \\pub fn wide(x: u256) void { _ = x; }
+        \\pub fn run(x: f32) f32 {
+        \\    return 1.0 +
+        \\        @sqrt(x);
+        \\}
     });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/a.zig", .data =
         \\const dep = @import("dep.zig");
         \\test "import" { dep.bad(); }
         \\test "signature" { dep.wide(1); }
         \\test "local" { @compileError("next"); }
+        \\test "expression" { _ = dep.run(4); }
         \\test "ok" {}
     });
     var rows = Io.Writer.Allocating.init(testing.allocator);
@@ -707,6 +712,7 @@ test "isolated blockers follow the failing declaration across files and reset be
         \\{"path":"sub/a.zig","name":"a.test.import","result":"blocked","blocker":"ComptimeError","site":{"path":"sub/dep.zig","line":3,"column":5,"kind":"diagnostic"}}
         \\{"path":"sub/a.zig","name":"a.test.signature","result":"blocked","blocker":"UnsupportedSignature","site":{"path":"sub/dep.zig","line":5,"column":1,"kind":"declaration"}}
         \\{"path":"sub/a.zig","name":"a.test.local","result":"blocked","blocker":"ComptimeError","site":{"path":"sub/a.zig","line":4,"column":16,"kind":"diagnostic"}}
+        \\{"path":"sub/a.zig","name":"a.test.expression","result":"blocked","blocker":"UnsupportedExpression","site":{"path":"sub/dep.zig","line":8,"column":9,"kind":"diagnostic"}}
         \\{"path":"sub/a.zig","name":"a.test.ok","result":"pass","blocker":null}
         \\
     , rows.written());

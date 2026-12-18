@@ -305,7 +305,7 @@ const Snapshot = struct {
                 var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 sema.checkDeclaration(check.index) catch |err| {
                     if (err == error.MissingFile) return s.files.missing.?;
-                    try session.saveFailure(&sema);
+                    try session.saveFailure(&sema, err);
                     return err;
                 };
                 try queue.follow(s, &sema, &targets);
@@ -362,7 +362,7 @@ const Snapshot = struct {
                         return s.files.missing.?;
                     }
                     if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
-                    try session.saveFailure(&sema);
+                    try session.saveFailure(&sema, err);
                     return err;
                 };
                 const input = try s.pending.allocator().create(ir.Function);
@@ -628,8 +628,8 @@ pub fn cancel(s: *Session) void {
     s.rollback();
 }
 
-fn saveFailure(s: *Session, sema: *const Sema) !void {
-    if (sema.diagnostic) |d| {
+fn saveFailure(s: *Session, sema: *const Sema, err: anyerror) !void {
+    if (sema.failureDiagnostic(err)) |d| {
         return s.saveDiagnostic(d);
     } else if (sema.reason) |reason| {
         try s.saveDiagnostic(.at((sema.error_file orelse sema.file).path, sema.location, reason));
