@@ -290,7 +290,7 @@ fn unalias(p: *const Program, operand: Inst.Ref, aliases: ?*std.ArrayList(usize)
         const decl = p.decls.values()[index];
         try p.checkDecl(decl);
         if (decl.type_body != null) return error.UnsupportedExpression;
-        ref = (try p.scalarInit(decl)).operand;
+        ref = (try p.scalarInit(decl, null)).operand;
         if (aliases) |list| list.appendAssumeCapacity(index);
     }
     return error.NameTooDeep;

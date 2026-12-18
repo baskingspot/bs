@@ -417,6 +417,37 @@ fn buildTests(s: *Session, sources: []const Session.Source) ![]u8 {
     return s.finish();
 }
 
+test "unsupported scalar declarations point to the rejected part across moves and replay" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes = "export fn main() u8 { return @import(\"lib.zig\").answer; }" };
+    const alias = "pub const answer = n;\n";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var path: [64]u8 = undefined;
+    s.failure_path = &path;
+    inline for (.{ alias, "const pad = 1;\n\n" ++ alias }, .{ 2, 4 }) |prefix, line| {
+        const good: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "const n: u8 = 42;" };
+        try tests.checkFiles(&s, &.{ root, good }, "main", 42);
+        inline for (.{
+            .{ "const n: ?[3][]const u8 = undefined;", "?[3][]const u8", 10 },
+            .{ "const n: u8 = get(42); fn get(x: u8) u8 { return x; }", "get(42)", 18 },
+            .{ "const n = switch (blk: {\n var x = 0; defer x = 1; break :blk x;\n}) { else => |i| i };", "switch", 11 },
+        }) |case| {
+            const source = prefix ++ case[0];
+            try testing.expectError(error.UnsupportedExpression, s.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = source } }, "main"));
+            const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+            try testing.expect(s.failed_decl == null);
+            try testing.expectEqualStrings("lib.zig", d.file);
+            try testing.expectEqual(line, d.location.line);
+            try testing.expectEqualStrings(case[1], source[d.span.start..d.span.end]);
+            try testing.expectEqual(case[2], d.location.column);
+            try testing.expectEqual(prefix.len + case[2] - 1, d.span.main);
+            try tests.checkFiles(&s, &.{ root, good }, "main", 42);
+            try testing.expectEqual(1, s.committed.?.reused);
+            try testing.expect(s.diagnostic == null and s.failed_decl == null);
+        }
+    }
+}
+
 test "direct imports check each alias and diagnose the defining file after rollback" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");

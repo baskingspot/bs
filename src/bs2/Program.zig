@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const aggregate = @import("aggregate");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const error_flow = @import("error_flow");
+const expression_site = @import("expression_site");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
@@ -1869,10 +1870,16 @@ pub fn scalarCastType(p: *const Program, ref: Inst.Ref) !Scalar {
     return p.typeValue(ty).scalar();
 }
 
-pub fn scalarInit(p: *const Program, decl: Decl) !struct { ty: ?Scalar, operand: Inst.Ref } {
+pub fn scalarInit(p: *const Program, decl: Decl, site: ?*expression_site.Scalar) !struct { ty: ?Scalar, operand: Inst.Ref } {
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
-    const ty = try p.scalarDeclType(decl);
+    const ty = p.scalarDeclType(decl) catch |err| {
+        if (site) |part| part.* = .annotation;
+        return err;
+    };
     const body = decl.value_body orelse return error.UnsupportedExpression;
+    errdefer if (site) |part| {
+        part.* = .initializer;
+    };
     return .{ .ty = ty, .operand = try p.scalarBody(body) };
 }
 

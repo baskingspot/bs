@@ -13,6 +13,7 @@ const LookupError = @import("diagnostic").LookupError;
 const Reason = @import("diagnostic").Reason;
 const enum_decl = @import("enum_decl");
 const error_flow = @import("error_flow");
+const expression_site = @import("expression_site");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
@@ -386,15 +387,8 @@ pub fn failedDeclaration(s: *const Sema) Failure {
 // conversions and lookups can still supply a more specific diagnostic.
 fn expressionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, ref: Inst.Ref) void {
     if (s.diagnostic != null or s.failed_expr != null or s.failed_decl != null) return;
-    const i = ref.toIndex() orelse return;
-    const p = &file.program;
-    const offset = switch (Inst.Tag.data_tags[@backingInt(p.tag(i))]) {
-        .un_node => p.data(i).un_node.src_node,
-        .pl_node => p.data(i).pl_node.src_node,
-        .node => p.data(i).node,
-        else => return,
-    };
-    if (offset != .zero) s.failed_expr = .{ .file = file, .node = offset.toAbsolute(baseline) };
+    const node = expression_site.instruction(file.program.zir, baseline, ref) orelse return;
+    s.failed_expr = .{ .file = file, .node = node };
 }
 
 pub fn failureDiagnostic(s: *const Sema, err: anyerror) ?Diagnostic {
@@ -2043,14 +2037,20 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
 
 fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32) anyerror!ScalarValue {
     const p = &bound.file.program;
-    const node = if (p.tree.fullVarDecl(bound.decl.src_node)) |v| v.ast.init_node.unwrap() orelse bound.decl.src_node else bound.decl.src_node;
+    var site: expression_site.Scalar = .declaration;
     errdefer if (s.error_file == null) {
+        const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse bound.decl.src_node;
         s.error_file = bound.file;
         s.failed_decl = .{ .file = bound.file, .node = bound.decl.src_node };
         s.conversionFailure(bound.file, node);
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
     };
-    const init_value = try p.scalarInit(bound.decl);
+    const init_value = p.scalarInit(bound.decl, &site) catch |err| {
+        if (err == error.UnsupportedExpression and s.failed_expr == null and s.failed_decl == null) {
+            if (site.node(p.tree, bound.decl.src_node)) |node| s.failed_expr = .{ .file = bound.file, .node = node };
+        }
+        return err;
+    };
     const value = try s.scalarExpr(bound.file, init_value.operand, walk, depth, bound.decl.src_node);
     return s.coerceScalar(value, init_value.ty);
 }
