@@ -3506,7 +3506,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     }
     const ordinary_const = decl.kind == .@"const" and !p.selfInitializer(decl);
     if (ordinary_const) {
-        if (p.tag(i) == .field_ptr_load) if (try s.selfRecordConstant(owner, decl)) |value| return value;
+        if (p.tag(i) == .field_ptr_load) if (try s.selfRecordConstant(owner, decl, null)) |value| return value;
         if (try p.constantArray(decl)) |array| {
             if (array.pointer) if (try functionPointerArray(p, array.init.ty)) |proto| {
                 // Initializers resolve unqualified functions in the table's namespace.
@@ -19599,33 +19599,44 @@ fn literalOwner(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
 }
 
 fn recordLiteral(s: *Sema, record: *const Program.Record, name: []const u8) !Local {
-    const p = &s.file.program;
-    if (!std.mem.eql(u8, record.file, s.file.path)) return error.UnsupportedExpression;
-    const decl = if (record.fileOwned()) blk: {
+    const file = s.files.by_path.get(record.file).?;
+    const p = &file.program;
+    if (record.fileOwned()) {
         const index = p.decls.getIndex(record.name) orelse return error.UnsupportedExpression;
         const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(record.inst), name) orelse return error.MissingMember;
         const decl = p.zir.getDeclaration(member);
+        if (file != s.file and !decl.is_pub) return error.PrivateFunction;
         try p.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
         // Layout alone cannot guard a folded initializer across edits.
-        try s.reads.append(s.arena, .declSource(p, index));
-        break :blk decl;
-    } else try s.localMember(try s.localOrdinal(record.inst), name);
+        if (file == s.file) try s.reads.append(s.arena, .declSource(p, index)) else try s.visit(&.{});
+        return try s.selfRecordConstant(record.inst, decl, .{ .file = file, .record = record, .symbol = file.symbols[index] }) orelse error.TypeMismatch;
+    }
+    if (file != s.file) return error.UnsupportedExpression;
+    const decl = try s.localMember(try s.localOrdinal(record.inst), name);
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
-    return try s.selfRecordConstant(record.inst, decl) orelse error.TypeMismatch;
+    return try s.selfRecordConstant(record.inst, decl, null) orelse error.TypeMismatch;
 }
 
-fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl) anyerror!?Local {
-    const p = &s.file.program;
+fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?struct { file: *const Files.File, record: *const Program.Record, symbol: []const u8 }) anyerror!?Local {
+    const file = if (named) |n| n.file else s.file;
+    const p = &file.program;
     const annotation = decl.type_body orelse return null;
     const optional = annotation.len == 3 and names.isThis(&p.zir, annotation[0].toRef()) and p.tag(annotation[1]) == .optional_type and
         p.data(annotation[1]).un_node.operand == annotation[0].toRef() and try p.result(annotation) == annotation[1].toRef();
     const address = try p.isConstSelfPointer(annotation);
-    if (!optional and !address and !try p.isThisBody(annotation)) return null;
+    if (!optional and !address and !try p.isThisBody(annotation)) {
+        if (named == null or annotation.len != 2 or p.tag(annotation[0]) != .decl_val or try p.result(annotation) != annotation[0].toRef()) return null;
+        const name = try p.declName(annotation[0].toRef());
+        if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) != null) return null;
+        if (namespace.container(&p.zir, p.decls.get(name) orelse return null) != owner) return null;
+    }
+    if (address and file != s.file) return error.UnsupportedExpression;
     const body = decl.value_body orelse return null;
     const rhs = try p.result(body);
     const init_inst = rhs.toIndex() orelse return null;
     if (p.tag(init_inst) != .struct_init and p.tag(init_inst) != .struct_init_empty_result and p.tag(init_inst) != .struct_init_ref) return null;
-    const record = try s.bodyRecord(owner) orelse return null;
+    const record = if (named) |n| n.record else try s.bodyRecord(owner) orelse return null;
     // Never replay a block or a call as a literal in the caller's frame.
     for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
         .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .int, .negate, .float, .float128 => {},
@@ -19635,7 +19646,10 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl) anyerror!
     if (address) return .{ .record = .{ .ty = record, .ptr = try s.staticRecordAddress(record, false, rhs, 0), .borrow = .immutable_data } };
     const literal = try s.readStruct(p, init_inst);
     if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration) return error.TypeMismatch;
-    const value = try s.recordInit(.{ .record = record }, literal.fields, null, 0);
+    const value = if (file == s.file)
+        try s.recordInit(.{ .record = record }, literal.fields, null, 0)
+    else
+        try s.emitLiteral(.init(file, decl, named.?.symbol), record, literal, 0);
     return if (optional) .{ .optional_record = value.record } else value;
 }
 

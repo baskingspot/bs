@@ -204,6 +204,32 @@ test "file record literal invalidates a caller even when the layout stays the sa
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "imported record declaration literals recheck value, visibility and nominal type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Other = struct { n: u8 };
+        \\pub const Stamp = struct { n: u8,
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Stamp = @import("stamp.zig").Stamp;
+        \\fn read() Stamp { return .zero; }
+        \\export fn start() u8 { return read().n; }
+        },
+        .{ .path = "stamp.zig", .bytes = prefix ++ "pub const zero: Stamp = .{ .n = 0 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 0);
+    files[1].bytes = prefix ++ "pub const zero: Stamp = .{ .n = 37 }; };";
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[1].bytes = prefix ++ "const zero: Stamp = .{ .n = 37 }; };";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    files[1].bytes = prefix ++ "pub const zero: Other = .{ .n = 37 }; };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = prefix ++ "pub const zero: @This() = .{ .n = 53 }; };";
+    try tests.checkFiles(&s, &files, "start", 53);
+}
+
 test "record declaration literals reject a different owner with the same fields" {
     inline for (.{ ".item", ".make()" }) |rhs| {
         var s = Session.init(gpa);
