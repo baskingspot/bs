@@ -664,7 +664,8 @@ pub fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*cons
         .captured = false,
         .file = p.file_path,
         .inst = inst,
-        .name = name,
+        // Qualified names are built in the resolving function's scratch arena.
+        .name = try arena.dupe(u8, name),
         .variants = variants,
         .has_slice = has_slice,
         .tag_offset = storage.tag_offset.?,
@@ -5183,10 +5184,6 @@ pub const Signature = struct {
                 return;
             };
             if (spec.wrapper == .fallible) {
-                if (try p.taggedResult(spec.result.ref, set)) |tagged| {
-                    sig.result = tagged;
-                    return;
-                }
                 if (try p.namedErrorResult(spec.result.ref, set, resolver, context)) |ty| {
                     sig.result = ty;
                     return;
@@ -5426,6 +5423,7 @@ pub const Signature = struct {
             .error_scalar => |*r| r.errors = dest,
             .error_single => |*r| r.errors = dest,
             .error_record => |*r| r.errors = dest,
+            .error_tagged => |*r| r.errors = dest,
             .error_void => adjusted.error_void = dest,
             else => return false,
         }
@@ -5698,14 +5696,24 @@ pub fn mainParameter(p: *const Program, decl: Decl) !?Main {
     return .{ .param = param, .ty = try p.result(body), .result = try p.functionResult(decl, info, null, null), .body = info.body };
 }
 
-fn taggedResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet) !?Result {
-    if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
-    const name = try p.declName(ref);
-    const decl = p.decls.get(name) orelse return null;
-    const body = decl.value_body orelse return null;
-    if (body.len != 2 or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .union_decl) return null;
-    if (try p.result(try p.fieldBody(decl)) != body[0].toRef()) return error.UnsupportedSignature;
-    return .{ .error_tagged = .{ .payload = try p.taggedField(name, body[0]), .errors = set } };
+fn taggedResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anytype) !?Result {
+    var i = ref.toIndex() orelse return null;
+    if (p.tag(i) == .decl_val) {
+        const name = try p.declName(ref);
+        const index = p.decls.getIndex(name) orelse return null;
+        const decl = p.decls.values()[index];
+        const body = decl.value_body orelse return null;
+        i = (try p.result(body)).toIndex() orelse return null;
+        if (body.len == 2 and body[0] == i and p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl) {
+            _ = try p.fieldBody(decl);
+            // The producer embeds tag ordinals even when the layout stays the same.
+            if (@TypeOf(resolver) != @TypeOf(null)) try resolver.observeHelper(index);
+            return .{ .error_tagged = .{ .payload = try p.taggedField(name, i), .errors = set } };
+        }
+    }
+    if (@TypeOf(resolver) == @TypeOf(null) or (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load)) return null;
+    const tagged = try resolver.taggedResult(ref) orelse return null;
+    return .{ .error_tagged = .{ .payload = tagged, .errors = set } };
 }
 
 fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
@@ -5744,6 +5752,7 @@ fn namedSignatureType(p: *const Program, i: Inst.Index) bool {
 }
 
 fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anytype, context: ?Context) !?Result {
+    if (try p.taggedResult(ref, set, resolver)) |tagged| return tagged;
     const payload = try p.namedResult(ref, false, resolver, context) orelse return null;
     return switch (payload) {
         .record => |record| .{ .error_record = .{ .payload = record, .errors = set } },
@@ -5992,7 +6001,6 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
         if (ty.payload == .noreturn_type) break :blk .{ .error_never = set };
         if (ty.payload == .u128_type) break :blk .{ .error_wide = .{ .payload = try Int.init(.unsigned, 128), .errors = set } };
-        if (try p.taggedResult(ty.payload, set)) |tagged| break :blk tagged;
         if (ty.nested_payload) |inner| {
             const record = try p.resultRecord(inner, resolver, context) orelse return error.UnsupportedSignature;
             break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional_union } };
@@ -6108,6 +6116,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         if (payload == .void_type) return .{ .error_void = set };
         if (try pointer.decode(&p.zir, payload)) |ptr| if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
         if (record) |r| return .{ .error_record = .{ .payload = r, .errors = set } };
+        if (try p.taggedResult(payload, set, resolver)) |tagged| return tagged;
         return Result.errorScalar(try p.callbackScalar(payload, .result), set orelse return error.UnsupportedSignature);
     };
     return .{ .scalar = try p.callbackScalar(ref, .result) };

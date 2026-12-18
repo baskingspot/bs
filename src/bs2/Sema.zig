@@ -3957,8 +3957,6 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     if (result.slicePayload()) |slice| try s.observeElement(slice.elem);
     if (result.indirectLayout() != null) {
         s.return_ptr = try s.parameter(try layout.hiddenReturn(), .qword);
-        // The producer embeds tag ordinals even when the layout stays the same.
-        if (result == .error_tagged) try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(result.error_tagged.payload.name).?));
     }
     // IR numbers parameters by value index. Emit constants only after
     // all runtime parameters, even when the source interleaves them.
@@ -9339,6 +9337,18 @@ const NamedParams = struct {
             .layout = storage.layout,
         };
         return .{ .tagged = tagged };
+    }
+
+    pub fn taggedResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record.Tagged {
+        const s = params.sema;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const target = try names.read(&params.file.program.zir, ref, null, &fields);
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const def = try s.typeDefinition(params.file, target, &reached);
+        const name = def.union_name orelse return null;
+        const tagged = try def.file.program.taggedField(name, def.extended().?);
+        try s.visit(reached.items);
+        return tagged;
     }
 
     pub fn resolveResult(params: *NamedParams, ref: Inst.Ref, optional: bool) !Program.Result {

@@ -1966,6 +1966,54 @@ test "indirect calls snapshot imported tagged unions and check nominal parameter
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "indirect calls return imported tagged unions through the success slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub const Operation = union(enum) {
+        \\    cancel, read: u64, flush,
+        \\    pub const Result = union(enum) { done, count: u64 };
+        \\};
+        \\pub const Result = union(enum) { done, count: u64 };
+        \\pub const Cancelable = error{Canceled};
+        \\pub const Table = struct { operate: *const fn (?*anyopaque, Operation) Cancelable!Operation.Result };
+        \\pub fn dispatch(table: *const Table, op: Operation) Cancelable!Operation.Result {
+        \\    return table.operate(null, op);
+        \\}
+    ;
+    const root =
+        \\const api = @import("api.zig");
+        \\const Output = api.Output;
+        \\fn operate(_: ?*anyopaque, op: api.Operation) api.Cancelable!Output {
+        \\    if (op == .cancel) return error.Canceled;
+        \\    if (op == .flush) return .done;
+        \\    return .{ .count = op.read + 7 };
+        \\}
+        \\export fn start() u8 {
+        \\    const table = api.Table{ .operate = operate };
+        \\    const r = api.dispatch(&table, .{ .read = 0x100000003 }) catch return 1;
+        \\    const f = api.dispatch(&table, .flush) catch return 3;
+        \\    if (r != .count or r.count != 0x10000000a) return 2;
+        \\    if (f != .done) return 4;
+        \\    _ = api.dispatch(&table, .cancel) catch return 42;
+        \\    return 5;
+        \\}
+    ;
+    const valid = api ++ "pub const Output = Operation.Result;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = valid },
+    };
+    const image = try s.compileFiles(&files, "start");
+    defer s.gpa.free(image);
+    try tests.checkImage(&files, "start", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    files[1].bytes = api ++ "pub const Output = Result;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = valid;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "indirect calls pass nullable contexts and nested records by value" {
     const head =
         \\const File = struct { handle: i32, flags: Flags };
