@@ -239,6 +239,30 @@ test "C variadic output pointer and named stack word precede the first unnamed w
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "C variadic many pointers take one word each across the GP boundary" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn third(text: [*:0]const u8) u8 { return text[2]; }
+        \\fn read(_: c_int, _: c_int, _: c_int, _: c_int, _: c_int, ...) callconv(.c) c_int {
+        \\    var ap = @cVaStart();
+        \\    defer @cVaEnd(&ap);
+        \\    const text = @cVaArg(&ap, [*:0]const u8);
+        \\    const out = @cVaArg(&ap, [*]u8);
+        \\    out[1] = third(text);
+        \\    return @cVaArg(&ap, c_int);
+        \\}
+        \\export fn start() c_int {
+        \\    var buf = [2]u8{ 0, 0 };
+        \\    const n = read(1, 2, 3, 4, 5, @as([*:0]const u8, "hello"), @as([*]u8, &buf), @as(c_int, 42));
+        \\    if (buf[1] != 'l') return 1;
+        \\    return n;
+        \\}
+    , "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "C variadic calls infer both arms without a formal argument type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

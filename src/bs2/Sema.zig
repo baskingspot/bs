@@ -15386,13 +15386,12 @@ fn vaArg(s: *Sema, i: Inst.Index) !Local {
     const arg = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
     const cursor = try s.vaList(arg.lhs);
     if (try pointer.decode(&p.zir, arg.rhs)) |ptr| {
-        if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
-        return .{ .pointer = .{
-            .ty = try Program.intType(ptr.elem),
+        if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return error.UnsupportedSignature;
+        const child: Program.Element = .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } };
+        return (OptionalSingle{
+            .ty = .{ .child = child, .passing = ptr.passing, .nested = false },
             .ptr = try s.add(.{ .width = .qword, .kind = .{ .va_arg = cursor } }),
-            .writable = ptr.passing == .writable,
-            .local_storage = false,
-        } };
+        }).payload();
     }
     const ty = try Program.varArgInt(try Program.intType(arg.rhs));
     return .{ .integer = .typed(ty, try s.add(.{ .width = Program.storageWidth(ty), .kind = .{ .va_arg = cursor } })) };
@@ -33371,6 +33370,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 break :blk operand.value.ref;
             },
             .pointer => |ptr| if (s.snapshot_loop) return error.UnsupportedBody else ptr.ptr,
+            .slice_ptr => |ptr| if (s.snapshot_loop) return error.UnsupportedBody else ptr.ptr,
             else => return error.UnsupportedSignature,
         };
     };
