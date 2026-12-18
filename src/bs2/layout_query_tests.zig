@@ -5,6 +5,21 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "error union layout includes each nested error code" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    if (@alignOf(anyerror!noreturn) != @alignOf(anyerror)) return 1;
+        \\    if (@alignOf(anyerror!anyerror!noreturn) != @alignOf(anyerror)) return 2;
+        \\    if (@sizeOf(anyerror!anyerror!noreturn) != 4) return 3;
+        \\    if (@alignOf(anyerror!u64) != 8) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { return @alignOf(anyerror!anyerror); }", "start"));
+}
+
 test "captured records keep their identity and defaults in stored arrays and fixed fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -79,6 +79,17 @@ pub const Layout = struct {
         };
     }
 
+    pub const ErrorUnion = struct { layout: Layout, error_offset: u32 };
+
+    /// Unlike a tagged union, an error union puts the payload first on a tie.
+    pub fn errorUnion(payload: Layout, code: Layout) !ErrorUnion {
+        const code_first = code.alignment > payload.alignment;
+        const fields = if (code_first) [2]Layout{ code, payload } else [2]Layout{ payload, code };
+        var offsets: [2]u32 = undefined;
+        const layout = try structure(.@"extern", &fields, &offsets);
+        return .{ .layout = layout, .error_offset = if (code_first) 0 else offsets[1] };
+    }
+
     /// Number of u32 slots, including scratch for large auto structs.
     pub fn storageLen(order: Order, count: u32) usize {
         return if (order == .auto and count > local_capacity) 2 * @as(usize, count) else count;
@@ -128,6 +139,14 @@ pub const Layout = struct {
 
 fn native(comptime T: type) Layout {
     return .{ .size = @sizeOf(T), .alignment = @alignOf(T) };
+}
+
+test "error union stride and code placement across the alignment tie" {
+    inline for (.{ void, u8, u16, anyerror!noreturn, u64 }, .{ 0, 0, 2, 2, 8 }) |T, offset| {
+        const result = try Layout.errorUnion(native(T), native(anyerror));
+        try testing.expectEqual(native(anyerror!T), result.layout);
+        try testing.expectEqual(offset, result.error_offset);
+    }
 }
 
 test "Debug union tag placement and final stride" {

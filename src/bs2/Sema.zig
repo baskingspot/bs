@@ -6042,6 +6042,13 @@ const LayoutQuery = struct {
         return .{ .layout = layout, .bits = layout.size * 8, .has_null_niche = !nullable };
     }
 
+    fn isErrorSet(q: LayoutQuery, ref: Inst.Ref) !bool {
+        if (q.scalar == null) return try q.sema.errorSetType(ref) != null;
+        // A scalar initializer may belong to a different file than Sema's locals.
+        if (ref == .anyerror_type) return true;
+        return q.file.program.tag(ref.toIndex() orelse return false) == .error_set_decl;
+    }
+
     fn shape(q: LayoutQuery, operand: Inst.Ref, depth: u32, shapes: *Shapes) !Shape {
         if (depth >= 64) return error.ExpressionTooDeep;
         const p = &q.file.program;
@@ -6094,6 +6101,16 @@ const LayoutQuery = struct {
         };
         if (ref.toIndex()) |i| switch (p.tag(i)) {
             .ptr_type => if (try q.singlePointer(ref, depth) != null) return pointerShape(false, false),
+            .error_union_type => {
+                const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+                if (!try q.isErrorSet(bin.lhs) or try q.isErrorSet(bin.rhs)) return error.TypeMismatch;
+                const payload = if (bin.rhs == .noreturn_type)
+                    Program.Payload.scalar(.never).layout()
+                else
+                    (try q.shape(bin.rhs, depth + 1, shapes)).layout;
+                const result = try Layout.errorUnion(payload, Program.ErrorSet.layout);
+                return .{ .layout = result.layout, .bits = null };
+            },
             .optional_type => {
                 const child = p.data(i).un_node.operand;
                 if (child == .noreturn_type) return .{ .layout = try Program.Payload.optionalLayout(.never), .bits = null };
@@ -22907,15 +22924,13 @@ const PointerLayout = struct {
             raw.ty = bin.rhs;
             var payload: Field = .{ .raw = &raw };
             const layout = try storage(s, file, scope, &payload, depth + 1, reached);
-            // Zig puts the payload first on an alignment tie.
-            var offsets: [2]u32 = undefined;
-            const result = try Layout.structure(.auto, &.{ layout, Program.ErrorSet.layout }, &offsets);
+            const result = try Layout.errorUnion(layout, Program.ErrorSet.layout);
             if (set.members.len <= 255) field.value = .{ .error_union = .{
                 .codes = try set.fieldCodes(s.evaluation.symbols),
-                .layout = result,
-                .error_offset = offsets[1],
+                .layout = result.layout,
+                .error_offset = result.error_offset,
             } };
-            return result;
+            return result.layout;
         };
         var child = ref;
         if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
