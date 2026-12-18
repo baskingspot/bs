@@ -761,24 +761,42 @@ pub const Record = struct {
     };
     pub const Field = struct { name: []const u8, ty: FieldType, offset: u32, default_body: ?[]const Inst.Index };
 
-    pub fn hasBorrow(r: *const Record, access: enum { any, writable, descriptor, slice, context, writable_context }) bool {
+    pub fn hasBorrow(r: *const Record, access: enum { any, writable, descriptor, slice, context, writable_context, writable_table }) bool {
         for (r.fields) |field| switch (field.ty) {
             .tagged => |t| if ((access == .any or access == .slice) and t.has_slice) return true,
             .record => |child| if (child.hasBorrow(access)) return true,
             .context => |writable| if (switch (access) {
                 .any, .context => true,
                 .writable, .writable_context => writable,
-                .descriptor, .slice => false,
+                .descriptor, .slice, .writable_table => false,
             }) return true,
             .slice => |slice| if (switch (access) {
                 .any, .slice, .descriptor => true,
                 .writable => slice.writable or (slice.elem == .slice and slice.elem.slice.writable),
+                .writable_table => slice.writable and slice.elem == .slice,
                 .context, .writable_context => false,
             }) return true,
             .slice_string => if (access == .any or access == .slice) return true,
             else => {},
         };
         return false;
+    }
+
+    // A receiver with a single table and no other borrow cannot supply
+    // unrelated local bytes to that table. Count nested borrows conservatively.
+    pub fn onlyTable(r: *const Record) bool {
+        var found = false;
+        for (r.fields) |field| switch (field.ty) {
+            .slice => |slice| {
+                if (found or slice.elem != .slice) return false;
+                found = true;
+            },
+            .record => |child| if (child.hasBorrow(.any)) return false,
+            .tagged => |t| if (t.has_slice) return false,
+            .context, .slice_string => return false,
+            else => {},
+        };
+        return found;
     }
 
     pub fn fieldIndex(r: *const Record, name: []const u8) !usize {
@@ -1029,7 +1047,14 @@ pub const Parameter = struct {
     array_len: u32,
     array_sentinel: ?u64 = null,
 
+    pub fn wideInteger(param: Parameter) ?Int {
+        if (param.passing != .value or param.elem != .scalar or param.elem.scalar != .integer) return null;
+        const ty = param.elem.scalar.integer;
+        return if (ty.isWideUnsigned()) ty else null;
+    }
+
     pub fn words(param: Parameter) usize {
+        if (param.wideInteger() != null) return 2;
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return 2;
         return param.passing.words();
     }
@@ -1275,6 +1300,7 @@ pub const Result = union(enum) {
     slice: Slice,
     optional_slice: Slice,
     single: Single,
+    descriptor_ptr: Element.Slice,
     error_single: struct { payload: Single, errors: ?ErrorSet },
     optional_many: pointer.Passing,
     plain_void,
@@ -1347,6 +1373,7 @@ pub const Result = union(enum) {
         if (a == .wide) return a.wide == b.wide;
         if (a == .array) return std.meta.eql(a.array, b.array);
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
+        if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
         if (a == .optional_many) return a.optional_many == b.optional_many;
         if (a.recordPayload()) |record| if (!record.same(b.recordPayload().?)) return false;
         if (a.slicePayload()) |x| {
@@ -1393,7 +1420,7 @@ pub const Result = union(enum) {
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .wide, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_many => .qword,
+            .wide, .record, .optional_record, .array, .slice, .optional_slice, .single, .descriptor_ptr, .optional_many => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
@@ -1818,6 +1845,8 @@ pub const Factory = struct {
         const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
         if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
         const ty = try f.capturedArgument(p, elem);
+        if (ty == .pointer and ptr.passing == .writable)
+            return .{ .descriptor_ptr = try Element.Slice.fromInfo(ty.pointer) };
         if (ty == .pointer and ptr.passing.isSlice() and !ptr.passing.terminated())
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
         const child = try ty.integer();
@@ -2235,17 +2264,14 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
             .target_cpu, .type_arg, .literal, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
-            else => if (sig.passing[i] == .value and !sig.error_params.isSet(i)) sig.scalars[i] else error.UnsupportedSignature,
+            else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
             var it = query;
             var peers: ScalarPeers = .empty;
             while (it.next()) |i| switch (args[i]) {
                 .literal => try peers.add(null, true),
-                .fixed, .inferred, .value_arg => {
-                    if (sig.passing[i] != .value or sig.error_params.isSet(i)) return error.UnsupportedSignature;
-                    try peers.add(sig.scalars[i], args[i] == .value_arg);
-                },
+                .fixed, .inferred, .value_arg => try peers.add(try sig.scalarParameter(i), args[i] == .value_arg),
                 else => return error.UnsupportedSignature,
             };
             break :blk try peers.result() orelse error.UnsupportedSignature;
@@ -2647,12 +2673,14 @@ pub const Signature = struct {
             if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
+                if (ty == .type_arg and ty.type_arg.isU128()) break :blk .{ .integer = ty.type_arg.layout_int };
                 if (ty == .type_arg and ty.type_arg == .pointer) {
                     const slice = try Element.Slice.fromInfo(ty.type_arg.pointer);
                     sig.passing[index] = ty.type_arg.pointer.passing();
                     break :blk .{ .integer = slice.elem };
                 }
             }
+            if (param.ty == .ref and param.ty.ref == .u128_type) break :blk .{ .integer = try Int.init(.unsigned, 128) };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
@@ -2819,6 +2847,13 @@ pub const Signature = struct {
 
     pub fn sharedTable(sig: *const Signature, index: usize) bool {
         return sig.instance.len != 0 and sig.instance[index] == .shared_table;
+    }
+
+    fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
+        if (sig.passing[index] != .value or sig.error_params.isSet(index)) return error.UnsupportedSignature;
+        const ty = sig.scalars[index];
+        if (ty == .integer and ty.integer.isWideUnsigned()) return error.UnsupportedSignature;
+        return ty;
     }
 
     pub fn parameter(sig: *const Signature, index: usize) Parameter {
@@ -3440,6 +3475,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             null;
         const elem: Element = nested orelse if (ref == .anyerror_type and passing == .value and decl.linkage == .normal)
             .{ .scalar = sig.errorParameter(index) }
+        else if (ref == .u128_type and passing == .value and decl.linkage == .normal)
+            .{ .scalar = .{ .integer = try Int.init(.unsigned, 128) } }
         else if (external)
             try p.externType(ref, passing)
         else if (self) |r| blk: {

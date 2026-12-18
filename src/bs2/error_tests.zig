@@ -9,6 +9,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a conditional return preserves the selected error in a void error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(c: u8) error{Bad,Short}!void {
+        \\    return if (c == 255) error.Bad else error.Short;
+        \\}
+        \\fn code(c: u8) u8 {
+        \\    check(c) catch |err| return if (err == error.Bad) 10 else 1;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return code(255) * 2 + code(0); }
+    , "main", 21);
+}
+
 test "loop catch returns on the first failed call, including in an unbraced arm" {
     var s = Session.init(gpa);
     defer s.deinit();

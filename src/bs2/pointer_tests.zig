@@ -1186,6 +1186,52 @@ test "a setter can retain a borrowed child of a temporary slice table" {
     }
 }
 
+test "a conditional setter carries a local view across the inner loop back edge" {
+    const head =
+        \\const View = struct {
+        \\    items: []const u8,
+        \\    fn set(v: *View, bytes: []const u8) error{Empty}!void {
+        \\        if (bytes.len == 0) return error.Empty;
+        \\        v.items = bytes;
+        \\    }
+        \\};
+        \\export fn start() u8 { return read("!")[0]; }
+        \\fn read(input: []const u8) []const u8 {
+    ;
+    const loops =
+        \\    for (0..2) |_| {
+        \\        var v = View{ .items = input };
+        \\        for (0..2) |i| {
+    ;
+    const tail =
+        \\ catch return input;
+        \\        }
+        \\    }
+        \\    return input;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const local = head ++ "var buf = [_]u8{ 42 };\n" ++ loops;
+    const set = "if (i == 0) v.set(&buf)" ++ tail;
+    const safe = local ++ "if (v.items[0] == 42) return \"*\";\n" ++ set;
+    const escape = "if (i == 1) return v.items;\n";
+    try tests.checkSource(&s, safe, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ escape ++ set, "start"));
+    const outer =
+        \\    var a = [_]u8{ 42, 23 };
+        \\    var v = View{ .items = input };
+        \\    for (0..2) |j| {
+        \\        if (j == 1) return v.items;
+        \\        const buf = a[j..];
+        \\        for (0..2) |i| {
+        \\            if (i == 0) v.set(buf)
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ outer ++ tail, "start"));
+    try tests.checkSource(&s, head ++ loops ++ escape ++ "if (i == 0) v.set(input)" ++ tail, "start", '!');
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "a reused call can lend local bytes only while the callee does not publish them" {
     const head =
         \\const View = struct { items: []u8 };

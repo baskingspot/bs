@@ -51,6 +51,47 @@ test "private unsigned parameters and results preserve logical widths across car
     if (tests.native) try tests.execute(image, .{ .exited = 0 });
 }
 
+test "wide locals accumulate across inline iterations and reject masked inputs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pack(x: u32) u8 {
+        \\    var bits: u128 = 0;
+        \\    inline for (0..4) |i| {
+        \\        var part: u128 = x;
+        \\        part |= i;
+        \\        if ((part & 0xff000000) != 0) return 2;
+        \\        bits |= part << (24 * i);
+        \\    }
+        \\    if (bits != 0xabcdefabcdeeabcdedabcdec) return 3;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pack(0xff000000) != 2) return 1;
+        \\    return pack(0xabcdec);
+        \\}
+    , "start", 0);
+}
+
+test "inferred wide locals snapshot both words before conditional updates" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(x: u64, n: u7) u8 {
+        \\    var a = @as(u128, x);
+        \\    a <<= n;
+        \\    const saved = a;
+        \\    a ^= x;
+        \\    a = x | a;
+        \\    if (n == 64) a >>= 64;
+        \\    if (a != x) return 1;
+        \\    if (saved >> 64 != x) return 2;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return check(0x8123456789abcdef, 64); }
+    , "start", 0);
+}
+
 test "truncate widens padded integers of the same signedness" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -94,6 +94,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
         .@"break" => if (try p.breakTarget(inst) == updates.block) {
             has_break = true;
         },
+        .field_call => bindings.loopReceiver(inst),
         .store_node => {
             const store = p.storeOperands(inst);
             try w.record(store.lhs, try bindings.loopStore(input.snapshot, store));
@@ -153,7 +154,9 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
                 has_break = true;
                 continue;
             } else if (p.tree.nodeTag(node) == .@"catch") {
-                arms.parts = .{ (try p.conditional(inst)).no, &.{} };
+                const body = p.blockBody(inst);
+                const failure = (try p.conditional(inst)).no;
+                arms.parts = .{ body[0 .. body.len - 1], failure };
             } else if (p.tree.fullIf(node) == null) {
                 continue;
             } else if (iteration.guardedExit(p.tree, node)) {

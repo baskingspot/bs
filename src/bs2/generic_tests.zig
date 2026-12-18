@@ -742,6 +742,54 @@ test "generic slice values snapshot the descriptor but share the bytes" {
     , "start", 30);
 }
 
+test "returned slots borrow the backing table, not the receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const stack =
+        \\const Part = []const u8;
+        \\fn Stack(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: []T,
+        \\        src: T,
+        \\        fn init(buf: []T, src: T) Self { return .{ .items = buf[0..0], .src = src }; }
+        \\        fn next(self: *Self) *T {
+        \\            self.items.len += 1;
+        \\            return &self.items[self.items.len - 1];
+        \\        }
+        \\        fn push(self: *Self, x: T) void { self.next().* = x; }
+        \\        fn move(self: *Self) void { self.push(self.src); }
+        \\        fn pop(self: *Self) ?T {
+        \\            if (self.items.len == 0) return null;
+        \\            const x = self.items[self.items.len - 1];
+        \\            self.items[self.items.len - 1] = undefined;
+        \\            self.items.len -= 1;
+        \\            return x;
+        \\        }
+        \\        fn fill(self: *Self) void {
+    ;
+    const tail =
+        \\            a.move();
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var buf: [2][]const u8 = undefined;
+        \\    var outer = Stack(Part).init(&buf, "x");
+        \\    outer.items.len = 1;
+        \\    outer.fill();
+        \\    const x = outer.pop() orelse return 1;
+        \\    if (outer.pop() != null) return 2;
+        \\    return x[1] + x.len;
+        \\}
+    ;
+    try tests.checkSource(&s, stack ++ "var a = Self.init(self.items, \"abc\");" ++ tail, "start", 101);
+    try testing.expectError(error.UnsupportedBody, s.begin(stack ++
+        "var local = [_]u8{ 1, 2 }; var a = Self.init(self.items, &local);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(stack ++
+        "var local = [_]u8{ 1, 2 }; var a = Self.init(self.items, \"x\"); a.push(&local);" ++ tail, "start"));
+}
+
 test "local generic methods swap slice descriptors only within one table" {
     const source =
         \\fn swap(comptime T: type, a: *T, b: *T) void {
@@ -3515,6 +3563,26 @@ test "generic digit conversion uses reflected widths and a conditional switch op
         \\    return last(@as(u8, 26), 16, .lower);
         \\}
     , "start", 'a');
+}
+
+test "inline bitcast stores both words into an unaligned byte array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn put(comptime T: type, dst: *[@divExact(@typeInfo(T).int.bits, 8)]u8, x: T) void {
+        \\    dst.* = @bitCast(x);
+        \\}
+        \\fn write(bytes: []u8, bits: u128, at: usize) void {
+        \\    put(u128, bytes[at..][0..16], bits);
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [22]u8 = @splat(0x55);
+        \\    write(&a, 0xf102d334556677889abcdef0123456ab, 3);
+        \\    if (a[2] != 0x55 or a[19] != 0x55) return 1;
+        \\    if (a[3] != 0xab or a[10] != 0x9a or a[11] != 0x88) return 2;
+        \\    return a[18];
+        \\}
+    , "start", 0xf1);
 }
 
 test "checked subslices feed inline integer loads and imported enum literals" {

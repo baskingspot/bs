@@ -8,11 +8,52 @@ const testing = std.testing;
 
 const ir = @import("ir");
 
+// Ordinary tables use their 32-bit IR base. The caller proves the two
+// parameter families separately from those bases.
+pub const Table = enum(u64) { parameters = 1 << 32, shared = (1 << 32) + 1, _ };
+
+/// All views and control-flow paths contribute writes. Once descriptors
+/// can escape, even a later loop iteration must respect the same source.
+pub const ScratchTable = union(enum) {
+    fresh,
+    single: Table,
+    mixed,
+    published: Table,
+
+    pub fn write(t: *ScratchTable, source: ?Table) error{UnsupportedBody}!void {
+        switch (t.*) {
+            .fresh => t.* = if (source) |table| .{ .single = table } else .mixed,
+            .single => |table| if (source != table) {
+                t.* = .mixed;
+            },
+            .mixed => {},
+            .published => |table| if (source != table) return error.UnsupportedBody,
+        }
+    }
+
+    // A generic helper may copy in either direction, including the first
+    // write. A failed proof leaves the arguments unshared.
+    pub fn share(t: *ScratchTable, source: Table) bool {
+        switch (t.*) {
+            .fresh => {},
+            .mixed => return false,
+            .single, .published => |table| if (table != source) return false,
+        }
+        t.* = .{ .published = source };
+        return true;
+    }
+
+    pub fn copyBack(t: *ScratchTable, dst: Table) error{UnsupportedBody}!void {
+        if (t.* == .fresh or !t.share(dst)) return error.UnsupportedBody;
+    }
+};
+
 pub const LocalArguments = struct {
     data: bool,
     table: bool,
+    writable_table: bool,
 
-    pub const empty: LocalArguments = .{ .data = false, .table = false };
+    pub const empty: LocalArguments = .{ .data = false, .table = false, .writable_table = false };
 
     pub fn include(self: *LocalArguments, seq: struct {
         local: bool,
@@ -30,6 +71,7 @@ pub const Plan = struct {
     mark: std.bit_set.Static(ir.max_arguments),
     local: bool,
     owns_context: bool,
+    check_table: bool,
 };
 
 /// At most ir.max_arguments records. Query types lazily: calls without
@@ -41,12 +83,21 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
         sources += @intFromBool(arg.local);
         address = address or arg.local_address;
     }
-    var p: Plan = .{ .mark = .empty, .local = sources != 0 or local.table, .owns_context = false };
+    var p: Plan = .{
+        .mark = .empty,
+        .local = sources != 0 or local.table,
+        .owns_context = false,
+        .check_table = local.writable_table and sources != 0,
+    };
     if (p.local) for (records, 0..) |arg, i| {
         // A lone erased context cannot introduce a new borrow of itself.
         const other = local.table or sources > @intFromBool(arg.local);
         if (arg.ty) |ty| {
             if (ty.hasBorrow(.writable_context) and (other or ty.hasBorrow(.slice))) return error.UnsupportedBody;
+            // Owning the receiver does not imply owning the backing table.
+            // Even one argument can supply both the table and local bytes.
+            if (sources != 0 and ty.hasBorrow(.writable_table) and !arg.owns_table and
+                (sources > @intFromBool(arg.local) or !ty.onlyTable())) p.check_table = true;
             // An integer slice field can retain a child, never the table.
             if (sources != 0 and arg.writable and ty.hasBorrow(.descriptor)) {
                 if (arg.base == null) return error.UnsupportedBody;
@@ -115,6 +166,64 @@ pub const Retention = struct {
     }
 };
 
+const Action = union(enum) {
+    write: ?Table,
+    share: Table,
+    copy_back: Table,
+
+    // Compare against every accepted action, without summarizing the history.
+    fn allowed(next: Action, history: []const Action) bool {
+        switch (next) {
+            .write => |source| for (history) |past| switch (past) {
+                .write => {},
+                .share, .copy_back => |dst| if (source != dst) return false,
+            },
+            .share, .copy_back => |dst| {
+                if (next == .copy_back and history.len == 0) return false;
+                for (history) |past| switch (past) {
+                    .write => |source| if (source != dst) return false,
+                    .share, .copy_back => |other| if (other != dst) return false,
+                };
+            },
+        }
+        return true;
+    }
+};
+
+test "scratch publication agrees with all four-action histories" {
+    const actions = [_]Action{
+        .{ .write = .parameters }, .{ .write = .shared }, .{ .write = null },
+        .{ .share = .parameters }, .{ .share = .shared }, .{ .copy_back = .parameters },
+        .{ .copy_back = .shared },
+    };
+    for (0..std.math.pow(usize, actions.len, 4)) |code| {
+        var remaining = code;
+        var t: ScratchTable = .fresh;
+        var history: [4]Action = undefined;
+        var len: usize = 0;
+        for (0..history.len) |_| {
+            const next = actions[remaining % actions.len];
+            remaining /= actions.len;
+            errdefer print("history {any}, next {any}\n", .{ history[0..len], next });
+            const before = t;
+            const allowed = next.allowed(history[0..len]);
+            switch (next) {
+                .share => |source| try testing.expectEqual(allowed, t.share(source)),
+                .write, .copy_back => {
+                    const result = if (next == .write) t.write(next.write) else t.copyBack(next.copy_back);
+                    if (allowed) try result else try testing.expectError(error.UnsupportedBody, result);
+                },
+            }
+            if (!allowed) {
+                try testing.expectEqualDeep(before, t);
+                continue;
+            }
+            history[len] = next;
+            len += 1;
+        }
+    }
+}
+
 test "retention follows exactly those paths that reach a descriptor store" {
     // Enumerate every graph on three functions. A simple path needs at
     // most two calls, even if the graph also has cycles and self calls.
@@ -143,15 +252,22 @@ test "retention follows exactly those paths that reach a descriptor store" {
 const Shape = enum {
     scalar,
     descriptor,
+    table,
+    table_with_slice,
     tagged_slice,
     const_handle,
     handle,
     handle_with_slice,
 
-    pub fn hasBorrow(self: Shape, access: enum { descriptor, slice, context, writable_context }) bool {
+    pub fn onlyTable(self: Shape) bool {
+        return self == .table;
+    }
+
+    pub fn hasBorrow(self: Shape, access: enum { descriptor, slice, context, writable_context, writable_table }) bool {
         return switch (access) {
-            .descriptor => self == .descriptor,
-            .slice => self == .descriptor or self == .tagged_slice or self == .handle_with_slice,
+            .descriptor => self == .descriptor or self == .table or self == .table_with_slice,
+            .writable_table => self == .table or self == .table_with_slice,
+            .slice => self == .descriptor or self == .table or self == .table_with_slice or self == .tagged_slice or self == .handle_with_slice,
             .context => self == .const_handle or self == .handle or self == .handle_with_slice,
             .writable_context => self == .handle or self == .handle_with_slice,
         };
@@ -163,11 +279,12 @@ const Argument = struct {
     writable: bool = false,
     base: ?usize = null,
     owned: bool = false,
+    owns_table: bool = false,
     local: bool = false,
     local_address: bool = false,
 };
 
-const Sequence = enum { external, bytes, temporary_table, named_table, projection, local_child };
+const Sequence = enum { external, writable_table, bytes, temporary_table, named_table, projection, local_child };
 
 fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: enum { data, table }) !void {
     expected.local = true;
@@ -180,9 +297,12 @@ fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: en
             .scalar, .const_handle, .tagged_slice => {},
             .handle => if (source != i) return error.UnsupportedBody,
             .handle_with_slice => return error.UnsupportedBody,
-            .descriptor => if (dest.writable and kind == .data) {
-                if (dest.base == null) return error.UnsupportedBody;
-                expected.mark.set(i);
+            .descriptor, .table, .table_with_slice => if (kind == .data) {
+                if (!dest.owns_table and (dest.ty == .table_with_slice or (dest.ty == .table and source != i))) expected.check_table = true;
+                if (dest.writable) {
+                    if (dest.base == null) return error.UnsupportedBody;
+                    expected.mark.set(i);
+                }
             },
         }
     }
@@ -191,9 +311,18 @@ fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: en
 // Try each possible transfer separately, without counting local sources.
 // The table itself fits an erased target but not an integer slice field.
 fn model(records: []const Argument, sequences: []const Sequence, result: ?Shape) !Plan {
-    var expected: Plan = .{ .mark = .empty, .local = false, .owns_context = false };
+    var expected: Plan = .{ .mark = .empty, .local = false, .owns_context = false, .check_table = false };
     for (sequences) |seq| switch (seq) {
         .external => {},
+        .writable_table => {
+            for (records) |src| if (src.local) {
+                expected.check_table = true;
+            };
+            for (sequences) |src| switch (src) {
+                .bytes, .local_child, .named_table, .projection => expected.check_table = true,
+                else => {},
+            };
+        },
         .temporary_table => try transfer(&expected, records, null, .table),
         .bytes, .local_child, .named_table, .projection => try transfer(&expected, records, null, .data),
     };
@@ -202,7 +331,7 @@ fn model(records: []const Argument, sequences: []const Sequence, result: ?Shape)
             .handle, .const_handle, .handle_with_slice => {
                 expected.local = true;
                 if (result == .handle and records.len == 1 and src.owned and src.writable) switch (src.ty.?) {
-                    .scalar, .descriptor, .tagged_slice => expected.owns_context = true,
+                    .scalar, .descriptor, .table, .table_with_slice, .tagged_slice => expected.owns_context = true,
                     else => {},
                 };
             },
@@ -218,6 +347,7 @@ fn check(records: []const Argument, sequences: []const Sequence, result: ?Shape)
     var local: LocalArguments = .empty;
     for (sequences) |seq| switch (seq) {
         .external => local.include(.{ .local = false }),
+        .writable_table => local.writable_table = true,
         .bytes => local.include(.{ .local = true }),
         .temporary_table => local.include(.{ .local = true, .nonlocal_children = true, .initializer = true }),
         .named_table => local.include(.{ .local = true, .nonlocal_children = true, .initializer = true, .named = true }),
@@ -230,10 +360,13 @@ fn check(records: []const Argument, sequences: []const Sequence, result: ?Shape)
 }
 
 test "call effects match every possible source to destination transfer" {
-    const shapes = [_]?Shape{ null, .scalar, .descriptor, .tagged_slice, .const_handle, .handle, .handle_with_slice };
+    const shapes = [_]?Shape{ null, .scalar, .descriptor, .table, .table_with_slice, .tagged_slice, .const_handle, .handle, .handle_with_slice };
     const inputs = [_][]const Sequence{
         &.{},
         &.{.external},
+        &.{.writable_table},
+        &.{ .writable_table, .bytes },
+        &.{ .temporary_table, .writable_table },
         &.{.bytes},
         &.{.temporary_table},
         &.{.named_table},
@@ -248,8 +381,9 @@ test "call effects match every possible source to destination transfer" {
         var a: Argument = .{ .ty = ty, .writable = writable, .local = local };
         for (inputs) |seq| try check(&.{a}, seq, null);
         if (ty != null) a.base = 0;
-        for (flags) |address| for (flags) |owned| {
+        for (flags) |address| for (flags) |owned| for (flags) |owns_table| {
             var single = a;
+            single.owns_table = owns_table;
             single.local_address = address;
             single.owned = owned and ty != null;
             for (shapes) |result| for (inputs) |seq| try check(&.{single}, seq, result);
