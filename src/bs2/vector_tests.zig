@@ -937,6 +937,27 @@ test "a comptime vector result can use a scalar runtime parameter" {
     , "main", 42);
 }
 
+test "folded extended float vectors capture immediate lanes but reject a runtime input" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Shape(comptime T: type, comptime U: type) type {
+        \\    return switch (@typeInfo(T)) { .vector => |v| @Vector(v.len, U), else => U };
+        \\}
+        \\inline fn second(comptime T: type, _: T, y: T) Shape(T, f80) { return y; }
+        \\fn outer(comptime T: type, comptime a: T, comptime b: T) u8 { return probe(T, a, b); }
+        \\export fn start() u8 { return outer(@Vector(2, f80), .{ 3.5, 7.25 }, .{ -2.5, 11.25 }); }
+    ;
+    const body =
+        \\    const y = comptime second(T, a, b);
+        \\    if (y[0] != -2.5 or y[1] != 11.25) return 1;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "noinline fn probe(comptime T: type, comptime a: T, comptime b: T) u8 {" ++ body, "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.compile(prefix ++ "noinline fn probe(comptime T: type, comptime a: T, b: T) u8 {" ++ body, "start"));
+}
+
 test "indirect extended float vectors preserve signed zero and the last significand bit across calls" {
     inline for (.{ f80, f128 }, .{ "0x1.0000000000000002p0", "0x1.0000000000000000000000000001p0" }) |F, next| {
         const U = @Int(.unsigned, @bitSizeOf(F));
@@ -953,9 +974,58 @@ test "indirect extended float vectors preserve signed zero and the last signific
             \\    return 42;
             \\}}
             \\fn forward(comptime T: type, v: T) u8 {{ return read(T, v); }}
-            \\fn known(comptime T: type, comptime x: T) u8 {{ return forward(T, x); }}
+            \\inline fn identity(comptime T: type, x: T) T {{ return x; }}
+            \\fn known(comptime T: type, comptime x: T) u8 {{
+            \\    const y = comptime identity(T, x);
+            \\    return forward(T, y);
+            \\}}
             \\export fn start() u8 {{ return known(@Vector(3, {0s}), .{{ -0.0, 2.0, {3s} }}); }}
         , .{ @typeName(F), @typeName(U), zero, next, expected }), "start", 42);
+    }
+}
+
+test "extended vector predicates preserve unordered lanes, signed zeros and adjacent values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ f80, f128 }, .{ "0x1.0000000000000002p0", "0x1.0000000000000000000000000001p0" }) |F, literal| {
+        const U = @Int(.unsigned, @bitSizeOf(F));
+        const next = 1 + std.math.floatEps(F);
+        const nan = std.math.nan(F);
+        const left = [_]F{ nan, -0.0, 1, next, -next, 2 };
+        const right = [_]F{ 1, 0.0, next, 1, -1, -nan };
+        inline for (.{ "==", "!=", "<", "<=", ">", ">=" }, .{ .eq, .neq, .lt, .lte, .gt, .gte }) |symbol, op| {
+            var expected: u8 = 0;
+            for (left, right, 0..) |a, b, i| {
+                if (std.math.compare(a, op, b)) expected |= @as(u8, 1) << @intCast(i);
+            }
+            const source = std.fmt.comptimePrint(
+                \\fn flags(comptime T: type, comptime x: T, comptime y: T, a: T, b: T) u8 {{
+                \\    var copy = a;
+                \\    _ = &copy;
+                \\    const m = copy {0s} b;
+                \\    if (@reduce(.Or, m != (x {0s} y))) return 128;
+                \\    if (@reduce(.Or, m != (a {0s} y))) return 129;
+                \\    if (@reduce(.Or, m != (x {0s} b))) return 130;
+                \\    var result: u8 = 0;
+                \\    if (m[0]) result |= 1;
+                \\    if (m[1]) result |= 2;
+                \\    if (m[2]) result |= 4;
+                \\    if (m[3]) result |= 8;
+                \\    if (m[4]) result |= 16;
+                \\    if (m[5]) result |= 32;
+                \\    return result;
+                \\}}
+                \\fn run(comptime T: type, comptime a: T, comptime b: T) u8 {{ return flags(T, a, b, a, b); }}
+                \\export fn main() u8 {{
+                \\    return run(@Vector(6, {1s}),
+                \\        .{{ @as({1s}, @bitCast(@as(u{3d}, 0x{4x}))), -0.0, 1, {2s}, -{2s}, 2 }},
+                \\        .{{ 1, 0.0, {2s}, 1, -1, @as({1s}, @bitCast(@as(u{3d}, 0x{5x}))) }});
+                \\}}
+            , .{ symbol, @typeName(F), literal, @bitSizeOf(F), @as(U, @bitCast(nan)), @as(U, @bitCast(-nan)) });
+            const image = try s.compile(source, "main");
+            defer testing.allocator.free(image);
+            if (tests.native) try tests.execute(image, .{ .exited = expected });
+        }
     }
 }
 
@@ -977,6 +1047,27 @@ test "folded vector bitwise results preserve signed spill limbs and unsigned wid
         \\}
         \\export fn main() u8 { return unsigned(@Vector(1, u1025), .{ 1 << 1024 }); }
     , "main", 42);
+}
+
+test "folded vector arithmetic checks, wraps or saturates each lane at its declared width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "inline fn add(comptime T: type, a: T, b: T) T { return a ";
+    const rest = " b; }\n" ++
+        \\inline fn sub(comptime T: type, a: T, b: T) T { return a -% b; }
+        \\inline fn mul(comptime T: type, a: T, b: T) T { return a *| b; }
+        \\fn check(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    const x = comptime add(T, a, b);
+        \\    const y = comptime sub(T, a, b);
+        \\    const z = comptime mul(T, a, b);
+        \\    if (x[0] != 1 - (1 << 128) or x[1] != 2 - (1 << 128)) return 1;
+        \\    if (y[0] != (1 << 128) - 3 or y[1] != (1 << 128) - 2) return 2;
+        \\    return if (z[0] == (1 << 128) - 1 and z[1] == -(1 << 128)) 42 else 3;
+        \\}
+        \\export fn main() u8 { return check(@Vector(2, i129), .{ (1 << 128) - 1, -(1 << 128) }, .{ 2, 2 }); }
+    ;
+    try tests.checkSource(&s, prefix ++ "+%" ++ rest, "main", 42);
+    try testing.expectError(error.Overflow, s.begin(prefix ++ "+" ++ rest, "main"));
 }
 
 test "folded unsigned vector operations retain the top bit across calls" {
