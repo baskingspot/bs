@@ -5438,6 +5438,7 @@ pub const Signature = struct {
                 break :blk try sig.vectorLane(index, v);
             };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
+            if (param.ty == .ref) if (try p.optionalPayload(param.ty.ref)) |payload| break :blk .{ .optional = payload };
             if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .error_set_decl) {
                 const scalar = sig.errorParameter(index);
                 sig.aggregate_info[index] = .{ .error_type = try p.errorParameterType(i, resolver) };

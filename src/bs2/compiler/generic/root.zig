@@ -201,7 +201,8 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .param, .param_comptime => blk: {
                 const p = zir.extraData(Inst.Param, inst.data.pl_tok.payload_index);
                 const body = zir.bodySlice(p.end, p.data.type.body_len);
-                if (body.len == 2 and captureSlot(zir, body[0]) != null and
+                if (body.len == 2 and (captureSlot(zir, body[0]) != null or
+                    (inst.tag == .param and tags[@backingInt(body[0])] == .optional_type)) and
                     try operand(zir, param, body[1]) == body[0].toRef()) break :blk .{ .ref = body[0].toRef() };
                 if (inst.tag == .param_comptime and body.len >= 3 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
                     const wrapper = body[body.len - 2];

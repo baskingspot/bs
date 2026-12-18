@@ -9,6 +9,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic calls preserve optional scalar tags and full word payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(addr: ?usize, comptime fallback: u8, flag: ?bool) u8 {
+        \\    const n = addr orelse return fallback;
+        \\    if (flag orelse return 5) return 6;
+        \\    return if (n == 0x8000000000000001) 37 else 7;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(null, 9, true) != 9) return 1;
+        \\    if (pick(0, 9, true) != 6) return 2;
+        \\    return pick(0, 9, null) + pick(0x8000000000000001, 9, false);
+        \\}
+    , "start", 42);
+}
+
 test "orelse returns a contextual record before later cleanups" {
     var s = Session.init(gpa);
     defer s.deinit();
