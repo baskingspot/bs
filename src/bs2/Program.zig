@@ -1129,7 +1129,7 @@ pub const Payload = union(enum) {
             .boolean => .boolean,
             .integer => |int| .{ .integer = int },
             .float => |width| .{ .float = width },
-            .optional => error.UnsupportedSignature,
+            .optional, .optional_context => error.UnsupportedSignature,
         };
     }
 
@@ -1157,6 +1157,7 @@ pub const Scalar = union(enum) {
     integer: Int,
     float: ir.Width,
     optional: Payload,
+    optional_context: bool, // ?*anyopaque, writable; zero encodes null
 
     pub fn fromRef(ref: Inst.Ref) !Scalar {
         return if (ref == .bool_type) .boolean else .{ .integer = try intType(ref) };
@@ -1180,7 +1181,7 @@ pub const Scalar = union(enum) {
             .boolean => .byte,
             .integer => |int| storageWidth(int),
             .float => |width| width,
-            .optional => .qword,
+            .optional, .optional_context => .qword,
         };
     }
 
@@ -3018,7 +3019,11 @@ pub const TypeValue = union(enum) {
             .ref => |ref| Scalar.fromElementRef(ref),
             .small => |int| .{ .integer = int },
             .optional => |payload| .{ .optional = payload },
-            .empty_struct, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
+            .single_pointer => |ptr| if (ptr.optional and ptr.child == .incomplete and ptr.child.incomplete == null and !ptr.is_volatile and !ptr.allow_zero and ptr.alignment == null)
+                .{ .optional_context = ptr.writable }
+            else
+                error.UnsupportedSignature,
+            .empty_struct, .pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
         };
     }
 };
@@ -5635,6 +5640,12 @@ fn optionalComptimeInt(p: *const Program, ref: Inst.Ref) bool {
 }
 
 pub fn optionalElement(p: *const Program, ref: Inst.Ref) !?Element {
+    if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
+        if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
+            if (ptr.elem != .anyopaque_type or (ptr.passing != .writable and ptr.passing != .read_only)) return error.UnsupportedSignature;
+            return .{ .scalar = .{ .optional_context = ptr.passing == .writable } };
+        }
+    };
     const payload = try p.optionalPayload(ref) orelse return null;
     // The packed carrier needs room for both the payload and its tag.
     if (payload.scalar().storage() == .qword) return error.UnsupportedSignature;

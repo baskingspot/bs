@@ -356,7 +356,7 @@ pub const Decl = struct {
                     .scalar => |child| try writeScalar(writer, child),
                     .pointer => |child| try writeType(writer, .{ .pointer = child }),
                     .empty_tuple => try writer.writeAll("()"),
-                    .incomplete => return error.UnsupportedSignature,
+                    .incomplete => |identity| if (identity == null) try writer.writeAll("anyopaque") else return error.UnsupportedSignature,
                     .type_value => try writer.writeAll("type"),
                 }
             },
@@ -380,6 +380,7 @@ pub const Decl = struct {
         if (ty == .optional) try writer.writeByte('O');
         switch (if (ty == .optional) ty.optional.scalar() else ty) {
             .optional => unreachable,
+            .optional_context => |writable| try writer.writeAll(if (writable) "Op" else "Oc"),
             .void_value => try writer.writeByte('v'),
             .float => |width| try writer.print("r{d}", .{@backingInt(width)}),
             .boolean => try writer.writeByte('b'),

@@ -1075,7 +1075,7 @@ const Local = union(enum) {
             .boolean => .{ .bool_lanes = refs },
             .integer => |int| .{ .int_vector = .{ .lane = int, .refs = refs } },
             .float => .{ .float_vector = refs },
-            .void_value, .optional => unreachable,
+            .void_value, .optional, .optional_context => unreachable,
         };
     }
 
@@ -1156,6 +1156,7 @@ const Local = union(enum) {
             .boolean => .{ .boolean = ref },
             .float => .{ .float = ref },
             .integer => |int| .{ .integer = Operand.typed(int, ref) },
+            .optional_context => |writable| .{ .incomplete_pointer = .{ .identity = null, .ptr = ref, .writable = writable, .optional = true } },
             .optional => |payload| if (payload == .never) .optional_noreturn else .{ .optional = .{ .ty = payload, .ref = ref } },
         };
     }
@@ -2718,10 +2719,15 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         .packed_value => |v| .{ Program.Scalar{ .integer = v.ty.carrier }, v.ref },
         .enum_value => |e| .{ Program.Scalar{ .integer = e.ty.tag }, e.ref },
         .optional_enum => |e| .{ Program.Scalar{ .optional = .{ .integer = e.ty.tag } }, e.ref },
+        .incomplete_pointer => |ptr| if (ptr.optional and ptr.identity == null and !ptr.local and ptr.base == null)
+            .{ Program.Scalar{ .optional_context = ptr.writable }, ptr.ptr }
+        else
+            return error.RuntimeArgument,
         else => outer.localWord(word) catch return error.RuntimeArgument,
     };
     // The producer still runs, but a zero-bit capture needs no runtime input.
     const captured_ref = if (ty.zeroBit()) try s.add(try s.constant(0, Program.zero_bit)) else try s.captureWord(outer.values.items[id]);
+    if (ty == .optional_context and s.query_depth == 0 and s.values.items[captured_ref].kind.constant > std.math.maxInt(u32)) return error.RuntimeArgument;
     var captured: Local = switch (word) {
         .packed_value => |v| .{ .packed_value = .{ .ty = v.ty, .ref = captured_ref } },
         .enum_value => |e| .{ .enum_value = .{ .ty = e.ty, .ref = captured_ref } },
@@ -6241,6 +6247,7 @@ const LayoutQuery = struct {
             .boolean => 1,
             .integer => |int| int.bits(),
             .float => |width| @backingInt(width),
+            .optional_context => 64,
             .optional => return error.UnsupportedSignature,
         };
         if (ty != .array) return .{ .layout = t.layout(), .bits = bits };
@@ -6540,7 +6547,7 @@ fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
             .integer => |ty| .{ .integer = .{ .number = decode(ty, evaluated.bits), .ty = ty } },
             .boolean => .{ .boolean = evaluated.bits != 0 },
             .float => |width| .{ .float = .{ .width = width, .bits = evaluated.bits } },
-            .void_value, .optional => return error.UnsupportedExpression,
+            .void_value, .optional, .optional_context => return error.UnsupportedExpression,
         },
         .type_value => |ty| .{ .type_value = ty },
         .words, .extended_float, .null_value, .optional_literal, .optional_int, .optional_bytes, .field_names, .aggregate, .array, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
@@ -7952,6 +7959,7 @@ fn checkUndefinedCast(from: Program.Scalar, to: Program.Scalar) !void {
         .integer => if (to != .integer and to != .float) return error.TypeMismatch,
         .float => if (to != .float) return error.TypeMismatch,
         .boolean => if (to != .boolean) return error.TypeMismatch,
+        .optional_context => |writable| if (to != .optional_context or (to.optional_context and !writable)) return error.TypeMismatch,
         .optional => return error.UnsupportedSignature,
     }
 }
@@ -16718,6 +16726,17 @@ fn payloadBits(s: *Sema, payload: Program.Payload, value: Local) !ir.Ref {
 }
 
 fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
+    if (ty == .optional_context) {
+        if (ref.toIndex()) |i| if (s.file.program.tag(i) == .ptr_from_int and !s.locals.contains(ref)) {
+            const address = try s.expression(s.file.program.storeOperands(i).rhs, depth + 1, usize_type);
+            // Interpreter allocations and symbols always have a nonzero high word.
+            if (s.evaluation.depth != 0 and std.math.cast(u32, s.knownInt(address) orelse return error.RuntimeArgument) == null) return error.RuntimeArgument;
+            return s.coerce(address, usize_type);
+        };
+        const value = try s.optionalSingleValue(.{ .child = .{ .incomplete = null }, .passing = .forSingle(ty.optional_context, false), .nested = false }, ref, depth);
+        if (value.local_storage) return error.UnsupportedBody;
+        return value.ptr;
+    }
     if (ty == .void_value) return s.payloadBits(.void_value, try s.infer(ref, depth, null));
     if (ty == .float) return s.coerceFloat(try s.infer(ref, depth, ty), ty.float);
     if (ty == .optional) {
@@ -20089,7 +20108,9 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) !Local {
         return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
     }
     const stride = elem.layout().size;
-    if (elem != .scalar or (elem.scalar != .integer and elem.scalar != .boolean) or stride == 0 or (s.evaluation.depth != 0 and array.len() != 0)) return s.initArray(array, null, depth);
+    if (elem != .scalar or stride == 0) return s.initArray(array, null, depth);
+    // An empty array only needs the already coerced sentinel bits.
+    if (array.len() != 0 and (s.evaluation.depth != 0 or (elem.scalar != .integer and elem.scalar != .boolean))) return s.initArray(array, null, depth);
     const storage = try array.layout();
     const bytes = try s.arena.alloc(u8, @max(1, storage.size));
     @memset(bytes, 0);
@@ -28994,7 +29015,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     if ((op == .eq or op == .neq) and left == .incomplete_pointer and right == .incomplete_pointer) {
         const a = left.incomplete_pointer;
         const b = right.incomplete_pointer;
-        if (a.identity != b.identity or a.optional or b.optional) return error.TypeMismatch;
+        if (a.identity != b.identity) return error.TypeMismatch;
         return s.compare(op, a.ptr, b.ptr, usize_type);
     }
     if ((op == .eq or op == .neq) and left == .scalar_ptr and right == .scalar_ptr) {
@@ -30289,6 +30310,7 @@ fn scalarTypeValue(ty: Program.Scalar) !Program.TypeValue {
         .boolean => .{ .ref = .bool_type },
         .float => |width| .{ .ref = floatRef(width) },
         .optional => |payload| .{ .optional = payload },
+        .optional_context => |writable| .{ .single_pointer = .{ .child = .{ .incomplete = null }, .optional = true, .writable = writable, .is_volatile = false, .alignment = null } },
     };
 }
 

@@ -1713,6 +1713,36 @@ test "empty splats keep operand effects and expose the sentinel through a generi
     try testing.expectError(error.NarrowingReturn, s.begin(prefix ++ "const a: [0:7]u8 = @splat(x); return a[0]; }", "main"));
 }
 
+test "nullable pointer splats keep the sentinel separate from the repeated address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, x: T, comptime end: T) bool {
+        \\    const a: [3:end]T = @splat(x);
+        \\    const p: [*]const T = &a;
+        \\    var unused: T = undefined;
+        \\    unused = undefined;
+        \\    const b: [0:end]T = @splat(unused);
+        \\    const q: [*]const T = &b;
+        \\    if (comptime q[0] != null) return false;
+        \\    if (!@inComptime() and @intFromPtr(p[0]) != 0x3210) return false;
+        \\    return p[0] == x and p[1] == x and p[2] == x and p[3] == null;
+        \\}
+        \\fn run() bool { return check(?*anyopaque, @ptrFromInt(0x3210), null); }
+        \\fn bump(n: *usize) usize { n.* += 1; return n.*; }
+        \\export fn main() u8 {
+        \\    if (!run()) return 1;
+        \\    if (comptime !run()) return 2;
+        \\    var n: usize = 100;
+        \\    const c: [0:null]?*anyopaque = @splat(@ptrFromInt(bump(&n)));
+        \\    if (n != 101 or c[0] != null) return 3;
+        \\    const d: [2:null]?*anyopaque = @splat(@ptrFromInt(bump(&n)));
+        \\    if (n != 102 or @intFromPtr(d[0]) != 102 or @intFromPtr(d[1]) != 102 or d[2] != null) return 4;
+        \\    return 42;
+        \\}
+    , "main", 42);
+}
+
 test "bool array membership tracks both splat values and byte endpoints" {
     var s = Session.init(gpa);
     defer s.deinit();
