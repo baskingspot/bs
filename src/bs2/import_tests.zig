@@ -569,7 +569,9 @@ test "library demand suspends one declaration and rebinds aliases after cancella
     const right = "pub const api = @import(\"b.zig\");";
     const narrow = "pub fn pick() u8 { return 42; }";
     const wide = "pub fn pick() u16 { return 999; }";
-    var s = Session.init(gpa);
+    var heap = helpers.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     for ([_]struct { [:0]const u8, []const u8, [:0]const u8, usize }{
         .{ left, "std:lib/a.zig", narrow, 0 },
@@ -593,14 +595,14 @@ test "library demand suspends one declaration and rebinds aliases after cancella
         try testing.expectEqual(null, try s.next(gpa));
         s.cancel();
         const image = try s.compileFiles(&sources, "answer");
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         try testing.expectEqual(edit[3], s.committed.?.reused);
         try testing.expectEqual(4, s.committed.?.files.by_path.count());
         try testing.expectEqualStrings(edit[1], s.committed.?.files.by_path.keys()[3]);
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(s.gpa);
         defer fresh.deinit();
         const clean = try fresh.compileFiles(&sources, "answer");
-        defer gpa.free(clean);
+        defer fresh.gpa.free(clean);
         try testing.expectEqualSlices(u8, clean, image);
     }
     _ = try s.request("root.zig", "answer");
@@ -608,7 +610,7 @@ test "library demand suspends one declaration and rebinds aliases after cancella
     _ = try s.supply(local);
     try testing.expectError(error.PrivateFunction, s.supply("const api = @import(\"lib/a.zig\");"));
     const unused = "const lib = @import(\"std\"); export fn answer() u8 { return 17; }";
-    gpa.free(try s.compile(unused, "answer"));
+    s.gpa.free(try s.compile(unused, "answer"));
     try testing.expectEqual(1, s.committed.?.files.by_path.count());
 }
 

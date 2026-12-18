@@ -104,7 +104,9 @@ test "equal scalar aliases redirect test demand in mixed call and argument order
     const left = "pub const n = @import(\"a.zig\").n;";
     const right = "pub const n = @import(\"b.zig\").n;";
     const prefix = "pub const enabled = true; test \"config\" {} ";
-    var s = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     for ([_]bool{ false, true, true, false }, 0..) |b, i| {
         const sources = [_]Session.Source{
@@ -121,12 +123,12 @@ test "equal scalar aliases redirect test demand in mixed call and argument order
             try testing.expectEqualStrings("id", s.diagnostic.?.reason.lookup.name);
             try testing.expectEqualStrings("a.test.leaf", s.committed.?.tests.?[3].name);
         }
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(s.gpa);
         defer fresh.deinit();
         const image = try buildTests(&s, &sources);
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         const clean = try buildTests(&fresh, &sources);
-        defer gpa.free(clean);
+        defer fresh.gpa.free(clean);
         try testing.expectEqualSlices(u8, clean, image);
         const expected = [_][]const u8{ "root.test.root", "config.test.config", "check.test.check", if (b) "b.test.leaf" else "a.test.leaf" };
         const actual = s.committed.?.tests.?;
