@@ -10,6 +10,61 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "empty ranges on undefined many pointers need no address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const empty = @as([*]align(8) const u16, undefined)[6..6];
+        \\    if (@TypeOf(empty) != *align(4) const [0]u16) return 1;
+        \\    return empty.len;
+        \\}
+    , "start", 0);
+    try testing.expectError(error.Uninitialized, s.begin("export fn start() usize { return @as([*]u16, undefined)[6..7].len; }", "start"));
+}
+
+test "root pointer slices scale integer addresses and retain remaining length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const tail = span[3..];
+        \\export fn start() u8 {
+        \\    if (span.len != 8 or tail.len != 5) return 1;
+        \\    return @intCast(@intFromPtr(tail) - 4096);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "const span = @as([*]u16, @ptrFromInt(4096))[2..10];", "start", 10);
+    try tests.checkSource(&s, source ++ "const span = @as([*]u16, @ptrFromInt(4100))[2..10];", "start", 14);
+    try testing.expectError(error.OutOfRange, s.begin(source ++ "const span = @as([*]u16, @ptrFromInt(4097))[2..10];", "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin("const span = @as([*]u16, @ptrFromInt(4096))[2..4]; const tail = span[3..]; export fn start() usize { return tail.len; }", "start"));
+}
+
+test "single pointer ranges borrow at most one element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { var n: u8 = 5; var ptr = &n; ";
+    try tests.checkSource(&s, prefix ++ "const a = ptr[0..1]; a[0] += 4; if (ptr[1..1].len != 0) return 1; return n; }", "start", 9);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "return ptr[0..2][0]; }", "start"));
+}
+
+test "open sentinel slice has a fixed extent only during comptime execution" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check() u8 {
+        \\    var a = [3:0]u8{ 9, 7, 5 };
+        \\    var view: [:0]u8 = &a;
+        \\    if (@inComptime()) {
+        \\        comptime if (@TypeOf(view[1..]) != *[2:0]u8) unreachable;
+        \\    } else {
+        \\        comptime if (@TypeOf(view[1..]) != [:0]u8) unreachable;
+        \\    }
+        \\    return view[1];
+        \\}
+        \\export fn start() u8 { return check() + (comptime check()); }
+    , "start", 14);
+}
+
 test "pointer array peers weaken access without copying pointees or sharing slots" {
     var s = Session.init(gpa);
     defer s.deinit();

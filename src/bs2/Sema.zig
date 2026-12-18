@@ -2584,7 +2584,15 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (s.query_depth != 0 and local == .cursor) {
         var cursor = local.cursor.*;
         cursor.slot = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } });
-        const captured = try s.loadCursor(ref, &cursor);
+        var captured = try s.loadCursor(ref, &cursor);
+        // The query itself adds one evaluation frame. A runtime parent's
+        // mutable descriptor must stay dynamic even with a literal initializer.
+        if (s.evaluation.depth > 1 and cursor.passing.isSlice()) {
+            if (outer.cursorLength(local.cursor.slot)) |len| {
+                const seq = if (cursor.optional) &captured.optional_slice else &captured.sequence;
+                seq.len = try s.coerce(.{ .literal = len }, usize_type);
+            }
+        }
         return captured;
     }
     if (s.query_depth != 0 and local == .slice_ptr) {
@@ -13064,7 +13072,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (p.tree.nodeTag(decl.src_node) == .fn_decl)
                     return .{ .function = .{ .returned = try s.functionArgument(ref, depth) } };
                 if (try s.declaredFunctions(found.file)) |functions| return functions;
-                if (try s.declaredString(found.file, depth)) |str| return str;
+                if (try s.declaredSequence(found.file, depth)) |seq| return seq;
                 if (decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
                     if (decl.value_body) |body| if (body.len == 2 and p.tag(body[0]) == .enum_literal and try p.result(body) == body[0].toRef()) {
                         try p.checkDecl(decl);
@@ -14515,13 +14523,14 @@ fn reduceFloat(s: *Sema, op: std.lang.ReduceOp, value: Local) !Local {
 
 // Literal and embedded data rebind through bindData. Computed names and
 // pointer coercions also depend on the initializer that produced the view.
-fn declaredString(s: *Sema, index: usize, depth: u32) anyerror!?Local {
+fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
     const p = &s.file.program;
     const decl = p.decls.values()[index];
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const body = decl.value_body orelse return null;
     const ref = p.result(body) catch return null;
     const root = ref.toIndex() orelse return null;
+    const slice = p.tag(root) == .slice_start or p.tag(root) == .slice_end;
     const dest = if (decl.type_body) |ty| blk: {
         const annotation = p.result(ty) catch return null;
         if (ty.len != 1 and !(ty.len == 2 and ty[0].toRef() == annotation)) return null;
@@ -14529,9 +14538,13 @@ fn declaredString(s: *Sema, index: usize, depth: u32) anyerror!?Local {
         if (ptr.elem != .u8_type or !ptr.passing.isMany() or ptr.passing.isC()) return null;
         break :blk ptr.passing;
     } else null;
-    if (dest == null and p.tag(root) != .tag_name and p.tag(root) != .error_name) return null;
+    if (slice and dest != null) return null;
+    if (!slice and dest == null and p.tag(root) != .tag_name and p.tag(root) != .error_name) return null;
+    // Replay only pure address arithmetic. Keep literal data on bindData's path.
     for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
-        .str, .embed_file, .decl_val, .decl_ref, .field_ptr_load, .enum_literal, .error_value, .tag_name, .error_name => {},
+        .decl_ref => {},
+        .ptr_type, .int, .ptr_from_int, .as_node, .ref, .slice_start, .slice_end => if (!slice) return null,
+        .str, .embed_file, .decl_val, .field_ptr_load, .enum_literal, .error_value, .tag_name, .error_name => if (slice) return null,
         else => return null,
     };
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -14540,6 +14553,11 @@ fn declaredString(s: *Sema, index: usize, depth: u32) anyerror!?Local {
     const baseline = s.baseline;
     defer s.baseline = baseline;
     s.baseline = decl.src_node;
+    if (slice) {
+        const result = try s.lowerSubscript(root, depth + 1);
+        if (result != .sequence or !result.sequence.array_ptr or try s.staticAddress(result.sequence.ptr) == null) return error.RuntimeArgument;
+        return result;
+    }
     if (dest) |passing| {
         const ptr = try s.manyArgument(ref, .{ .elem = .byte, .passing = passing }, depth + 1);
         if (try s.staticAddress(ptr.slice_ptr.ptr) == null) return error.RuntimeArgument;
@@ -15674,7 +15692,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             const found = try s.caller.lookup(name);
             if (found == .file) {
                 if (try s.declaredFunctions(found.file)) |functions| break :blk functions;
-                if (try s.declaredString(found.file, depth)) |str| break :blk str;
+                if (try s.declaredSequence(found.file, depth)) |seq| break :blk seq;
             }
             const binding = try s.bindData(.decl(name), s.next_order) orelse sibling: {
                 if (found != .sibling or p.tag(inst) != .decl_ref) return null;
@@ -16658,6 +16676,24 @@ fn storeCursor(s: *Sema, cursor: *Cursor, seq: Sequence) !void {
     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = cursor.slot, .offset = 8, .value = seq.len } } });
 }
 
+// Forward a length only within one block, stopping at any possible write.
+fn cursorLength(s: *const Sema, slot: ir.Ref) ?Literal {
+    const start = if (s.blocks.getLastOrNull()) |block| block.end else 0;
+    var i = s.values.items.len;
+    while (i > start) {
+        i -= 1;
+        switch (s.values.items[i].kind) {
+            .constant, .load, .binary, .comptime_branch => {},
+            .store => |store| {
+                if (store.ptr != slot or store.offset != 8) return null;
+                return s.knownInt(.typed(usize_type, store.value));
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
 fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = 0 } } });
     if (cursor.packed_view) |view| return .{ .packed_ptr = view.at(ptr) };
@@ -16677,10 +16713,11 @@ fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
         .local_storage = cursor.local_storage,
     } };
     const fixed = cursor.passing.isArray();
+    const known_len = if (fixed) cursor.array_len else if (s.evaluation.depth != 0 and s.query_depth != 0) s.cursorLength(cursor.slot) else null;
     const seq: Sequence = .{
         .elem = cursor.elem,
         .ptr = ptr,
-        .len = if (fixed) try s.coerce(.{ .literal = cursor.array_len }, usize_type) else try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = 8 } } }),
+        .len = if (known_len) |len| try s.coerce(.{ .literal = len }, usize_type) else try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = 8 } } }),
         .array = false,
         .array_ptr = fixed,
         .alignment = cursor.field_alignment,
@@ -21753,6 +21790,31 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         .elem_ptr_load, .elem_ptr_node => |bin| .{ bin.lhs, bin.rhs },
         inline .slice_start, .slice_end, .slice_sentinel, .slice_length => |slice| .{ slice.lhs, slice.start },
     };
+    if (op == .slice_end) {
+        const source = referenceBase(&s.file.program, lhs);
+        if (try s.undefinedType(source, depth + 1)) |ty| {
+            if (ty != .pointer or ty.pointer.size != .many) return error.TypeMismatch;
+            const start = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
+            const end = try s.coerce(try s.expression(op.slice_end.end, depth + 1, usize_type), usize_type);
+            try s.checkBound(start, .lte, end);
+            const index = s.knownInt(.typed(usize_type, start)) orelse return error.Uninitialized;
+            if (index != s.knownInt(.typed(usize_type, end))) return error.Uninitialized;
+            // An empty view needs an aligned zero-size address, never a load
+            // or address arithmetic on the undefined pointer.
+            const info = ty.pointer;
+            const elem: Program.Element = .{ .scalar = .{ .integer = info.child } };
+            const proof = s.offsetProof(info.attrs.alignment, info.attrs.allow_zero, elem, start);
+            return arrayAddress(.{
+                .elem = elem,
+                .array = false,
+                .ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(alignmentBytes(elem, proof.alignment)) }),
+                .len = try s.coerce(.{ .literal = 0 }, usize_type),
+                .writer = if (info.attrs.is_const) .none else lhs,
+                .alignment = proof.alignment,
+                .allow_zero = proof.allow_zero,
+            });
+        }
+    }
     const storage = try s.localAt(lhs, depth + 1) orelse blk: {
         // AstGen requests a reference even for a read of a temporary. Keep
         // the computed lanes as values, never as addressable vector storage.
@@ -21771,6 +21833,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const base = switch (storage) {
         .descriptor => |desc| try s.loadDescriptor(desc, lhs),
         .slice_address => |addr| try addr.load(s),
+        .pointer => |ptr| if (op == .slice_end) Local{ .sequence = try s.oneElement(lhs, ptr, null) } else storage,
         else => storage,
     };
     if (base == .union_array and (op == .elem_ptr_load or op == .elem_ptr_node)) {
@@ -21976,6 +22039,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         },
         else => unreachable,
     };
+    if (storage == .pointer and (s.knownInt(.typed(usize_type, start)) == null or s.knownInt(.typed(usize_type, end)) == null)) return error.RuntimeArgument;
     const seq = if (many) base.slice_ptr.view(lhs, end) else base.sequence;
     var sentinel = seq.sentinel;
     if (many) {
