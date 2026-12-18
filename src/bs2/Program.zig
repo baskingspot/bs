@@ -841,7 +841,7 @@ pub const Record = struct {
 
     pub fn local(r: *const Record) ?*Factory {
         const f = r.factory orelse return null;
-        return if (f.local_prefix != null) f else null;
+        return if (f.origin == .local) f else null;
     }
 
     pub fn fileOwned(r: *const Record) bool {
@@ -1038,8 +1038,8 @@ pub const Record = struct {
         const right_factory = b.factory orelse return false;
         const x = left_factory.parent orelse left_factory;
         const y = right_factory.parent orelse right_factory;
-        if (x.local_prefix != null or y.local_prefix != null or a.inst != b.inst or !a.same(b)) return false;
-        if (x.index != y.index or x.args.len != y.args.len) return false;
+        if (x.origin == .local or y.origin == .local or a.inst != b.inst or !a.same(b)) return false;
+        if (x.origin.file != y.origin.file or x.args.len != y.args.len) return false;
         for (x.args, y.args) |left, right| {
             if (left == .enum_arg) {
                 if (right != .enum_arg or !std.mem.eql(u8, left.enum_arg, right.enum_arg)) return false;
@@ -2193,7 +2193,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
     if (!generic.isRegular(p.zir, func) and !generic.isInline(p.zir, func)) return null;
     const info = p.zir.getFnInfo(func);
     // A comptime-only return forces expansion even without generic parameters.
-    if (info.ret_ty_body.len == 2 and p.optionalComptimeInt(info.ret_ty_body[0].toRef())) {
+    if ((info.ret_ty_ref == .type_type and info.total_params_len == 0) or (info.ret_ty_body.len == 2 and p.optionalComptimeInt(info.ret_ty_body[0].toRef()))) {
         const signature = try generic.decodeAt(p.zir, func, buf, site);
         return signature;
     }
@@ -2299,8 +2299,7 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
 }
 
 pub const Factory = struct {
-    index: usize,
-    local_prefix: ?[]const u8,
+    origin: Origin,
     owner: Inst.Index,
     params: []const Inst.Index,
     args: []const Argument,
@@ -2311,13 +2310,16 @@ pub const Factory = struct {
     members: std.StringHashMapUnmanaged(*const Record),
     scope: names.Scope,
 
-    pub fn init(index: usize, owner: Inst.Index, params: []const Inst.Index, args: []const Argument) Factory {
+    // A method or test has no file declaration index. Its lexical owner
+    // supplies both the specialized symbol and the source replay must check.
+    pub const Origin = union(enum) { file: usize, local: struct { prefix: []const u8, source: []const u8 } };
+
+    pub fn init(origin: Origin, owner: Inst.Index, params: []const Inst.Index, args: []const Argument) Factory {
         return .{
-            .index = index,
+            .origin = origin,
             .owner = owner,
             .params = params,
             .args = args,
-            .local_prefix = null,
             .record = null,
             .parent = null,
             .members = .empty,
@@ -2363,7 +2365,7 @@ pub const Factory = struct {
         if (f.members.get(name)) |r| return r;
         // The child has its own capture indices, but nested slots refer to this specialization.
         const child = try arena.create(Factory);
-        child.* = .init(f.index, inst, &.{}, &.{});
+        child.* = .init(f.origin, inst, &.{}, &.{});
         child.parent = f;
         const r = try p.makeRecord(arena, name, inst, child, null) orelse return error.UnsupportedSignature;
         try f.members.put(arena, name, r);
@@ -2455,7 +2457,7 @@ pub const Factory = struct {
             return .optional_many;
         }
         if (body.len == 3) return f.sliceField(p, body[0], field.ty);
-        if (f.local_prefix == null or body.len != 2 or p.tag(body[0]) != .typeof_builtin) return error.UnsupportedSignature;
+        if (f.origin != .local or body.len != 2 or p.tag(body[0]) != .typeof_builtin) return error.UnsupportedSignature;
         return switch (try f.capturedParameter(p, body) orelse return error.UnsupportedSignature) {
             .void_value => .void_value,
             .inferred => |ty| .{ .scalar = ty },
@@ -2770,7 +2772,7 @@ pub fn factory(callee: *const Program, index: usize, file: *const Files.File, ar
 pub fn returnedStruct(p: *const Program, index: usize, args: []const Argument) !?Factory {
     const decl = p.decls.values()[index];
     const info = p.zir.getFnInfo((try p.result(decl.value_body.?)).toIndex().?);
-    return .init(index, p.returnedOwner(info) orelse return null, info.param_body[0..args.len], args);
+    return .init(.{ .file = index }, p.returnedOwner(info) orelse return null, info.param_body[0..args.len], args);
 }
 
 fn returnedOwner(p: *const Program, info: Zir.FnInfo) ?Inst.Index {

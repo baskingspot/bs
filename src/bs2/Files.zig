@@ -562,7 +562,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                 if (try files.bindFactory(scratch, file, body, reached)) |bound| {
                     // Sema must validate the specialization before looking up its method.
                     origin.* = origins[rest];
-                    return .{ .file = bound.file, .index = bound.value.index, .member = null, .factory_method = .{ .factory = bound.value, .name = fields[rest] } };
+                    return .{ .file = bound.file, .index = bound.value.origin.file, .member = null, .factory_method = .{ .factory = bound.value, .name = fields[rest] } };
                 }
             }
             if ((kind == .call or kind == .projection) and rest < fields.len and decl.linkage == .normal) {

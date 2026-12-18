@@ -1593,6 +1593,18 @@ fn blockFailure(s: *Sema, i: Inst.Index) !void {
     try s.endCompileError(i);
 }
 
+fn directLiteral(p: *const Program, i: Inst.Index) bool {
+    if (p.tag(i) == .as_node) {
+        const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+        const dest = Program.generic.castTarget(p.zir, cast.dest_type) catch return false;
+        if (dest.toIndex() != null) return false;
+        if (cast.operand.toIndex() != null) _ = p.integer(cast.operand) catch return false;
+        return true;
+    }
+    _ = p.integer(i.toRef()) catch return false;
+    return true;
+}
+
 // Decode only immutable scalar initializers. A method has its own IR and
 // can be analyzed after replay, when the enclosing locals no longer exist.
 fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
@@ -1602,6 +1614,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
         return switch (binding.arg) {
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
+            .literal => |n| .{ .integer = .{ .literal = n } },
             .enum_arg => |name| try s.parameterEnum(binding.param, name),
             .null_enum => try s.parameterEnum(binding.param, null),
             .value_arg => |v| try s.scalarBinding(v),
@@ -1630,14 +1643,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
             try s.locals.put(s.arena, ref, local);
             return local;
         },
-        .as_node => {
-            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-            const dest = try Program.generic.castTarget(p.zir, cast.dest_type);
-            if (dest.toIndex() != null) return error.UnsupportedCapture;
-            if (cast.operand.toIndex() != null) _ = p.integer(cast.operand) catch return error.UnsupportedCapture;
-        },
-        .int, .negate => _ = p.integer(ref) catch return error.UnsupportedCapture,
-        else => return error.UnsupportedCapture,
+        else => if (!directLiteral(p, i)) return error.UnsupportedCapture,
     }
     return s.infer(ref, 0, null);
 }
@@ -1816,7 +1822,8 @@ fn factoryScope(s: *Sema, file: *const Files.File, value: Program.Factory) !File
     const factory = try s.symbols.create(Program.Factory);
     factory.* = value;
     factory.scope = .checked;
-    var parent = file.declaration(value.index);
+    if (value.origin == .local) return error.UnsupportedSignature;
+    var parent = file.declaration(value.origin.file);
     try parent.instantiate(s.symbols, value.args);
     const scope: Program.Enclosing = .{ .source = parent.source(), .prefix = parent.symbol, .owner = value.owner, .factory = factory, .factory_file = file };
     try s.checkNamespace(file, scope);
@@ -6378,7 +6385,8 @@ const NamedParams = struct {
 
     pub fn fieldScalar(params: *NamedParams, call: Program.generic.Call) !Program.Scalar {
         const factory = params.enclosing.?.factory.?;
-        const result = try params.computedType(params.file.program.decls.values()[factory.index], call, &.{});
+        if (factory.origin == .local) return error.UnsupportedSignature;
+        const result = try params.computedType(params.file.program.decls.values()[factory.origin.file], call, &.{});
         if (result != .type_value) return error.TypeMismatch;
         return result.type_value.scalar();
     }
@@ -10901,14 +10909,24 @@ fn localScope(s: *Sema, ordinal: usize) !Program.Enclosing {
     const owner = s.namespaces.items[ordinal].owner;
     const prefix = try s.symbols.print(":local:{d}:{s}:{d}", .{ s.caller.symbol.len, s.caller.symbol, ordinal });
     var scope: Program.Enclosing = .{ .source = s.caller.source(), .prefix = prefix, .owner = owner, .factory = null };
-    if (s.caller.instance.len == 0 or s.namespaces.items[ordinal].captures.len == 0) return scope;
-    if (p.data(owner).extended.opcode != .struct_decl) return error.UnsupportedCapture;
-    const index = p.decls.getIndex(p.zir.nullTerminatedString(s.caller.decl.name)) orelse return error.UnsupportedDeclaration;
-    const func = (try p.result(s.caller.decl.value_body.?)).toIndex().?;
-    const info = p.zir.getFnInfo(func);
+    if (s.namespaces.items[ordinal].captures.len == 0) return scope;
+    if (p.data(owner).extended.opcode != .struct_decl) return if (s.caller.instance.len == 0) scope else error.UnsupportedCapture;
+    const params: []const Inst.Index = if (s.caller.instance.len == 0) &.{} else blk: {
+        const func = (try p.result(s.caller.decl.value_body.?)).toIndex().?;
+        break :blk p.zir.getFnInfo(func).param_body[0..s.caller.instance.len];
+    };
+    var value: Program.Factory = .init(.{ .local = .{ .prefix = prefix, .source = scope.source.? } }, owner, params, s.caller.instance);
+    try s.freezeCaptures(&value);
+    if (value.args.len == 0) return scope;
     const factory = try s.symbols.create(Program.Factory);
-    factory.* = .init(index, owner, info.param_body[0..info.total_params_len], s.caller.instance);
-    factory.local_prefix = prefix;
+    factory.* = value;
+    if (factory.args.len > params.len) {
+        var parent = s.caller;
+        parent.symbol = prefix;
+        try parent.instantiate(s.symbols, factory.args[params.len..]);
+        scope.prefix = parent.symbol;
+        factory.origin.local.prefix = scope.prefix;
+    }
     factory.scope = .checked;
     scope.factory = factory;
     scope.factory_file = s.file;
@@ -18566,7 +18584,7 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
         else => if (i != owner and i.toRef() != load and i.toRef() != method.ptr) return error.UnsupportedBody,
     };
     const ns = p.zir.getStructDecl(owner);
-    const factory: Program.Factory = .init(index, owner, info.param_body[0..args.len], args);
+    const factory: Program.Factory = .init(.{ .file = index }, owner, info.param_body[0..args.len], args);
     for (0..ns.captures.len) |slot| _ = try factory.capture(p, @intCast(slot));
     const scope = try s.factoryScope(file, factory);
     const member = try names.findMember(&p.zir, scope.container().scope, ns.decls, method.name) orelse return error.UnknownFunction;
@@ -19440,7 +19458,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (obj.record.ty.local()) |factory| {
                 const e = try s.symbols.create(Files.Decl.Enclosing);
                 const file = s.files.by_path.get(obj.record.ty.file).?;
-                e.* = .{ .source = file.declaration(factory.index).source(), .prefix = factory.local_prefix.?, .owner = factory.owner, .factory = factory, .factory_file = file };
+                const lexical = factory.origin.local;
+                e.* = .{ .source = lexical.source, .prefix = lexical.prefix, .owner = factory.owner, .factory = factory, .factory_file = file };
                 scope = .{ .factory = e };
                 target = .decl(member);
             } else if (obj.record.ty.factory) |factory| {
@@ -19506,7 +19525,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 scope = .{ .file_record = try s.observeRecord(record.?) };
             } else if (record != null and p.tag(field.lhs.toIndex() orelse return error.UnsupportedExpression) == .ret_type) {
                 const factory = record.?.factory orelse return error.UnsupportedExpression;
-                if (factory.local_prefix != null or factory.parent != null or !std.mem.eql(u8, record.?.file, s.file.path)) return error.UnsupportedExpression;
+                if (factory.origin == .local or factory.parent != null or !std.mem.eql(u8, record.?.file, s.file.path)) return error.UnsupportedExpression;
                 const e = try s.symbols.create(Files.Decl.Enclosing);
                 e.* = try s.factoryScope(s.file, factory.*);
                 scope = .{ .factory = e };
@@ -19781,7 +19800,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
                     const symbol = if (record.factory) |f| identity: {
                         if (f.parent != null) return error.UnsupportedSignature;
-                        break :identity f.local_prefix orelse (try s.factoryScope(file, f.*)).prefix;
+                        break :identity if (f.origin == .local) f.origin.local.prefix else (try s.factoryScope(file, f.*)).prefix;
                     } else (try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature).symbol;
                     break :blk .{ .inferred_record = .{ .record = record, .symbol = symbol } };
                 }
@@ -20076,6 +20095,53 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.next_order = from.next_order;
 }
 
+// Freeze local constants before expansion discards its IR. Keep the formal
+// bindings first: even an uncaptured argument distinguishes two types. The
+// extra values also distinguish edits to dependencies outside the factory.
+fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
+    const params = factory.params;
+    const p = &s.file.program;
+    const captures = p.zir.getStructDecl(factory.owner).captures;
+    // Keep the existing replay path for scopes that need no evaluated locals.
+    for (captures) |capture| {
+        const item = capture.unwrap();
+        if (item != .instruction) continue;
+        if (std.mem.findScalar(Inst.Index, params, item.instruction) != null) continue;
+        if (factory.origin == .file or params.len != 0) break;
+        switch (p.tag(item.instruction)) {
+            .decl_val, .extended, .optional_payload_unsafe => continue,
+            else => if (!directLiteral(p, item.instruction)) break,
+        }
+    } else return;
+    if (s.replaying) return error.UnsupportedCapture;
+    const keys = try s.symbols.alloc(Inst.Index, params.len + captures.len);
+    const args = try s.symbols.alloc(Program.Argument, keys.len);
+    @memcpy(keys[0..params.len], params);
+    @memcpy(args[0..params.len], factory.args);
+    var count = params.len;
+    for (captures) |capture| {
+        const item = capture.unwrap();
+        if (item != .instruction) continue;
+        if (std.mem.findScalar(Inst.Index, params, item.instruction) != null) continue;
+        keys[count] = item.instruction;
+        args[count] = s.frozenCapture(item.instruction);
+        count += 1;
+    }
+    factory.params = keys[0..count];
+    factory.args = args[0..count];
+}
+
+// Keep runtime slots opaque until demanded, just like runtime parameters.
+fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
+    const value = s.locals.get(i.toRef()) orelse return .fixed;
+    if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
+    if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() == null) return .{ .type_arg = value.type_value };
+    const ty, const ref = value.scalarArgument() catch return .fixed;
+    const word = s.values.items[ref];
+    if (ty == .optional or word.kind != .constant) return .fixed;
+    return .{ .value_arg = .{ .ty = ty, .bits = word.kind.constant } };
+}
+
 fn checkFactoryArgs(instance: []const Program.Argument) !void {
     for (instance) |arg| switch (arg) {
         .record_type, .function, .options, .value_arg, .enum_arg, .null_enum => {},
@@ -20256,7 +20322,9 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 try checkFactoryArgs(decl.instance);
                 const index = p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)) orelse return error.UnsupportedSignature;
                 const e = try s.symbols.create(Files.Decl.Enclosing);
-                e.* = try s.factoryScope(decl.file, .init(index, inst, params, decl.instance));
+                var factory: Program.Factory = .init(.{ .file = index }, inst, params, decl.instance);
+                try child.freezeCaptures(&factory);
+                e.* = try s.factoryScope(decl.file, factory);
                 break :blk .{ .factory = e };
             };
             const local = try child.typeBinding(operand);

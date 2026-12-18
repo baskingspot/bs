@@ -5,6 +5,83 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returned namespace closes over a factory local across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn make() type { const c = ";
+    const body =
+        \\; return struct { fn get() i32 { return c; } }; }
+        \\export fn start() i32 { return make().get(); }
+    ;
+    try tests.checkSource(&s, prefix ++ "1" ++ body, "start", 1);
+    try tests.checkSource(&s, prefix ++ "17" ++ body, "start", 17);
+}
+
+test "factory captures follow lexical bindings and external edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn make(comptime n: u8) type {
+        \\    const c: u8 = n + offset;
+        \\    return struct {
+        \\        fn get() u8 { return c + n; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const c = 3;
+        \\    return make(2).get() * c + make(9).get();
+        \\}
+    ;
+    try tests.checkSource(&s, "const offset = 5;\n" ++ source, "start", 50);
+    try tests.checkSource(&s, "const offset = 7;\n" ++ source, "start", 58);
+}
+
+test "local methods capture folded constants but not runtime values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read(comptime n: u8) u8 {
+        \\    const c = n + offset;
+        \\    const S = struct { fn get() u8 { return c; } };
+        \\    return S.get();
+        \\}
+        \\export fn start() u8 {
+        \\    const c = offset * 2;
+        \\    const S = struct { fn get() u8 { return c; } };
+        \\    return S.get() + read(3) + read(12);
+        \\}
+    ;
+    try tests.checkSource(&s, "const offset = 5;\n" ++ source, "start", 35);
+    try tests.checkSource(&s, "const offset = 7;\n" ++ source, "start", 43);
+    try testing.expectError(error.UnsupportedCapture, s.begin(
+        \\fn read(n: u8) u8 {
+        \\    const c = n + 2;
+        \\    const S = struct { fn get() u8 { return c; } };
+        \\    return S.get();
+        \\}
+        \\export fn start() u8 { return read(3); }
+    , "start"));
+}
+
+test "nested method captures a runtime parameter's type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn b(c: anytype) u8 {
+        \\            const D = struct { c: @TypeOf(c) };
+        \\            const d: D = .{ .c = c };
+        \\            return d.c;
+        \\        }
+        \\    };
+        \\    var x: u8 = 19;
+        \\    _ = &x;
+        \\    return S.b(x);
+        \\}
+    , "start", 19);
+}
+
 test "discarded sibling record returns keep effects at runtime and comptime across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
