@@ -64,17 +64,62 @@
     jmp .Lcommand
 
 .Lstandalone:
+    movl $1, 16(%rsp)             # bare images still report on stdout
+    cmp $2, %rsi
+    jne .Lbegin
+    mov 8(%rdi), %r8
+    lea .Lfd(%rip), %rdx
+.Lprefix:
+    mov (%rdx), %al
+    cmp (%r8), %al
+    jne .Lbegin
+    inc %rdx
+    inc %r8
+    cmp $'=', %al
+    jne .Lprefix
+    xor %eax, %eax
+.Ldigit:
+    movzbl (%r8), %ecx
+    sub $'0', %ecx
+    cmp $9, %ecx
+    ja .Lbad
+    imul $10, %eax, %eax
+    jo .Lbad
+    add %ecx, %eax
+    jo .Lbad
+    inc %r8
+    cmpb $0, (%r8)
+    jne .Ldigit
+    cmp $3, %eax
+    jb .Lbad
+    mov %eax, 16(%rsp)
+    mov %eax, %edi                # don't keep the channel open across exec
+    mov $72, %eax                 # fcntl(fd, F_SETFD, FD_CLOEXEC)
+    mov $2, %esi
+    mov $1, %edx
+    syscall
+    test %rax, %rax
+    jne .Lbad
+.Lbegin:
     xor %ebx, %ebx
     xor %r15d, %r15d
 .Lnext:
     cmp 12(%r12), %ebx
     jae .Ldone
+    mov 16(%rsp), %edi
+    cmp $1, %edi
+    je .Lcall
+    mov %rsp, %rsi                # wait until the driver printed the test name
+    mov $1, %edx
+    call .Lreceive
+.Lcall:
     call *%r14
     mov %al, (%rsp)
     or %al, %r15b                 # only failure (1) sets bit zero
+    mov 16(%rsp), %edi
     mov %rsp, %rsi
     mov $1, %edx
-    call .Lwrite
+    call .Lsend
     add $5, %r14
     inc %ebx
     jmp .Lnext
@@ -88,14 +133,17 @@
     mov $1, %al
     jmp .Lreturn
 
-# read(0, ...) and write(1, ...) have matching syscall and fd numbers.
 .Lread:
     xor %edi, %edi
+.Lreceive:
+    xor %r9d, %r9d
     jmp .Ltransfer
 .Lwrite:
     mov $1, %edi
+.Lsend:
+    mov $1, %r9d
 .Ltransfer:
-    mov %edi, %eax
+    mov %r9d, %eax
     syscall
     cmp $-4, %rax                 # EINTR
     je .Ltransfer
@@ -110,6 +158,7 @@
     mov $2, %al
     jmp .Lreturn
 
+.Lfd: .ascii "--bs2-fd="
 .Llisten: .asciz "--listen=-"
 .Lexit:
 .set .Lquery, .Lexit + 8

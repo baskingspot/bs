@@ -682,6 +682,17 @@ pub fn accept(s: *Session, result: Completion) !bool {
     return true;
 }
 
+/// Only fresh, unissued units still have their IR. Treat opaque code as
+/// effectful. The driver must also account for external link inputs.
+pub fn mayPerformIo(s: *const Session) bool {
+    if (s.state != .building) return true;
+    for (s.state.building.units.values()) |*unit| {
+        if (unit.state != .ready) return true;
+        for (unit.state.ready.values) |*value| if (value.kind == .syscall) return true;
+    }
+    return false;
+}
+
 pub fn generate(s: *Session) !void {
     errdefer s.cancel();
     var worker = std.heap.ArenaAllocator.init(s.gpa);

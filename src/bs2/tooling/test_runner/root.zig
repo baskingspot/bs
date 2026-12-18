@@ -129,32 +129,57 @@ fn discover(
     return selected.items;
 }
 
-pub fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8, exit_code: u8, diagnostics: []const u8) !void {
-    if (exit_code == 1) try out.writeAll(diagnostics);
-    if (statuses.len != tests.len) return error.InvalidTestResults;
-    var failed: usize = 0;
-    var skipped: usize = 0;
-    for (tests, statuses, 1..) |t, status, i| {
+pub const Report = struct {
+    tests: []const Test,
+    completed: usize,
+    failed: usize,
+    skipped: usize,
+
+    pub fn init(tests: []const Test) Report {
+        return .{ .tests = tests, .completed = 0, .failed = 0, .skipped = 0 };
+    }
+
+    pub fn next(r: Report, out: *Io.Writer) !bool {
+        if (r.completed == r.tests.len) return false;
+        try out.print("{d}/{d} {s}...", .{ r.completed + 1, r.tests.len, r.tests[r.completed].name });
+        return true;
+    }
+
+    pub fn accept(r: *Report, out: *Io.Writer, status: u8) !void {
+        if (r.completed == r.tests.len) return error.InvalidTestResults;
         const label: []const u8 = switch (status) {
             0 => "OK",
             1 => blk: {
-                failed += 1;
+                r.failed += 1;
                 break :blk "FAIL";
             },
             2 => blk: {
-                skipped += 1;
+                r.skipped += 1;
                 break :blk "SKIP";
             },
             else => return error.InvalidTestResults,
         };
-        try out.print("{d}/{d} {s}...{s}\n", .{ i, tests.len, t.name, label });
+        r.completed += 1;
+        try out.print("{s}\n", .{label});
     }
-    if (failed == 0 and skipped == 0) {
-        try out.print("All {d} tests passed.\n", .{tests.len});
-    } else {
-        try out.print("{d} passed; {d} skipped; {d} failed.\n", .{ tests.len - failed - skipped, skipped, failed });
+
+    pub fn finish(r: Report, out: *Io.Writer, exit_code: u8) !void {
+        if (r.completed != r.tests.len or exit_code != @intFromBool(r.failed != 0)) return error.InvalidTestResults;
+        if (r.failed == 0 and r.skipped == 0) {
+            try out.print("All {d} tests passed.\n", .{r.completed});
+        } else {
+            try out.print("{d} passed; {d} skipped; {d} failed.\n", .{ r.completed - r.failed - r.skipped, r.skipped, r.failed });
+        }
     }
-    if (exit_code != @intFromBool(failed != 0)) return error.InvalidTestResults;
+};
+
+fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8, exit_code: u8) !void {
+    var r: Report = .init(tests);
+    for (statuses) |status| {
+        _ = try r.next(out);
+        try r.accept(out, status);
+    }
+    try r.finish(out, exit_code);
 }
 
 fn topLevel(name: []const u8, decl: Zir.Inst.Index, file: u32) Test {
@@ -165,28 +190,33 @@ test "all passing includes an empty selection" {
     const tests = [_]Test{topLevel("t", .main_struct_inst, 0)};
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try report(&out, &.{}, "", 0, "");
-    try report(&out, &tests, "\x00", 0, "quiet");
+    try report(&out, &.{}, "", 0);
+    try report(&out, &tests, "\x00", 0);
     try testing.expectEqualStrings("All 0 tests passed.\n1/1 t...OK\nAll 1 tests passed.\n", out.buffered());
 }
 
-test "normal failure includes child diagnostics once before the report" {
+test "a failure follows the test's own stderr" {
     const tests = [_]Test{topLevel("t", .main_struct_inst, 0)};
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try report(&out, &tests, "\x01", 1, "detail\n");
-    try testing.expectEqualStrings("detail\n1/1 t...FAIL\n0 passed; 0 skipped; 1 failed.\n", out.buffered());
+    var r: Report = .init(&tests);
+    try testing.expect(try r.next(&out));
+    try out.writeAll("detail\n");
+    try r.accept(&out, 1);
+    try testing.expect(!try r.next(&out));
+    try r.finish(&out, 1);
+    try testing.expectEqualStrings("1/1 t...detail\nFAIL\n0 passed; 0 skipped; 1 failed.\n", out.buffered());
 }
 
 test "only a complete report consistent with the exit code is valid" {
     const tests: [2]Test = @splat(topLevel("t", .main_struct_inst, 0));
     var out = Io.Writer.Discarding.init(&.{});
-    try report(&out.writer, &tests, "\x00\x02", 0, "");
-    try report(&out.writer, &tests, "\x01\x00", 1, "");
-    try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, "\x00\x02", 1, ""));
-    try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, "\x01\x00", 0, ""));
+    try report(&out.writer, &tests, "\x00\x02", 0);
+    try report(&out.writer, &tests, "\x01\x00", 1);
+    try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, "\x00\x02", 1));
+    try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, "\x01\x00", 0));
     for ([_][]const u8{ "", "\x00", "\x00\x00\x00", "\x00\x03" }) |bytes| {
-        try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, bytes, 0, ""));
+        try testing.expectError(error.InvalidTestResults, report(&out.writer, &tests, bytes, 0));
     }
 }
 

@@ -547,6 +547,21 @@ pub fn build(b: *std.Build) void {
         check.expectStdErrEqual("1/3 suite.test.selected pass...OK\n2/3 suite.test.selected fail...FAIL\n3/3 suite.test_0...SKIP\n1 passed; 1 skipped; 1 failed.\n");
         bs2_step.dependOn(&check.step);
 
+        const streams = b.addRunArtifact(driver_exe);
+        streams.addArgs(&.{ "test", "--zig-lib-dir", zig_lib_dir });
+        streams.addFileArg(inputs.add("streams.zig",
+            \\const linux = @import("std").os.linux;
+            \\test "streams" {
+            \\    _ = linux.write(1, "\x01\x00\x02hello", 8);
+            \\    _ = linux.write(2, "detail\n", 7);
+            \\}
+            \\test "skip" { return error.SkipZigTest; }
+        ));
+        streams.expectExitCode(0);
+        streams.expectStdOutEqual("\x01\x00\x02hello");
+        streams.expectStdErrEqual("1/2 streams.test.streams...detail\nOK\n2/2 streams.test.skip...SKIP\n1 passed; 1 skipped; 0 failed.\n");
+        bs2_step.dependOn(&streams.step);
+
         const emit = b.addRunArtifact(driver_exe);
         emit.addArgs(&.{ "test", "--test-no-exec", "--test-filter", "selected pass", "--zig-lib-dir", zig_lib_dir });
         emit.addFileArg(suite);

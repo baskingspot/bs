@@ -82,6 +82,55 @@ fn build(init: std.process.Init, command: cli.Command) !u8 {
     return std.process.replace(io, .{ .argv = argv.items, .environ_map = init.environ_map });
 }
 
+fn spawnInteractive(io: Io, exe: []const u8) !struct { std.process.Child, Io.File } {
+    if (builtin.os.tag != .linux) return error.CannotRunTarget;
+    const linux = std.os.linux;
+    // Io.net.Socket.createPair only accepts IP families. Inherit just the
+    // startup endpoint, leaving all three standard streams to the tests.
+    var fds: [2]i32 = undefined;
+    if (linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds) != 0) return error.TestSocketFailed;
+    const channel: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    errdefer channel.close(io);
+    defer _ = linux.close(fds[1]);
+    const fd = linux.fcntl(fds[1], linux.F.DUPFD, 3);
+    if (linux.errno(fd) != .SUCCESS) return error.TestSocketFailed;
+    defer _ = linux.close(@intCast(fd));
+    var buf: [32]u8 = undefined;
+    const arg = try std.mem.print(&buf, "--bs2-fd={d}", .{fd});
+    return .{ try std.process.spawn(io, .{ .argv = &.{ exe, arg } }), channel };
+}
+
+fn runTests(io: Io, exe: []const u8, tests: []const runner.Test, interactive: bool, errors: *Io.Writer) !u8 {
+    var child, const channel = if (interactive) try spawnInteractive(io, exe) else batch: {
+        const child = try std.process.spawn(io, .{ .argv = &.{exe}, .stdout = .pipe });
+        break :batch .{ child, child.stdout.? };
+    };
+    defer if (interactive) channel.close(io);
+    defer child.kill(io);
+
+    var report = runner.Report.init(tests);
+    var buf: [4096]u8 = undefined;
+    var reader = channel.readerStreaming(io, &buf);
+    while (true) {
+        if (try report.next(errors) and interactive) {
+            try errors.flush();
+            try channel.writeStreamingAll(io, "\x01");
+        }
+        const status = reader.interface.takeByte() catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return reader.err.?,
+        };
+        try report.accept(errors, status);
+    }
+    const term = try child.wait(io);
+    if (term != .exited or term.exited > 1) {
+        try errors.print("test runner terminated: {any}\n", .{term});
+        return 1;
+    }
+    try report.finish(errors, term.exited);
+    return term.exited;
+}
+
 fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8 {
     const io = init.io;
     const root, const triple, const run = switch (command) {
@@ -147,6 +196,8 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     };
     // The final supply analyzed all selected roots and their dependencies.
     if (command.checkOnly()) return 0;
+    const interactive = command == .@"test" and run and
+        (revision.objects.len != 0 or revision.archives.len != 0 or session.mayPerformIo());
     const image = revision.emit(&session) catch |err| {
         if (revision.linkHint(err)) |hint| try errors.print("bs2: {s}\n", .{hint});
         return err;
@@ -175,16 +226,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     if (command == .@"test") {
         const tests = session.committed.?.tests.?;
         const exe = if (Dir.path.dirname(path) == null) try init.arena.allocator().print("./{s}", .{path}) else path;
-        const result = try std.process.run(init.gpa, io, .{ .argv = &.{exe}, .stdout_limit = .limited(tests.len), .stderr_limit = .limited(4096) });
-        defer init.gpa.free(result.stdout);
-        defer init.gpa.free(result.stderr);
-        if (result.term != .exited or result.term.exited > 1) {
-            if (result.stdout.len < tests.len) try errors.print("{s}: ", .{tests[result.stdout.len].name});
-            try errors.print("test runner terminated: {any}\n{s}", .{ result.term, result.stderr });
-            return 1;
-        }
-        try runner.report(errors, tests, result.stdout, result.term.exited, result.stderr);
-        return result.term.exited;
+        return runTests(io, exe, tests, interactive, errors);
     }
     const argv = try command.run.runArgv(init.arena.allocator(), path);
     var child = try std.process.spawn(io, .{ .argv = argv });
