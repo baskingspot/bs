@@ -272,16 +272,30 @@ const Snapshot = struct {
             const decl = caller.decl;
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.source();
-            const old = if (session.committed) |prev| prev.units.get(key) else null;
+            const old = if (session.committed) |*prev| prev.units.getPtr(key) else null;
+            const valid = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source);
+            if (valid and old.?.bindings.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
+                // A leaf has no demands to replay. Its code and line rows
+                // must outlive the previous snapshot, even after a move.
+                var unit = old.?.*;
+                unit.file = file.path;
+                unit.source = source;
+                unit.line = decl.src_line + 1;
+                unit.state = .{ .done = try a.dupe(u8, unit.state.done) };
+                unit.rows = try a.dupe(Atom.Row, unit.rows);
+                try s.units.put(a, key, unit);
+                s.reused += 1;
+                continue;
+            }
             var evaluation = Comptime.init(session.gpa, scratch, a);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
-            const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings, old.?.scalars, old.?.imports);
+            const reuse = valid and try sema.replay(old.?.bindings, old.?.scalars, old.?.imports);
             var state: Scheduler.State = undefined;
             if (reuse) {
                 state = .{ .done = try a.dupe(u8, old.?.state.done) };
                 s.reused += 1;
             } else {
-                sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
+                if (valid) sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 const lowered = (switch (work) {
                     .function => sema.analyze(null),
                     .test_root => sema.analyzeTest(decl),
