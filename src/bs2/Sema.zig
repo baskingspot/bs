@@ -8805,6 +8805,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const seq = try s.byteArray(try s.bitCastInput(cast.rhs, depth + 1), @intCast(v.len * 8));
                 return s.snapshotVector(seq.ptr, width);
             }
+            if (target == .vector) return s.vectorFloatCast(tag, target.vector, try s.infer(cast.rhs, depth + 1, null));
             if (target != .ref) break :blk false;
             if (target.extendedFloat() or (tag != .bitcast and target.is(.comptime_float_type))) {
                 const operand = try s.infer(cast.rhs, depth + 1, null);
@@ -8822,7 +8823,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .int_from_float, .truncate, .int_cast => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const target = try s.boundType(cast.lhs);
-            if (tag == .int_from_float) return s.intFromFloat(target, arg_type, try s.infer(cast.rhs, depth + 1, null), null);
+            if (tag == .int_from_float) {
+                const value = try s.infer(cast.rhs, depth + 1, null);
+                if (target == .vector) return s.vectorFloatCast(tag, target.vector, value);
+                return s.intFromFloat(target, arg_type, value, null);
+            }
             if (tag == .int_cast and target.is(.comptime_int_type))
                 return s.integerResult(target, arg_type, try s.comptimeInteger(try s.infer(cast.rhs, depth + 1, null)));
             if (target == .layout_int and target.layout_int.bits() > 128) {
@@ -9755,6 +9760,34 @@ fn vectorScalar(v: Program.Vector) !Program.Scalar {
 fn vectorInteger(v: Program.Vector) !Int {
     const lane = try vectorScalar(v);
     return if (lane == .integer) lane.integer else error.UnsupportedVectorValue;
+}
+
+fn vectorFloatCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Local {
+    const elem = try vectorScalar(dest);
+    if (!value.numericVector() or vectorLen(value) != dest.len) return error.TypeMismatch;
+    const refs = try s.arena.alloc(ir.Ref, dest.len);
+    switch (tag) {
+        .float_from_int => {
+            if (elem != .float or !value.integerVector()) return error.TypeMismatch;
+            for (refs, 0..) |*r, n| {
+                const lane: Operand = .typed(vectorInt(value), try s.vectorLane(value, @intCast(n)));
+                r.* = try s.floatFromInteger(.{ .integer = lane }, elem.float, true);
+            }
+        },
+        .int_from_float => {
+            if (elem != .integer or value != .float_vector) return error.TypeMismatch;
+            for (refs, value.float_vector) |*r, lane| {
+                const result = try s.intFromFloat(dest.lane.child(), null, .{ .float = lane }, null);
+                r.* = result.integer.value.ref;
+            }
+        },
+        .float_cast => {
+            if (elem != .float or value != .float_vector) return error.TypeMismatch;
+            for (refs, value.float_vector) |*r, lane| r.* = try s.castFloat(.{ .float = lane }, elem.float, true);
+        },
+        else => unreachable,
+    }
+    return .lanes(elem, refs);
 }
 
 fn coerceVector(s: *Sema, value: Local, dest: Program.Vector) !Local {

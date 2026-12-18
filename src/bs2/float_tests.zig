@@ -77,6 +77,22 @@ test "mulAdd keeps the product residual at comptime and across runtime lane call
     );
 }
 
+test "vector casts round signed integers and midpoints and truncate fractions per lane" {
+    try checkFloatProgram(
+        \\fn check(x: i32, y: f32, z: f64) u8 {
+        \\    const a: @Vector(3, f32) = @floatFromInt(@Vector(3, i32){ x, 16777217, -9 });
+        \\    if (a[0] != -16777220 or a[1] != 16777216 or a[2] != -9) return 1;
+        \\    const b: @Vector(3, i8) = @intFromFloat(@Vector(3, f32){ y, 0.5, 126.75 });
+        \\    if (b[0] != -127 or b[1] != 0 or b[2] != 126) return 2;
+        \\    const c: @Vector(2, f32) = @floatCast(@Vector(2, f64){ 0x1.000001p0, z });
+        \\    const d: @Vector(2, f64) = @floatCast(c);
+        \\    if (d[0] != 1 or d[1] != -0x1.000002p0) return 3;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 { return check(-16777219, -127.875, -0x1.0000010000001p0); }
+    );
+}
+
 test "vector math rebinds local storage between calls across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
