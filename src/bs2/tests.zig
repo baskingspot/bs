@@ -2618,6 +2618,13 @@ test "every allocation failure releases the attempt" {
     const old = [_]Session.Source{ zon, first, .{ .path = "b.zon", .bytes = "3" } };
     const new = [_]Session.Source{ zon, first, .{ .path = "b.zon", .bytes = "4" } };
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &old, &new });
+    const tuple: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn leaf() u8 { const t: struct { u8, []const u8 } = @import("t.zon"); return t[0] + t[1][0]; }
+        \\export fn answer() u8 { return leaf(); }
+    };
+    const initial = [_]Session.Source{ tuple, .{ .path = "t.zon", .bytes = ".{ 1, \"a\" }" } };
+    const changed = [_]Session.Source{ tuple, .{ .path = "t.zon", .bytes = ".{ 2, \"b\" }" } };
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &initial, &changed });
 }
 
 test "test selection changes the roots even with unchanged files" {

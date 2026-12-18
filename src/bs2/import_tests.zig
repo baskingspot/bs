@@ -9,6 +9,63 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "ZON records observe nested arrays, enum tags and omitted defaults across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Tag = enum { red, blue };
+        \\const Row = struct { a: [2]u8, scale: f32 = 1.5 };
+        \\const Config = struct { tag: Tag, row: Row };
+        \\fn read() u8 {
+        \\    const c: Config = @import("data.zon");
+        \\    if (c.tag != .blue or c.row.scale != 1.5) return 0;
+        \\    return c.row.a[1];
+        \\}
+        \\export fn main() u8 { return read() + 1; }
+    };
+    const first = ".{ .row = .{ .a = .{ 9, 41.0 } }, .tag = .blue }";
+    const second = ".{ .row = .{ .a = .{ 9, 17.0 } }, .tag = .blue }";
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ first, 42, 0 }, .{ first, 42, 2 }, .{ second, 18, 1 }, .{ second, 18, 2 },
+    }) |edit| {
+        try helpers.checkFiles(&s, &.{ root, .{ .path = "data.zon", .bytes = edit[0] } }, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ ".{ .tag = .blue }", error.MissingMember },
+        .{ ".{ .tag = .green }", error.MissingMember },
+        .{ ".{ .row = .{ .a = .{ 7 } } }", error.ArrayLengthMismatch },
+        .{ ".{ .row = .{ .a = .{ 256, 1 } } }", error.OutOfRange },
+    }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ root, .{ .path = "data.zon", .bytes = bad[0] } }, "main"));
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "data.zon", .bytes = second } }, "main", 18);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "ZON lists take their destination type and decoded strings survive replay" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const a: [2:7]u8 = @import("a.zon");
+        \\    const b: []const u8 = @import("a.zon");
+        \\    const v: @Vector(2, u8) = @import("a.zon");
+        \\    const mask: @Vector(2, bool) = @import("flags.zon");
+        \\    if (mask[0] or !mask[1]) return 1;
+        \\    const t: struct { f32, bool, []const u8 } = @import("t.zon");
+        \\    if (!t[1] or t[0] != 2.0 or t[2][0] != 0) return 0;
+        \\    return a[2] + b[0] + v[1] + t[2][1];
+        \\}
+    };
+    const list: Session.Source = .{ .path = "a.zon", .bytes = ".{ 3, 5 }" };
+    const flags: Session.Source = .{ .path = "flags.zon", .bytes = ".{ false, true }" };
+    for ([_]u8{ 'a', 'a', 'a', 'b' }) |c| {
+        var text = ".{ 2, true, \"\\x00a\" }".*;
+        text[text.len - 4] = c;
+        try helpers.checkFiles(&s, &.{ root, list, flags, .{ .path = "t.zon", .bytes = &text } }, "main", c + 15);
+        @memset(&text, 0);
+    }
+}
+
 test "ZON scalars replay only the functions that observed the same value" {
     var s = Session.init(gpa);
     defer s.deinit();

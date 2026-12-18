@@ -785,7 +785,7 @@ pub const ImportRead = struct {
     const EnumConstant = struct { file: []const u8, definition: []const u8, member: []const u8 };
     const LayoutScope = union(enum) { value, field: u32 };
     const LayoutRead = struct { index: u32, scope: LayoutScope };
-    const Query = union(enum) { bind, equal: names.Path, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path } };
+    const Query = union(enum) { bind, zon: []const u8, equal: names.Path, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path } };
 };
 const ImportObservation = struct { read: ImportRead, reached: Target };
 
@@ -2373,6 +2373,12 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
         read.* = .layout(record, s.caller.decl);
     }
     for (imports) |old| {
+        if (old.query == .zon) {
+            const input = s.files.zonInput(s.file, old.target.start.import) catch return false;
+            if (!std.mem.eql(u8, old.query.zon, input.bytes)) return false;
+            try s.observeZon(old.target, old.order, input.bytes);
+            continue;
+        }
         if (old.query == .error_set) {
             const current = s.importSet(s.file, old.target, old.query.error_set.argument, old.order, null) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -4694,8 +4700,14 @@ fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
     return Operand.typed(ty, try s.add(try s.constant(n.number, ty)));
 }
 
+const Zoir = frontend.Zoir;
+
 fn zonScalar(s: *Sema, file: *const Files.File, literal: []const u8) !ScalarValue {
-    return switch (try s.files.zonRoot(file, literal)) {
+    return zonLeaf(Zoir.Node.Index.root.get((try s.files.zonInput(file, literal)).zoir));
+}
+
+fn zonLeaf(node: Zoir.Node) !ScalarValue {
+    return switch (node) {
         .true => .{ .boolean = true },
         .false => .{ .boolean = false },
         .null => .null_value,
@@ -4731,6 +4743,10 @@ fn zonNumber(s: *Sema, p: *const Program, result: Inst.Ref, value: ScalarValue) 
         if (value == .float_literal and !std.math.isFinite(@as(f128, @bitCast(value.float_literal)))) return error.TypeMismatch;
         return value;
     };
+    return zonConvert(ty, value);
+}
+
+fn zonConvert(ty: Program.Scalar, value: ScalarValue) !ScalarValue {
     if (ty == .float and value == .integer) return .literal(@floatFromInt(value.integer.number));
     if (ty == .integer and value == .float_literal) {
         const x: f128 = @bitCast(value.float_literal);
@@ -4739,6 +4755,186 @@ fn zonNumber(s: *Sema, p: *const Program, result: Inst.Ref, value: ScalarValue) 
         return .{ .integer = .{ .number = decode(ty.integer, bits), .ty = null } };
     }
     return value;
+}
+
+// Aggregate code depends on both the shape and the leaves. Compare the
+// revision-owned input, never retain a pointer into a previous ZOIR.
+fn observeZon(s: *Sema, target: names.Path, order: u32, bytes: []const u8) !void {
+    try s.imports.append(s.arena, .{ .read = .{ .target = target, .order = order, .query = .{ .zon = bytes }, .result = true }, .reached = &.{} });
+}
+
+fn zonDocument(s: *Sema, i: Inst.Index) !?*const Zoir {
+    const p = &s.file.program;
+    const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
+    const literal = p.zir.nullTerminatedString(imp.path);
+    const input = s.files.zonInput(s.file, literal) catch return null;
+    const z = input.zoir;
+    const root = Zoir.Node.Index.root.get(z);
+    switch (root) {
+        .string_literal, .enum_literal, .array_literal, .empty_literal, .struct_literal => {},
+        else => return null,
+    }
+    try s.observeZon(.init(.{ .import = literal }, &.{}), s.next_order, input.bytes);
+    s.next_order += 1;
+    return z;
+}
+
+fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
+    const p = &s.file.program;
+    const z = try s.zonDocument(i) orelse return null;
+    const root = Zoir.Node.Index.root.get(z);
+    if (root == .enum_literal) {
+        const value: Local = .{ .enum_literal = root.enum_literal.get(z) };
+        if (ty == .none or ty == .enum_literal_type) return value;
+        const tag = try s.enumValue(i, try s.enumTarget(ty) orelse return error.TypeMismatch, value);
+        return tag;
+    }
+    if (ty == .none) {
+        if (root != .string_literal) return error.UnsupportedZonValue;
+        const str = try s.inlineString(.{ .literal = root.string_literal });
+        return str;
+    }
+    const ref = try p.typeOperand(ty);
+    if (try s.pointerType(ref)) |ptr| {
+        const slice = try s.zonSlice(z, root, ptr);
+        return slice;
+    }
+    const target = ref.toIndex();
+    if (target != null and try s.isArrayType(target.?)) {
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        const spec = try query.arraySpec(ref);
+        const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel);
+        try s.zonArray(z, root, seq.ptr, 0, spec.elem, spec.len);
+        if (spec.sentinel) |bits| try s.storeSentinel(seq.ptr, spec.elem.scalar, @intCast(spec.len), bits);
+        return .{ .sequence = seq };
+    }
+    if (target == null) return error.UnsupportedZonValue;
+    if (try s.tupleType(ref)) |fields| {
+        const items = try zonItems(root, fields.len);
+        const values = try s.arena.alloc(Local, fields.len);
+        for (fields, values, 0..) |field, *value, n| {
+            const node = items.at(@intCast(n)).get(z);
+            if (field.ty == .pointer) {
+                value.* = try s.zonSlice(z, node, field.ty.pointer);
+            } else {
+                const scalar = try field.ty.scalar();
+                value.* = .typed(scalar, try s.zonBits(node, scalar));
+            }
+            try s.checkTupleField(field, value.*);
+        }
+        return .{ .tuple = .{ .fields = fields, .values = values } };
+    }
+    if (try s.literalVector(ref)) |v| {
+        const items = try zonItems(root, v.len);
+        const lane = try vectorScalar(v);
+        const refs = try s.arena.alloc(ir.Ref, v.len);
+        for (refs, 0..) |*r, n| r.* = try s.zonBits(items.at(@intCast(n)).get(z), lane);
+        return Local.lanes(lane, refs);
+    }
+    if (root == .array_literal) return error.UnsupportedZonValue;
+    const elem = try s.recordElement(ref);
+    if (elem != .record) return error.TypeMismatch;
+    const ptr = try s.stackSpace(elem.layout());
+    try s.zonRecord(z, root, ptr, 0, elem.record);
+    return .{ .record = .{ .ptr = ptr, .ty = elem.record } };
+}
+
+fn zonSlice(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: pointer.Info) !Local {
+    if (ptr.size != .slice or !ptr.attrs.is_const or ptr.child != byte) return error.TypeMismatch;
+    const str = try s.zonBytes(z, node);
+    return .{ .sequence = try s.coerceSequence(.none, str.sequence, .{ .elem = str.sequence.elem, .passing = ptr.passing(), .alignment = ptr.attrs.alignment }) };
+}
+
+fn zonBytes(s: *Sema, z: *const Zoir, node: Zoir.Node) !Local {
+    const bytes: []const u8 = switch (node) {
+        .string_literal => |str| str,
+        .empty_literal => &.{},
+        .array_literal => |items| blk: {
+            const data = try s.arena.alloc(u8, items.len);
+            const ty: Program.Scalar = .{ .integer = byte };
+            for (data, 0..) |*b, n| {
+                const value = try zonConvert(ty, try zonLeaf(items.at(@intCast(n)).get(z)));
+                b.* = @intCast((try s.coerceScalar(value, ty)).integer.number);
+            }
+            break :blk data;
+        },
+        else => return error.TypeMismatch,
+    };
+    return s.inlineString(.{ .literal = bytes });
+}
+
+fn zonItems(node: Zoir.Node, len: u64) !Zoir.Node.Index.Range {
+    if (node == .empty_literal and len == 0) return .{ .start = .root, .len = 0 };
+    if (node != .array_literal or node.array_literal.len != len) return error.ArrayLengthMismatch;
+    return node.array_literal;
+}
+
+fn zonBits(s: *Sema, node: Zoir.Node, ty: Program.Scalar) !ir.Ref {
+    const value = try s.scalarLocal(try zonConvert(ty, try zonLeaf(node)));
+    if (ty == .float) return s.coerceFloat(value, ty.float);
+    return s.payloadBits(try .fromScalar(ty), value);
+}
+
+fn zonArray(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32, elem: Program.Element, len: u64) anyerror!void {
+    const items = try zonItems(node, len);
+    for (0..items.len) |n| {
+        const child = items.at(@intCast(n)).get(z);
+        const pos = offset + @as(u32, @intCast(n * elem.layout().size));
+        switch (elem) {
+            .scalar => |ty| try s.storeZonScalar(ptr, pos, ty, child),
+            .record => |record| try s.zonRecord(z, child, ptr, pos, record),
+            .row => |row| try s.zonArray(z, child, ptr, pos, .{ .scalar = row.elem }, row.len),
+            else => return error.UnsupportedZonValue,
+        }
+    }
+}
+
+fn storeZonScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, node: Zoir.Node) !void {
+    const value = try s.zonBits(node, ty);
+    if (ty.zeroBit()) return;
+    _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
+}
+
+fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32, record: *const Program.Record) anyerror!void {
+    const layout = try s.observeRecord(record);
+    const count = switch (node) {
+        .empty_literal => 0,
+        .struct_literal => |v| v.names.len,
+        else => return error.TypeMismatch,
+    };
+    const fields = try s.arena.alloc(aggregate.InitField, count);
+    for (fields, 0..) |*item, n| {
+        item.* = .{ .name = node.struct_literal.names[n].get(z), .operand = .none };
+        const field = try record.initField(fields, n);
+        const child = node.struct_literal.vals.at(@intCast(n)).get(z);
+        const pos = offset + field.offset;
+        switch (field.ty) {
+            .scalar => |ty| try s.storeZonScalar(ptr, pos, ty, child),
+            .optional => |int| {
+                const value = try s.scalarLocal(try zonConvert(.{ .integer = int }, try zonLeaf(child)));
+                try s.storeOptional(ptr, pos, try s.splitOptionalOperand(.{ .integer = int }, value));
+            },
+            .slice => |slice| {
+                if (slice.writable or slice.optional or !slice.elem.same(.{ .scalar = .{ .integer = byte } })) return error.UnsupportedZonValue;
+                const str = try s.zonBytes(z, child);
+                try s.storePair(ptr, pos, str.sequence.ptr, str.sequence.len);
+            },
+            .array => |a| {
+                if (a.rows != null) return error.UnsupportedZonValue;
+                try s.zonArray(z, child, ptr, pos, .{ .scalar = a.leaf.elem }, a.leaf.len);
+            },
+            .record => |r| try s.zonRecord(z, child, ptr, pos, r),
+            .tag => |tag| {
+                if (child != .enum_literal) return error.TypeMismatch;
+                const e = try s.fieldEnum(record, field.ty);
+                const number = e.fields.get(child.enum_literal.get(z)) orelse return error.MissingMember;
+                const value = try s.coerce(.{ .literal = number }, tag.ty);
+                _ = try s.add(.{ .width = Program.storageWidth(tag.ty), .kind = .{ .store = .{ .ptr = ptr, .offset = pos, .value = value } } });
+            },
+            else => return error.UnsupportedZonValue,
+        }
+    }
+    if (try s.recordDefaults(ptr, offset, record, fields, layout, 0)) return error.UnsupportedZonValue;
 }
 
 fn observe(s: *Sema, target: names.Path, order: u32) !Observation {
@@ -4998,10 +5194,11 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     target.fields = try s.arena.dupe([]const u8, target.fields);
     const p = &s.file.program;
     if (p.tag(i) == .import) {
+        const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
+        if (try s.zonValue(i, imp.res_ty)) |value| return value;
         const observation = try s.observe(target, s.next_order);
         try s.scalars.append(s.arena, observation);
         s.next_order += 1;
-        const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
         return s.scalarLocal(try s.zonNumber(p, imp.res_ty, observation.read.value));
     }
     const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
@@ -5108,7 +5305,7 @@ fn observeImport(s: *Sema, target: names.Path, order: u32, query: ImportRead.Que
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const ns = try s.files.bind(.alias, s.arena, s.file, target, &reached, origin);
     const result = switch (query) {
-        .layout, .enum_constant, .error_set => unreachable,
+        .layout, .enum_constant, .error_set, .zon => unreachable,
         .bind => ns == null,
         .equal => |other| blk: {
             const lhs = ns orelse return error.ExpectedNamespace;
@@ -10543,6 +10740,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     };
     if (rhs == .undef) return s.undefinedAggregate(ty);
     const i = rhs.toIndex() orelse return null;
+    if (p.tag(i) == .import and !s.locals.contains(rhs)) return s.zonValue(i, ty);
     const local_rhs = s.locals.get(rhs);
     const tuple_source = if (local_rhs) |value| value == .tuple else p.tag(i) == .load or p.tag(i) == .array_cat;
     if (tuple_source) if (try s.tupleType(ty)) |fields| {
@@ -11660,6 +11858,11 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             },
         }
     }
+    return try s.recordDefaults(ptr, offset, record, fields, layout, depth) or borrows_local;
+}
+
+fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, layout: u32, depth: u32) !bool {
+    var borrows_local = false;
     var initialized = fields.len;
     for (record.fields, 0..) |field, index| {
         if (field.default_body == null) continue;
@@ -20354,6 +20557,12 @@ fn sequenceAs(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32)
     const passing = target.passing;
     const alignment = target.alignment;
     const p = &s.file.program;
+    if (arg.toIndex()) |i| if (p.tag(i) == .import and passing.isSlice() and !s.locals.contains(arg)) {
+        if (passing.isMutableSlice() or !elem.same(.{ .scalar = .{ .integer = byte } })) return error.TypeMismatch;
+        const z = try s.zonDocument(i) orelse return error.TypeMismatch;
+        const str = try s.zonBytes(z, Zoir.Node.Index.root.get(z));
+        return s.coerceSequence(arg, str.sequence, target);
+    };
     if (arg.toIndex()) |i| if (p.tag(i) == .block and passing.isSlice() and !s.locals.contains(arg) and s.returnGuard(arg) == null) {
         if (depth >= 64) return error.ExpressionTooDeep;
         const value = try s.conditionalValue(i, depth, null, target);

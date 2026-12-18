@@ -417,7 +417,7 @@ const Snapshot = struct {
                 read.* = imp.read;
                 read.target = try imp.read.target.clone(a);
                 read.query = switch (imp.read.query) {
-                    .bind, .layout, .enum_constant => imp.read.query,
+                    .bind, .layout, .enum_constant, .zon => imp.read.query,
                     .error_set => |q| .{ .error_set = .{ .set = q.set, .argument = if (q.argument) |arg| try arg.clone(a) else null } },
                     .equal => |other| .{ .equal = try other.clone(a) },
                 };
