@@ -456,7 +456,85 @@ test "borrowing an indexed typed local keeps its address and checks mutability" 
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "var xs:[2]u8=.{2,3}; set(&xs[2]); return xs[1]; }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var xs:[2]i8=.{2,3}; set(&xs[1]); return 0; }", "start"));
     try tests.checkSource(&s, "fn set(p:*[2]u8) void { p[1]=4; } export fn start() u8 { var xs:[2]u8=.{2,3}; set(&xs); return xs[1]; }", "start", 4);
-    try testing.expectError(error.UnsupportedSignature, s.begin("const R=struct{x:u8}; fn set(p:*R) void { p.x=4; } export fn start() u8 { var r:R=.{.x=2}; set(&r); return r.x; }", "start"));
+    try tests.checkSource(&s, "const R=struct{x:u8}; fn set(p:*R) void { p.x=4; } export fn start() u8 { var r:R=.{.x=2}; set(&r); return r.x; }", "start", 4);
+}
+
+test "named record borrows follow layout edits through generic methods and free calls" {
+    const prefix = "const W = struct { ";
+    const body =
+        \\    fn add(w: *W, comptime fmt: []const u8, args: anytype) error{Bad}!void {
+        \\        if (fmt.len != 2 or args[1].len != 3 or args[1][2] != 't') return error.Bad;
+        \\        put(args[0], w, args[2]);
+        \\    }
+        \\    fn read(w: *const W, n: anytype) u8 { return get(w) + n; }
+        \\};
+        \\fn put(n: anytype, w: *W, m: u8) void { w.x += n * m; }
+        \\fn get(w: *const W) u8 { return w.x; }
+        \\export fn start() u8 {
+        \\    var w = W{ .x = 3, .y = 7 };
+        \\    const text: []const u8 = "cat";
+        \\    w.add("ab", .{ @as(u8, 4), text, w.y }) catch unreachable;
+        \\    return w.read(@as(u8, 2)) + get(&w);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "x: u8, y: u8," ++ body, "start", 64);
+    try tests.checkSource(&s, prefix ++ "y: u8, x: u8," ++ body, "start", 64);
+}
+
+test "record pointer calls check identity, write access and retained slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const W = struct {
+        \\    x: u8,
+        \\    fn set(w: *W, n: anytype) void { w.x = n; }
+        \\};
+        \\fn get(w: *const W, n: anytype) u8 { return w.x + n; }
+    ;
+    try tests.checkSource(&s, prefix ++ "export fn start() u8 { const w = W{.x=6}; return get(&w, @as(u8, 3)); }", "start", 9);
+    try tests.checkSource(&s, prefix ++
+        \\fn observe(view: *const W, dest: *W) u8 {
+        \\    dest.set(@as(u8, 9));
+        \\    return get(view, @as(u8, 1));
+        \\}
+        \\export fn start() u8 {
+        \\    var w = W{.x=6};
+        \\    const snapshot = w;
+        \\    return observe(&w, &w) + snapshot.x;
+        \\}
+    , "start", 16);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "export fn start() u8 { const w = W{.x=6}; w.set(@as(u8, 3)); return w.x; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const Other = struct { x:u8 }; export fn start() u8 { const w = Other{.x=6}; return get(&w, @as(u8, 3)); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\fn put(w: *W) void { w.x = 3; }
+        \\fn bad(w: *const W) void { put(w); }
+        \\export fn start() u8 { const w = W{.x=6}; bad(&w); return w.x; }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const W = struct { path: ?[]u8 = null };
+        \\fn set(w: *W, x: []u8) void { w.path = x[1..]; }
+        \\fn leak() ?[]u8 {
+        \\    var buf = [_]u8{ 2, 3 };
+        \\    var w = W{};
+        \\    set(&w, &buf);
+        \\    return w.path;
+        \\}
+        \\export fn start() u8 { return leak().?[0]; }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const W = struct { path: ?[]u8 = null };
+        \\fn set(w: *W, args: anytype) void { w.path = args[0]; }
+        \\fn leak() ?[]u8 {
+        \\    var buf = [_]u8{ 2, 3 };
+        \\    const bytes: []u8 = &buf;
+        \\    var w = W{};
+        \\    set(&w, .{bytes});
+        \\    return w.path;
+        \\}
+        \\export fn start() u8 { return leak().?[0]; }
+    , "start"));
 }
 
 test "fixed mutable borrows store signed bytes through a checked subslice" {

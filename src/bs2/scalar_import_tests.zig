@@ -26,6 +26,58 @@ test "a quoted method and a nested method have distinct symbols" {
     , "start", 45);
 }
 
+test "file result replays the defining module's private alias after a redirect" {
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"lib.zig\").make().n; }" },
+        .{ .path = "lib.zig", .bytes =
+        \\const R = @import("route.zig").Record;
+        \\pub fn make() R { return .fixed(); }
+        },
+        .{ .path = "route.zig", .bytes = "pub const Record = @import(\"a.zig\");" },
+        .{ .path = "a.zig", .bytes = "const Self = @This(); n: u8, pub fn fixed() Self { return .{ .n = 17 }; }" },
+        .{ .path = "b.zig", .bytes = "const Self = @This(); n: u8, pub fn fixed() Self { return .{ .n = 42 }; }" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[2].bytes = "pub const Record = @import(\"b.zig\");";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[3].bytes = "n: usize,";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(3, s.committed.?.reused);
+    files[2].bytes = "const Record = @import(\"b.zig\");";
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+}
+
+test "typed import locals use the file's contextual constructor and nominal identity" {
+    const record = "const Self = @This(); n: u8, pub fn fixed() Self { return .{ .n = 41 }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 {
+        \\    var x: @import("route.zig").R = .fixed();
+        \\    x.n += 1;
+        \\    return x.n;
+        \\}
+        },
+        .{ .path = "route.zig", .bytes = "pub const R = @import(\"a.zig\");" },
+        .{ .path = "a.zig", .bytes = record },
+        .{ .path = "b.zig", .bytes = record },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "const Self = @This(); n: u8, fn fixed() Self { return .{ .n = 41 }; }";
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+    files[2].bytes = record;
+    files[0].bytes =
+        \\export fn start() u8 {
+        \\    const x: @import("a.zig") = @import("b.zig").fixed();
+        \\    return x.n;
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "nested constructors and mutable methods follow the selected record across edits" {
     const lib =
         \\pub fn open(n: u8) !Box { return .create(n); }
@@ -110,6 +162,31 @@ test "imported views return private iterators with optional padded integers" {
     try testing.expectEqual(4, s.committed.?.reused);
     files[1].bytes = lib ++ next;
     try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+}
+
+test "file pointer receivers mutate the caller and compare slice ends" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Window = @import("window.zig");
+        \\export fn start() usize {
+        \\    var buf: [7]u8 = undefined;
+        \\    var w = Window.init(&buf);
+        \\    w.advance(5);
+        \\    if (!w.endsAt(buf[2..5]) or w.endsAt(buf[2..6])) return 0;
+        \\    return w.pos + w.items.len;
+        \\}
+    ;
+    const lib =
+        \\const Self = @This();
+        \\pos: usize, items: []u8,
+        \\pub fn init(items: []u8) Self { return .{ .pos = 0, .items = items }; }
+        \\pub fn advance(self: *Self, n: usize) void { self.pos += n; }
+        \\pub fn endsAt(self: *const Self, part: []u8) bool {
+        \\    return part.ptr + part.len == self.items.ptr + self.pos;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "window.zig", .bytes = lib } }, "start", 12);
 }
 
 test "fallible file record keeps a guarded field and validates each captured slice" {

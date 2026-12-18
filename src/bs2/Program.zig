@@ -1812,9 +1812,16 @@ pub const Signature = struct {
         }
         if (param.ty == .pointer) {
             const ptr = param.ty.pointer;
-            const child = sig.instance[ptr.parameter];
-            if (param.is_comptime or arg != .fixed or child != .type_arg or child.type_arg != .ref) return error.UnsupportedSignature;
+            if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             sig.passing[index] = if (ptr.writable) .writable else .read_only;
+            if (ptr.child == .named) {
+                const i = ptr.child.named;
+                const self = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.selfType(i.toRef(), index == 0) else null;
+                sig.aggregate_info[index] = .{ .record = self orelse try p.recordType(i) orelse return error.UnsupportedSignature };
+                return;
+            }
+            const child = sig.instance[ptr.child.parameter];
+            if (child != .type_arg or child.type_arg != .ref) return error.UnsupportedSignature;
             sig.scalars[index] = .{ .integer = try intType(child.type_arg.ref) };
             if (ptr.many_sentinel) |source| {
                 const end = sig.instance[source];
@@ -2163,19 +2170,26 @@ pub fn mainParameter(p: *const Program, decl: Decl) !?Main {
 
 fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
     const i = ref.toIndex() orelse return null;
-    if (p.tag(i) != .decl_val) return null;
-    const record = if (context) |c|
-        try c.factory.selfType(c.arena, p, ref) orelse try c.factory.memberRecord(c.arena, p, try p.declName(ref))
-    else if (@TypeOf(resolver) != @TypeOf(null))
-        try resolver.selfType(ref, false)
-    else
-        null;
-    return record orelse try p.recordType(i);
+    switch (p.tag(i)) {
+        .decl_val => {
+            if (context) |c| {
+                if (try c.factory.selfType(c.arena, p, ref)) |r| return r;
+                if (try c.factory.memberRecord(c.arena, p, try p.declName(ref))) |r| return r;
+            } else if (@TypeOf(resolver) != @TypeOf(null)) {
+                if (try resolver.selfType(ref, false)) |r| return r;
+            }
+            if (try p.recordType(i)) |r| return r;
+        },
+        .field_ptr_load, .import => {},
+        else => return null,
+    }
+    if (@TypeOf(resolver) == @TypeOf(null)) return null;
+    return resolver.fileResult(ref);
 }
 
 fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anytype, context: ?Context) !?Result {
     const i = ref.toIndex() orelse return null;
-    if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return null;
+    if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load and p.tag(i) != .import) return null;
     if (try p.resultRecord(ref, resolver, context)) |r| return if (optional) .{ .optional_record = r } else .{ .record = r };
     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
     const resolved = try resolver.resolveResult(ref, optional);
@@ -2325,8 +2339,12 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         else if (external)
             try p.externType(ref, passing)
         else if (self) |r| blk: {
-            if (index != 0 or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
+            if ((index != 0 and passing == .value) or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
+        } else if ((passing == .read_only or passing == .writable) and ref.toIndex() != null) blk: {
+            const i = ref.toIndex().?;
+            if (p.tag(i) != .decl_val) return error.UnsupportedSignature;
+            break :blk .{ .record = try p.recordType(i) orelse return error.UnsupportedSignature };
         } else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.privateScalar(ref)) |scalar| blk: {

@@ -18,7 +18,7 @@ pub const Type = union(enum) {
     slice: struct { parameter: ?usize, writable: bool }, // null denotes u8
     array: Array,
     reify_int: struct { params: []const Inst.Index, inst: Inst.Index },
-    pointer: struct { parameter: usize, writable: bool, many_sentinel: ?usize = null },
+    pointer: struct { child: union(enum) { parameter: usize, named: Inst.Index }, writable: bool, many_sentinel: ?usize = null },
     type_of: usize,
     type_call: Call,
     prototype: Prototype,
@@ -365,11 +365,14 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         try intOperands(zir, body[0 .. body.len - 1]);
         return .{ .reify_int = .{ .params = params, .inst = last } };
     }
-    if (body.len == 2 and result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .ptr_type) {
-        const ptr = zir.instructions.items(.data)[@backingInt(last)].ptr_type;
+    if (result != last.toRef()) return error.UnsupportedSignature;
+    const inst = zir.instructions.get(@backingInt(last));
+    if (body.len != 1 and inst.tag != .ptr_type) return error.UnsupportedSignature;
+    if (body.len == 2 and inst.tag == .ptr_type and inst.data.ptr_type.size == .many) {
+        const ptr = inst.data.ptr_type;
         var flags = ptr.flags;
         flags.has_sentinel = false;
-        if (ptr.size != .many or !ptr.flags.has_sentinel or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+        if (!ptr.flags.has_sentinel or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
         const info = zir.extraData(Inst.PtrType, ptr.payload_index);
         const first = zir.instructions.get(@backingInt(body[0]));
         if (first.tag != .as_node or zir.extra[info.end] != @backingInt(body[0].toRef())) return error.UnsupportedSignature;
@@ -377,10 +380,8 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         const child = try direct(info.data.elem_type, params);
         const sentinel = try direct(cast.operand, params);
         if (cast.dest_type != info.data.elem_type or child != .parameter or sentinel != .parameter) return error.UnsupportedSignature;
-        return .{ .pointer = .{ .parameter = child.parameter, .writable = false, .many_sentinel = sentinel.parameter } };
+        return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = false, .many_sentinel = sentinel.parameter } };
     }
-    if (body.len != 1 or result != body[0].toRef()) return error.UnsupportedSignature;
-    const inst = zir.instructions.get(@backingInt(body[0]));
     switch (inst.tag) {
         .int_type, .decl_val => return .{ .ref = body[0].toRef() },
         .block_inline => {
@@ -398,10 +399,16 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             var flags = ptr.flags;
             flags.is_mutable = false;
             if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+            if (body.len != 1) {
+                if (body.len != 2 or ptr.size != .one or elem != body[0].toRef()) return error.UnsupportedSignature;
+                const child = zir.instructions.get(@backingInt(body[0]));
+                if (child.tag != .decl_val and !(child.tag == .extended and child.data.extended.opcode == .this)) return error.UnsupportedSignature;
+                return .{ .pointer = .{ .child = .{ .named = body[0] }, .writable = ptr.flags.is_mutable } };
+            }
             if (ptr.size == .one) {
                 const child = try direct(elem, params);
                 if (child != .parameter) return error.UnsupportedSignature;
-                return .{ .pointer = .{ .parameter = child.parameter, .writable = ptr.flags.is_mutable } };
+                return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = ptr.flags.is_mutable } };
             }
             if (ptr.size != .slice) return error.UnsupportedSignature;
             const parameter = if (elem == .u8_type) null else switch (try direct(elem, params)) {

@@ -1710,11 +1710,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
                     .array_ptr = true,
                     .sentinel = .zero,
                 } },
-                .slice => |slice| .{ .sequence = .sliceValue(.{
-                    .elem = .{ .scalar = .{ .integer = slice.child } },
-                    .passing = slice.passing(),
-                    .alignment = slice.attrs.alignment,
-                }, param.toRef(), try s.parameter(.qword), try s.parameter(.qword)) },
+                .slice => |ptr| .{ .sequence = .sliceValue(Program.Result.fromSlice(ptr).slice, param.toRef(), try s.parameter(.qword), try s.parameter(.qword)) },
             };
             continue;
         }
@@ -3349,6 +3345,29 @@ const NamedParams = struct {
         return first;
     }
 
+    pub fn fileResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
+        const s = params.sema;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const target = try names.read(&params.file.program.zir, ref, null, &fields);
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const ns = s.files.bind(.alias, s.arena, params.file, target, &reached, &origin) catch |err| switch (err) {
+            error.ExpectedNamespace => return null,
+            else => return err,
+        } orelse return null;
+        if (ns.container != .main_struct_inst) return null;
+        const record = try s.files.by_path.values()[ns.file].program.recordType(.main_struct_inst) orelse return error.UnsupportedSignature;
+        // Calls re-resolve the signature. The defining body must replay the
+        // path too, even if the old file still has the same layout.
+        if (params.call) |call| {
+            try call.appendSlice(s.arena, reached.items);
+        } else {
+            try s.trackLayout(try target.clone(s.arena), s.next_order, null, record, reached.items);
+            s.next_order += 1;
+        }
+        return record;
+    }
+
     pub fn resolveResult(params: *NamedParams, ref: Inst.Ref, optional: bool) !Program.Result {
         const value = try params.sema.namedType(params.file, ref, params.call);
         if (value == .slice and !optional) return .fromSlice(value.slice);
@@ -3958,6 +3977,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const lhs = try s.infer(bin.lhs, depth + 1, null);
             const rhs = try s.infer(bin.rhs, depth + 1, null);
             if (lhs == .integer and rhs == .integer) return .{ .integer = try s.arithmetic(tag, lhs.integer, rhs.integer) };
+            if (tag == .add and lhs == .slice_ptr and rhs == .integer) {
+                var ptr = lhs.slice_ptr;
+                // An offset can change explicit alignment and the remaining extent.
+                if (ptr.alignment != null or ptr.extent != null) return error.UnsupportedExpression;
+                ptr.ptr = try s.indexPtr(ptr.ptr, try s.coerce(rhs.integer, usize_type), ptr.elem.layout().size);
+                return .{ .slice_ptr = ptr };
+            }
             const op = @field(ir.FloatOp, @tagName(tag));
             const width = s.floatPeer(lhs, rhs) orelse {
                 const a = try floatLiteral(lhs);
@@ -4865,6 +4891,11 @@ fn importRecord(s: *Sema, target: names.Path, order: u32, previous: ?u32) !*cons
         try file.program.externRecord(name)
     else
         try file.program.recordType(.main_struct_inst) orelse return error.UnsupportedSignature;
+    try s.trackLayout(target, order, previous, record, reached.items);
+    return record;
+}
+
+fn trackLayout(s: *Sema, target: names.Path, order: u32, previous: ?u32, record: *const Program.Record, reached: []const Files.Namespace) !void {
     const index = if (previous) |index| blk: {
         const read = &s.reads.items[index];
         if (!read.fact.record.same(record)) return error.TypeMismatch;
@@ -4873,9 +4904,8 @@ fn importRecord(s: *Sema, target: names.Path, order: u32, previous: ?u32) !*cons
     } else try s.observeRecord(record);
     try s.imports.append(s.arena, .{
         .read = .{ .target = target, .order = order, .query = .{ .layout = index }, .result = true },
-        .reached = reached.items,
+        .reached = reached,
     });
-    return record;
 }
 
 fn tryImportRecord(s: *Sema, ref: Inst.Ref) !?*const Program.Record {
@@ -4980,8 +5010,8 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
                 if (s.locals.contains(rhs)) return error.UnsupportedBody;
                 return try s.checkArrayValue(target.toRef(), try s.lowerCall(i, 0));
             }
-            if (p.tag(target) != .decl_val) return null;
-            const record = try p.recordType(target) orelse try s.tryImportRecord(target.toRef()) orelse return null;
+            const local = if (p.tag(target) == .decl_val) try p.recordType(target) else null;
+            const record = local orelse try s.tryImportRecord(target.toRef()) orelse return null;
             const value = try s.recordOperand(rhs, record, 0);
             if (s.locals.contains(rhs)) return try s.recordCopy(value);
             return .{ .record = value };
@@ -9456,7 +9486,6 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     var site: Program.generic.Site = .declaration;
     const context = decl.context(s.symbols);
     const spec = callee.genericSignature(decl.decl, &params, null, context, &site) catch |err| return s.signatureFailure(decl, site, err);
-    if (spec != null and receiver != null) return error.UnsupportedSignature;
     const instance = try s.symbols.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing, .call = &reached };
     if (scope == .local and expansion != null and spec == null) named.inline_namespace = scope.local;
@@ -9503,6 +9532,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         try sig.specialize(callee, decl.decl, param, 0, &named);
     }
     if (receiver) |obj| {
+        if (spec) |g| {
+            const param = g.params[0];
+            if (param.ty != .pointer or param.ty.pointer.child != .named) return error.UnsupportedSignature;
+            instance[0] = .fixed;
+            try sig.specialize(callee, decl.decl, param, 0, &named);
+        }
         if (!sig.runtime(0)) return error.TypeMismatch;
         const first = sig.parameter(0);
         if (first.elem != .record or first.elem.record != obj.ty or first.passing == .slice) return error.TypeMismatch;
@@ -9670,13 +9705,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (ty.elem == .record and (ty.passing == .writable or ty.passing == .read_only)) {
             const address = arg.toIndex() orelse return error.TypeMismatch;
             const base = switch (p.tag(address)) {
-                .alloc_mut, .resolve_inferred_alloc => arg,
+                .alloc_mut, .resolve_inferred_alloc, .param => arg,
                 .make_ptr_const => if (ty.passing == .read_only) arg else return error.TypeMismatch,
                 .ref => if (ty.passing == .read_only) p.data(address).un_tok.operand else return error.TypeMismatch,
                 else => return error.TypeMismatch,
             };
             const obj = s.locals.get(base) orelse return error.TypeMismatch;
             if (obj != .record or obj.record.ty != ty.elem.record) return error.TypeMismatch;
+            if ((obj.record.borrow != .none) != (p.tag(address) == .param)) return error.TypeMismatch;
+            if (ty.passing == .writable and !obj.record.writable(base)) return error.TypeMismatch;
             record_ptrs[record_count] = .{ .base = base, .writable = ty.passing == .writable };
             record_count += 1;
             inputs[slots] = obj.record.ptr;
