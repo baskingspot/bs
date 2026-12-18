@@ -84,6 +84,24 @@ test "unsupported nested expression follows the imported function across revisio
     }
 }
 
+test "an unsupported nested statement follows its imported body across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\"); export fn main() u8 { return lib.run(); }" };
+    const body = "pub fn run() u8 {\n    {\n        defer unreachable;\n    }\n    return 1;\n}";
+    inline for (.{ "", "const pad = 1;\n\n" }, .{ 3, 5 }) |prefix, line| {
+        const source = prefix ++ body;
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = source } }, "main"));
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expectEqualStrings("defer unreachable", source[d.span.start..d.span.end]);
+        try testing.expectEqual(d.span.start, d.span.main);
+        var buf: [128]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try d.write(&w);
+        try testing.expectFmt(w.buffered(), "lib.zig:{d}:9: error: UnsupportedBody while analyzing statement\n", .{line});
+    }
+}
+
 test "a redirected type query demands its body without taking the runtime call slot" {
     const body = "export fn main() usize { return @sizeOf(@TypeOf(lib.probe())) + lib.run(); }";
     const left = "const lib = @import(\"a.zig\");\n";

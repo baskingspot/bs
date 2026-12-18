@@ -350,6 +350,7 @@ baseline: Ast.Node.Index,
 diagnostic: ?Diagnostic,
 failed_decl: ?Failure,
 failed_expr: ?Failure,
+failed_stmt: ?Failure,
 rejected: ?struct { ref: Inst.Ref, value: Local },
 
 // Unlike location (the lowering cursor), this identifies a declaration
@@ -384,9 +385,17 @@ fn expressionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index
 
 pub fn failureDiagnostic(s: *const Sema, err: anyerror) ?Diagnostic {
     if (s.diagnostic) |d| return d;
-    const expr = s.failed_expr orelse return null;
     if (err == error.OutOfMemory) return null;
-    return sourceDiagnostic(expr.file, expr.file.program.tree.nodeToSpan(expr.node), s.reason orelse .{ .expression_failure = err });
+    if (s.failed_expr) |expr| return sourceDiagnostic(expr.file, expr.file.program.tree.nodeToSpan(expr.node), s.reason orelse .{ .expression_failure = err });
+    const stmt = s.failed_stmt orelse return null;
+    return sourceDiagnostic(stmt.file, stmt.file.program.tree.nodeToSpan(stmt.node), .{ .statement_failure = err });
+}
+
+// The statement cursor alone isn't evidence: AstGen can omit a statement
+// or emit several effects for one. Only report a matched effect on unwind.
+fn statementFailure(s: *Sema, stmt: Ast.Node.Index) void {
+    if (s.failed_stmt != null or s.failed_decl != null or s.reason != null) return;
+    s.failed_stmt = .{ .file = s.file, .node = stmt };
 }
 
 fn localTypeFailure(s: *Sema, local: Ast.full.VarDecl, err: anyerror) anyerror {
@@ -466,6 +475,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .diagnostic = null,
         .failed_decl = null,
         .failed_expr = null,
+        .failed_stmt = null,
         .rejected = null,
     };
 }
@@ -1315,6 +1325,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             const stmt = statements[count];
             const tag = p.tree.nodeTag(stmt);
             if (tag != .@"defer" and tag != .@"errdefer") break;
+            errdefer s.statementFailure(stmt);
             if (s.folded_return != null) return unsupported;
             if (depth != 0 and !scopedDiscard(p.tree, stmt)) return unsupported;
             if (tag == .@"errdefer" and !result.fallible()) return unsupported;
@@ -1422,6 +1433,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 }
                 if (p.tag(inst) == .store_node and iteration.assignment(p.tree, stmt)) {
                     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
+                    errdefer if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmt) s.statementFailure(stmt);
                     errdefer s.conversionFailure(s.file, p.tree.nodeData(stmt).node_and_node[1]);
                     try s.assign(p.storeOperands(inst), null);
                     count += 1;
@@ -1470,6 +1482,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         }
         if (p.tag(inst) == .ensure_result_non_error) {
             const rhs = s.discardOperand(stmt, inst, &discarded) orelse return unsupported;
+            errdefer if (p.data(inst).un_node.src_node.toAbsolute(s.baseline) == rhs) s.statementFailure(stmt);
             if (discarded != 0) count -= 1;
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(rhs))).?;
             var ref = p.data(inst).un_node.operand;
@@ -1493,6 +1506,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             continue;
         }
         if (p.tag(inst) == .ensure_result_used) {
+            errdefer if (p.data(inst).un_node.src_node.toAbsolute(s.baseline) == stmt) s.statementFailure(stmt);
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
             var nested_buf: [2]Ast.Node.Index = undefined;
@@ -1580,6 +1594,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         }
         if (p.tree.nodeTag(stmt) != .simple_var_decl) return unsupported;
         const local = p.tree.simpleVarDecl(stmt);
+        errdefer if (std.mem.eql(u8, p.data(inst).str_op.getStr(p.zir), p.tree.tokenSlice(local.ast.mut_token + 1))) s.statementFailure(stmt);
         if (local.comptime_token != null) return unsupported;
         const init_node = local.ast.init_node.unwrap().?;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(init_node))).?;
@@ -5440,6 +5455,7 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
             const ret = p.data(inst).un_node;
             const operand = ret.operand;
             const node = ret.src_node.toAbsolute(s.baseline);
+            errdefer if (p.tree.nodeTag(node) == .@"return") s.statementFailure(node);
             const expr = p.tree.nodeData(node).opt_node.unwrap();
             if (result != .plain_void and result != .error_void) {
                 const value = expr orelse return error.UnsupportedBody;
@@ -7131,6 +7147,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Pro
         s.diagnostic = child.diagnostic;
         s.failed_decl = child.failedDeclaration();
         s.failed_expr = child.failed_expr;
+        s.failed_stmt = child.failed_stmt;
         s.reason = child.reason;
         s.location = child.location;
         s.error_file = child.error_file orelse decl.file;

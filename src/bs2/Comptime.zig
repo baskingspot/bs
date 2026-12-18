@@ -135,6 +135,7 @@ const Graph = struct {
             parent.diagnostic = sema.diagnostic;
             parent.failed_decl = sema.failedDeclaration();
             parent.failed_expr = sema.failed_expr;
+            parent.failed_stmt = sema.failed_stmt;
             if (sema.reason) |reason| {
                 parent.reason = reason;
                 parent.location = sema.location;
