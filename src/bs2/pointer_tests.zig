@@ -5151,6 +5151,53 @@ test "field parent pointers use an imported parent's storage without constructin
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "an imported parent projection can consume local slices but cannot retain them across edits" {
+    const child =
+        \\const Child = @This();
+        \\view: []const u8,
+        \\count: u8,
+        \\pub fn use(c: *Child, parts: []const []const u8) void {
+    ;
+    const consume = child ++ "c.count += parts[0][0]; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Child = @import("child.zig");
+        \\const Parent = @import("parent.zig");
+        \\const Ops = struct { read: *const fn (*Child) u8 = read };
+        \\export fn start() u8 { const ops = Ops{}; _ = ops; return 0; }
+        \\fn read(c: *Child) u8 {
+        \\    const p: *Parent = @alignCast(@fieldParentPtr("child", c));
+        \\    var bytes = [_]u8{39};
+        \\    const parts = [_][]const u8{&bytes};
+        \\    p.child.use(&parts);
+        \\    return c.count;
+        \\}
+        },
+        // The default keeps Parent layout-only, so the child has no binding to mark.
+        .{ .path = "parent.zig", .bytes = "total: u64 = 0, child: @import(\"child.zig\")," },
+        .{ .path = "child.zig", .bytes = consume },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&files, "start");
+    const Parent = struct { total: u64, child: struct { view: []const u8, count: u8 } };
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:read", &mem);
+    const ptr = try mem.alloc(@sizeOf(Parent), @alignOf(Parent));
+    const addr = ptr + @offsetOf(Parent, "child");
+    try mem.store(addr + @offsetOf(@FieldType(Parent, "child"), "count"), 1, 3);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{addr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    files[2].bytes = child ++ "c.view = parts[0]; }";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[2].bytes = child ++ "save(c, parts[0]); } fn save(c: *Child, x: []const u8) void { c.view = x; }";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "scalar field parent pointers follow layout edits without gaining access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

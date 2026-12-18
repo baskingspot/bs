@@ -100,7 +100,6 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
                 (sources > @intFromBool(arg.local) or !ty.onlyTable())) p.check_table = true;
             // An integer slice field can retain a child, never the table.
             if (sources != 0 and arg.writable and ty.hasBorrow(.descriptor)) {
-                if (arg.base == null) return error.UnsupportedBody;
                 p.mark.set(i);
             }
         } else if (arg.writable and other) return error.UnsupportedBody;
@@ -299,10 +298,7 @@ fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: en
             .handle_with_slice => return error.UnsupportedBody,
             .descriptor, .table, .table_with_slice => if (kind == .data) {
                 if (!dest.owns_table and (dest.ty == .table_with_slice or (dest.ty == .table and source != i))) expected.check_table = true;
-                if (dest.writable) {
-                    if (dest.base == null) return error.UnsupportedBody;
-                    expected.mark.set(i);
-                }
+                if (dest.writable) expected.mark.set(i);
             },
         }
     }

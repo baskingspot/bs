@@ -34455,9 +34455,10 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
     if (plan.check_table and s.query_depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
     var marks = plan.mark.iterator(.{});
     while (marks.next()) |i| {
-        s.locals.getPtr(records[i].base.?).?.record.borrowLocal(s.in_loop) catch |err| {
-            // A caller-owned record or a loop back edge cannot acquire a
-            // local borrow. Delay this decision until every target is known.
+        const marked = if (records[i].base) |base| s.locals.getPtr(base).?.record.borrowLocal(s.in_loop) else error.UnsupportedBody;
+        marked catch |err| {
+            // An untracked projection, a caller-owned record or a loop back
+            // edge requires a non-retaining callee. Check all resolved targets.
             if (s.evaluation.depth != 0) return err;
             if (s.query_depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
         };
