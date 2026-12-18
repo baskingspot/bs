@@ -5,6 +5,245 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mixed generic arguments leave the seventh slot for the wide optional status" {
+    const body =
+        \\fn number(comptime T: type, x: T, y: f32) f64 {
+        \\    return @as(f64, @floatFromInt(x +% 1)) + y;
+        \\}
+        \\fn pick(comptime T: type, x: T, a: f32, xs: []const u8, b: f64, base: usize) ?usize {
+        \\    if (number(T, x, a) != b) return null;
+        \\    return base + xs[1];
+        \\}
+        \\fn check(x: u8) u8 {
+        \\    const xs = [_]u8{ 1, x };
+        \\    const n = pick(A, 31, 1.5, &xs, 1.5, 0xffffffffffffffd5) orelse return 91;
+        \\    if (n != 0xffffffffffffffff) return 1;
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    const replay = comptime check(42);
+        \\    if (check(42) != replay) return 2;
+        \\    return replay;
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ "const A = u5;\n" ++ body, 42, 4, 0 },
+        .{ "const A = u6;\n" ++ body, 91, 4, 0 },
+        .{ "const pad = 17; const A = u6;\n" ++ body, 91, 4, 3 },
+    });
+}
+
+test "generic slice search returns a full-width optional or takes the fallback" {
+    const ir = @import("ir");
+    const memory = @import("memory");
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try session.begin(
+        \\fn last(comptime T: type, xs: []const T, key: T, base: usize) ?usize {
+        \\    var i: usize = xs.len;
+        \\    while (i != 0) {
+        \\        i -= 1;
+        \\        if (xs[i] == key) return base + i;
+        \\    }
+        \\    return null;
+        \\}
+        \\export fn probe(key: u16, base: usize) usize {
+        \\    const xs = [_]u16{ 7, 263, 9, 263 };
+        \\    return last(u16, &xs, key, base) orelse 91;
+        \\}
+        \\export fn start() u8 { return @intCast(probe(263, 0)); }
+    , "start");
+    var stack: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&session, "probe", &mem);
+    const max = std.math.maxInt(u64);
+    for ([_][3]u64{ .{ 7, 0, 0 }, .{ 263, max - 3, max }, .{ 9, 40, 42 }, .{ 8, max, 91 } }) |case| {
+        try testing.expectEqual(case[2], try graph.execute(case[0..2], &stack, &scratch, .{ .blocks = 32 }, &mem));
+    }
+}
+
+test "function arguments specialize by declaration and forward through inline calls" {
+    const body =
+        \\fn add(_: void, x: u8, y: u8) u8 { return x + y; }
+        \\fn sub(_: void, x: u8, y: u8) u8 { return x - y; }
+        \\fn apply(comptime T: type, ctx: anytype, comptime op: fn (@TypeOf(ctx), T, T) T, x: T, y: T) T {
+        \\    return op(ctx, x, y);
+        \\}
+        \\inline fn pass(comptime f: fn (void, u8, u8) u8, x: u8) u8 { return apply(u8, {}, f, x, 3); }
+        \\export fn start() u8 { return pass(add, 20) + pass(sub, 22) + pass(chosen, 8); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, "const chosen = add;\n" ++ body, "start", 53);
+    try testing.expectEqual(5, s.committed.?.units.count());
+    try tests.checkSource(&s, "const chosen = sub;\n" ++ body, "start", 47);
+    try testing.expectEqual(5, s.committed.?.units.count());
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "comptime calls keep callback identity with identical scalar words" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(ctx: u8, x: u8) u8 { return ctx + x; }
+        \\fn sub(ctx: u8, x: u8) u8 { return ctx - x; }
+        \\fn apply(ctx: anytype, comptime op: fn (@TypeOf(ctx), u8) u8) u8 { return op(ctx, 5); }
+        \\fn run(ctx: u8) u8 { return apply(ctx, add) + apply(ctx, sub); }
+        \\export fn start() u8 { return comptime run(21); }
+    , "start", 42);
+    try testing.expectEqual(1, s.committed.?.units.count());
+}
+
+test "private and imported callbacks with the same name keep distinct loop bodies on replay" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn cmp(_: void, x: u8, y: u8) bool { return x < y; }
+        \\export fn start() u8 {
+        \\    if (!lib.check(u8, "aac", {}, cmp)) return 1;
+        \\    if (lib.check(u8, "aba", {}, cmp)) return 2;
+        \\    if (!lib.check(u8, "", {}, cmp)) return 3;
+        \\    if (!lib.check(u8, "cba", {}, lib.cmp)) return 4;
+        \\    return 42;
+        \\}
+    };
+    const check =
+        \\pub fn check(comptime T: type, xs: []const T, ctx: anytype, comptime less: fn (@TypeOf(ctx), T, T) bool) bool {
+        \\    var i: usize = 1;
+        \\    while (i < xs.len) : (i += 1) {
+        \\        if (less(ctx, xs[i], xs[i - 1])) return false;
+        \\    }
+        \\    return true;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ check ++ "\npub fn cmp(_: void, x: u8, y: u8) bool { return x > y; }", 42, 0 },
+        .{ check ++ "\npub fn cmp(_: void, x: u8, y: u8) bool { return x < y; }", 4, 3 },
+    }) |case| {
+        const sources = [_]Session.Source{ root, .{ .path = "lib.zig", .bytes = case[0] } };
+        const image = try s.compileFiles(&sources, "start");
+        defer gpa.free(image);
+        try testing.expectEqual(case[2], s.committed.?.reused);
+        var clean = Session.init(gpa);
+        defer clean.deinit();
+        const fresh = try clean.compileFiles(&sources, "start");
+        defer gpa.free(fresh);
+        try testing.expectEqualSlices(u8, fresh, image);
+        if (tests.native) try tests.execute(image, .{ .exited = case[1] });
+    }
+}
+
+test "callback parameter and result types are checked even when unused" {
+    const body =
+        \\fn apply(comptime _: fn (void, u8) bool) u8 { return 42; }
+        \\export fn start() u8 { return apply(f); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{
+        "fn f(_: u8) bool { return false; }",
+        "fn f(_: void, _: i8) bool { return false; }",
+        "fn f(_: void, _: u8) u8 { return 1; }",
+    }) |bad| try testing.expectError(error.TypeMismatch, s.compile(bad ++ "\n" ++ body, "start"));
+}
+
+test "generic writes recheck callback and error set edits across a void context" {
+    const set = "const E = error{OutOfOrder};\n";
+    const less = "fn less(_: void, a: u8, b: u8) bool { return a < b; }\n";
+    const body =
+        \\const cmp = less;
+        \\fn update(comptime T: type, noalias x: *T, ctx: anytype, comptime before: fn (@TypeOf(ctx), T, T) bool, y: T) E!T {
+        \\    if (before(ctx, y, x.*)) return error.OutOfOrder;
+        \\    x.* = y;
+        \\    return y;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 12;
+        \\    const first = update(u8, &x, {}, cmp, 42) catch return 1;
+        \\    if (first != 42) return 2;
+        \\    return update(u8, &x, {}, cmp, 7) catch return x;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, set ++ less ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(set ++ "fn less(_: u8, a: u8, b: u8) bool { return a < b; }\n" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{Other};\n" ++ less ++ body, "start"));
+    try tests.checkSource(&s, "const unrelated = 1;\n" ++ set ++ less ++ body, "start", 42);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "replay rechecks a generic borrow when the callee starts writing" {
+    const caller = "export fn start() u8 { const x: u8 = 17; return get(u8, &x); }";
+    const read = "fn get(comptime T: type, noalias p: *const T) T { return p.*; }";
+    const write = "fn get(comptime T: type, noalias p: *T) T { p.* += 1; return p.*; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, read ++ caller, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.begin(write ++ caller, "start"));
+    try tests.checkSource(&s, read ++ caller, "start", 17);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, write ++ "export fn start() u8 { var x: u8 = 17; const n = get(u8, &x); return n + x; }", "start", 36);
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
+test "byte views cannot discard const, increase alignment or overrun the shorter borrow" {
+    const head = "fn copy(comptime T: type, comptime U: type, a: ";
+    const tail = ", b: *const U) void { const dst: []align(@alignOf(";
+    const body =
+        \\)) u8 = @ptrCast(a);
+        \\    const src: []align(@alignOf(U)) const u8 = @ptrCast(b);
+        \\    for (dst, src) |*x, *y| x.* = y.*;
+        \\}
+        \\export fn start() u8 { var x: u8 = 7; const y: u16 = 3; copy(u8, u16, &x, &y); return x; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const T" ++ tail ++ "T" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*T" ++ tail ++ "U" ++ body, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "*T" ++ tail ++ "T" ++ body, "start"));
+}
+
+test "conditional generic writes through paired byte views survive caller and callee edits" {
+    const head =
+        \\fn exchange(comptime T: type, noalias a: *T, noalias b: *T) void {
+        \\    const left: []align(@alignOf(T)) u8 = @ptrCast(a);
+        \\    const right: []align(@alignOf(T)) u8 = @ptrCast(b);
+        \\    for (left, right) |*x, *y| {
+        \\        const saved = x.*;
+        \\        x.* = y.*;
+        \\        y.* = saved
+    ;
+    const body =
+        \\; } }
+        \\fn order(x: u16, y: u16) u32 {
+        \\    var a = x;
+        \\    var b = y;
+        \\    if (a > b) exchange(u16, &a, &b);
+        \\    return @as(u32, a) * 65536 + b;
+        \\}
+        \\export fn start() u32 { return order(
+    ;
+    const swap = head ++ body;
+    const changed = head ++ " ^ 1" ++ body;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u32, usize }{
+        .{ swap ++ "0x4567, 0x1234); }", 0x12344567, 0 },
+        .{ swap ++ "0x1234, 0x4567); }", 0x12344567, 2 },
+        .{ swap ++ "0x9876, 0x4321); }", 0x43219876, 2 },
+        .{ changed ++ "0x9876, 0x4321); }", 0x43219977, 2 },
+        .{ changed ++ "0x9876, 0x4321); }", 0x43219977, 3 },
+    }) |case| {
+        try tests.checkSource(&s, case[0], "start", case[1]);
+        try testing.expectEqual(3, s.committed.?.units.count());
+        try testing.expectEqual(case[2], s.committed.?.reused);
+    }
+}
+
 test "forward slices and a wide literal through inline tuple expansion across format edits" {
     const body =
         \\export fn start() u8 { return read(u8, fmt, "*9", 3); }
@@ -197,6 +436,91 @@ test "inline calls rejoin the caller and follow body and convention edits" {
     });
 }
 
+test "always_inline through a container alias evaluates arguments once in order and follows method edits" {
+    const prefix =
+        \\var n: u8 = 0;
+        \\fn next() u8 { n += 1; return n; }
+        \\export fn start() u8 { return Pair.read(); }
+        \\const Pair = struct {
+        \\    const Owner = @This();
+        \\    fn read() u8 { return @call(.always_inline, Owner.pack, .{ next(), next() }); }
+        \\    fn pack(a: u8, b: u8) u8 { return
+    ;
+    const first = prefix ++ " a * 10 + b; } };";
+    try checkRevisions(&.{
+        .{ first, 12, 3, 0 },
+        .{ first, 12, 3, 3 },
+        .{ prefix ++ " b * 10 + a; } };", 21, 3, 2 },
+    });
+}
+
+test "always_inline binds generic pointers and callbacks across method edits" {
+    const prefix =
+        \\fn double(x: u8) u8 { return x * 2; }
+        \\const Ops = struct {
+        \\    payload: []const u8,
+        \\    const Owner = @This();
+        \\    fn read() u8 {
+        \\        const Row = struct { n: u8 = 17 };
+        \\        const row = Row{};
+        \\        const bytes = [_]u8{ row.n, 1 };
+        \\        var n: u8 = @truncate(@as(u16, @bitCast(bytes)));
+        \\        @call(.always_inline, Owner.update, .{ u8, &n, double });
+        \\        return n;
+        \\    }
+        \\    fn update(comptime T: type, noalias p: *T, comptime op: fn (T) T) void {
+        \\        p.* = @call(.always_inline, op, .{p.*}) +
+    ;
+    const suffix = "; } }; export fn start() u8 { return Ops.read(); }";
+    const first = prefix ++ " 8" ++ suffix;
+    try checkRevisions(&.{
+        .{ first, 42, 2, 0 },
+        .{ first, 42, 2, 2 },
+        .{ prefix ++ " 3" ++ suffix, 37, 2, 1 },
+    });
+}
+
+test "always_inline checks the alias and diagnoses the callee before tuple operands" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const prefix =
+        \\export fn start() u8 { return Pair.read(); }
+        \\const Pair = struct {
+        \\    fn pack(a: u8, b: u8) u8 { return a + b; }
+        \\    fn read() u8 { return @call(.always_inline, Owner.
+    ;
+    const suffix = "); } const Owner = @This(); };";
+    const valid = prefix ++ "pack, .{ 1, 2 }" ++ suffix;
+    const initial = try session.compile(valid, "start");
+    defer gpa.free(initial);
+    for ([_]struct { [:0]const u8, anyerror, []const u8 }{
+        .{ prefix ++ "missing, .{ 300, 301 }" ++ suffix, error.UnknownFunction, "missing" },
+        .{ prefix ++ "pack, .{ 1, 301 }" ++ suffix, error.ArgumentOutOfRange, "301" },
+        .{ prefix ++ "pack, .{ 1, 2 }); } const Owner = 0; };", error.ExpectedNamespace, "Owner" },
+    }) |case| {
+        try testing.expectError(case[1], session.compile(case[0], "start"));
+        const span = session.diagnostic.?.span;
+        try testing.expectEqualStrings(case[2], case[0][span.start..span.end]);
+    }
+    try testing.expectError(error.ArgumentCount, session.compile(prefix ++ "pack, .{}" ++ suffix, "start"));
+    const restored = try session.compile(valid, "start");
+    defer gpa.free(restored);
+    try testing.expectEqualSlices(u8, initial, restored);
+}
+
+test "always_inline preserves error propagation and catch in both arms" {
+    const source =
+        \\const Pair = struct {
+        \\    const Owner = @This();
+        \\    fn get(x: u8) !u8 { if (x == 0) return error.Bad; return x; }
+        \\    fn read(x: u8) !u8 { return try @call(.always_inline, Owner.get, .{x}); }
+        \\    fn check(x: u8) u8 { return @call(.always_inline, Owner.read, .{x}) catch 17; }
+        \\};
+        \\export fn start() u8 { return Pair.check(0) + Pair.check(25); }
+    ;
+    try checkRevisions(&.{.{ source, 42, 2, 0 }});
+}
+
 test "inline returns in a guarded block rejoin before the outer false edge" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -368,6 +692,7 @@ test "generic slices require matching integer elements and runtime storage" {
     const call = "export fn start() usize { return size(u8, \"abc\"); }";
     const image = try session.compile(size ++ call, "start");
     defer gpa.free(image);
+    try testing.expectError(error.UnsupportedSignature, session.compile(size ++ "export fn start() usize { return size(u5, \"abc\"); }", "start"));
     try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(i8, \"abc\"); }", "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, xs: []T) usize { return xs.len; }\n" ++ call, "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, comptime xs: []const T) usize { return xs.len; }\n" ++ call, "start"));
@@ -406,6 +731,88 @@ fn checkRevisions(cases: []const struct { [:0]const u8, u8, usize, usize }) !voi
         try testing.expectEqualSlices(u8, fresh, image);
         if (tests.native) try tests.execute(image, .{ .exited = case[1] });
     }
+}
+
+test "generic peer types preserve runtime checks, literals and mixed widths" {
+    const helpers =
+        \\fn check(ok: bool) void { @disableInstrumentation(); if (!ok) unreachable; }
+        \\fn limit(x: anytype, lo: anytype, hi: anytype) @TypeOf(x, lo, hi) {
+        \\    check(lo <= hi);
+        \\    return @max(lo, @min(x, hi));
+        \\}
+        \\fn sum(x: anytype, y: anytype) @TypeOf(x, y) { return x + y; }
+        \\fn pass(x: u8, lo: i8, hi: i16) i16 { return limit(x, lo, hi); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(helpers ++
+        \\export fn start() i16 { return pass(8, 30, 300) + sum(5, 3) + sum(2, @as(u8, 2)); }
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    const trap = try s.compile(helpers ++ "export fn start() i16 { return pass(1, 3, 2); }", "start");
+    defer gpa.free(trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+    const bad = "fn pick(x: anytype, y: anytype) @TypeOf(x, y) { return x; }";
+    try testing.expectError(error.UnsupportedMixedSign, s.compile(bad ++ "export fn start() i8 { return pick(@as(i8, 1), @as(u8, 2)); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(bad ++ "export fn start() u8 { return pick(true, 2); }", "start"));
+}
+
+test "parameter peers and known equal-width peers resolve in query order" {
+    try checkRevisions(&.{.{
+        \\fn pick(x: anytype, y: anytype, z: @TypeOf(y, x)) @TypeOf(x, y) { return z; }
+        \\fn choose(comptime x: i8, y: anytype) @TypeOf(y, x) { return y; }
+        \\export fn start() u8 {
+        \\    if (!pick(true, false, true)) return 1;
+        \\    if (pick(@as(u8, 1), @as(u16, 2), 300) != 300) return 2;
+        \\    if (pick(3, 4, 99) != 99) return 3;
+        \\    return choose(1, @as(u8, 242)) - 200;
+        \\}
+        ,
+        42,
+        4,
+        0,
+    }});
+}
+
+test "switch on peer type selects a primitive label or captures the actual type" {
+    const helper =
+        \\fn width(a: anytype, b: anytype) u16 {
+        \\    const N = switch (@TypeOf(a, b)) {
+        \\        u8, u16 => u32,
+        \\        comptime_int => u16,
+        \\        else => |T| T,
+        \\    };
+        \\    if (@typeInfo(N) != .int or @typeInfo(N).int.signedness != .unsigned) @compileError("unsigned only");
+        \\    return @typeInfo(N).int.bits;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(helper ++
+        \\export fn start() u16 { return width(@as(u8, 1), @as(u16, 2)) + width(1, 2) + width(@as(u64, 1), 2); }
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 112 });
+    try testing.expectError(error.ComptimeError, s.compile(helper ++ "export fn start() u16 { return width(true, false); }", "start"));
+    try testing.expectError(error.ComptimeError, s.compile(helper ++ "export fn start() u16 { return width(@as(i8, 1), 2); }", "start"));
+}
+
+test "peer result changes invalidate callers only for affected specializations" {
+    const head = "fn pick(x: anytype, y: anytype, z: anytype) ";
+    const body =
+        \\fn narrow(x: u8, y: u8, z: u16) u8 { return if (pick(x, y, z) +% 255 == 1) 40 else 50; }
+        \\fn wide(x: u8, y: u16, z: u16) u8 { return if (pick(x, y, z) +% 255 == 257) 2 else 3; }
+        \\export fn start() u8 { return narrow(2, 0, 0) + wide(2, 0, 0); }
+    ;
+    const first = head ++ "@TypeOf(x, y) { _ = z; return x; }\n" ++ body;
+    const second = head ++ "@TypeOf(x, y, z) { return x; }\n" ++ body;
+    try checkRevisions(&.{
+        .{ first, 42, 5, 0 },
+        .{ second, 52, 5, 2 },
+        .{ "const pad = 0;\n" ++ second, 52, 5, 5 },
+        .{ first, 42, 5, 2 },
+    });
 }
 
 test "same-width C alias edits keep distinct anytype and explicit type instances" {
@@ -497,6 +904,128 @@ test "generic helpers preserve void calls and propagate the first error" {
     if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01");
 }
 
+test "inline bound integer locals wrap at the source width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\inline fn step(comptime T: type, x: T) T {
+        \\    var y: T = x;
+        \\    y +%= @as(T, 3);
+        \\    return y;
+        \\}
+        \\export fn calc(x: u8) u8 { return step(u5, @truncate(x)); }
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    for (0..256) |x| {
+        const expected = @as(u5, @truncate(x)) +% 3;
+        try testing.expectEqual(expected, try job.input.execute(&.{x}, &.{}, scratch, 16));
+    }
+}
+
+test "bound scalar locals and parameters keep their types across replay" {
+    const body =
+        \\fn next(comptime T: type, x: T) T {
+        \\    var y: T = x;
+        \\    y +%= 1;
+        \\    return y;
+        \\}
+        \\fn flip(comptime T: type, x: T) T {
+        \\    var y: T = x;
+        \\    y = !y;
+        \\    return y;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!flip(bool, false)) return 0;
+        \\    return @as(u8, next(u5, 31)) + next(A, 31);
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ "const A = u6;\n" ++ body, 32, 4, 0 },
+        .{ "const A = u5;\n" ++ body, 0, 3, 2 },
+        .{ "const pad = 17; const A = u5;\n" ++ body, 0, 3, 3 },
+    });
+}
+
+test "bound widths invalidate tuple instances without changing slice and float calls" {
+    const body =
+        \\const Mode = enum(u8) { a = 7, b = 8 };
+        \\fn first(comptime T: type, xs: []const T) T { return xs[0]; }
+        \\fn narrow(x: f64) f32 { return @floatCast(x); }
+        \\fn step(xs: anytype) u8 {
+        \\    const T = @TypeOf(xs[0]);
+        \\    var y: T = xs[0];
+        \\    y +%= 1;
+        \\    return @as(u8, y) + xs[1];
+        \\}
+        \\fn pass(comptime T: type, x: T) u8 { return step(.{ x, @bitSizeOf(T) }); }
+        \\export fn start() u8 {
+        \\    const mode: Mode = @fromBackingInt(first(u8, "\x07"));
+        \\    if (@TypeOf(mode) != Mode) return 1;
+        \\    return pass(A, 31) + @as(u8, @intFromFloat(narrow(3.5)));
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ "const A = u6;\n" ++ body, 41, 5, 0 },
+        .{ "const A = u5;\n" ++ body, 8, 5, 2 },
+        .{ "const pad = 17; const A = u5;\n" ++ body, 8, 5, 5 },
+    });
+}
+
+test "forwarded sub-byte arguments keep their bounds and reject bool" {
+    const helpers =
+        \\fn id(comptime T: type, x: T) T { return x; }
+        \\fn wrap(comptime T: type, x: T) u8 {
+        \\    var y: T = undefined;
+        \\    y = id(@TypeOf(x), x);
+        \\    return @as(u8, y) + @bitSizeOf(T);
+        \\}
+    ;
+    try checkRevisions(&.{.{ helpers ++ "export fn start() u8 { return wrap(u0, 0) + wrap(u1, 1) + wrap(u7, 127); }", 136, 7, 0 }});
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.ArgumentOutOfRange, s.compile(helpers ++ "export fn start() u8 { return wrap(u5, 32); }", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.compile(helpers ++ "export fn start() u8 { return wrap(u5, true); }", "start"));
+    try testing.expectEqual(5, s.diagnostic.?.reason.found_bool.bits);
+    try testing.expectError(error.UnsupportedExpression, s.compile(
+        \\fn bad(comptime T: type) T { var x: T = true; x = 1; return x; }
+        \\export fn start() u8 { return bad(u5); }
+    , "start"));
+    try testing.expectEqual(5, s.diagnostic.?.reason.found_bool.bits);
+}
+
+test "padded peer types survive explicit error sets and switch captures" {
+    const source =
+        \\const E = error{TooLarge};
+        \\fn pick(x: anytype, y: u9) E!@TypeOf(x, y) {
+        \\    const T = switch (@TypeOf(x, y)) {
+        \\        u29 => u29,
+        \\        else => |U| U,
+        \\    };
+        \\    if (T != @TypeOf(x)) @compileError("lost width");
+        \\    if (x > y) return error.TooLarge;
+        \\    return x;
+        \\}
+        \\fn check(comptime T: type, x: T) u16 {
+        \\    const n = pick(x, 511) catch return 42;
+        \\    if (@TypeOf(n) != T) return 99;
+        \\    return @intCast(n);
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(u9, 511) != 511 or check(u21, 511) != 511) return 1;
+        \\    return @intCast(check(u29, 512));
+        \\}
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(source, "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "forwarded type arguments and unsupported generic work" {
     const id = "fn id(comptime T: type, x: T) T { return x; }\n";
     const wrap = "fn wrap(comptime T: type, x: T) T { return id(T, x) + @as(T, 2); }\n";
@@ -509,6 +1038,12 @@ test "forwarded type arguments and unsupported generic work" {
     try testing.expectError(error.UnsupportedSignature, session.compile("fn id(comptime _: type, x: anytype) @TypeOf(x + 1) { return x; }\n" ++ wrap ++ caller, "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile(id ++
         "export fn start() u8 { return id(blk: { @compileLog(\"stop\"); break :blk u8; }, 1); }", "start"));
+    inline for (.{ "i5", "u65", "f32" }) |ty| {
+        try testing.expectError(error.UnsupportedSignature, session.compile(
+            "fn ignore(comptime _: type) u8 { return 1; } export fn start() u8 { return ignore(" ++ ty ++ "); }",
+            "start",
+        ));
+    }
     try checkRevisions(&.{.{ "fn f(x: anytype) @TypeOf(x) { return x; } export fn start() u8 { return f(3); }", 3, 1, 0 }});
     try testing.expectError(error.ArgumentOutOfRange, session.compile(id ++
         "export fn start() u8 { return id(u8, 256); }", "start"));

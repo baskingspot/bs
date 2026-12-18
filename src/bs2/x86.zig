@@ -122,7 +122,7 @@ const Frame = struct {
                         f.args_intact = false;
                     },
                     .unary => |u| try f.use(u.operand, false),
-                    .float_from_int => |c| try f.use(c.operand, false),
+                    inline .float_from_int, .int_from_float => |c| try f.use(c.operand, false),
                     .bit_count => |c| try f.use(c.operand, false),
                     .shift => |s| {
                         try f.use(s.operand, false);
@@ -344,11 +344,19 @@ const Emitter = struct {
         }
     }
 
+    fn clearPadding(e: *Emitter, bits: u8) !void {
+        if (bits < 32) return e.put(.{ .and_eax = @intCast(ir.lowMask(bits)) });
+        // AND r64 sign-extends its immediate, so use shifts for u33...u63.
+        try e.put(.{ .shl_rax = 64 - bits });
+        try e.put(.{ .shr_rax = 64 - bits });
+    }
+
     fn bitCount(e: *Emitter, c: ir.BitCount) !void {
         try e.load(c.operand);
-        if (c.bits < 8) {
-            try e.put(.{ .and_eax = @intCast(ir.lowMask(c.bits)) });
-        } else if (c.bits < 64) try e.widen(e.frame.values[c.operand].width);
+        const width = e.frame.values[c.operand].width;
+        if (c.bits < @backingInt(width)) {
+            try e.clearPadding(c.bits);
+        } else if (width != .qword) try e.widen(width);
         if (c.op == .pop_count) return e.put(.popcnt_rax_rax);
 
         // BSF/BSR leave the destination undefined for zero. Keep the fallback
@@ -512,6 +520,48 @@ const Emitter = struct {
         try e.load(rhs);
         try e.put(if (wide) .{ .movq_xmm_rax = second } else .{ .movd_xmm_eax = second });
         return if (wide) .double else .single;
+    }
+
+    fn floatLimit(e: *Emitter, limit: f64) !void {
+        try e.put(.{ .mov_rax = @bitCast(limit) });
+        try e.put(.{ .movq_xmm_rax = .xmm1 });
+    }
+
+    fn intFromFloat(e: *Emitter, ref: ir.Ref, width: ir.Width, sign: std.lang.Signedness, reject_nan: bool) !void {
+        try e.load(ref);
+        if (e.frame.values[ref].width == .dword) {
+            try e.put(.{ .movd_xmm_eax = .xmm0 });
+            try e.put(.cvtss2sd_xmm0_xmm0);
+        } else try e.put(.{ .movq_xmm_rax = .xmm0 });
+
+        // Widening f32 is exact. Only i64's min - 1 is not representable
+        // in f64, so there test min inclusively.
+        const signed = sign == .signed;
+        const limit = width.floatLimit(sign);
+        const inclusive = signed and width == .qword;
+        try e.floatLimit(if (inclusive) -limit else if (signed) -limit - 1 else -1);
+        try e.put(.ucomisd_xmm1_xmm0);
+        try e.put(.{ .jcc_rel32 = .{ .condition = if (inclusive) .below_equal else .below, .displacement = 2 } });
+        try e.put(.ud2);
+        try e.floatLimit(limit);
+        // Unordered sets CF and ZF: below admits NaN, above rejects it.
+        try e.put(if (reject_nan) .ucomisd_xmm1_xmm0 else .ucomisd_xmm0_xmm1);
+        try e.put(.{ .jcc_rel32 = .{ .condition = if (reject_nan) .above else .below, .displacement = 2 } });
+        try e.put(.ud2);
+
+        if (!signed and width == .qword) {
+            // CVTT preserves flags. For the upper half, subtract exactly
+            // 2^63 before converting and restore the high bit afterwards.
+            try e.floatLimit(0x1p63);
+            try e.put(.ucomisd_xmm0_xmm1);
+            try e.put(.cvttsd2si_rax_xmm0);
+            try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+            const done = e.bytes.items.len;
+            try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = .double, .op = .sub } });
+            try e.put(.cvttsd2si_rax_xmm0);
+            try e.put(.{ .bts_rax = 63 });
+            try e.bind(done, e.bytes.items.len);
+        } else try e.put(if (signed and width == .dword) .cvttsd2si_eax_xmm0 else .cvttsd2si_rax_xmm0);
     }
 
     fn binary(e: *Emitter, index: usize) !void {
@@ -786,6 +836,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.movd_eax_xmm0);
                     try e.put(.{ .shr_eax = 31 });
                 },
+                .int_from_float => |c| try e.intFromFloat(c.operand, v.width, c.sign, c.reject_nan),
                 .float_from_int => |c| {
                     const from = input.values[c.operand].width;
                     const size: x86.Scalar = if (v.width == .dword) .single else .double;
@@ -874,7 +925,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         }
                         try e.put(.{ .jbe_rel8 = 2 });
                         try e.put(.ud2);
-                    } else if (n.bits < 8) try e.put(.{ .and_eax = @intCast(ir.lowMask(n.bits)) });
+                    } else if (n.bits < @backingInt(v.width)) try e.clearPadding(n.bits);
                 },
             }
             if (slot != 0) try e.store(i);

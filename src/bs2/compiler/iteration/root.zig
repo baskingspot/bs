@@ -17,6 +17,8 @@ pub const Loop = struct {
     iterable: Inst.Ref,
     range_end: ?Inst.Ref,
     element: Inst.Ref,
+    /// Two pointer captures share a counter and must have equal lengths.
+    paired: ?struct { iterable: Inst.Ref, element: Inst.Ref },
     index: ?Inst.Ref,
     index_start: ?Inst.Ref,
     continue_block: Inst.Index,
@@ -34,8 +36,8 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     const inputs = syntax.ast.inputs;
     const range = tree.nodeTag(inputs[0]) == .for_range;
     if (inputs.len > 2 or (range and inputs.len != 1)) return error.UnsupportedBody;
-    const indexed = inputs.len == 2;
-    if (indexed and tree.nodeTag(inputs[1]) != .for_range) return error.UnsupportedBody;
+    const indexed = inputs.len == 2 and tree.nodeTag(inputs[1]) == .for_range;
+    const paired = inputs.len == 2 and !indexed;
 
     const z: Reader = .{ .zir = zir };
     if (z.tag(loop) != .loop) return error.UnsupportedBody;
@@ -55,7 +57,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     if (lengths.data.operands_len != 2 * inputs.len) return error.UnsupportedBody;
     const refs = zir.refSlice(lengths.end, lengths.data.operands_len);
     if (refs[0] == .none or range != (refs[1] != .none)) return error.UnsupportedBody;
-    for (refs[2..]) |ref| if (ref != .none) return error.UnsupportedBody;
+    if (inputs.len == 2 and (paired != (refs[2] != .none) or refs[3] != .none)) return error.UnsupportedBody;
 
     const branch = zir.extraData(Inst.CondBr, z.data(check[1]).pl_node.payload_index);
     if (branch.data.condition != check[0].toRef() or branch.data.else_body_len != 1) return error.UnsupportedBody;
@@ -68,13 +70,15 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     if (!restore and !discarded) return error.UnsupportedBody;
     const end = yes.len - 1 - @as(usize, @intFromBool(restore));
     var prefix: usize = 0;
-    var element: Inst.Ref = .none;
-    if (!range and !discarded) {
-        if (z.tag(yes[0]) != .elem_val) return error.UnsupportedBody;
-        const elem = z.bin(yes[0]);
-        if (elem.lhs != refs[0] or elem.rhs != index) return error.UnsupportedBody;
-        element = yes[0].toRef();
-        prefix = try z.afterCapture(yes[0..end], 1, element);
+    var elements = [2]Inst.Ref{ .none, .none };
+    const count: usize = if (paired) 2 else @intFromBool(!range and !discarded);
+    const capture_tag: Inst.Tag = if (paired) .elem_ptr else .elem_val;
+    for (elements[0..count], 0..) |*element, n| {
+        if (prefix >= end or z.tag(yes[prefix]) != capture_tag) return error.UnsupportedBody;
+        const elem = z.bin(yes[prefix]);
+        if (elem.lhs != refs[2 * n] or elem.rhs != index) return error.UnsupportedBody;
+        element.* = yes[prefix].toRef();
+        prefix = try z.afterCapture(yes[0..end], prefix + 1, element.*);
     }
     var capture: ?Inst.Ref = null;
     var index_start: ?Inst.Ref = null;
@@ -104,7 +108,8 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     return .{
         .iterable = refs[0],
         .range_end = if (range) refs[1] else null,
-        .element = element,
+        .element = elements[0],
+        .paired = if (paired) .{ .iterable = refs[2], .element = elements[1] } else null,
         .index = capture,
         .index_start = index_start,
         .continue_block = steps[1],

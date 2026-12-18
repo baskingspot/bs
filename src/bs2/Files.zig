@@ -142,6 +142,8 @@ pub const Decl = struct {
         try name.writer.print(":generic:{d}:{s}", .{ d.symbol.len, d.symbol });
         for (args) |arg| switch (arg) {
             .fixed => try name.writer.writeByte('f'),
+            .void_value => try name.writer.writeByte('z'),
+            .function => |key| try name.writer.print("F{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name }),
             .inline_tuple => unreachable,
             .tuple => |fields| {
                 try name.writer.writeByte('(');
@@ -151,11 +153,14 @@ pub const Decl = struct {
                 };
                 try name.writer.writeByte(')');
             },
-            .type_arg => |ref| try name.writer.print("t{d}", .{@backingInt(ref)}),
+            .type_arg => |ty| switch (ty) {
+                .ref => |ref| try name.writer.print("t{d}", .{@backingInt(ref)}),
+                .small => |int| try name.writer.print("u{d}", .{int.bits()}),
+            },
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .string => |bytes| try name.writer.print("s{x}:", .{bytes}),
             .value_arg => |v| switch (v.ty) {
-                .optional => return error.UnsupportedSignature,
+                .optional, .float => return error.UnsupportedSignature,
                 .boolean => try name.writer.print("vb{d}", .{v.bits}),
                 .integer => |int| try name.writer.print("vi{d}:{d}", .{ @backingInt(int), v.bits }),
             },
@@ -167,7 +172,7 @@ pub const Decl = struct {
 
     fn writeScalar(writer: *Io.Writer, ty: Program.Scalar) !void {
         switch (ty) {
-            .optional => return error.UnsupportedSignature,
+            .optional, .float => return error.UnsupportedSignature,
             .boolean => try writer.writeByte('b'),
             .integer => |int| try writer.print("i{d}", .{@backingInt(int)}),
         }

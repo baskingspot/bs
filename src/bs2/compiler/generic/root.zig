@@ -14,7 +14,42 @@ pub const Type = union(enum) {
     any_type,
     parameter: usize,
     const_slice: usize,
+    pointer: struct { parameter: usize, writable: bool },
     type_of: usize,
+    prototype: Prototype,
+    peers: Peers,
+};
+
+/// Both slices borrow ZIR. Preserve operand order, including repeated
+/// parameters, without tying the number of peers to the argument limit.
+pub const Peers = struct {
+    params: []const Inst.Index,
+    refs: []const Inst.Ref,
+
+    pub fn next(peers: *Peers) ?usize {
+        if (peers.refs.len == 0) return null;
+        const ref = peers.refs[0];
+        peers.refs = peers.refs[1..];
+        return std.mem.findScalar(Inst.Index, peers.params, ref.toIndex().?).?;
+    }
+};
+
+// A function type's parameter expressions refer to the enclosing
+// declaration's parameters, never to the names inside the prototype.
+pub const Prototype = struct {
+    func: Inst.Index,
+    outer: []const Inst.Index,
+
+    pub fn parameter(proto: Prototype, zir: Zir, param: Inst.Index) Error!Type {
+        const inst = zir.instructions.get(@backingInt(param));
+        if (inst.tag != .param) return error.UnsupportedSignature;
+        const p = zir.extraData(Inst.Param, inst.data.pl_tok.payload_index);
+        return typeBody(zir, param, zir.bodySlice(p.end, p.data.type.body_len), proto.outer);
+    }
+
+    pub fn result(proto: Prototype, zir: Zir) Error!Type {
+        return direct(zir.getFnInfo(proto.func).ret_ty_ref, proto.outer);
+    }
 };
 
 pub const Parameter = struct {
@@ -34,11 +69,19 @@ pub const Parameter = struct {
 pub const Signature = struct {
     params: []const Parameter,
     result: Type,
-    fallible: bool,
+    wrapper: enum { plain, fallible, optional },
     error_set: Inst.Ref,
 };
 
 pub const Error = error{UnsupportedSignature};
+
+/// A noalias promise changes no argument slots and requires no optimization.
+pub fn isRegular(zir: Zir, func: Inst.Index) bool {
+    const inst = zir.instructions.get(@backingInt(func));
+    if (inst.tag != .func_fancy) return inst.tag == .func or inst.tag == .func_inferred;
+    const bits = zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index).data.bits;
+    return bits.has_any_noalias and !bits.has_cc_body and !bits.has_cc_ref and !bits.is_var_args and !bits.is_noinline;
+}
 
 /// AstGen spells `inline fn` as a two-instruction calling convention
 /// body. Never discard an explicit convention or other fancy attributes.
@@ -60,13 +103,16 @@ pub fn isInline(zir: Zir, func: Inst.Index) bool {
 /// (unspecified on failure); instruction references belong to zir.
 pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
     const tags = zir.instructions.items(.tag);
-    switch (tags[@backingInt(func)]) {
-        .func, .func_inferred => {},
-        .func_fancy => if (!isInline(zir, func)) return error.UnsupportedSignature,
-        else => return error.UnsupportedSignature,
-    }
+    const regular = isRegular(zir, func);
+    if (!regular and !isInline(zir, func)) return error.UnsupportedSignature;
     const info = zir.getFnInfo(func);
     if (info.body.len == 0 or info.total_params_len > buf.len) return error.UnsupportedSignature;
+    var noalias_bits: u32 = 0;
+    if (regular and tags[@backingInt(func)] == .func_fancy) {
+        const extra = zir.extraData(Inst.FuncFancy, zir.instructions.items(.data)[@backingInt(func)].pl_node.payload_index);
+        const ret_len = if (extra.data.bits.has_ret_ty_body) 1 + info.ret_ty_body.len else @intFromBool(extra.data.bits.has_ret_ty_ref);
+        noalias_bits = zir.extra[extra.end + ret_len];
+    }
     const params = info.param_body[0..info.total_params_len];
     for (params, 0..) |param, i| {
         const inst = zir.instructions.get(@backingInt(param));
@@ -78,6 +124,12 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
             },
             else => return error.UnsupportedSignature,
         };
+        if (noalias_bits & 1 != 0) switch (ty) {
+            .pointer, .const_slice => {},
+            .ref => |ref| if (ref != .slice_const_u8_type) return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
+        noalias_bits >>= 1;
         buf[i] = .{
             .inst = param,
             .is_comptime = inst.tag == .param_comptime or inst.tag == .param_anytype_comptime,
@@ -85,14 +137,20 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
         };
     }
     const body = info.ret_ty_body;
-    // Consume the explicit set first. The payload must account for all
-    // remaining work before the union, including @TypeOf's block.
-    if (!info.inferred_error_set and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .error_union_type) {
+    // Account for all work before the wrapper, including @TypeOf's block.
+    if (!info.inferred_error_set and body.len >= 2) wrapped: {
         const index = body[body.len - 2];
         const inst = zir.instructions.get(@backingInt(index));
-        const bin = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
+        if (inst.tag != .optional_type and inst.tag != .error_union_type) break :wrapped;
         if (try operand(zir, func, body[body.len - 1]) != index.toRef()) return error.UnsupportedSignature;
         var payload = body[0 .. body.len - 2];
+        if (inst.tag == .optional_type) return .{
+            .params = buf[0..params.len],
+            .result = try typeExpr(zir, payload, inst.data.un_node.operand, params),
+            .wrapper = .optional,
+            .error_set = .none,
+        };
+        const bin = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
         if (bin.lhs != .anyerror_type) {
             if (payload.len == 0 or bin.lhs != payload[0].toRef()) return error.UnsupportedSignature;
             const tag = tags[@backingInt(payload[0])];
@@ -102,14 +160,16 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
         return .{
             .params = buf[0..params.len],
             .result = try typeExpr(zir, payload, bin.rhs, params),
-            .fallible = true,
+            .wrapper = .fallible,
             .error_set = bin.lhs,
         };
     }
+    const result = if (body.len == 0) try direct(info.ret_ty_ref, params) else try typeBody(zir, func, body, params);
+    if (result == .pointer) return error.UnsupportedSignature;
     return .{
         .params = buf[0..params.len],
-        .result = if (body.len == 0) try direct(info.ret_ty_ref, params) else try typeBody(zir, func, body, params),
-        .fallible = info.inferred_error_set,
+        .result = result,
+        .wrapper = if (info.inferred_error_set) .fallible else .plain,
         .error_set = .none,
     };
 }
@@ -129,10 +189,27 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     const inst = zir.instructions.get(@backingInt(body[0]));
     switch (inst.tag) {
         .int_type, .decl_val => return .{ .ref = body[0].toRef() },
+        .block_inline => {
+            const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+            const inner = zir.bodySlice(block.end, block.data.body_len);
+            const func = (try operand(zir, body[0], inner[inner.len - 1])).toIndex() orelse return error.UnsupportedSignature;
+            if (zir.instructions.items(.tag)[@backingInt(func)] != .func) return error.UnsupportedSignature;
+            const info = zir.getFnInfo(func);
+            if (inner.len != info.total_params_len + 2 or inner[inner.len - 2] != func) return error.UnsupportedSignature;
+            return .{ .prototype = .{ .func = func, .outer = params } };
+        },
         .ptr_type => {
             const ptr = inst.data.ptr_type;
-            if (ptr.size != .slice or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
             const elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+            if (ptr.size == .one) {
+                var flags = ptr.flags;
+                flags.is_mutable = false;
+                if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+                const child = try direct(elem, params);
+                if (child != .parameter) return error.UnsupportedSignature;
+                return .{ .pointer = .{ .parameter = child.parameter, .writable = ptr.flags.is_mutable } };
+            }
+            if (ptr.size != .slice or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
             if (elem == .u8_type) return .{ .ref = .slice_const_u8_type };
             return switch (try direct(elem, params)) {
                 .parameter => |i| .{ .const_slice = i },
@@ -149,6 +226,16 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 .parameter => |i| .{ .type_of = i },
                 else => error.UnsupportedSignature,
             };
+        },
+        .extended => {
+            const ext = inst.data.extended;
+            if (ext.opcode != .typeof_peer) return error.UnsupportedSignature;
+            const peer = zir.extraData(Inst.TypeOfPeer, ext.operand);
+            if (peer.data.body_len != 1 or try operand(zir, body[0], zir.bodySlice(peer.data.body_index, 1)[0]) != .void_value)
+                return error.UnsupportedSignature;
+            const refs = zir.refSlice(peer.end, ext.small);
+            for (refs) |ref| if (try direct(ref, params) != .parameter) return error.UnsupportedSignature;
+            return .{ .peers = .{ .params = params, .refs = refs } };
         },
         else => return error.UnsupportedSignature,
     }
@@ -210,7 +297,7 @@ test "type argument supplies both parameter and return type" {
     try testing.expect(!sig.params[1].is_comptime);
     try testing.expectEqual(0, sig.params[1].ty.parameter);
     try testing.expectEqual(0, sig.result.parameter);
-    try testing.expect(!sig.fallible);
+    try testing.expectEqual(.plain, sig.wrapper);
 }
 
 test "anytype and TypeOf bind by source position" {
@@ -222,7 +309,24 @@ test "anytype and TypeOf bind by source position" {
     try testing.expect(!sig.params[1].is_comptime and sig.params[1].ty == .any_type);
     try testing.expectEqual(1, sig.params[2].ty.type_of);
     try testing.expectEqual(2, sig.result.type_of);
-    try testing.expect(sig.fallible);
+    try testing.expectEqual(.fallible, sig.wrapper);
+}
+
+test "peer queries preserve source positions in parameter and result types" {
+    var zir = try lower("fn f(x: anytype, y: anytype, z: @TypeOf(y, x)) !@TypeOf(z, x, z) { return y; }");
+    defer zir.deinit(testing.allocator);
+    var buf: [3]Parameter = undefined;
+    const sig = try decode(zir, function(zir), &buf);
+    var input = sig.params[2].ty.peers;
+    try testing.expectEqual(1, input.next());
+    try testing.expectEqual(0, input.next());
+    try testing.expectEqual(null, input.next());
+    var result = sig.result.peers;
+    try testing.expectEqual(2, result.next());
+    try testing.expectEqual(0, result.next());
+    try testing.expectEqual(2, result.next());
+    try testing.expectEqual(null, result.next());
+    try testing.expectEqual(.fallible, sig.wrapper);
 }
 
 test "explicit anyerror preserves the payload's type query" {
@@ -230,7 +334,7 @@ test "explicit anyerror preserves the payload's type query" {
     defer zir.deinit(testing.allocator);
     var buf: [1]Parameter = undefined;
     const sig = try decode(zir, function(zir), &buf);
-    try testing.expect(sig.fallible);
+    try testing.expectEqual(.fallible, sig.wrapper);
     try testing.expectEqual(0, sig.result.type_of);
 }
 
@@ -240,7 +344,7 @@ test "explicit sets keep a generic payload bound to the type parameter" {
         defer zir.deinit(testing.allocator);
         var buf: [1]Parameter = undefined;
         const sig = try decode(zir, function(zir), &buf);
-        try testing.expect(sig.fallible);
+        try testing.expectEqual(.fallible, sig.wrapper);
         try testing.expectEqual(tag, zir.instructions.items(.tag)[@backingInt(sig.error_set.toIndex().?)]);
         try testing.expectEqual(0, sig.result.parameter);
     }
@@ -263,7 +367,8 @@ test "concrete references survive alongside comptime values" {
 test "do not erase work in type bodies or calling conventions" {
     for ([_][:0]const u8{
         "fn f(x: anytype, _: @TypeOf(x + 1)) void {}",
-        "fn f(x: anytype) @TypeOf(x, x) { return x; }",
+        "fn f(x: anytype) @TypeOf(x, x + 1) { return x; }",
+        "fn f(x: anytype) @TypeOf(x, 1) { return x; }",
         "fn f(x: anytype) @TypeOf(1) { return x; }",
         "fn f(x: anytype) anyerror!@TypeOf(x + 1) { return x; }",
         "fn f(comptime T: type) makeSet()!T { unreachable; } fn makeSet() type { return error{Bad}; }",

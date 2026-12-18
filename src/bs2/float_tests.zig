@@ -3,6 +3,126 @@ const testing = @import("std").testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "production replay resumes float conversions after private calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn input(x: i32) i32 { return x; }
+        \\fn number(x: i32) f64 { return @floatFromInt(input(x)); }
+        \\fn narrow(x: i32) f32 { return @floatCast(number(x) + 0.875); }
+        \\fn calc(x: i32) u8 { return @intFromFloat(narrow(x)); }
+    ;
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return calc(73); }", "main", 73);
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return calc(-2); }", "main", error.OutOfRange);
+}
+
+test "private float words stay out of root scalar reads and generic tuples" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedSignature, s.begin("const n: f32 = 1; export fn main() u8 { return @intFromFloat(n); }", "main"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("fn first(x: anytype) u8 { return @intFromFloat(x[0]); } export fn main() u8 { return first(.{@as(f32, 1)}); }", "main"));
+}
+
+test "private calls carry float words through replay and native registers and stack" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn narrow(x: f64) f32 { return @floatCast(x); }
+        \\fn widen(x: f32) f64 { return x; }
+        \\fn number(x: i32) f64 { return @floatFromInt(x); }
+        \\fn bits(x: u64) f64 { return @bitCast(x); }
+        \\fn pick(a: f32, b: f64, c: i32, d: f32, e: f64, f: u8, g: f32, h: f64) f64 {
+        \\    if (@as(u32, @bitCast(a)) != 0x80000000) return 1;
+        \\    if (@as(u64, @bitCast(b)) != 0x8000000000000000) return 2;
+        \\    if (number(c) + d != e or f != 7) return 3;
+        \\    if (@as(u32, @bitCast(g)) != 0x7fc01234 or g == g) return 4;
+        \\    return h;
+        \\}
+        \\fn check(x: f64) u8 {
+        \\    const y = narrow(x);
+        \\    if (y != 1.0) return 5;
+        \\    const z = pick(@as(f64, -0.0), widen(-0.0), -3, 1.5, if (x > y) -1.5 else y, 7, @bitCast(@as(u32, 0x7fc01234)), bits(0xfff8000000001234));
+        \\    if (z == z or @as(u64, @bitCast(z)) != 0xfff8000000001234) return 6;
+        \\    return 0;
+        \\}
+        \\export fn answer() u8 {
+        \\    const replay = comptime check(0x1.000001p0);
+        \\    if (replay != 0) return replay;
+        \\    const zero: f32 = -0.0;
+        \\    const n = comptime narrow(zero);
+        \\    if (@as(u32, @bitCast(n)) != 0x80000000) return 7;
+        \\    return check(0x1.000001p0);
+        \\}
+    , "answer");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 0 });
+}
+
+test "same-width private parameter and result edits invalidate imported callers independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn answer() u8 { return @intFromBool(lib.one(1) == 1); }
+    ;
+    for ([_][:0]const u8{
+        "pub fn one(x: u32) u32 { return x; }",
+        "pub fn one(x: f32) u32 { return @bitCast(x); }",
+        "pub fn one(x: f32) f32 { return x; }",
+        "pub fn one(x: f32) f32 { return x + 1; }",
+    }, [_]u8{ 1, 0, 1, 0 }, [_]usize{ 0, 0, 0, 1 }) |lib, expected, reused| {
+        const files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } };
+        const image = try s.compileFiles(&files, "answer");
+        defer testing.allocator.free(image);
+        try testing.expectEqual(reused, s.committed.?.reused);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        const clean = try fresh.compileFiles(&files, "answer");
+        defer testing.allocator.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+    }
+}
+
+test "intFromFloat truncates before checking the integer range in replay and native code" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn check(x: u32, y: u64) u8 {
+        \\    const a: f32 = @bitCast(x);
+        \\    const b: f64 = @bitCast(y);
+        \\    if (@as(i8, @intFromFloat(a)) != -128) return 1;
+        \\    if (@as(u8, @intFromFloat(a / 256.0)) != 0) return 2;
+        \\    if (@as(u64, @intFromFloat(b + 0.0)) != 0xfffffffffffff800) return 3;
+        \\    if (@as(i64, @intFromFloat(-0x1p63)) != -0x8000000000000000) return 4;
+        \\    return 0;
+        \\}
+        \\fn unordered(z: u64) u8 {
+        \\    const nan: f64 = @bitCast(z);
+        \\    if (@as(i32, @intFromFloat(nan)) != -2147483648) return 5;
+        \\    if (@as(u32, @intFromFloat(nan)) != 0) return 6;
+        \\    return 0;
+        \\}
+        \\export fn answer() u8 {
+        \\    const replay = comptime check(0xc300c000, 0x43efffffffffffff);
+        \\    if (replay != 0) return replay;
+        \\    if (unordered(0x7ff8000000000000) != 0) return 7;
+        \\    return check(0xc300c000, 0x43efffffffffffff);
+        \\}
+    , "answer");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 0 });
+
+    const prefix = "fn f(x: u32) u8 { return @intFromFloat(@as(f32, @bitCast(x)) + 0.0); } export fn answer() u8 { return ";
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "comptime f(0xbf800000); }", "answer"));
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "comptime f(0x7fc00000); }", "answer"));
+    try testing.expectError(error.OutOfRange, s.begin("export fn answer() u64 { return @intFromFloat(0x1p64); }", "answer"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn answer() u8 { return @intFromFloat(1); }", "answer"));
+    const trap = try s.compile(prefix ++ "f(0x43800000); }", "answer");
+    defer testing.allocator.free(trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+}
+
 test "floatFromInt rounds once on both sides of unsigned midpoints in replay and native code" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

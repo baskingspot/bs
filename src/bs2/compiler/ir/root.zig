@@ -13,6 +13,16 @@ pub const Width = enum(u8) {
     dword = 32,
     qword = 64,
 
+    pub fn forBits(bits: u16) ?Width {
+        return switch (bits) {
+            0...8 => .byte,
+            9...16 => .word,
+            17...32 => .dword,
+            33...64 => .qword,
+            else => null,
+        };
+    }
+
     pub fn integer(w: Width) Int {
         return Int.init(.unsigned, @backingInt(w)) catch unreachable;
     }
@@ -28,6 +38,12 @@ pub const Width = enum(u8) {
 
     pub fn mask(w: Width) u64 {
         return lowMask(@backingInt(w));
+    }
+
+    /// First integer above the range, exactly representable even for u64.
+    pub fn floatLimit(w: Width, sign: std.lang.Signedness) f64 {
+        const exponent = @backingInt(w) - @intFromBool(sign == .signed);
+        return @floatFromInt(@as(u128, 1) << @intCast(exponent));
     }
 };
 
@@ -107,6 +123,20 @@ pub const Shift = enum {
 };
 
 pub const FloatOp = enum { add, sub, mul, div };
+
+pub fn floatValue(width: Width, bits: u64) f64 {
+    if (width == .dword) return @as(f32, @bitCast(@as(u32, @truncate(bits))));
+    return @bitCast(bits);
+}
+
+pub fn intFromFloat(width: Width, sign: std.lang.Signedness, input: anytype) error{OutOfRange}!u64 {
+    const n = @trunc(input);
+    const limit: @TypeOf(input) = width.floatLimit(sign);
+    const min = if (sign == .signed) -limit else 0;
+    if (!(n >= min and n < limit)) return error.OutOfRange;
+    if (sign == .unsigned) return @intFromFloat(n);
+    return @as(u64, @bitCast(@as(i64, @intFromFloat(n)))) & width.mask();
+}
 
 fn evalFloat(width: Width, op: anytype, left: u64, right: u64) u64 {
     switch (width) {
@@ -274,6 +304,7 @@ pub const Value = struct {
         float_compare: struct { op: std.math.CompareOperator, lhs: Ref, rhs: Ref },
         float_cast: Ref,
         float_from_int: struct { operand: Ref, sign: std.lang.Signedness },
+        int_from_float: struct { operand: Ref, sign: std.lang.Signedness, reject_nan: bool = false },
         bounds: struct { index: Ref, len: Ref, inclusive: bool = false },
         copy: Ref,
         unary: struct { op: Unary, operand: Ref },
@@ -584,7 +615,7 @@ pub const Function = struct {
                 .unary => |u| if (try f.widthOf(chain, index, i, u.operand) != v.width) return error.WidthMismatch,
                 .bit_count => |c| {
                     const from = try f.widthOf(chain, index, i, c.operand);
-                    if (c.bits == 0 or @max(8, c.bits) != @backingInt(from) or v.width != .byte) return error.WidthMismatch;
+                    if (c.bits == 0 or Width.forBits(c.bits) != from or v.width != .byte) return error.WidthMismatch;
                 },
                 .nonnegative => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
 
@@ -611,6 +642,10 @@ pub const Function = struct {
                     _ = try f.widthOf(chain, index, i, c.operand);
                     if (v.width != .dword and v.width != .qword) return error.WidthMismatch;
                 },
+                .int_from_float => |c| {
+                    const from = try f.widthOf(chain, index, i, c.operand);
+                    if (from != .dword and from != .qword) return error.WidthMismatch;
+                },
                 .overflow => {
                     if (v.width != .byte) return error.WidthMismatch;
                     if (i == f.start(index) or f.values[i - 1].kind != .binary) return error.InvalidRef;
@@ -626,7 +661,7 @@ pub const Function = struct {
                 },
                 .narrow => |n| {
                     const from = try f.widthOf(chain, index, i, n.operand);
-                    if (n.bits >= @backingInt(from) or @max(8, n.bits) != @backingInt(v.width)) return error.InvalidNarrow;
+                    if (n.bits >= @backingInt(from) or Width.forBits(n.bits) != v.width) return error.InvalidNarrow;
                 },
                 .narrow_signed => |ref| {
                     const from = try f.widthOf(chain, index, i, ref);
@@ -747,6 +782,16 @@ pub const Function = struct {
                         const n: i128 = if (c.sign == .signed) f.values[c.operand].width.signedValue(bits) else bits;
                         if (v.width == .dword) break :blk @as(u32, @bitCast(@as(f32, @floatFromInt(n))));
                         break :blk @bitCast(@as(f64, @floatFromInt(n)));
+                    },
+                    .int_from_float => |c| blk: {
+                        const x = floatValue(f.values[c.operand].width, scratch[c.operand]);
+                        // Zig 0.17.1's ordered runtime checks let NaN reach CVTT.
+                        // Its indefinite integer is truncated to the result width.
+                        if (!c.reject_nan and std.math.isNan(x)) {
+                            if (v.width == .dword and c.sign == .signed) break :blk 1 << 31;
+                            break :blk if (v.width == .qword) 1 << 63 else 0;
+                        }
+                        break :blk try intFromFloat(v.width, c.sign, x);
                     },
                     .float_cast => |ref| blk: {
                         if (v.width == .dword) {
@@ -1030,6 +1075,24 @@ pub const Program = struct {
 const widths = [_]Width{ .byte, .word, .dword, .qword };
 const limits = [_]u64{ 255, 65535, 4294967295, 0xffff_ffff_ffff_ffff };
 
+test "runtime float conversion admits unordered inputs but rejects both i64 neighbors outside the range" {
+    const f: Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .int_from_float = .{ .operand = 0, .sign = .signed } } },
+        },
+        .arguments = &.{},
+        .blocks = &.{returns(2, 1)},
+        .result = .qword,
+    };
+    const replay = try f.prepareReplay();
+    var scratch: [2]u64 = undefined;
+    for ([_]f64{ std.math.nan(f64), -0x1p63 }) |x|
+        try testing.expectEqual(1 << 63, try replay.execute(&.{@bitCast(x)}, &.{}, &scratch, 1));
+    for ([_]f64{ -0x1.0000000000001p63, 0x1p63 }) |x|
+        try testing.expectError(error.OutOfRange, replay.execute(&.{@bitCast(x)}, &.{}, &scratch, 1));
+}
+
 test "float operands and results require exact carriers and earlier definitions" {
     var values = [_]Value{
         .{ .width = .dword, .kind = .{ .parameter = 0 } },
@@ -1056,6 +1119,8 @@ test "float operands and results require exact carriers and earlier definitions"
         if ((a == .dword and result == .qword) or (a == .qword and result == .dword)) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
         values[2].kind = .{ .float_from_int = .{ .operand = 0, .sign = .unsigned } };
         if (result == .dword or result == .qword) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
+        values[2].kind = .{ .int_from_float = .{ .operand = 0, .sign = .signed } };
+        if (a == .dword or a == .qword) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
     };
 }
 
@@ -2116,7 +2181,7 @@ test "signed branches compare the declared width even across the sign boundary" 
 
 test "narrowing matches native unsigned casts and truncation at width boundaries" {
     inline for (.{ u8, u16, u32, u64 }, widths) |From, from| {
-        inline for (.{ u0, u8, u16, u32, u64 }, [_]Width{.byte} ++ widths) |To, to| {
+        inline for (.{ u0, u8, u9, u16, u21, u32, u63, u64 }, [_]Width{ .byte, .byte, .word, .word, .dword, .dword, .qword, .qword }) |To, to| {
             var values = [_]Value{
                 .{ .width = from, .kind = .{ .parameter = 0 } },
                 .{ .width = to, .kind = .{ .narrow = .{ .operand = 0, .bits = @bitSizeOf(To), .checked = true } } },

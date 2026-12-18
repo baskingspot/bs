@@ -51,22 +51,29 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
     for (tags, 0..) |tag, i| {
-        const ref = switch (tag) {
+        const refs: []const Inst.Ref = switch (tag) {
             .ref => {
                 // Repeated &x on a const binding must name one object too.
                 try result.put(arena, data[i].un_tok.operand, {});
                 continue;
             },
-            .break_inline, .@"break" => data[i].@"break".operand,
-            .dbg_var_val => data[i].str_op.operand,
-            .ref_deref, .deref => data[i].un_node.operand,
-            .as_node => zir.extraData(Inst.As, data[i].pl_node.payload_index).data.operand,
+            // @call passes addresses in a tuple, without argument breaks.
+            .array_init_anon => blk: {
+                const header = zir.extraData(Inst.MultiOp, data[i].pl_node.payload_index);
+                break :blk zir.refSlice(header.end, header.data.operands_len);
+            },
+            .break_inline, .@"break" => &.{data[i].@"break".operand},
+            .dbg_var_val => &.{data[i].str_op.operand},
+            .ref_deref, .deref => &.{data[i].un_node.operand},
+            .as_node => &.{zir.extraData(Inst.As, data[i].pl_node.payload_index).data.operand},
             else => continue,
         };
-        const alloc = ref.toIndexAllowNone() orelse continue;
-        switch (tags[@backingInt(alloc)]) {
-            .alloc_mut, .resolve_inferred_alloc => try result.put(arena, ref, {}),
-            else => {},
+        for (refs) |ref| {
+            const alloc = ref.toIndexAllowNone() orelse continue;
+            switch (tags[@backingInt(alloc)]) {
+                .alloc_mut, .resolve_inferred_alloc => try result.put(arena, ref, {}),
+                else => {},
+            }
         }
     }
     return result;

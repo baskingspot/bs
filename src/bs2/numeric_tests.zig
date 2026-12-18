@@ -19,6 +19,90 @@ pub fn mapLeaf(job: Session.Job) ![]align(std.heap.page_size_min) u8 {
     return page;
 }
 
+test "private unsigned parameters and results preserve logical widths across carriers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn widen(a: u9, b: u15) u21 { return if (a > b) a else b; }
+        \\fn classify(n: u21) u29 {
+        \\    return switch (n) {
+        \\        0x10000...0x100ff => 0x1fffffff,
+        \\        0x1ff000...0x1fffff => 0,
+        \\        else => n,
+        \\    };
+        \\}
+        \\fn high(n: u33, limit: u63) bool { return n < limit; }
+        \\fn above(n: u21, other: i16) bool { return -1 < n and n < 0x200000 and n > other; }
+        \\export fn start() u8 {
+        \\    if (widen(511, 32767) != 32767) return 1;
+        \\    if (widen(511, 255) != 511) return 2;
+        \\    if (classify(0xffff) != 0xffff) return 3;
+        \\    if (classify(0x10000) != 0x1fffffff) return 4;
+        \\    if (classify(0x100ff) != 0x1fffffff) return 5;
+        \\    if (classify(0x10100) != 0x10100) return 6;
+        \\    if (classify(0x1fffff) != 0) return 7;
+        \\    if (!high(0x1ffffffff, 0x7fffffffffffffff)) return 8;
+        \\    if (high(0x100000000, 0xffffffff)) return 9;
+        \\    if (!above(0, -1) or above(5, 6) or !above(0x1fffff, 32767)) return 10;
+        \\    return 0;
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 0 });
+}
+
+test "padded casts check and truncate at the logical boundary in IR and machine code" {
+    inline for (.{ u9, u15, u17, u21, u29, u31, u33, u63 }) |T| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin(comptime std.fmt.comptimePrint(
+            \\export fn f(x: u64, y: u64) u64 {{
+            \\    const low: {0s} = @truncate(x);
+            \\    const limit: {0s} = @intCast(y);
+            \\    if (low > limit) return @clz(limit);
+            \\    return low;
+            \\}}
+            \\export fn start() u64 {{ return f(0, 0); }}
+        , .{@typeName(T)}), "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const page = try mapLeaf(job);
+        defer std.posix.munmap(page);
+        const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+        const max: u64 = std.math.maxInt(T);
+        for ([_]u64{ max, max + 1, max + 4, std.math.maxInt(u64) }) |x| {
+            const low: T = @truncate(x);
+            for ([_]T{ 0, 1, std.math.maxInt(T) }) |y| {
+                const expected: u64 = if (low > y) @clz(y) else low;
+                try testing.expectEqual(expected, try replay.execute(&.{ x, y }, &.{}, scratch, 4));
+                try testing.expectEqual(expected, run(x, y));
+            }
+        }
+        try testing.expectError(error.OutOfRange, replay.execute(&.{ 0, max + 1 }, &.{}, scratch, 4));
+    }
+}
+
+test "padded integers cannot inherit arithmetic or external ABI from their carrier" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const call = "export fn start() u32 { return f(1); }";
+    inline for (.{ "x + 1", "x -% 1", "x *| 2", "x << 1", "~x", "@byteSwap(x)", "@addWithOverflow(x, 1)[0]", "@intFromFloat(@as(f32, @floatFromInt(x)))" }) |expr| {
+        try testing.expectError(error.UnsupportedExpression, s.begin("fn f(x: u24) u24 { return " ++ expr ++ "; }" ++ call, "start"));
+    }
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(u21) u32;" ++ call, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: u32) u29 { return @truncate(x); }" ++ call, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: u65) u32 { return @truncate(x); }" ++ call, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: i21) u32 { return @intCast(x); }" ++ call, "start"));
+    try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: u22) u21 { return x; }" ++ call, "start"));
+    try testing.expectError(error.ArgumentOutOfRange, s.begin("fn f(x: u21) u32 { return x; } export fn start() u32 { return f(0x200000); }", "start"));
+    const trap = try s.compile("fn f(x: u32) u21 { return @intCast(x); } export fn start() u32 { return f(0x200000); }", "start");
+    defer testing.allocator.free(trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+}
+
 test "C integer conversions check sign changes even at equal width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -161,6 +245,22 @@ test "byte array bit casts snapshot the bytes in target order and evaluate initi
         .{ .arguments = &.{1}, .result = 0x78 },
         .{ .arguments = &.{2}, .result = 0x92 },
     }, scratch, 8, &mem, &.{}));
+}
+
+test "padded integer bit casts load only the bytes in the array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: u8) u24 { return @bitCast([_]u8{x, 0x56, 0x34}); }
+        \\fn wide(x: u8) u56 { return @bitCast([_]u8{1, 2, 3, 4, 5, 6, x}); }
+        \\export fn start() u8 {
+        \\    const small = comptime read(0x12);
+        \\    const big = comptime wide(0xf7);
+        \\    if (small != 0x345612 or read(0x12) != small) return 1;
+        \\    if (big != 0xf7060504030201 or wide(0xf7) != big) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
 }
 
 test "byte array bit casts require the exact destination bit count" {

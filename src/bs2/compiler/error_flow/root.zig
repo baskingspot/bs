@@ -2,7 +2,8 @@
 //! output. All references borrow the same ZIR. Sema resolves names, checks
 //! payload types and lowers the call and its arguments in evaluation order.
 
-const testing = @import("std").testing;
+const std = @import("std");
+const testing = std.testing;
 
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
@@ -44,21 +45,31 @@ pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?Retur
     return .{ .error_set = bin.lhs, .payload = bin.rhs };
 }
 
+/// A stored call result can have the same ZIR ref as the original call.
+/// Only a direct call expression should be emitted at the use site.
+pub fn callSyntax(tree: Ast, node: Ast.Node.Index) bool {
+    var buf: [1]Ast.Node.Index = undefined;
+    return switch (tree.nodeTag(node)) {
+        .builtin_call, .builtin_call_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call"),
+        else => tree.fullCall(&buf, node) != null,
+    };
+}
+
+pub fn isCall(tag: Inst.Tag) bool {
+    return tag == .call or tag == .field_call or tag == .builtin_call;
+}
+
 /// Pass the `try` syntax node and its ZIR result (the operand of
 /// ensure_result_used for a statement or dbg_var_val for a const binding).
-/// Checking syntax matters: `const x = f(); try x;` also points at a call,
-/// but emitting it here would run f twice.
 pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{UnsupportedBody}!Inst.Index {
     if (tree.language != .zig_0_17 or tree.nodeTag(node) != .@"try") return error.UnsupportedBody;
-    var buf: [1]Ast.Node.Index = undefined;
-    if (tree.fullCall(&buf, tree.nodeData(node).node) == null) return error.UnsupportedBody;
+    if (!callSyntax(tree, tree.nodeData(node).node)) return error.UnsupportedBody;
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .@"try") return error.UnsupportedBody;
     const unwrap = zir.extraData(Inst.Try, inst.data.pl_node.payload_index);
     const call = unwrap.data.operand.toIndex() orelse return error.UnsupportedBody;
     const tags = zir.instructions.items(.tag);
-    const tag = tags[@backingInt(call)];
-    if (tag != .call and tag != .field_call) return error.UnsupportedBody;
+    if (!isCall(tags[@backingInt(call)])) return error.UnsupportedBody;
 
     // A defer or errdefer adds work between extracting and returning the
     // error. Only the bare propagation edge can be replaced by a branch.
@@ -82,11 +93,9 @@ pub fn catchCall(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.
     const test_data = test_inst.data.un_node;
     const node = test_data.src_node.toAbsolute(baseline);
     if (tree.nodeTag(node) != .@"catch" or tree.tokenTag(tree.nodeMainToken(node) + 1) == .pipe) return error.UnsupportedExpression;
-    var buf: [1]Ast.Node.Index = undefined;
-    if (tree.fullCall(&buf, tree.nodeData(node).node_and_node[0]) == null) return error.UnsupportedExpression;
+    if (!callSyntax(tree, tree.nodeData(node).node_and_node[0])) return error.UnsupportedExpression;
     const call = test_data.operand.toIndex() orelse return error.UnsupportedExpression;
-    const tag = zir.instructions.items(.tag)[@backingInt(call)];
-    if (tag != .call and tag != .field_call) return error.UnsupportedExpression;
+    if (!isCall(zir.instructions.items(.tag)[@backingInt(call)])) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));
     if (payload.tag != .err_union_payload_unsafe or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
     return .{ .call = call, .payload = yes[0].toRef() };

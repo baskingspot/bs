@@ -34,7 +34,7 @@ pub const Arm = struct {
 pub const Selection = struct {
     index: Zir.UnwrappedSwitchBlock.Case.Index,
     body: []const Inst.Index,
-    captures_int: bool,
+    captures_payload: bool,
 
     pub fn expression(sel: Selection, zir: Zir, target: Inst.Index) !Inst.Ref {
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0 };
@@ -43,7 +43,7 @@ pub const Selection = struct {
 
     /// AstGen numbers single and grouped cases independently in source order.
     pub fn statement(sel: Selection, tree: frontend.Ast, node: frontend.Ast.Node.Index) !frontend.Ast.Node.Index {
-        if (sel.captures_int) return error.UnsupportedBody;
+        if (sel.captures_payload) return error.UnsupportedBody;
         const sw = tree.fullSwitch(node) orelse return error.UnsupportedBody;
         var ordinal: usize = 0;
         for (sw.ast.cases) |case| {
@@ -83,7 +83,7 @@ pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Sele
             if (info.has_tag_capture) return error.UnsupportedExpression;
             if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or key != .int or
                 info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
-            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .captures_int = info.capture == .by_val };
+            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .captures_payload = info.capture == .by_val };
         }
         offset += info.body_len;
     }
@@ -92,7 +92,37 @@ pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Sele
     if (selected) |sel| return sel;
     const other = block.else_case.?;
     if (other.capture != .none or other.has_tag_capture) return error.UnsupportedExpression;
-    return .{ .index = other.index, .body = other.body, .captures_int = false };
+    return .{ .index = other.index, .body = other.body, .captures_payload = false };
+}
+
+/// Primitive type labels are single breaks to the switch. Never skip
+/// computation in a label, even after finding the selected prong.
+pub fn selectType(zir: Zir, i: Inst.Index, key: Inst.Ref) !Selection {
+    const block = zir.getSwitchBlock(i);
+    if (block.has_continue or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
+    const other = block.else_case orelse return error.MissingSwitchCase;
+    const primitive_count = @backingInt(Inst.Ref.enum_literal_type) + 1;
+    var seen: std.bit_set.Static(primitive_count) = .empty;
+    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end };
+    var selected: ?Selection = null;
+    var it = block.iterateCases();
+    while (it.next()) |c| {
+        const info = c.prong_info;
+        const body = reader.take(info.body_len);
+        for (c.item_infos) |item| {
+            if (item.bodyLen() != 1) return error.UnsupportedExpression;
+            const label = try reader.result(reader.take(1), .break_inline);
+            if (@backingInt(label) >= primitive_count) return error.UnsupportedExpression;
+            if (seen.isSet(@backingInt(label))) return error.DuplicateSwitchValue;
+            seen.set(@backingInt(label));
+            if (label != key) continue;
+            if (info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
+            selected = .{ .index = c.index, .body = body, .captures_payload = info.capture == .by_val };
+        }
+    }
+    if (selected) |sel| return sel;
+    if (other.has_tag_capture or other.capture == .by_ref) return error.UnsupportedExpression;
+    return .{ .index = other.index, .body = other.body, .captures_payload = other.capture == .by_val };
 }
 
 /// Cases and ranges live in arena (including partial allocations on error).
@@ -294,6 +324,17 @@ const Fixture = struct {
         return inst.data;
     }
 };
+
+test "type switch checks duplicate and computed labels after a match" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "fn pick(comptime T: type) u16 { return switch (T) { u8 => 1, ";
+    const tail = " => 2, else => 3 }; }";
+    const duplicate = try Fixture.init(arena.allocator(), head ++ "u16, u8" ++ tail);
+    try testing.expectError(error.DuplicateSwitchValue, selectType(duplicate.zir, duplicate.index, .u8_type));
+    const computed = try Fixture.init(arena.allocator(), head ++ "@TypeOf(1)" ++ tail);
+    try testing.expectError(error.UnsupportedExpression, selectType(computed.zir, computed.index, .u8_type));
+}
 
 test "type info checks later labels even when the first case matches" {
     inline for (.{
