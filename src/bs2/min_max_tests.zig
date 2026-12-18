@@ -346,9 +346,53 @@ test "integer vectors share one extrema type but select separate winners" {
         \\    const left = @min(a, b);
         \\    const right = @max(b, a);
         \\    if (left[0] != -1 or left[1] != 0 or right[0] != 4294967295 or right[1] != 2147483647) return 4;
+        \\    const mixed = @min(@Vector(2, u32){ z[0], 1 }, @Vector(2, u16){ 3, 7 });
+        \\    const lane = @max(mixed[1], 0);
+        \\    if (@TypeOf(mixed) != @Vector(2, u3) or @TypeOf(lane) != u3) return 5;
+        \\    if (mixed[0] != 3 or lane != 1) return 6;
         \\    return 42;
         \\}
     , "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const v = @min(@Vector(2,u8){1,2}, @Vector(3,u8){2,3,4}); return v[0]; }", "start"));
     try testing.expectError(error.UnsupportedMixedSign, s.begin("export fn start() u8 { const T = @TypeOf(@Vector(2,u8){1,2}, @Vector(2,i8){2,3}); return @sizeOf(T); }", "start"));
+}
+
+test "integer extrema keep runtime bounds across vector calls" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn low(a: @Vector(2, i32), b: @Vector(2, u32)) @Vector(2, i32) {
+        \\    const lo = @min(a, b);
+        \\    if (@inComptime()) {
+        \\        if (@TypeOf(lo) != @Vector(2, i10)) @compileError("wrong constant bounds");
+        \\    } else if (@TypeOf(lo) != @Vector(2, i32)) @compileError("wrong runtime bounds");
+        \\    return lo;
+        \\}
+        \\fn high(a: @Vector(2, i32), b: @Vector(2, u32)) @Vector(2, u32) {
+        \\    const hi = @max(b, a);
+        \\    if (@TypeOf(hi) != @Vector(2, u32)) @compileError("wrong maximum");
+        \\    return hi;
+        \\}
+        \\fn pair(n: u32) @Vector(2, u32) {
+        \\    return @Vector(2, u32){ n, 3 };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = @Vector(2, i32){ -7, 300 };
+        \\    const b = @Vector(2, u32){ 4294967295, 1 };
+        \\    const lo = low(a, b);
+        \\    const hi = high(a, b);
+        \\    if (lo[0] != -7 or lo[1] != 1) return 1;
+        \\    if (hi[0] != 4294967295 or hi[1] != 300) return 2;
+        \\    const cap = @min(hi[0], hi[1], 30);
+        \\    if (@TypeOf(cap) != u5 or cap != 30) return 3;
+        \\    const p = pair(1);
+        \\    const largest = @max(p[1], 5);
+        \\    if (@TypeOf(largest) != u32 or largest != 5) return 4;
+        \\    const folded = comptime low(a, b);
+        \\    if (folded[0] != -7 or folded[1] != 1) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
 }
