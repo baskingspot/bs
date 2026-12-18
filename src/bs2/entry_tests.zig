@@ -56,9 +56,9 @@ test "main follows the Minimal declaration through aliases and rechecks it befor
     const job = (try s.next(worker.allocator())).?;
     var scratch: [32]u64 = undefined;
     for ([_]u64{ 0, 1, 19, 255 }) |argc| {
-        try testing.expectEqual(argc, try job.input.execute(&.{ 0x1000, argc }, &.{}, &scratch, 8));
+        try testing.expectEqual(argc, try job.input.execute(&.{ 0x1000, argc, 0, 0 }, &.{}, &scratch, 8));
     }
-    try testing.expectError(error.OutOfRange, job.input.execute(&.{ 0x1000, 256 }, &.{}, &scratch, 8));
+    try testing.expectError(error.OutOfRange, job.input.execute(&.{ 0x1000, 256, 0, 0 }, &.{}, &scratch, 8));
     try testing.expect(try s.accept(try job.run()));
     const image = try s.finish();
     defer gpa.free(image);
@@ -87,8 +87,36 @@ test "argv checks the pointer index before reading a sentinel-terminated argumen
     var mem = memory.Memory.init(&cells);
     const argv = try mem.alloc(16, 8);
     try mem.store(argv + 8, 8, try mem.input("az\x00", 1));
-    try testing.expectEqual('z', try job.input.executeMemory(&.{ argv, 2 }, &.{}, &scratch, 16, &mem, &.{}));
-    try testing.expectError(error.OutOfBounds, job.input.executeMemory(&.{ argv, 1 }, &.{}, &scratch, 16, &mem, &.{}));
+    try testing.expectEqual('z', try job.input.executeMemory(&.{ argv, 2, 0, 0 }, &.{}, &scratch, 16, &mem, &.{}));
+    try testing.expectError(error.OutOfBounds, job.input.executeMemory(&.{ argv, 1, 0, 0 }, &.{}, &scratch, 16, &mem, &.{}));
+}
+
+test "Minimal borrows a null-terminated environment independently of argv" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try supplyMain(&s,
+        \\const Context = @import("std").process.Init.Minimal;
+        \\pub fn main(ctx: Context) u8 {
+        \\    const env = ctx.environ.block.slice;
+        \\    if (env[env.len] != null) return 1;
+        \\    if (env.len == 0) return 2;
+        \\    return env[ctx.args.vector.len].?[2];
+        \\}
+    , "pub const Init = struct { pub const Minimal = struct {}; };");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const env = try mem.alloc(24, 8);
+    try mem.store(env, 8, try mem.input("A=a\x00", 1));
+    try mem.store(env + 8, 8, try mem.input("B=z\x00", 1));
+    try mem.store(env + 16, 8, 0);
+    try testing.expectEqual('z', try job.input.executeMemory(&.{ 0, 1, env, 2 }, &.{}, &scratch, 32, &mem, &.{}));
+    try testing.expectEqual(2, try job.input.executeMemory(&.{ 0, 1, env + 16, 0 }, &.{}, &scratch, 32, &mem, &.{}));
+    try testing.expectError(error.ReachedUnreachable, job.input.executeMemory(&.{ 0, 2, env, 2 }, &.{}, &scratch, 32, &mem, &.{}));
+    try testing.expectError(error.OutOfBounds, job.input.executeMemory(&.{ 0, 3, env, 2 }, &.{}, &scratch, 32, &mem, &.{}));
 }
 
 test "main edits change startup without changing the status of other entries" {

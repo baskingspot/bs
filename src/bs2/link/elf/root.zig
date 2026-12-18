@@ -17,21 +17,25 @@ const Dwarf = @import("dwarf").Dwarf;
 
 pub const Startup = struct {
     result: enum { status, error_void, error_status },
-    /// Pass Args.Vector in bs2 slice order (RDI pointer, RSI length).
-    /// The vector and strings borrow Linux's initial stack until process exit.
+    /// Pass Args.Vector (RDI, RSI) and Environ.PosixBlock.slice (RDX, RCX).
+    /// Both slices borrow Linux's initial stack until process exit.
     args: bool,
 
     pub const plain: Startup = .{ .result = .status, .args = false };
     pub const with_args: Startup = .{ .result = .status, .args = true };
 
-    const argv = "\x48\x8d\x7c\x24\x08\x48\x8b\x34\x24"; // lea 8(%rsp),%rdi; mov (%rsp),%rsi
+    const vectors = "\x48\x8d\x7c\x24\x08\x48\x8b\x34\x24" ++ // lea 8(%rsp),%rdi; mov (%rsp),%rsi
+        "\x48\x8d\x54\xf7\x08" ++ // lea 8(%rdi,%rsi,8),%rdx (skip argv's null)
+        "\x31\xc9" ++ // xor %ecx,%ecx
+        "\x48\x83\x3c\xca\x00\x74\x05" ++ // cmpq $0,(%rdx,%rcx,8); je call
+        "\x48\xff\xc1\xeb\xf4"; // inc %rcx; jmp cmpq
 
     pub fn callOffset(mode: Startup) u32 {
-        return if (mode.args) argv.len + 1 else 1;
+        return if (mode.args) vectors.len + 1 else 1;
     }
 
     pub fn bytes(mode: Startup) []const u8 {
-        const call = argv ++ "\xe8\x00\x00\x00\x00";
+        const call = vectors ++ "\xe8\x00\x00\x00\x00";
         const exit = "\xb8\x3c\x00\x00\x00\x0f\x05";
         const code: []const u8 = switch (mode.result) {
             .status => call ++ "\x0f\xb6\xf8" ++ exit, // movzbl %al, %edi
@@ -40,7 +44,7 @@ pub const Startup = struct {
             // !u8 returns the status in AL and the successful payload in AH.
             .error_status => call ++ "\xbf\x01\x00\x00\x00\x84\xc0\x75\x03\x0f\xb6\xfc" ++ exit, // mov edi,1; test al,al; jnz +3; movzx edi,ah
         };
-        return if (mode.args) code else code[argv.len..];
+        return if (mode.args) code else code[vectors.len..];
     }
 };
 const base = 0x400000;
@@ -412,7 +416,7 @@ test "generated calls reach the named function in shuffled ELF layouts" {
         var call_pc = entry;
         if (startup.args) {
             try testing.expectEqualSlices(u8, &.{ 0x48, 0x8d, 0x7c, 0x24, 8, 0x48, 0x8b, 0x34, 0x24 }, bytes[entry..][0..9]);
-            call_pc += 9;
+            call_pc += 28;
         }
         var pc = call_pc + 15;
         var addresses: [labels.len]i64 = undefined;

@@ -3,6 +3,9 @@ const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const ir = @import("ir");
+const memory = @import("memory");
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -101,6 +104,113 @@ test "optional comptime results reject null unwrap, narrowing and runtime inputs
     try testing.expectError(error.TypeMismatch, s.begin(get ++ "export fn start() u8 { return if (get(1) == @as(u8, 1)) 1 else 0; }", "start"));
     try testing.expectError(error.OutOfRange, s.begin(get ++ "export fn start() u8 { return get(256).?; }", "start"));
     try testing.expectError(error.RuntimeArgument, s.begin(get ++ "extern fn read() u16; export fn start() u8 { return get(read()) orelse 0; }", "start"));
+}
+
+test "optional call guards evaluate once and run cleanup on both exits" {
+    const source =
+        \\var calls: u8 = 0;
+        \\var exits: u8 = 0;
+        \\fn input() ?i32 {
+        \\    calls += 1;
+        \\    if (calls == 1) return -7;
+        \\    if (calls == 3) return 0;
+        \\    return null;
+        \\}
+        \\fn close() void { exits += 1; }
+        \\fn bound() u8 {
+        \\    defer close();
+        \\    const fd = input() orelse return 2;
+        \\    return @intCast(fd + 10);
+        \\}
+        \\fn cast() u8 {
+        \\    defer close();
+        \\    return @intCast(input() orelse return 2);
+        \\}
+        \\export fn start() u8 {
+        \\    if (bound() != 3 or bound() != 2) return 90;
+        \\    if (cast() != 0 or cast() != 2) return 91;
+        \\    if (calls != 4 or exits != 4) return 92;
+        \\    return 42;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "a loop's optional guard can return from the inline callee without returning from its caller" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(
+        \\var calls: u8 = 0;
+        \\var exits: u8 = 0;
+        \\fn close() void { exits += 1; }
+        \\fn next(i: u8, last: u8) ?u8 {
+        \\    calls += 1;
+        \\    if (i == last) return null;
+        \\    return i + 1;
+        \\}
+        \\inline fn count(last: u8) u8 {
+        \\    var sum: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 4) : (i += 1) {
+        \\        defer _ = close();
+        \\        const value = next(i, last) orelse return sum;
+        \\        const alias = value;
+        \\        sum += alias;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn probe(last: u8) u16 {
+        \\    calls = 0;
+        \\    exits = 0;
+        \\    const n = count(last);
+        \\    return @as(u16, n) * 100 + calls * 10 + exits;
+        \\}
+        \\export fn start() u8 { return @truncate(probe(0)); }
+    , "start");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for ([_]u64{ 11, 122, 333, 644, 1044, 1044 }, 0..) |expected, last| {
+        try testing.expectEqual(expected, try graph.execute(&.{last}, &frames, &scratch, .{ .blocks = 64 }, &mem));
+    }
+}
+
+test "optional call guards keep wide payloads and evaluate fallback only on null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var misses: u8 = 0;
+        \\fn missing() u8 { misses += 1; return 2; }
+        \\fn input(ok: bool) ?u64 {
+        \\    if (ok) return 0x10000002a;
+        \\    return null;
+        \\}
+        \\fn bound(ok: bool) u8 {
+        \\    const n = input(ok) orelse return missing();
+        \\    return @intCast(n >> 32);
+        \\}
+        \\fn cast(ok: bool) u64 { return @intCast(input(ok) orelse return missing()); }
+        \\export fn start() u8 {
+        \\    if (bound(true) != 1 or cast(true) != 0x10000002a) return 90;
+        \\    if (misses != 0) return 91;
+        \\    if (bound(false) != 2 or cast(false) != 2) return 92;
+        \\    return misses;
+        \\}
+    , "start", 2);
+}
+
+test "optional call guards check the cast of a present signed byte" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body = "export fn start() u8 { return @intCast(input() orelse return 2); }";
+    try tests.checkSource(&s, "fn input() ?i8 { return null; }" ++ body, "start", 2);
+    try tests.checkSource(&s, "fn input() ?i8 { return -1; }" ++ body, "start", error.OutOfRange);
 }
 
 test "mutable optional booleans and bytes preserve false and zero through a conditional" {
@@ -202,6 +312,35 @@ test "optional booleans keep false distinct from null through returns, captures 
         checked += 1;
     }
     try testing.expectEqual(2, checked);
+}
+
+test "a guarded return can itself trap before the enclosing join" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn pick(outer: bool, inner: bool, x: ?u8) u8 {
+        \\    if (outer) {
+        \\        if (inner) return x.?;
+        \\    }
+        \\    return 17;
+        \\}
+        \\export fn start() u8 { return pick(true, true, 42); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try s.next(a); // start
+    const pick = (try s.next(a)).?.input;
+    const run = try pick.prepareReplay();
+    const scratch = try a.alloc(u64, pick.values.len);
+    for (0..2) |outer| for (0..2) |inner| {
+        const taken = outer == 1 and inner == 1;
+        const absent = run.execute(&.{ outer, inner, 1 }, &.{}, scratch, 16);
+        if (taken) try testing.expectError(error.ReachedUnreachable, absent) else try testing.expectEqual(17, try absent);
+        for (0..256) |x| {
+            try testing.expectEqual(if (taken) x else 17, try run.execute(&.{ outer, inner, x << 8 }, &.{}, scratch, 16));
+        }
+    };
 }
 
 test "short circuit guards a checked boolean unwrap" {

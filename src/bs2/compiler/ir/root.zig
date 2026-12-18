@@ -582,10 +582,18 @@ pub const Function = struct {
                 arm = loop.entry;
                 continue;
             }
-            if (arm < 2 or (prev != .trap and prev != .ret)) return error.InvalidRef;
-            const guard = f.blocks[arm - 2].exit;
-            if (guard != .branch or guard.branch.yes != arm - 1 or guard.branch.no != arm) return error.InvalidRef;
-            arm -= 2;
+            // A guarded return can itself branch (e.g. return x.?). All
+            // branches are forward, so a closed tree of returns and traps
+            // leaves only the guard's false edge reaching the continuation.
+            const split_at = try f.parent(arm);
+            const guard = f.blocks[split_at].exit;
+            if (guard != .branch or guard.branch.yes != split_at + 1 or guard.branch.no != arm) return error.InvalidRef;
+            for (f.blocks[split_at + 1 .. arm]) |block| switch (block.exit) {
+                .trap, .ret => {},
+                .branch => |b| if (b.yes >= arm or b.no >= arm) return error.InvalidRef,
+                else => return error.InvalidRef,
+            };
+            arm = split_at;
         }
         if (arm != first) return error.InvalidRef;
     }
@@ -1987,6 +1995,25 @@ test "loop guard cannot bypass an unjoined fork even when its true arm repeats" 
         .{ .end = 1, .exit = .{ .enter = .carry(1, 0, 1) } },
         branches(2, 1, .eq, 0, 2, 5),
         branches(2, 1, .eq, 0, 3, 4),
+        .{ .end = 2, .exit = .{ .repeat = .carry(1, 0, 1) } },
+        returns(2, 1),
+        returns(2, 1),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{0}, .blocks = &blocks, .result = .byte };
+    try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "a nested branch in a terminating guard arm cannot escape past the continuation" {
+    const values = [_]Value{
+        .{ .width = .byte, .kind = .{ .constant = 1 } },
+        .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 0, .guard = 4, .back = 5 } } },
+    };
+    const blocks = [_]Block{
+        .{ .end = 1, .exit = .{ .enter = .carry(1, 0, 1) } },
+        branches(2, 1, .eq, 0, 2, 4),
+        branches(2, 1, .eq, 0, 3, 7),
+        returns(2, 1),
+        branches(2, 1, .eq, 0, 5, 6),
         .{ .end = 2, .exit = .{ .repeat = .carry(1, 0, 1) } },
         returns(2, 1),
         returns(2, 1),

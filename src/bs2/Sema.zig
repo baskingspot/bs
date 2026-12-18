@@ -170,13 +170,24 @@ const Local = union(enum) {
     options: []const Program.Option,
     optional_bytes: ?[]const u8,
     optional_literal: ?i128,
-    process: struct { field: enum { minimal, args, vector }, ptr: ir.Ref, len: ir.Ref },
+    optional_string: ir.Ref,
+    process: struct {
+        field: enum { minimal, args, vector, environ, block, slice },
+        ptr: ir.Ref,
+        len: ir.Ref,
+        env_ptr: ir.Ref,
+        env_len: ir.Ref,
+    },
     sequence: Sequence,
     tuple: []const Local,
 
     // A full-width payload occupies the entire return register. The callee
     // writes its status through a final, caller-owned byte pointer instead.
     const Optional = struct { ty: Program.Payload, ref: ir.Ref, status: ?ir.Ref = null };
+
+    fn terminatedString(ptr: ir.Ref) Local {
+        return .{ .slice_ptr = .{ .ptr = ptr, .elem = .{ .scalar = .{ .integer = byte } }, .writable = false, .terminated = true } };
+    }
 
     fn borrowed(ty: Program.Parameter, ptr: ir.Ref) Local {
         if (ty.passing.isMany()) return .{ .slice_ptr = .{ .elem = ty.elem, .ptr = ptr, .writable = ty.passing == .mutable_many, .terminated = ty.passing == .many_z } };
@@ -1149,6 +1160,8 @@ pub fn analyzeMain(s: *Sema, main: Program.Main) !ir.Function {
         .field = .minimal,
         .ptr = try s.parameter(.qword),
         .len = try s.parameter(.qword),
+        .env_ptr = try s.parameter(.qword),
+        .env_len = try s.parameter(.qword),
     } });
     return s.functionBody(main.body, main.result);
 }
@@ -1665,27 +1678,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             }
         };
-        const init_tag = p.tree.nodeTag(init_node);
         if (isCapture(p.tree, init_node)) {
             if (try s.capturedCatch(init_node, ref, result, depth, false)) return true;
             continue;
         }
-        if ((init_tag == .@"orelse" or init_tag == .@"catch") and p.tree.nodeTag(p.tree.nodeData(init_node).node_and_node[1]) == .@"return") {
+        if (isReturnGuard(p.tree, init_node)) {
             const block = ref.toIndex() orelse return unsupported;
             if (p.tag(block) != .block) return unsupported;
-            const cond = try p.conditional(block);
-            const last = cond.no[cond.no.len - 1];
-            // Only the payload reaches the binding. The other arm returns the caller's result.
-            const split = try s.valueBranch(block, cond.condition, cond.yes, depth);
-            const edge = split.edge;
-            if (edge == .runtime or !edge.known) {
-                if (edge == .runtime) s.invertBranch(edge.runtime);
-                try s.lowerReturn(last, result);
-                if (edge == .known) return true;
-                try s.afterGuard(edge.runtime);
-            }
-            try split.bindSuccess(s);
-            try s.bindConst(ref, try s.infer(try p.result(cond.yes), depth + 1, null));
+            if (try s.guardPayload(block, result, depth)) return true;
             continue;
         }
         if (namespace.binding(&p.zir, inst)) |ns| {
@@ -2889,19 +2889,22 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             break :blk false;
         },
         .block_comptime => return s.comptimeValue(i),
-        .optional_payload_safe, .optional_payload_unsafe => |tag| {
+        .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => |tag| {
             const d = p.data(i);
-            const value = try s.infer(d.un_node.operand, depth + 1, null);
+            const value = if (tag == .optional_payload_safe_ptr) blk: {
+                const slot = try s.localAt(d.un_node.operand, depth + 1) orelse return error.UnsupportedExpression;
+                if (slot != .optional_string) return error.TypeMismatch;
+                break :blk slot;
+            } else try s.infer(d.un_node.operand, depth + 1, null);
             if (value == .optional_literal) return s.unwrapLiteral(value.optional_literal, d.un_node.src_node.toAbsolute(s.baseline));
             if (value == .optional_bytes) {
                 if (value.optional_bytes) |bytes| return s.comptimeBytes(bytes);
                 s.report(s.file, p.tree.nodeToSpan(d.un_node.src_node.toAbsolute(s.baseline)), .{ .lowering = "unable to unwrap null" });
                 return error.ComptimeError;
             }
-            if (value != .optional) return error.TypeMismatch;
-            const opt = value.optional;
-            if (tag == .optional_payload_safe) {
-                const edge = try s.optionalCompare(.eq, opt);
+            if (value != .optional and value != .optional_string) return error.TypeMismatch;
+            if (tag != .optional_payload_unsafe) {
+                const edge = try s.optionalCompare(.eq, value);
                 if (edge == .known and edge.known) {
                     s.report(s.file, p.tree.nodeToSpan(d.un_node.src_node.toAbsolute(s.baseline)), .{ .lowering = "unable to unwrap null" });
                     return error.ComptimeError;
@@ -2911,6 +2914,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     try s.beginElse(edge.runtime);
                 }
             }
+            if (value == .optional_string) return .terminatedString(value.optional_string);
+            const opt = value.optional;
             const ty = opt.ty.scalar();
             return .typed(ty, if (opt.status != null) opt.ref else try s.unpackPayload(opt.ref, ty.storage()));
         },
@@ -3147,7 +3152,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (local != .sequence or !local.sequence.array_ptr) return null;
             break :blk local;
         },
-        .optional_payload_safe, .optional_payload_unsafe => try s.infer(base, depth + 1, null),
+        .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
         .field_ptr => blk: {
             if (depth >= 64) return error.ExpressionTooDeep;
             const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
@@ -3944,12 +3949,17 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (index < 0 or index >= base.tuple.len) return error.IndexOutOfBounds;
         return base.tuple[@intCast(index)];
     }
-    if (base == .process and base.process.field == .vector and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+    if (base == .process and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+        const env = switch (base.process.field) {
+            .vector => false,
+            .slice => true,
+            else => return error.TypeMismatch,
+        };
         const index = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
-        try s.checkBound(index, .lt, base.process.len);
+        try s.checkBound(index, if (env) .lte else .lt, base.process.len);
         const slot = try s.indexPtr(base.process.ptr, index, 8);
         const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot, .offset = 0 } } });
-        return .{ .slice_ptr = .{ .ptr = ptr, .elem = .{ .scalar = .{ .integer = byte } }, .writable = false, .terminated = true } };
+        return if (env) .{ .optional_string = ptr } else .terminatedString(ptr);
     }
     if (base == .slice_ptr and base.slice_ptr.elem == .scalar and op == .elem_ptr_load) {
         const index = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
@@ -4402,6 +4412,49 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
     return false;
 }
 
+fn isReturnGuard(tree: Ast, node: Ast.Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .@"orelse", .@"catch" => tree.nodeTag(tree.nodeData(node).node_and_node[1]) == .@"return",
+        else => false,
+    };
+}
+
+fn returnGuard(s: *const Sema, ref: Inst.Ref) ?Inst.Index {
+    const p = &s.file.program;
+    const block = ref.toIndex() orelse return null;
+    if (p.tag(block) != .block or s.locals.contains(ref)) return null;
+    const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+    return if (isReturnGuard(p.tree, node)) block else null;
+}
+
+// Only the payload reaches the binding or cast. The fallback returns the
+// function's result with its own cleanup list, independent of the outer exit.
+fn guardPayload(s: *Sema, block: Inst.Index, result: Program.Result, depth: u32) !bool {
+    const p = &s.file.program;
+    const cond = try p.conditional(block);
+    const split = try s.valueBranch(block, cond.condition, cond.yes, depth);
+    const edge = split.edge;
+    if (edge == .runtime or !edge.known) {
+        if (edge == .runtime) s.invertBranch(edge.runtime);
+        const location = s.location;
+        const outer = s.exit_defers;
+        const errors = s.error_defers;
+        defer {
+            s.location = location;
+            s.exit_defers = outer;
+            s.error_defers = errors;
+        }
+        s.exit_defers = cleanupList(p, cond.no);
+        s.error_defers = null;
+        try s.lowerReturn(cond.no[cond.no.len - 1], result);
+        if (edge == .known) return true;
+        try s.afterGuard(edge.runtime);
+    }
+    try split.bindSuccess(s);
+    try s.bindConst(block.toRef(), try s.infer(try p.result(cond.yes), depth + 1, null));
+    return false;
+}
+
 fn valueBranch(s: *Sema, block: Inst.Index, condition: Inst.Ref, yes: []const Inst.Index, depth: u32) !ValueBranch {
     const p = &s.file.program;
     const unwrap = try error_flow.catchCall(p.tree, p.zir, s.baseline, condition, yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
@@ -4807,7 +4860,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             },
             .dbg_var_val => {
                 count += 1;
-                try s.bindLocal(p.data(inst).str_op.operand);
+                const ref = p.data(inst).str_op.operand;
+                if (s.returnGuard(ref)) |guard| {
+                    if (try s.guardPayload(guard, result, 0)) return error.UnsupportedBody;
+                } else try s.bindLocal(ref);
             },
             .ensure_result_non_error => {
                 const rhs = discardRhs(p.tree, statements[count]) orelse return error.UnsupportedBody;
@@ -4983,6 +5039,7 @@ fn loopWrites(s: *Sema, updates: Program.LoopUpdates, snapshot: Inst.Ref, writes
     var has_break = updates.ends_break;
     for (updates.parts) |part| for (part) |inst| {
         if (p.tag(inst) == .dbg_var_ptr) writes.locals += 1;
+        if (p.tag(inst) == .dbg_var_val and s.returnGuard(p.data(inst).str_op.operand) != null) writes.has_return = true;
         if (p.tag(inst) == .@"try" or p.tag(inst) == .try_ptr) writes.has_return = true;
         if (p.loopOrTry(inst)) |inner| {
             if (p.tag(inner) == .@"try" or p.tag(inner) == .try_ptr) continue;
@@ -5546,6 +5603,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (ref.toIndex()) |i| {
         if (!s.locals.contains(ref)) {
             if (p.tag(i) == .error_value) return s.returnError(i, result);
+            if (p.tag(i) == .int_cast) {
+                const operand = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data.rhs;
+                if (s.returnGuard(operand)) |block| if (try s.guardPayload(block, result, depth)) return;
+            }
             if (p.tag(i) == .switch_block and (result == .error_scalar or (result == .scalar and hasTrapProng(p.tree, node)))) {
                 if (try s.typeSwitch(i)) |sel| {
                     defer s.endSelection(i, sel);
@@ -5863,11 +5924,9 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             if (ref == .null_value) return .{ .known = false };
             const value = try s.infer(ref, depth + 1, null);
             if (value == .optional_bytes) return .{ .known = value.optional_bytes != null };
-            if (value != .optional and value != .optional_literal) return error.TypeMismatch;
             // The payload instruction shares this operand. Never repeat a call.
             try s.locals.put(s.arena, ref, value);
-            if (value == .optional_literal) return .{ .known = value.optional_literal != null };
-            return s.optionalCompare(.neq, value.optional);
+            return s.optionalCompare(.neq, value);
         },
         .extended => {
             if (p.data(cmp).extended.opcode != .in_comptime) return error.UnsupportedCondition;
@@ -5969,9 +6028,7 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
     if ((op == .eq or op == .neq) and (bin.lhs == .null_value or bin.rhs == .null_value)) {
         const value = try s.infer(if (bin.lhs == .null_value) bin.rhs else bin.lhs, depth + 1, null);
         if (value == .optional_bytes) return .{ .scalar = .{ .known = (value.optional_bytes == null) == (op == .eq) } };
-        if (value == .optional_literal) return .{ .scalar = .{ .known = (value.optional_literal == null) == (op == .eq) } };
-        if (value != .optional) return error.TypeMismatch;
-        return .{ .scalar = try s.optionalCompare(op, value.optional) };
+        return .{ .scalar = try s.optionalCompare(op, value) };
     }
     if (op == .eq or op == .neq) {
         if (try s.tryImport(bin.lhs, bin.rhs)) |equal| return .{ .scalar = .{ .known = equal == (op == .eq) } };
@@ -6073,7 +6130,11 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     return s.compare(op, try s.coerce(lhs, ty), try s.coerce(rhs, ty), ty);
 }
 
-fn optionalCompare(s: *Sema, op: std.math.CompareOperator, value: Local.Optional) !Edge {
+fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
+    if (local == .optional_literal) return .{ .known = (local.optional_literal == null) == (op == .eq) };
+    if (local == .optional_string) return s.compare(op, local.optional_string, try s.coerce(.{ .literal = 0 }, usize_type), usize_type);
+    if (local != .optional) return error.TypeMismatch;
+    const value = local.optional;
     if (value.status) |status| return s.compare(op, status, try s.coerce(.{ .literal = 1 }, byte), byte);
     const wide = ir.Width.qword.integer();
     return s.compare(op, value.ref, try s.coerce(.{ .literal = 1 }, wide), wide);
@@ -7403,9 +7464,17 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
 fn processField(obj: Local, name: []const u8) !Local {
     var value = obj.process;
     value.field = switch (value.field) {
-        .minimal => if (std.mem.eql(u8, name, "args")) .args else return error.UnsupportedExpression,
+        .minimal => blk: {
+            if (std.mem.eql(u8, name, "args")) break :blk .args;
+            if (!std.mem.eql(u8, name, "environ")) return error.UnsupportedExpression;
+            value.ptr = value.env_ptr;
+            value.len = value.env_len;
+            break :blk .environ;
+        },
         .args => if (std.mem.eql(u8, name, "vector")) .vector else return error.UnsupportedExpression,
-        .vector => if (std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, value.len) else return error.UnsupportedExpression,
+        .environ => if (std.mem.eql(u8, name, "block")) .block else return error.UnsupportedExpression,
+        .block => if (std.mem.eql(u8, name, "slice")) .slice else return error.UnsupportedExpression,
+        .vector, .slice => if (std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, value.len) else return error.UnsupportedExpression,
     };
     return .{ .process = value };
 }

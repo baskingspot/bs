@@ -265,6 +265,8 @@ pub fn build(b: *std.Build) void {
             \\pub fn main(init: std.process.Init.Minimal) u8 {
             \\    const argv = init.args.vector;
             \\    if (argv.len != 3) return 3;
+            \\    const env = init.environ.block.slice;
+            \\    if (env[env.len] != null) return 7;
             \\    const needle = argv[1][0];
             \\    const opened = linux.openat(linux.AT.FDCWD, argv[2], .{ .CLOEXEC = true }, 0);
             \\    if (opened > 0x7fffffff) return 4;
