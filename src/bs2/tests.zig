@@ -2911,6 +2911,65 @@ test "loop assignments see earlier writes and transfer the final values together
     if (native) try execute(image, .{ .exited = 42 });
 }
 
+test "loop backedges keep the old call destination alive across nested joins" {
+    if (!native) return error.SkipZigTest;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\extern fn step(x: u32) u32;
+        \\export fn trace(limit: u32, split: u32) u32 {
+        \\    var a: u32 = 3;
+        \\    var b: u32 = 7;
+        \\    var lag: u32 = 11;
+        \\    var i: u32 = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        const x = if (i < split) (if (i == 0) lag else a) else b;
+        \\        b = lag;
+        \\        lag = a;
+        \\        a = step(x);
+        \\    }
+        \\    return a * 65536 + b * 256 + lag;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const replay = try job.input.prepareReplay();
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const code = (try job.run()).code;
+    try testing.expectEqual(1, code.rel32.len);
+    // Return x + 1 and clobber both incoming bounds before the next guard.
+    const step = "\x8d\x47\x01\x31\xff\x31\xf6\xc3";
+    const page = try std.posix.mmap(null, code.bytes.len + step.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page[0..code.bytes.len], code.bytes);
+    @memcpy(page[code.bytes.len..], step);
+    const at = code.rel32[0];
+    std.mem.writeInt(i32, page[at..][0..4], @intCast(code.bytes.len - at - 4), .little);
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn (u32, u32) callconv(.c) u32 = @ptrCast(page.ptr);
+
+    // Check every prefix, packing the three bytes so no stale field can hide.
+    for (0..9) |split| {
+        var state = [3]u32{ 3, 7, 11 };
+        var args: [8][1]u64 = undefined;
+        var calls: [8]ir.Call = undefined;
+        for (0..9) |n| {
+            errdefer print("split={d}, limit={d}\n", .{ split, n });
+            const expected = state[0] << 16 | state[1] << 8 | state[2];
+            try testing.expectEqual(expected, try replay.execute(&.{ n, split }, calls[0..n], scratch, 64));
+            try testing.expectEqual(expected, run(@intCast(n), @intCast(split)));
+            if (n == calls.len) break;
+            const old = state;
+            const x = if (n >= split) old[1] else if (n == 0) old[2] else old[0];
+            args[n] = .{x};
+            calls[n] = .{ .arguments = &args[n], .result = x + 1 };
+            state = .{ x + 1, old[2], old[0] };
+        }
+    }
+}
+
 test "joined locals keep the selected value across calls and skip untaken traps" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
