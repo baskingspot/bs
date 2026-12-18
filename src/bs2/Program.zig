@@ -1032,6 +1032,7 @@ pub const Record = struct {
     layout: Layout,
     baseline: Ast.Node.Index,
     kind: Layout.Order,
+    reified: ?*const StructFields.Reified = null,
 
     pub fn fieldPointer(r: *const Record, base: ?std.mem.Alignment, field: Field) ?std.mem.Alignment {
         const natural = if (field.ty == .array) field.ty.array.elem.layout().alignment else field.ty.addressElement().?.layout().alignment;
@@ -1262,6 +1263,7 @@ pub const Record = struct {
     // Compare captures within a snapshot, never declaration indices across edits.
     pub fn sameType(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
+        if (a.reified) |r| return r.sameType(b.reified orelse return false);
         if (a.kind == .tuple) return a.same(b);
         const left_factory = a.factory orelse return false;
         const right_factory = b.factory orelse return false;
@@ -2918,6 +2920,30 @@ pub const StructFields = union(enum) {
     anonymous: Anonymous,
     record: struct { file: *const Files.File, ty: *const Record },
     declared: Declaration,
+    reified: *const Reified,
+
+    pub const Reified = struct {
+        site: Declaration,
+        fields: []const Field,
+        // Packed structs expose their integer carrier, never byte-addressed fields.
+        storage: union(enum) { record: *const Record, backing: Int },
+
+        pub const Field = struct {
+            name: []const u8,
+            ty: union(enum) { scalar: TypeValue, record: *const Record },
+            alignment: ?std.mem.Alignment = null,
+            default: ?Int.Literal = null,
+        };
+
+        pub fn sameType(a: *const Reified, b: *const Reified) bool {
+            if (a == b) return true;
+            if (!std.meta.eql(a.site, b.site) or a.fields.len != b.fields.len) return false;
+            for (a.fields, b.fields) |x, y| {
+                if (!std.mem.eql(u8, x.name, y.name) or !std.meta.eql(x.ty, y.ty) or x.alignment != y.alignment or x.default != y.default) return false;
+            }
+            return true;
+        }
+    };
 
     pub const Declaration = struct {
         file: *const Files.File,
@@ -2945,6 +2971,7 @@ pub const StructFields = union(enum) {
             .tuple => |t| t.count,
             .record, .declared => fields.declaration().?.schema().field_names.len,
             .anonymous => |a| a.labels.len,
+            .reified => |r| r.fields.len,
         };
     }
 };

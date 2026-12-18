@@ -11,6 +11,50 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "@Struct keeps declaration order separate from storage order and type identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const A = @Struct(.auto, null, &.{ "x", "y" }, &.{ u8, u32 }, &@splat(.{}));
+        \\    const B = @Struct(.auto, null, &.{ "x", "y" }, &.{ u8, u32 }, &@splat(.{}));
+        \\    if (A == B) return 1;
+        \\    if (@offsetOf(A, "x") != 4 or @offsetOf(A, "y") != 0) return 2;
+        \\    var a = A{ .x = 2, .y = 5 };
+        \\    a.y += 1;
+        \\    if (@TypeOf(a) != A or a.y != 6) return 3;
+        \\    const C = @Struct(.@"extern", null, &.{ "x", "y" }, &.{ u8, u32 },
+        \\        &.{ .{}, .{ .@"align" = @alignOf(u64), .default_value_ptr = &@as(u32, 37) } });
+        \\    const info = @typeInfo(C).@"struct";
+        \\    if (@offsetOf(C, "y") != 8 or @sizeOf(C) != 16 or @alignOf(C) != 8) return 4;
+        \\    if (info.field_attrs[1].@"align".? != 8 or info.field_attrs[0].@"align" != null) return 5;
+        \\    if (info.field_types[0] != u8 or info.field_names[1][0] != 'y') return 6;
+        \\    const c = C{ .x = 5 };
+        \\    if (c.y != 37) return 7;
+        \\    const E = @Struct(.auto, null, &.{}, &.{}, &.{});
+        \\    if (@sizeOf(E) != 0 or @typeInfo(E).@"struct".is_tuple) return 8;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "@Struct reflects packed defaults and the exact slice of a field name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const T = @Struct(.@"packed", null, &.{ "Ax!"[1..2], "y" }, &.{ u8, u32 },
+        \\        &.{ .{ .default_value_ptr = &@as(u8, 3) }, .{ .default_value_ptr = &@as(u32, 5) } });
+        \\    const info = @typeInfo(T).@"struct";
+        \\    if (info.layout != .@"packed" or @bitSizeOf(T) != 40) return 1;
+        \\    if (info.field_attrs[0].defaultValue(info.field_types[0]).? != 3) return 2;
+        \\    if (info.field_attrs[1].defaultValue(info.field_types[1]).? != 5) return 3;
+        \\    if (info.field_names[0].len != 1 or info.field_names[0][0] != 'x') return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "returned types compare by declaration and captures across alias edits" {
     const body =
         \\const A = struct { x: u8 };
