@@ -34,7 +34,7 @@ test "void calls preserve effects across early returns and signature replay" {
     defer s.deinit();
     const caller =
         \\export fn start() u8 { check(true); return 42; }
-        \\fn fail(b: bool) void { if (!b) return; unreachable; }
+        \\fn fail(b: bool) void { @disableInstrumentation(); if (!b) return; unreachable; }
     ;
     const ok = try s.compile(caller ++ "fn check(b: bool) void { if (b) return; fail(true); return; }", "start");
     defer gpa.free(ok);

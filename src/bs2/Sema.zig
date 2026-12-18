@@ -824,8 +824,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         switch (p.tag(inst)) {
             .extended => {
                 const ext = p.data(inst).extended;
-                if (ext.opcode != .disable_instrumentation or s.evaluation.depth == 0) continue;
-                // The interpreter emits no instrumentation.
+                if (ext.opcode != .disable_instrumentation) continue;
+                // Neither the interpreter nor native code inserts instrumentation.
+                // Debug safety checks are independent of this directive.
                 const node: Ast.Node.Offset = @fromBackingInt(@bitCast(ext.operand));
                 if (store != null or count >= statements.len or statements[count] != node.toAbsolute(s.baseline)) return unsupported;
                 count += 1;
