@@ -1824,6 +1824,49 @@ test "comptime integer pointer views alias the original cell in both directions"
     }
 }
 
+test "comptime array pointer views use logical leaves across row boundaries" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const a: [4][2]comptime_int = .{ .{11, 12}, .{21, 22}, .{31, 32}, .{41, 42} };
+        \\    const p: *const [2][3]comptime_int = @ptrCast(a[1..]);
+    ;
+    try tests.checkSource(&s, head ++
+        \\    comptime if (p[0][2] != 31 or p[1][0] != 32) unreachable;
+        \\    const q: *const [1][3]comptime_int = @ptrCast(p[1..2]);
+        \\    comptime if (q.len != 1 or q[0][1] != 41) unreachable;
+        \\    const flat: *const [5]comptime_int = @ptrCast(a[1..3]);
+        \\    comptime if (flat[4] != 41) unreachable;
+        \\    return p[1][2];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "return p[0][3]; }", "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "return p[0..1][1][0]; }", "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "return p[1..3][0][0]; }", "start"));
+    const tail = head ++ "const r: *const [4]comptime_int = @ptrCast(&p[1]); ";
+    try tests.checkSource(&s, tail ++ "return r[2]; }", "start", 42);
+    try testing.expectError(error.OutOfBounds, s.begin(tail ++ "return r[3]; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const r: *[6]comptime_int = @ptrCast(p); return r[0]; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const r: *const u8 = @ptrCast(p); return r.*; }", "start"));
+}
+
+test "comptime integer pointers preserve wide literals through scalar and array views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const n: comptime_int = -(1 << 160);
+        \\    const p: *const [1][1]comptime_int = @ptrCast(&n);
+        \\    const q: *const comptime_int = @ptrCast(p);
+        \\    comptime if (q.* != n) unreachable;
+        \\    const a: [1]comptime_int = .{42};
+        \\    const r: *const comptime_int = @ptrCast(&a);
+        \\    return r.*;
+        \\}
+    , "start", 42);
+}
+
 test "integer pointer casts respect both the array type and the allocation" {
     var s = Session.init(gpa);
     defer s.deinit();

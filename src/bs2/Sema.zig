@@ -907,6 +907,7 @@ const Local = union(enum) {
     pair_array_type: Program.Vector,
     vector_storage: Sequence,
     vector_ptr: struct { slots: Sequence, is_volatile: bool },
+    literal_view: LiteralView,
     comptime_array: InlineArray,
     comptime_element: struct { array: InlineArray, index: usize },
     selected_lanes: struct { lane: Int, mask: ir.Ref, selection: vector_scan.Selection },
@@ -2521,7 +2522,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     };
     const outer = s.outer orelse return null;
     const local = try outer.findLocal(ref) orelse return null;
-    if (local == .array_snapshot or local == .extern_snapshot or local == .empty_vector) return local;
+    if (local == .array_snapshot or local == .extern_snapshot or local == .empty_vector or local == .literal_view) return local;
     if (local == .factory and local.factory.factory_file.?.program.data(local.factory.owner).extended.opcode == .opaque_decl) return local;
     // A null C pointer has no storage to rebase. Other integer addresses
     // must never alias an interpreter allocation.
@@ -4942,7 +4943,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 const initial_value = s.typedAggregate(ty, rhs, &components) catch |err| return s.localTypeFailure(local, err);
                 if (initial_value) |initial| {
                     var value = initial;
-                    if (mutable and value == .type_list) return error.RuntimeArgument;
+                    if (mutable and (value == .type_list or value == .literal_view)) return error.RuntimeArgument;
                     if (mutable and initial.hasLanes()) value = .{ .vector_storage = try s.vectorArray(initial) };
                     const needs_slots = (mutable or aligned != null) and (value == .tuple or value == .anonymous);
                     if (needs_slots or (mutable and (value == .packed_value or (value == .packed_words and value.packed_words.ty == .record) or value == .union_value or value == .union_slot or value == .union_array or value == .optional_record or value == .optional_array))) {
@@ -12308,6 +12309,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (local == .union_slot) return local.union_slot.parent();
         }
         if (local == .sequence and local.sequence.array and isAddress(&s.file.program, ref.toIndex().?)) return arrayAddress(local.sequence);
+        if (local == .literal_view and isAddress(&s.file.program, ref.toIndex().?)) return local.literal_view.address();
         return local;
     }
     errdefer s.expressionFailure(s.file, s.baseline, ref);
@@ -12784,6 +12786,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (base == .union_slot) return base.union_slot.parent();
                 if (p.tag(i) == .decl_ref and base == .record) return base;
                 if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
+                if (base == .literal_view and !base.literal_view.pointer) return base.literal_view.address();
+                if (literalNumber(base)) |n| {
+                    const values = try s.arena.alloc(Number, 1);
+                    values[0] = n;
+                    return .{ .literal_view = .{ .values = values, .dims = &.{}, .pointer = true } };
+                }
                 if (base == .sequence and !base.sequence.array_ptr and p.tag(i) == .ref) return .{ .slice_address = .{ .base = p.data(i).un_tok.operand, .writable = false } };
                 if (base == .type_list and base.type_list.kind == .array) return .{ .type_list = .{ .values = base.type_list.values, .kind = .pointer } };
                 if (base == .tuple) return s.tuplePointer(base.tuple.values);
@@ -12796,6 +12804,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return if (base == .pointer or base == .slice_address or base == .packed_ptr or (base == .sequence and base.sequence.array_ptr)) base else error.TypeMismatch;
         },
         .elem_ptr_node => return switch (try s.checkedElement(s.elementTarget(ref).?, depth, .borrow)) {
+            .literal_view => |view| .{ .literal_view = view },
             .function => |value| .{ .function = value },
             .integer => |ptr| .{ .pointer = ptr },
             .slice => |slot| .{ .descriptor = slot },
@@ -12811,6 +12820,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (s.pointerLocal(operand)) |v| if (v == .scalar_ptr) return s.loadScalar(v.scalar_ptr.ptr, v.scalar_ptr.ty);
             if (s.pointerAt(operand) != null) break :blk false;
             const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
+            if (base == .literal_view and base.literal_view.pointer) return base.literal_view.load();
             if (base == .pointer_word) return base.pointer_word.load();
             if (base == .address_slot) return s.loadCursor(ref, &base.address_slot);
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
@@ -13096,6 +13106,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .struct_init_anon => return s.anonymousInit(i, depth),
         .array_init_ref => {
             const value = try s.aggregateInit(i, depth, null);
+            if (value == .literal_view) return value.literal_view.address();
             if (value == .type_list) return .{ .type_list = .{ .values = value.type_list.values, .kind = .pointer } };
             if (value != .sequence) return error.UnsupportedExpression;
             return arrayAddress(value.sequence);
@@ -13308,6 +13319,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return s.contextCast(i, ptr.dest, source);
                 }
                 if (try types.singlePointer(ptr.dest, depth)) |one| {
+                    if (source == .literal_view) {
+                        const view = source.literal_view;
+                        if (!view.pointer or one.writable or one.is_volatile or one.alignment != null) return error.TypeMismatch;
+                        const dims = try LiteralView.shape(s, one.child) orelse return error.TypeMismatch;
+                        return .{ .literal_view = .{ .values = view.values, .dims = dims, .pointer = true } };
+                    }
                     if (source == .pointer_word) return source.pointer_word.view(p, one, true);
                     if (one.child == .void_type) return ptr.voidView(s, one, source);
                     if (try ptr.record(types, one, source)) |view| return .{ .cast_record = view };
@@ -16918,6 +16935,7 @@ fn pointerAt(s: *const Sema, ref: Inst.Ref) ?Pointer {
 }
 
 const ElementAddress = union(enum) {
+    literal_view: LiteralView,
     union_slot: UnionSlot,
     vector: Sequence,
     function: Callback,
@@ -16944,6 +16962,10 @@ fn unionElement(s: *Sema, array: @FieldType(Local, "union_array"), ref: Inst.Ref
 fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !ElementAddress {
     const storage = TupleStorage.address(try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch);
     const base = if (storage == .slice_address) try storage.slice_address.load(s) else storage;
+    if (base == .literal_view) {
+        if (use == .store) return error.TypeMismatch;
+        return .{ .literal_view = try base.literal_view.element(s, target.rhs, depth) };
+    }
     if (base == .union_array) {
         if (use != .store or !base.union_array.first.writable) return error.UnsupportedBody;
         return .{ .union_slot = try s.unionElement(base.union_array, target.rhs, depth) };
@@ -18772,6 +18794,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             for (ptrs, operands) |ptr, *operand| operand.* = try stores.take(ptr.toRef());
             if (try s.tupleType(ty)) |fields| return try s.typedTuple(fields, .{ .positional = operands }, null, 0);
             if (try s.literalVector(ty)) |v| return try s.vectorLiteral(v, operands, 0);
+            if (try LiteralView.shape(s, type_ref)) |dims| return try LiteralView.init(s, dims, operands, stores, 0);
             const array = try query.arrayValue(ty, operands);
             const dest = aggregate.Stores.destination(&p.zir, i);
             if (array.elem == .row) return try s.initRows(array, stores, p.tag(dest.toIndex().?) == .alloc);
@@ -18979,6 +19002,9 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
     const p = &s.file.program;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const literal = try p.arrayInit(i);
+    if (declared == null or declared.? == literal.ty) {
+        if (try LiteralView.shape(s, literal.ty)) |dims| return LiteralView.init(s, dims, literal.operands, null, depth);
+    }
     if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .positional = literal.operands }, declared, depth);
     if (try s.literalVector(literal.ty)) |v| {
         const value = try s.vectorLiteral(v, literal.operands, depth);
@@ -21707,6 +21733,19 @@ fn bindDestructure(s: *Sema, field: Destructure.FieldStore, depth: u32, scope: D
     try s.variables.put(s.arena, ref, variable);
 }
 
+fn comptimeSliceBounds(s: *Sema, op: subscript.Operands, first: Inst.Ref, depth: u32, len: usize) !struct { usize, usize } {
+    const limit = try std.math.add(usize, len, 1);
+    const start = try s.tupleIndex(first, depth, limit);
+    const end = switch (op) {
+        .slice_start => len,
+        .slice_end => |slice| try s.tupleIndex(slice.end, depth, limit),
+        .slice_length => |slice| if (slice.sentinel == .none) start + try s.tupleIndex(slice.len, depth, limit - start) else return error.UnsupportedExpression,
+        else => return error.UnsupportedExpression,
+    };
+    if (end < start) return error.IndexOutOfBounds;
+    return .{ start, end };
+}
+
 fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const op = subscript.read(&s.file.program.zir, i) orelse return error.UnsupportedExpression;
@@ -21769,17 +21808,11 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         };
         return .typed(.{ .integer = byte }, try s.coerce(.{ .literal = value }, byte));
     }
+    if (base == .literal_view) return base.literal_view.subscriptValue(s, op, start_ref, depth);
     if (base == .type_list) {
         const values = base.type_list.values;
         if (op == .elem_ptr_load) return values[try s.tupleIndex(start_ref, depth, values.len)];
-        const start = try s.tupleIndex(start_ref, depth, values.len + 1);
-        const end = switch (op) {
-            .slice_start => values.len,
-            .slice_end => |slice| try s.tupleIndex(slice.end, depth, values.len + 1),
-            .slice_length => |slice| if (slice.sentinel == .none) start + try s.tupleIndex(slice.len, depth, values.len - start + 1) else return error.UnsupportedExpression,
-            else => return error.UnsupportedExpression,
-        };
-        if (end < start) return error.IndexOutOfBounds;
+        const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, values.len);
         return .{ .type_list = .{ .values = values[start..end], .kind = .pointer } };
     }
     if (base == .mutable_overflow and op == .elem_ptr_load) {
@@ -22223,6 +22256,115 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         .signed = ptr.ty.signedness() == .signed,
     } } }));
 }
+
+// Immutable numbers live in the enclosing analysis arena, never in IR memory.
+// Strides count leaves, not ABI bytes. A pointer keeps the allocation tail
+// across casts; its dimensions bound indexing and a load copies only that shape.
+const LiteralView = struct {
+    const Dim = struct { len: usize, stride: usize };
+    values: []const Number,
+    dims: []const Dim,
+    pointer: bool,
+
+    fn count(dims: []const Dim) usize {
+        return if (dims.len == 0) 1 else dims[0].len * dims[0].stride;
+    }
+
+    fn shape(s: *Sema, ty: Inst.Ref) !?[]const Dim {
+        const p = &s.file.program;
+        var lengths: [64]Inst.Ref = undefined;
+        var n: usize = 0;
+        var child = ty;
+        while (child != .comptime_int_type) {
+            const i = child.toIndex() orelse return null;
+            if (p.tag(i) != .array_type) return null;
+            if (n == lengths.len) return error.ExpressionTooDeep;
+            const a = try p.arrayType(child);
+            lengths[n] = a.len;
+            n += 1;
+            child = a.elem_type;
+        }
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        const dims = try s.arena.alloc(Dim, n);
+        var stride: usize = 1;
+        while (n != 0) {
+            n -= 1;
+            const len = try query.length(lengths[n], 0);
+            dims[n] = .{ .len = len, .stride = stride };
+            stride = try std.math.mul(usize, stride, len);
+        }
+        return dims;
+    }
+
+    fn init(s: *Sema, dims: []const Dim, operands: []const Inst.Ref, stores: ?*aggregate.Stores, depth: u32) !Local {
+        if (dims.len == 0 or count(dims) > Comptime.max_values) return error.UnsupportedExpression;
+        const values = try s.arena.alloc(Number, count(dims));
+        try fill(s, dims, values, operands, stores, depth);
+        return .{ .literal_view = .{ .values = values, .dims = dims, .pointer = false } };
+    }
+
+    fn fill(s: *Sema, dims: []const Dim, values: []Number, operands: []const Inst.Ref, stores: ?*aggregate.Stores, depth: u32) anyerror!void {
+        const p = &s.file.program;
+        const dim = dims[0];
+        if (operands.len != dim.len) return error.ArrayLengthMismatch;
+        for (operands, 0..) |operand, index| {
+            if (dims.len == 1) {
+                values[index] = try s.comptimeInteger(try s.infer(operand, depth + 1, null));
+                continue;
+            }
+            const i = operand.toIndex() orelse return error.TypeMismatch;
+            const row = values[index * dim.stride ..][0..dim.stride];
+            if (try s.findLocal(operand)) |local| {
+                if (local != .literal_view or local.literal_view.pointer) return error.TypeMismatch;
+                const src = local.literal_view;
+                if (src.dims.len != dims.len - 1) return error.TypeMismatch;
+                for (src.dims, dims[1..]) |from, to| if (from.len != to.len) return error.TypeMismatch;
+                @memcpy(row, src.values);
+            } else if (p.tag(i) == .validate_ptr_array_init) {
+                const entries = aggregate.Stores.components(&p.zir, i);
+                const children = try s.arena.alloc(Inst.Ref, entries.len);
+                for (entries, children) |entry, *dest| dest.* = try (stores orelse return error.UnsupportedBody).take(entry.toRef());
+                try fill(s, dims[1..], row, children, stores, depth + 1);
+            } else {
+                const literal = try p.arrayInit(i);
+                try fill(s, dims[1..], row, literal.operands, stores, depth + 1);
+            }
+        }
+    }
+
+    fn address(v: LiteralView) Local {
+        return .{ .literal_view = .{ .values = v.values, .dims = v.dims, .pointer = true } };
+    }
+
+    fn load(v: LiteralView) !Local {
+        const len = count(v.dims);
+        if (len > v.values.len) return error.OutOfBounds;
+        if (v.dims.len == 0) return numberLocal(v.values[0]);
+        return .{ .literal_view = .{ .values = v.values[0..len], .dims = v.dims, .pointer = false } };
+    }
+
+    fn element(v: LiteralView, s: *Sema, ref: Inst.Ref, depth: u32) !LiteralView {
+        if (v.dims.len == 0) return error.TypeMismatch;
+        const dim = v.dims[0];
+        const offset = try s.tupleIndex(ref, depth, dim.len) * dim.stride;
+        if (offset > v.values.len) return error.OutOfBounds;
+        return .{ .values = v.values[offset..], .dims = v.dims[1..], .pointer = true };
+    }
+
+    fn subscriptValue(v: LiteralView, s: *Sema, op: subscript.Operands, first: Inst.Ref, depth: u32) !Local {
+        if (op == .elem_ptr_load or op == .elem_ptr_node) {
+            const child = try v.element(s, first, depth);
+            return if (op == .elem_ptr_load) child.load() else child.address();
+        }
+        if (v.dims.len == 0) return error.TypeMismatch;
+        const dim = v.dims[0];
+        const start, const end = try s.comptimeSliceBounds(op, first, depth, dim.len);
+        if (start * dim.stride > v.values.len) return error.OutOfBounds;
+        const dims = try s.arena.dupe(Dim, v.dims);
+        dims[0].len = end - start;
+        return .{ .literal_view = .{ .values = v.values[start * dim.stride ..], .dims = dims, .pointer = true } };
+    }
+};
 
 // Captures alias these slots through successive unrolled iterations. A type
 // built from the finished array snapshots the values, never the pointers.
@@ -36600,6 +36742,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .function_attrs and std.mem.eql(u8, name, "varargs")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.function_attrs.varargs), byte)) };
     if (obj == .param_attrs and std.mem.eql(u8, name, "noalias")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.param_attrs), byte)) };
     if (obj == .type_list and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.type_list.values.len, usize_type)));
+    if (obj == .literal_view and obj.literal_view.dims.len != 0 and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.literal_view.dims[0].len, usize_type)));
     if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };
     if (obj == .enum_type) return s.enumValue(i, obj.enum_type, .{ .enum_literal = name });
     if (obj == .sequence) {
@@ -37718,6 +37861,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             if (tag == .deref) {
                 if (s.referencedInteger(d.un_node.operand)) |value| return value;
                 const base = try s.derefBase(d.un_node.operand, depth + 1) orelse return error.TypeMismatch;
+                if (base == .literal_view and base.literal_view.pointer) return s.integerOperand(ref, try base.literal_view.load());
                 if (base != .pointer) return error.TypeMismatch;
                 return (try s.loadPointer(base.pointer)).integer;
             }
