@@ -949,7 +949,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (result != .scalar or result.scalar != .integer) return unsupported;
                     const ty = result.scalar.integer;
                     const value = try s.switchValue(block, depth, ty, .returns);
-                    try s.endReturn(try s.coerce(value, ty));
+                    if (value != .integer) return error.TypeMismatch;
+                    try s.endReturn(try s.coerce(value.integer, ty));
                     return true;
                 };
                 defer s.endSelection(block, sel);
@@ -1693,7 +1694,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
                 defer s.endSelection(i, sel);
                 return s.infer(try sel.expression(p.zir, i), depth + 1, arg_type);
             }
-            return .{ .integer = try s.switchValue(i, depth, arg_type, .expression) };
+            return s.switchValue(i, depth, arg_type, .expression);
         },
         .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl => true,
         .extended => blk: {
@@ -3048,7 +3049,7 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
-        .call, .field_call, .elem_ptr_load, .block, .loop, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => {
+        .call, .field_call, .elem_ptr_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => {
             const local = try s.infer(condition, depth, null);
             if (local == .boolean) return local.boolean;
             s.rejected = .{ .ref = condition, .value = local };
@@ -3160,11 +3161,6 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             try s.locals.put(s.arena, ref, value);
             return s.optionalCompare(.neq, value.optional.ref);
         },
-        .switch_block => {
-            const sel = try s.typeSwitch(cmp) orelse return error.UnsupportedCondition;
-            defer s.endSelection(cmp, sel);
-            return s.branch(try sel.expression(p.zir, cmp), depth + 1);
-        },
         .extended => {
             if (p.data(cmp).extended.opcode != .in_comptime) return error.UnsupportedCondition;
             // Comptime.evaluate holds depth above zero for the whole graph,
@@ -3180,7 +3176,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             return .{ .known = s.values.items[local.boolean].kind.constant != 0 };
         },
-        .call, .field_call, .elem_ptr_load, .block, .loop, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
+        .call, .field_call, .elem_ptr_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             // AstGen wraps arms of a generic boolean return in @as(ret_type, ...).
@@ -4345,14 +4341,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const value = try s.expression(cast.operand, depth + 1, to);
             return Operand.typed(to, try s.coerce(value, to));
         },
-        .switch_block => {
-            if (try s.typeSwitch(i)) |sel| {
-                defer s.endSelection(i, sel);
-                return s.expression(try sel.expression(p.zir, i), depth + 1, arg_type);
-            }
-            return s.switchValue(i, depth, arg_type, .expression);
-        },
-        .block, .loop => {
+        .block, .loop, .switch_block => {
             const local = try s.infer(ref, depth, arg_type);
             return if (local == .integer) local.integer else error.TypeMismatch;
         },
@@ -4477,7 +4466,7 @@ const EnumLabels = struct {
     }
 };
 
-fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int, mode: enum { expression, returns }) anyerror!Operand {
+fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int, mode: enum { expression, returns }) anyerror!Local {
     const zir = s.file.program.zir;
     const operand = try s.infer(zir.getSwitchBlock(i).main_operand, depth + 1, null);
     if (mode == .returns and operand != .enum_value) return error.UnsupportedBody;
@@ -4514,36 +4503,49 @@ fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int, mode: enum {
     };
     // Disjoint intervals covering the type make the required else unreachable.
     if (covered == @as(i128, 1) << @intCast(ty.bits())) return error.UnsupportedExpression;
-    if (known != null or sw.cases.len == 0) return s.expression(selected, depth + 1, arg_type);
+    if (known != null or sw.cases.len == 0) return s.infer(selected, depth + 1, arg_type);
 
     // As for an if expression, reserve literal definitions in their own arms.
     // Any prong (including else) may supply the first concrete peer type.
-    const Arm = struct { split: ir.Ref, yes: ir.Ref, value: Operand };
+    const Arm = struct { split: ir.Ref, yes: ir.Ref, integer: ?Operand };
     const arms = try s.arena.alloc(Arm, sw.cases.len);
     var peer: Operand = .{ .literal = 0 };
     for (sw.cases, arms) |case, *arm| {
         const split = try s.switchBranch(key.value, case.ranges);
-        const value = try s.expression(case.arm.result, depth + 1, arg_type);
-        if (try commonType(peer, value)) |t| {
-            if (value == .value and value.value.ty == t) peer = value;
-        }
-        const ref = if (value == .literal) try s.add(undefined) else value.value.ref;
-        arm.* = .{ .split = split, .yes = try s.endArm(ref), .value = value };
+        const value = try s.infer(case.arm.result, depth + 1, arg_type);
+        const ref = switch (value) {
+            .boolean => |v| v,
+            .integer => |n| blk: {
+                if (try commonType(peer, n)) |t| {
+                    if (n == .value and n.value.ty == t) peer = n;
+                }
+                break :blk if (n == .literal) try s.add(undefined) else n.value.ref;
+            },
+            else => return error.UnsupportedExpression,
+        };
+        arm.* = .{ .split = split, .yes = try s.endArm(ref), .integer = if (value == .integer) value.integer else null };
         try s.beginElse(split);
     }
-    const other = try s.expression(sw.fallback.result, depth + 1, arg_type);
-    const result = try commonType(peer, other) orelse arg_type orelse return error.UnsupportedExpression;
-    var ref = try s.coerce(other, result);
+    const other = try s.infer(sw.fallback.result, depth + 1, arg_type);
+    const result: Program.Scalar = switch (other) {
+        .boolean => .boolean,
+        .integer => |n| .{ .integer = try commonType(peer, n) orelse arg_type orelse return error.UnsupportedExpression },
+        else => return error.UnsupportedExpression,
+    };
+    var ref = if (other == .boolean) other.boolean else try s.coerce(other.integer, result.integer);
     var it = std.mem.reverseIterator(arms);
     while (it.next()) |arm| {
-        const jump = &s.blocks.items[arm.yes].exit.jump;
-        switch (arm.value) {
-            .literal => |n| s.values.items[jump.value] = try s.constant(n, result),
-            .value => |v| jump.sign_extend = Program.storageWidth(v.ty) != Program.storageWidth(result) and v.ty.signedness() == .signed,
-        }
-        ref = try s.merge(arm.split, arm.yes, try s.endArm(ref), Program.storageWidth(result));
+        if (arm.integer) |value| {
+            if (result != .integer) return error.TypeMismatch;
+            const jump = &s.blocks.items[arm.yes].exit.jump;
+            switch (value) {
+                .literal => |n| s.values.items[jump.value] = try s.constant(n, result.integer),
+                .value => |v| jump.sign_extend = Program.storageWidth(v.ty) != result.storage() and v.ty.signedness() == .signed,
+            }
+        } else if (result != .boolean) return error.TypeMismatch;
+        ref = try s.merge(arm.split, arm.yes, try s.endArm(ref), result.storage());
     }
-    return Operand.typed(result, ref);
+    return .typed(result, ref);
 }
 
 // The reader bounds the total number of tests. Short-circuit a list of

@@ -64,6 +64,8 @@ A `const` can name a comparison or compound condition. Its aliases read the same
 
 Boolean equality and inequality evaluate the two operands once in source order, including calls returning booleans. A four-row truth table returned 105 with both compilers. Replacing equality with inequality in the implementation changed it to zero.
 
+An integer or enum `switch` can yield a boolean. It keeps the type across a join even though `u8` uses the same register. A C caller checked ten actual `std.ascii` functions, including grouped ranges, whitespace and case conversion, against the C locale for all 256 inputs through both compilers' objects.
+
 An `if` used as a local initializer or call argument rejoins the two arms. Each arm jumps with one value, zero-extending it to the common width if needed. The merge names the split and the two actual predecessors, so nested expressions can finish in their own join blocks. Only definitions visible at the split and the merged value are available to the continuation. The validator checks this without allocating.
 
 A `while` carries up to 16 values. Each assignment sees earlier writes. The body can end with an unlabelled `break` or `continue`, or guard either with a simple `if`. A `continue` runs the continue expression with the current locals. A `break` reserves one of the 16 slots for a flag that skips the condition on re-entry, so neither the continue expression nor another condition runs. A return guard exits directly.

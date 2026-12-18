@@ -6,6 +6,35 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "boolean switch results preserve range endpoints and select only one value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\extern fn check(x: u8) u8;
+        \\export fn classify(x: u8) bool {
+        \\    const upper = switch (x) { 'A'...'Z' => true, else => false };
+        \\    return switch (x) {
+        \\        0, 255 => check(x) != 0,
+        \\        '0'...'9' => x != '5',
+        \\        else => upper,
+        \\    };
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const replay = try f.prepareReplay();
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    for (0..256) |n| {
+        const x: u8 = @intCast(n);
+        const expected = std.ascii.isUpper(x) or (std.ascii.isDigit(x) and x != '5') or x == 255;
+        const calls = [_]ir.Call{.{ .arguments = &.{x}, .result = @intFromBool(x == 255) }};
+        const count: usize = @intFromBool(x == 0 or x == 255);
+        try testing.expectEqual(@intFromBool(expected), try replay.execute(&.{x}, calls[0..count], scratch, 32));
+    }
+}
+
 test "sparse enum arms read tuple elements inside a type info capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
