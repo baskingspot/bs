@@ -710,6 +710,51 @@ test "target-selected namespace aliases replay equal-width integer types" {
     try testing.expectEqual(s.committed.?.units.count(), s.committed.?.reused);
 }
 
+test "a local conditional namespace rebinds fields and calls across edits" {
+    const root =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    const chosen = if (api.first) api.left else api.right;
+        \\    return chosen.add(chosen.base);
+        \\}
+    ;
+    const imports =
+        \\pub const left = @import("left.zig");
+        \\pub const right = @import("right.zig");
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = undefined },
+        .{ .path = "left.zig", .bytes = "pub const base = 40; pub fn add(x: u8) u8 { return x + 2; }" },
+        .{ .path = "right.zig", .bytes = "pub const base = 10; pub fn add(x: u8) u8 { return x + 7; }" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "true", "false", "true", "true" }, .{ 42, 17, 42, 42 }) |first, expected| {
+        files[1].bytes = imports ++ "pub const first = " ++ first ++ ";";
+        try tests.checkFiles(&s, &files, "start", expected);
+    }
+    try testing.expectEqual(s.committed.?.units.count(), s.committed.?.reused);
+}
+
+test "a local alias of a re-exported namespace supplies a record type argument" {
+    const root =
+        \\const api = @import("api.zig");
+        \\fn size(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 {
+        \\    const sub = api.sub;
+        \\    return size(sub.Item);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "pub const sub = @import(\"sub.zig\");" },
+        .{ .path = "sub.zig", .bytes = "pub const Item = struct { n: u32 };" },
+    }, "start", 4);
+}
+
 test "namespace conditions skip undemanded boolean operands" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

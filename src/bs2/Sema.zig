@@ -864,6 +864,7 @@ const Local = union(enum) {
     optional_noreturn,
     function: Callback,
     function_ref: Inst.Ref,
+    namespace_ref: Inst.Ref,
     function_array: []const Callback,
     function_records: []const FunctionRecord,
     function_record: FunctionRecord,
@@ -8018,8 +8019,12 @@ fn unwrapStaticReceiver(s: *Sema, unwrap: Inst.Index, initial_depth: u32) anyerr
 
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
+    return s.rootMember(i, i.toRef(), null);
+}
+
+fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Local {
     var fields: [names.max_fields][]const u8 = undefined;
-    var target = try names.readLexical(&s.file.program.zir, i.toRef(), null, &fields);
+    var target = try names.readLexical(&s.file.program.zir, base, member, &fields);
     target.fields = try s.arena.dupe([]const u8, target.fields);
     const p = &s.file.program;
     if (p.tag(i) == .import) {
@@ -35339,6 +35344,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             target = .decl(member);
         } else if (try s.localAt(call.data.obj_ptr, depth + 1) orelse try s.namedTable(call.data.obj_ptr, member)) |local| {
             const obj = if (local == .process and local.process.field == .args) try s.processReceiver(local) else local;
+            if (obj == .namespace_ref) {
+                target = try names.readLexical(&p.zir, obj.namespace_ref, member, &fields);
+                break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
+            }
             if (obj == .function_record) {
                 const value = try obj.function_record.field(s, member);
                 if (value != .function) return error.ExpectedFunction;
@@ -38904,6 +38913,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (try s.enumTarget(field.lhs)) |ty| return s.enumValue(i, ty, .{ .enum_literal = name });
     const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse return s.rootLocal(i);
+    if (obj == .namespace_ref) return s.rootMember(i, obj.namespace_ref, name);
     if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMemberType(obj.nominal_type, name);
     if (obj == .source_location) return s.sourceField(obj.source_location, name);
     if (obj == .factory) {
@@ -41585,14 +41595,17 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
     return false;
 }
 
+// Keep the selected lexical path so member and call replay follow alias edits.
+fn selectedImport(s: *Sema, ref: Inst.Ref) !?Local {
+    const function = try s.tryImport(ref, null) orelse return null;
+    return if (function) .{ .function_ref = ref } else .{ .namespace_ref = ref };
+}
+
 fn switchValue(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, context: ArmContext) anyerror!Local {
     if (sw.select(s.knownInt(key))) |selected| {
         try s.bindSwitchCapture(key, sw, selected);
         defer s.endSwitchCapture(sw);
-        // Preserve the lexical path so call replay follows alias edits, even
-        // when both generic functions have the same signature.
-        if (context == .scalar and context.scalar == null and try s.tryImport(selected.result, null) == true)
-            return .{ .function_ref = selected.result };
+        if (context == .scalar and context.scalar == null) if (try s.selectedImport(selected.result)) |value| return value;
         return context.value(s, selected.result, depth + 1);
     }
     return s.switchArms(key, sw, depth, context);
@@ -42349,6 +42362,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
                     return .{ .type_value = .{ .ref = selected } };
                 }
                 if (namespace.projection(&p.zir, selected)) |method| try s.checkLocal(method.owner);
+                if (arg_type == null and slice == null) if (try s.selectedImport(selected)) |value| return value;
             }
             return s.conditionalOperand(selected, depth + 1, arg_type, slice);
         },
