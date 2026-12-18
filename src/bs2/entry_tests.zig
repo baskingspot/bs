@@ -86,6 +86,29 @@ fn supplyMain(s: *Session, source: [:0]const u8, alias: [:0]const u8) !void {
     try testing.expectEqual(null, try s.supply(alias));
 }
 
+test "Minimal in the last four words" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const platform = "pub const Init = struct { pub const Minimal = struct {}; };";
+    inline for (.{ false, true }) |generic| {
+        inline for (.{ false, true, false }) |overflow| {
+            const source = "const Context = @import(\"std\").process.Init.Minimal; fn read(" ++
+                (if (generic) "comptime _: usize, " else "") ++ (if (overflow) "_: u8, " else "") ++
+                "_: Context, _: Context, _: Context, ctx: Context) u8 { return if (ctx.args.vector.len == 0) 3 else 42; } pub fn main(ctx: Context) u8 { return read(" ++
+                (if (generic) "9, " else "") ++ (if (overflow) "1, " else "") ++ "ctx, ctx, ctx, ctx); }";
+            if (overflow) {
+                try testing.expectError(error.UnsupportedSignature, supplyMain(&s, source, platform));
+            } else {
+                try supplyMain(&s, source, platform);
+                try s.generate();
+                const image = try s.finish();
+                defer gpa.free(image);
+                if (tests.native) try tests.execute(image, .{ .exited = 42 });
+            }
+        }
+    }
+}
+
 test "main follows the Minimal declaration through aliases and rechecks it before reuse" {
     var s = Session.init(gpa);
     defer s.deinit();

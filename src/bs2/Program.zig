@@ -584,11 +584,21 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
     return record.fields;
 }
 
+pub fn afterWords(slots: u8, words: usize) !u8 {
+    if (words > ir.max_arguments - slots) return error.UnsupportedSignature;
+    return @intCast(slots + words);
+}
+
 pub const Parameter = struct {
     elem: Element,
     passing: pointer.Passing,
     alignment: ?std.mem.Alignment = null,
     array_len: u32,
+
+    pub fn words(param: Parameter) usize {
+        if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return 2;
+        return param.passing.words();
+    }
 };
 
 // Borrow the declaring file's ZIR. Indices are local to one revision, so
@@ -1530,7 +1540,7 @@ pub const Signature = struct {
 
     // Resolve from left to right, both while emitting arguments and when
     // replaying their saved type choices against a new declaration.
-    pub fn specialize(sig: *Signature, p: *const Program, param: generic.Parameter, index: usize, slots: usize, resolver: anytype) !void {
+    pub fn specialize(sig: *Signature, p: *const Program, param: generic.Parameter, index: usize, resolver: anytype) !void {
         const arg = sig.instance[index];
         if (arg == .wide_int) {
             if (sig.wideInt(p, param) != arg.wide_int.ty) return error.UnsupportedSignature;
@@ -1592,13 +1602,13 @@ pub const Signature = struct {
         sig.aggregate_info[index] = .{ .record = null };
         sig.passing[index] = .value;
         if (arg == .inferred_slice) {
-            if (param.ty != .any_type or param.is_comptime or slots + 2 > ir.max_arguments) return error.UnsupportedSignature;
+            if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             sig.passing[index] = arg.inferred_slice.passing();
             sig.scalars[index] = .{ .integer = arg.inferred_slice.child };
             return;
         }
         if (param.ty == .slice) {
-            if (param.is_comptime or arg != .fixed or slots + 2 > ir.max_arguments) return error.UnsupportedSignature;
+            if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
             if (sig.boundToType(param.ty.slice.parameter)) {
                 if (param.ty.slice.writable) return error.UnsupportedSignature;
@@ -1608,7 +1618,6 @@ pub const Signature = struct {
             sig.scalars[index] = try sig.sliceElement(param.ty.slice.parameter);
             return;
         }
-        if (sig.runtime(index) and slots == ir.max_arguments) return error.UnsupportedSignature;
         if (arg == .inferred_record) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             sig.aggregate_info[index] = .{ .record = arg.inferred_record };
@@ -1643,7 +1652,6 @@ pub const Signature = struct {
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
                     const elem = try resolver.resolve(index, param.ty.ref, &sig.passing[index]);
-                    if (slots + sig.passing[index].words() > ir.max_arguments) return error.UnsupportedSignature;
                     if (elem == .record) {
                         sig.aggregate_info[index] = .{ .record = elem.record };
                         return;
@@ -1909,20 +1917,22 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         const spec = try p.genericSignature(decl, &buf, resolver, context, site) orelse return error.UnsupportedSignature;
         if (params.len != instance.len) return error.UnsupportedSignature;
         var sig: Signature = .init(params.len, undefined, instance);
-        var slots: usize = 0;
+        var slots: u8 = 0;
         for (spec.params, instance, 0..) |param, arg, index| {
             errdefer site.* = .{ .parameter = index };
-            try sig.specialize(p, param, index, slots, resolver);
+            try sig.specialize(p, param, index, resolver);
             if (arg == .tuple) {
-                for (arg.tuple) |field| slots += @intFromBool(field == .runtime);
-                if (slots > ir.max_arguments) return error.UnsupportedSignature;
+                for (arg.tuple) |field| if (field == .runtime) {
+                    slots = try afterWords(slots, 1);
+                };
             }
-            if (sig.runtime(index)) slots += sig.passing[index].words();
+            if (sig.runtime(index)) slots = try afterWords(slots, sig.parameter(index).words());
             // A changed parameter type requires coercing the original expression again.
             if (arg == .value_arg and !std.meta.eql(arg.value_arg.ty, sig.scalars[index])) return error.UnsupportedSignature;
         }
         errdefer site.* = .result;
         try sig.specializeResult(p, decl, spec, resolver, context);
+        if (sig.result.indirectLayout() != null) _ = try afterWords(slots, 1);
         return .{ .body = info.body, .params = params, .signature = sig };
     }
     return p.parameters(decl, info, noalias_bits, resolver, context, site);
@@ -2037,7 +2047,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
     };
     var sig: Signature = .init(info.total_params_len, result_type, &.{});
     sig.floats.result = decl.linkage != .normal and sig.result == .scalar and sig.result.scalar == .float;
-    var slots: usize = 0;
+    var slots: u8 = 0;
     for (params, 0..) |param, index| {
         errdefer site.* = .{ .parameter = index };
         if (p.tag(param) != .param) return error.UnsupportedSignature;
@@ -2048,9 +2058,9 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             ref = captured;
         };
         if (try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 1], ref, &.{})) |array| {
-            if (decl.linkage != .normal or slots == ir.max_arguments) return error.UnsupportedSignature;
+            if (decl.linkage != .normal) return error.UnsupportedSignature;
             try sig.arrayParameter(p, array, index);
-            slots += 1;
+            slots = try afterWords(slots, sig.parameter(index).words());
             continue;
         }
         if (ref == .void_type and decl.linkage == .normal) {
@@ -2085,11 +2095,6 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.privateScalar(ref)) |scalar| blk: {
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
-            // A full-width payload leaves no room for the status byte.
-            if (scalar.wideOptional()) {
-                if (slots == ir.max_arguments) return error.UnsupportedSignature;
-                slots += 1;
-            }
             break :blk .{ .scalar = scalar };
         } else p.element(ref) catch |err| blk: {
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
@@ -2097,14 +2102,17 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return err;
             break :blk try resolver.resolve(index, ref, &passing);
         };
-        slots += passing.words();
-        if (slots > ir.max_arguments) return error.UnsupportedSignature;
         if (decl.linkage == .@"export" and elem == .record) return error.UnsupportedSignature;
         if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) sig.floats.args.set(index);
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
         if (elem == .scalar) sig.scalars[index] = elem.scalar;
+        slots = try afterWords(slots, sig.parameter(index).words());
+    }
+    if (sig.result.indirectLayout() != null) {
+        errdefer site.* = .result;
+        _ = try afterWords(slots, 1);
     }
     while (noalias_bits != 0) : (noalias_bits &= noalias_bits - 1) {
         const index = @ctz(noalias_bits);

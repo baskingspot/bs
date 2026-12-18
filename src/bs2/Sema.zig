@@ -1509,7 +1509,6 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     }
     const result = info.signature.result;
     if (result.indirectLayout() != null) {
-        if (s.values.items.len == ir.max_arguments) return error.UnsupportedSignature;
         s.return_ptr = try s.parameter(.qword);
         if (result.recordPayload()) |ty| _ = try s.observeRecord(ty);
         if (result.slicePayload()) |slice| try s.observeElement(slice.elem);
@@ -8554,7 +8553,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         const expected = try s.namedType(decl.file, param.ty.ref, null);
         if (expected != .enum_type) return error.TypeMismatch;
         instance[0] = try s.comptimeEnum(i, expected.enum_type, obj);
-        try sig.specialize(callee, param, 0, 0, &named);
+        try sig.specialize(callee, param, 0, &named);
     }
     if (receiver) |obj| {
         if (!sig.runtime(0)) return error.TypeMismatch;
@@ -8644,12 +8643,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                             field.* = .{ .literal = element.integer.literal };
                             continue;
                         }
-                        if (slots == ir.max_arguments) return error.UnsupportedSignature;
+                        const next = try Program.afterWords(slots, 1);
                         const ty, const ref = try element.scalarArgument();
                         field.* = .{ .runtime = ty };
                         if (ty == .integer and ty.integer.signedness() == .signed) signed.set(slots);
                         inputs[slots] = ref;
-                        slots += 1;
+                        slots = next;
                     }
                     break :blk .{ .tuple = shape };
                 }
@@ -8658,7 +8657,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 break :blk .{ .inferred = ty };
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
             if (instance[index] == .inline_tuple or instance[index] == .inline_mask) continue;
-            sig.specialize(callee, param, index, slots, &named) catch |err| {
+            sig.specialize(callee, param, index, &named) catch |err| {
                 if (err == error.MissingMember and instance[index] == .enum_arg) try s.enumDiagnostic(i, "enum has no member named '{s}'", .{instance[index].enum_arg});
                 if (err != error.UnsupportedSignature) return err;
                 if (instance[index] != .type_arg) return s.signatureFailure(decl, .{ .parameter = index }, err);
@@ -8674,6 +8673,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             continue;
         }
         const ty = sig.parameter(index);
+        const next = Program.afterWords(slots, if (sig.runtime(index)) ty.words() else 0) catch |err|
+            return s.signatureFailure(decl, .{ .parameter = index }, err);
         if (sig.error_params.isSet(index)) {
             inputs[slots] = try s.errorIdentity(try s.infer(arg, depth + 1, null));
         } else if (ty.passing == .minimal) {
@@ -8681,8 +8682,6 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (value != .process or value.process.field != .minimal) return error.TypeMismatch;
             const ctx = value.process;
             inputs[slots..][0..4].* = .{ ctx.ptr, ctx.len, ctx.env_ptr, ctx.env_len };
-            slots += 4;
-            continue;
         } else if (ty.elem == .record and (ty.passing == .writable or ty.passing == .read_only)) {
             const address = arg.toIndex() orelse return error.TypeMismatch;
             const base = switch (p.tag(address)) {
@@ -8724,8 +8723,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             borrows_local = borrows_local or seq.local_storage;
             inputs[slots] = seq.ptr;
             if (ty.passing.isSlice()) {
-                slots += 1;
-                inputs[slots] = seq.len;
+                inputs[slots + 1] = seq.len;
             } else if (s.knownInt(.typed(usize_type, seq.len)) != ty.array_len) return error.TypeMismatch;
         } else if (ty.elem == .record) {
             inputs[slots] = inferred orelse blk: {
@@ -8745,8 +8743,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (ty.elem.scalar.wideOptional()) {
             const opt = try s.wideOptionalValue(ty.elem.scalar.optional, arg, depth + 1);
             inputs[slots] = opt.ref;
-            slots += 1;
-            inputs[slots] = opt.status.?;
+            inputs[slots + 1] = opt.status.?;
         } else {
             const scalar = ty.elem.scalar;
             const start_value = s.values.items.len;
@@ -8777,7 +8774,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (scalar == .integer and scalar.integer.signedness() == .signed) signed.set(slots);
             inputs[slots] = input;
         }
-        slots += 1;
+        slots = next;
     }
     const kind: std.meta.Tag(CallResult) = result: {
         const g = spec orelse break :result .emitted;
@@ -8833,10 +8830,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     }
     var result_ptr: ?ir.Ref = null;
     if (if (kind == .emitted and computed == null) sig.result.indirectLayout() else null) |layout| {
-        if (slots == inputs.len) return error.UnsupportedSignature;
+        const next = Program.afterWords(slots, 1) catch |err| return s.signatureFailure(decl, .result, err);
         result_ptr = if (sig.result.fallible() and call_context.payload != null) call_context.payload else try s.stackSpace(layout);
         inputs[slots] = result_ptr.?;
-        slots += 1;
+        slots = next;
     }
     // The interpreter gives inline calls their own frame. A nested call
     // can still decide whether a try returns before a compile error.

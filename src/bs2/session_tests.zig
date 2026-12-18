@@ -1,4 +1,5 @@
 test {
+    _ = @import("argument_slot_tests.zig");
     _ = @import("bit_count_tests.zig");
     _ = @import("bool_comparison_tests.zig");
     _ = @import("comptime_tests.zig");
