@@ -1235,7 +1235,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
         switch (p.tag(i)) {
             .call, .field_call, .builtin_call => if (!p.callStatement(i)) continue,
             .validate_destructure => {},
-            .validate_const, .store_node, .validate_ptr_array_init, .validate_ptr_struct_init, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota, .set_runtime_safety, .memset, .memcpy, .memmove => {},
+            .validate_const, .store_node, .validate_ptr_array_init, .validate_ptr_struct_init, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota, .set_runtime_safety, .memset, .memcpy, .memmove, .atomic_store => {},
             else => continue,
         }
         if (count == statements.len) return error.UnsupportedBody;
@@ -1284,7 +1284,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     continue;
                 }
                 const initial = try s.inferVariable(resolved.toRef(), store.rhs) orelse continue;
-                try s.variables.put(s.arena, resolved.toRef(), initial);
+                try s.bindVariable(resolved.toRef(), initial);
             } else {
                 const store: Inst.Bin = switch (p.tag(i)) {
                     .validate_ptr_array_init, .validate_ptr_struct_init => .{ .lhs = aggregate.Stores.destination(&p.zir, i), .rhs = i.toRef() },
@@ -1326,12 +1326,12 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 }
                 const ty = try s.localScalar(try s.boundType(target));
                 const value = try s.initialScalar(ty, store.rhs);
-                try s.variables.put(s.arena, store.lhs, .{ .ty = ty, .ref = value });
+                try s.bindVariable(store.lhs, .{ .ty = ty, .ref = value });
             }
             continue;
         }
         switch (p.tag(i)) {
-            .memset, .memcpy, .memmove => try s.lowerMemory(i, stmt),
+            .memset, .memcpy, .memmove, .atomic_store => try s.lowerMemory(i, stmt),
             .set_runtime_safety => try s.checkRuntimeSafety(i, stmt),
             .set_eval_branch_quota => {
                 const data = p.data(i).un_node;
@@ -1353,7 +1353,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.assignComptimeRecord(record, store.rhs);
                         continue;
                     },
-                    .comptime_integer, .union_slot => {},
+                    .comptime_integer, .union_slot, .pointer => {},
                     else => return error.TypeMismatch,
                 };
                 try s.assign(store, null);
@@ -2753,7 +2753,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 count += 1;
                 continue;
             },
-            .memset, .memcpy, .memmove => {
+            .memset, .memcpy, .memmove, .atomic_store => {
                 if (store != null or count >= statements.len) return unsupported;
                 try s.lowerMemory(inst, statements[count]);
                 count += 1;
@@ -3160,9 +3160,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 },
                 else => return unsupported,
             };
-            if (initial.ref != null and p.addresses.contains(ref)) {
-                try s.borrowVariable(ref, initial);
-            } else try s.variables.put(s.arena, ref, initial);
+            try s.bindVariable(ref, initial);
             continue;
         }
         if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const) return unsupported;
@@ -8287,6 +8285,11 @@ fn stackSpace(s: *Sema, layout: Layout) !ir.Ref {
     return s.add(.{ .width = .qword, .kind = .{ .alloc = layout } });
 }
 
+fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
+    if (initial.ref != null and s.file.program.addresses.contains(ref)) return s.borrowVariable(ref, initial);
+    try s.variables.put(s.arena, ref, initial);
+}
+
 fn borrowVariable(s: *Sema, ref: Inst.Ref, value: Variable) !void {
     if (value.ty != .integer or value.enum_type != null or value.packed_type != null) return error.UnsupportedBody;
     const ptr = try s.stackInteger(.{ .ty = value.ty.integer, .ref = value.ref.? }, true);
@@ -10636,10 +10639,57 @@ fn poisonElement(s: *Sema, dst: ir.Ref, elem: Program.Element) !void {
     try s.poison(dst, try s.coerce(.{ .literal = elem.layout().size }, usize_type));
 }
 
+fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Operand {
+    const p = &s.file.program;
+    const data = p.data(inst).pl_node;
+    const args = p.zir.extraData(Args, data.payload_index).data;
+    const ptr = try s.pointerValue(args.ptr, depth);
+    const width = ir.Width.forBits(ptr.ty.bits()) orelse return error.UnsupportedExpression;
+    if (ptr.ty.bits() != @backingInt(width)) return error.UnsupportedExpression;
+    const order = std.meta.stringToEnum(std.lang.AtomicOrder, try literalName(p, args.ordering)) orelse return error.MissingMember;
+    const invalid: ?[]const u8 = switch (Args) {
+        Inst.AtomicLoad => if (order == .release or order == .acq_rel) "@atomicLoad atomic ordering must not be release or acq_rel" else null,
+        Inst.AtomicStore => if (order == .acquire or order == .acq_rel) "@atomicStore atomic ordering must not be acquire or acq_rel" else null,
+        Inst.AtomicRmw => if (order == .unordered) "@atomicRmw atomic ordering must not be unordered" else null,
+        else => unreachable,
+    };
+    if (invalid) |message| {
+        var buf: [2]Ast.Node.Index = undefined;
+        const params = p.tree.builtinCallParams(&buf, data.src_node.toAbsolute(s.baseline)).?;
+        s.report(s.file, p.tree.nodeToSpan(params[params.len - 1]), .{ .lowering = message });
+        return error.TypeMismatch;
+    }
+    if (Args == Inst.AtomicLoad) {
+        if (try (try s.boundType(args.elem_type)).integer() != ptr.ty) return error.TypeMismatch;
+        return .typed(ptr.ty, try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } }));
+    }
+    // AstGen coerces the operand to the requested element type. Require
+    // that exact type even if the value fits a narrower cell.
+    const value = try s.expression(args.operand, depth + 1, null);
+    if (!ptr.writable or value != .value or value.value.ty != ptr.ty) return error.TypeMismatch;
+    if (Args == Inst.AtomicStore) {
+        return .typed(ptr.ty, try s.add(.{ .width = width, .kind = .{ .atomic_store = .{
+            .ptr = ptr.ptr,
+            .value = value.value.ref,
+            .seq_cst = order == .seq_cst,
+        } } }));
+    }
+    const op = std.meta.stringToEnum(ir.AtomicRmw, try literalName(p, args.operation)) orelse return error.UnsupportedExpression;
+    return .typed(ptr.ty, try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
+        .ptr = ptr.ptr,
+        .value = value.value.ref,
+        .op = op,
+    } } }));
+}
+
 fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     const p = &s.file.program;
     if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != stmt) return error.UnsupportedBody;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
+    if (p.tag(inst) == .atomic_store) {
+        _ = try s.lowerAtomic(Inst.AtomicStore, inst, 0);
+        return;
+    }
     const bin = p.storeOperands(inst);
     // &array names the allocation directly. A further ref takes the
     // address of the view itself, not the storage it describes.
@@ -12679,7 +12729,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             .@"defer" => if (cleanup.len == 0) {
                 cleanup = cleanups.firstRun(p.zir, parts[0][pos..]);
             },
-            .memset, .memcpy, .memmove => {
+            .memset, .memcpy, .memmove, .atomic_store => {
                 try s.lowerMemory(inst, statements[count]);
                 count += 1;
             },
@@ -12709,7 +12759,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(rhs))).?;
                 if (isTry(p.tree, rhs)) {
                     if (try s.lowerTry(rhs, operand, result, .discard)) return error.UnsupportedBody;
-                } else if (s.locals.contains(ref)) {
+                } else if (s.locals.contains(ref) or p.tag(operand) == .atomic_rmw or p.tag(operand) == .atomic_load) {
                     try s.bindDiscard(ref);
                 } else if (error_flow.isCall(p.tag(operand))) {
                     try s.discardCall(operand);
@@ -18670,6 +18720,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const local = try s.comptimeValue(i);
             return if (local == .integer) local.integer else error.TypeMismatch;
         },
+        .atomic_load => return s.lowerAtomic(Inst.AtomicLoad, i, depth),
+        .atomic_rmw => return s.lowerAtomic(Inst.AtomicRmw, i, depth),
         .load, .deref => |tag| {
             if (tag == .load) if (s.locals.get(d.un_node.operand)) |local| if (local == .integer) return local.integer;
             if (try s.fieldTarget(d.un_node.operand)) |field| {

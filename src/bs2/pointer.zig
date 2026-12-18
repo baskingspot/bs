@@ -116,6 +116,9 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
     const data = zir.instructions.items(.data);
     for (tags, 0..) |tag, i| {
         const refs: []const Inst.Ref = switch (tag) {
+            .atomic_load => &.{zir.extraData(Inst.AtomicLoad, data[i].pl_node.payload_index).data.ptr},
+            .atomic_store => &.{zir.extraData(Inst.AtomicStore, data[i].pl_node.payload_index).data.ptr},
+            .atomic_rmw => &.{zir.extraData(Inst.AtomicRmw, data[i].pl_node.payload_index).data.ptr},
             .ref => {
                 // Repeated &x on a const binding must name one object too.
                 try result.put(arena, data[i].un_tok.operand, {});
@@ -141,6 +144,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
                 .alloc_mut, .resolve_inferred_alloc => try result.put(arena, ref, {}),
+                .alloc_comptime_mut => if (tag == .atomic_load or tag == .atomic_store or tag == .atomic_rmw) try result.put(arena, ref, {}),
                 else => {},
             }
         }

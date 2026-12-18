@@ -124,6 +124,7 @@ const Frame = struct {
                     },
                     .data => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
+                    .atomic_load => |ptr| try f.use(ptr, false),
                     .poison => |r| {
                         try f.reserve(r.dst);
                         try f.reserve(r.bytes);
@@ -142,7 +143,7 @@ const Frame = struct {
                         try f.use(r.src, false);
                         try f.reserve(r.dst);
                     },
-                    .store => |s| {
+                    inline .store, .atomic_store, .atomic_rmw => |s| {
                         try f.use(s.value, false);
                         try f.reserve(s.ptr);
                     },
@@ -1126,9 +1127,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     rel32[relocation] = e.bytes.items.len - 4;
                     relocation += 1;
                 },
-                .load => |l| {
-                    try e.load(l.ptr);
-                    const offset: i32 = @intCast(l.offset);
+                inline .load, .atomic_load => |l, tag| {
+                    try e.load(if (tag == .load) l.ptr else l);
+                    const offset: i32 = if (tag == .load) @intCast(l.offset) else 0;
                     try e.memory(switch (v.width) {
                         .byte => .{ .movzx_eax_byte_rax = offset },
                         .word => .{ .movzx_eax_word_rax = offset },
@@ -1230,15 +1231,35 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         try e.put(if (r.op == .And) .sete_al else .setne_al);
                     }
                 },
-                .store => |s| {
+                inline .store, .atomic_store => |s, tag| {
                     try e.load(s.value);
                     try e.loadRcx(s.ptr);
-                    const offset: i32 = @intCast(s.offset);
+                    const offset: i32 = if (tag == .store) @intCast(s.offset) else 0;
                     try e.memory(switch (v.width) {
                         .byte => .{ .store_al_rcx = offset },
                         .word => .{ .store_ax_rcx = offset },
                         .dword => .{ .store_eax_rcx = offset },
                         .qword => .{ .store_rax_rcx = offset },
+                    });
+                    // Aligned MOV suffices on TSO except for StoreLoad ordering.
+                    if (tag == .atomic_store and s.seq_cst) try e.put(.mfence);
+                },
+                .atomic_rmw => |a| {
+                    try e.load(a.value);
+                    try e.loadRcx(a.ptr);
+                    // Subtract modulo the access width, including signed MIN.
+                    if (a.op == .Sub) try e.put(if (v.width == .qword) .neg_rax else .neg_eax);
+                    // XCHG with memory has an implicit LOCK.
+                    try e.put(if (a.op == .Xchg) switch (v.width) {
+                        .byte => .xchg_al_rcx,
+                        .word => .xchg_ax_rcx,
+                        .dword => .xchg_eax_rcx,
+                        .qword => .xchg_rax_rcx,
+                    } else switch (v.width) {
+                        .byte => .lock_xadd_al_rcx,
+                        .word => .lock_xadd_ax_rcx,
+                        .dword => .lock_xadd_eax_rcx,
+                        .qword => .lock_xadd_rax_rcx,
                     });
                 },
                 .bounds => |b| {

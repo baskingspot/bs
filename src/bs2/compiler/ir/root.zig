@@ -435,6 +435,8 @@ pub const ByteVector = struct {
     }
 };
 
+pub const AtomicRmw = enum { Xchg, Add, Sub };
+
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
     /// Relative to the declaration. Synthetic values inherit the last row.
@@ -469,6 +471,11 @@ pub const Value = struct {
         data: u32,
         load: struct { ptr: Ref, offset: u32 },
         store: struct { ptr: Ref, offset: u32, value: Ref },
+        /// Naturally aligned, in program order. Loads and RMWs always
+        /// provide seq_cst; only stores need a weaker variant on x86.
+        atomic_load: Ref,
+        atomic_store: struct { ptr: Ref, value: Ref, seq_cst: bool },
+        atomic_rmw: struct { ptr: Ref, value: Ref, op: AtomicRmw },
         /// Enter an expanded call without pushing an interpreter frame.
         comptime_call,
         /// Raise the shared quota only if execution reaches this directive.
@@ -813,6 +820,11 @@ pub const Function = struct {
                     if (access.offset > std.math.maxInt(i32)) return error.OutOfRange;
                     if (tag == .store and try f.widthOf(chain, index, i, access.value) != v.width) return error.WidthMismatch;
                 },
+                .atomic_load => |ptr| if (try f.widthOf(chain, index, i, ptr) != .qword) return error.WidthMismatch,
+                inline .atomic_store, .atomic_rmw => |a| {
+                    if (try f.widthOf(chain, index, i, a.ptr) != .qword or
+                        try f.widthOf(chain, index, i, a.value) != v.width) return error.WidthMismatch;
+                },
                 .poison => |r| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.dst) != .qword or
                         try f.widthOf(chain, index, i, r.bytes) != .qword) return error.WidthMismatch;
@@ -1077,6 +1089,23 @@ pub const Function = struct {
                     .load => |l| blk: {
                         const address = std.math.add(u64, scratch[l.ptr], l.offset) catch return error.OutOfBounds;
                         break :blk try mem.load(address, @backingInt(v.width) / 8);
+                    },
+                    .atomic_load => |ptr| try mem.load(scratch[ptr], @backingInt(v.width) / 8),
+                    .atomic_store => |a| blk: {
+                        try mem.store(scratch[a.ptr], @backingInt(v.width) / 8, scratch[a.value]);
+                        break :blk scratch[a.value];
+                    },
+                    .atomic_rmw => |a| blk: {
+                        // Replay owns Memory exclusively. No suspension between read and commit.
+                        const bytes = @backingInt(v.width) / 8;
+                        const old = try mem.load(scratch[a.ptr], bytes);
+                        const operand = scratch[a.value];
+                        try mem.store(scratch[a.ptr], bytes, switch (a.op) {
+                            .Xchg => operand,
+                            .Add => old +% operand,
+                            .Sub => old -% operand,
+                        });
+                        break :blk old;
                     },
                     .poison => |r| blk: {
                         try mem.poison(scratch[r.dst], scratch[r.bytes]);

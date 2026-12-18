@@ -334,7 +334,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .call, .field_call, .builtin_call => if (!callStatement(zir, inst)) continue,
-            .memset, .memcpy, .memmove => {
+            .memset, .memcpy, .memmove, .atomic_store => {
                 if (scope != .runtime_body or n == statements.len or z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body) != statements[n]) return error.UnsupportedBody;
                 n += 1;
                 continue;
