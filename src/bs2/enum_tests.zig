@@ -6,6 +6,71 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer alignment passes through an optional enum constructor to a comptime parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) {
+        \\    eight = 0, other,
+        \\    fn make(n: usize) Kind { return if (n == 8) .eight else .other; }
+        \\    fn maybe(n: ?usize) ?Kind { return if (n) |x| .make(x) else null; }
+        \\};
+        \\fn read(comptime k: ?Kind) u8 {
+        \\    const v = k orelse return 4;
+        \\    return 2 + @backingInt(v);
+        \\}
+        \\fn identity(comptime k: ?Kind) ?Kind { return k; }
+        \\fn forward(comptime k: ?Kind) u8 { return read(identity(k)); }
+        \\fn check(comptime T: type) u8 {
+        \\    const info = @typeInfo(T).pointer;
+        \\    return forward(.maybe(info.attrs.@"align"));
+        \\}
+        \\export fn start() u8 { return check([]u8) * 10 + check([]align(8) u8); }
+    , "start", 42);
+}
+
+test "optional results preserve imported nested enum identity through a static call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\fn pick(n: ?u8) ?lib.Box.Kind {
+        \\    return if (n) |x| .make(x) else null;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(null) != null) return 1;
+        \\    const k = pick(0) orelse return 2;
+        \\    return @backingInt(k);
+        \\}
+    ;
+    const lib = "pub const Box = struct { pub const Kind = enum(u8) { first = ";
+    const rest =
+        \\, second,
+        \\    pub fn make(n: u8) Box.Kind { return if (n == 0) .first else .second; }
+        \\}; };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ "0" ++ rest },
+    };
+    try tests.checkFiles(&s, &files, "start", 0);
+    files[1].bytes = lib ++ "42" ++ rest;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "optional enum returns reject another declaration with the same tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const A = enum(u8) { ok = 42 };
+        \\const B = enum(u8) { ok = 42 };
+        \\fn pick() ?A { return .ok; }
+        \\export fn start() u8 { return @backingInt(forward().?); }
+    ;
+    try tests.checkSource(&s, source ++ "fn forward() ?A { return pick(); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn forward() ?B { return pick(); }", "start"));
+}
+
 test "computed enum backing types follow imported aliases through runtime methods" {
     var s = Session.init(gpa);
     defer s.deinit();

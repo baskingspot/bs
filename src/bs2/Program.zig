@@ -1204,7 +1204,8 @@ pub const Result = union(enum) {
     array: FixedArray,
     slice: Slice,
     optional_slice: Slice,
-    single: struct { child: Int, writable: bool },
+    single: Single,
+    error_single: struct { payload: Single, errors: ?ErrorSet },
     optional_many: pointer.Passing,
     plain_void,
     error_void: ?ErrorSet,
@@ -1213,7 +1214,16 @@ pub const Result = union(enum) {
     error_record: struct { payload: *const Record, errors: ?ErrorSet },
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet },
 
+    pub const Single = struct { child: Int, writable: bool };
     pub const Slice = struct { elem: Element, passing: pointer.Passing, alignment: ?std.mem.Alignment = null };
+
+    pub fn singlePayload(r: Result) ?Single {
+        return switch (r) {
+            .single => |ty| ty,
+            .error_single => |ty| ty.payload,
+            else => null,
+        };
+    }
 
     pub fn fromSlice(ptr: pointer.Info) Result {
         assert(ptr.size == .slice);
@@ -1245,12 +1255,13 @@ pub const Result = union(enum) {
     }
 
     pub fn hasErrorPayload(r: Result) bool {
-        return r == .error_scalar or r == .error_slice or r == .error_record or r == .error_tagged;
+        return r == .error_scalar or r == .error_single or r == .error_slice or r == .error_record or r == .error_tagged;
     }
 
     pub fn errors(r: Result) ?ErrorSet {
         return switch (r) {
             .error_scalar => |ty| ty.errors,
+            .error_single => |ty| ty.errors,
             .error_slice => |ty| ty.errors,
             .error_record => |ty| ty.errors,
             .error_tagged => |ty| ty.errors,
@@ -1263,7 +1274,7 @@ pub const Result = union(enum) {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .array) return std.meta.eql(a.array, b.array);
-        if (a == .single) return std.meta.eql(a.single, b.single);
+        if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
         if (a == .optional_many) return a.optional_many == b.optional_many;
         if (a.recordPayload()) |record| if (!record.same(b.recordPayload().?)) return false;
         if (a.slicePayload()) |x| {
@@ -1289,6 +1300,7 @@ pub const Result = union(enum) {
         if (r.recordPayload()) |record| return record.layout;
         return switch (r) {
             .uint128 => .{ .size = 8, .alignment = 8 }, // high word
+            .error_single => .{ .size = 8, .alignment = 8 },
             .array => |a| a.elem.layout().array(a.len) catch unreachable,
             .slice, .optional_slice => .{ .size = 8, .alignment = 8 }, // length
             .error_slice => |ty| .{ .size = if (ty.payload.passing.isMany()) 8 else 16, .alignment = 8 },
@@ -1305,7 +1317,7 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .plain_void, .error_void, .error_slice, .error_record, .error_tagged => .byte,
+            .plain_void, .error_void, .error_single, .error_slice, .error_record, .error_tagged => .byte,
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
@@ -1681,12 +1693,16 @@ pub const Factory = struct {
         return if (ty == .slice) ty.slice else error.UnsupportedSignature;
     }
 
+    fn capturedInteger(f: *const Factory, p: *const Program, elem: Inst.Index) !Int {
+        const arg = try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
+        if (arg != .type_arg) return error.UnsupportedSignature;
+        return arg.type_arg.integer();
+    }
+
     fn capturedPointer(f: *const Factory, p: *const Program, elem: Inst.Index, ref: Inst.Ref) !Result {
         const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
         if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
-        const arg = try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
-        if (arg != .type_arg) return error.UnsupportedSignature;
-        const child = try arg.type_arg.integer();
+        const child = try f.capturedInteger(p, elem);
         if (ptr.passing == .writable or ptr.passing == .read_only)
             return .{ .single = .{ .child = child, .writable = ptr.passing == .writable } };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
@@ -2469,7 +2485,7 @@ pub const Signature = struct {
             sig.result = switch (spec.wrapper) {
                 .plain => payload,
                 .fallible => if (payload == .slice) .{ .error_slice = .{ .payload = payload.slice, .errors = set, .optional = spec.optional_payload } } else return error.UnsupportedSignature,
-                .optional => return error.UnsupportedSignature,
+                .optional => if (payload == .slice) .{ .optional_slice = payload.slice } else return error.UnsupportedSignature,
             };
             return;
         }
@@ -2901,8 +2917,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
         return .{ .slice = slice };
     };
-    if (context) |c| if (body.len == 3 and generic.captureSlot(p.zir, body[0]) != null and try p.result(body) == body[1].toRef()) {
-        if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
+    if (context) |c| if (!info.inferred_error_set and body.len == 3 and generic.captureSlot(p.zir, body[0]) != null and try p.result(body) == body[1].toRef()) {
+        if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         if (p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
             const elem = try c.factory.typeCapture(p, body[0]) orelse return error.UnsupportedSignature;
             return .{ .scalar = .{ .optional = if (elem == .bool_type) .boolean else .{ .integer = try intType(elem) } } };
@@ -2971,6 +2987,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (try p.optionalSlice(ty.payload)) |slice| break :blk .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } };
         if (try p.resultRecord(ty.payload, resolver, context)) |record| break :blk .{ .error_record = .{ .payload = record, .errors = set } };
         if (try pointer.decode(&p.zir, ty.payload)) |ptr| {
+            if (ptr.passing == .writable or ptr.passing == .read_only) {
+                const child = if (ptr.elem.toIndex()) |elem|
+                    try (context orelse return error.UnsupportedSignature).factory.capturedInteger(p, elem)
+                else
+                    try intType(ptr.elem);
+                break :blk .{ .error_single = .{ .payload = .{ .child = child, .writable = ptr.passing == .writable }, .errors = set } };
+            }
             if (!ptr.passing.isSlice() and !ptr.passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .error_slice = .{ .payload = .{ .elem = try p.element(ptr.elem), .passing = ptr.passing }, .errors = set } };
         }
@@ -3633,6 +3656,21 @@ pub fn comparisonOp(op: Inst.Tag) ?std.math.CompareOperator {
     };
 }
 
+// Field access can insert a reference between a projection and its debug binding.
+fn captureBinding(p: *const Program, body: []const Inst.Index) !?usize {
+    const ref = body[0].toRef();
+    const pos: usize = if (body.len > 1 and p.tag(body[1]) == .ref and p.data(body[1]).un_tok.operand == ref) 2 else 1;
+    if (pos >= body.len or p.tag(body[pos]) != .dbg_var_val) return null;
+    if (p.data(body[pos]).str_op.operand != ref) return error.UnsupportedExpression;
+    return pos;
+}
+
+pub fn afterCapture(p: *const Program, body: []const Inst.Index) ![]const Inst.Index {
+    const rest = body[(try p.captureBinding(body) orelse 0) + 1 ..];
+    if (rest.len == 0) return error.UnsupportedExpression;
+    return rest;
+}
+
 pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {
     const body = p.blockBody(i);
     if (body.len == 0) return error.UnsupportedExpression;
@@ -3645,12 +3683,9 @@ pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.R
     // refer directly to the projection, including in comptime scopes
     // where AstGen omits the debug binding.
     if (yes.len >= 2 and p.tag(yes[0]) == .optional_payload_unsafe) {
-        // AstGen inserts a reference beside a projection used as an lvalue.
-        const binding: usize = if (p.tag(yes[1]) == .ref and p.data(yes[1]).un_tok.operand == yes[0].toRef()) 2 else 1;
-        if (binding < yes.len and p.tag(yes[binding]) == .dbg_var_val) {
+        if (try p.captureBinding(yes)) |binding| {
             const test_inst = cond.data.condition.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(test_inst) != .is_non_null or p.data(test_inst).un_node.operand != p.data(yes[0]).un_node.operand or
-                p.data(yes[binding]).str_op.operand != yes[0].toRef()) return error.UnsupportedExpression;
+            if (p.tag(test_inst) != .is_non_null or p.data(test_inst).un_node.operand != p.data(yes[0]).un_node.operand) return error.UnsupportedExpression;
             yes = yes[binding + 1 ..];
         }
     }

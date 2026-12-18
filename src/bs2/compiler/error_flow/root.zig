@@ -125,28 +125,34 @@ pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?Retur
     if (end.tag != .break_inline or end.data.@"break".operand != ty.toRef()) return error.UnsupportedSignature;
     const union_type = zir.instructions.get(@backingInt(ty));
     if (info.inferred_error_set) {
-        if ((try beforePayload(zir, body[0 .. body.len - 1], ty.toRef())).len != 0) return error.UnsupportedSignature;
+        try checkPayload(zir, body[0 .. body.len - 1], ty.toRef());
         return .{ .error_set = .none, .payload = ty.toRef() };
     }
     if (union_type.tag != .error_union_type) return error.UnsupportedSignature;
     const bin = zir.extraData(Inst.Bin, union_type.data.pl_node.payload_index).data;
-    const prefix = try beforePayload(zir, body[0 .. body.len - 2], bin.rhs);
-    if ((try names.setPrefix(&zir, prefix, bin.lhs)).len != 0) return error.UnsupportedSignature;
+    const payload = try names.setPrefix(&zir, body[0 .. body.len - 2], bin.lhs);
+    try checkPayload(zir, payload, bin.rhs);
     return .{ .error_set = bin.lhs, .payload = bin.rhs };
 }
 
-fn beforePayload(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) error{UnsupportedSignature}![]const Inst.Index {
-    const payload = ref.toIndex() orelse return body;
+fn checkPayload(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) error{UnsupportedSignature}!void {
+    const payload = ref.toIndex() orelse return if (body.len == 0) {} else error.UnsupportedSignature;
     if (body.len == 0 or body[body.len - 1] != payload) return error.UnsupportedSignature;
     const ty = zir.instructions.get(@backingInt(payload));
-    const prefix = body[0 .. body.len - 1];
     switch (ty.tag) {
-        .int_type, .ptr_type, .decl_val => return prefix,
+        .int_type, .decl_val, .import => if (body.len != 1) return error.UnsupportedSignature,
+        .ptr_type => if (body.len != 1) {
+            if (body.len != 2) return error.UnsupportedSignature;
+            const elem = body[0];
+            const inst = zir.instructions.get(@backingInt(elem));
+            if (inst.tag != .extended or inst.data.extended.opcode != .closure_get) return error.UnsupportedSignature;
+            if (zir.extraData(Inst.PtrType, ty.data.ptr_type.payload_index).data.elem_type != elem.toRef()) return error.UnsupportedSignature;
+        },
+        .field_ptr_load => _ = try names.setPrefix(&zir, body, ref),
         .optional_type => {
-            if (prefix.len == 0) return error.UnsupportedSignature;
-            const ptr = prefix[prefix.len - 1];
+            if (body.len != 2) return error.UnsupportedSignature;
+            const ptr = body[0];
             if (ty.data.un_node.operand != ptr.toRef() or zir.instructions.items(.tag)[@backingInt(ptr)] != .ptr_type) return error.UnsupportedSignature;
-            return prefix[0 .. prefix.len - 1];
         },
         else => return error.UnsupportedSignature,
     }

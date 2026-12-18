@@ -1249,6 +1249,38 @@ test "comptime fallible receiver calls copy independent tagged results into fiel
     try testing.expectError(error.ReachedUnreachable, s.begin(source ++ "const p = comptime parse(\"\"); return p.a.number; }", "main"));
 }
 
+test "if captures the imported record or its error across layout and body edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const file = @import("file.zig");
+        \\noinline fn forward() file.Error!file.Stat { return file.stat(); }
+        \\fn size() error{Absent,Denied,Lost}!u64 {
+        \\    if (forward()) |st| { return st.size; } else |err| return err;
+        \\}
+        \\export fn start() u64 {
+        \\    const n = size() catch |err| return if (err == error.Denied) 73 else 91;
+        \\    return n;
+        \\}
+        },
+        .{ .path = "file.zig", .bytes = "" },
+    };
+    const first = "pub const Stat = struct { inode: u64, size: u64 };";
+    const swapped = "pub const Stat = struct { size: u64, inode: u64 };";
+    const signature = "pub const Error = error{Lost,Denied}; pub fn stat() Error!Stat { ";
+    const success = "return .{ .inode = 17, .size = 42 }; }";
+    files[1].bytes = first ++ signature ++ success;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = swapped ++ signature ++ success;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = swapped ++ signature ++ "return error.Denied; }";
+    try tests.checkFiles(&s, &files, "start", 73);
+    files[1].bytes = swapped ++ signature ++ "return error.Lost; }";
+    try tests.checkFiles(&s, &files, "start", 91);
+    try testing.expect(s.committed.?.reused > 0);
+}
+
 test "fallible records borrow caller bytes across try, forwarding and edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1302,6 +1334,7 @@ test "fallible record forwarding preserves nominal identity and local borrows" {
     const local = prefix ++ "fn bad() !R { var a = [_]u8{1}; a[0] = 3; ";
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return wrap(&a); }", "main"));
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const r = try wrap(&a); return r; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "if (wrap(&a)) |r| { return r; } else |err| return err; }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const S = struct { buf: []const u8 }; fn bad() !S { return wrap(\"abc\"); }", "main"));
 }
 

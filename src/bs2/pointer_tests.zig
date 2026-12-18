@@ -1,5 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const Io = std.Io;
 const testing = std.testing;
 
 const ir = @import("ir");
@@ -7,6 +8,27 @@ const memory = @import("memory");
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "integer array pointers retain address and length on slice return" {
+    const source =
+        \\fn view(comptime P: type, comptime n: usize, addr: usize) error{Full}![]u16 {
+        \\    const T = @typeInfo(P).pointer.child;
+        \\    const alignment = 8;
+        \\    const ptr: *align(alignment) [n]T = @ptrFromInt(addr);
+        \\    return ptr;
+        \\}
+        \\export fn start() u8 {
+        \\    const empty = view([]u16, 0, 18446744073709551608) catch return 1;
+        \\    if (empty.len != 0 or @intFromPtr(empty.ptr) != 18446744073709551608) return 2;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "3, 32", @as(tests.Outcome, 35) },
+        .{ "0, 34", @as(tests.Outcome, error.ReachedUnreachable) },
+        .{ "0, 0", @as(tests.Outcome, error.ReachedUnreachable) },
+    }) |case| try tests.checkSource(&s, source ++ "const x = view([]u16, " ++ case[0] ++ ") catch return 3; return @intCast(@intFromPtr(x.ptr) + x.len); }", "start", case[1]);
+}
 
 test "fallible many pointers preserve high addresses and check the specialized alignment" {
     const source =
@@ -423,6 +445,70 @@ test "imported pointer loads and stores follow edits to embedded storage" {
     }
     files[0].bytes = root ++ "fn advance(r: *const R, by: u64) u64 { r.pos += by; return r.pos; }";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "borrowed stat projects the enum and size across optional timestamp edits" {
+    const root =
+        \\const R = @import("File.zig").Stat;
+        \\const Ops = struct { read: *const fn (*const R) u64 };
+        \\fn ops() Ops { return .{ .read = read }; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+    ;
+    const caller = root ++ "fn read(r: *const R) u64 { if (r.kind == .file) return r.size; return 0; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "File.zig", .bytes =
+        \\const Io = @import("Io.zig");
+        \\const Options = @import("Options.zig");
+        \\const Permissions = Options.Mode orelse if (Options.Bits != u0) enum(Options.Bits) { default_file = 0o666, default_dir = 0o777, _ } else enum(u0) { none };
+        \\const Kind = enum { block_device, character_device, directory, named_pipe, sym_link, file, unix_domain_socket, whiteout, door, event_port, unknown };
+        \\pub const Stat = struct {
+        \\    inode: u64, nlink: u32, size: u64, permissions: Permissions, kind: Kind,
+        \\    atime: ?Io.Timestamp, mtime: Io.Timestamp, ctime: Io.Timestamp, block_size: u32,
+        \\};
+        },
+        .{ .path = "Io.zig", .bytes = "" },
+        .{ .path = "Options.zig", .bytes =
+        \\const root = @import("root");
+        \\pub const Mode: ?type = if (@hasDecl(root, "override")) root.override else null;
+        \\pub const Bits = u32;
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ Io.Timestamp, struct { nanoseconds: i96, extra: u8 } }, .{ "nanoseconds: i96", "nanoseconds: i96, extra: u8" }) |Stamp, fields| {
+        const R = if (tests.native and Stamp == Io.Timestamp) Io.File.Stat else struct {
+            inode: u64,
+            nlink: u32,
+            size: u64,
+            permissions: u32,
+            kind: Io.File.Kind,
+            atime: ?Stamp,
+            mtime: Stamp,
+            ctime: Stamp,
+            block_size: u32,
+        };
+        files[2].bytes = "pub const Timestamp = struct { " ++ fields ++ " };";
+        try s.beginFiles(&files, "start");
+        const unit = s.state.building.units.get("root.zig:read").?;
+        try testing.expect(unit.state == .ready);
+        var cells: [@sizeOf(R)]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const ptr = try mem.alloc(@sizeOf(R), @alignOf(R));
+        var scratch: [32]u64 = undefined;
+        try mem.store(ptr + @offsetOf(R, "kind"), 1, @backingInt(Io.File.Kind.directory));
+        try testing.expectEqual(0, try unit.state.ready.executeMemory(&.{ptr}, &.{}, &scratch, 4, &mem, &.{}));
+        try mem.store(ptr + @offsetOf(R, "kind"), 1, @backingInt(Io.File.Kind.file));
+        try mem.store(ptr + @offsetOf(R, "size"), 8, 0x12345678ffffffff);
+        try testing.expectEqual(0x12345678ffffffff, try unit.state.ready.executeMemory(&.{ptr}, &.{}, &scratch, 4, &mem, &.{}));
+        try s.generate();
+        testing.allocator.free(try s.finish());
+    }
+    // A non-null override must not keep the fallback's offsets.
+    files[0].bytes = "pub const override = u64;" ++ caller;
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    files[0].bytes = root ++ "fn read(r: *const R) u64 { _ = r.atime; return r.size; }";
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
 }
 
 test "default callback borrows an imported embedded receiver across layout edits" {

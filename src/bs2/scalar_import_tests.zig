@@ -360,7 +360,7 @@ test "private integer results follow imported aliases through redirects and fail
         files[5].bytes = "pub const fd_t = i8;";
         try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
         files[5].bytes = "pub const fd_t = enum(i32) { value = 142 };";
-        try testing.expectError(if (wrapper.len == 0) error.UnsupportedExpression else error.UnsupportedSignature, s.compileFiles(&files, "start"));
+        try testing.expectError(if (wrapper.len == 0) error.UnsupportedExpression else error.TypeMismatch, s.compileFiles(&files, "start"));
         files[5].bytes = original;
         try tests.checkFiles(&s, &files, "start", 142);
         try testing.expectEqual(2, s.committed.?.reused);

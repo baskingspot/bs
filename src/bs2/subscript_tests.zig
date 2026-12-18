@@ -206,6 +206,40 @@ test "returned nested slices cannot escape the backing frame or publish an unrel
     , "main"));
 }
 
+test "local slice length writes preserve copies and bound subsequent accesses" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "u8", "u32" }) |elem| {
+        const prefix = "export fn main() usize { var data = [_]" ++ elem ++ "{ 1, 2, 3, 4 }; var view: []" ++ elem ++ " = &data; ";
+        try tests.checkSource(&s, prefix ++
+            \\const copy = view;
+            \\view.len = 2;
+            \\view[1] = 37;
+            \\if (copy.len != 4 or copy[1] != 37 or copy[3] != 4) return 0;
+            \\return view.len;
+            \\}
+        , "main", 2);
+        try tests.checkSource(&s, prefix ++ "view.len = 2; view[2] = 9; return view.len; }", "main", error.OutOfBounds);
+    }
+    try tests.checkSource(&s,
+        \\fn trim(n: usize) usize {
+        \\    var view: []const u8 = "abcd";
+        \\    if (n != 4) view.len = 3;
+        \\    while (view.len > n) view.len -= 1;
+        \\    return view.len;
+        \\}
+        \\export fn main() usize { return trim(1) * 100 + trim(5) * 10 + trim(4); }
+    , "main", 134);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() usize {
+        \\    var data = [_]u8{ 1, 2 };
+        \\    const view: []u8 = &data;
+        \\    view.len = 1;
+        \\    return view.len;
+        \\}
+    , "main"));
+}
+
 test "empty array pointers initialize and reset writable slice descriptors" {
     var s = Session.init(gpa);
     defer s.deinit();

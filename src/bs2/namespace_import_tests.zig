@@ -50,6 +50,55 @@ test "factory method returns a borrowed element at the captured stride" {
     ++ tail, "start"));
 }
 
+test "fallible factory pointers preserve stride and borrows through forwarding and try" {
+    const head =
+        \\const Allocator = struct { const Error = error{OutOfMemory}; };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = []T;
+        \\        items: Slice,
+        \\        fn init(buf: Slice) Self { return .{ .items = buf }; }
+        \\        fn last(self: *Self) *T { return &self.items[self.items.len - 1]; }
+        \\        fn get(self: *Self, fail: bool) Allocator.Error!*T {
+        \\            if (fail) return error.OutOfMemory;
+        \\            return self.last();
+        \\        }
+        \\        fn forward(self: *Self, fail: bool) Allocator.Error!*T {
+    ;
+    const tail =
+        \\        }
+        \\        fn put(self: *Self, fail: bool, value: T) Allocator.Error!void {
+        \\            const p = try self.forward(fail);
+        \\            p.* = value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 3, 5, 7 };
+        \\    var b = [_]u32{ 11, 13 };
+        \\    var x = List(u8).init(&a);
+        \\    var y = List(u32).init(&b);
+        \\    x.put(false, 23) catch return 1;
+        \\    y.put(false, 70001) catch return 2;
+        \\    if (b[0] != 11 or b[1] != 70001) return 3;
+        \\    if (a[0] != 3 or a[1] != 5 or a[2] != 23) return 4;
+        \\    y.put(true, 42) catch return if (b[1] == 70001) 0 else 5;
+        \\    return 6;
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return self.get(fail);" ++ tail, "start", 0);
+    try tests.checkSource(&s, head ++ "return try self.get(fail);" ++ tail, "start", 0);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var buf = [_]T{ self.items[0] }; if (fail) return error.OutOfMemory; return &buf[0];" ++ tail, "start"));
+    const local = head ++ "var buf = [_]T{ self.items[0] }; var tmp = Self.init(&buf);";
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return tmp.get(fail);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const p = try tmp.get(fail); return p;" ++ tail, "start"));
+}
+
 test "optional enum factory arguments distinguish aliases and direct method calls" {
     const source =
         \\const Mode = enum { a, b };

@@ -730,6 +730,28 @@ test "nested aliases preserve the error set and slice payload" {
     try testing.expectError(error.UnsupportedSignature, s.begin(caller ++ "\nfn Identity(comptime _: type) type { return u32; }", "start"));
 }
 
+test "nested type calls preserve runtime optional slices" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Identity(comptime T: type) type { return T; }
+        \\fn tail(xs: anytype, n: usize) ?Identity(Identity(@TypeOf(xs))) {
+        \\    if (n > xs.len) return null;
+        \\    return @ptrCast(@alignCast(xs[n..]));
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 13, 211, 9 };
+        \\    const xs: []u8 = &a;
+        \\    if (tail(xs, 4) != null) return 1;
+        \\    const t = tail(xs, 1) orelse return 2;
+        \\    if (t.len != 2) return 3;
+        \\    return t[0];
+        \\}
+    , "start", 211);
+}
+
 test "anonymous comptime enum members select distinct instances across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
