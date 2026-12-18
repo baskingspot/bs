@@ -583,6 +583,20 @@ const UnionType = struct {
         return record;
     }
 
+    // Payload instructions belong to the declaration, initializer instructions to the caller.
+    fn payloadRecord(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?*const Program.Record {
+        if (try ty.qualifiedRecord(s, ref)) |record| return record;
+        if (ty.file == s.file) return null;
+        const p = &ty.file.program;
+        const inst = namespace.structIndex(&p.zir, ref) orelse return null;
+        if (try p.recordType(inst)) |record| return record;
+        const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(ty.file.path).?, .container = inst, .name = null };
+        const layout = try PointerLayout.resolve(s, ns, 0);
+        try s.visit(layout.reached);
+        const record = try layout.materialize(s, ns, .global);
+        return record;
+    }
+
     fn fieldAlignment(ty: *const UnionType, storage: Layout.Union, base: ?std.mem.Alignment, elem: Program.Element) ?std.mem.Alignment {
         return storage.layout.fieldPointer(if (ty.kind == .@"extern") .@"extern" else .auto, base, storage.payload_offset, elem.layout().alignment, null);
     }
@@ -6046,14 +6060,14 @@ const LayoutQuery = struct {
                 // A sibling record can need imports for its fields even when
                 // no code constructs a value or evaluates its defaults.
                 const p = &ty.file.program;
-                if (q.scalar) |ctx| if (namespace.structIndex(&p.zir, ref)) |inst| {
+                if (namespace.structIndex(&p.zir, ref)) |inst| {
                     if (p.zir.getStructDecl(inst).layout == .auto and try p.recordType(inst) == null) {
                         const ns: Files.Namespace = .{ .file = q.sema.files.by_path.getIndex(ty.file.path).?, .container = inst, .name = null };
                         const layout = try PointerLayout.resolve(q.sema, ns, depth + 1);
-                        try ctx.walk.reached.appendSlice(q.sema.arena, layout.reached);
+                        if (q.scalar) |ctx| try ctx.walk.reached.appendSlice(q.sema.arena, layout.reached) else try q.sema.visit(layout.reached);
                         break :blk layout.layout;
                     }
-                };
+                }
                 break :blk (try q.shape(ref, depth + 1, shapes)).layout;
             };
             payload.size = @max(payload.size, field.size);
@@ -10576,10 +10590,9 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
         if (opcode == .union_decl) {
             const ty = try s.namedUnion(def.file, i);
             if (ty.kind != .tagged) return error.UnsupportedSignature;
-            // Qualified payloads resolve in the union's file, never in the caller.
             if (def.file != s.file or def.file != owner) {
                 for (ty.fields.values()) |field| if (field.toIndex()) |inst| {
-                    if (def.file.program.tag(inst) != .field_ptr_load) return error.UnsupportedUnionType;
+                    if (def.file.program.tag(inst) != .field_ptr_load and namespace.structIndex(&def.file.program.zir, field) == null) return error.UnsupportedUnionType;
                 };
             }
             try s.visit(reached.items);
@@ -11328,7 +11341,7 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
     const payload = try s.arena.create(Local);
     const p = &s.file.program;
     const operand = items[0].operand;
-    if (try owner.qualifiedRecord(s, ty)) |record| {
+    if (try owner.payloadRecord(s, ty)) |record| {
         const i = operand.toIndex() orelse return error.TypeMismatch;
         payload.* = init: {
             if (p.tag(i) == .struct_init and !s.locals.contains(operand)) {
@@ -24703,13 +24716,18 @@ const PointerLayout = struct {
                 try reached.appendSlice(s.arena, walk.reached.items);
                 break :blk ptr.passing();
             };
-            break :blk if (try pointer.decode(&p.zir, child)) |ptr| ptr.passing else null;
+            const ptr = try pointer.decode(&p.zir, child) orelse break :blk null;
+            if (field != null and child != ref and ptr.passing.isSingle() and !ptr.passing.acceptsZero()) {
+                field.?.value = if (ptr.elem == .anyopaque_type)
+                    .{ .optional_context = ptr.passing == .writable }
+                else
+                    .{ .optional_storage = .{ .layout = (Program.Scalar{ .integer = usize_type }).layout(), .presence = null } };
+            }
+            break :blk ptr.passing;
         };
         if (passing) |mode| {
             const word = (Program.Scalar{ .integer = usize_type }).layout();
             const layout = if (mode.isSlice()) try word.array(2) else word;
-            if (field != null and child != ref and mode.isSingle() and !mode.acceptsZero())
-                field.?.value = .{ .optional_storage = .{ .layout = word, .presence = null } };
             return payloadLayout(layout, child != ref and mode.acceptsZero());
         }
         const ty = p.typeValue(child);
@@ -38841,7 +38859,7 @@ fn unionMember(s: *Sema, slot: UnionSlot, name: []const u8) !Program.Record.Fiel
 fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program.Record.FieldType {
     const ty = owner.fields.get(name) orelse return error.MissingMember;
     if (ty == .void_type) return .{ .scalar = .void_value };
-    if (try owner.qualifiedRecord(s, ty)) |record| return .{ .record = record };
+    if (try owner.payloadRecord(s, ty)) |record| return .{ .record = record };
     if (try owner.slicePayload(ty)) |elem| return .{ .slice = .{ .elem = elem, .writable = false } };
     const p = &s.file.program;
     if (owner.arrayPayload(ty)) {
@@ -40821,7 +40839,7 @@ const UnionDispatch = struct {
             if (sel.capture != .none) {
                 var value: Local = .void_value;
                 if (field != .void_type) {
-                    const scalar = try unionScalar(p, field);
+                    const scalar = try unionScalar(&d.ty.file.program, field);
                     value = if (sel.capture == .by_ref) blk: {
                         if (!d.by_ref or scalar != .integer or sel.whole_union) return error.UnsupportedUnionType;
                         break :blk .{ .pointer = .{ .ptr = d.payload, .ty = scalar.integer, .writable = true, .local_storage = true } };

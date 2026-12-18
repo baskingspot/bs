@@ -2241,6 +2241,41 @@ test "indirect calls snapshot imported tagged unions and check nominal parameter
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "callback snapshots follow imported union payload layouts across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\const Handle = @import("handle.zig");
+        \\pub const Op = union(enum) {
+        \\    none, send: Send,
+        \\    const Send = struct { handle: Handle, code: u32, arg: ?*anyopaque };
+        \\};
+        \\pub const Other = union(enum) { none, send: Op.Send };
+        \\pub const Table = struct { call: *const fn (Op) usize };
+    ;
+    const valid = api ++ "pub const Input = Op;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn run(op: api.Input) usize {
+        \\    if (op != .send or op.send.code != 42 or op.send.handle.id != 7) return 1;
+        \\    return @sizeOf(api.Op);
+        \\}
+        \\export fn start() usize {
+        \\    const table = api.Table{ .call = run };
+        \\    return table.call(.{ .send = .{ .handle = .{ .id = 7 }, .code = 42, .arg = null } });
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = valid },
+        .{ .path = "handle.zig", .bytes = "id: u8," },
+    };
+    try tests.checkFiles(&s, &files, "start", 24);
+    files[2].bytes = "id: u64,";
+    try tests.checkFiles(&s, &files, "start", 32);
+    files[1].bytes = api ++ "pub const Input = Other;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "indirect calls return imported tagged unions through the success slot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
