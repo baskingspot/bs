@@ -2758,6 +2758,12 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
             arg.* = .{ .ref = ref };
             continue;
         };
+        // A switch in a forwarding helper needs the concrete argument.
+        // Leave the original call for Sema instead of substituting types.
+        if (bindings != null and scope == null) {
+            const body = call.argument(p.zir, i);
+            if (body.len >= 2 and p.tag(body[body.len - 2]) == .switch_block) return null;
+        }
         const ty = try call.typeArgument(p.zir, i);
         arg.* = switch (ty) {
             .parameter => |slot| blk: {
@@ -3342,7 +3348,7 @@ fn reifiedInt(p: *const Program, ty: generic.Type, sig: *const Signature) !Int {
         else => return error.UnsupportedSignature,
     };
     const bits = try Signature.dimension(sig.instance, p, query.params, bin.rhs, 0);
-    if (bits > 128 or (sign == .signed and bits == 0)) return error.UnsupportedSignature;
+    if (bits > std.math.maxInt(u16) or (sign == .signed and bits == 0)) return error.UnsupportedSignature;
     return Int.init(sign, @intCast(bits));
 }
 
@@ -4104,6 +4110,11 @@ pub const Signature = struct {
             sig.result = .{ .wide = int };
             return;
         };
+        if (spec.wrapper == .plain and spec.result == .reify_int) {
+            const int = try p.reifiedInt(spec.result, sig);
+            sig.result = if (int.bits() > 64) .{ .wide = int } else .{ .scalar = .{ .integer = int } };
+            return;
+        }
         const ty = try p.resolveValueType(spec.result, sig);
         if (ty == .integer and ty.integer.isWordPair()) {
             const int = ty.integer;
@@ -4714,6 +4725,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     if (body.len >= 2 and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         const last = body[body.len - 2];
         if (try p.result(body) == last.toRef()) {
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .call) {
+                const call = try generic.directCall(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
+                return resolver.computedResult(decl, call, &.{});
+            }
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and
                 (p.tag(last) == .typeof_builtin or (p.tag(last) == .extended and p.data(last).extended.opcode == .typeof_peer)))
                 return resolver.queryResult(decl, last, &.{}, &.{});

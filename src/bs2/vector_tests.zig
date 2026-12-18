@@ -565,6 +565,28 @@ test "integer vector literals preserve lane order and signed widening" {
     inline for (0..8) |i| try checkLane(i);
 }
 
+test "integer vector casts check even unobserved lanes and truncate independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const probe =
+        \\noinline fn probe(x: i16, y: i16) u8 {
+        \\    var v = @Vector(3, i16){ x, -257, y };
+        \\    const low: @Vector(3, i8) = @truncate(@as(*volatile @Vector(3, i16), &v).*);
+        \\    if (low[1] != -1) return 1;
+        \\    const checked: @Vector(3, u8) = @intCast(@Vector(3, i16){ x, 0, y });
+        \\    return checked[0];
+        \\}
+    ;
+    inline for ([_][2]i16{ .{ 255, 0 }, .{ 128, 255 }, .{ 256, 0 }, .{ 42, -1 }, .{ 42, 256 } }) |lanes| {
+        const source = probe ++ std.fmt.comptimePrint("export fn main() u8 {{ return probe({d}, {d}); }}", .{ lanes[0], lanes[1] });
+        const expected: tests.Outcome = if (std.math.cast(u8, lanes[1]) == null) error.OutOfRange else std.math.cast(u8, lanes[0]) orelse error.OutOfRange;
+        const image = try s.compile(source, "main");
+        defer testing.allocator.free(image);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", expected, image);
+        if (tests.native) try tests.execute(image, if (expected) |n| .{ .exited = @intCast(n) } else |_| .{ .signal = .ILL });
+    }
+}
+
 fn checkLane(comptime i: usize) !void {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -126,20 +126,24 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
         } else if (!(ty.elem == .u8_type and ty.sentinel == .zero_u8) and !(ty.elem == .usize_type and ty.sentinel == .zero_usize)) return error.UnsupportedSignature;
         return .{ .passing = ty.passing, .elem = ty.elem };
     }
-    var flags = ptr.flags;
-    flags.is_mutable = false;
-    if (ptr.size == .one) flags.is_volatile = false;
-    flags.is_allowzero = false;
-    if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
-    const info = zir.extraData(Inst.PtrType, ptr.payload_index);
-    if (ptr.flags.is_volatile) _ = try Program.intType(info.data.elem_type);
+    const elem = try plainChild(zir, ptr);
+    if (ptr.flags.is_volatile) _ = try Program.intType(elem);
     const passing: Passing = switch (ptr.size) {
         .one => .forSingle(ptr.flags.is_mutable, ptr.flags.is_volatile),
         .c => if (ptr.flags.is_mutable) .mutable_c else .c,
         .many => .forMany(!ptr.flags.is_mutable, false),
         .slice => .forSlice(!ptr.flags.is_mutable, false),
     };
-    return .{ .passing = try passing.qualified(ptr.flags.is_allowzero), .elem = info.data.elem_type };
+    return .{ .passing = try passing.qualified(ptr.flags.is_allowzero), .elem = elem };
+}
+
+pub fn plainChild(zir: *const Zir, ptr: @FieldType(Inst.Data, "ptr_type")) !Inst.Ref {
+    var flags = ptr.flags;
+    flags.is_mutable = false;
+    if (ptr.size == .one) flags.is_volatile = false;
+    flags.is_allowzero = false;
+    if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+    return zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
 }
 
 pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, void);

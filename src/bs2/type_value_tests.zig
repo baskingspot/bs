@@ -982,6 +982,64 @@ test "slice reflection checks the active payload and computed optional type" {
     try testing.expectError(error.TypeMismatch, session.beginFiles(&reflectionFiles(prefix ++ "const z: ?u8 = end([:0]u16); return z.?; }"), "start"));
 }
 
+test "a type argument selected by a switch preserves signedness and width" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn identity(comptime T: type) type { return T; }
+        \\fn Wide(comptime T: type) type {
+        \\    return identity(switch (@typeInfo(T)) {
+        \\        .int => |i| @Int(i.signedness, 1 + i.bits),
+        \\        .float => T,
+        \\        else => @compileError("not numeric"),
+        \\    });
+        \\}
+        \\fn gap(comptime T: type, a: T, b: T) Wide(T) {
+        \\    return switch (@typeInfo(T)) {
+        \\        .int => |i| switch (i.signedness) {
+        \\            .signed => @as(Wide(T), a) - b,
+        \\            .unsigned => @as(Wide(T), @max(a, b)) - @min(a, b),
+        \\        },
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\fn widen(comptime T: type, a: T) Wide(T) { return a; }
+        \\fn sum(comptime T: type, a: T, b: T) Wide(T) { return @as(Wide(T), a) + b; }
+        \\fn twice(comptime T: type, x: T) @Int(.unsigned, @bitSizeOf(T) * 2) { return x; }
+        \\fn high(x: u2050) Wide(u2049) { return x + 17; }
+        \\export fn start() u8 {
+        \\    if (gap(i8, -128, 127) != -255) return 1;
+        \\    if (gap(u8, 1, 254) != 253) return 2;
+        \\    if (Wide(f32) != f32 or Wide(u1025) != u1026) return 3;
+        \\    if (widen(i64, -7) != -7) return 4;
+        \\    if (gap(u128, 13, 1 << 127) != (1 << 127) - 13) return 5;
+        \\    if (sum(u1024, (1 << 1024) - 3, 11) != (1 << 1024) + 8) return 6;
+        \\    if (gap(u1025, 9, 1 << 1024) != (1 << 1024) - 9) return 7;
+        \\    if (gap(i1025, -(1 << 1024), 11) != -(1 << 1024) - 11) return 8;
+        \\    if (high(1 << 2049) != (1 << 2049) + 17) return 9;
+        \\    if (twice(u1025, (1 << 1024) + 7) != (1 << 1024) + 7) return 10;
+        \\    return 42;
+        \\}
+    , "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "checked multiword arithmetic traps at the logical sign and carry bits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(x: u130) u130 { return x + 1; }
+        \\export fn start() u8 { return @truncate(add((1 << 130) - 1)); }
+    , "start", error.Overflow);
+    try tests.checkSource(&s,
+        \\fn sub(x: i191) i191 { return x - 1; }
+        \\export fn start() u8 { return if (sub(-(1 << 190)) == 0) 1 else 2; }
+    , "start", error.Overflow);
+}
+
 test "computed integer results preserve the extra bit across a call" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

@@ -734,10 +734,17 @@ const Reader = struct {
                 var consumer = next;
                 while (consumer < body.len - 1) : (consumer += 1) {
                     const tag = r.zir.instructions.items(.tag)[@backingInt(body[consumer])];
-                    if (tag != .dbg_stmt and tag != .decl_val) break;
+                    if (tag != .dbg_stmt and tag != .decl_val and tag != .min and tag != .max) break;
                 }
                 const query = r.zir.instructions.get(@backingInt(body[consumer]));
                 switch (query.tag) {
+                    .block_comptime => {
+                        // @Int can wrap both signedness and width in separate blocks.
+                        const user = r.zir.instructions.get(@backingInt(body[consumer + 1]));
+                        if (user.tag != .reify_int) return error.UnsupportedExpression;
+                        const bin = r.zir.extraData(Inst.Bin, user.data.pl_node.payload_index).data;
+                        if (bin.lhs != i.toRef() or bin.rhs != body[consumer].toRef()) return error.UnsupportedExpression;
+                    },
                     .as_node => if (r.zir.extraData(Inst.As, query.data.pl_node.payload_index).data.dest_type != i.toRef()) return error.UnsupportedExpression,
                     .size_of, .bit_size_of, .align_of => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .bitcast => if (r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression,
@@ -752,7 +759,7 @@ const Reader = struct {
             },
             .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bool_not => {},
             .negate, .negate_wrap, .bit_not, .bit_and, .bit_or, .xor, .shl, .shr => {},
-            .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => {},
+            .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .min, .max => {},
             .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {},
             else => return error.UnsupportedExpression,
         };
