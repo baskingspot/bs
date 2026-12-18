@@ -126,7 +126,29 @@ pub const Shift = enum {
     }
 };
 
-pub const FloatOp = enum { add, sub, mul, div, min, max };
+pub const FloatOp = enum {
+    add,
+    sub,
+    mul,
+    div,
+    min,
+    max,
+    rem,
+    mod,
+
+    pub fn libcall(op: FloatOp, width: Width) ?[]const u8 {
+        if (op != .rem and op != .mod) return null;
+        return if (width == .qword) "fmod" else "fmodf";
+    }
+};
+
+// Zig 0.17.1's constant folder reduces twice for negative dividends.
+// Its x86 backend instead adds the divisor once for opposite nonzero signs.
+pub fn floatMod(a: anytype, b: @TypeOf(a), folded: bool) @TypeOf(a) {
+    const r = @rem(a, b);
+    if (folded) return if (a < 0) @rem(r + b, b) else r;
+    return if (r != 0 and std.math.signbit(r) != std.math.signbit(b)) r + b else r;
+}
 
 pub fn FloatType(comptime w: Width) type {
     return switch (w) {
@@ -269,6 +291,8 @@ pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64, folded: bool)
                 .sub => lhs - rhs,
                 .mul => lhs * rhs,
                 .div => lhs / rhs,
+                .rem => @rem(lhs, rhs),
+                .mod => floatMod(lhs, rhs, folded),
                 .min, .max => {
                     // Debug x86 keeps lhs on ties; Zig's constant folder keeps rhs.
                     if (std.math.isNan(lhs)) return right;
@@ -277,7 +301,9 @@ pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64, folded: bool)
                     return if ((lhs < rhs) == (op == .min)) left else right;
                 },
             };
-            if (w == .word and !folded and std.math.isNan(result)) return 0x7e00;
+            // Unlike the half arithmetic helpers, fmodf preserves the sign
+            // of the invalid-operation NaN when narrowing back to half.
+            if (w == .word and !folded and op != .rem and op != .mod and std.math.isNan(result)) return 0x7e00;
             return @as(U, @bitCast(result));
         },
         else => unreachable,

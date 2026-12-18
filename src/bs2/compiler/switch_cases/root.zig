@@ -656,7 +656,7 @@ const Reader = struct {
                 if (cast.tag != .as_node or value != body[next].toRef() or
                     r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedExpression;
             },
-            .dbg_stmt, .int, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
+            .dbg_stmt, .int, .float, .float128, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
             .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .decl_literal, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
             .block => {

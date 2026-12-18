@@ -893,8 +893,10 @@ const ScalarValue = union(enum) {
             return .literal(try literalArithmetic(op, a, b));
         }
         const width = widerFloat(if (lhs == .float) lhs.float.width else .word, if (rhs == .float) rhs.float.width else .word);
-        const bits = ir.evalFloat(width, op, try lhs.floatBits(width, false), try rhs.floatBits(width, false), true);
-        if (comparison) return .{ .boolean = bits != 0 };
+        const a = try lhs.floatBits(width, false);
+        const b = try rhs.floatBits(width, false);
+        if (comparison) return .{ .boolean = ir.evalFloat(width, op, a, b, true) != 0 };
+        const bits = try foldFloatArithmetic(width, op, a, b);
         return .{ .float = .{ .width = width, .bits = bits } };
     }
 };
@@ -5334,10 +5336,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                     const op = try booleanOp(tag);
                     return .{ .boolean = try op.eval(.byte, @intFromBool(lhs.boolean), @intFromBool(rhs.boolean)) != 0 };
                 }
-                if (lhs.isFloat() or rhs.isFloat()) return switch (tag) {
-                    inline .add, .sub, .mul, .div => |t| lhs.binary(rhs, @field(ir.FloatOp, @tagName(t))),
-                    else => error.UnsupportedExpression,
-                };
+                if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, tag);
                 break :binop try s.arithmetic(null, tag, try s.scalarOperand(lhs), try s.scalarOperand(rhs));
             };
             return .{ .integer = .{ .number = s.knownInt(result).?, .ty = if (result == .value) result.value.ty else null } };
@@ -6763,18 +6762,45 @@ fn extendedCast(s: *Sema, target: Inst.Ref, value: Local, explicit: bool) !Progr
     return .{ .binary80 = try s.constantFloat(value, f80, explicit) };
 }
 
-fn literalArithmetic(op: ir.FloatOp, a: f128, b: f128) !f128 {
-    if (op == .div and b == 0) return error.DivisionByZero;
+fn literalArithmetic(op: Inst.Tag, a: f128, b: f128) !f128 {
+    if (b == 0 and (op == .div or op == .div_trunc or op == .div_floor or op == .div_ceil)) return error.DivisionByZero;
     return floatArithmetic(op, a, b);
 }
 
-fn floatArithmetic(op: ir.FloatOp, a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+fn foldFloatArithmetic(width: ir.Width, op: Inst.Tag, left: u64, right: u64) !u64 {
+    switch (width) {
+        inline .word, .dword, .qword => |w| {
+            const U = @Int(.unsigned, @backingInt(w));
+            const a: ir.FloatType(w) = @bitCast(@as(U, @truncate(left)));
+            const b: ir.FloatType(w) = @bitCast(@as(U, @truncate(right)));
+            return @as(U, @bitCast(try floatArithmetic(op, a, b)));
+        },
+        .byte => unreachable,
+    }
+}
+
+fn floatArithmetic(op: Inst.Tag, a: anytype, b: @TypeOf(a)) !@TypeOf(a) {
     return switch (op) {
         .add => a + b,
         .sub => a - b,
         .mul => a * b,
         .div => a / b,
-        .min, .max => unreachable, // Extrema compare before coercing the winner.
+        .div_floor => @floor(a / b),
+        .div_ceil => @ceil(a / b),
+        .div_trunc => @trunc(a / b),
+        .div_exact => {
+            if (b == 0) return error.DivisionByZero;
+            if (@rem(a, b) != 0) return error.UnexpectedRemainder;
+            return @trunc(a / b);
+        },
+        .rem => @rem(a, b),
+        .mod => ir.floatMod(a, b, true),
+        .mod_rem => {
+            const r = @rem(a, b);
+            if (!(a >= 0 and b >= 0) and r != 0) return error.UnsupportedSignedDivision;
+            return r;
+        },
+        else => error.UnsupportedExpression,
     };
 }
 
@@ -9305,16 +9331,36 @@ fn bindMath(s: *Sema, name: []const u8) !void {
     s.next_order += 1;
 }
 
-fn floatBinary(s: *Sema, op: ir.FloatOp, width: ir.Width, lhs: Local, rhs: Local) !ir.Ref {
+fn floatBinary(s: *Sema, tag: Inst.Tag, width: ir.Width, lhs: Local, rhs: Local) !ir.Ref {
     const l = try s.coerceFloat(lhs, width);
     const r = try s.coerceFloat(rhs, width);
     const a = s.values.items[l].kind;
     const b = s.values.items[r].kind;
     if (a == .constant and b == .constant) {
-        const bits = ir.evalFloat(width, op, a.constant, b.constant, true);
+        const bits = try foldFloatArithmetic(width, tag, a.constant, b.constant);
         return s.add(.{ .width = width, .kind = .{ .constant = bits } });
     }
-    return s.add(.{ .width = width, .kind = .{ .float_binary = .{ .op = op, .lhs = l, .rhs = r } } });
+    const op: ir.FloatOp = switch (tag) {
+        inline .add, .sub, .mul, .div, .rem, .mod => |t| @field(ir.FloatOp, @tagName(t)),
+        .div_floor, .div_ceil, .div_trunc, .div_exact => .div,
+        .mod_rem => return error.UnsupportedSignedDivision,
+        else => return error.UnsupportedExpression,
+    };
+    if (tag == .div_exact) {
+        if (b == .constant and ir.floatValue(width, b.constant) == 0) return error.DivisionByZero;
+        // A rounded quotient can be integral even for an inexact division.
+        // Check the remainder itself, ignoring the sign of an exact zero.
+        const mag = try s.floatSign(try s.emitFloatBinary(.rem, width, l, r), true);
+        const word = if (width == .qword) mag else try s.add(.{ .width = .qword, .kind = .{ .widen = mag } });
+        _ = try s.add(.{ .width = .qword, .kind = .{ .check_exact = word } });
+    }
+    const result = try s.emitFloatBinary(op, width, l, r);
+    return switch (tag) {
+        .div_floor => s.floatUnary(.floor, result),
+        .div_ceil => s.floatUnary(.ceil, result),
+        .div_trunc, .div_exact => s.floatUnary(.trunc, result),
+        else => result,
+    };
 }
 
 fn floatUnary(s: *Sema, op: ir.FloatUnary, operand: ir.Ref) !ir.Ref {
@@ -9322,6 +9368,11 @@ fn floatUnary(s: *Sema, op: ir.FloatUnary, operand: ir.Ref) !ir.Ref {
     if (input.kind == .constant) return s.add(.{ .width = input.width, .kind = .{ .constant = op.bits(input.width, input.kind.constant, true) } });
     if (op.libcall(input.width)) |name| try s.bindMath(name);
     return s.add(.{ .width = input.width, .kind = .{ .float_unary = .{ .op = op, .operand = operand } } });
+}
+
+fn emitFloatBinary(s: *Sema, op: ir.FloatOp, width: ir.Width, l: ir.Ref, r: ir.Ref) !ir.Ref {
+    if (op.libcall(width)) |name| try s.bindMath(name);
+    return s.add(.{ .width = width, .kind = .{ .float_binary = .{ .op = op, .lhs = l, .rhs = r } } });
 }
 
 fn mulAddLane(s: *Sema, a: ir.Ref, b: ir.Ref, c: ir.Ref) !ir.Ref {
@@ -9692,21 +9743,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (lhs == .int_vector and rhs == .int_vector) return s.vectorArithmetic(tag, lhs.int_vector, rhs.int_vector);
             if (lhs == .float_vector and rhs == .float_vector) {
                 if (lhs.float_vector.len != rhs.float_vector.len) return error.TypeMismatch;
-                const op: ir.FloatOp = switch (tag) {
-                    inline .add, .sub, .mul => |op| @field(ir.FloatOp, @tagName(op)),
-                    .div, .div_floor, .div_trunc, .div_ceil => .div,
-                    else => return error.UnsupportedVectorValue,
-                };
                 const refs = try s.arena.alloc(ir.Ref, lhs.float_vector.len);
                 for (lhs.float_vector, rhs.float_vector, refs) |a, b, *lane| {
                     const width = widerFloat(s.values.items[a].width, s.values.items[b].width);
-                    const result = try s.floatBinary(op, width, .{ .float = a }, .{ .float = b });
-                    lane.* = switch (tag) {
-                        .div_floor => try s.floatUnary(.floor, result),
-                        .div_trunc => try s.floatUnary(.trunc, result),
-                        .div_ceil => try s.floatUnary(.ceil, result),
-                        else => result,
-                    };
+                    lane.* = try s.floatBinary(tag, width, .{ .float = a }, .{ .float = b });
                 }
                 return .{ .float_vector = refs };
             }
@@ -9718,10 +9758,6 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 ptr.ptr = try s.offsetPtr(ptr.ptr, index, ptr.elem.layout().size, if (tag == .sub) .sub else .add);
                 return .{ .slice_ptr = ptr };
             }
-            const op = switch (tag) {
-                inline .add, .sub, .mul, .div => |op| @field(ir.FloatOp, @tagName(op)),
-                else => return error.UnsupportedExpression,
-            };
             if (lhs == .extended_pair or rhs == .extended_pair) return error.UnsupportedExpression;
             if (lhs == .extended_float or rhs == .extended_float) {
                 const quad = (lhs == .extended_float and lhs.extended_float == .binary128) or (rhs == .extended_float and rhs.extended_float == .binary128);
@@ -9729,15 +9765,19 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const a = try s.extendedCast(target, lhs, false);
                 const b = try s.extendedCast(target, rhs, false);
                 return .{ .extended_float = switch (a) {
-                    inline else => |x, kind| @unionInit(Program.ExtendedFloat, @tagName(kind), floatArithmetic(op, x, @field(b, @tagName(kind)))),
+                    inline else => |x, kind| @unionInit(Program.ExtendedFloat, @tagName(kind), try floatArithmetic(tag, x, @field(b, @tagName(kind)))),
                 } };
             }
             const width = s.floatPeer(lhs, rhs) orelse {
+                if (lhs != .float_literal and rhs != .float_literal) return switch (tag) {
+                    .add, .sub, .mul, .div => error.TypeMismatch,
+                    else => error.UnsupportedExpression,
+                };
                 const a = try floatLiteral(lhs);
                 const b = try floatLiteral(rhs);
-                return .{ .float_literal = try literalArithmetic(op, a, b) };
+                return .{ .float_literal = try literalArithmetic(tag, a, b) };
             };
-            return .{ .float = try s.floatBinary(op, width, lhs, rhs) };
+            return .{ .float = try s.floatBinary(tag, width, lhs, rhs) };
         },
         .type_info => {
             const ty = try s.arena.create(Local);

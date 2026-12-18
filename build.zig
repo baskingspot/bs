@@ -2957,7 +2957,7 @@ fn defaultZigLibDir(b: *std.Build) []const u8 {
 /// Use the pinned compiler_rt's range reduction and rounding without a system
 /// libm. Keep the big integer routines out of scalar-only executables.
 fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) void {
-    const ops = .{ "sin", "cos", "tan", "exp", "exp2", "log", "log2", "log10", "fma" };
+    const ops = .{ "sin", "cos", "tan", "exp", "exp2", "log", "log2", "log10", "fma", "fmod" };
     const rt = b.addObject(.{ .name = "compiler_rt", .use_llvm = true, .root_module = b.createModule(.{
         .root_source_file = b.path("src/bs2/math_runtime.zig"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 } }),

@@ -1,5 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const print = std.debug.print;
 const testing = std.testing;
 
 const memory = @import("memory");
@@ -7,6 +8,90 @@ const memory = @import("memory");
 const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "quarter units model signed float division without floating point division" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ f16, f32, f64 }) |F| {
+        const U = @Int(.unsigned, @bitSizeOf(F));
+        for ([_][]const u8{ "divTrunc", "divFloor", "divCeil", "rem", "mod", "divExact" }, 0..) |op, index| {
+            var arena = std.heap.ArenaAllocator.init(s.gpa);
+            defer arena.deinit();
+            const source = try arena.allocator().printSentinel(
+                \\fn calc(x: {0s}, y: {0s}) {0s} {{ return @{1s}(x, y); }}
+                \\export fn main() u8 {{ return @intFromFloat(calc(1, 1)); }}
+            , .{ @typeName(F), op }, 0);
+            try s.begin(source, "main");
+            defer s.cancel();
+            const job = while (try s.next(arena.allocator())) |job| {
+                if (job.input.values[0].kind == .parameter) break job;
+            } else return error.MissingFunction;
+            const replay = try job.input.prepareReplay();
+            const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+            const units = [_]i16{ -31, -12, -5, -1, 0, 1, 5, 12, 31 };
+            for (units) |x| for (units) |y| {
+                if (y == 0) continue;
+                errdefer print("{s} @{s}({d}/4, {d}/4)\n", .{ @typeName(F), op, x, y });
+                const a: F = @as(F, @floatFromInt(x)) * 0.25;
+                const b: F = @as(F, @floatFromInt(y)) * 0.25;
+                const result = replay.execute(&.{ @as(U, @bitCast(a)), @as(U, @bitCast(b)) }, &.{}, scratch, 1);
+                const q = @divTrunc(x, y);
+                const r = x - q * y;
+                if (index == 5 and r != 0) {
+                    try testing.expectError(error.UnexpectedRemainder, result);
+                    continue;
+                }
+                const answers = [_]i16{ q, @divFloor(x, y), -@divFloor(-x, y), r, x - @divFloor(x, y) * y, q };
+                const residual = index == 3 or index == 4;
+                var expected: F = @floatFromInt(answers[index]);
+                if (residual) expected *= 0.25;
+                if (expected == 0 and (if (residual) x < 0 else (x < 0) != (y < 0))) expected = -0.0;
+                try testing.expectEqual(@as(U, @bitCast(expected)), try result);
+            };
+        }
+    }
+}
+
+test "scalar float division rounds at operand width and reduces before adjusting signs" {
+    try checkFloatProgram(
+        \\const folded = @mod(@as(f32, 5), -3);
+        \\fn check(comptime T: type, x: T, y: T, z: T) u8 {
+        \\    if (@divTrunc(x, y) != -2 or @divFloor(x, y) != -3 or @divCeil(x, y) != -2) return 1;
+        \\    if (@divFloor(x, -y) != 2 or @divCeil(x, -y) != 3) return 2;
+        \\    if (@rem(x, y) != -0.5 or @mod(x, y) != 2.5 or @mod(-x, -y) != -2.5) return 3;
+        \\    const tiny = switch (T) { f16 => 0x1p-24, f32 => 0x1p-149, f64 => 0x1p-1074, else => unreachable };
+        \\    if (@rem(-tiny - z, y) != -tiny or @mod(-tiny - z, y) != y) return 4;
+        \\    if (@divExact(x + 0.5, y) != -2) return 10;
+        \\    const n = @rem(y, z);
+        \\    if (n == n or @divFloor(y, z) != y / z) return 5;
+        \\    return 42;
+        \\}
+        \\fn large(a: f64, b: f64) f64 { return @rem(a, b); }
+        \\fn bits(a: f16, b: f16) u16 { return @bitCast(@mod(a, b)); }
+        \\export fn main() u8 {
+        \\    if (bits(-6, 3) != 0x8000 or bits(1, 0) != 0xfe00) return 11;
+        \\    if (@mod(@as(f16, -0x1p-24), 3) != 0) return 12;
+        \\    if (folded != 2 or @as(f16, 7) % 3 != 1) return 6;
+        \\    if (@divCeil(@as(f32, 5), 3) != 2 or @divFloor(-5.0, 3.0) != -2) return 7;
+        \\    if (large(0x1p1000, 3) != 1) return 8;
+        \\    if (check(f16, -6.5, 3, 0) != 42 or check(f32, -6.5, 3, 0) != 42) return 9;
+        \\    return check(f64, -6.5, 3, 0);
+        \\}
+    );
+}
+
+test "float division rejects ambiguous percent and inexact constant quotients" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnexpectedRemainder, s.begin("export fn main() u8 { return @intFromFloat(@divExact(@as(f32, 5), 2)); }", "main"));
+    try testing.expectError(error.DivisionByZero, s.begin("export fn main() u8 { return @intFromFloat(@divExact(@as(f32, 1), -0.0)); }", "main"));
+    try testing.expectError(error.UnsupportedSignedDivision, s.begin("export fn main() u8 { return @intFromFloat(@as(f32, -5) % 3); }", "main"));
+    const bad = try s.compile("fn f(a:f16,b:f16) f16 { return @divExact(a,b); } export fn main() u8 { return @intFromBool(f(65504,3) == 0); }", "main");
+    defer testing.allocator.free(bad);
+    if (tests.native) try tests.execute(bad, .{ .signal = .ILL });
+}
 
 const from_bits =
     \\inline fn fromBits(comptime T: type, comptime bits: comptime_int) T {

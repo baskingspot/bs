@@ -118,7 +118,8 @@ const Frame = struct {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
                             if (body.kind == .call or body.kind == .divmod or body.kind == .divide_words or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
-                                (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null))
+                                (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null) or
+                                (body.kind == .float_binary and body.kind.float_binary.op.libcall(body.width) != null))
                             {
                                 f.args_intact = false;
                                 break;
@@ -228,6 +229,10 @@ const Frame = struct {
                     },
                     inline .reduce_mask, .scan_mask => |r| try f.use(r.mask, false),
                     inline .float_binary, .float_compare, .eq_bytes, .and_bytes => |b, tag| {
+                        if (tag == .float_binary and b.op.libcall(v.width) != null) {
+                            f.relocations += 1;
+                            f.args_intact = false;
+                        }
                         const vector = tag == .eq_bytes or tag == .and_bytes;
                         try f.use(if (vector) b.lhs.ref else b.lhs, false);
                         f.rax = null; // Loading lhs can overwrite a live rhs.
@@ -768,7 +773,7 @@ const Emitter = struct {
             .add, .sub => .add,
             .mul => .mul,
             .div => .div,
-            .min, .max => unreachable,
+            .min, .max, .rem, .mod => unreachable,
         } } });
         try e.fromXmm(.dword, .xmm0);
         try e.narrowHalf(.dword);
@@ -922,6 +927,51 @@ const Emitter = struct {
         try e.load(rhs);
         try e.toXmm(e.frame.values[rhs].width, second);
         return if (wide) .double else .single;
+    }
+
+    fn remainderOperand(e: *Emitter, ref: ir.Ref) !void {
+        try e.load(ref);
+        if (e.frame.values[ref].width == .word) {
+            try e.widen(.word);
+            try e.widenHalf(.dword);
+        }
+    }
+
+    fn floatRemainder(e: *Emitter, width: ir.Width, op: ir.FloatOp, lhs: ir.Ref, rhs: ir.Ref) !usize {
+        // A half remainder is exact in single precision. Widening a subnormal
+        // uses both XMM registers, so keep the other operand in R10.
+        const w: ir.Width = if (width == .word) .dword else width;
+        try e.remainderOperand(lhs);
+        try e.put(.mov_r10_rax);
+        try e.remainderOperand(rhs);
+        try e.toXmm(w, .xmm1);
+        try e.put(.mov_rax_r10);
+        try e.toXmm(w, .xmm0);
+        try e.put(.{ .call_rel32 = 0 });
+        const relocation = e.bytes.items.len - 4;
+        try e.fromXmm(w, .xmm0);
+        if (op == .mod) {
+            try e.put(.mov_r10_rax);
+            try e.remainderOperand(rhs);
+            try e.toXmm(w, .xmm1);
+            // Flipping the remainder's sign by the divisor's sign leaves
+            // an unsigned value above -0 exactly when adjustment is needed.
+            const sign: u64 = (w.mask() >> 1) + 1;
+            try e.put(.{ .mov_rdx = sign });
+            try e.put(.and_rax_rdx);
+            try e.put(.mov_rcx_rax);
+            try e.put(.mov_rax_r10);
+            try e.toXmm(w, .xmm0);
+            try e.put(.xor_rax_rcx);
+            try e.put(.cmp_rax_rdx);
+            try e.put(.{ .jcc_rel32 = .{ .condition = .below_equal, .displacement = 0 } });
+            const skip = e.bytes.items.len;
+            try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = if (w == .dword) .single else .double, .op = .add } });
+            try e.bind(skip, e.bytes.items.len);
+            try e.fromXmm(w, .xmm0);
+        }
+        if (width == .word) try e.narrowHalf(.dword);
+        return relocation;
     }
 
     fn floatLimit(e: *Emitter, limit: f64) !void {
@@ -1488,7 +1538,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     relocation += 1;
                     try e.fromXmm(v.width, .xmm0);
                 },
-                .float_binary => |b| if (v.width == .word) try e.halfBinary(b.op, b.lhs, b.rhs) else {
+                .float_binary => |b| if (b.op.libcall(v.width) != null) {
+                    rel32[relocation] = try e.floatRemainder(v.width, b.op, b.lhs, b.rhs);
+                    relocation += 1;
+                } else if (v.width == .word) try e.halfBinary(b.op, b.lhs, b.rhs) else {
                     // MIN/MAX choose their source on ties and unordered pairs.
                     // Put lhs there, restoring rhs from RAX only if lhs is NaN.
                     const extrema = b.op == .min or b.op == .max;
@@ -1506,6 +1559,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         .sub => .sub,
                         .mul => .mul,
                         .div => .div,
+                        .rem, .mod => unreachable,
                         .min => .min,
                         .max => .max,
                     } } });
