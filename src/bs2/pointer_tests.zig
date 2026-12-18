@@ -1324,6 +1324,34 @@ test "opaque context cast preserves incomplete file identity and checks alignmen
     try tests.checkSource(&s, "n: usize align(16), " ++ source, "start", error.ReachedUnreachable);
 }
 
+test "explicit casts from named opaque pointers check alignment and access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Handle = opaque {};
+        \\const R = struct { n: usize };
+    ;
+    const check =
+        \\export fn start() u8 {
+        \\    const p = open() catch return 1;
+        \\    const r: *R = @ptrCast(@alignCast(p));
+        \\    return @truncate(@intFromPtr(r));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fn open() error{Busy}!*Handle { return @ptrFromInt(24); }" ++ check, "start", 24);
+    try tests.checkSource(&s, head ++ "fn open() error{Busy}!*Handle { return @ptrFromInt(25); }" ++ check, "start", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn open() error{Busy}!*const Handle { return @ptrFromInt(24); }" ++ check, "start"));
+
+    const implicit =
+        \\fn take(_: *Other) u8 { return 0; }
+        \\fn forward(p: *Handle) u8 { return take(p); }
+        \\const Ops = struct { f: *const fn (*Handle) u8 };
+        \\export fn start() u8 { const ops = Ops{ .f = forward }; _ = ops; return 0; }
+    ;
+    try tests.checkSource(&s, head ++ "const Other = Handle;" ++ implicit, "start", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const Other = opaque {};" ++ implicit, "start"));
+}
+
 test "opaque contexts preserve access and the lifetime of slice fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

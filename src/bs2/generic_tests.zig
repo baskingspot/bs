@@ -161,8 +161,10 @@ test "optional pointer factory fields retain the caller's recursive type without
         \\b: lib.Wrap(?*Alias),
         \\c: lib.Wrap(?*Other),
         \\d: lib.Wrap(?*const Node),
+        \\e: lib.Wrap(?*anyopaque),
+        \\f: lib.Wrap(?*const anyopaque),
         \\tail: u8,
-        \\var state: Self = .{ .a = undefined, .b = undefined, .c = undefined, .d = undefined, .tail = 42 };
+        \\var state: Self = .{ .a = undefined, .b = undefined, .c = undefined, .d = undefined, .e = undefined, .f = undefined, .tail = 42 };
         \\export fn start() u8 { return state.tail; }
     ;
     const wrap = "pub fn Wrap(comptime T: type) type { return extern struct { payload: T";
@@ -176,10 +178,13 @@ test "optional pointer factory fields retain the caller's recursive type without
         const a = fields[0].ty.record;
         try testing.expectEqual(size, a.layout.size);
         try testing.expectEqual(8, a.layout.alignment);
-        try testing.expectEqual(4 * size, fields[4].offset);
+        try testing.expectEqual(6 * size, fields[6].offset);
         try testing.expect(a.sameType(fields[1].ty.record));
         try testing.expect(!a.sameType(fields[2].ty.record));
         try testing.expect(!a.sameType(fields[3].ty.record));
+        const erased = fields[4].ty.record;
+        try testing.expect(!a.sameType(erased));
+        try testing.expect(!erased.sameType(fields[5].ty.record));
         files[1].bytes = wrap ++ ", suffix: u8 }; }";
     }
 }

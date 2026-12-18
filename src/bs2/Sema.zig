@@ -25001,6 +25001,8 @@ const PointerLayout = struct {
             if (child != body[body.len - 3].toRef()) return error.UnsupportedSignature;
             const ptr = try pointer.decode(&p.zir, child) orelse return error.UnsupportedSignature;
             if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
+            if (body.len == 3 and ptr.elem == .anyopaque_type)
+                return scalarTypeValue(.{ .optional_context = ptr.passing == .writable });
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try SetWalk.path(p, body[0 .. body.len - 3], ptr.elem, &fields);
             const actual = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
@@ -33839,7 +33841,7 @@ fn emptyTupleType(s: *Sema, operand: Inst.Ref) !bool {
 fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
     const p = &s.file.program;
     const ctx = obj.incomplete_pointer;
-    if (ctx.identity != null or ctx.optional) return error.TypeMismatch;
+    if (ctx.optional) return error.TypeMismatch;
     const ptr = try pointer.decode(&p.zir, dest) orelse return error.TypeMismatch;
     if (ptr.passing != .read_only and !(ptr.passing == .writable and ctx.writable)) return error.TypeMismatch;
     if (try s.emptyTupleType(ptr.elem)) {
