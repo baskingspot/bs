@@ -110,6 +110,37 @@ test "comptime fields specialize by resolved value and replay changed defaults" 
     });
 }
 
+test "comptime option enums follow imports and compare by declaration across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const modes = @import("modes.zig");
+        \\const Compare = modes.Compare;
+        \\const Other = modes.Other;
+        \\fn score(comptime o: struct { compare: Compare = .relaxed, other: Other = .strict }) u8 {
+        \\    if (o.compare == o.other) return 1;
+        \\    return @intFromEnum(o.compare);
+        \\}
+        \\export fn start() u8 { return score(.{}) + score(.{ .compare = .strict }); }
+    };
+    const a: Session.Source = .{ .path = "a.zig", .bytes = "pub const Mode = enum(u8) { strict, relaxed = 7 };" };
+    const b: Session.Source = .{ .path = "b.zig", .bytes = "pub const Mode = enum(u8) { strict, relaxed = 42 };" };
+    const first = "pub const Compare = @import(\"a.zig\").Mode;";
+    const second = "pub const Compare = @import(\"b.zig\").Mode;";
+    const alias = "pub const Other = Compare;";
+    var modes: Session.Source = .{ .path = "modes.zig", .bytes = first ++ alias };
+    try tests.checkFiles(&s, &.{ root, modes, a, b }, "start", 8);
+    modes.bytes = second ++ alias;
+    try tests.checkFiles(&s, &.{ root, modes, a, b }, "start", 43);
+    modes.bytes = second ++ "pub const Other = @import(\"a.zig\").Mode;";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, modes, a, b }, "start"));
+    modes.bytes = second ++ "const Other = Compare;";
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&.{ root, modes, a, b }, "start"));
+    const changed: Session.Source = .{ .path = b.path, .bytes = "pub const Mode = enum(u8) { strict, other };" };
+    modes.bytes = second ++ alias;
+    try testing.expectError(error.MissingMember, s.compileFiles(&.{ root, modes, a, changed }, "start"));
+}
+
 test "optional byte fields preserve the payload across edits and distinguish equal lengths" {
     const prefix =
         \\fn first(comptime o: struct { text: ?[]const u8 = null }, fallback: u8) u8 {

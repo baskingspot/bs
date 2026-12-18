@@ -75,6 +75,8 @@ const Operand = union(enum) {
 };
 // Aliases share one declaration for the lifetime of this lowering.
 const Enum = struct {
+    const Key = struct { file: *const Files.File, index: Inst.Index };
+
     tag: Int,
     fields: std.array_hash_map.String(i128) = .empty,
 
@@ -216,6 +218,7 @@ error_file: ?*const Files.File,
 next_order: u32,
 reads: std.ArrayList(Program.Read),
 locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
+resolved_enums: std.AutoHashMapUnmanaged(Enum.Key, *const Enum),
 variables: Variables,
 location: Location,
 reason: ?Reason,
@@ -273,6 +276,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .next_order = 0,
         .reads = .empty,
         .locals = .empty,
+        .resolved_enums = .empty,
         .variables = .empty,
         .location = undefined,
         .reason = null,
@@ -1715,36 +1719,46 @@ fn castFloat(s: *Sema, value: Local, width: ir.Width) !ir.Ref {
     unreachable;
 }
 
-// An inline argument's contextual type belongs to the callee. Resolve
-// plain aliases there, including across namespace imports. As with the
-// expanded body, these reads preclude signature-only replay.
 fn inlineEnum(s: *Sema, param: Inst.Index, name: []const u8) !Local {
     const p = &s.file.program;
     const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
-    var ref = try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len));
+    const ref = try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len));
+    var fields: [names.max_fields][]const u8 = undefined;
+    const e = try s.resolveEnum(try names.read(&p.zir, ref, null, &fields));
+    const n = e.fields.get(name) orelse return error.MissingMember;
+    return .{ .enum_value = .{ .ty = e, .ref = try s.add(try s.constant(n, try e.runtimeTag())) } };
+}
+
+fn optionEnum(s: *Sema, owner: []const u8) !*const Enum {
+    // Local aliases already have precise declaration reads for replay.
+    return try s.rootEnum(owner) orelse s.resolveEnum(.decl(owner));
+}
+
+fn resolveEnum(s: *Sema, target: names.Path) !*const Enum {
+    var path = target;
+    var fields: [names.max_fields][]const u8 = undefined;
     var file = s.file;
     var reached: std.ArrayList(Files.Namespace) = .empty;
     for (0..64) |_| {
-        var fields: [names.max_fields][]const u8 = undefined;
-        const path = try names.read(&file.program.zir, ref, null, &fields);
         var origin: Files.Origin = .empty;
         const bound = try s.files.bind(.scalar, s.arena, file, path, &reached, &origin);
         file = bound.file;
         const decl = bound.decl;
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
         const body = decl.value_body orelse return error.UnsupportedSignature;
-        ref = try file.program.result(body);
+        const ref = try file.program.result(body);
         const i = ref.toIndex() orelse return error.UnsupportedSignature;
         if (body.len == 2 and body[0] == i and file.program.tag(i) == .extended and file.program.data(i).extended.opcode == .enum_decl) {
+            // Recheck each path's visibility and reachability before sharing
+            // the final declaration. Imports can retarget between revisions.
             try s.visit(reached.items);
-            const e = try s.fileEnum(file, i);
-            const n = e.fields.get(name) orelse return error.MissingMember;
-            return .{ .enum_value = .{ .ty = e, .ref = try s.add(try s.constant(n, try e.runtimeTag())) } };
+            return s.fileEnum(file, i);
         }
         for (body[0 .. body.len - 1]) |inst| switch (file.program.tag(inst)) {
             .import, .decl_val, .decl_ref, .ref, .field_ptr, .field_ptr_load => {},
             else => return error.UnsupportedSignature,
         };
+        path = try names.read(&file.program.zir, ref, null, &fields);
     }
     return error.ExpressionTooDeep;
 }
@@ -1754,6 +1768,14 @@ fn enumType(s: *Sema, i: Inst.Index) !*const Enum {
 }
 
 fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index) !*const Enum {
+    const key: Enum.Key = .{ .file = file, .index = i };
+    if (s.resolved_enums.get(key)) |ty| return ty;
+    const ty = try s.readEnum(file, i);
+    try s.resolved_enums.put(s.arena, key, ty);
+    return ty;
+}
+
+fn readEnum(s: *Sema, file: *const Files.File, i: Inst.Index) !*const Enum {
     const p = &file.program;
     var decl = try enum_decl.read(&p.zir, i);
     const count: u32 = @intCast(decl.fields.names.len);
@@ -4451,7 +4473,7 @@ fn optionValue(s: *Sema, body: []const Inst.Index, ref: Inst.Ref) !Program.Optio
         if (body.len != 2 or body[0] != index) return error.UnsupportedSignature;
         if (p.tag(index) == .decl_val) {
             const owner = try p.declName(ty);
-            const e = try s.rootEnum(owner) orelse return error.UnsupportedSignature;
+            const e = try s.optionEnum(owner);
             const i = ref.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) != .decl_literal) return error.TypeMismatch;
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -5030,7 +5052,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             return switch (item.value) {
                 .boolean => |v| .{ .boolean = try s.add(try s.constant(@intFromBool(v), byte)) },
                 .integer => |v| .{ .integer = .typed(v.ty, try s.add(try s.constant(v.number, v.ty))) },
-                .tag => |t| s.enumValue(i, try s.rootEnum(t.owner) orelse return error.UnsupportedEnum, .{ .enum_literal = t.member }),
+                .tag => |t| s.enumValue(i, try s.optionEnum(t.owner), .{ .enum_literal = t.member }),
                 .optional_bytes => |v| .{ .optional_bytes = v },
             };
         }
