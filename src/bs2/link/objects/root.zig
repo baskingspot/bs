@@ -188,7 +188,6 @@ const Resolver = struct {
         target: *[]const u8,
         offset: *u32,
         delta: i64,
-        symbol: u32,
         weak: bool,
         discarded: bool = false,
         text: ?*atom.TextReloc = null,
@@ -243,10 +242,7 @@ const Resolver = struct {
 
     fn include(r: *Resolver, member: Member, work: *std.ArrayList([]const u8)) Error!void {
         const input = member.input;
-        const start = r.pending.items.len;
         var reader = try elf_object.Reader.init(input.bytes);
-        var discarded: ?std.bit_set.Dynamic = null;
-        defer if (discarded) |*set| set.deinit(r.gpa);
         var sections: Sections = .empty;
         defer sections.deinit(r.gpa);
         for (reader.symbols) |sym| {
@@ -299,11 +295,7 @@ const Resolver = struct {
                     const slot = try r.groups.getOrPut(r.gpa, f.name);
                     if (slot.found_existing) {
                         const old = slot.value_ptr.*;
-                        if (!member.order.before(old.order)) {
-                            if (discarded == null) discarded = try std.bit_set.Dynamic.initEmpty(r.gpa, reader.symbols.len);
-                            for (f.calls.entries) |rel| discarded.?.set(rel.info.sym);
-                            continue;
-                        }
+                        if (!member.order.before(old.order)) continue;
                         for (r.pending.items[old.begin..old.end]) |*p| p.discarded = true;
                         atom_index = old.index;
                     }
@@ -367,7 +359,6 @@ const Resolver = struct {
                     ref.target_offset = @intCast(call.target_offset);
                 } else if (sym.shndx == std.elf.SHN_UNDEF or elf_object.replaceableData(sym)) {
                     try r.pending.append(r.gpa, .{
-                        .symbol = rel.info.sym,
                         .target = &ref.target,
                         .offset = &ref.target_offset,
                         .delta = call.target_offset,
@@ -437,7 +428,6 @@ const Resolver = struct {
                     if (sym.shndx == std.elf.SHN_UNDEF and sym.info.bind == .WEAK) ref.weak_addend = rel.addend;
                     try r.pending.append(r.gpa, .{
                         .weak = ref.weak_addend != null,
-                        .symbol = rel.info.sym,
                         .target = &ref.target,
                         .offset = &ref.target_offset,
                         .delta = rel.addend,
@@ -452,15 +442,13 @@ const Resolver = struct {
                 }
             }
         }
-        // A global undefined symbol can pull a member without a relocation
-        // (e.g. `.globl f`). Exclude references confined to discarded groups.
-        if (discarded) |*set| for (r.pending.items[start..]) |ref| set.unset(ref.symbol);
+        // Zig extracts by symbol, even for `.globl f` or a discarded COMDAT.
+        // Only surviving relocations require a definition after extraction.
         var i = reader.symbols.len;
         while (i != 0) {
             i -= 1;
             const sym = reader.symbols[i];
             if (sym.info.bind != .GLOBAL or sym.shndx != std.elf.SHN_UNDEF) continue;
-            if (discarded != null and discarded.?.isSet(i)) continue;
             if (sym.name >= reader.strings.len or reader.strings[sym.name] == 0) return error.InvalidObject;
             try work.append(r.gpa, std.mem.sliceTo(reader.strings[sym.name..], 0));
         }
@@ -934,7 +922,7 @@ test "both callers bind to the earliest live weak COMDAT even when pulled backwa
     }
 }
 
-test "only the selected COMDAT's RELA demands an archive provider" {
+test "a discarded COMDAT can pull a provider without requiring one" {
     var a = fixture('a', 't', 'x') ++ @as([140]u8, @splat(0));
     a[60] = 7;
     a[132] = 0x22; // Weak t owns section 5, leaving a in section 1.
@@ -969,6 +957,16 @@ test "only the selected COMDAT's RELA demands an archive provider" {
     try testing.expectEqualStrings("t", result.atoms[1].name);
     try testing.expectEqualDeep(atom.TextReloc.call("x", 2), result.atoms[1].calls[0]);
     try testing.expectEqualStrings("x", result.atoms[3].name);
+
+    // The losing group's undefined z still pulls the whole member, including
+    // its conflicting definition of a. A weak undefined z leaves it dormant.
+    const conflict = std.elf.ARMAG ++ header("z.o/") ++ fixture('z', 'a', 'b');
+    const libs = [_]Input{ .{ .name = "lib.a", .bytes = lib }, .{ .name = "conflict.a", .bytes = conflict } };
+    try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{}, &inputs, &libs, "t"));
+    b[156] = 0x22;
+    var optional = try resolve(testing.allocator, &.{}, &inputs, &libs, "t");
+    defer optional.deinit();
+    try testing.expectEqual(5, optional.atoms.len);
 
     // Wrong target, missing SHF_GROUP, empty table or unsupported patch.
     for ([_]usize{ 628, 593, 616, 184 }, [_]u8{ 2, 0, 0, 1 }) |at, value| {
