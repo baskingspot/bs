@@ -6385,6 +6385,41 @@ fn wordWithFlag(s: *Sema, op: ir.Op, sign: std.lang.Signedness, a: ir.Ref, b: ir
     return .{ result.value.ref, try s.coerce(.typed(byte, flag), usize_type) };
 }
 
+fn unaryInput(s: *Sema, arg: Inst.Ref, depth: u32) !Local {
+    const value = try s.infer(arg, depth, null);
+    if (value == .wide_int and value.wide_int.ty.isWordPair()) return .{ .wide = try s.wideOperand(value, value.wide_int.ty) };
+    return value;
+}
+
+fn countBits(s: *Sema, tag: Inst.Tag, ref: ir.Ref, bits: u8) !Operand {
+    const count: ir.BitCount = .{
+        .op = switch (tag) {
+            inline .clz, .ctz, .pop_count => |op| @field(@FieldType(ir.BitCount, "op"), @tagName(op)),
+            else => unreachable,
+        },
+        .operand = ref,
+        .bits = bits,
+    };
+    const input = s.values.items[ref].kind;
+    return .typed(byte, try s.add(.{ .width = .byte, .kind = if (input == .constant) .{ .constant = count.eval(input.constant) } else .{ .bit_count = count } }));
+}
+
+fn wideCount(s: *Sema, tag: Inst.Tag, x: Wide) !Operand {
+    const upper = try Int.init(.unsigned, x.ty.bits() - 64);
+    const hi = try s.intCast(.typed(usize_type, x.hi), upper, false);
+    const high = try s.countBits(tag, hi, @intCast(upper.bits()));
+    const low = try s.countBits(tag, x.lo, 64);
+    if (tag == .pop_count) return s.binary(.add_wrap, byte, high, low);
+
+    // The second limb contributes only when the first is entirely zero.
+    const first = if (tag == .clz) high else low;
+    const second = if (tag == .clz) low else high;
+    const mask = try s.nonzeroMask(if (tag == .clz) x.hi else x.lo);
+    const skip = try s.intCast(.typed(usize_type, mask), byte, false);
+    const keep = try s.binary(.xor, byte, .typed(byte, skip), .{ .literal = 255 });
+    return s.binary(.add_wrap, byte, first, try s.binary(.bit_and, byte, keep, second));
+}
+
 fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide) !Wide {
     const op: ir.Op = switch (tag) {
         .add, .addwrap, .add_sat => .add_wrap,
@@ -6715,8 +6750,42 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return .{ .wide = try s.maskPair(ty, value.wide.lo, value.wide.hi) };
         },
         .shl, .shr, .shl_sat => return s.inferShift(i, depth),
+        .bit_not => {
+            const arg = p.data(i).un_node.operand;
+            const value = try s.unaryInput(arg, depth + 1);
+            if (value == .wide) {
+                const x = value.wide;
+                const ones = if (x.ty.signedness() == .signed) -1 else x.ty.maximum();
+                const mask = try s.wideOperand(.{ .integer = .{ .literal = ones } }, x.ty);
+                return .{ .wide = try s.wideArithmetic(.xor, x, mask) };
+            }
+            const operand = try s.integerOperand(arg, value);
+            if (operand == .literal) {
+                s.reason = .untyped_bit_not;
+                return error.UntypedBitNot;
+            }
+            const ty = operand.value.ty;
+            if (ty == Program.zero_bit) return value;
+            const width = s.values.items[operand.value.ref].width;
+            // Signed padding tracks the sign bit, so invert it too.
+            const mask = if (ty.signedness() == .signed) width.mask() else ir.lowMask(@intCast(ty.bits()));
+            const inverted = try s.binary(.xor, width.integer(), .typed(width.integer(), operand.value.ref), .{ .literal = mask });
+            return .{ .integer = .typed(ty, inverted.value.ref) };
+        },
         .negate, .negate_wrap, .abs => |tag| {
-            const value = try s.infer(p.data(i).un_node.operand, depth + 1, null);
+            const value = try s.unaryInput(p.data(i).un_node.operand, depth + 1);
+            if (value == .wide) {
+                const x = value.wide;
+                if (tag == .abs) {
+                    if (x.ty.signedness() == .unsigned) return value;
+                    var magnitude = try s.applySign(x, try s.shiftWord(x.hi, .right_signed, .{ .literal = 63 }));
+                    magnitude.ty = x.ty.magnitude();
+                    return .{ .wide = magnitude };
+                }
+                if (tag == .negate and x.ty.signedness() == .unsigned) return error.UnsupportedExpression;
+                const zero = try s.wideOperand(.{ .integer = .{ .literal = 0 } }, x.ty);
+                return .{ .wide = try s.wideArithmetic(if (tag == .negate_wrap) .subwrap else .sub, zero, x) };
+            }
             if (tag == .negate) if (literalNumber(value)) |n| return numberLocal(try n.negate(s.arena));
             if (tag == .abs and (value == .int_vector or value == .byte_vector)) return s.vectorAbs(value);
             if (value == .int_vector) {
@@ -19080,42 +19149,24 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const operand = try s.expression(d.un_node.operand, depth + 1, null);
             return s.negate(operand, tag == .negate_wrap);
         },
+        .bit_not => return s.integerOperand(ref, try s.infer(ref, depth, null)),
         .clz, .ctz, .pop_count => |tag| {
-            const operand = try s.expression(d.un_node.operand, depth + 1, null);
-            if (operand == .literal) {
-                s.reason = .expected_fixed_integer;
-                return error.UntypedBitCount;
-            }
-            if (operand.value.ty == Program.zero_bit) return operand;
-            const count: ir.BitCount = .{
-                .op = switch (tag) {
-                    .clz => .clz,
-                    .ctz => .ctz,
-                    .pop_count => .pop_count,
-                    else => unreachable,
-                },
-                .operand = operand.value.ref,
-                .bits = @intCast(operand.value.ty.bits()),
+            const arg = d.un_node.operand;
+            const value = try s.unaryInput(arg, depth + 1);
+            const input = if (value == .wide) value.wide.ty else blk: {
+                const operand = try s.integerOperand(arg, value);
+                if (operand == .literal) {
+                    s.reason = .expected_fixed_integer;
+                    return error.UntypedBitCount;
+                }
+                if (operand.value.ty == Program.zero_bit) return operand;
+                break :blk operand.value.ty;
             };
-            const ty = try Int.init(.unsigned, std.math.log2_int(u8, count.bits) + 1);
-            const input = s.values.items[count.operand].kind;
-            return Operand.typed(ty, try s.add(.{ .width = .byte, .kind = if (input == .constant) .{ .constant = count.eval(input.constant) } else .{ .bit_count = count } }));
+            const bits: u8 = @intCast(input.bits());
+            const count = if (value == .wide) try s.wideCount(tag, value.wide) else try s.countBits(tag, value.integer.value.ref, bits);
+            return .typed(try Int.init(.unsigned, @bitSizeOf(u8) - @clz(bits)), count.value.ref);
         },
         .byte_swap, .bit_reverse => |tag| return s.reverseBits(try s.expression(d.un_node.operand, depth + 1, null), if (tag == .byte_swap) .byte_swap else .bit_reverse),
-        .bit_not => {
-            const operand = try s.expression(d.un_node.operand, depth + 1, null);
-            if (operand == .literal) {
-                s.reason = .untyped_bit_not;
-                return error.UntypedBitNot;
-            }
-            const ty = operand.value.ty;
-            if (ty == Program.zero_bit) return operand;
-            const width = s.values.items[operand.value.ref].width;
-            // Signed padding tracks the sign bit, so invert it too.
-            const mask = if (ty.signedness() == .signed) width.mask() else ir.lowMask(@intCast(ty.bits()));
-            const inverted = try s.binary(.xor, width.integer(), .typed(width.integer(), operand.value.ref), .{ .literal = mask });
-            return Operand.typed(ty, inverted.value.ref);
-        },
         // Keep spilled intermediates until the complete expression narrows.
         .add, .sub, .mul => return s.integerOperand(ref, try s.infer(ref, depth, null)),
         .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {

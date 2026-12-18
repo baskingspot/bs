@@ -3,8 +3,64 @@ const testing = std.testing;
 
 const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
+const checkSource = @import("tests.zig").checkSource;
 const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
+
+test "two-word unary operations respect logical sign, carry and zero limbs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ i65, u65, i93, u93, i127, u127, i128, u128 }) |T| {
+        const signed = @typeInfo(T).int.signedness == .signed;
+        const U = @Int(.unsigned, @bitSizeOf(T));
+        const high: U = 1 << (@bitSizeOf(T) - 1);
+        inline for ([_]U{ 0, high, high - 1, high | 0x104, 1 << 64, ~@as(U, 0) }) |raw| {
+            const x: T = @bitCast(raw);
+            const check = comptime std.fmt.comptimePrint(
+                \\    if (@clz(x) != {d} or @ctz(x) != {d} or @popCount(x) != {d}) return 1;
+                \\    if (~x != {d} or @abs(x) != {d} or -%x != {d}) return 2;
+                \\
+            , .{ @clz(x), @ctz(x), @popCount(x), ~x, @abs(x), -%x }) ++ if (signed and raw != high) std.fmt.comptimePrint("    if (-x != {d}) return 3;\n", .{-x}) else "";
+            const source = comptime std.fmt.comptimePrint(
+                \\fn run(x: {0s}) u8 {{
+                \\{2s}    return 0;
+                \\}}
+                \\export fn start() u8 {{
+                \\    const x: {0s} = {1d};
+                \\{2s}    return run(x);
+                \\}}
+            , .{ @typeName(T), x, check });
+            const image = try s.compile(source, "start");
+            defer testing.allocator.free(image);
+            if (native) try execute(image, .{ .exited = 0 });
+        }
+    }
+}
+
+test "wide counts fold before narrowing and checked negation traps only at the minimum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn count(comptime x: i93) u1 { return @popCount(@abs(x)); }
+        \\fn nested(x: u127) u8 { return @clz(@ctz(x)); }
+        \\export fn start() u8 {
+        \\    const a: u1 = @clz(@as(i65, -1));
+        \\    const b: u1 = @ctz(@as(u128, 0x10000000000000002));
+        \\    const c: u1 = count(-18446744073709551616);
+        \\    if (a != 0 or b != 1 or c != 1) return 99;
+        \\    return nested(1);
+        \\}
+    , "start", 7);
+    inline for (.{ i65, i128 }) |T| {
+        const source = comptime std.fmt.comptimePrint(
+            \\fn neg(x: {0s}) {0s} {{ return -x; }}
+            \\export fn start() u8 {{ return @intFromBool(neg({1d}) == 0); }}
+        , .{ @typeName(T), std.math.minInt(T) });
+        try checkSource(&s, source, "start", error.Overflow);
+        const folded = comptime std.fmt.comptimePrint("export fn start() u8 {{ return @clz(-@as({s}, {d})); }}", .{ @typeName(T), std.math.minInt(T) });
+        try testing.expectError(error.Overflow, s.compile(folded, "start"));
+    }
+}
 
 test "bit counts include zero and the sign bit and fit exactly the Zig result type" {
     var s = Session.init(testing.allocator);
