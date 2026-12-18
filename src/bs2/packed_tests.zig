@@ -531,6 +531,23 @@ test "a packed backing pointer aliases the local and cannot outlive it" {
     , "start"));
 }
 
+test "packed field types advance in bits while addresses stay at the host" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const P = packed struct { pad: u9, pair: packed struct { lo: u7, hi: u8 } };
+        \\        var p: P = P{ .pad = 1, .pair = .{ .lo = 2, .hi = 37 } };
+        \\    };
+        \\    if (@TypeOf(&S.p.pair.hi) != *align(4:16:4) u8) return 1;
+        \\    if (@TypeOf(&S.p.pair.lo) == *align(4:8:4) u7) return 2;
+        \\    if (@intFromPtr(&S.p.pair.hi) != @intFromPtr(&S.p.pad)) return 3;
+        \\    return S.p.pair.hi;
+        \\}
+    , "start", 37);
+}
+
 test "nested packed field borrows accumulate bit offsets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

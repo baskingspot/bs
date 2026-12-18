@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 
 const Zir = @import("frontend").Zir;
 const Inst = Zir.Inst;
+const packed_value = @import("packed_value");
 const metadata = @import("pointer_type");
 const Int = @import("types").Int;
 
@@ -22,6 +23,7 @@ pub const Reflection = struct {
     size: Size,
     attrs: Attributes,
     sentinel: ?u64 = null,
+    bit_range: ?packed_value.Range = null,
 
     pub fn init(child: Program.TypeValue, size: Size, attrs: Attributes, sentinel: ?u64) !Reflection {
         if (child.is(.noreturn_type) or (size != .one and child.is(.anyopaque_type))) return error.TypeMismatch;
@@ -33,6 +35,7 @@ pub const Reflection = struct {
 
     /// Use the runtime representation only when it preserves the entire type.
     pub fn runtimeType(ptr: Reflection) ?Program.TypeValue {
+        if (ptr.bit_range != null) return null;
         if (ptr.size == .one) {
             if (ptr.child == .array) {
                 if (ptr.attrs.is_volatile) return null;

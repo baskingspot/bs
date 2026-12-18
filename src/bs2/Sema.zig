@@ -30,6 +30,7 @@ const names = @import("names");
 const PackedInitialization = @import("packed_value").Initialization;
 const PackedLayout = @import("packed_value").Layout;
 const PackedPieces = @import("packed_value").Pieces;
+const PackedRange = @import("packed_value").Range;
 const PackedValue = @import("packed_value").Value;
 const pointer_type = @import("pointer_type");
 const Location = @import("source").Location;
@@ -3099,11 +3100,30 @@ fn localMember(s: *Sema, ordinal: usize, name: []const u8) !Program.Decl {
     return decl;
 }
 
+fn packedStaticMember(s: *Sema, field: Inst.Field) !?Inst.Ref {
+    const owner = s.namespaceOwner(field.lhs) orelse return null;
+    const zir = &s.file.program.zir;
+    const member = try names.findMember(zir, .local, zir.typeDecls(owner), zir.nullTerminatedString(field.field_name_start)) orelse return null;
+    return s.packedStaticType(owner, zir.getDeclaration(member));
+}
+
+fn packedStaticType(s: *Sema, owner: Inst.Index, decl: Program.Decl) !?Inst.Ref {
+    if (decl.kind != .@"var") return null;
+    const body = decl.type_body orelse return null;
+    const p = &s.file.program;
+    const ref = if (try p.isThisBody(body)) owner.toRef() else blk: {
+        const ty = try p.result(body);
+        if (p.tag(ty.toIndex() orelse return null) != .decl_val) return null;
+        break :blk try s.packedMemberType(p, p.zir.typeDecls(owner), ty);
+    };
+    return if (isPacked(p, ref)) ref else null;
+}
+
 fn packedSingleton(s: *Sema, owner: Inst.Index, decl: Program.Decl, walk: *ScalarWalk) !?struct { image: Program.Array, ty: PackedType } {
     const p = &s.file.program;
-    if (decl.kind != .@"var" or !isPacked(p, owner.toRef()) or !try p.isThisBody(decl.type_body orelse return null)) return null;
+    const ref = try s.packedStaticType(owner, decl) orelse return null;
     if (s.evaluation.depth != 0) return error.RuntimeArgument;
-    const ty = try s.packedLayout(.{ .file = s.file, .ref = owner.toRef() }, walk, 0);
+    const ty = try s.packedLayout(.{ .file = s.file, .ref = ref }, walk, 0);
     const bits = ty.carrier.bits();
     if (bits == 0) return error.UnsupportedDeclaration;
     const lane = if (bits > 64) usize_type else ty.carrier;
@@ -3113,7 +3133,10 @@ fn packedSingleton(s: *Sema, owner: Inst.Index, decl: Program.Decl, walk: *Scala
         @memset(bytes, 0xaa);
     } else {
         const literal = try s.readStruct(p, operand.toIndex() orelse return error.TypeMismatch);
-        if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration and !names.isThis(&p.zir, literal.ty)) return error.TypeMismatch;
+        if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration) {
+            const actual = if (names.isThis(&p.zir, literal.ty)) owner.toRef() else try s.packedMemberType(p, p.zir.typeDecls(owner), literal.ty);
+            if (actual != ref) return error.TypeMismatch;
+        }
         @memset(bytes, 0);
         _ = try s.packedRecord(ty, .{ .file = s.file, .fields = literal.fields, .baseline = decl.src_node, .words = bytes }, walk, 0);
     }
@@ -12259,7 +12282,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) {
         if (try p.callbackType(i, null)) |sig| return .{ .function_pointer_type = .{ .callback = sig } };
         const ptr = p.data(i).ptr_type;
-        if (ptr.size != .one or ptr.flags.is_allowzero or (ptr.flags.is_volatile and ptr.flags.has_align))
+        if (ptr.flags.has_bit_range or ptr.size != .one or ptr.flags.is_allowzero or (ptr.flags.is_volatile and ptr.flags.has_align))
             return pointerTypeValue(try s.pointerReflection(ptr));
         if (try s.nominalLocal(ref)) |ty| return ty;
         if (try types.singlePointer(ref, depth)) |one| {
@@ -19301,7 +19324,7 @@ const PackedPointer = struct {
 
         fn matches(v: View, s: *Sema, ptr: PackedPointer) bool {
             const target = backend.target(s.files.abi, s.files.cpu);
-            if (v.carrier.abiSize(&target) != ptr.carrier.abiSize(&target) or v.slot.offset != ptr.slot.offset) return false;
+            if (!std.meta.eql(PackedRange.field(v.carrier, v.slot.offset, &target), PackedRange.field(ptr.carrier, ptr.slot.offset, &target))) return false;
             const a = v.slot.ty;
             const b = ptr.slot.ty;
             if (a == .record) return b == .record and std.meta.eql(a.record.def, b.record.def);
@@ -19456,10 +19479,10 @@ fn packedTarget(s: *Sema, ref: Inst.Ref, depth: u32) !?PackedPointer {
     if (depth >= 64) return error.ExpressionTooDeep;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     const base = field.lhs.toIndex() orelse return null;
-    if (s.namespaceOwner(field.lhs)) |owner| if (isPacked(p, owner.toRef())) {
+    if (try s.packedStaticMember(field) != null) {
         const value = try s.localMemberValue(i, field) orelse return null;
         return if (value == .packed_ptr) value.packed_ptr else null;
-    };
+    }
     const parent = blk: {
         if (s.cursorAt(field.lhs)) |cursor| if (cursor.packed_view != null) break :blk (try s.loadCursor(field.lhs, cursor)).packed_ptr;
         break :blk try s.packedTarget(if (p.tag(base) == .ref) p.data(base).un_tok.operand else field.lhs, depth + 1) orelse return null;
@@ -29802,6 +29825,24 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
 
     // A comptime query can inspect a runtime field's address type without
     // capturing the record or reading any of its (possibly undefined) bytes.
+    if (p.tag(i) == .typeof_builtin) packed_address: {
+        const frame = if (s.outer != null and s.outer.?.file == s.file) s.outer.? else s;
+        const view = try frame.packedAddressView(args[0], 0) orelse break :packed_address;
+        const child: Program.TypeValue = switch (view.slot.ty) {
+            .integer => |int| (try integerTypeValue(int)).type_value,
+            .boolean => .{ .ref = .bool_type },
+            .float => |width| .{ .ref = floatRef(width) },
+            .extended_float => |ref| .{ .ref = ref },
+            else => break :packed_address,
+        };
+        const target = backend.target(s.files.abi, s.files.cpu);
+        return .{ .reflected_pointer = .{
+            .child = child,
+            .size = .one,
+            .attrs = .{ .is_const = !view.writable, .is_volatile = false, .allow_zero = false, .alignment = view.alignment orelse .fromByteUnits(view.carrier.abiAlignment(&target)) },
+            .bit_range = .field(view.carrier, view.slot.offset, &target),
+        } };
+    }
     if (p.tag(i) == .typeof_builtin) if (s.outer) |outer| if (outer.file == s.file) {
         if (try outer.addressType(i.toRef())) |a| if (a.elem == .scalar) {
             return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = a.elem.scalar }, .writable = a.writable, .is_volatile = false, .optional = false, .alignment = a.alignment } } };
@@ -32033,6 +32074,11 @@ fn packedAddressView(s: *Sema, ref: Inst.Ref, depth: u32) !?PackedPointer.View {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) == .field_ptr) {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        if (try s.packedStaticMember(field)) |ty| {
+            var walk: ScalarWalk = .{};
+            const record = try s.packedType(.{ .file = s.file, .ref = ty }, &walk);
+            return .{ .carrier = record.carrier, .slot = .{ .ty = .{ .record = record }, .offset = 0 }, .writable = true };
+        }
         var view = try s.packedAddressView(field.lhs, depth + 1) orelse return null;
         view.slot = try view.slot.member(p.zir.nullTerminatedString(field.field_name_start));
         return view;
@@ -35689,7 +35735,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
 
 fn pointerReflection(s: *Sema, ptr: @FieldType(Inst.Data, "ptr_type")) !pointer.Reflection {
     const p = &s.file.program;
-    if (ptr.flags.has_addrspace or ptr.flags.has_bit_range) return error.UnsupportedSignature;
+    if (ptr.flags.has_addrspace) return error.UnsupportedSignature;
     const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index);
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const child = try s.pointerChild(extra.data.elem_type);
@@ -35699,12 +35745,18 @@ fn pointerReflection(s: *Sema, ptr: @FieldType(Inst.Data, "ptr_type")) !pointer.
         break :blk try query.sentinelBits(extra.data.elem_type, operand, 0);
     } else null;
     const alignment = if (ptr.flags.has_align) try s.explicitAlignment(p.zir.refSlice(extra.end + @as(usize, @intFromBool(ptr.flags.has_sentinel)), 1)[0]) else null;
-    return pointer.Reflection.init(child, ptr.size, .{
+    var result = try pointer.Reflection.init(child, ptr.size, .{
         .is_const = !ptr.flags.is_mutable,
         .is_volatile = ptr.flags.is_volatile,
         .allow_zero = ptr.flags.is_allowzero,
         .alignment = alignment,
     }, sentinel);
+    if (ptr.flags.has_bit_range) {
+        if (ptr.size != .one) return error.UnsupportedSignature;
+        const range = p.zir.refSlice(extra.end + 1, 2);
+        result.bit_range = try PackedRange.init(try query.length(range[0], 0), try query.length(range[1], 0), try (try child.vectorLane()).bits());
+    }
+    return result;
 }
 
 fn assignInfoField(s: *Sema, store: Inst.Bin) !bool {

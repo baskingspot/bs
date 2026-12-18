@@ -8,6 +8,46 @@ const testing = std.testing;
 
 const Int = @import("types").Int;
 
+/// A bit pointer still addresses the outer backing integer. Only its bit
+/// offset advances, including when a projection crosses a byte boundary.
+pub const Range = struct {
+    offset: u16,
+    host_size: u16,
+
+    /// Layout already proved that this projection fits. The x86_64 host
+    /// includes ABI padding, unlike the bit widths used to place fields.
+    pub fn field(carrier: Int, offset: u16, target: *const std.Target) Range {
+        return .{ .offset = offset, .host_size = carrier.abiSize(target) };
+    }
+
+    pub fn init(offset: u64, host_size: u64, width: u16) !Range {
+        if (host_size > std.math.maxInt(u16) or offset > std.math.maxInt(u16) or
+            offset >= host_size * 8 or width > host_size * 8 - offset) return error.TypeMismatch;
+        return .{ .offset = @intCast(offset), .host_size = @intCast(host_size) };
+    }
+};
+
+test "a nested byte stays in the padded outer host" {
+    const builtin = @import("builtin");
+    if (builtin.zig_backend != .stage2_x86_64) return error.SkipZigTest;
+    const Pair = packed struct { lo: u7, hi: u8 };
+    const Host = packed struct { pad: u9, pair: Pair };
+    const carrier = comptime try Int.init(.unsigned, @bitSizeOf(Host));
+    const range = comptime Range.field(carrier, @bitOffsetOf(Host, "pair") + @bitOffsetOf(Pair, "hi"), &builtin.target);
+    const host: Host = undefined;
+    try testing.expect(@TypeOf(&host.pair.hi) == *align(@alignOf(Host):range.offset:range.host_size) const u8);
+}
+
+test "packed pointer range fits the host including its last bit" {
+    for (1..9) |bytes| for (0..66) |offset| for (0..66) |width| {
+        const range = Range.init(offset, bytes, @intCast(width));
+        if (offset + @max(1, width) <= bytes * 8) {
+            try testing.expectEqual(offset, (try range).offset);
+            try testing.expectEqual(bytes, (try range).host_size);
+        } else try testing.expectError(error.TypeMismatch, range);
+    };
+}
+
 pub const Layout = struct {
     overlay: bool,
     bits: ?u16 = null,
