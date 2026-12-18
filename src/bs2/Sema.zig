@@ -5114,7 +5114,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (aligned == null and !mutable and p.tag(alloc) != .alloc) return unsupported;
                 const ty = if (aligned) |a| a.ty orelse return unsupported else p.data(alloc).un_node.operand;
                 if (store) |assignment| if (assignment.lhs != alloc.toRef()) return unsupported;
-                const rhs = if (store) |assignment| assignment.rhs else try components.take(alloc.toRef());
+                const rhs = if (store) |assignment| assignment.rhs else components.take(alloc.toRef()) catch blk: {
+                    try s.collectSelected(&components, body[0..index], init_node, depth);
+                    break :blk try components.take(alloc.toRef());
+                };
                 if (aligned == null and store == null) if (try s.unionTarget(try p.typeOperand(ty))) |target| {
                     if (target.ty != .error_record) return error.TypeMismatch;
                     try s.bindErrorLocal(target, .{ .lhs = ref, .rhs = rhs }, &components);
@@ -20627,6 +20630,11 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.TypeMismatch;
     const tag = p.tag(i);
+    if (tag == .switch_block and !s.locals.contains(ref)) {
+        const key, const sw = try s.decodeSwitch(i, depth, .expression);
+        const value = try s.switchValue(key, sw, depth, .{ .enum_type = ty });
+        return value.integer.value.ref;
+    }
     if (tag == .decl_literal or tag == .enum_literal) {
         const n = try s.tagMember(s.file, ty, try literalName(p, ref)) orelse return error.MissingMember;
         return s.add(try s.constant(n, ty.tag));
@@ -24248,6 +24256,50 @@ fn bindConstAggregate(s: *Sema, inst: Inst.Index, rest: []const Inst.Index, stor
     const value = try s.typedAggregate(binding.ty, inst.toRef(), stores) orelse return error.UnsupportedBody;
     try s.locals.put(s.arena, binding.ref, value);
     if (value == .tuple or value == .anonymous) try s.borrowConst(binding.ref);
+}
+
+// With a result pointer the arm breaks with void. Its validation, rather
+// than the switch or block itself, supplies the local's initializer.
+fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index, initializer: Ast.Node.Index, depth: u32) !void {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
+    const node = ungroup(p.tree, initializer);
+    var iter = std.mem.reverseIterator(body);
+    while (iter.next()) |i| {
+        if (p.tag(i) == .make_ptr_const or p.tag(i) == .save_err_ret_index) continue;
+        if (p.tag(i) != .switch_block and p.tag(i) != .block) break;
+        if (p.data(i).pl_node.src_node.toAbsolute(s.baseline) != node) break;
+        const arm, const expr = if (p.tag(i) == .switch_block) blk: {
+            const sel = try s.typeSwitch(i) orelse return error.UnsupportedExpression;
+            defer s.endSelection(i, sel);
+            if (sel.capture != .none or sel.tag_capture) return error.UnsupportedExpression;
+            break :blk .{ sel.body, try switch_cases.statement(sel.index, p.tree, node) };
+        } else blk: {
+            const branch_node = p.tree.fullIf(node) orelse return error.UnsupportedExpression;
+            const cond = try p.conditional(i);
+            const edge = try s.conditionBranch(i, cond.condition, depth);
+            if (edge == .runtime) return error.UnsupportedExpression;
+            if (edge.known) break :blk .{ cond.yes, branch_node.ast.then_expr };
+            break :blk .{ cond.no, branch_node.ast.else_expr.unwrap() orelse return error.UnsupportedExpression };
+        };
+        if (arm.len < 2) return error.UnsupportedExpression;
+        const exit = arm[arm.len - 1];
+        if (try p.breakTarget(exit) != i) return error.UnsupportedExpression;
+        const inner = arm[0 .. arm.len - 1];
+        const last = inner[inner.len - 1];
+        const operand = p.data(exit).@"break".operand;
+        if (p.tag(last) == .block or p.tag(last) == .switch_block) {
+            if (operand != last.toRef() and operand != .void_value) return error.UnsupportedExpression;
+            return s.collectSelected(stores, inner, expr, depth + 1);
+        }
+        if (operand != .void_value or (p.tag(last) != .validate_ptr_struct_init and p.tag(last) != .validate_ptr_array_init)) return error.UnsupportedExpression;
+        for (inner) |inst| switch (p.tag(inst)) {
+            .store_node, .validate_ptr_struct_init, .validate_ptr_array_init => if (!try stores.collect(s.arena, &p.zir, inst)) return error.UnsupportedExpression,
+            else => {},
+        };
+        return;
+    }
+    return error.UnsupportedExpression;
 }
 
 // A nested initializer completes a field or element, not the statement.
@@ -30372,10 +30424,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             return s.endReturn(opt.optional_enum.ref);
         }
         if (ref.toIndex()) |i| if (p.tag(i) == .switch_block and !s.locals.contains(ref)) {
-            const key, const sw = try s.decodeSwitch(i, depth, .expression);
-            const tag = try s.switchValue(key, sw, depth, .{ .enum_type = ty });
-            if (result == .scalar) return s.endReturn(tag.integer.value.ref);
-            return s.endReturn(try s.successWord(s.return_ptr, tag.integer.value.ref, byte));
+            const tag = try s.enumFieldValue(ty, ref, depth);
+            if (result == .scalar) return s.endReturn(tag);
+            return s.endReturn(try s.successWord(s.return_ptr, tag, byte));
         };
         const value = try s.infer(ref, depth + 1, null);
         const tag = (try s.enumValue(node, ty, value)).enum_value.ref;

@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "selected result locations initialize packed locals across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const P = packed struct(u8) { low: enum(u3) { a = 2, b = 5 } = .a, high: u5 = 3 };
+        \\fn encode(n: u8) u8 {
+        \\    var p: P = switch (@import("builtin").os.tag) {
+        \\        .windows => .{ .missing = true },
+        \\        else => .{ .low = switch (n) { 7 => .b, else => .a } },
+        \\    };
+        \\    const q: P = if (@hasField(P, "
+    ;
+    const tail =
+        \\")) .{ .high = 17 } else if (@hasField(P, "high"))
+        \\        .{ .low = .b, .high = 9 }
+        \\    else .{ .missing = true };
+        \\    p.high = q.high;
+        \\    return @bitCast(p);
+        \\}
+        \\export fn probe() u8 { return encode(
+    ;
+    try tests.checkSource(&s, head ++ "low" ++ tail ++ "7); }", "probe", 0x8d);
+    try tests.checkSource(&s, head ++ "missing" ++ tail ++ "7); }", "probe", 0x4d);
+    try tests.checkSource(&s, head ++ "low" ++ tail ++ "8); }", "probe", 0x8a);
+}
+
 test "packed literals read narrow mutable globals at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
