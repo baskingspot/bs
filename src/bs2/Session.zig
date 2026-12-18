@@ -406,7 +406,7 @@ const Snapshot = struct {
             // of whichever function first reached the data this revision.
             if (queue.tables.items.len != 0) {
                 const table = queue.tables.items[queue.tables.items.len - 1];
-                if (s.data.contains(table.symbol)) {
+                if (table.symbol != null and s.data.contains(table.symbol.?)) {
                     _ = queue.tables.pop();
                     continue;
                 }
@@ -419,7 +419,7 @@ const Snapshot = struct {
                 };
                 _ = queue.tables.pop();
                 try queue.follow(s, &sema, &targets);
-                try queue.table(s, table.symbol, literal, sema.queries.items);
+                if (table.symbol) |symbol| try queue.table(s, symbol, literal, sema.queries.items);
                 continue;
             }
             const i = queue.next(s.units.count()) orelse break;
@@ -465,7 +465,6 @@ const Snapshot = struct {
             var state: Scheduler.State = undefined;
             if (reuse) {
                 state = .{ .done = try a.dupe(u8, old.?.state.done) };
-                s.reused += 1;
             } else {
                 if (valid) sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 const lowered = (switch (work) {
@@ -486,6 +485,25 @@ const Snapshot = struct {
                 input.* = try copyInput(s.pending.allocator(), lowered);
                 state = .{ .ready = input };
             }
+            // Data is rebuilt even on a text hit. Its calls can demand lazy
+            // imports, so publish neither partial cells nor tables on retry.
+            for (sema.bindings.items) |binding| {
+                if (binding.dependency.kind != .global or s.data.contains(binding.decl.symbol)) continue;
+                const cells = s.data.count();
+                const tables = queue.tables.items.len;
+                var context = Comptime.init(session.gpa, scratch, a);
+                var writer = Sema.init(scratch, a, &s.files, binding.decl, &context);
+                const cell: constant_data.Cell = .{ .decl = binding.decl, .global = binding.dependency.kind.global, .sema = &writer };
+                constant_data.globals(a, queue.scratch, &s.files, &s.data, &queue.tables, cell) catch |err| {
+                    if (err != error.MissingFile) return err;
+                    s.data.shrinkRetainingCapacity(cells);
+                    queue.tables.shrinkRetainingCapacity(tables);
+                    queue.retry = i;
+                    return s.files.missing.?;
+                };
+                try queue.follow(s, &writer, &targets);
+            }
+            if (reuse) s.reused += 1;
             try queue.follow(s, &sema, &targets);
             const imports = try a.alloc(Sema.ImportRead, sema.imports.items.len);
             for (sema.imports.items, imports) |imp, *read| {
@@ -557,7 +575,7 @@ const Snapshot = struct {
                         }
                         if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[0..str.literal.len];
                     },
-                    .global => |global| try constant_data.globals(a, queue.scratch, &s.files, &s.data, &queue.tables, .{ .decl = binding.decl, .global = global, .sema = &sema }),
+                    .global => {},
                     .data => |array| {
                         // Code depends on shape alone. Always link this revision's bytes.
                         const slot = try s.data.getOrPut(a, symbol);

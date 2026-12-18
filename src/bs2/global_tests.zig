@@ -52,6 +52,70 @@ test "global error union defaults and overrides keep the error slot and member i
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "global scalar fields evaluate constants and calls in the defining file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\const std = @import("std");
+        \\const Thread = struct { const invalid_id: std.Thread.Id = std.math.maxInt(std.Thread.Id); };
+        \\const Self = @This();
+        \\stack: usize,
+        \\id: std.Thread.Id = Thread.invalid_id,
+        \\offset: usize = std.math.maxInt(usize),
+        \\pub fn read() usize {
+        \\    if (state.id != 4294967295 or state.offset != 18446744073709551615) return 0;
+        \\    return state.stack;
+        \\}
+        \\const initial: Self = .{ .stack = std.Thread.SpawnConfig.default_stack_size };
+        \\var state: Self = .initial;
+    ;
+    const math =
+        \\pub fn maxInt(comptime T: type) comptime_int {
+        \\    const info = @typeInfo(T).int;
+        \\    return (1 << (info.bits - @intFromBool(info.signedness == .signed))) - 1;
+        \\}
+    ;
+    const thread = "pub const Id = u32; pub const SpawnConfig = struct { pub const default_stack_size = ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\"); export fn start() usize { return lib.read(); }" },
+        .{ .path = "lib.zig", .bytes = lib },
+        .{ .path = "std:std.zig", .bytes = "pub const math = @import(\"math.zig\"); pub const Thread = @import(\"Thread.zig\");" },
+        .{ .path = "std:math.zig", .bytes = math },
+        .{ .path = "std:Thread.zig", .bytes = thread ++ "16 * 1024 * 1024; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 16777216);
+    files[4].bytes = thread ++ "42; };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(2, s.committed.?.reused);
+    files[4].bytes = thread ++ "true; };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "global scalar fields evaluate direct and qualified calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const State = @This();
+        \\n: u8,
+        \\flag: bool,
+        \\fn enabled() bool { return true; }
+        \\export fn start() u8 { if (state.flag) return state.n; return 0; }
+        \\const initial: State = .{ .flag = enabled(), .n = lib.number(7) };
+        \\var state: State = .initial;
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = "pub fn number(n: u8) u8 { return n * 6; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub fn number(n: u8) u8 { return n * 3; }";
+    try tests.checkFiles(&s, &files, "start", 21);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[1].bytes = "pub fn number(n: u8) u16 { return 256 + @as(u16, n); }";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+}
+
 test "local namespace statics survive calls and stay distinct across declarations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1264,14 +1328,17 @@ test "global field constructors read scalar arguments in the caller" {
         \\const Self = @This();
         \\const lib = @import("lib.zig");
         \\const Counter = lib.Counter;
-        \\first: Counter = .init(17),
+        \\const seed = 17;
+        \\first: Counter = .init(seed),
         \\second: lib.Box(u8),
         \\export fn start() u8 { return state.first.raw + state.second.raw; }
         \\var state: Self = .{ .second = .init(
     ;
     var files = [_]Session.Source{
-        .{ .path = "root.zig", .bytes = root ++ "25) };" },
+        .{ .path = "root.zig", .bytes = root ++ "lib.amount) };" },
         .{ .path = "lib.zig", .bytes =
+        \\pub const amount: u8 = 25;
+        \\const seed = 99;
         \\pub const Counter = struct { raw: u8, pub fn init(n: u8) Counter { return .{ .raw = n }; } };
         \\pub fn Box(comptime T: type) type {
         \\    return extern struct { raw: T, pub fn init(n: T) @This() { return .{ .raw = n }; } };
@@ -1305,7 +1372,7 @@ test "singleton copies imported record constants and defaults from their own fil
         \\}
     ;
     const part = "pub const Part = struct { n: u8, extra: u8 = ";
-    const values = ", pub const init: Part = .{ .n = 10 }; pub const other: Part = .{ .n = 19 }; };";
+    const values = ", const seed = 10; pub const init: Part = .{ .n = seed }; pub const other: Part = .{ .n = 19 }; };";
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = root ++ "const choose = true;" },
         .{ .path = "child.zig", .bytes = part ++ "6" ++ values },
@@ -1523,6 +1590,132 @@ test "singleton predicates project a selected const in its own namespace across 
     files[1].bytes = prefix ++ "pub fn clear(self: View) bool { return 2 < self.data.len; } };";
     try tests.checkFiles(&s, &files, "start", 42);
     try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "a global default calls a file constructor with an empty buffer and a private callback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const fields =
+        \\const File = @import("file.zig");
+        \\const State = @This();
+        \\cookie: usize = 7,
+        \\writer: File.Writer = .{ .iface = File.Writer.make(&.{}) },
+    ;
+    const overridden = fields ++ "var state: State = .{ .writer = undefined }; export fn start() usize { return state.cookie; }";
+    const root = fields ++
+        \\var state: State = .{};
+        \\export fn start() usize {
+        \\    const vt = state.writer.iface.table;
+        \\    return vt.run(state.cookie) + state.writer.iface.buffer.len + state.writer.iface.end;
+        \\}
+    ;
+    const factory =
+        \\const File = @import("file.zig");
+        \\iface: File.Interface,
+        \\fn triple(x: usize) usize { return x * 3; }
+        \\fn plus(x: usize) usize { return x + 2; }
+        \\fn wrong() usize { return 0; }
+        \\pub fn make(buffer: []u8) File.Interface {
+        \\    return .{ .buffer = buffer, .table = &.{ .run =
+    ;
+    const interface =
+        \\table: *const Table,
+        \\buffer: []u8,
+        \\end: usize = limits.end(),
+        \\const limits = @import("limits.zig");
+        \\pub const Table = struct { run: *const fn (usize) usize };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "file.zig", .bytes = "pub const Writer = @import(\"writer.zig\"); pub const Interface = @import(\"iface.zig\");" },
+        .{ .path = "writer.zig", .bytes = factory ++ "triple } }; }" },
+        .{ .path = "iface.zig", .bytes = interface },
+        .{ .path = "limits.zig", .bytes = "pub fn end() usize { return 3; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 24);
+    const state = s.committed.?.data.get("root.zig:state").?;
+    try testing.expectEqual(2, state.pointers.len);
+    try testing.expectEqualStrings(":empty-slice", state.pointers[1].target);
+    files[2].bytes = factory ++ "wrong } }; }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[0].bytes = overridden;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[2].bytes = factory ++ "plus } }; }";
+    try tests.checkFiles(&s, &files, "start", 7);
+    try testing.expectEqual(1, s.committed.?.data.count());
+    try testing.expectEqual(0, s.committed.?.data.get("root.zig:state").?.pointers.len);
+    files[0].bytes = root;
+    try tests.checkFiles(&s, &files, "start", 12);
+}
+
+test "a nested file constant keeps an addressable null pointer sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Self = @This();
+        \\const api = @import("api.zig");
+        \\const Failure = error{Failed};
+        \\const Wrap = struct { process_environ: api, err: ?Failure = null };
+        \\cookie: usize,
+        \\environ: Wrap,
+        \\ready: bool,
+        \\const choose = false;
+        \\const initial: Self = init: {
+        \\    const block: api.Block = if (choose) .global else .empty;
+        \\    break :init .{ .cookie = 42, .ready = block.isEmpty(), .environ = .{ .process_environ = .{ .block = block } } };
+        \\};
+        \\var state: Self = .initial;
+        \\export fn start() usize { if (state.ready) return state.cookie; return 1; }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\block: Block,
+        \\pub const Block = PosixBlock;
+        \\pub const PosixBlock = struct {
+        \\    slice: [:null]const ?[*:0]const u8,
+        \\    pub const empty: PosixBlock = .{ .slice = &.{} };
+        \\    pub fn isEmpty(block: PosixBlock) bool { return block.slice.len == 0; }
+        \\};
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    const data = s.committed.?.data;
+    const state = data.get("root.zig:state").?;
+    try testing.expectEqual(1, state.pointers.len);
+    try testing.expectEqual(8, state.pointers[0].offset);
+    try testing.expectEqual(0, state.pointers[0].target_offset);
+    try testing.expectEqual(0, std.mem.readInt(u64, state.bytes[16..24], .little));
+    const backing = data.get(state.pointers[0].target).?;
+    try testing.expectEqual(.rodata, backing.kind);
+    try testing.expectEqual(8, backing.alignment);
+    try testing.expectEqual(0, std.mem.readInt(u64, backing.bytes[0..8], .little));
+}
+
+test "an empty optional slice has a relocation while null has none" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Self = @This();
+        \\const Views = struct {
+        \\    plain: []const u8,
+        \\    absent: ?[:0]const u8 = null,
+        \\    present: ?[:0]const u8,
+        \\    missing: ?[]const u8,
+        \\    some: ?[]const u8,
+        \\    pub const empty: Views = .{ .plain = &.{}, .present = &.{}, .missing = null, .some = &.{} };
+        \\};
+        \\views: Views,
+        \\var state: Self = .{ .views = .empty };
+        \\export fn start() usize {
+        \\    if (state.views.missing != null) return 1;
+        \\    if (state.views.some == null) return 2;
+        \\    return state.views.plain.len;
+        \\}
+    , "start", 0);
+    const state = s.committed.?.data.get("root.zig:state").?;
+    try testing.expectEqualSlices(u8, &@as([80]u8, @splat(0)), state.bytes);
+    try testing.expectEqual(3, state.pointers.len);
+    for (state.pointers, [_]u32{ 0, 32, 64 }) |ptr, offset| try testing.expectEqual(offset, ptr.offset);
 }
 
 test "a copied file constant owns its callback table across edits" {

@@ -64,17 +64,15 @@ pub const Table = struct {
 
 pub const GlobalTable = struct {
     owner: Files.Decl,
-    symbol: []const u8,
+    symbol: ?[]const u8, // An overridden default is checked but never emitted.
     record: *const Program.Record,
     literal: Inst.Index,
 };
 
-const Source = struct { file: *const Files.File, index: usize };
 const Address = struct {
     field: Program.Record.Field,
     name: []const u8,
-    literal: ?Inst.Index = null,
-    source: ?Source = null,
+    literal: ?struct { index: Inst.Index, table: *const Program.Record, source: Files.Decl } = null,
 };
 
 pub const Cell = struct {
@@ -114,7 +112,7 @@ pub const Cell = struct {
             } else cell.global.ty.record;
             if (target.ty != .record or !target.ty.record.sameType(expected)) return error.TypeMismatch;
         }
-        return .{ .decl = decl, .global = target };
+        return .{ .decl = decl, .global = target, .sema = cell.sema };
     }
 };
 
@@ -123,6 +121,8 @@ pub const Cell = struct {
 pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.array_hash_map.String(Data), tables: *std.ArrayList(GlobalTable), root: Cell) !void {
     var pending: std.ArrayList(Cell) = .empty;
     var addresses: std.ArrayList(Address) = .empty;
+    const empty = ":empty-slice";
+    var needs_empty = false;
     var current = root;
     while (true) : (current = pending.pop() orelse break) {
         const symbol = current.decl.symbol;
@@ -130,17 +130,21 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
         if (slot.found_existing) continue;
         addresses.clearRetainingCapacity();
         const kind: Data.Kind = if (current.decl.decl.kind == .@"const") .rodata else .data;
-        var data = try storage(arena, scratch, files, current, kind, &addresses);
+        var data = try storage(arena, scratch, files, current, kind, &addresses, tables);
         if (current.global.alignment) |alignment| data.alignment = alignment.toByteUnits();
         const pointers = try arena.alloc(Pointer, addresses.items.len);
         for (addresses.items, pointers) |address, *ptr| {
+            if (address.field.ty == .slice or address.field.ty == .sentinel_slice) {
+                needs_empty = true;
+                ptr.* = .{ .offset = address.field.offset, .target = empty, .target_offset = 0, .encoding = .abs64 };
+                continue;
+            }
             if (address.literal) |literal| {
                 if (current.global.owner != null) return error.UnsupportedSignature;
-                const source = if (address.source) |src| src.file.declaration(src.index) else current.decl;
-                const record = try source.file.program.argumentRecord(address.name) orelse return error.UnsupportedSignature;
+                const source = literal.source;
                 // Copies of the same constant point at the same literal.
-                const target = try arena.print(":table:{d}:{s}", .{ @backingInt(literal), source.file.path });
-                try tables.append(scratch, .{ .owner = source, .symbol = target, .record = record, .literal = literal });
+                const target = try arena.print(":table:{d}:{s}", .{ @backingInt(literal.index), source.file.path });
+                try tables.append(scratch, .{ .owner = source, .symbol = target, .record = literal.table, .literal = literal.index });
                 ptr.* = .{ .offset = address.field.offset, .target = target, .target_offset = 0, .encoding = .abs64 };
                 continue;
             }
@@ -153,9 +157,12 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
         try data.validate();
         slot.value_ptr.* = data;
     }
+    // A present empty slice needs a non-null pointer. A zero word also
+    // supplies the addressable sentinel for both bytes and nullable pointers.
+    if (needs_empty) try atoms.put(arena, empty, .rodata(empty, &@as([8]u8, @splat(0)), 8));
 }
 
-fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind: Data.Kind, addresses: *std.ArrayList(Address)) !Data {
+fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind: Data.Kind, addresses: *std.ArrayList(Address), tables: *std.ArrayList(GlobalTable)) !Data {
     const p = &cell.decl.file.program;
     const symbol = cell.decl.symbol;
     const global = cell.global;
@@ -172,7 +179,9 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
     @memset(bytes, 0);
     const record = global.ty.record;
     const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), null);
-    try writeRecord(scratch, p, p, bytes, record, init, .{ .files = files, .file = cell.decl.file, .addresses = addresses, .tags = .{ .root = global.tags }, .sema = cell.sema });
+    const defaults = files.by_path.get(record.file).?;
+    const decl = if (global.initializer) |index| cell.decl.file.declaration(index) else cell.decl;
+    try writeRecord(scratch, p, &defaults.program, bytes, record, init, .{ .files = files, .decl = decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema });
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
@@ -244,11 +253,14 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
 
 const GlobalWriter = struct {
     files: *Files,
-    file: *const Files.File,
+    decl: Files.Decl,
     sema: ?*Sema,
-    addresses: ?*std.ArrayList(Address),
+    addresses: *std.ArrayList(Address),
+    tables: *std.ArrayList(GlobalTable),
     tags: union(enum) { root: []const u64, nested: ?Inst.Index },
-    source: ?Source = null,
+    source: enum { root, nested_literal, file_decl } = .root,
+    scope: ?*const Program.Record = null,
+    empty_slice: ?Ref = null,
     offset: u32 = 0,
 
     fn checkType(w: GlobalWriter, scratch: Allocator, file: *const Files.File, scope: ?names.Container, ref: Ref, child: *const Program.Record) !void {
@@ -266,16 +278,35 @@ const GlobalWriter = struct {
         const owner = w.files.by_path.get(child.file) orelse return error.UnsupportedSignature;
         const defaults = &owner.program;
         var next = w;
-        next.addresses = null;
         next.tags = .{ .nested = default_owner };
+        if (next.source == .root) next.source = .nested_literal;
+        next.empty_slice = null;
         next.offset += offset;
-        const source = &w.file.program;
+        const file = w.decl.file;
+        const source = &file.program;
         var value = try source.globalOperand(operand);
         if (value == .undef) {
             @memset(bytes, 0xaa);
             return;
         }
         const i = value.toIndex() orelse return error.TypeMismatch;
+        if (source.tag(i) == .field_call) {
+            const c = try names.setCall(&source.zir, i);
+            const arg = c.argument;
+            if (arg.len != 3 or source.tag(arg[0]) != .validate_ref_ty or source.tag(arg[1]) != .struct_init_empty_ref_result or
+                try Program.generic.operand(source.zir, i, arg[2]) != arg[1].toRef()) return error.UnsupportedExpression;
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try names.read(&source.zir, c.callee, c.field, &fields);
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            var origin: Files.Origin = .empty;
+            const fn_ref = try w.files.bind(.call, scratch, file, path, &reached, &origin);
+            if (fn_ref.member != null or fn_ref.factory_method != null or fn_ref.receiver != null) return error.UnsupportedSignature;
+            if (child.factory != null) return error.UnsupportedSignature;
+            next.source = .file_decl;
+            next.scope = null;
+            next.decl = fn_ref.file.declaration(fn_ref.index);
+            return next.construct(scratch, bytes, child, fn_ref.file, next.decl.decl, .empty_slice);
+        }
         const call = if (source.tag(i) == .call) try names.setCall(&source.zir, i) else null;
         const callee = if (call) |c| c.callee.toIndex() orelse return error.UnsupportedExpression else i;
         if (call != null or source.tag(i) == .decl_literal) {
@@ -284,58 +315,85 @@ const GlobalWriter = struct {
             const lhs = literal.lhs.toIndex() orelse return error.TypeMismatch;
             switch (source.tag(lhs)) {
                 .extended, .struct_init_field_type => {},
-                else => try w.checkType(scratch, w.file, null, literal.lhs, child),
+                else => try w.checkType(scratch, file, null, literal.lhs, child),
             }
             const name = source.zir.nullTerminatedString(literal.field_name_start);
             const member = try names.findMember(&defaults.zir, .file, defaults.zir.typeDecls(child.inst), name) orelse return error.MissingMember;
             const decl = defaults.zir.getDeclaration(member);
-            if (owner != w.file and !decl.is_pub) return error.PrivateFunction;
+            if (owner != file and !decl.is_pub) return error.PrivateFunction;
             try defaults.checkDecl(decl);
             if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
             if (call) |c| {
                 for (c.argument[0 .. c.argument.len - 1]) |step| switch (source.tag(step)) {
-                    .int, .negate, .decl_literal, .validate_struct_init_result_ty, .struct_init_field_type, .struct_init => {},
+                    .int, .negate, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .decl_literal, .validate_struct_init_result_ty, .struct_init_field_type, .struct_init => {},
                     else => return error.UnsupportedExpression,
                 };
                 const arg = try Program.generic.operand(source.zir, i, c.argument[c.argument.len - 1]);
-                return w.construct(scratch, bytes, child, owner, decl, arg);
+                return w.construct(scratch, bytes, child, owner, decl, .{ .operand = arg });
             }
             const ty = decl.type_body orelse return error.UnsupportedDeclaration;
             try w.checkType(scratch, owner, .{ .owner = child.inst, .scope = .file }, try defaults.scalarBody(ty), child);
-            next.file = owner;
             next.tags = .{ .nested = child.inst };
             value = (try defaults.globalInit(decl.value_body orelse return error.UnsupportedDeclaration, null, child)).operand;
+            next.scope = child;
             if (child.inst == .main_struct_inst) {
-                next.addresses = w.addresses;
-                next.source = .{ .file = owner, .index = defaults.decls.getIndex(name) orelse return error.MissingMember };
+                next.source = .file_decl;
+                next.decl = owner.declaration(defaults.decls.getIndex(name) orelse return error.MissingMember);
+            } else {
+                next.source = .nested_literal;
+                next.decl = .init(owner, decl, w.decl.symbol);
             }
         }
         if (child.factory != null and child.factory.?.nominal != null) return error.TypeMismatch;
         const fields = try scratch.alloc(aggregate.InitField, child.fields.len);
-        const items = try next.file.program.recordFields(.{ .record = child }, value, fields, if (source.tag(i) == .decl_literal) null else default_owner);
-        try writeRecord(scratch, &next.file.program, defaults, bytes, child, items, next);
+        const p = &next.decl.file.program;
+        const items = try p.recordFields(.{ .record = child }, value, fields, if (source.tag(i) == .decl_literal) null else default_owner);
+        try writeRecord(scratch, p, defaults, bytes, child, items, next);
     }
+
+    const Argument = union(enum) { operand: Ref, empty_slice };
 
     // Evaluate only a single, straight-line return of an anonymous record.
     // Parameter operands belong to the caller; all other stores use the callee.
-    fn construct(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, owner: *const Files.File, decl: Program.Decl, arg: Ref) !void {
+    fn construct(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, owner: *const Files.File, decl: Program.Decl, argument: Argument) !void {
         const p = &owner.program;
         const definition = decl.value_body orelse return error.UnsupportedSignature;
         if (definition.len != 3 or p.tag(definition[0]) != .param or p.tag(definition[1]) != .func or
             try p.result(definition) != definition[1].toRef()) return error.UnsupportedSignature;
         const func = definition[1];
         const info = p.zir.getFnInfo(func);
-        if (info.total_params_len != 1 or info.ret_ty_body.len != 2) return error.UnsupportedSignature;
+        if (info.total_params_len != 1 or info.ret_ty_body.len < 2) return error.UnsupportedSignature;
         const ret = try p.result(info.ret_ty_body);
-        if (ret != info.ret_ty_body[0].toRef()) return error.UnsupportedSignature;
+        if (ret != info.ret_ty_body[info.ret_ty_body.len - 2].toRef()) return error.UnsupportedSignature;
+        for (info.ret_ty_body[0 .. info.ret_ty_body.len - 2]) |step| switch (p.tag(step)) {
+            .decl_ref, .field_ptr, .dbg_stmt => {},
+            else => return error.UnsupportedSignature,
+        };
         if (child.factory) |factory| {
             if (!try factory.isSelf(p, ret)) return error.TypeMismatch;
-        } else try w.checkType(scratch, owner, .{ .owner = child.inst, .scope = .file }, ret, child);
+        } else try w.checkType(scratch, owner, if (argument == .empty_slice) null else .{ .owner = child.inst, .scope = .file }, ret, child);
         const param = info.param_body[0];
         if (param != definition[0]) return error.UnsupportedSignature;
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
         const body = p.zir.bodySlice(ty.end, ty.data.type.body_len);
         const ref = try p.result(body);
+        if (argument == .empty_slice) {
+            const slice = try p.sliceField(body, ref) orelse return error.UnsupportedSignature;
+            if (slice != .slice) return error.UnsupportedSignature;
+            const items = try constructorFields(scratch, p, info.body, child.fields.len);
+            var next = w;
+            for (items, 0..) |item, index| {
+                if (item.operand != param.toRef()) continue;
+                const field = try child.initField(items, index);
+                if (field.ty != .slice or !field.ty.slice.elem.same(.byte) or field.ty.slice.optional or
+                    (field.ty.slice.writable and !slice.slice.writable)) return error.TypeMismatch;
+                next.empty_slice = param.toRef();
+            }
+            if (next.empty_slice == null) return error.UnsupportedExpression;
+            const defaults = &w.files.by_path.get(child.file).?.program;
+            return writeRecord(scratch, p, defaults, bytes, child, items, next);
+        }
+        const arg = argument.operand;
         var nominal: ?Program.Factory.Nominal = null;
         const scalar: ?Program.Scalar = if (body.len == 1) try .fromRef(ref) else blk: {
             if (body.len != 2 or body[0].toRef() != ref) return error.UnsupportedSignature;
@@ -361,11 +419,11 @@ const GlobalWriter = struct {
                 if (nominal) |target| {
                     if (field.ty != .layout_only) return error.TypeMismatch;
                     const sema = w.sema orelse return error.UnsupportedSignature;
-                    const bits = try sema.constructorBits(w.file, target, arg);
+                    const bits = try sema.constructorBits(w.decl.file, target, arg);
                     writeBits(bytes[field.offset..][0..scalar.?.layout().size], bits);
                 } else if (scalar) |t| {
                     if (field.ty != .scalar or !std.meta.eql(field.ty.scalar, t)) return error.TypeMismatch;
-                    try write(&w.file.program, bytes[field.offset..], t, arg);
+                    try writeField(w, &w.decl.file.program, bytes[field.offset..], field, arg, null);
                 } else {
                     // Only the direct optional-pointer capture has this layout
                     // in a specialized extern record. Never infer it from size.
@@ -374,7 +432,10 @@ const GlobalWriter = struct {
                 }
             } else {
                 if (field.ty != .scalar) return error.TypeMismatch;
-                try write(p, bytes[field.offset..], field.ty.scalar, item.operand);
+                var callee = w;
+                callee.decl = .init(owner, decl, w.decl.symbol);
+                callee.scope = child;
+                try writeField(callee, p, bytes[field.offset..], field, item.operand, null);
             }
         }
         if (!used) return error.UnsupportedExpression;
@@ -390,7 +451,7 @@ fn constructorFields(scratch: Allocator, p: *const Program, body: []const Inst.I
     var stores: aggregate.Stores = .empty;
     for (body[4 .. body.len - 4]) |step| switch (p.tag(step)) {
         .struct_init_field_ptr => if (p.zir.extraData(Inst.Field, p.data(step).pl_node.payload_index).data.lhs != body[3].toRef()) return error.UnsupportedExpression,
-        .int, .negate => {},
+        .int, .negate, .typeof, .elem_type, .validate_ref_ty, .validate_struct_init_result_ty, .struct_init_field_type, .decl_val, .struct_init_ref => {},
         .store_node => if (!try stores.collect(scratch, &p.zir, step)) return error.UnsupportedExpression,
         else => return error.UnsupportedExpression,
     };
@@ -463,6 +524,18 @@ fn writeVariant(p: *const Program, row: []u8, field: Program.Record.Field, value
     bytes[tagged.tag_offset] = @intCast(index);
 }
 
+fn writeField(global: ?GlobalWriter, p: *const Program, dest: []u8, field: Program.Record.Field, ref: Ref, default: ?*const Program.Record) !void {
+    const ty = field.ty.scalar;
+    if (global) |w| if (w.sema) |s| if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .decl_val, .field_ptr_load, .call, .field_call => {
+            const bits = try s.globalScalarBits(w.decl, default orelse w.scope, field, i, default != null);
+            return writeBits(dest[0..ty.layout().size], bits);
+        },
+        else => {},
+    };
+    try write(p, dest, ty, ref);
+}
+
 // A literal can supply operands from the caller while omitted fields still
 // refer to instructions in the record's defining file.
 fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField, global: ?GlobalWriter) !void {
@@ -483,7 +556,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
                 .root => |tags| if (tag_index < tags.len) tags[tag_index] else return error.UnsupportedSignature,
                 .nested => |owner| blk: {
                     const sema = writer.sema orelse return error.UnsupportedSignature;
-                    break :blk try sema.globalTagBits(record, writer.file, field, init, .{ .nested = owner });
+                    break :blk try sema.globalTagBits(record, writer.decl.file, field, init, .{ .nested = owner });
                 },
             };
             const size = (Program.Scalar{ .integer = field.ty.tag.ty }).layout().size;
@@ -495,7 +568,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         // consumes its whole layout without visiting any of its fields.
         switch (field.ty) {
             .scalar => |ty| if (ty != .integer and ty != .boolean) return error.UnsupportedSignature,
-            .record, .record_pointer, .context, .optional_context => if (global == null) return error.UnsupportedSignature,
+            .record, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
         // A checked null default is already present in the zeroed row.
@@ -507,16 +580,29 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             const child = field.ty.record;
             const initial = try defaults.globalInit(field.default_body.?, null, child);
             var writer = global.?;
-            writer.file = writer.files.by_path.get(record.file).?;
+            writer.decl.file = writer.files.by_path.get(record.file).?;
+            writer.decl.decl.src_node = record.baseline;
+            writer.source = .nested_literal;
+            writer.scope = record;
+            const start = writer.addresses.items.len;
             try writer.nested(scratch, row[field.offset..][0..child.layout.size], child, initial.operand, record.inst, field.offset);
+            for (init) |item| if (std.mem.eql(u8, item.name, field.name)) {
+                for (writer.addresses.items[start..]) |address| {
+                    const literal = address.literal orelse continue;
+                    try writer.tables.append(scratch, .{ .owner = literal.source, .symbol = null, .record = literal.table, .literal = literal.index });
+                }
+                writer.addresses.shrinkRetainingCapacity(start);
+                break;
+            };
             continue;
         }
         const body = field.default_body orelse {
             missing += 1;
             continue;
         };
+        if (optionalSlice(field.ty) and body.len == 1 and try defaults.result(body) == .null_value) continue;
         if (field.ty != .scalar) return error.UnsupportedSignature;
-        try write(defaults, row[field.offset..], field.ty.scalar, try defaults.scalarBody(body));
+        try writeField(global, defaults, row[field.offset..], field, try defaults.scalarBody(body), record);
     }
     for (init, 0..) |item, j| {
         const field = try record.initField(init, j);
@@ -525,7 +611,20 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         if (field.ty.globalVariant()) {
             try writeVariant(p, row, field, item.operand, null);
         } else if (field.ty == .scalar) {
-            try write(p, row[field.offset..], field.ty.scalar, try p.globalOperand(item.operand));
+            try writeField(global, p, row[field.offset..], field, try p.globalOperand(item.operand), null);
+        } else if (field.ty == .slice or field.ty == .sentinel_slice) {
+            const writer = global orelse return error.UnsupportedSignature;
+            if (item.operand == .undef) {
+                @memset(row[field.offset..][0..16], 0xaa);
+                continue;
+            }
+            if (item.operand == .null_value and optionalSlice(field.ty)) continue;
+            const i = item.operand.toIndex() orelse return error.TypeMismatch;
+            if (writer.empty_slice != item.operand and p.tag(i) != .struct_init_empty_ref_result) return error.UnsupportedExpression;
+            if (field.ty == .slice and field.ty.slice.elem.layout().alignment > 8) return error.UnsupportedSignature;
+            var slot = field;
+            slot.offset += writer.offset;
+            try writer.addresses.append(scratch, .{ .field = slot, .name = "" });
         } else if (field.ty == .record) {
             const child = field.ty.record;
             const bytes = row[field.offset..][0..child.layout.size];
@@ -537,7 +636,8 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             if (field.ty != .optional_context and !(field.ty == .record_pointer and field.ty.record_pointer.optional)) return error.TypeMismatch;
         } else {
             const writer = global orelse return error.UnsupportedSignature;
-            const addresses = writer.addresses orelse return error.UnsupportedSignature;
+            const addresses = writer.addresses;
+            if (writer.source == .nested_literal) return error.UnsupportedSignature;
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) == .struct_init_ref) {
                 if (field.ty != .record_pointer or field.ty.record_pointer.writable) return error.TypeMismatch;
@@ -545,16 +645,26 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
                 if (path.start != .decl or path.fields.len != 0) return error.UnsupportedSignature;
                 var slot = field;
                 slot.offset += writer.offset;
-                try addresses.append(scratch, .{ .field = slot, .name = path.start.decl, .literal = i, .source = writer.source });
+                // The result type names the table; the constructor names its callbacks.
+                const table = try defaults.argumentRecord(path.start.decl) orelse return error.UnsupportedSignature;
+                try addresses.append(scratch, .{ .field = slot, .name = path.start.decl, .literal = .{ .index = i, .table = table, .source = writer.decl } });
                 continue;
             }
-            if (writer.source != null) return error.UnsupportedSignature;
+            if (writer.source != .root) return error.UnsupportedSignature;
             if (p.tag(i) != .decl_ref) return error.TypeMismatch;
             const path = try names.read(&p.zir, item.operand, null, &.{});
             try addresses.append(scratch, .{ .field = field, .name = path.start.decl });
         }
     }
     if (missing != 0) return error.MissingMember;
+}
+
+fn optionalSlice(ty: Program.Record.FieldType) bool {
+    return switch (ty) {
+        .slice => |slice| slice.optional,
+        .sentinel_slice => |slice| slice.optional,
+        else => false,
+    };
 }
 
 pub fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !void {

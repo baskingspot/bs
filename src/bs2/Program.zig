@@ -828,7 +828,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .optional_error => ErrorSet.layout,
             .error_union => |eu| eu.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
-            .slice, .slice_string, .record_slice => .{ .size = 16, .alignment = 8 },
+            .slice, .slice_string, .record_slice, .sentinel_slice => .{ .size = 16, .alignment = 8 },
             .void_value => .{ .size = 0, .alignment = 1 },
         };
         // A nominal capture has the carrier's layout, not its operations.
@@ -1122,6 +1122,7 @@ pub const Record = struct {
         tag: struct { file: []const u8, name: []const u8, ty: Int, inst: Inst.Index },
         slice: struct { elem: Element, writable: bool, optional: bool = false },
         slice_string,
+        sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer } },
         record_slice: bool, // Writable. Storage only, no element layout.
         void_value,
         layout_only,
@@ -1190,7 +1191,7 @@ pub const Record = struct {
                 .record_pointer, .context, .optional_context, .optional_many, .many_z => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
-                .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
+                .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }
     };
@@ -1212,7 +1213,7 @@ pub const Record = struct {
                 .writable_table => slice.writable and slice.elem == .slice,
                 .context, .writable_context => false,
             }) return true,
-            .slice_string => if (access == .any or access == .slice) return true,
+            .slice_string, .sentinel_slice => if (access == .any or access == .slice) return true,
             .record_slice => |writable| if (access == .any or access == .slice or access == .descriptor or (access == .writable and writable)) return true,
             else => {},
         };
@@ -1240,7 +1241,7 @@ pub const Record = struct {
             .record => |child| if (child.hasBorrow(.any)) return false,
             .array => |a| if (a.elem == .record and a.elem.record.hasBorrow(.any)) return false,
             .tagged => |t| if (t.has_slice) return false,
-            .context, .optional_context, .slice_string, .record_slice => return false,
+            .context, .optional_context, .slice_string, .record_slice, .sentinel_slice => return false,
             else => {},
         };
         return found;
@@ -1519,6 +1520,8 @@ pub const Global = struct {
     tags: []const u64,
     // Snapshot-owned when a field was evaluated outside the initializer's ZIR.
     evaluated: ?[]const aggregate.InitField = null,
+    // A copied file literal retains its own call sites and source baseline.
+    initializer: ?usize = null,
 
     pub fn scalar(g: Global) !Scalar {
         return if (g.indirect == null and g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
@@ -1619,26 +1622,43 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
     if (block) |i| try p.checkGlobalBreak(init, i);
     const value = try p.result(init);
     var evaluated: ?[]aggregate.InitField = null;
-    for (init[0 .. init.len - 1], 0..) |i, n| switch (p.tag(i)) {
+    steps: for (init[0 .. init.len - 1], 0..) |i, n| switch (p.tag(i)) {
         .decl_literal_no_coerce, .dbg_stmt => {},
-        .call => {
-            // Only field constructors are evaluated by the data writer. Do
-            // not lose a statement or a call hidden in an unused binding.
+        .call, .field_call => |kind| {
+            // The writer evaluates only calls consumed by a field. Never
+            // drop a statement or a call hidden in an unused binding.
             if (p.callStatement(i)) return error.UnsupportedExpression;
+            if (kind == .field_call and block != null and @TypeOf(resolver) != @TypeOf(null)) {
+                const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
+                if (p.tag(call.obj_ptr.toIndex() orelse return error.UnsupportedExpression) == .ref) {
+                    if (evaluated == null) evaluated = try resolver.globalFields(record, value);
+                    for (evaluated.?) |*item| {
+                        if (item.operand != i.toRef()) continue;
+                        item.operand = if (try resolver.globalPredicate(i)) .bool_true else .bool_false;
+                        break;
+                    } else return error.UnsupportedExpression;
+                    continue;
+                }
+            }
+            if (value != i.toRef()) {
+                const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
+                if (p.tag(result_inst) != .struct_init) return error.UnsupportedExpression;
+                const literal = p.zir.extraData(Inst.StructInit, p.data(result_inst).pl_node.payload_index);
+                var cursor = literal.end;
+                for (0..literal.data.fields_len) |_| {
+                    const item = p.zir.extraData(Inst.StructInit.Item, cursor);
+                    cursor = item.end;
+                    if (item.data.init != i.toRef()) continue;
+                    const info = p.zir.extraData(Inst.FieldType, p.data(item.data.field_type).pl_node.payload_index).data;
+                    const field = record.fields[try record.fieldIndex(p.zir.nullTerminatedString(info.name_start))];
+                    if (field.ty == .scalar) continue :steps;
+                    break;
+                } else return error.UnsupportedExpression;
+            }
             const call = names.setCall(&p.zir, i) catch return error.UnsupportedExpression;
-            if (p.tag(call.callee.toIndex() orelse return error.UnsupportedExpression) != .decl_literal_no_coerce) return error.UnsupportedExpression;
-            if (value == i.toRef()) continue;
-            const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(result_inst) != .struct_init) return error.UnsupportedExpression;
-            const literal = p.zir.extraData(Inst.StructInit, p.data(result_inst).pl_node.payload_index);
-            var cursor = literal.end;
-            for (0..literal.data.fields_len) |_| {
-                const item = p.zir.extraData(Inst.StructInit.Item, cursor);
-                if (item.data.init == i.toRef()) break;
-                cursor = item.end;
-            } else return error.UnsupportedExpression;
+            if (call.field == null and p.tag(call.callee.toIndex() orelse return error.UnsupportedExpression) != .decl_literal_no_coerce) return error.UnsupportedExpression;
         },
-        .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value, .elem_type, .struct_init_ref => {},
+        .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
         .decl_ref, .validate_ref_ty, .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_const, .save_err_ret_index => if (block == null) return error.UnsupportedExpression,
         .ref => {
@@ -1647,15 +1667,6 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
             if (block == null or p.tag(init[n + 1]) != .validate_const or p.data(init[n + 1]).un_node.operand != p.data(i).un_tok.operand) return error.UnsupportedExpression;
             for (init[n + 1 ..]) |use| {
                 if (p.tag(use) == .field_call and p.zir.extraData(Inst.FieldCall, p.data(use).pl_node.payload_index).data.obj_ptr == i.toRef()) break;
-            } else return error.UnsupportedExpression;
-        },
-        .field_call => {
-            if (@TypeOf(resolver) == @TypeOf(null) or block == null) return error.UnsupportedExpression;
-            if (evaluated == null) evaluated = try resolver.globalFields(record, value);
-            for (evaluated.?) |*item| {
-                if (item.operand != i.toRef()) continue;
-                item.operand = if (try resolver.globalPredicate(i)) .bool_true else .bool_false;
-                break;
             } else return error.UnsupportedExpression;
         },
         .block, .as_node => {
@@ -1834,13 +1845,15 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     if (record.layout.size == 0) return error.UnsupportedSignature;
     // A file container can initialize its singleton from a named constant.
     // Copy the literal into the instance, never alias the constant's storage.
+    var initializer: ?usize = null;
     const init = if (owner == null and record.inst == .main_struct_inst and body.len == 2 and operand == body[0].toRef()) blk: {
         const name = switch (p.tag(body[0])) {
             .decl_literal => p.zir.nullTerminatedString(p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data.field_name_start),
             .decl_val => try p.declName(operand),
             else => break :blk body,
         };
-        const source = p.decls.get(name) orelse return error.MissingMember;
+        initializer = p.decls.getIndex(name) orelse return error.MissingMember;
+        const source = p.decls.values()[initializer.?];
         try p.checkDecl(source);
         if (source.kind != .@"const" or source.linkage != .normal) return error.TypeMismatch;
         const annotation = source.type_body orelse return error.UnsupportedDeclaration;
@@ -1856,7 +1869,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         tag_count += 1;
     }
     const tags = if (@TypeOf(resolver) != @TypeOf(null) and tag_count != 0) try resolver.globalTags(record, value.operand, tag_count) else &.{};
-    return .{ .ty = .{ .record = record }, .indirect = null, .operand = value.operand, .owner = owner, .alignment = null, .read_only = decl.kind == .@"const", .tags = tags, .evaluated = value.evaluated };
+    return .{ .ty = .{ .record = record }, .indirect = null, .operand = value.operand, .owner = owner, .alignment = null, .read_only = decl.kind == .@"const", .tags = tags, .evaluated = value.evaluated, .initializer = initializer };
 }
 
 fn fileType(p: *const Program, ty: Inst.Ref) !bool {
@@ -6126,7 +6139,9 @@ pub fn scalarCastType(p: *const Program, ref: Inst.Ref) !Scalar {
     return (try p.castTargetType(ref)).scalar();
 }
 
-pub fn scalarInit(p: *const Program, decl: Decl, site: ?*expression_site.Scalar) !struct { ty: ?TypeValue, operand: Inst.Ref } {
+pub const ScalarInit = struct { ty: ?TypeValue, operand: Inst.Ref };
+
+pub fn scalarInit(p: *const Program, decl: Decl, site: ?*expression_site.Scalar) !ScalarInit {
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
     const ty = p.scalarDeclType(decl) catch |err| {
         if (site) |part| part.* = .annotation;

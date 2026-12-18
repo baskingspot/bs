@@ -5903,7 +5903,17 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
     if (bound.field) |name| return s.projectedScalar(bound, name, walk, depth);
     if (bound.isTypeInfo()) return .info_type;
     if (bound.isTypeId()) return .info_tag;
-    const init_value = p.scalarInit(bound.decl, &site) catch |err| {
+    const init_value: Program.ScalarInit = p.scalarInit(bound.decl, &site) catch |err| init: {
+        if (site == .annotation) named: {
+            const body = bound.decl.type_body.?;
+            const i = (try p.result(body)).toIndex() orelse break :named;
+            if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) break :named;
+            const ref = try p.scalarBody(body);
+            const named = try s.namedType(bound.file, ref, &walk.reached);
+            if (named != .integer) return err;
+            site = .initializer;
+            break :init .{ .ty = try scalarTypeValue(.{ .integer = named.integer }), .operand = try p.scalarBody(bound.decl.value_body orelse return err) };
+        }
         try s.checkConstantError(bound.file, bound.decl);
         if (err == error.UnsupportedExpression and s.failed_expr == null and s.failed_decl == null) {
             if (site.node(p.tree, bound.decl.src_node)) |node| s.failed_expr = .{ .file = bound.file, .node = node };
@@ -5925,10 +5935,12 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
                 // when the initializer ultimately produces the same value.
                 if (s.replaying) return error.UnsupportedExpression;
                 const owner: Files.Decl = if (bound.index) |index| bound.file.declaration(index) else member: {
-                    const scope = if (local)
+                    const scope: Program.Enclosing = if (local)
                         try s.localScope(try s.localOrdinal(bound.owner.?))
+                    else if (walk.factory(bound.file)) |factory|
+                        try s.factoryScope(bound.file, factory.*)
                     else
-                        try s.factoryScope(bound.file, (walk.factory(bound.file) orelse return error.UnsupportedExpression).*);
+                        .{ .owner = bound.owner orelse return error.UnsupportedExpression, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(bound.owner.?) }), .factory = null, .source = null };
                     break :member .{ .file = bound.file, .decl = bound.decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
                 };
                 const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse bound.decl.src_node;
@@ -5936,23 +5948,52 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
                     error.UnsupportedBody => return error.UnsupportedExpression,
                     else => return err,
                 };
-                break :blk switch (evaluated.result) {
-                    .float_literal => |x| .literal(x),
-                    .literal => |n| if (n == .small) .{ .integer = .{ .number = n.small, .ty = null } } else return error.UnsupportedExpression,
-                    .word => |word| if (word != .scalar) return error.UnsupportedExpression else switch (word.scalar) {
-                        .integer => |ty| .{ .integer = .{ .number = decode(ty, evaluated.bits), .ty = ty } },
-                        .boolean => .{ .boolean = evaluated.bits != 0 },
-                        .float => |width| .{ .float = .{ .width = width, .bits = evaluated.bits } },
-                        .void_value, .optional => return error.UnsupportedExpression,
-                    },
-                    .type_value => |ty| .{ .type_value = ty },
-                    .words, .extended_float, .null_value, .optional_literal, .optional_int, .field_names, .aggregate, .array, .vector, .record, .enumeration => return error.UnsupportedExpression,
-                };
+                break :blk try evaluatedScalar(evaluated);
             }
         }
         break :blk try s.scalarExpr(bound.file, init_value.operand, walk, depth, bound.decl.src_node);
     };
     return s.coerceScalarType(value, init_value.ty orelse return value);
+}
+
+fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
+    return switch (evaluated.result) {
+        .float_literal => |x| .literal(x),
+        .literal => |n| if (n == .small) .{ .integer = .{ .number = n.small, .ty = null } } else return error.UnsupportedExpression,
+        .word => |word| if (word != .scalar) return error.UnsupportedExpression else switch (word.scalar) {
+            .integer => |ty| .{ .integer = .{ .number = decode(ty, evaluated.bits), .ty = ty } },
+            .boolean => .{ .boolean = evaluated.bits != 0 },
+            .float => |width| .{ .float = .{ .width = width, .bits = evaluated.bits } },
+            .void_value, .optional => return error.UnsupportedExpression,
+        },
+        .type_value => |ty| .{ .type_value = ty },
+        .words, .extended_float, .null_value, .optional_literal, .optional_int, .field_names, .aggregate, .array, .vector, .record, .enumeration => return error.UnsupportedExpression,
+    };
+}
+
+pub fn globalScalarBits(s: *Sema, decl: Files.Decl, record: ?*const Program.Record, field: Program.Record.Field, i: Inst.Index, is_default: bool) !u64 {
+    var owner = decl;
+    if (record) |r| {
+        owner.file = s.files.by_path.get(r.file).?;
+        owner.enclosing = if (r.inst == .main_struct_inst) null else .{ .owner = r.inst, .prefix = try s.symbols.print("{s}:{s}", .{ r.file, r.name }), .source = null, .factory = r.factory };
+    }
+    const file = owner.file;
+    const ty = field.ty.scalar;
+    const baseline = if (is_default) record.?.baseline else owner.decl.src_node;
+    var walk: ScalarWalk = .{ .container = if (owner.enclosing) |e| e.container() else null, .default_record = if (is_default) record else null };
+    const value = if (error_flow.isCall(file.program.tag(i))) blk: {
+        // The field break supplies the declaring struct's source baseline.
+        const root = if (is_default) field.default_body.?[field.default_body.?.len - 1] else i;
+        s.baseline = baseline;
+        s.location = file.program.lines.location(file.program.tree.tokenStart(file.program.tree.firstToken(baseline))).?;
+        break :blk try evaluatedScalar(try s.evaluate(owner, root, baseline));
+    } else try s.scalarExpr(file, i.toRef(), &walk, 0, baseline);
+    if (walk.reached.items.len != 0) try s.visit(walk.reached.items);
+    return switch (try s.coerceScalar(value, ty)) {
+        .integer => |n| @intCast(n.number & ty.storage().mask()),
+        .boolean => |b| @intFromBool(b),
+        else => unreachable,
+    };
 }
 
 fn coerceScalarType(s: *Sema, value: ScalarValue, ty: Program.TypeValue) !ScalarValue {
@@ -6626,7 +6667,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
         .record, .tagged, .error_union, .optional_many, .many_z => return error.UnsupportedBody,
-        .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .void_value, .callback, .optional_error, .layout_only => unreachable,
+        .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
 }
@@ -8378,6 +8419,10 @@ const NamedParams = struct {
         const target = try names.read(&params.file.program.zir, field.ty, null, &fields);
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const def = try s.typeDefinition(params.file, target, &reached);
+        if (params.global_fields and def.ref.toIndex() == null) {
+            try params.call.?.appendSlice(s.arena, reached.items);
+            return .{ .scalar = try Program.Scalar.fromRef(def.ref) };
+        }
         if (def.union_name) |name| {
             if (field.default_body != null) return error.UnsupportedSignature;
             var storage: PointerLayout.Field = .{ .raw = &field };
@@ -18341,7 +18386,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             continue;
         }
         switch (field.ty) {
-            .record_slice => return error.UnsupportedBody,
+            .record_slice, .sentinel_slice => return error.UnsupportedBody,
             .tagged => |tagged| {
                 if (try s.initVariant(ptr, offset + field.offset, tagged, init_field.operand, stores, depth)) borrows_local = true;
             },
@@ -20387,7 +20432,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             continue;
         }
         if (field.ty == .void_value or (field.ty == .scalar and field.ty.scalar.zeroBit())) continue;
-        if (field.ty == .slice or field.ty == .slice_string) {
+        if (field.ty == .slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, 2);
             continue;
         }
@@ -20470,6 +20515,30 @@ const PointerLayout = struct {
         return layout.materialize(s, ns, .value);
     }
 
+    fn globalSlice(p: *const Program, f: aggregate.Field) !Program.Record.FieldType {
+        var child = f.ty;
+        if (child.toIndex()) |i| if (p.tag(i) == .optional_type) {
+            child = p.data(i).un_node.operand;
+        };
+        const ptr = try pointer.decode(&p.zir, child) orelse return .layout_only;
+        if (!ptr.passing.isSlice()) return .layout_only;
+        for (f.type_body) |i| switch (p.tag(i)) {
+            .ptr_type, .optional_type, .as_node, .break_inline => {},
+            else => return .layout_only,
+        };
+        const optional = child != f.ty;
+        if (ptr.passing == .slice_z) {
+            if (ptr.elem == .u8_type) return .{ .sentinel_slice = .{ .optional = optional, .end = .zero_byte } };
+            const el = ptr.elem.toIndex() orelse return .layout_only;
+            if (p.tag(el) != .optional_type) return .layout_only;
+            const entry = try pointer.decode(&p.zir, p.data(el).un_node.operand) orelse return .layout_only;
+            if (entry.passing != .many_z or entry.elem != .u8_type) return .layout_only;
+            return .{ .sentinel_slice = .{ .optional = optional, .end = .null_pointer } };
+        }
+        if (ptr.elem != .u8_type or (ptr.passing != .slice and ptr.passing != .mutable_slice)) return .layout_only;
+        return .{ .slice = .{ .elem = .byte, .writable = ptr.passing == .mutable_slice, .optional = optional } };
+    }
+
     // Frozen globals outlive the evaluator. Keep the entire selected tree in
     // the revision, separate from the shallow records used by runtime reads.
     fn materialize(layout: PointerLayout, s: *Sema, ns: Files.Namespace, mode: enum { value, global }) anyerror!*const Program.Record {
@@ -20489,7 +20558,9 @@ const PointerLayout = struct {
                 if (f.nested) |child| {
                     const nested = try PointerLayout.resolve(s, child, 0);
                     ty = .{ .record = try nested.materialize(s, child, .global) };
-                } else if (f.factory) |factory| ty = .{ .record = factory };
+                } else if (f.factory) |factory| {
+                    ty = .{ .record = factory };
+                } else if (ty == .layout_only) ty = try globalSlice(p, f.raw.*);
             } else if (ty == .error_union) {
                 // We can freeze a failure, but cannot snapshot a live payload.
                 ty = .layout_only;
@@ -32285,7 +32356,7 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
         else => {},
     };
     return switch (f.ty) {
-        .layout_only, .record_slice, .error_union => error.UnsupportedBody,
+        .layout_only, .record_slice, .sentinel_slice, .error_union => error.UnsupportedBody,
         .tagged => |ty| blk: {
             if (ty.captured) {
                 const slot = try s.unionSlot(try s.localUnionDecl(ty.inst), try s.fieldPtr(record.ptr, f.offset));
