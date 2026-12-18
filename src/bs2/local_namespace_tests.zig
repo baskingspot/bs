@@ -5,6 +5,28 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "saved member functions keep their namespace and explicit argument order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Item = struct {
+        \\    x: u8,
+        \\    fn member(item: Item, y: u8, z: u8) u8 { return item.x + y * 2 + z; }
+        \\};
+        \\const Other = struct {
+        \\    fn member(item: Item, y: u8, z: u8) u8 { return item.x + y + z * scale; }
+        \\};
+        \\export fn start() u8 {
+        \\    const item = Item{ .x = 7 };
+        \\    const first = Item.member;
+        \\    const second = Other.member;
+        \\    return first(item, 3, 5) + second(item, 2, 4);
+        \\}
+    ;
+    try tests.checkSource(&s, body ++ "const scale = 3;", "start", 39);
+    try tests.checkSource(&s, body ++ "const scale = 5;", "start", 47);
+}
+
 test "a local extern prototype and a named function pointer call the same export" {
     var s = Session.init(gpa);
     defer s.deinit();

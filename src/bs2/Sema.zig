@@ -7600,6 +7600,9 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
             return .{ .enum_type = try s.fileEnum(bound.file, body[0], null) };
         }
         if (ref) |r| if (r.toIndex()) |result| switch (owner.tag(result)) {
+            .func, .func_inferred, .func_fancy => if (owner.zir.getFnInfo(result).body.len != 0) {
+                return .{ .function = .{ .returned = try s.functionArgument(i.toRef(), 0) } };
+            },
             .error_set_decl, .merge_error_sets => return .{ .error_set = try s.namedErrorSet(target) },
             .decl_val, .field_ptr_load, .extended => {
                 if (try s.namedEnum(target, true)) |ty| return .{ .enum_type = ty };
