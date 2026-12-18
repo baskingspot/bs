@@ -197,6 +197,37 @@ test "global field constructors check the specialized parameter and replay the r
     try testing.expectEqual(39, s.committed.?.data.get("root.zig:state").?.bytes[8]);
 }
 
+test "aggregate peers forward through a dependent parameter type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(comptime T: type, a: []const T, b: []const T) T { return a[0] + b[1]; }
+        \\fn inner(comptime T: type, a: T, b: T) u32 {
+        \\    if (@TypeOf(a) != T or @TypeOf(b) != T) return 0;
+        \\    switch (@typeInfo(@TypeOf(b))) {
+        \\        .array => |info| return add(info.child, &a, &b),
+        \\        else => return a[0] + b[1],
+        \\    }
+        \\}
+        \\inline fn pair(a: anytype, b: anytype) u32 {
+        \\    const T = @TypeOf(a, b);
+        \\    return inner(T, a, b);
+        \\}
+        \\export fn start() u32 {
+        \\    var b: [2:0]u32 = .{ 3, 40 };
+        \\    _ = &b;
+        \\    const S = struct { u32, u32 };
+        \\    if (pair(S{ 5, 7 }, S{ 9, 8 }) != 13) return 1;
+        \\    if (pair(b, [2]u32{ 5, 9 }) != 12) return 2;
+        \\    return pair([2:0]u32{ 2, 7 }, b);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn first(comptime T: type, a: T) u8 { return a[0]; }
+        \\export fn start() u8 { return first([1:7]u8, [1:0]u8{3}); }
+    , "start"));
+}
+
 test "singleton arguments retain their types across peer resolution and specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -4879,6 +4879,21 @@ pub const Signature = struct {
         return if (ty == .layout_int or ty.extendedFloat() or sig.comptimeVector(param) != null) ty else null;
     }
 
+    pub fn boundTuple(sig: *const Signature, param: generic.Parameter) ?[]const TupleField {
+        if (param.ty != .parameter or param.is_comptime or param.optional) return null;
+        const arg = sig.instance[param.ty.parameter];
+        if (arg != .inline_struct or arg.inline_struct != .tuple) return null;
+        return arg.inline_struct.tuple.fields;
+    }
+
+    pub fn boundArray(sig: *const Signature, param: generic.Parameter) ?ArrayInfo {
+        if (param.ty != .parameter or param.is_comptime or param.optional) return null;
+        const arg = sig.instance[param.ty.parameter];
+        if (arg != .type_arg or arg.type_arg != .array) return null;
+        const array = arg.type_arg.array;
+        return .{ .ty = array.ty, .mode = .value, .sentinel = array.sentinel, .alignment = null, .allow_zero = false };
+    }
+
     // Resolve from left to right, both while emitting arguments and when
     // replaying their saved type choices against a new declaration.
     pub fn specialize(sig: *Signature, p: *const Program, decl: Decl, param: generic.Parameter, index: usize, resolver: anytype) !void {
@@ -5039,8 +5054,12 @@ pub const Signature = struct {
             return;
         }
         if (arg == .inferred_array) {
-            if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             const array = arg.inferred_array;
+            if (param.is_comptime) return error.UnsupportedSignature;
+            if (param.ty != .any_type) {
+                const expected = sig.boundArray(param) orelse return error.UnsupportedSignature;
+                if (!std.meta.eql(array, expected)) return error.UnsupportedSignature;
+            }
             sig.alignments[index] = array.alignment;
             return sig.arrayParameter(index, array.ty, array.mode);
         }

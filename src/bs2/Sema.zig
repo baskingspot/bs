@@ -33014,6 +33014,7 @@ const CallArguments = struct {
                 try s.arraySource(op.call, arg, ty.elem, ty.array_len, depth + 1)
             else
                 try s.sequenceAs(arg, target, depth + 1);
+            if (ty.passing == .array_value and ty.sentinel_bits != null and seq.exactSentinel(s) != ty.sentinel_bits) return error.TypeMismatch;
             if (seq.elem == .slice and seq.writer != .none) {
                 a.writable_tables[a.table_count] = seq.descriptorTable();
                 a.table_count += 1;
@@ -33589,6 +33590,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             instance[index] = if (sig.singleton(param.ty)) |kind| blk: {
                 try checkSingleton(kind, if (op.value) |v| v.* else try s.bindingValue(arg, depth + 1));
                 break :blk .{ .singleton = kind };
+            } else if (sig.boundArray(param)) |array| .{ .inferred_array = array } else if (sig.boundTuple(param)) |tuple_fields| blk: {
+                // The type argument already requires expansion. Keep its field types and fixed values.
+                const value = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);
+                tuples[index] = (try s.coerceTuple(tuple_fields, value)).tuple;
+                var remaining: usize = 4096;
+                _ = try s.checkTuple(tuples[index].values, false, &frame.local.data, &remaining, 0);
+                break :blk .{ .inline_tuple = null };
             } else if (sig.emptyVector(param)) |ty| blk: {
                 const value = try op.vectorInput(s, ty, depth);
                 if (value != .empty_vector or !std.meta.eql(value.empty_vector, ty)) return error.TypeMismatch;
