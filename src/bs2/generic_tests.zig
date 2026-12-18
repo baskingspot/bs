@@ -45,6 +45,47 @@ test "record type arguments retain nominal specializations across layout edits" 
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "bare nested records specialize by namespace and captures across layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Word = u64;
+        \\export fn start() u8 { return @import("lib.zig").run(); }
+    ;
+    const prefix =
+        \\fn width(comptime T: type) u8 { return @sizeOf(T); }
+        \\const A = struct {
+        \\    fn read() u8 { return width(Word) * 10 + @sizeOf(Word); }
+        \\    const Word = struct { x:
+    ;
+    const suffix =
+        \\ };
+        \\};
+        \\const B = struct {
+        \\    const Word = struct { x: u16 };
+        \\    comptime { if (@sizeOf(Word) != 2) @compileError("layout"); }
+        \\    fn read() u8 { return width(B.Word); }
+        \\};
+        \\fn Make(comptime W: type) type {
+        \\    return struct {
+        \\        const Word = struct { x: W };
+        \\        fn read() u8 { return width(Word) + @sizeOf(Word); }
+        \\    };
+        \\}
+        \\pub fn run() u8 {
+        \\    return A.read() + B.read() + Make(u16).read() + Make(i16).read() + Make(u32).read();
+        \\}
+    ;
+    const narrow = prefix ++ "u16" ++ suffix;
+    const wide = prefix ++ "u32" ++ suffix;
+    for ([_][:0]const u8{ narrow, wide, wide, narrow }, [_]u8{ 40, 62, 62, 40 }, 0..) |lib, expected, i| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", expected);
+        // Five distinct width instances, even when four have the same layout.
+        try testing.expectEqual(12, s.committed.?.units.count());
+        if (i == 2) try testing.expect(s.committed.?.reused >= 6);
+    }
+}
+
 test "type factories forward named and generated record arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -110,6 +151,32 @@ test "factory checks run with each instance's captures across edits" {
     try testing.expectError(error.ComptimeError, s.compile(root ++ "u32" ++ end, "start"));
     try testing.expectError(error.ComptimeError, s.compile(root ++ "u8" ++ end, "start"));
     try tests.checkSource(&s, root ++ "u64" ++ end, "start", 10);
+}
+
+test "static factory aliases validate captures again after edits" {
+    const make =
+        \\pub fn Make(comptime k: u8) type {
+        \\    return struct {
+        \\        comptime { if (k == 0) @compileError("zero"); }
+        \\        pub fn get() u8 { return k + 8; }
+        \\    };
+        \\}
+    ;
+    inline for (.{ make, "const Make = @import(\"lib.zig\").Make;" }) |prefix| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const head = prefix ++ "const Box = Make(";
+        const tail = "); export fn start() u8 { return Box.get(); }";
+        var files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = head ++ "3" ++ tail },
+            .{ .path = "lib.zig", .bytes = make },
+        };
+        try tests.checkFiles(&s, &files, "start", 11);
+        files[0].bytes = head ++ "0" ++ tail;
+        try testing.expectError(error.ComptimeError, s.compileFiles(&files, "start"));
+        files[0].bytes = head ++ "5" ++ tail;
+        try tests.checkFiles(&s, &files, "start", 13);
+    }
 }
 
 test "anytype record arguments rebind each named layout on replay" {

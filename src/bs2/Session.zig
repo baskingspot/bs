@@ -141,7 +141,7 @@ const Snapshot = struct {
         symbols: std.ArrayList([]const u8) = .empty,
         seen_files: std.ArrayList(bool) = .empty,
         seen_nested: std.AutoHashMapUnmanaged(struct { usize, frontend.Zir.Inst.Index }, void) = .empty,
-        checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index }) = .empty,
+        checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index, enclosing: ?Files.Decl.Enclosing = null }) = .empty,
         checked: usize = 0,
 
         fn exports(q: *Queue, file: *const Files.File) !void {
@@ -174,7 +174,11 @@ const Snapshot = struct {
                 for (zir.typeDecls(container)) |i| {
                     const decl = zir.getDeclaration(i);
                     if (decl.linkage == .@"export") return error.UnsupportedDeclaration;
-                    if (decl.kind == .@"comptime") try q.checks.append(q.scratch, .{ .file = file, .index = i });
+                    if (decl.kind == .@"comptime") try q.checks.append(q.scratch, .{
+                        .file = file,
+                        .index = i,
+                        .enclosing = .{ .owner = container, .prefix = try q.scratch.print("{s}:{s}", .{ file.path, owner.? }), .source = null, .factory = null },
+                    });
                 }
             }
             const selection = q.selection orelse return;
@@ -315,7 +319,8 @@ const Snapshot = struct {
             // Advance only after success so a missing file retries this check.
             while (queue.checked < queue.checks.items.len) : (queue.checked += 1) {
                 const check = queue.checks.items[queue.checked];
-                const caller: Files.Decl = .init(check.file, check.file.program.zir.getDeclaration(check.index), "");
+                var caller: Files.Decl = .init(check.file, check.file.program.zir.getDeclaration(check.index), "");
+                caller.enclosing = check.enclosing;
                 var evaluation = Comptime.init(session.gpa, scratch, a);
                 var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 sema.checkDeclaration(check.index) catch |err| {

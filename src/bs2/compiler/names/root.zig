@@ -10,7 +10,7 @@ const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
 pub const Declarations = std.array_hash_map.String(Inst.Declaration.Unwrapped);
-pub const Scope = enum { file, local, checked_factory };
+pub const Scope = enum { file, local, checked };
 pub const Container = struct { owner: Inst.Index, scope: Scope };
 
 /// File indices and sibling instructions belong to this lowering only. Replay
@@ -28,7 +28,7 @@ pub fn findMember(zir: *const Zir, scope: Scope, decls: []const Inst.Index, name
     var found: ?Inst.Index = null;
     for (decls) |idx| {
         const decl = zir.getDeclaration(idx);
-        // Queue.reach checks files; Sema.factoryScope checks instantiated records.
+        // Queue.reach checks files; Sema checks reached local and factory scopes.
         if (decl.linkage == .@"export" or (scope == .local and decl.kind == .@"comptime")) return error.UnsupportedDeclaration;
         if (decl.kind != .@"const" and decl.kind != .@"var") continue;
         if (!std.mem.eql(u8, zir.nullTerminatedString(decl.name), name)) continue;
@@ -41,16 +41,23 @@ pub fn findMember(zir: *const Zir, scope: Scope, decls: []const Inst.Index, name
 pub const Path = struct {
     start: union(enum) { decl: []const u8, import: []const u8 },
     fields: []const []const u8,
+    // An explicit @This().member must not fall back to a file declaration
+    // when an edit removes the member but leaves the method unchanged.
+    explicit_container: bool,
+
+    pub fn init(start: @FieldType(Path, "start"), fields: []const []const u8) Path {
+        return .{ .start = start, .fields = fields, .explicit_container = false };
+    }
 
     pub fn decl(name: []const u8) Path {
-        return .{ .start = .{ .decl = name }, .fields = &.{} };
+        return .init(.{ .decl = name }, &.{});
     }
 
     /// Replay needs the original spelling even after the source ZIR is gone.
     pub fn clone(path: Path, arena: Allocator) !Path {
         const fields = try arena.alloc([]const u8, path.fields.len);
         for (fields, path.fields) |*dst, src| dst.* = try arena.dupe(u8, src);
-        return .{ .fields = fields, .start = switch (path.start) {
+        return .{ .fields = fields, .explicit_container = path.explicit_container, .start = switch (path.start) {
             .decl => |name| .{ .decl = try arena.dupe(u8, name) },
             .import => |name| .{ .import = try arena.dupe(u8, name) },
         } };
@@ -107,10 +114,23 @@ pub fn setPrefix(zir: *const Zir, body: []const Inst.Index, ref: Inst.Ref) error
     return error.UnsupportedSignature;
 }
 
+/// AstGen uses the same reference for @This() and a local alias of it.
+pub fn isThis(zir: *const Zir, ref: Inst.Ref) bool {
+    const i = ref.toIndex() orelse return false;
+    const inst = zir.instructions.get(@backingInt(i));
+    return inst.tag == .extended and inst.data.extended.opcode == .this;
+}
+
 /// Pass a field_call's obj_ptr and decoded field_name, or a name ref
 /// and null. Fields borrow the tail of scratch in source order. Strings
 /// borrow the ZIR and the supplied field_name.
 pub fn read(zir: *const Zir, ref: Inst.Ref, field_name: ?[]const u8, scratch: [][]const u8) error{ ExpectedName, NameTooDeep }!Path {
+    const path = try readLexical(zir, ref, field_name, scratch);
+    if (path.explicit_container) return error.ExpectedName;
+    return path;
+}
+
+pub fn readLexical(zir: *const Zir, ref: Inst.Ref, field_name: ?[]const u8, scratch: [][]const u8) error{ ExpectedName, NameTooDeep }!Path {
     var pos = scratch.len;
     if (field_name) |name| {
         if (pos == 0) return error.NameTooDeep;
@@ -126,14 +146,17 @@ pub fn read(zir: *const Zir, ref: Inst.Ref, field_name: ?[]const u8, scratch: []
                 const name = inst.data.str_tok.get(zir.*);
                 // A quoted source name must not alias an internal method key.
                 if (std.mem.findScalar(u8, name, ':') != null) return error.ExpectedName;
-                return .{ .start = .{ .decl = name }, .fields = scratch[pos..] };
+                return .init(.{ .decl = name }, scratch[pos..]);
             },
             .import => {
                 const imp = zir.extraData(Inst.Import, inst.data.pl_tok.payload_index).data;
-                return .{ .start = .{ .import = zir.nullTerminatedString(imp.path) }, .fields = scratch[pos..] };
+                return .init(.{ .import = zir.nullTerminatedString(imp.path) }, scratch[pos..]);
             },
             .ref => {
                 current = inst.data.un_tok.operand;
+                if (pos + 1 == scratch.len and isThis(zir, current)) {
+                    return .{ .start = .{ .decl = scratch[pos] }, .fields = &.{}, .explicit_container = true };
+                }
                 const base = current.toIndex() orelse return error.ExpectedName;
                 if (zir.instructions.items(.tag)[@backingInt(base)] != .import) return error.ExpectedName;
             },
@@ -185,7 +208,7 @@ test "a bare name stays in the current container until a file declaration is sel
     }
     const owner = initializer(&zir, 1).toIndex().?;
     const word = zir.getStructDecl(owner).decls[0];
-    for ([_]Scope{ .file, .checked_factory }) |scope| {
+    for ([_]Scope{ .file, .checked }) |scope| {
         const ns: Container = .{ .owner = owner, .scope = scope };
         try testing.expectEqual(word, (try lookup(&zir, &roots, ns, "Word")).sibling);
         try testing.expectEqual(0, (try lookup(&zir, &roots, ns, "base")).file);

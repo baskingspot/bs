@@ -561,7 +561,7 @@ test "static calls follow re-exports, private siblings and edits without resolvi
 test "local method lookup cannot skip the container's comptime effects" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedDeclaration, s.begin(
+    try testing.expectError(error.ComptimeError, s.begin(
         \\export fn answer() u8 {
         \\    const Local = struct {
         \\        fn run() u8 { return 42; }

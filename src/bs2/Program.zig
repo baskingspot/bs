@@ -58,7 +58,7 @@ const LocalRecords = struct {
     // Cache unsupported layouts too, so each literal allocates only once.
     types: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record) = .empty,
     tagged: std.AutoHashMapUnmanaged(Inst.Index, *const Record.Tagged) = .empty,
-    nested: std.StringHashMapUnmanaged(*const Record) = .empty,
+    nested: std.StringHashMapUnmanaged(Argument.RecordType) = .empty,
     sets: std.AutoHashMapUnmanaged(Inst.Index, ErrorSet) = .empty,
     callbacks: std.AutoHashMapUnmanaged(Inst.Index, *const Signature) = .empty,
 };
@@ -287,10 +287,15 @@ fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8,
         return field;
     }
     if (p.data(child).extended.opcode != .struct_decl) return error.UnsupportedSignature;
-    const record = try p.makeRecord(cache.arena, qualified, child, null, null) orelse return error.UnsupportedSignature;
-    try cache.types.put(cache.arena, child, record);
-    try cache.nested.put(cache.arena, qualified, record);
-    return .{ .record = record };
+    return .{ .record = (try p.nestedRecord(qualified, child)).record };
+}
+
+fn nestedRecord(p: *const Program, qualified: []const u8, child: Inst.Index) anyerror!Argument.RecordType {
+    const cache = p.local_records;
+    const record = try p.namedRecord(qualified, child) orelse return error.UnsupportedSignature;
+    const ty: Argument.RecordType = .{ .record = record, .symbol = try cache.arena.print("{s}:{s}", .{ p.file_path, qualified }) };
+    try cache.nested.put(cache.arena, qualified, ty);
+    return ty;
 }
 
 // Only by-value edges need the child layout during indexing.
@@ -872,8 +877,10 @@ pub const Record = struct {
     // Compare captures within a snapshot, never declaration indices across edits.
     pub fn sameType(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
-        const x = a.factory orelse return false;
-        const y = b.factory orelse return false;
+        const left_factory = a.factory orelse return false;
+        const right_factory = b.factory orelse return false;
+        const x = left_factory.parent orelse left_factory;
+        const y = right_factory.parent orelse right_factory;
         if (x.local_prefix != null or y.local_prefix != null or a.inst != b.inst or !a.same(b)) return false;
         if (x.index != y.index or x.args.len != y.args.len) return false;
         for (x.args, y.args) |left, right| {
@@ -1669,7 +1676,22 @@ pub const Enclosing = struct {
     factory_file: ?*const Files.File = null,
 
     pub fn container(e: Enclosing) names.Container {
-        return .{ .owner = e.owner, .scope = if (e.factory) |f| f.scope else if (e.source == null) .file else .local };
+        return .{ .owner = e.owner, .scope = if (e.factory) |f| f.scope else if (e.source == null) .file else .checked };
+    }
+
+    pub fn siblingRecord(e: Enclosing, arena: Allocator, p: *const Program, idx: Inst.Index) !?Argument.RecordType {
+        const name = p.zir.nullTerminatedString(p.zir.getDeclaration(idx).name);
+        if (e.factory) |f| {
+            const record = try f.memberRecordAt(arena, p, idx) orelse return null;
+            return .{ .record = record, .symbol = try arena.print(":member:{d}:{s}:{s}", .{ e.prefix.len, e.prefix, name }) };
+        }
+        const child = try Factory.structDecl(p, idx) orelse return null;
+        if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
+        const cache = p.local_records;
+        if (cache.types.get(child)) |r| return cache.nested.get((r orelse return error.UnsupportedSignature).name);
+        const prefix = if (e.source != null) e.prefix else e.prefix[p.file_path.len + 1 ..];
+        const ty = try p.nestedRecord(try cache.arena.print("{s}:{s}", .{ prefix, name }), child);
+        return ty;
     }
 };
 
@@ -1926,6 +1948,10 @@ pub const Factory = struct {
 
     pub fn memberStruct(f: *const Factory, p: *const Program, name: []const u8) !?Inst.Index {
         const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
+        return structDecl(p, idx);
+    }
+
+    fn structDecl(p: *const Program, idx: Inst.Index) !?Inst.Index {
         const decl = p.zir.getDeclaration(idx);
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
@@ -1939,8 +1965,15 @@ pub const Factory = struct {
     }
 
     pub fn memberRecord(f: *Factory, arena: Allocator, p: *const Program, name: []const u8) !?*const Record {
+        const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
+        return f.memberRecordAt(arena, p, idx);
+    }
+
+    fn memberRecordAt(f: *Factory, arena: Allocator, p: *const Program, idx: Inst.Index) !?*const Record {
+        // During replay the lookup key belongs to the previous file.
+        const name = p.zir.nullTerminatedString(p.zir.getDeclaration(idx).name);
         if (f.members.get(name)) |r| return r;
-        const inst = try f.memberStruct(p, name) orelse return null;
+        const inst = try structDecl(p, idx) orelse return null;
         // The child has its own capture indices, but nested slots refer to this specialization.
         const child = try arena.create(Factory);
         child.* = .init(f.index, inst, &.{}, &.{});
@@ -2218,7 +2251,7 @@ pub fn selectCapturedEnum(p: *const Program, arena: Allocator, block: Zir.Unwrap
 
 // Bind Config(T) in the factory's file. Only a direct struct return is
 // safe to inspect without evaluating the helper's body.
-fn factoryOptions(p: *const Program, arena: Allocator, schema: generic.Call, args: []const Argument, call: Inst.Index, expr: []const Inst.Index) !Argument {
+fn factoryOptions(p: *const Program, arena: Allocator, schema: generic.Call, args: []const Argument, caller: *const Program, call: Inst.Index, expr: []const Inst.Index) !Argument {
     if (schema.count != 1) return error.UnsupportedSignature;
     const source = try schema.typeArgument(p.zir, 0);
     if (source != .parameter or args[source.parameter] != .type_arg) return error.UnsupportedSignature;
@@ -2231,16 +2264,16 @@ fn factoryOptions(p: *const Program, arena: Allocator, schema: generic.Call, arg
     if (spec.params.len != 1 or !spec.params[0].isTypeArgument()) return error.UnsupportedSignature;
     var config = try p.returnedStruct(index, args[source.parameter..][0..1]) orelse return error.UnsupportedSignature;
     const record = try config.layout(arena, p);
-    const init = (try p.result(expr)).toIndex() orelse return error.TypeMismatch;
+    const init = (try caller.result(expr)).toIndex() orelse return error.TypeMismatch;
     for (expr[0 .. expr.len - 1]) |i| {
         if (i == init) continue;
-        switch (p.tag(i)) {
+        switch (caller.tag(i)) {
             .validate_struct_init_result_ty, .struct_init_field_type, .int, .negate => {},
             else => return error.UnsupportedExpression,
         }
     }
-    if (p.tag(init) == .struct_init_empty_result) return error.MissingMember;
-    const literal = aggregate.structInit(&p.zir, init, try arena.alloc(aggregate.InitField, record.fields.len)) catch |err| switch (err) {
+    if (caller.tag(init) == .struct_init_empty_result) return error.MissingMember;
+    const literal = aggregate.structInit(&caller.zir, init, try arena.alloc(aggregate.InitField, record.fields.len)) catch |err| switch (err) {
         error.NoSpaceLeft => return error.MissingMember,
         else => return err,
     };
@@ -2251,7 +2284,7 @@ fn factoryOptions(p: *const Program, arena: Allocator, schema: generic.Call, arg
     for (literal.fields, 0..) |item, i| {
         const field = try record.initField(literal.fields, i);
         if (field.ty != .scalar or field.default_body != null) return error.UnsupportedSignature;
-        fields[try record.fieldIndex(item.name)] = .{ .name = field.name, .value = try p.scalarOption(field.ty.scalar, item.operand) };
+        fields[try record.fieldIndex(item.name)] = .{ .name = field.name, .value = try caller.scalarOption(field.ty.scalar, item.operand) };
     }
     return .{ .options = .{ .schema = p.tree.getNodeSource(p.zir.getStructDecl(config.owner).src_node), .fields = fields } };
 }
@@ -2280,22 +2313,18 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
 
 /// A direct call with literal arguments (including target-selected enum
 /// tags) and an unconditional struct return. Check whole bodies for effects.
-pub fn factory(file: *const Files.File, arena: Allocator, body: []const Inst.Index, abi: ?std.Target.Abi) !?Factory {
+pub fn factory(callee: *const Program, index: usize, file: *const Files.File, arena: Allocator, call: generic.Call, abi: ?std.Target.Abi) !?Factory {
     const p = &file.program;
-    if (body.len != 4) return null;
-    const call = generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
-    const index = p.decls.getIndex(call.name) orelse return null;
-    const decl = p.decls.values()[index];
-    try p.checkDecl(decl);
+    const decl = callee.decls.values()[index];
     var buf: [max_parameters]generic.Parameter = undefined;
     var site: generic.Site = .declaration;
-    const spec = try p.genericSignature(decl, &buf, null, null, &site) orelse return null;
+    const spec = try callee.genericSignature(decl, &buf, null, null, &site) orelse return null;
     const args = try arena.alloc(Argument, spec.params.len);
-    const result_factory = try p.returnedStruct(index, args) orelse return null;
+    const result_factory = try callee.returnedStruct(index, args) orelse return null;
     if (call.count != spec.params.len) return error.ArgumentCount;
     for (spec.params, args, 0..) |param, *arg, pos| {
         const expr = call.argument(p.zir, pos);
-        if (Signature.namedComptime(p, param)) {
+        if (Signature.namedComptime(callee, param)) {
             const arm = try p.selectedSwitch(expr, abi);
             if (param.optional and arm.len == 1 and try p.result(arm) == .null_value) {
                 arg.* = .null_enum;
@@ -2311,7 +2340,7 @@ pub fn factory(file: *const Files.File, arena: Allocator, body: []const Inst.Ind
         const ref = try p.result(expr);
         if (!param.is_comptime) return null;
         if (param.ty == .type_call) {
-            arg.* = try p.factoryOptions(arena, param.ty.type_call, args[0..pos], call.inst, expr);
+            arg.* = try callee.factoryOptions(arena, param.ty.type_call, args[0..pos], p, call.inst, expr);
             continue;
         }
         if (param.isTypeArgument()) {
@@ -3771,7 +3800,32 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
     return .{ .body = info.body, .params = params, .signature = sig };
 }
 
-pub fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
+/// Null leaves an import or longer path to Files.bind. In contrast, a
+/// missing explicit member ends the search in the current namespace.
+pub fn lexicalBinding(p: *const Program, ns: ?names.Container, path: names.Path) !?names.Binding {
+    if (path.start != .decl or path.fields.len > 1) return null;
+    const name = path.start.decl;
+    if (!path.explicit_container or ns == null) {
+        const root = try names.lookup(&p.zir, &p.decls, ns, name);
+        if (path.fields.len == 0) return root;
+        const scope = ns orelse return null;
+        switch (root) {
+            .sibling => |index| if (!try p.isThisAlias(index)) return error.ExpectedNamespace,
+            .file => |index| {
+                const decl = p.decls.values()[index];
+                const body = decl.value_body orelse return null;
+                if (body.len != 2 or body[0] != scope.owner or try p.result(body) != scope.owner.toRef()) return null;
+                try p.checkDecl(decl);
+            },
+            .missing => return null,
+        }
+    }
+    const scope = ns.?;
+    const member = if (path.explicit_container) name else path.fields[0];
+    return .{ .sibling = try names.findMember(&p.zir, scope.scope, p.zir.typeDecls(scope.owner), member) orelse return .missing };
+}
+
+fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
     const decl = p.zir.getDeclaration(index);
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return false;
@@ -3779,8 +3833,7 @@ pub fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
 }
 
 fn isThisBody(p: *const Program, body: []const Inst.Index) !bool {
-    return body.len == 2 and try p.result(body) == body[0].toRef() and
-        p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .this;
+    return body.len == 2 and try p.result(body) == body[0].toRef() and names.isThis(&p.zir, body[0].toRef());
 }
 
 pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {
@@ -4075,7 +4128,7 @@ pub const Read = struct {
         } else if (r.fact.record.inst == .main_struct_inst)
             try p.recordType(.main_struct_inst) orelse return false
         else
-            try p.argumentRecord(r.owner) orelse p.local_records.nested.get(r.owner) orelse return false;
+            try p.argumentRecord(r.owner) orelse (p.local_records.nested.get(r.owner) orelse return false).record;
         if (!r.fact.record.same(record)) return false;
         r.* = layout(record, caller);
         return true;

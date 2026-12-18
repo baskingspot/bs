@@ -218,6 +218,52 @@ test "layout follows the selected factory and each specialization's captured mem
     try tests.checkFiles(&s, &files, "start", 70);
 }
 
+test "explicit and implicit container names agree for ordinary and comptime operands" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn width(comptime T: type) u8 { return @sizeOf(T); }
+        \\fn add(comptime value: u8) u8 { return value + 1; }
+        \\fn Box(comptime W: type, comptime b: u8) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Word = W;
+        \\        const bias: u8 = b;
+        \\        const offset = @This().bias + 2;
+        \\        comptime {}
+        \\        fn read() u8 {
+        \\            const Here = @This();
+        \\            return width(Self.Word) + @sizeOf(Here.Word) + add(@This().bias) + Self.offset;
+        \\        }
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "export fn start() u8 { return Box(u32, 37).read() + Box(u16, 7).read(); }", "start", 106);
+    const use = "fn read() u8 { return @This().val; } }; export fn start() u8 { return Box.read(); }";
+    try tests.checkSource(&s, "const Box = struct { const val = 20; " ++ use, "start", 20);
+    // Moving the declaration to file scope leaves the method source unchanged.
+    try testing.expectError(error.MissingMember, s.compile("const val = 20; const Box = struct { " ++ use, "start"));
+}
+
+test "qualified factory constants use the selected captures even inside another specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn score(comptime T: type, comptime n: u8) u8 { return n + @sizeOf(T); }
+        \\fn Make(comptime W: type, comptime b: u8) type {
+        \\    return struct {
+        \\        const Word = W;
+        \\        const bias: u8 = b;
+        \\        fn read() u8 {
+        \\            return Make(u32, 37).bias + @sizeOf(Make(u32, 37).Word)
+        \\                + 2 * score(Make(u16, 5).Word, Make(u16, 5).bias);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Make(u8, 1).read(); }
+    , "start", 55);
+}
+
 test "packed factory methods follow edits to the captured width and initial value" {
     var s = Session.init(gpa);
     defer s.deinit();

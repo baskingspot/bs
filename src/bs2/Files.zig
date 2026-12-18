@@ -72,7 +72,7 @@ pub const File = struct {
     }
 
     pub fn recordTypeArgument(file: *const File, name: []const u8) !?Program.Argument.RecordType {
-        const record = try file.program.argumentRecord(name) orelse return null;
+        const record = try file.program.argumentRecord(name) orelse return file.program.local_records.nested.get(name);
         const index = file.program.decls.getIndex(record.name) orelse return null;
         return .{ .record = record, .symbol = file.symbols[index] };
     }
@@ -313,7 +313,8 @@ pub const ScalarDecl = struct {
 const Function = struct {
     file: *const File,
     index: usize,
-    member: ?struct { owner: Inst.Index, index: Inst.Index, factory: ?Program.Factory },
+    member: ?struct { owner: Inst.Index, index: Inst.Index },
+    factory_method: ?struct { factory: Program.Factory, name: []const u8 } = null,
     receiver: ?Receiver = null,
 };
 
@@ -387,10 +388,22 @@ pub fn selectedBody(files: *const Files, p: *const Program, init_body: []const I
     return error.NameTooDeep;
 }
 
+pub const BoundFactory = struct { file: *const File, value: Program.Factory };
+
+pub fn bindFactory(files: *Files, scratch: Allocator, caller: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?BoundFactory {
+    if (body.len != 4) return null;
+    const p = &caller.program;
+    const call = Program.generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
+    var origin: Origin = .empty;
+    const target = try files.bind(.factory, scratch, caller, .decl(call.name), reached, &origin);
+    const value = try target.file.program.factory(target.index, caller, scratch, call, files.abi) orelse return null;
+    return .{ .file = target.file, .value = value };
+}
+
 /// A scalar stops at its declaration so Sema checks each alias initializer.
 /// An alias returns its final namespace, or null for a function alias.
-pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(switch (kind) {
-    .call => Function,
+pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projection, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(switch (kind) {
+    .call, .factory => Function,
     .scalar, .projection => ScalarDecl,
     .alias => ?Namespace,
 }) {
@@ -449,8 +462,14 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
             }
             const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
             const ref = try p.result(body);
-            const factory = if (direct_method and decl.type_body == null) try Program.factory(file, scratch, body, files.abi) else null;
-            if ((kind == .call or kind == .projection) and rest < fields.len and decl.linkage == .normal and factory == null) {
+            if (direct_method and decl.type_body == null) {
+                if (try files.bindFactory(scratch, file, body, reached)) |bound| {
+                    // Sema must validate the specialization before looking up its method.
+                    origin.* = origins[rest];
+                    return .{ .file = bound.file, .index = bound.value.index, .member = null, .factory_method = .{ .factory = bound.value, .name = fields[rest] } };
+                }
+            }
+            if ((kind == .call or kind == .projection) and rest < fields.len and decl.linkage == .normal) {
                 const value = if (decl.type_body != null) try p.scalarResult(body, ref) else ref;
                 if (value.toIndex()) |i| if ((decl.type_body == null and p.tag(i) == .struct_init) or
                     (direct_method and (p.tag(i) == .call or p.tag(i) == .field_call)))
@@ -476,11 +495,11 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
                 rest += 1;
                 continue;
             }
-            if (kind == .alias) {
+            if (kind == .alias or kind == .factory) {
                 // Only follow plain aliases. A final name alone cannot prove
                 // that discarding the initializer preserves its effects.
                 if (decl.linkage != .normal) return error.ExpectedNamespace;
-                if (rest == fields.len and body.len == 2 and ref == body[0].toRef()) {
+                if (kind == .alias and rest == fields.len and body.len == 2 and ref == body[0].toRef()) {
                     if (namespace.structIndex(&p.zir, ref)) |i| {
                         const ns: Namespace = .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] };
                         try reached.append(scratch, ns);
@@ -497,7 +516,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
                 }
             }
             if (kind == .scalar or kind == .projection or (kind == .call and rest + 1 == fields.len)) {
-                const owner = if (factory) |f| f.owner else if (body.len == 2 and ref == body[0].toRef()) blk: {
+                const owner = if (body.len == 2 and ref == body[0].toRef()) blk: {
                     if (kind == .call and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
                     break :blk namespace.ownerIndex(&p.zir, ref);
                 } else null;
@@ -505,13 +524,13 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
                 var prefix = p.decls.keys()[index];
                 while (container) |i| {
                     origin.* = origins[rest];
-                    const member = try names.findMember(&p.zir, if (factory) |f| f.scope else .file, p.zir.typeDecls(i), fields[rest]) orelse
+                    const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(i), fields[rest]) orelse
                         return if (kind == .call) error.UnknownFunction else error.MissingMember;
                     const found = p.zir.getDeclaration(member);
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
                     try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = prefix });
-                    if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member, .factory = factory } };
+                    if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member } };
                     if (rest + 1 == fields.len) return .{ .file = file, .decl = found, .index = null, .owner = i };
                     if (found.kind != .@"const" or found.linkage != .normal) return error.ExpectedNamespace;
                     if (found.type_body != null) {
@@ -560,10 +579,8 @@ pub fn checkMainParameter(files: *Files, scratch: Allocator, ref: Inst.Ref, reac
 
 pub fn minimalDecl(files: *Files, scratch: Allocator, reached: *std.ArrayList(Namespace)) !ScalarDecl {
     var origin: Origin = .empty;
-    return files.bind(.scalar, scratch, files.by_path.values()[0], .{
-        .start = .{ .import = "std" },
-        .fields = &.{ "process", "Init", "Minimal" },
-    }, reached, &origin);
+    const path: names.Path = .init(.{ .import = "std" }, &.{ "process", "Init", "Minimal" });
+    return files.bind(.scalar, scratch, files.by_path.values()[0], path, reached, &origin);
 }
 
 /// Compare the resolved struct instruction with the one Zig startup uses.

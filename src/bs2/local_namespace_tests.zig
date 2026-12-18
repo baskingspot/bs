@@ -5,6 +5,48 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local checks and methods share record siblings across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn width(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 {
+        \\    const Local = struct {
+        \\        const Self = @This();
+        \\        comptime {}
+        \\        const Word = struct { x: u32 };
+        \\        fn read() u8 { return width(Self.Word) + @sizeOf(@This().Word); }
+        \\        comptime { if (@sizeOf(Word) != expected) @compileError("wrong width"); }
+        \\    };
+        \\    return Local.read();
+        \\}
+    ;
+    try tests.checkSource(&s, "const expected = 4;\n" ++ source, "start", 8);
+    try testing.expectError(error.ComptimeError, s.begin("const expected = 8;\n" ++ source, "start"));
+    try tests.checkSource(&s, "const pad = 9; const expected = 4;\n" ++ source, "start", 8);
+}
+
+test "separate checks do not share their first local namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.ComptimeError, s.begin(
+        \\export fn start() u8 {
+        \\    const Local = struct {
+        \\        comptime {
+        \\            const A = struct { comptime {} fn read() u8 { return 1; } };
+        \\            if (A.read() != 1) unreachable;
+        \\        }
+        \\        comptime {
+        \\            const B = struct { comptime { @compileError("second"); } fn read() u8 { return 1; } };
+        \\            if (B.read() != 1) unreachable;
+        \\        }
+        \\        fn get() u8 { return 42; }
+        \\    };
+        \\    return Local.get();
+        \\}
+    , "start"));
+}
+
 test "file comptime rechecks a local receiver across empty and nonempty layouts" {
     var s = Session.init(gpa);
     defer s.deinit();
