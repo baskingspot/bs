@@ -25038,6 +25038,8 @@ const PointerLayout = struct {
                     .noreturn_type => .never,
                     else => try .fromScalar(try member.file.program.typeValue(member.ref).scalar()),
                 };
+                // Projection cannot resolve an imported alias from the raw field ref.
+                if (field) |f| f.value = .{ .optional = payload };
                 return payload.optionalLayout();
             };
             if (field != null and set.members.len <= 255) field.?.value = .{ .optional_error = try set.fieldCodes(s.evaluation.symbols) };
@@ -25517,7 +25519,8 @@ const PointerField = struct {
 
     fn valueType(f: PointerField) !Program.Record.FieldType {
         if (f.value == .optional_error) return f.value;
-        if (try f.file.program.optionalPayload(f.ty)) |payload| {
+        const optional = if (f.value == .optional) f.value.optional else try f.file.program.optionalPayload(f.ty);
+        if (optional) |payload| {
             if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
             return .{ .optional = payload };
         }

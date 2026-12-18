@@ -386,6 +386,52 @@ test "cast result locations preserve the payload type through optional and error
     try tests.checkSource(&s, source ++ "export fn start() u8 { return run(255); }", "start", error.OutOfRange);
 }
 
+test "projected optional aliases follow payload layout across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("state.zig");
+        \\const Ops = struct { probe: *const fn (*R) u8 };
+        \\fn ops() Ops { return .{ .probe = probe }; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        \\fn probe(r: *R) u8 {
+        \\    _ = r.section orelse return 3;
+        \\    const id = r.id orelse return 5;
+        \\    return if (id == -7) 11 else 13;
+        \\}
+        },
+        .{ .path = "state.zig", .bytes =
+        \\const Section = if (@import("builtin").os.tag == .windows) u32 else void;
+        \\const Id = @import("types.zig").Id;
+        \\ctx: ?*anyopaque,
+        \\section: ?Section,
+        \\id: ?Id,
+        },
+        .{ .path = "types.zig", .bytes = "" },
+    };
+    inline for (.{ i32, i16 }) |Id| {
+        files[2].bytes = "pub const Id = " ++ @typeName(Id) ++ ";";
+        try s.beginFiles(&files, "start");
+        const unit = s.state.building.units.get("root.zig:probe").?;
+        const replay = try unit.state.ready.prepareReplay();
+        const R = struct { ctx: ?*anyopaque, section: ?void, id: ?Id };
+        for ([_]?Id{ null, null, -7, 0 }, [_]u8{ 3, 5, 11, 13 }, 0..) |id, expected, i| {
+            var cells: [@sizeOf(R) + 8]memory.Cell = undefined;
+            var mem = memory.Memory.init(&cells);
+            const ptr = try mem.alloc(@sizeOf(R), @alignOf(R));
+            try mem.store(ptr + @offsetOf(R, "section"), 1, @intFromBool(i != 0));
+            const addr = ptr + @offsetOf(R, "id");
+            try mem.store(addr + @sizeOf(Id), 1, @intFromBool(id != null));
+            if (id) |n| try mem.store(addr, @sizeOf(Id), @bitCast(@as(i64, n)));
+            var scratch: [64]u64 = undefined;
+            try testing.expectEqual(expected, try replay.executeMemory(&.{ptr}, &.{}, &scratch, 16, &mem, &.{}));
+        }
+        try s.generate();
+        gpa.free(try s.finish());
+    }
+}
+
 test "zero-bit optional fields have independent presence bytes" {
     var s = Session.init(gpa);
     defer s.deinit();
