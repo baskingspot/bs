@@ -1,0 +1,150 @@
+//! Tagged union syntax in successful AstGen output. Names and unresolved
+//! refs borrow this revision's ZIR. Consume through null to check every field.
+
+const std = @import("std");
+const testing = std.testing;
+
+const frontend = @import("frontend");
+const Zir = frontend.Zir;
+const Inst = Zir.Inst;
+
+pub const Declaration = struct {
+    zir: *const Zir,
+    owner: Inst.Index,
+    tag: Tag,
+    fields: Zir.UnwrappedUnionDecl.FieldIterator,
+
+    pub const Tag = union(enum) { inferred, backing: Inst.Ref, explicit: Inst.Ref };
+
+    pub const Field = struct {
+        name: []const u8,
+        payload: Inst.Ref,
+        value: ?Inst.Ref,
+    };
+
+    pub fn next(d: *Declaration) !?Field {
+        const f = d.fields.next() orelse return null;
+        return .{
+            .name = d.zir.nullTerminatedString(f.name),
+            .payload = if (f.type_body) |body| try result(d.zir, d.owner, body, .type) else .void_type,
+            .value = if (f.value_body) |body| try result(d.zir, d.owner, body, .value) else null,
+        };
+    }
+};
+
+pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
+    const decl = zir.getUnionDecl(owner);
+    const tag: Declaration.Tag = switch (decl.kind) {
+        .tagged_enum => .inferred,
+        .tagged_enum_explicit => .{ .backing = try result(zir, owner, decl.arg_type_body.?, .type) },
+        .tagged_explicit => .{ .explicit = try result(zir, owner, decl.arg_type_body.?, .type) },
+        else => return error.UnsupportedUnionLayout,
+    };
+    if (decl.captures.len != 0) return error.UnsupportedUnionCapture;
+    if (decl.decls.len != 0) return error.UnsupportedUnionMember;
+    if (decl.field_align_body_lens != null) return error.UnsupportedUnionAlignment;
+    if (decl.field_names.len == 0) return error.EmptyUnion;
+    return .{
+        .zir = zir,
+        .owner = owner,
+        .tag = tag,
+        .fields = decl.iterateFields(),
+    };
+}
+
+// Never skip a call, effect or branch to reach a simple result.
+fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime kind: enum { type, value }) !Inst.Ref {
+    const unsupported = if (kind == .type) error.UnsupportedUnionType else error.UnsupportedUnionValue;
+    for (body[0 .. body.len - 1]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+        .dbg_stmt => {},
+        .decl_val, .int_type => if (kind != .type) return unsupported,
+        .int, .negate => if (kind != .value) return unsupported,
+        else => return unsupported,
+    };
+    const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (last.tag != .break_inline) return unsupported;
+    const br = last.data.@"break";
+    if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != owner) return unsupported;
+    return br.operand;
+}
+
+fn generate(source: [:0]const u8) !Zir {
+    const gpa = testing.allocator;
+    var tree = try frontend.Ast.parse(gpa, source, .{ .language = .zig_0_17 });
+    defer tree.deinit(gpa);
+    try testing.expectEqual(0, tree.errors.len);
+    var zir = try frontend.AstGen.generate(gpa, tree);
+    errdefer zir.deinit(gpa);
+    try testing.expect(!zir.hasCompileErrors());
+    return zir;
+}
+
+fn firstUnion(zir: *const Zir) !Declaration {
+    for (zir.instructions.items(.tag), zir.instructions.items(.data), 0..) |tag, data, i| {
+        if (tag == .extended and data.extended.opcode == .union_decl) return read(zir, @fromBackingInt(@intCast(i)));
+    }
+    return error.MissingUnion;
+}
+
+test "inline inferred tag, quoted name, omitted and explicit void" {
+    var zir = try generate("const info = @typeInfo(union(enum) { A, @\"b-c\": i32, C: void });");
+    defer zir.deinit(testing.allocator);
+    var d = try firstUnion(&zir);
+    try testing.expect(d.tag == .inferred);
+    for ([_][]const u8{ "A", "b-c", "C" }, [_]Inst.Ref{ .void_type, .i32_type, .void_type }) |name, ty| {
+        const f = (try d.next()).?;
+        try testing.expectEqualStrings(name, f.name);
+        try testing.expectEqual(ty, f.payload);
+        try testing.expectEqual(null, f.value);
+    }
+    try testing.expectEqual(null, try d.next());
+}
+
+test "named enum and generated enum with backing integer stay distinct" {
+    var named = try generate("const Letter = enum { A, B, C }; const U = union(Letter) { A: i32, B: f64, C: bool };");
+    defer named.deinit(testing.allocator);
+    var u = try firstUnion(&named);
+    const tag = named.instructions.get(@backingInt(u.tag.explicit.toIndex().?));
+    try testing.expectEqual(.decl_val, tag.tag);
+    try testing.expectEqualStrings("Letter", tag.data.str_tok.get(named));
+    for ([_]Inst.Ref{ .i32_type, .f64_type, .bool_type }) |ty| try testing.expectEqual(ty, (try u.next()).?.payload);
+    try testing.expectEqual(null, try u.next());
+
+    var backed = try generate("const U = union(enum(u32)) { A = 20, B: u8, C = 1 };");
+    defer backed.deinit(testing.allocator);
+    var d = try firstUnion(&backed);
+    try testing.expectEqual(.u32_type, d.tag.backing);
+    const value = (try d.next()).?.value.?.toIndex().?;
+    try testing.expectEqual(20, backed.instructions.get(@backingInt(value)).data.int);
+    const b = (try d.next()).?;
+    try testing.expectEqual(.u8_type, b.payload);
+    try testing.expectEqual(null, b.value);
+    try testing.expectEqual(.one, (try d.next()).?.value.?);
+    try testing.expectEqual(null, try d.next());
+}
+
+test "unsupported declarations and field bodies fail at their own boundary" {
+    inline for (.{
+        .{ "const U = union { a: u8 };", error.UnsupportedUnionLayout },
+        .{ "const U = packed union { a: u8 };", error.UnsupportedUnionLayout },
+        .{ "const U = extern union { a: u8 };", error.UnsupportedUnionLayout },
+        .{ "const U = union(enum) { a: u8 align(8) };", error.UnsupportedUnionAlignment },
+        .{ "const U = union(enum) { a, const x = 1; };", error.UnsupportedUnionMember },
+        .{ "fn U(comptime T: type) type { return union(enum) { a: T }; }", error.UnsupportedUnionCapture },
+        .{ "fn tag() type { return u8; } const U = union(tag()) { a: u8 };", error.UnsupportedUnionType },
+    }) |case| {
+        var zir = try generate(case[0]);
+        defer zir.deinit(testing.allocator);
+        try testing.expectError(case[1], firstUnion(&zir));
+    }
+    inline for (.{
+        .{ "union(enum) { a, b: blk: { run(); break :blk u8; } }", error.UnsupportedUnionType },
+        .{ "union(enum(u8)) { a, b = tag() }", error.UnsupportedUnionValue },
+    }) |case| {
+        var zir = try generate("fn run() void {} fn tag() u8 { return 2; } const U = " ++ case[0] ++ ";");
+        defer zir.deinit(testing.allocator);
+        var d = try firstUnion(&zir);
+        try testing.expectEqualStrings("a", (try d.next()).?.name);
+        try testing.expectError(case[1], d.next());
+    }
+}

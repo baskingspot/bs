@@ -43,7 +43,6 @@ pub const Selection = struct {
 
     /// AstGen numbers single and grouped cases independently in source order.
     pub fn statement(sel: Selection, tree: frontend.Ast, node: frontend.Ast.Node.Index) !frontend.Ast.Node.Index {
-        if (sel.captures_payload) return error.UnsupportedBody;
         const sw = tree.fullSwitch(node) orelse return error.UnsupportedBody;
         var ordinal: usize = 0;
         for (sw.ast.cases) |case| {
@@ -63,11 +62,28 @@ pub const Selection = struct {
 /// Validate the entire label set, but borrow only the selected body. Enum
 /// literals are packed into ItemInfo and have no trailing instruction body.
 pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Selection {
-    if (block.has_continue or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
     // Index named members, never the entire u64 domain of CompilerBackend.
     const fields = @typeInfo(@TypeOf(key)).@"enum";
     const members = std.StaticStringMap(@TypeOf(key)).initEnum();
     var seen: std.bit_set.Static(fields.field_names.len) = .empty;
+    return selectNamed(zir, block, members, &seen, fields.mode == .exhaustive, key);
+}
+
+pub const UnionFields = std.array_hash_map.String(Inst.Ref);
+
+pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, active: usize) !Selection {
+    var seen = try std.bit_set.Dynamic.initEmpty(arena, fields.count());
+    defer seen.deinit(arena);
+    var sel = try selectNamed(zir, block, fields, &seen, true, active);
+    // Sema binds the payload itself. Its debug binding isn't a statement.
+    if (sel.captures_payload and sel.body.len != 0 and zir.instructions.items(.tag)[@backingInt(sel.body[0])] == .dbg_var_val)
+        sel.body = sel.body[1..];
+    return sel;
+}
+
+fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen: anytype, exhaustive: bool, key: anytype) !Selection {
+    const is_union = @TypeOf(members) == *const UnionFields;
+    if (block.has_continue or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
     var selected: ?Selection = null;
     var offset = block.end;
     var it = block.iterateCases();
@@ -79,19 +95,28 @@ pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Sele
             const index = members.getIndex(name) orelse return error.UnsupportedExpression;
             if (seen.isSet(index)) return error.UnsupportedExpression;
             seen.set(index);
-            if (members.values()[index] != key) continue;
-            if (info.has_tag_capture) return error.UnsupportedExpression;
-            if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or key != .int or
-                info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
+            if (is_union) {
+                if (info.is_inline or info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
+                if (info.capture != .none and (c.item_infos.len != 1 or members.values()[index] == .void_type)) return error.UnsupportedExpression;
+                if (index != key) continue;
+            } else {
+                if (members.values()[index] != key) continue;
+                if (info.has_tag_capture) return error.UnsupportedExpression;
+                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float) or
+                    info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
+            }
             selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .captures_payload = info.capture == .by_val };
         }
         offset += info.body_len;
     }
-    const covered = fields.mode == .exhaustive and seen.eql(.full);
+    const covered = exhaustive and seen.count() == seen.capacity();
     if (covered != (block.else_case == null)) return error.UnsupportedExpression;
+    if (block.else_case) |other| {
+        if ((is_union or selected == null) and (other.capture != .none or other.has_tag_capture)) return error.UnsupportedExpression;
+        if (is_union and other.is_inline) return error.UnsupportedExpression;
+    }
     if (selected) |sel| return sel;
     const other = block.else_case.?;
-    if (other.capture != .none or other.has_tag_capture) return error.UnsupportedExpression;
     return .{ .index = other.index, .body = other.body, .captures_payload = false };
 }
 
@@ -268,7 +293,7 @@ const Reader = struct {
             .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bool_not => {},
             .negate, .negate_wrap, .bit_not, .bit_and, .bit_or, .xor, .shl, .shr => {},
             .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => {},
-            .div, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {},
+            .div, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {},
             else => return error.UnsupportedExpression,
         };
         return .{ .body = body, .result = value };

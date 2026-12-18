@@ -157,9 +157,14 @@ pub const Decl = struct {
                 };
                 try name.writer.writeByte(')');
             },
-            .type_arg => |ty| switch (ty) {
-                .ref => |ref| try name.writer.print("t{d}", .{@backingInt(ref)}),
-                .small => |int| try name.writer.print("p{d}", .{@backingInt(int)}),
+            .type_arg => |ty| {
+                if (ty == .vector) try name.writer.print("V{d}:", .{ty.vector.len});
+                switch (if (ty == .vector) ty.vector.lane.child() else ty) {
+                    .ref => |ref| try name.writer.print("t{d}", .{@backingInt(ref)}),
+                    .small => |int| try name.writer.print("p{d}", .{@backingInt(int)}),
+                    .layout_int => |int| try name.writer.print("I{d}", .{@backingInt(int)}),
+                    .vector => unreachable,
+                }
             },
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .string => |bytes| try name.writer.print("s{x}:", .{bytes}),
@@ -270,11 +275,15 @@ fn unalias(p: *const Program, operand: Inst.Ref, aliases: ?*std.ArrayList(usize)
     return error.NameTooDeep;
 }
 
+pub fn platformOperand(files: *const Files, p: *const Program, subject: Inst.Ref, aliases: ?*std.ArrayList(usize)) !?backend.Operand {
+    const ref = try unalias(p, subject, aliases);
+    const operand = backend.readEnum(&p.zir, ref, files.abi) orelse return null;
+    return if (builtinNamespace(p, operand.namespace)) operand else null;
+}
+
 pub fn targetArm(files: *const Files, p: *const Program, i: Inst.Index) ![]const Inst.Index {
     const block = p.zir.getSwitchBlock(i);
-    const ref = try unalias(p, block.main_operand, null);
-    const operand = backend.readEnum(&p.zir, ref, files.abi) orelse return error.UnsupportedExpression;
-    if (!builtinNamespace(p, operand.namespace)) return error.UnsupportedExpression;
+    const operand = try files.platformOperand(p, block.main_operand, null) orelse return error.UnsupportedExpression;
     const selected = switch (operand.field) {
         .boolean => unreachable,
         inline else => |key| try switch_cases.selectEnum(p.zir, block, key),

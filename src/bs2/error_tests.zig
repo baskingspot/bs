@@ -8,6 +8,85 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested try reads a slice length into a wide result only on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(ok: bool) ![]const u8 { if (!ok) return error.Bad; return "abc"; }
+        \\fn size(ok: bool) !usize { return (try read(ok)).len; }
+        \\fn add(ok: bool) !usize { return 10 + (try size(ok)); }
+        \\export fn main() usize { return (add(true) catch 1) + (add(false) catch 7); }
+    , "main", 20);
+}
+
+test "fallible slice calls evaluate once and keep the caller's mutable borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn tail(xs: []u16, n: *u8) error{Short}![]u16 {
+        \\    n.* += 1;
+        \\    if (xs.len < 2) return error.Short;
+        \\    return xs[1..];
+        \\}
+        \\fn forward(xs: []u16, n: *u8) error{Short, Other}![]u16 { return tail(xs, n); }
+        \\inline fn view(xs: []u16, n: *u8) ![]u16 {
+        \\    const part = try forward(xs, n);
+        \\    return part;
+        \\}
+        \\fn probe(xs: []u16) usize {
+        \\    var n: u8 = 0;
+        \\    const part = view(xs, &n) catch return n;
+        \\    part[0] = 500;
+        \\    return xs[1] + part.len * 100 + n;
+        \\}
+        \\export fn main() usize {
+        \\    var xs = [_]u16{1, 2, 3};
+        \\    return probe(&xs) + probe(xs[2..]);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 702);
+}
+
+test "fallible slice replay checks both the payload and the declared errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn read(ok: bool) E![]const u8 { if (!ok) return error.Bad; return "ab"; }
+        \\fn forward(ok: bool) error{Bad}![]const u8 { return read(ok); }
+        \\fn get(ok: bool) ![]const u8 { return try forward(ok); }
+        \\fn text(ok: bool) []const u8 { return get(ok) catch return "?"; }
+        \\export fn main() usize { return text(true)[1] + text(false).len; }
+    ;
+    const narrow = "const E = error{Bad};\n";
+    try tests.checkSource(&s, narrow ++ body, "main", 99);
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{Bad, Other};\n" ++ body, "main"));
+    try testing.expectEqualStrings("'error.Other' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, narrow ++ body, "main", 99);
+    try testing.expectEqual(5, s.committed.?.reused);
+
+    const main = "export fn main() usize { const v = get() catch return 0; return v[1]; }";
+    try tests.checkSource(&s, "fn get() ![]const u8 { return \"ab\"; }" ++ main, "main", 'b');
+    try tests.checkSource(&s, "const xs = [_]u16{1, 502}; fn get() ![]const u16 { return &xs; }" ++ main, "main", 502);
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
+test "fallible slices reject escaping local views, incompatible payloads and foreign ABI" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main = "export fn main() usize { const v = get() catch return 0; return v.len; }";
+    const id = "inline fn id(xs: []const u8) ![]const u8 { return xs; }";
+    const local = "fn get() ![]const u8 { const xs = [_]u8{3, 4}; ";
+    try testing.expectError(error.UnsupportedBody, s.begin(id ++ local ++ "return id(&xs); }" ++ main, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(id ++ local ++ "const v = try id(&xs); return v; }" ++ main, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(id ++ local ++ "const v = id(&xs) catch return error.Bad; return v; }" ++ main, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() ![]u8 { return id(\"ab\"); }" ++ main, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() ![]const u16 { return id(\"ab\"); }" ++ main, "main"));
+    const wide = "inline fn read() error{Bad, Other}![]const u8 { return \"ab\"; }";
+    try testing.expectError(error.TypeMismatch, s.begin(wide ++ "fn get() error{Bad}![]const u8 { return read(); }" ++ main, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(wide ++ "export fn main() usize { _ = read(); return 0; }", "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn get() ![]const u8 { return \"ab\"; }" ++ main, "main"));
+}
+
 test "catch calls the fallback exactly once and only on an error" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -363,6 +442,88 @@ test "try separates successful scalar bits from failure and skip across calls" {
     if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x02\x02");
 }
 
+test "nested try evaluates arguments once and stops at the first failed operand" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\fn read(x: u8) !u8 { return x; }
+        \\fn flag() !bool { return true; }
+        \\fn expect(ok: bool) !void { if (!ok) return error.Bad; }
+        \\inline fn sum() !u8 { return (try read(10)) + (try read(32)); }
+        \\test { try expect((try sum()) == 42 and (try flag())); }
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = (try s.next(a)).?.input;
+    const scratch = try a.alloc(u64, input.values.len);
+    try testing.expectEqual(2, try input.execute(&.{}, &.{.{ .arguments = &.{10}, .result = 2 }}, scratch, 24));
+    try testing.expectEqual(1, try input.execute(&.{}, &.{
+        .{ .arguments = &.{10}, .result = 10 << 8 },
+        .{ .arguments = &.{32}, .result = 1 },
+    }, scratch, 24));
+    try testing.expectEqual(0, try input.execute(&.{}, &.{
+        .{ .arguments = &.{10}, .result = 10 << 8 },
+        .{ .arguments = &.{32}, .result = 32 << 8 },
+        .{ .arguments = &.{}, .result = 1 << 8 },
+        .{ .arguments = &.{1}, .result = 0 },
+    }, scratch, 24));
+    try testing.expectEqual(1, try input.execute(&.{}, &.{
+        .{ .arguments = &.{10}, .result = 10 << 8 },
+        .{ .arguments = &.{32}, .result = 31 << 8 },
+        .{ .arguments = &.{0}, .result = 1 },
+    }, scratch, 24));
+}
+
+test "a known inline error bypasses the call taking its payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\fn read(x: u8) !u8 { return x; }
+        \\inline fn fail() !u8 { return error.SkipZigTest; }
+        \\test { _ = try read(try fail()); }
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const failed = (try s.next(a)).?.input;
+    try testing.expectEqual(2, try failed.execute(&.{}, &.{}, try a.alloc(u64, failed.values.len), 4));
+}
+
+test "an inline short circuit joins nested try errors before the caller catches them" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn flag() !bool { return true; }
+        \\inline fn either(x: bool) !bool { return x or (try flag()); }
+        \\export fn choose(x: bool) bool { return either(x) catch false; }
+        \\export fn start() u8 { return @intFromBool(choose(false)); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = (try s.next(a)).?.input;
+    const scratch = try a.alloc(u64, input.values.len);
+    try testing.expectEqual(1, try input.execute(&.{1}, &.{}, scratch, 16));
+    for ([_]u64{ 0, 1, 2, 256 }, [_]u64{ 0, 0, 0, 1 }) |bits, expected| {
+        try testing.expectEqual(expected, try input.execute(&.{0}, &.{.{ .arguments = &.{}, .result = bits }}, scratch, 16));
+    }
+}
+
+test "nested try checks the enclosing function's error set before passing an argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, compile(&s,
+        \\fn read() error{Bad}!u8 { return 42; }
+        \\fn consume(_: u8) void {}
+        \\inline fn check() error{Other}!void { consume(try read()); }
+        \\test { try check(); }
+    ));
+    try testing.expectEqualStrings("'error.Bad' not a member of destination error set", s.diagnostic.?.reason.lowering);
+}
+
 test "interpreter checks both sides of the private error result convention" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -542,11 +703,43 @@ test "anonymous error sets check direct returns and forwarding before packing st
     try testing.expectError(error.TypeMismatch, compile(&s, "fn leaf() error{A}!void {} fn get() error{B}!void { return leaf(); } test { try get(); }"));
 }
 
+test "wide error payloads survive forwarding and inline try without reading failed slots" {
+    const memory = @import("memory");
+    inline for (.{ "u64", "usize", "i64" }) |name| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try s.begin(comptime std.fmt.comptimePrint(
+            \\fn leaf(x: {0s}, fail: bool) error{{Bad}}!{0s} {{ if (fail) return error.Bad; return x; }}
+            \\fn forward(x: {0s}, fail: bool) anyerror!{0s} {{ return leaf(x, fail); }}
+            \\inline fn pass(comptime U: type, x: U, fail: bool) !U {{
+            \\    const n = try forward(x, fail);
+            \\    return n;
+            \\}}
+            \\export fn probe(x: {0s}, mode: u8) {0s} {{
+            \\    const n = pass({0s}, x, mode == 1) catch return 11;
+            \\    return forward(n, mode == 2) catch 13;
+            \\}}
+            \\export fn start() u8 {{ return @intCast(probe(3, 0)); }}
+        , .{name}), "start");
+        var stack: [4]ir.Frame = undefined;
+        var scratch: [128]u64 = undefined;
+        var cells: [64]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&s, "probe", &mem);
+        for ([_]u64{ 0, 1, 2, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0xfedc_ba98_7654_3201, std.math.maxInt(u64) }) |x| {
+            for ([_]u64{ x, 11, 13 }, 0..) |expected, mode| {
+                mem.reset();
+                try testing.expectEqual(expected, try graph.execute(&.{ x, mode }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+            }
+        }
+    }
+}
+
 test "private payloads reject unsupported signatures and dropped results" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "test { const n = try get(); _ = n; }";
-    inline for (.{ "!u64", "!i64", "!usize", "anyerror!u64", "error{Bad}!u64" }) |ty| {
+    inline for (.{ "!f32", "!f64" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, compile(&s, "fn get() " ++ ty ++ " { return 1; }" ++ caller));
     }
     try testing.expectError(error.UnsupportedSignature, compile(&s, "const E = u8; fn get() E!u8 { return 1; }" ++ caller));
@@ -557,7 +750,7 @@ test "private payloads reject unsupported signatures and dropped results" {
     }
     try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() !i8 { return get(); } test { _ = try bad(); }"));
     try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() u8 { return try get(); } test { _ = bad(); }"));
-    try testing.expectError(error.UnsupportedSignature, compile(&s, "inline fn wide(comptime T: type) !T { return 3; } test { _ = try wide(u64); }"));
+    try testing.expectError(error.UnsupportedSignature, compile(&s, "inline fn wide(comptime T: type) !T { return 3; } test { _ = try wide(f64); }"));
     try testing.expectError(error.UnsupportedBody, compile(&s, helper ++ "test { const x: u16 = try get(); _ = x; }"));
 }
 

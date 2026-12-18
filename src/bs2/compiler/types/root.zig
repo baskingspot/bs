@@ -15,6 +15,23 @@ pub const Layout = struct {
         return .{ .size = size, .alignment = element.alignment };
     }
 
+    // Zig 0.17.1 stage2_x86_64, baseline CPU. Only bool packs bits;
+    // even u1 occupies a whole byte per lane before register padding.
+    pub fn vector(len: u32, lane: union(enum) { boolean, numeric: u16 }) error{Overflow}!Layout {
+        const bytes: u64 = switch (lane) {
+            .boolean => @divCeil(len, 8),
+            .numeric => |bits| blk: {
+                if (bits == 0) break :blk 0;
+                const raw = @divCeil(@as(u32, bits), 8);
+                const stride = if (raw < 16) std.math.ceilPowerOfTwoAssert(u32, raw) else std.mem.alignForward(u32, raw, 16);
+                break :blk @as(u64, stride) * len;
+            },
+        };
+        if (bytes == 0) return .{ .size = 0, .alignment = 1 };
+        const alignment = if (lane == .boolean and bytes < 16) std.math.ceilPowerOfTwoAssert(u32, @intCast(bytes)) else 16;
+        return .{ .size = std.math.cast(u32, std.mem.alignForward(u64, bytes, alignment)) orelse return error.Overflow, .alignment = alignment };
+    }
+
     pub fn slice(target: *const std.Target) Layout {
         const bits = target.ptrBitWidth();
         return .{ .size = @divExact(bits, 8) * 2, .alignment = std.zig.target.intAlignment(target, bits) };
@@ -64,6 +81,18 @@ pub const Layout = struct {
 
 fn native(comptime T: type) Layout {
     return .{ .size = @sizeOf(T), .alignment = @alignOf(T) };
+}
+
+test "baseline Debug vector storage matches Zig at byte and register boundaries" {
+    if (builtin.zig_backend == .stage2_x86_64 and !builtin.cpu.has(.x86, .avx)) {
+        inline for (.{ bool, u0, u1, i13, f32, f80, u129 }) |Lane| {
+            inline for (.{ 0, 1, 8, 9, 16, 17, 64, 65, 128, 129 }) |n| {
+                try testing.expectEqual(native(@Vector(n, Lane)), try Layout.vector(n, if (Lane == bool) .boolean else .{ .numeric = @bitSizeOf(Lane) }));
+            }
+        }
+    }
+    try testing.expectEqual(Layout{ .size = 48, .alignment = 16 }, try Layout.vector(33, .{ .numeric = 1 }));
+    try testing.expectError(error.Overflow, Layout.vector(std.math.maxInt(u32), .{ .numeric = 8 }));
 }
 
 fn checkStructure(comptime T: type) !void {

@@ -9,6 +9,137 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "reified integers keep signedness and identity as vector lanes" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const S = @Int(.signed, 1);
+        \\    if (S != i1 or S == u1) return 1;
+        \\    if (@Vector(3, S) != @Vector(3, i1)) return 2;
+        \\    if (@Vector(3, S) == @Vector(3, u1)) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "vector info and tagged union switches bind separate payloads" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn probe(n: i32) i32 {
+        \\    const U = union(enum) { none, count: i32 };
+        \\    const V = @Vector(5, u16);
+        \\    if (@typeInfo(U) != .@"union") return 1;
+        \\    const x = U{ .count = n };
+        \\    const scale: i32 = switch (@typeInfo(V)) { .vector => |v| v.len * @sizeOf(v.child), else => 0 };
+        \\    return switch (x) { .none => 2, .count => |c| c * scale };
+        \\}
+        \\export fn start() i32 { return probe(7); }
+    , "start", 70);
+}
+
+test "local tagged union switch selects the active scalar payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() i32 {
+        \\    const X = union(enum) { a, b: i32 };
+        \\    var x: X = X{ .b = 10 };
+        \\    _ = &x;
+        \\    const y: i32 = switch (x) { .a => unreachable, .b => |b| b + 1 };
+        \\    return y;
+        \\}
+    , "start", 11);
+    try tests.checkSource(&session,
+        \\fn read(n: i32) i32 {
+        \\    const X = union(enum) { b: i32, a };
+        \\    var x = X{ .b = n };
+        \\    _ = &x;
+        \\    switch (x) { .a => unreachable, .b => |b| return 50 + b }
+        \\}
+        \\export fn start() i32 { return read(-8); }
+    , "start", 42);
+    try tests.checkSource(&session,
+        \\export fn start() i32 {
+        \\    const X = union(enum) { a, b: i32 };
+        \\    const x = X{ .a = {} };
+        \\    return switch (x) { .b => |b| b, .a => 17 };
+        \\}
+    , "start", 17);
+    try tests.checkSource(&session,
+        \\export fn start() i32 {
+        \\    const X = union(enum) { a, b: i32 };
+        \\    var x: X = .{ .b = -2 };
+        \\    _ = &x;
+        \\    const first: i32 = switch (x) { .b => |v| 3 - v, else => 0 };
+        \\    return first - switch (x) { .a => 0, .b => |v| v };
+        \\}
+    , "start", 7);
+}
+
+test "local tagged unions check payload bounds and inactive labels" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "export fn start() i32 { const X = union(enum) { a, b: i32 }; const x = X{ .b = ";
+    const tail = " }; return switch (x) { .b => |b| b, ";
+    try testing.expectError(error.OutOfRange, session.compile(head ++ "2147483648" ++ tail ++ ".a => 0 }; }", "start"));
+    inline for (.{ "", ".other => 0", ".b => 0, .a => 1", ".a => 0, else => 1" }) |labels| {
+        try testing.expectError(error.UnsupportedExpression, session.compile(head ++ "42" ++ tail ++ labels ++ " }; }", "start"));
+    }
+}
+
+test "type info distinguishes named, local and inline tagged unions and observes root edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const body =
+        \\const Alias = Root;
+        \\export fn start() u8 {
+        \\    const U = union(enum) { A, B: i32 };
+        \\    if (@typeInfo(U) != .@"union") return 1;
+        \\    if (@typeInfo(union(enum) { a: void, b: bool }) != .@"union") return 2;
+        \\    return switch (@typeInfo(Alias)) { .@"union" => 42, else => 3 };
+        \\}
+    ;
+    const good = "const Root = union(enum) { a, b: u8 };";
+    try tests.checkSource(&session, good ++ body, "start", 42);
+    try testing.expectError(error.UnsupportedUnionLayout, session.compile("const Root = union { a: u8 };" ++ body, "start"));
+    try testing.expectError(error.UnsupportedUnionTag, session.compile("const Root = union(enum(u8)) { a = 1 };" ++ body, "start"));
+    try testing.expectError(error.UnsupportedUnionType, session.compile("const Root = union(enum) { a: @compileError(\"bad\") };" ++ body, "start"));
+    try testing.expectError(error.UnsupportedExpression, session.compile(good ++
+        \\export fn start() usize {
+        \\    return switch (@typeInfo(Root)) { .@"union" => |u| u.field_names.len, else => 0 };
+        \\}
+    , "start"));
+    try tests.checkSource(&session, good ++ body, "start", 42);
+    try testing.expectEqual(1, session.committed.?.reused);
+}
+
+test "a computed shift type wraps the complementary count at its own width" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn Count(comptime T: type) type {
+        \\    if (T == comptime_int) return comptime_int;
+        \\    const bits = @typeInfo(T).int.bits;
+        \\    const width = 16 - @clz(bits - 1);
+        \\    return @Int(.unsigned, width);
+        \\}
+        \\fn turn(word: u32, distance: u16) u32 {
+        \\    const n: Count(u32) = @intCast(@mod(distance, 32));
+        \\    return word << n | word >> 1 +% ~n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (Count(comptime_int) != comptime_int) return 1;
+        \\    if (Count(u1) != u0 or Count(u17) != u5 or Count(u64) != u6) return 2;
+        \\    if (turn(0xa1234567, 4) != 0x1234567a) return 3;
+        \\    if (turn(0x1abcdef0, 36) != 0xabcdef01) return 4;
+        \\    if (turn(0xf0000003, 0) != 0xf0000003) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "type equality selects generic arithmetic before checking the other branch" {
     var session = Session.init(gpa);
     defer session.deinit();

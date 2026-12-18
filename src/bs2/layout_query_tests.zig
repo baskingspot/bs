@@ -31,6 +31,51 @@ test "layout queries distinguish logical bits from ABI storage and fold before c
     }
 }
 
+test "vector aliases keep lane identity and layout through scalar replay and specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const V = @Vector(n, Lane);
+        \\const stride = @sizeOf([2]V);
+        \\inline fn bits(comptime T: type) usize { return @bitSizeOf(T); }
+        \\export fn start() usize {
+        \\    const Local = @Vector(n, Lane);
+        \\    if (Local != V) return 0;
+        \\    return stride * 1000000 + @alignOf(Local) * 10000 + bits(V);
+        \\}
+    ;
+    // These are baseline x86_64-linux strides and alignments, even on AVX hosts.
+    inline for (.{ bool, u1, i13, f32, u128 }, .{ 25, 25, 9, 3, 0 }, .{ 8, 64, 64, 32, 0 }, .{ 4, 16, 16, 16, 1 }) |Lane, n, stride, alignment| {
+        const V = @Vector(n, Lane);
+        const prefix = comptime std.fmt.comptimePrint("const Lane = {s}; const n = {d};\n", .{ @typeName(Lane), n });
+        try check(&s, prefix ++ body, stride * 1000000 + alignment * 10000 + @bitSizeOf(V));
+    }
+}
+
+test "wrapped vector types reflect the actual child and never lower as arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try check(&s,
+        \\export fn start() usize {
+        \\    const info = @typeInfo(@Vector(3, i32));
+        \\    if (info != .vector or info.vector.child != i32) return 0;
+        \\    if (@Vector(3, i32) == @Vector(3, u32)) return 0;
+        \\    return @sizeOf([3]@Vector(5, f32)) + @alignOf(@Vector(2, u1)) + info.vector.len;
+        \\}
+    , 3 * 32 + 16 + 3);
+    try check(&s,
+        \\const builtin = @import("builtin");
+        \\export fn start() usize {
+        \\    const V = @Vector(17, u8);
+        \\    if (@alignOf(V) != switch (builtin.zig_backend) { .stage2_x86_64 => 16, else => 32 }) return 0;
+        \\    return switch (@typeInfo(V)) { .vector => |v| v.len + @sizeOf(v.child), else => 0 };
+        \\}
+    , 18);
+    try testing.expectError(error.UnsupportedVectorValue, s.compile("export fn start() u8 { const v = @Vector(2, u8){1, 2}; return v[0]; }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile("export fn start() usize { return @sizeOf(@Vector(2, void)); }", "start"));
+    try testing.expectError(error.Overflow, s.compile("export fn start() usize { return @sizeOf(@Vector(4294967296, bool)); }", "start"));
+}
+
 test "record queries invalidate unchanged bodies even when only offsets change" {
     const A = struct { a: u8, b: u32, c: u16 };
     const B = extern struct { a: u8, b: u32, c: u16 };

@@ -301,11 +301,28 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     const body = zir.bodySlice(block.end, block.data.body_len);
     const inner = try operand(zir, index, body[body.len - 1]);
     if (body.len == 1) return inner;
-    if (body.len != 2 or inner != body[0].toRef()) return error.UnsupportedSignature;
-    return switch (zir.instructions.get(@backingInt(body[0])).tag) {
-        .typeof_builtin, .extended, .decl_val, .int_type => inner,
-        else => error.UnsupportedSignature,
-    };
+    const last = body[body.len - 2];
+    if (inner != last.toRef()) return error.UnsupportedSignature;
+    const tags = zir.instructions.items(.tag);
+    switch (tags[@backingInt(last)]) {
+        .typeof_builtin, .extended, .decl_val, .int_type => if (body.len != 2) return error.UnsupportedSignature,
+        .vector_type => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
+            .int, .int_type, .decl_val, .add, .sub, .mul => {},
+            else => return error.UnsupportedSignature,
+        },
+        .call, .field_call, .reify_int => {
+            for (body[0 .. body.len - 2]) |item| {
+                const arg = zir.instructions.get(@backingInt(item));
+                switch (arg.tag) {
+                    .decl_val, .decl_ref, .field_ptr, .dbg_stmt, .decl_literal, .int, .int_type => {},
+                    .extended => if (arg.data.extended.opcode != .std_lang_value) return error.UnsupportedSignature,
+                    else => return error.UnsupportedSignature,
+                }
+            }
+        },
+        else => return error.UnsupportedSignature,
+    }
+    return inner;
 }
 
 fn operand(zir: Zir, owner: Inst.Index, end: Inst.Index) Error!Inst.Ref {

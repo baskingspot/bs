@@ -107,6 +107,10 @@ const Frame = struct {
                     },
                     .data => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
+                    .snapshot_u8x16 => |r| {
+                        try f.use(r.src, false);
+                        try f.reserve(r.dst);
+                    },
                     .store => |s| {
                         try f.use(s.value, false);
                         try f.reserve(s.ptr);
@@ -131,7 +135,7 @@ const Frame = struct {
                         if (f.values[s.count].kind != .constant) try f.reserve(s.count);
                     },
                     .binary => |b| {
-                        if (isMultiply(b.op) or b.op == .div or b.op == .mod or b.op.signedDivision()) {
+                        if (isMultiply(b.op) or b.op.unsignedDivision() or b.op.signedDivision()) {
                             try f.use(b.lhs, false);
                             try f.reserve(b.rhs);
                         } else if (f.values[b.rhs].kind == .constant) {
@@ -142,7 +146,7 @@ const Frame = struct {
                             try f.use(b.rhs, false);
                         }
                     },
-                    inline .float_binary, .float_compare => |b| {
+                    inline .float_binary, .float_compare, .reduce_eq_u8x16 => |b| {
                         try f.use(b.lhs, false);
                         f.rax = null; // Loading lhs can overwrite a live rhs.
                         try f.use(b.rhs, false);
@@ -503,13 +507,15 @@ const Emitter = struct {
         try e.put(.cqo);
         try e.put(.idiv_rcx);
         if (op == .rem_signed or op == .mod_signed) try e.put(.mov_rax_rdx);
-        if (op == .div_floor_signed or op == .mod_signed) {
-            // Adjust only when the nonzero remainder and divisor have opposite signs.
+        const ceiling = op == .div_ceil_signed;
+        if (ceiling or op == .div_floor_signed or op == .mod_signed) {
+            // IDIV's nonzero remainder has the dividend's sign. Equal signs
+            // need rounding up for ceil, opposite signs down for floor and mod.
             try e.put(.test_rdx_rdx);
             try e.put(.{ .je_rel8 = 8 });
             try e.put(.xor_rdx_rcx);
-            try e.put(.{ .jns_rel8 = 3 });
-            try e.put(if (op == .mod_signed) .add_rax_rcx else .dec_rax);
+            try e.put(if (ceiling) .{ .js_rel8 = 3 } else .{ .jns_rel8 = 3 });
+            try e.put(if (ceiling) .inc_rax else if (op == .mod_signed) .add_rax_rcx else .dec_rax);
         }
     }
 
@@ -577,7 +583,7 @@ const Emitter = struct {
         const wide = width == .qword;
         const add = op == .add or op == .add_signed or op == .add_wrap or op == .add_sat or op == .add_sat_signed;
         const operand = e.frame.values[rhs].kind;
-        if (op == .div or op == .mod) {
+        if (op.unsignedDivision()) {
             try e.load(lhs);
             try e.loadRcx(rhs);
             // DIV reads all of EDX:EAX and ECX, even for a narrow Zig value.
@@ -593,6 +599,11 @@ const Emitter = struct {
             try e.put(.xor_edx_edx);
             try e.put(if (wide) .div_rcx else .div_ecx);
             if (op == .mod) try e.put(if (wide) .mov_rax_rdx else .mov_eax_edx);
+            if (op == .div_ceil) {
+                try e.put(.test_rdx_rdx);
+                try e.put(.{ .je_rel8 = 3 });
+                try e.put(.inc_rax);
+            }
         } else if (isMultiply(op)) {
             try e.load(lhs);
             try e.loadRcx(rhs);
@@ -699,8 +710,8 @@ const Emitter = struct {
                     try e.put(.{ .mov_eax = @intCast(limit) });
                 }
             },
-            .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => unreachable,
-            .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
+            .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => unreachable,
+            .div, .div_ceil, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
     }
 };
@@ -761,6 +772,22 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         .dword => .{ .load_eax_rax = offset },
                         .qword => .{ .load_rax_rax = offset },
                     });
+                },
+                .snapshot_u8x16 => |r| {
+                    try e.load(r.src);
+                    try e.put(.{ .movdqu_xmm_m128_rax = .xmm0 });
+                    try e.load(r.dst);
+                    try e.put(.movdqu_m128_rax_xmm0);
+                },
+                .reduce_eq_u8x16 => |r| {
+                    try e.load(r.lhs);
+                    try e.put(.{ .movdqu_xmm_m128_rax = .xmm0 });
+                    try e.load(r.rhs);
+                    try e.put(.{ .movdqu_xmm_m128_rax = .xmm1 });
+                    try e.put(.pcmpeqb_xmm0_xmm1);
+                    try e.put(.pmovmskb_eax_xmm0);
+                    try e.put(if (r.op == .And) .{ .cmp_eax = 0xffff } else .test_eax_eax);
+                    try e.put(if (r.op == .And) .sete_al else .setne_al);
                 },
                 .store => |s| {
                     try e.load(s.value);
@@ -1020,6 +1047,50 @@ test "loop updates reuse dead parameter slots but preserve later reads and paral
             try testing.expectEqual(expected, run());
         }
         try testing.expectEqual(later == 3, slots[2] == slots[4]);
+    }
+}
+
+test "native unaligned byte equality reduces every lane mask across a call" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const Probe = struct {
+        fn identity(ptr: [*]const u8) callconv(.c) [*]const u8 {
+            return ptr;
+        }
+    };
+    var bytes: [35]u8 align(16) = undefined;
+    const lhs = bytes[1..17];
+    const rhs = bytes[19..35];
+    for (lhs, 0..) |*byte, i| byte.* = @intCast(17 * i);
+    for (std.enums.values(ir.Reduce)) |op| {
+        const f: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+                .{ .width = .byte, .kind = .{ .reduce_eq_u8x16 = .{ .lhs = 0, .rhs = 2, .op = op } } },
+            },
+            .arguments = &.{1},
+            .blocks = &.{.{ .end = 4, .exit = .{ .ret = 3 } }},
+            .result = .byte,
+            .result_extension = .unsigned,
+        };
+        try f.validate();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const code = try emit(arena.allocator(), f);
+        const page = try testWrapper(code, @intFromPtr(&Probe.identity));
+        defer std.posix.munmap(page);
+        const run: *const fn ([*]const u8, [*]const u8) callconv(.c) u32 = @ptrCast(page.ptr);
+        for (0..65536) |mask| {
+            var equal: usize = 0;
+            for (lhs, rhs, 0..) |a, *b, i| {
+                b.* = if (mask & (@as(usize, 1) << @intCast(i)) == 0) a else a ^ 1;
+                equal += @intFromBool(a == b.*);
+            }
+            const expected = if (op == .And) equal == 16 else equal != 0;
+            try testing.expectEqual(@as(u32, @intFromBool(expected)), run(lhs, rhs));
+        }
     }
 }
 

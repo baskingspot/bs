@@ -5,6 +5,53 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "runtime safety statements may repeat and nest without removing Debug checks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn add(x: u8) u8 {
+        \\    @setRuntimeSafety(false);
+        \\    const enabled = !false;
+        \\    @setRuntimeSafety(enabled);
+        \\    { @setRuntimeSafety(true); }
+        \\    @setRuntimeSafety(false);
+        \\    return x + 2;
+        \\}
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        @setRuntimeSafety(false);
+        \\        if (add(40) != 42) @compileError("wrong sum");
+        \\    }
+        \\    return add(40);
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const add = (try s.next(arena.allocator())).?.input;
+    var scratch: [32]u64 = undefined;
+    try testing.expectEqual(255, try add.execute(&.{253}, &.{}, &scratch, 1));
+    try testing.expectError(error.Overflow, add.execute(&.{254}, &.{}, &scratch, 1));
+}
+
+test "each runtime safety statement needs its own comptime boolean" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn f(b: bool) u8 { @setRuntimeSafety(false); ";
+    const suffix = " return if (b) 1 else 0; } export fn start() u8 { return f(true); }";
+    inline for (.{
+        .{ "b", error.RuntimeArgument },
+        .{ "1", error.UnsupportedCondition },
+        .{ "undefined", error.ComptimeError },
+    }) |case| {
+        const source = prefix ++ "@setRuntimeSafety(" ++ case[0] ++ ");" ++ suffix;
+        try testing.expectError(case[1], s.begin(source, "start"));
+        const span = s.diagnostic.?.span;
+        try testing.expectEqualStrings(case[0], source[span.start..span.end]);
+    }
+    // Zig permits void expressions. Don't consume one as a standalone directive.
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "_ = @setRuntimeSafety(true);" ++ suffix, "start"));
+}
+
 test "test roots call empty and fallthrough functions and propagate only errors" {
     var s = Session.init(gpa);
     defer s.deinit();

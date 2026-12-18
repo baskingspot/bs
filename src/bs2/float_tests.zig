@@ -1,7 +1,52 @@
-const testing = @import("std").testing;
+const std = @import("std");
+const testing = std.testing;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "inline comptime integer helpers check the float tag before selecting a width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\pub inline fn exponent(comptime T: type) comptime_int {
+        \\    comptime check(@typeInfo(T) == .float);
+        \\    return switch (@typeInfo(T).float.bits) {
+        \\        32 => 8, 64 => 11, else => @compileError("bad width"),
+        \\    };
+        \\}
+        \\pub inline fn mantissa(comptime T: type) comptime_int {
+        \\    const fields = @typeInfo(T).float;
+        \\    return switch (fields.bits) {
+        \\        32 => 23, 64 => 52, else => @compileError("bad width"),
+        \\    };
+        \\}
+    };
+    inline for (.{ f32, u32, f64, f16, f80, f128, f32 }) |T| {
+        const root: Session.Source = .{ .path = "root.zig", .bytes = std.fmt.comptimePrint(
+            \\const lib = @import("lib.zig");
+            \\export fn answer() u16 {{ return lib.exponent({s}) * 100 + lib.mantissa({s}); }}
+        , .{ @typeName(T), @typeName(T) }) };
+        const files = [_]Session.Source{ root, lib };
+        if (T == f32 or T == f64) {
+            try tests.checkFiles(&s, &files, "answer", std.math.floatExponentBits(T) * 100 + std.math.floatMantissaBits(T));
+        } else {
+            try testing.expectError(if (T == u32) error.ReachedUnreachable else error.UnsupportedSignature, s.beginFiles(&files, "answer"));
+        }
+    }
+}
+
+test "float captures expose bits but no integer signedness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn answer() u16 {
+        \\    return switch (@typeInfo(f64)) { .float => |info| info.bits, else => @compileError("bad tag") };
+        \\}
+    , "answer", 64);
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn answer() u8 { return @intFromBool(@typeInfo(f32).float.signedness == .signed); }", "answer"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn answer() u16 { return @typeInfo(f32).int.bits; }", "answer"));
+}
 
 test "production replay resumes float conversions after private calls" {
     var s = Session.init(testing.allocator);
@@ -16,11 +61,84 @@ test "production replay resumes float conversions after private calls" {
     try tests.checkSource(&s, source ++ "export fn main() u8 { return calc(-2); }", "main", error.OutOfRange);
 }
 
-test "private float words stay out of root scalar reads and generic tuples" {
+test "imported float reads replay by width and bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedSignature, s.begin("const n: f32 = 1; export fn main() u8 { return @intFromFloat(n); }", "main"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("const n = @as(f64, 1); export fn main() u8 { return @intFromFloat(n); }", "main"));
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const n = lib.value;
+        \\export fn answer() u8 {
+        \\    const bits: u32 = @bitCast(n);
+        \\    if (bits == 0x80000000) return 1;
+        \\    if (bits == 0x7fc01234) return 2;
+        \\    if (bits == 0x7fc01235) return 3;
+        \\    return 0;
+        \\}
+    ;
+    for ([_][:0]const u8{
+        "pub const value: f32 = 0.0;",
+        "pub const value: f32 = -0.0;",
+        "pub const value = @as(f32, -0.0);",
+        "pub const value: f32 = @bitCast(@as(u32, 0x7fc01234));",
+        "pub const value: f32 = @bitCast(@as(u32, 0x7fc01234)); // same",
+        "pub const value: f32 = @bitCast(@as(u32, 0x7fc01235));",
+    }, [_]u8{ 0, 1, 1, 2, 2, 3 }, [_]usize{ 0, 0, 1, 0, 1, 0 }) |lib, expected, reused| {
+        const files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } };
+        try tests.checkFiles(&s, &files, "answer", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
+test "changing only the imported float width invalidates arithmetic" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn answer() u8 { return @intFromFloat(lib.n + 16777216 + 1 - 16777216); }
+    ;
+    for ([_][:0]const u8{ "pub const n: f32 = 0;", "pub const n: f64 = 0;" }, 0..) |lib, index| {
+        const files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } };
+        try tests.checkFiles(&s, &files, "answer", @intCast(index));
+        try testing.expectEqual(0, s.committed.?.reused);
+    }
+}
+
+test "root floats round at the declared width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const x = 0x1.0000010000000001p0;
+        \\const y: f32 = x;
+        \\const z: f64 = 0x1.0000000000001p0;
+        \\const a = @as(f32, 16777216) + 1.0 - 16777216;
+        \\const narrowed: f32 = @floatCast(z);
+        \\const exact = narrowed == 1.0 and z > narrowed;
+        \\const zero: f64 = -a;
+        \\const sign: i64 = @bitCast(zero);
+        \\const rounded: f32 = @floatFromInt(16777217);
+        \\export fn answer() u8 {
+        \\    if (@as(u32, @bitCast(y)) != 0x3f800001) return 1;
+        \\    if (@as(u64, @bitCast(z)) != 0x3ff0000000000001) return 2;
+        \\    if (!exact or sign != -0x8000000000000000 or rounded != 16777216) return 3;
+        \\    return @intFromFloat(a);
+        \\}
+    , "answer", 0);
+}
+
+test "root float constants reject lossy coercions and invalid operations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const use = "export fn answer() u8 { return @intFromFloat(n); }";
+    try testing.expectError(error.TypeMismatch, s.begin("const n: f32 = 16777217;" ++ use, "answer"));
+    try testing.expectError(error.TypeMismatch, s.begin("const n: f32 = @as(f64, 0x1.0000000000001p0);" ++ use, "answer"));
+    try testing.expectError(error.InvalidBitCast, s.begin("const n: f64 = @bitCast(@as(u32, 0));" ++ use, "answer"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("const n = @as(f32, 1) +% 2;" ++ use, "answer"));
+    try testing.expectError(error.DivisionByZero, s.begin("const n = 1.0 / -0.0;" ++ use, "answer"));
+}
+
+test "private float words stay out of generic tuples" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
     try testing.expectError(error.UnsupportedExpression, s.begin("fn first(x: anytype) u8 { return @intFromFloat(x[0]); } export fn main() u8 { return first(.{@as(f32, 1)}); }", "main"));
 }
 

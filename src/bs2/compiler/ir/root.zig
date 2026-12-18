@@ -138,7 +138,7 @@ pub fn intFromFloat(width: Width, sign: std.lang.Signedness, input: anytype) err
     return @as(u64, @bitCast(@as(i64, @intFromFloat(n)))) & width.mask();
 }
 
-fn evalFloat(width: Width, op: anytype, left: u64, right: u64) u64 {
+pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64) u64 {
     switch (width) {
         inline .dword, .qword => |w| {
             const U = if (w == .dword) u32 else u64;
@@ -163,6 +163,7 @@ pub const Op = enum {
     sub,
     mul,
     div,
+    div_ceil,
     mod,
     add_wrap,
     sub_wrap,
@@ -181,6 +182,7 @@ pub const Op = enum {
     mul_sat_signed,
     div_trunc_signed,
     div_floor_signed,
+    div_ceil_signed,
     rem_signed,
     mod_signed,
 
@@ -191,9 +193,13 @@ pub const Op = enum {
         };
     }
 
+    pub fn unsignedDivision(op: Op) bool {
+        return op == .div or op == .div_ceil or op == .mod;
+    }
+
     pub fn signedDivision(op: Op) bool {
         return switch (op) {
-            .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => true,
+            .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => true,
             else => false,
         };
     }
@@ -227,8 +233,9 @@ pub const Op = enum {
             .sub_sat => lhs -| rhs,
             .mul, .mul_wrap, .mul_sat => lhs * rhs,
             .div => if (right == 0) return error.DivisionByZero else left / right,
+            .div_ceil => if (right == 0) return error.DivisionByZero else @divCeil(left, right),
             .mod => if (right == 0) return error.DivisionByZero else left % right,
-            .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => {
+            .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => {
                 const a = width.signedValue(left);
                 const b = width.signedValue(right);
                 if (b == 0) return error.DivisionByZero;
@@ -237,6 +244,7 @@ pub const Op = enum {
                 const n = switch (op) {
                     .div_trunc_signed => @divTrunc(a, b),
                     .div_floor_signed => @divFloor(a, b),
+                    .div_ceil_signed => @divCeil(a, b),
                     .rem_signed => @rem(a, b),
                     .mod_signed => @mod(a, b),
                     else => unreachable,
@@ -268,8 +276,8 @@ pub const Op = enum {
             .add, .sub, .mul => if (result > mask) return error.Overflow,
             .add_sat, .sub_sat, .mul_sat => return @intCast(@min(result, mask)),
             .add_signed, .sub_signed, .mul_signed, .add_sat_signed, .sub_sat_signed, .mul_sat_signed => {},
-            .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => unreachable,
-            .div, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
+            .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => unreachable,
+            .div, .div_ceil, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         return @intCast(result & mask);
     }
@@ -279,6 +287,8 @@ pub const Ref = u32;
 pub const max_arguments = 16;
 pub const max_join_values = 16;
 pub const max_loop_values = max_join_values;
+
+pub const Reduce = enum { And, Or };
 
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
@@ -303,6 +313,11 @@ pub const Value = struct {
         data: u32,
         load: struct { ptr: Ref, offset: u32 },
         store: struct { ptr: Ref, offset: u32, value: Ref },
+        /// Copy one unaligned vector into a private allocation and return its address.
+        snapshot_u8x16: struct { src: Ref, dst: Ref },
+        /// Two nonvolatile, unaligned reads at this point, then lane equality
+        /// and boolean reduction. The producer checks both 16-byte ranges.
+        reduce_eq_u8x16: struct { lhs: Ref, rhs: Ref, op: Reduce },
         float_binary: struct { op: FloatOp, lhs: Ref, rhs: Ref },
         float_compare: struct { op: std.math.CompareOperator, lhs: Ref, rhs: Ref },
         float_cast: Ref,
@@ -518,8 +533,8 @@ pub const Function = struct {
     }
 
     fn validatePath(f: Function, first: Ref, last: usize) !void {
-        // Collapse nested diamonds, loops and safety checks. A checked unwrap
-        // branches to an immediate trap; only its other edge can continue.
+        // Collapse nested diamonds, loops and guards. A checked unwrap
+        // traps and a failed try returns; only the other edge can continue.
         var arm = last;
         while (arm > first) {
             if (f.split(arm)) |branch| {
@@ -535,7 +550,7 @@ pub const Function = struct {
                 arm = loop.entry;
                 continue;
             }
-            if (arm < 2 or prev != .trap) return error.InvalidRef;
+            if (arm < 2 or (prev != .trap and prev != .ret)) return error.InvalidRef;
             const guard = f.blocks[arm - 2].exit;
             if (guard != .branch or guard.branch.yes != arm - 1 or guard.branch.no != arm) return error.InvalidRef;
             arm -= 2;
@@ -584,6 +599,17 @@ pub const Function = struct {
                     if (try f.widthOf(chain, index, i, access.ptr) != .qword) return error.WidthMismatch;
                     if (access.offset > std.math.maxInt(i32)) return error.OutOfRange;
                     if (tag == .store and try f.widthOf(chain, index, i, access.value) != v.width) return error.WidthMismatch;
+                },
+                inline .reduce_eq_u8x16, .snapshot_u8x16 => |r, tag| {
+                    const snapshot = tag == .snapshot_u8x16;
+                    if (v.width != (if (snapshot) Width.qword else Width.byte)) return error.WidthMismatch;
+                    const refs = if (snapshot) [2]Ref{ r.src, r.dst } else [2]Ref{ r.lhs, r.rhs };
+                    for (refs) |ref| {
+                        if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
+                        const ptr = f.values[ref].kind;
+                        if (ptr == .alloc and ptr.alloc.size < 16) return error.OutOfBounds;
+                    }
+                    if (snapshot and f.values[r.dst].kind != .alloc) return error.InvalidRef;
                 },
                 .bounds => |b| {
                     const idx = try f.widthOf(chain, index, i, b.index);
@@ -772,6 +798,21 @@ pub const Function = struct {
                     .load => |l| blk: {
                         const address = std.math.add(u64, scratch[l.ptr], l.offset) catch return error.OutOfBounds;
                         break :blk try mem.load(address, @backingInt(v.width) / 8);
+                    },
+                    .snapshot_u8x16 => |r| blk: {
+                        const bits: u128 = @bitCast(try mem.loadBytes16(scratch[r.src]));
+                        const dst = scratch[r.dst];
+                        try mem.store(dst, 8, @truncate(bits));
+                        try mem.store(dst + 8, 8, @truncate(bits >> 64));
+                        break :blk dst;
+                    },
+                    .reduce_eq_u8x16 => |r| blk: {
+                        const lhs = try mem.loadBytes16(scratch[r.lhs]);
+                        const rhs = try mem.loadBytes16(scratch[r.rhs]);
+                        break :blk @intFromBool(switch (r.op) {
+                            .And => @reduce(.And, lhs == rhs),
+                            .Or => @reduce(.Or, lhs == rhs),
+                        });
                     },
                     .store => |s| blk: {
                         const address = std.math.add(u64, scratch[s.ptr], s.offset) catch return error.OutOfBounds;
@@ -1471,6 +1512,84 @@ test "memory operands require dominating definitions, exact widths and encodable
         ref.* = wrong_width;
         try testing.expectError(error.WidthMismatch, f.validate());
         values = original;
+    }
+}
+
+test "vector snapshots require a readable source and a full local destination" {
+    var values = [_]Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 1 } } },
+        .{ .width = .qword, .kind = .{ .snapshot_u8x16 = .{ .src = 0, .dst = 1 } } },
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(3, 2)}, .result = .qword };
+    var scratch: [3]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const short = try mem.input("abcdefghijklmno", 1);
+    try testing.expectError(error.OutOfBounds, f.executeMemory(&.{short}, &.{}, &scratch, 1, &mem, &.{}));
+    values[1].kind.alloc.size = 15;
+    try testing.expectError(error.OutOfBounds, f.validate());
+    values[2].kind.snapshot_u8x16.dst = 0;
+    try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "byte equality requires two dominating addresses and a byte result" {
+    var values = [_]Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 1 } } },
+        .{ .width = .byte, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .copy = 0 } },
+        .{ .width = .byte, .kind = .{ .reduce_eq_u8x16 = .{ .lhs = 0, .rhs = 1, .op = .And } } },
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{ branches(3, 0, .eq, 1, 1, 2), returns(4, 2), returns(5, 4) }, .result = .byte };
+    try f.validate();
+    const original = values;
+    const r = &values[4].kind.reduce_eq_u8x16;
+    for ([_]*Ref{ &r.lhs, &r.rhs }) |ref| {
+        for ([_]Ref{ 3, 4, 99 }) |invalid| {
+            ref.* = invalid;
+            try testing.expectError(error.InvalidRef, f.validate());
+        }
+        ref.* = 2;
+        try testing.expectError(error.WidthMismatch, f.validate());
+        values = original;
+    }
+    values[4].width = .dword;
+    try testing.expectError(error.WidthMismatch, f.validate());
+    values = original;
+    values[1].kind.alloc.size = 15;
+    try testing.expectError(error.OutOfBounds, f.validate());
+}
+
+test "byte equality reads both full objects even when lane zero decides the result" {
+    for (std.enums.values(Reduce)) |op| {
+        const f: Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .byte, .kind = .{ .reduce_eq_u8x16 = .{ .lhs = 0, .rhs = 1, .op = op } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{returns(3, 2)},
+            .result = .byte,
+        };
+        var scratch: [3]u64 = undefined;
+        var cells: [64]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const a = try mem.input("0123456789abcdef", 1);
+        const b = try mem.alloc(16, 1);
+        const split = try mem.input("01234567", 1);
+        _ = try mem.input("89abcdef", 1);
+        for ([_]u64{ a + 1, split, std.math.maxInt(u64) }) |bad| {
+            try testing.expectError(error.OutOfBounds, f.executeMemory(&.{ a, bad }, &.{}, &scratch, 1, &mem, &.{}));
+            try testing.expectError(error.OutOfBounds, f.executeMemory(&.{ bad, a }, &.{}, &scratch, 1, &mem, &.{}));
+        }
+        for (0..16) |i| try mem.store(b + i, 1, if (i == 15) 0 else try mem.load(a + i, 1));
+        try testing.expectEqual(@intFromBool(op == .Or), try f.executeMemory(&.{ a, b }, &.{}, &scratch, 1, &mem, &.{}));
+        try testing.expectEqual(1, try f.executeMemory(&.{ a, a }, &.{}, &scratch, 1, &mem, &.{}));
+        const partial = try mem.alloc(16, 1);
+        try mem.store(partial, 1, if (op == .And) 0 else '0');
+        try testing.expectError(error.Uninitialized, f.executeMemory(&.{ a, partial }, &.{}, &scratch, 1, &mem, &.{}));
     }
 }
 
@@ -2288,7 +2407,7 @@ test "binary operations match native results and traps before zero extension" {
             for (inputs) |lhs| {
                 for (inputs) |rhs| {
                     const actual = f.execute(&.{lhs}, &.{.{ .arguments = &.{}, .result = rhs }}, &scratch, f.blocks.len);
-                    if ((op == .div or op == .mod) and rhs == 0) {
+                    if ((op == .div or op == .div_ceil or op == .mod) and rhs == 0) {
                         try testing.expectError(error.DivisionByZero, actual);
                         continue;
                     }
@@ -2309,8 +2428,9 @@ test "binary operations match native results and traps before zero extension" {
                         .sub => @subWithOverflow(lhs, rhs),
                         .mul => @mulWithOverflow(lhs, rhs),
                         .div => .{ lhs / rhs, 0 },
+                        .div_ceil => .{ @intCast((@as(u128, lhs) + rhs - 1) / rhs), 0 },
                         .mod => .{ lhs % rhs, 0 },
-                        .div_trunc_signed, .div_floor_signed, .rem_signed, .mod_signed => blk: {
+                        .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => blk: {
                             if (b == 0) {
                                 try testing.expectError(error.DivisionByZero, actual);
                                 continue;
@@ -2323,6 +2443,7 @@ test "binary operations match native results and traps before zero extension" {
                             const n: S = @intCast(switch (op) {
                                 .div_trunc_signed => trunc,
                                 .div_floor_signed => floor,
+                                .div_ceil_signed => if (!opposite and trunc * b != a) trunc + 1 else trunc,
                                 .rem_signed => a - trunc * b,
                                 .mod_signed => a - floor * b,
                                 else => unreachable,

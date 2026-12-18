@@ -7,7 +7,7 @@ const testing = std.testing;
 
 pub const Cell = struct {
     value: ?u8,
-    /// Zero in padding. No access can distinguish eight bytes left from more.
+    /// Zero in padding, capped at the widest load.
     remaining: u8,
     read_only: bool,
 };
@@ -43,7 +43,7 @@ pub const Memory = struct {
         @memset(m.cells[m.used..start], .{ .value = null, .remaining = 0, .read_only = false });
         m.used = start + size;
         for (m.cells[start..m.used], 0..) |*cell, i| {
-            cell.* = .{ .value = null, .remaining = @intCast(@min(8, size - i)), .read_only = false };
+            cell.* = .{ .value = null, .remaining = @intCast(@min(16, size - i)), .read_only = false };
         }
         return address;
     }
@@ -63,9 +63,19 @@ pub const Memory = struct {
             1, 2, 4, 8 => {},
             else => return error.InvalidWidth,
         }
+        return m.range(address, width);
+    }
+
+    fn range(m: *const Memory, address: u64, width: u8) ![]Cell {
         const offset = address -% m.base;
         if (offset >= m.used or m.cells[offset].remaining < width) return error.OutOfBounds;
         return m.cells[offset..][0..width];
+    }
+
+    pub fn loadBytes16(m: *const Memory, address: u64) !@Vector(16, u8) {
+        var bytes: [16]u8 = undefined;
+        for (&bytes, try m.range(address, 16)) |*byte, cell| byte.* = cell.value orelse return error.Uninitialized;
+        return bytes;
     }
 
     /// Unaligned little-endian reads zero-extend to u64.

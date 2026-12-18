@@ -24,21 +24,22 @@ pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?Retur
     if (info.inferred_error_set and body.len == 0) return .{ .error_set = .none, .payload = info.ret_ty_ref };
     if (body.len == 0) return null;
 
-    // [decl_val or error_set_decl], [int_type], [error_union_type], break_inline.
+    // [decl_val or error_set_decl], [int_type or ptr_type], [error_union_type], break_inline.
     if (body.len < 2 or body.len > 4) return error.UnsupportedSignature;
     const ty = body[body.len - 2];
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
     if (end.tag != .break_inline or end.data.@"break".operand != ty.toRef()) return error.UnsupportedSignature;
     const union_type = zir.instructions.get(@backingInt(ty));
     if (info.inferred_error_set) {
-        if (body.len != 2 or union_type.tag != .int_type) return error.UnsupportedSignature;
+        if (body.len != 2 or (union_type.tag != .int_type and union_type.tag != .ptr_type)) return error.UnsupportedSignature;
         return .{ .error_set = .none, .payload = ty.toRef() };
     }
     if (union_type.tag != .error_union_type) return error.UnsupportedSignature;
     const bin = zir.extraData(Inst.Bin, union_type.data.pl_node.payload_index).data;
     var prefix = body[0 .. body.len - 2];
     if (bin.rhs.toIndex()) |payload| {
-        if (prefix.len == 0 or prefix[prefix.len - 1] != payload or zir.instructions.items(.tag)[@backingInt(payload)] != .int_type) return error.UnsupportedSignature;
+        const tag = zir.instructions.items(.tag)[@backingInt(payload)];
+        if (prefix.len == 0 or prefix[prefix.len - 1] != payload or (tag != .int_type and tag != .ptr_type)) return error.UnsupportedSignature;
         prefix = prefix[0 .. prefix.len - 1];
     }
     if (prefix.len == 0) {
@@ -71,10 +72,15 @@ pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{U
     if (tree.language != .zig_0_17 or tree.nodeTag(node) != .@"try") return error.UnsupportedBody;
     if (!callSyntax(tree, tree.nodeData(node).node)) return error.UnsupportedBody;
     const inst = zir.instructions.get(@backingInt(i));
-    if (inst.tag != .@"try") return error.UnsupportedBody;
+    if (inst.tag != .@"try" and inst.tag != .try_ptr) return error.UnsupportedBody;
     const unwrap = zir.extraData(Inst.Try, inst.data.pl_node.payload_index);
-    const call = unwrap.data.operand.toIndex() orelse return error.UnsupportedBody;
+    const operand = unwrap.data.operand.toIndex() orelse return error.UnsupportedBody;
     const tags = zir.instructions.items(.tag);
+    const call = if (inst.tag == .try_ptr) blk: {
+        const ref = zir.instructions.get(@backingInt(operand));
+        if (ref.tag != .ref) return error.UnsupportedBody;
+        break :blk ref.data.un_tok.operand.toIndex() orelse return error.UnsupportedBody;
+    } else operand;
     if (!isCall(tags[@backingInt(call)])) return error.UnsupportedBody;
 
     // A defer or errdefer adds work between extracting and returning the
@@ -83,7 +89,8 @@ pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{U
     const body = zir.bodySlice(unwrap.end, 3);
     const code = zir.instructions.get(@backingInt(body[0]));
     const ret = zir.instructions.get(@backingInt(body[2]));
-    if (code.tag != .err_union_code or code.data.un_node.operand != unwrap.data.operand or
+    const code_tag: Inst.Tag = if (inst.tag == .try_ptr) .err_union_code_ptr else .err_union_code;
+    if (code.tag != code_tag or code.data.un_node.operand != unwrap.data.operand or
         tags[@backingInt(body[1])] != .dbg_stmt or
         ret.tag != .ret_node or ret.data.un_node.operand != body[0].toRef()) return error.UnsupportedBody;
     return call;

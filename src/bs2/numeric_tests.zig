@@ -156,7 +156,9 @@ test "padded integers cannot inherit arithmetic or external ABI from their carri
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const call = "export fn start() u32 { return f(1); }";
-    inline for (.{ "x + 1", "x -% 1", "x *| 2", "x << 1", "~x", "@addWithOverflow(x, 1)[0]", "@intFromFloat(@as(f32, @floatFromInt(x)))" }) |expr| {
+    try tests.checkSource(&s, "fn f(x: u24) u24 { return ~x; }" ++ call, "start", 0xfffffe);
+    try tests.checkSource(&s, "fn f(x: i24) i24 { return ~x; } export fn start() i32 { return f(1); }", "start", 0xfffffffe);
+    inline for (.{ "x + 1", "x -% 1", "x *| 2", "x << 1", "@addWithOverflow(x, 1)[0]", "@intFromFloat(@as(f32, @floatFromInt(x)))" }) |expr| {
         try testing.expectError(error.UnsupportedExpression, s.begin("fn f(x: u24) u24 { return " ++ expr ++ "; }" ++ call, "start"));
     }
     inline for (.{ "u1", "u23", "u25", "u47", "u63" }) |ty| {
@@ -365,7 +367,8 @@ test "sub-byte locals do not inherit byte ranges or operations" {
     defer s.deinit();
     try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { var x: u5 = 32; _ = &x; return x; }", "start"));
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(a: u8) u8 { var x: u3 = a; _ = &x; return x; } export fn start() u8 { return f(1); }", "start"));
-    inline for (.{ "x << 1", "~x", "@byteSwap(x)" }) |expr| {
+    try tests.checkSource(&s, "export fn start() u8 { var x: u3 = 7; _ = &x; return ~x; }", "start", 0);
+    inline for (.{ "x << 1", "@byteSwap(x)" }) |expr| {
         try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { var x: u3 = 7; _ = &x; return " ++ expr ++ "; }", "start"));
     }
 }
@@ -533,7 +536,7 @@ fn checkSigned(comptime T: type) !void {
         for (&all, 0..) |*v, i| v.* = @bitCast(@as(u8, @intCast(i)));
         break :blk all;
     } else edges;
-    inline for (.{ "x +| y", "x -| y", "x *| y", "x << @intCast(y)", "x >> @intCast(y)", "@divTrunc(x,y)", "@divFloor(x,y)", "@rem(x,y)", "@mod(x,y)" }, 0..) |expr, op| {
+    inline for (.{ "x +| y", "x -| y", "x *| y", "x << @intCast(y)", "x >> @intCast(y)", "@divTrunc(x,y)", "@divFloor(x,y)", "@rem(x,y)", "@mod(x,y)", "@divCeil(x,y)" }, 0..) |expr, op| {
         var s = Session.init(heap.allocator());
         defer s.deinit();
         try s.begin("export fn calc(x: " ++ @typeName(T) ++ ", y: " ++ @typeName(T) ++ ") i64 { return " ++ expr ++ "; } export fn start() i64 { return calc(1, 1); }", "start");
@@ -562,6 +565,7 @@ fn checkSigned(comptime T: type) !void {
                 6 => @divFloor(x, y),
                 7 => @rem(x, y),
                 8 => @mod(x, y),
+                9 => @intCast(-@divFloor(-@as(i128, x), y)),
                 else => unreachable,
             };
             if (T != i8) try testing.expectEqual(@as(u64, @bitCast(expected)), try replay.execute(&args, &.{}, scratch, 1));
@@ -608,13 +612,13 @@ test "nested counts drive signed shifts, saturation and division before widening
 test "signed division distinguishes constant results and runtime faults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    inline for (.{ "divTrunc", "divFloor", "rem", "mod" }, .{ -2, -3, 1, -2 }, 0..) |op, expected, i| {
+    inline for (.{ "divTrunc", "divFloor", "divCeil", "rem", "mod" }, .{ -2, -3, -2, 1, -2 }, 0..) |op, expected, i| {
         const expr = "@" ++ op;
         const prefix = "export fn start() i8 { return " ++ expr;
         try testing.expectError(error.DivisionByZero, s.compile(prefix ++ "(-1,0); }", "start"));
         try testing.expectError(error.DivisionByZero, s.compile("fn f(x:i8) i8 { return " ++ expr ++ "(x,@as(i8,-1)+1); } export fn start() i8 { return f(1); }", "start"));
         try testing.expectEqual(.division_by_zero, s.diagnostic.?.reason);
-        if (i < 2) try testing.expectError(error.Overflow, s.compile(prefix ++ "(@as(i8,-128),-1); }", "start"));
+        if (i < 3) try testing.expectError(error.Overflow, s.compile(prefix ++ "(@as(i8,-128),-1); }", "start"));
         try s.begin(comptime std.fmt.comptimePrint(
             \\export fn f(x: i8) u8 {{
             \\    if ({0s}(7,-3) != {1d}) return 1;
@@ -635,6 +639,54 @@ test "signed division distinguishes constant results and runtime faults" {
     const bad = try s.compile("fn f(a:i8,b:i8) i8 { return @rem(a,b); } export fn start() i8 { return f(-128,-1); }", "start");
     defer testing.allocator.free(bad);
     if (tests.native) try tests.execute(bad, .{ .signal = .ILL });
+}
+
+test "ceiling division folds page counts and checks a runtime divisor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const pages = @divCeil(@as(u32, 0xffffffff), 4096);
+        \\fn count(size: u32, divisor: u32) u32 {
+        \\    return switch (divisor) {
+        \\        4096 => @divCeil(size, 4096),
+        \\        else => @divCeil(size, divisor),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (pages != 1048576 or count(4097, 4096) != 2) return 1;
+        \\    return @intCast(count(1, 0));
+        \\}
+    ;
+    const trap = try s.compile(source, "start");
+    defer testing.allocator.free(trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+}
+
+test "unsigned ceiling division rounds without overflowing the dividend" {
+    inline for (.{ u8, u16, u32, u64 }) |T| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const name = @typeName(T);
+        try s.begin("export fn calc(x: " ++ name ++ ", y: " ++ name ++ ") u64 { return @divCeil(x,y); } export fn start() u64 { return calc(1,1); }", "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const page = try mapLeaf(job);
+        defer std.posix.munmap(page);
+        const run: *const fn (T, T) callconv(.c) u64 = @ptrCast(page.ptr);
+        const max = std.math.maxInt(T);
+        const step = @min(max, 4096);
+        for ([_]T{ 0, 1, step - 1, step, max - 1, max }) |x| {
+            try testing.expectError(error.DivisionByZero, replay.execute(&.{ x, 0 }, &.{}, scratch, 1));
+            for ([_]T{ 1, 2, 3, step, max }) |y| {
+                const expected = (@as(u128, x) + y - 1) / y;
+                try testing.expectEqual(expected, try replay.execute(&.{ x, y }, &.{}, scratch, 1));
+                try testing.expectEqual(expected, run(x, y));
+            }
+        }
+    }
 }
 
 test "signed operators fold known quotients but require exact negative remainders" {

@@ -517,18 +517,30 @@ fn errorSet(p: *const Program, ref: Inst.Ref) !?ErrorSet {
 pub const Result = union(enum) {
     scalar: Scalar,
     record: *const Record,
-    slice: struct { elem: Element, writable: bool },
+    slice: Slice,
     plain_void,
     error_void: ?ErrorSet,
     error_scalar: struct { payload: Scalar, errors: ?ErrorSet },
+    error_slice: struct { payload: Slice, errors: ?ErrorSet },
+
+    pub const Slice = struct { elem: Element, writable: bool };
+
+    pub fn slicePayload(r: Result) ?Slice {
+        return switch (r) {
+            .slice => |ty| ty,
+            .error_slice => |ty| ty.payload,
+            else => null,
+        };
+    }
 
     pub fn fallible(r: Result) bool {
-        return r == .error_void or r == .error_scalar;
+        return r == .error_void or r == .error_scalar or r == .error_slice;
     }
 
     pub fn errors(r: Result) ?ErrorSet {
         return switch (r) {
             .error_scalar => |ty| ty.errors,
+            .error_slice => |ty| ty.errors,
             .error_void => |set| set,
             else => null,
         };
@@ -538,7 +550,10 @@ pub const Result = union(enum) {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .record) return a.record.same(b.record);
-        if (a == .slice) return a.slice.writable == b.slice.writable and a.slice.elem.same(b.slice.elem);
+        if (a.slicePayload()) |x| {
+            const y = b.slicePayload().?;
+            if (x.writable != y.writable or !x.elem.same(y.elem)) return false;
+        }
         if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
         const x = a.errors() orelse return b.errors() == null;
         const y = b.errors() orelse return false;
@@ -556,53 +571,108 @@ pub const Result = union(enum) {
         return switch (r) {
             .record => |record| record.layout,
             .slice => .{ .size = 8, .alignment = 8 }, // length
+            .error_slice => .{ .size = 16, .alignment = 8 }, // pointer and length on success
+            .error_scalar => |ty| if (ty.payload.storage() == .qword) ty.payload.layout() else null,
             else => null,
         };
     }
 
     fn errorScalar(payload: Scalar, set: ?ErrorSet) !Result {
-        if (payload == .float or payload.storage() == .qword) return error.UnsupportedSignature;
+        if (payload == .float or payload == .optional) return error.UnsupportedSignature;
         return .{ .error_scalar = .{ .payload = payload, .errors = set } };
     }
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .plain_void, .error_void => .byte,
+            .plain_void, .error_void, .error_slice => .byte,
             .scalar => |ty| ty.storage(),
             // Records return the caller's address, slices the borrowed pointer.
             .record, .slice => .qword,
-            // Private convention: low status byte, then the raw payload bits.
-            .error_scalar => .qword,
+            // Only narrow payloads fit above the low status byte.
+            .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
     }
 };
 
-// A padded integer may be an int_type instruction in the caller.
+pub const Lane = union(enum) {
+    ref: Inst.Ref,
+    small: Int,
+    layout_int: Int,
+
+    pub fn child(lane: Lane) TypeValue {
+        return switch (lane) {
+            inline else => |value, kind| @unionInit(TypeValue, @tagName(kind), value),
+        };
+    }
+
+    pub fn bits(lane: Lane) !u16 {
+        return switch (lane) {
+            .small, .layout_int => |int| int.bits(),
+            .ref => |ref| switch (ref) {
+                .bool_type => 1,
+                .f16_type => 16,
+                .f32_type => 32,
+                .f64_type => 64,
+                .f80_type, .c_longdouble_type => 80,
+                .f128_type => 128,
+                else => (try intType(ref)).bits(),
+            },
+        };
+    }
+};
+
+pub const Vector = struct { len: u32, lane: Lane };
+
+// A padded integer or vector may be an instruction in the caller.
 // Keep its identity, never that file's instruction index, across replay.
 pub const TypeValue = union(enum) {
     ref: Inst.Ref,
     small: Int,
+    layout_int: Int,
+    vector: Vector,
+
+    pub fn vectorLane(ty: TypeValue) !Lane {
+        const lane: Lane = switch (ty) {
+            .vector => return error.UnsupportedSignature,
+            inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
+        };
+        _ = try lane.bits();
+        return lane;
+    }
 
     pub fn is(ty: TypeValue, ref: Inst.Ref) bool {
         return ty == .ref and ty.ref == ref;
     }
 
     pub fn integer(ty: TypeValue) !Int {
-        return if (ty == .small) ty.small else intType(ty.ref);
+        if (ty == .small) return ty.small;
+        return if (ty == .ref) intType(ty.ref) else error.UnsupportedSignature;
     }
 
     pub fn scalar(ty: TypeValue) !Scalar {
         return switch (ty) {
             .ref => |ref| if (floatWidth(ref)) |width| .{ .float = width } else Scalar.fromRef(ref),
             .small => |int| .{ .integer = int },
+            .vector, .layout_int => error.UnsupportedSignature,
         };
     }
 };
 
 pub fn typeValue(p: *const Program, ref: Inst.Ref) TypeValue {
+    if (ref == .none) return .{ .ref = ref };
     if (ref == .u0_type) return .{ .small = zero_bit };
     if (p.countType(ref)) |int| return .{ .small = int };
-    return .{ .ref = ref };
+    if (ref.toIndex()) |i| if (p.tag(i) == .int_type) {
+        const t = p.data(i).int_type;
+        return .{ .layout_int = Int.init(t.signedness, t.bit_count) catch return .{ .ref = ref } };
+    };
+    const bits: u16 = switch (ref) {
+        .u80_type => 80,
+        .u128_type, .i128_type => 128,
+        .u256_type => 256,
+        else => return .{ .ref = ref },
+    };
+    return .{ .layout_int = Int.init(if (ref == .i128_type) .signed else .unsigned, bits) catch unreachable };
 }
 
 /// Immutable fields in declaration order. No ZIR indices or runtime layout.
@@ -756,8 +826,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
     };
 }
 
-pub fn intInfoOperand(p: *const Program, field: Inst.Field) ?Inst.Ref {
-    if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "int")) return null;
+pub fn typeInfoOperand(p: *const Program, field: Inst.Field) ?Inst.Ref {
     const ptr = field.lhs.toIndex() orelse return null;
     if (p.tag(ptr) != .ref) return null;
     const info = p.data(ptr).un_tok.operand.toIndex() orelse return null;
@@ -860,7 +929,8 @@ pub const Signature = struct {
                 const owner = bits.lhs.toIndex() orelse return error.UnsupportedSignature;
                 if (p.tag(owner) != .field_ptr or !std.mem.eql(u8, p.zir.nullTerminatedString(bits.field_name_start), "bits")) return error.UnsupportedSignature;
                 const field = p.zir.extraData(Inst.Field, p.data(owner).pl_node.payload_index).data;
-                const operand = p.intInfoOperand(field) orelse return error.UnsupportedSignature;
+                if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "int")) return error.UnsupportedSignature;
+                const operand = p.typeInfoOperand(field) orelse return error.UnsupportedSignature;
                 return (try sig.arrayInt(p, params, operand)).bits();
             },
             else => {},
@@ -913,7 +983,7 @@ pub const Signature = struct {
         }
         if (param.isTypeArgument()) {
             if (arg != .type_arg) return error.UnsupportedSignature;
-            if (!arg.type_arg.is(.comptime_int_type)) _ = try arg.type_arg.scalar();
+            if (arg.type_arg != .vector and !arg.type_arg.is(.comptime_int_type)) _ = try arg.type_arg.scalar();
             return;
         }
         sig.aggregate_info[index] = .{ .record = null };
@@ -1173,13 +1243,17 @@ fn functionResult(p: *const Program, decl: Decl, info: Zir.FnInfo) !Result {
     } else if (body.len == 2 and result_ref == body[0].toRef() and p.tag(body[0]) == .decl_val) blk: {
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .record = try p.recordType(body[0]) orelse return error.UnsupportedSignature };
-    } else if (try pointer.decode(&p.zir, result_ref)) |ptr| blk: {
-        if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic or !ptr.passing.isSlice()) return error.UnsupportedSignature;
+    } else if (if (info.inferred_error_set) null else try pointer.decode(&p.zir, result_ref)) |ptr| blk: {
+        if (decl.linkage != .normal or info.ret_ty_is_generic or !ptr.passing.isSlice()) return error.UnsupportedSignature;
         break :blk .{ .slice = .{ .elem = try p.element(ptr.elem), .writable = ptr.passing == .mutable_slice } };
     } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
         if (decl.linkage != .normal) return error.UnsupportedSignature;
         const set = try p.errorSet(ty.error_set);
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
+        if (try pointer.decode(&p.zir, ty.payload)) |ptr| {
+            if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
+            break :blk .{ .error_slice = .{ .payload = .{ .elem = try p.element(ptr.elem), .writable = ptr.passing == .mutable_slice }, .errors = set } };
+        }
         break :blk try Result.errorScalar(try p.typeValue(ty.payload).scalar(), set);
     } else switch (info.ret_ty_ref) {
         .void_type => .plain_void,
@@ -1283,13 +1357,23 @@ pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {
     return p.data(i).int;
 }
 
+fn scalarDeclType(p: *const Program, decl: Decl) !?Scalar {
+    const body = decl.type_body orelse return null;
+    if (body.len != 1) return error.UnsupportedExpression;
+    const ty = try p.typeValue(try p.result(body)).scalar();
+    return ty;
+}
+
+pub fn scalarCastType(p: *const Program, ref: Inst.Ref) !Scalar {
+    // A cast can take its result type from the enclosing declaration.
+    if (ref.toIndex()) |i| if (p.tag(i) == .declaration)
+        return try p.scalarDeclType(p.zir.getDeclaration(i)) orelse error.UnsupportedExpression;
+    return p.typeValue(ref).scalar();
+}
+
 pub fn scalarInit(p: *const Program, decl: Decl) !struct { ty: ?Scalar, operand: Inst.Ref } {
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
-    const ty: ?Scalar = if (decl.type_body) |body| blk: {
-        if (body.len != 1) return error.UnsupportedExpression;
-        const ref = try p.result(body);
-        break :blk if (ref == .u0_type) .{ .integer = zero_bit } else try Scalar.fromRef(ref);
-    } else null;
+    const ty = try p.scalarDeclType(decl);
     const body = decl.value_body orelse return error.UnsupportedExpression;
     return .{ .ty = ty, .operand = try p.scalarBody(body) };
 }
@@ -1309,10 +1393,11 @@ pub fn scalarBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
         },
         .switch_block, .enum_literal, .dbg_stmt => {},
         .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
+        .float, .float128, .bitcast, .float_cast, .float_from_int => {},
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
-        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .mod_rem => {},
-        .size_of, .align_of, .bit_size_of, .offset_of, .str, .array_type, .int_type => {},
+        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_ceil, .mod_rem => {},
+        .size_of, .align_of, .bit_size_of, .offset_of, .str, .array_type, .vector_type, .int_type => {},
         else => return error.UnsupportedExpression,
     };
     return result_ref;

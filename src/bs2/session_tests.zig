@@ -22,5 +22,6 @@ test {
     _ = @import("shift_tests.zig");
     _ = @import("tests.zig");
     _ = @import("type_value_tests.zig");
+    _ = @import("vector_tests.zig");
     _ = @import("void_tests.zig");
 }
