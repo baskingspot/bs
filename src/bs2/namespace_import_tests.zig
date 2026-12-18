@@ -5,6 +5,122 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method returns a borrowed element at the captured stride" {
+    const head =
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = []T;
+        \\        items: Slice,
+        \\        fn init(buf: Slice) Self { return .{ .items = buf }; }
+        \\        fn last(self: *Self)
+    ;
+    const tail =
+        \\        fn put(self: *Self, value: T) void {
+        \\            self.last().* = value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 3, 5, 7 };
+        \\    var b = [_]u32{ 11, 13 };
+        \\    var x = List(u8).init(&a);
+        \\    var y = List(u32).init(&b);
+        \\    x.put(23);
+        \\    y.put(70001);
+        \\    if (b[0] != 11 or b[1] != 70001) return 0;
+        \\    if (x.last().* != 23) return 0;
+        \\    return a[0] + a[1] + a[2];
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body = " { return &self.items[self.items.len - 1]; }";
+    try tests.checkSource(&s, head ++ " *T" ++ body ++ tail, "start", 31);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " *const T" ++ body ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\ *T {
+        \\            var buf = [_]T{ self.items[0] };
+        \\            var tmp = Self.init(&buf);
+        \\            return tmp.first();
+        \\        }
+        \\        fn first(self: *Self) *T { return &self.items[0]; }
+    ++ tail, "start"));
+}
+
+test "optional enum factory arguments distinguish aliases and direct method calls" {
+    const source =
+        \\const Mode = enum { a, b };
+        \\fn Make(comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        pub fn score() u8 {
+        \\            if (mode) |m| { if (m == .a) return 5; return 11; }
+        \\            return 2;
+        \\        }
+        \\    };
+        \\}
+        \\const A = Make(null);
+        \\const B = Make(.a);
+        \\export fn start() u8 { return A.score() + B.score() + Make(.b).score() * 6; }
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 73);
+}
+
+test "forwarded factories keep the defining file and rebind imported field defaults" {
+    const caller =
+        \\fn Wrap(comptime T: type) type { return @import("core.zig").Make(T, null); }
+        \\export fn start() usize {
+        \\    var a: [7]u8 = undefined;
+        \\    var b: [3]u32 = undefined;
+        \\    const x = Wrap(u8).init(&a);
+        \\    const y = Wrap(u32).init(&b);
+        \\    return x.score() * 10 + y.score();
+        \\}
+    ;
+    const core =
+        \\const Mode = enum { other };
+        \\const aux = @import("aux.zig");
+        \\pub fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |m| { if (m == .other) return Make(T, null); }
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |m| ([]align(@backingInt(m) + 1) T) else []T;
+        \\        items: Slice, capacity: usize, meta: aux.Meta,
+        \\        pub fn init(buf: Slice) Self {
+        \\            return .{ .items = buf[0..0], .capacity = buf.len, .meta = .{} };
+        \\        }
+        \\        pub fn score(self: Self) usize {
+        \\            if (self.meta.state == .other) return self.items.len;
+        \\            return self.capacity + @sizeOf(T);
+        \\        }
+        \\    };
+        \\}
+    ;
+    const aux =
+        \\const enabled = @import("builtin").mode.runtimeSafety();
+        \\pub const Meta = struct {
+        \\    const State = if (enabled) enum(usize) { ready, other } else enum { disabled };
+        \\    state: State = if (enabled)
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_]bool{ true, false, true }) |ready| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "core.zig", .bytes = core },
+            .{ .path = "aux.zig", .bytes = if (ready) aux ++ " .ready else .disabled, };" else aux ++ " .other else .disabled, };" },
+        }, "start", if (ready) 87 else 0);
+    }
+}
+
 test "local factory aliases specialize by options and rebind captured callbacks" {
     const caller =
         \\const chosen = @import("ops.zig").selected;

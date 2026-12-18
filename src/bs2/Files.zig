@@ -139,6 +139,7 @@ pub const Decl = struct {
         prefix: []const u8,
         owner: Inst.Index,
         factory: ?*Program.Factory,
+        factory_file: ?*const File = null,
     };
 
     pub fn context(d: Decl, arena: Allocator) ?Program.Context {

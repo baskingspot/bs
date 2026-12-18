@@ -53,7 +53,7 @@ pub fn forUpdates(block: Inst.Index, each: iteration.Loop) Program.LoopUpdates {
         .condition_ref = .none,
         .produces_value = each.fallback != null,
         .fallback = each.fallback,
-        .exhaustion = &.{},
+        .exhaustion = each.exhaustion,
         .poll = null,
     };
 }

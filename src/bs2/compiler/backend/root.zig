@@ -103,13 +103,13 @@ pub const Query = struct {
     }
 
     /// The caller can substitute a proven const alias for the subject.
-    pub fn bind(q: Query, zir: *const Zir, abi: std.Target.Abi) ?Comparison {
+    pub fn bind(q: Query, zir: *const Zir, abi: ?std.Target.Abi) ?Comparison {
         if (q.kind == .flag) {
             var scratch: [1][]const u8 = undefined;
             const path = names.read(zir, q.subject, null, &scratch) catch return null;
             // Zig enables client requests for unstripped Debug on x86_64-linux
             // except for the ILP32 ABIs, independently of CPU extensions.
-            if (pathIs(path.fields, &.{"valgrind_support"})) return Comparison.boolean(path.start, switch (abi) {
+            if (pathIs(path.fields, &.{"valgrind_support"})) return Comparison.boolean(path.start, switch (abi orelse return null) {
                 .gnux32, .muslx32, .x32 => false,
                 else => true,
             });
@@ -121,6 +121,7 @@ pub const Query = struct {
             const result = switch (operand.field) {
                 .arch => predicate(arch, q.kind.method),
                 .os => predicate(os, q.kind.method),
+                .optimize => |mode| if (std.mem.eql(u8, q.kind.method, "runtimeSafety")) mode.runtimeSafety() else null,
                 else => null,
             };
             return Comparison.boolean(operand.namespace, result orelse return null);

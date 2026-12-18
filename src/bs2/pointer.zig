@@ -16,16 +16,16 @@ pub const Info = metadata.Info;
 pub const Passing = metadata.Passing;
 pub const Size = metadata.Size;
 
-/// Only the address crosses a call. Zig cannot store or return it. Foreign
-/// callees must respect the borrow and cannot retain it after returning.
+/// Only the address crosses a call. Stack borrows cannot leave their frame.
 pub const Pointer = struct {
     ptr: ir.Ref,
     ty: Int,
     writable: bool,
+    local_storage: bool,
 
     pub fn coerceTo(self: Pointer, ty: Int, writable: bool) !Pointer {
         if (self.ty != ty or (writable and !self.writable)) return error.TypeMismatch;
-        return .{ .ptr = self.ptr, .ty = ty, .writable = writable };
+        return .{ .ptr = self.ptr, .ty = ty, .writable = writable, .local_storage = self.local_storage };
     }
 };
 

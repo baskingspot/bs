@@ -9,6 +9,54 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "return orelse unwinds only the selected path and forwards captured errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\const E = error{Busy, Closed};
+        \\const R = struct { saved: ?E = null };
+        \\var trace: u8 = 0;
+        \\fn mark(n: u8) void { trace = trace * 4 + n; }
+        \\fn cached(n: u8) ?u8 { if (n == 0) return 42; return null; }
+        \\fn fetch(n: u8) error{Closed}!u8 { if (n == 2) return error.Closed; return 23; }
+        \\fn get(r: *R, n: u8) E!u8 {
+        \\    defer mark(1);
+        \\    errdefer mark(2);
+        \\    return cached(n) orelse {
+        \\        defer mark(3);
+        \\        errdefer mark(1);
+        \\        if (r.saved) |err| return err;
+        \\        if (fetch(n)) |value| {
+        \\            return value;
+        \\        } else |err| {
+        \\            r.saved = err;
+        \\            return err;
+        \\        }
+        \\    };
+        \\}
+        \\fn probe(n: u8) u8 {
+        \\    trace = 0;
+        \\    var r: R = .{};
+        \\    if (n < 2) r.saved = error.Busy;
+        \\    const val = get(&r, n) catch |err| return if (err == error.Busy) 17 else 9;
+        \\    return val;
+        \\}
+        \\export fn start() u8 {
+        \\    if (probe(0) != 42 or trace != 1) return 1;
+        \\    if (probe(1) != 17 or trace != 121) return 2;
+        \\    if (probe(2) != 9 or trace != 121) return 3;
+        \\    if (probe(3) != 23 or trace != 13) return 4;
+        \\    return 0;
+        \\}
+    , "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    try testing.expectEqual(0, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
+}
+
 test "projected optional error fields rebind imported members across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

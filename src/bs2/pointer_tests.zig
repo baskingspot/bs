@@ -172,6 +172,43 @@ test "a copied handle cannot retain a shorter lived slice through its context" {
     try testing.expectError(error.UnsupportedBody, s.begin(source, "start"));
 }
 
+test "slice length writes update the borrowed descriptor without replacing its data" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { guard: usize, items: []u8 };
+        \\fn resize(p: *R, q: *const R) usize {
+        \\    p.items.len = 1;
+        \\    const n = q.items.len;
+        \\    p.items.len += 2;
+        \\    p.items[2] = 37;
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 5, 6, 7, 8 };
+        \\    var r = R{ .guard = 32, .items = &bytes };
+        \\    if (resize(&r, &r) != 1 or r.items.len != 3 or r.guard != 32) return 0;
+        \\    return bytes[2];
+        \\}
+    , "start", 37);
+    const head = "const R = struct { items: []const u8 }; ";
+    try tests.checkSource(&s, head ++
+        \\export fn start() usize {
+        \\    var r = R{ .items = "abcd" };
+        \\    r.items.len -= 1;
+        \\    return r.items.len;
+        \\}
+    , "start", 3);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn shrink(p: *const R) void { p.items.len -= 1; }
+        \\export fn start() usize {
+        \\    const r = R{ .items = "abcd" };
+        \\    shrink(&r);
+        \\    return r.items.len;
+        \\}
+    , "start"));
+}
+
 test "opaque contexts borrow the caller's record across direct and indirect calls" {
     const source =
         \\const R = struct { n: usize };

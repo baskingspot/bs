@@ -786,6 +786,34 @@ test "named factory methods rebind typed record captures across edits" {
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "factory slice parameters preserve element stride and access per specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const factory =
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        fn second(xs: []const T) T { return xs[1]; }
+        \\        fn put(xs: []
+    ;
+    const body =
+        \\T) void { xs[1] = 0x81234567; }
+        \\    };
+        \\}
+        \\const Bytes = View(u8);
+        \\const Words = View(u32);
+        \\export fn main() u8 {
+        \\    var a = [_]u32{ 11, 22, 33 };
+        \\    Words.put(&a);
+        \\    if (a[0] != 11 or a[2] != 33) return 1;
+        \\    if (Bytes.second(&[_]u8{ 7, 13 }) != 13) return 2;
+        \\    if (Words.second(&a) != 0x81234567) return 3;
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, factory ++ body, "main", 0);
+    try testing.expectError(error.UnsupportedBody, s.begin(factory ++ "const " ++ body, "main"));
+}
+
 test "factory width aliases agree in Self fields, signatures and method bodies across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

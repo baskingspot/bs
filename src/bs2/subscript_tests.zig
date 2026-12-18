@@ -133,6 +133,110 @@ test "nested slice calls preserve independent access to slots and bytes" {
     , "main", 232);
 }
 
+test "returned nested slices alias the caller's descriptors across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main =
+        \\fn forward(rows: [][]const u8) [][]const u8 { return view(rows); }
+        \\export fn main() usize {
+        \\    var rows = [_][]const u8{ "A", "bc", "XYZ" };
+        \\    const result = forward(&rows);
+        \\    const old = result[0];
+        \\    result[0] = result[1];
+        \\    result[1] = old;
+        \\    return rows[0][0] + rows[1].len * 10 + result.len + forward(&rows)[0].len;
+        \\}
+    ;
+    const all = "fn view(rows: [][]const u8) [][]const u8 { return rows; }" ++ main;
+    const tail = "fn view(rows: [][]const u8) [][]const u8 { return rows[1..]; }" ++ main;
+    try tests.checkSource(&s, all, "main", 113);
+    try tests.checkSource(&s, tail, "main", 100);
+    try testing.expectError(error.TypeMismatch, s.begin("fn view(rows: [][]const u8) []const []const u8 { return rows; }" ++ main, "main"));
+    try tests.checkSource(&s, all, "main", 113);
+}
+
+test "returned nested slices distinguish slot and element mutability" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn view(rows: [][]u16) []const []u16 { return rows; }
+        \\export fn main() u16 {
+        \\    var data: [2]u16 = undefined;
+        \\    var rows: [1][]u16 = undefined;
+        \\    rows[0] = &data;
+        \\    const result = view(&rows);
+        \\    result[0][1] = 42;
+        \\    return data[1];
+        \\}
+    , "main", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn view(rows: []const []const u8) [][]const u8 { return rows; }
+        \\export fn main() usize { return view(&.{"x"}).len; }
+    , "main"));
+}
+
+test "returned nested slices cannot escape the backing frame or publish an unrelated borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const same = "fn same(rows: [][]const u8) [][]const u8 { return rows; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(same ++
+        \\fn leak() [][]const u8 { var rows = [_][]const u8{"x"}; return same(&rows); }
+        \\export fn main() usize { return leak().len; }
+    , "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(same ++
+        \\fn leak() []const u8 {
+        \\    var bytes = [_]u8{42};
+        \\    var rows = [_][]const u8{&bytes};
+        \\    return same(&rows)[0];
+        \\}
+        \\export fn main() u8 { return leak()[0]; }
+    , "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(same ++
+        \\fn publish(dst: [][]const u8, src: [][]const u8) void {
+        \\    const out = same(dst);
+        \\    const in = same(src);
+        \\    out[0] = in[0];
+        \\}
+        \\export fn main() usize {
+        \\    var a = [_][]const u8{"x"};
+        \\    var b = [_][]const u8{"yz"};
+        \\    publish(&a, &b);
+        \\    return a[0].len;
+        \\}
+    , "main"));
+}
+
+test "empty array pointers initialize and reset writable slice descriptors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn clear(rows: [][]u8) void { rows[0] = ""; }
+        \\fn edit(rows: []const []u8) void { rows[0][0] = 81; }
+        \\export fn main() u8 {
+        \\    var rows: [1][]u8 = .{""};
+        \\    if (rows[0].len != 0) return 99;
+        \\    var bytes = [_]u8{5};
+        \\    rows[0] = &bytes;
+        \\    edit(&rows);
+        \\    clear(&rows);
+        \\    if (rows[0].len != 0) return 98;
+        \\    return bytes[0];
+        \\}
+    , "main", 81);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() usize { const rows: [1][]u8 = .{"x"}; return rows[0].len; }
+    , "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() usize { const v: []const u8 = ""; const w: []u8 = v; return w.len; }
+    , "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() usize { const w: [:0]u8 = ""; return w.len; }
+    , "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() usize { const w = @as(*[0:0]u8, ""); return w.len; }
+    , "main"));
+}
+
 test "nested slice arguments capture runtime bytes and descriptors in order" {
     var s = Session.init(gpa);
     defer s.deinit();

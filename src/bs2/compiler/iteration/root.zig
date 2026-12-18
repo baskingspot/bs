@@ -25,6 +25,7 @@ pub const Loop = struct {
     continue_block: Inst.Index,
     ends_break: bool,
     fallback: ?Inst.Ref,
+    exhaustion: []const Inst.Index,
     body: []const Inst.Index,
     /// Excludes the terminal break or continue checked by decode.
     statements: []const Node,
@@ -74,10 +75,23 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     const no = zir.bodySlice(branch.end + yes.len, branch.data.else_body_len);
     const exit = no[no.len - 1];
     if (yes.len == 0 or !z.voidBreak(yes[yes.len - 1], steps[1])) return error.UnsupportedBody;
-    const fallback = syntax.ast.else_expr != .none;
-    if (fallback) {
-        if (unroll or z.tag(exit) != .@"break" or zir.extraData(Inst.Break, z.data(exit).@"break".payload_index).data.block_inst != loop) return error.UnsupportedBody;
-        for (no[0 .. no.len - 1]) |inst| if (z.tag(inst) != .dbg_stmt and z.tag(inst) != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
+    var fallback: ?Inst.Ref = null;
+    var exhaustion: []const Inst.Index = &.{};
+    if (syntax.ast.else_expr != .none) {
+        if (unroll) return error.UnsupportedBody;
+        // Only a bare value can be evaluated as a fallback. Keep the whole
+        // statement arm, including its cleanup and any terminating return.
+        exhaustion = no;
+        if (z.tag(exit) == .@"break" and z.data(exit).@"break".operand != .void_value and
+            zir.extraData(Inst.Break, z.data(exit).@"break".payload_index).data.block_inst == loop)
+        {
+            for (no[0 .. no.len - 1]) |inst| {
+                if (z.tag(inst) != .dbg_stmt and z.tag(inst) != .restore_err_ret_index_unconditional) break;
+            } else {
+                fallback = z.data(exit).@"break".operand;
+                exhaustion = &.{};
+            }
+        }
     } else if (no.len != 1 or !z.voidBreak(exit, loop)) return error.UnsupportedBody;
     // Comptime scopes have neither a trace restore nor debug bindings.
     const restore = yes.len >= 2 and z.tag(yes[yes.len - 2]) == .restore_err_ret_index_unconditional;
@@ -132,7 +146,8 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         .index_start = index_start,
         .continue_block = steps[1],
         .ends_break = ends_break,
-        .fallback = if (fallback) z.data(exit).@"break".operand else null,
+        .fallback = fallback,
+        .exhaustion = exhaustion,
         .body = body,
         .statements = statements[0 .. statements.len - @intFromBool(terminal)],
     };
@@ -559,7 +574,7 @@ test "reject extra inputs, unsupported captures and unaccounted statements" {
     inline for (.{
         "inline for (xs, xs) |x, y| s += x + y;",
         "inline for (&xs) |*x| s += x.*;",
-        "for (xs) |x| { s += x; } else { s += 1; }",
+        "inline for (xs) |x| { s += x; } else { s += 1; }",
         "for (0..3, 0..) |i, j| s += i + j;",
         "for (xs, xs) |x, *y| s += x + y.*;",
         "for (xs, xs) |*x, y| s += x.* + y;",

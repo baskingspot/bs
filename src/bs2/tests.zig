@@ -2786,16 +2786,21 @@ test "a while saves the enclosing block result before cleanup and skips the fall
     try testing.expectEqual(70, try replay.execute(&.{ 0, 0 }, &.{done}, &scratch, 64));
 }
 
-test "while statement runs else only on exhaustion and cleans each scope once" {
+test "while and for statements run else only on exhaustion and clean each scope once" {
+    inline for (.{ false, true }) |each| try checkExhaustion(each);
+}
+
+fn checkExhaustion(comptime each: bool) !void {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    const header = if (each) "for (0..n) |i| {" else "var i: usize = 0; while (i < n) : (i += 1) {";
+    const finish = if (each) "return sum;" else "return sum + i;";
     try s.begin(
         \\fn mark(n: usize) usize { return n; }
         \\export fn score(n: usize, stop: usize, quit: usize) usize {
         \\    defer _ = mark(99);
-        \\    var i: usize = 0;
         \\    var sum: usize = 0;
-        \\    while (i < n) : (i += 1) {
+    ++ header ++
         \\        defer _ = mark(i + 10);
         \\        if (i == stop) break;
         \\        if (i == quit) return 70 + i;
@@ -2806,10 +2811,7 @@ test "while statement runs else only on exhaustion and cleans each scope once" {
         \\        defer _ = mark(88);
         \\        sum += 20;
         \\    }
-        \\    return sum + i;
-        \\}
-        \\export fn start() usize { return score(3, 4, 5); }
-    , "start");
+    ++ finish ++ "} export fn start() usize { return score(3, 4, 5); }", "start");
     const replay = try s.state.building.units.get("score").?.state.ready.prepareReplay();
     var scratch: [128]u64 = undefined;
     const marks = [_]u64{ 10, 11, 12, 13, 14 };
@@ -2821,11 +2823,65 @@ test "while statement runs else only on exhaustion and cleans each scope once" {
         for (0..visits) |i| calls[i] = .{ .arguments = marks[i..][0..1], .result = 0 };
         if (exhausted) calls[visits] = .{ .arguments = &.{88}, .result = 0 };
         calls[steps + 1] = .{ .arguments = &.{99}, .result = 0 };
-        const total = 4 * steps - 3 * @as(usize, @intFromBool(steps > 1));
+        const total = (if (each) 3 else 4) * steps - 3 * @as(usize, @intFromBool(steps > 1));
         const expected = if (exhausted) total + 20 else if (steps == stop) total else 70 + steps;
         errdefer print("n={d} stop={d} quit={d}\n", .{ n, stop, quit });
         try testing.expectEqual(expected, try replay.execute(&.{ n, stop, quit }, calls[0 .. steps + 2], &scratch, 128));
     };
+}
+
+test "for else distinguishes static exhaustion, terminal break and switch break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn edges(n: usize) usize {
+        \\    var x: usize = 0;
+        \\    for (0..0) |_| { x += 10; } else { x += 1; }
+        \\    for (0..n) |_| { x += 2; break; } else { x += 4; }
+        \\    for (0..n) |i| {
+        \\        switch (i) { 0 => x += 8, 1 => {}, else => break, }
+        \\    } else { return x + 16; }
+        \\    return x;
+        \\}
+        \\export fn start() usize { return edges(3); }
+    , "start");
+    const replay = try s.state.building.units.get("edges").?.state.ready.prepareReplay();
+    var scratch: [64]u64 = undefined;
+    for ([_]usize{ 21, 27, 27, 11 }, 0..) |expected, n| {
+        try testing.expectEqual(expected, try replay.execute(&.{n}, &.{}, &scratch, 64));
+    }
+}
+
+test "nested for else carries the unique prefix across input bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn unique(len: usize) usize {
+        \\    const input = "abacbda";
+        \\    var out: [7]u8 = undefined;
+        \\    var n: usize = 0;
+        \\    for (input[0..len]) |c| {
+        \\        for (out[0..n]) |seen| {
+        \\            if (seen == c) break;
+        \\        } else {
+        \\            out[n] = c;
+        \\            n += 1;
+        \\        }
+        \\    }
+        \\    var word: usize = 0;
+        \\    for (out[0..n]) |c| word = word * 256 + c;
+        \\    return word;
+        \\}
+        \\export fn start() usize { return unique(7); }
+    , "start");
+    var frames: [1]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try prepareGraph(&s, "unique", &mem);
+    for ([_]usize{ 0, 0x61, 0x6162, 0x6162, 0x616263, 0x616263, 0x61626364, 0x61626364 }, 0..) |expected, len| {
+        try testing.expectEqual(expected, try graph.execute(&.{len}, &frames, &scratch, .{ .blocks = 256 }, &mem));
+    }
 }
 
 test "an inner while else can supply the outer loop's only write to a local" {

@@ -8,6 +8,69 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "undefined element stores preserve the old value and poison only the checked element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn remove(ptr: [*]u16, len: usize, i: usize) u16 {
+        \\    const items = ptr[0..len];
+        \\    const old = ptr[i];
+        \\    items[i] = undefined;
+        \\    return old;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const page = if (tests.native) try mapLeaf(job) else undefined;
+    defer if (tests.native) std.posix.munmap(page);
+    const initial = [_]u16{ 10, 20, 30, 40, 50, 60 };
+    // The load always fits the allocation. Only the store can trap.
+    for (0..5) |len| for (0..5) |i| {
+        var cells: [12]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const base = try mem.alloc(cells.len, 2);
+        for (initial, 0..) |value, j| try mem.store(base + j * 2, 2, value);
+        const result = job.input.executeMemory(&.{ base + 2, len, i }, &.{}, scratch, 16, &mem, &.{});
+        var words = initial;
+        if (i < len) {
+            try testing.expectEqual(initial[i + 1], try result);
+            if (tests.native) {
+                const run: *const fn ([*]u16, usize, usize) callconv(.c) u16 = @ptrCast(page.ptr);
+                try testing.expectEqual(initial[i + 1], run(words[1..].ptr, len, i));
+            }
+        } else try testing.expectError(error.OutOfBounds, result);
+        for (initial, 0..) |value, j| {
+            const removed = i < len and j == i + 1;
+            if (removed) {
+                try testing.expectEqual(null, cells[2 * j].value);
+                try testing.expectEqual(null, cells[2 * j + 1].value);
+            } else try testing.expectEqual(value, try mem.load(base + j * 2, 2));
+            if (tests.native) try testing.expectEqual(if (removed) @as(u16, 0xaaaa) else value, words[j]);
+        }
+    };
+}
+
+test "undefined element stores reject comptime reads and allow reinitialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "comptime { var a = [_]u32{ 10, 20, 30 }; a[1] = undefined; ";
+    const suffix = "if (a[1] != 20) unreachable; } export fn main() u8 { return 0; }";
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ suffix, "main"));
+    const image = try s.compile(prefix ++ "a[1] = 20; " ++ suffix, "main");
+    defer gpa.free(image);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\export fn main() u8 {
+        \\    const a = [_]u8{1};
+        \\    const view: []const u8 = &a;
+        \\    view[0] = undefined;
+        \\    return 0;
+        \\}
+    , "main"));
+}
+
 test "undefined memset poisons only the selected Debug bytes and leaves replay storage undefined" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -75,6 +138,34 @@ test "undefined memset through nested slices permits reinitialization but not co
         \\}
         \\export fn main() u8 { return 0; }
     , "main"));
+}
+
+test "memset through a slice field reuses the backing array after clearing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Buffer = struct {
+        \\    items: []u8,
+        \\    fn clear(self: *Buffer) void {
+        \\        @memset(self.items, undefined);
+        \\        self.items.len = 0;
+        \\    }
+        \\};
+        \\export fn main() u8 {
+        \\    var data = [_]u8{ 7, 8, 9, 10 };
+        \\    var buf = Buffer{ .items = data[1..3] };
+        \\    const alias = buf.items;
+        \\    buf.clear();
+        \\    if (buf.items.len != 0) return 1;
+        \\    buf.items.len = 2;
+        \\    @memset(buf.items, 17);
+        \\    if (alias[0] != 17 or data[2] != 17) return 2;
+        \\    data[1] = 25;
+        \\    if (buf.items[0] != 25) return 3;
+        \\    if (data[0] != 7 or data[3] != 10) return 4;
+        \\    return 0;
+        \\}
+    , "main", 0);
 }
 
 test "memset snapshots an aliased fill and updates existing views at runtime and comptime" {
