@@ -817,6 +817,43 @@ test "indirect extended float vectors preserve signed zero and the last signific
     }
 }
 
+test "nested comptime calls preserve vector arguments and their spill limbs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, comptime v: T) u8 {
+        \\    return if (v[2] == 0x1000000000000000000000000000000000000000000000000000000000000002a) 42 else 7;
+        \\}
+        \\fn pick(comptime T: type, comptime v: T) u8 {
+        \\    return comptime check(T, v);
+        \\}
+        \\export fn main() u8 {
+        \\    return pick(@Vector(3, u1025), .{ 42, 8, 0x1000000000000000000000000000000000000000000000000000000000000002a });
+        \\}
+    , "main", 42);
+}
+
+test "nested comptime indexing reads a captured bool beyond the first 128 lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix: [128][7]u8 = @splat("false, ".*);
+    try tests.checkSource(&s,
+        \\fn check(x: bool) u8 { return if (x) 42 else 7; }
+        \\fn pick(comptime T: type, comptime v: T) u8 { return comptime check(v[128]); }
+        \\export fn main() u8 { return pick(@Vector(129, bool), .{
+    ++ std.mem.asBytes(&prefix) ++ "true }); }", "main", 42);
+}
+
+test "nested comptime indexing rejects a runtime vector even with a literal caller" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn check(v: u8) u8 { return v; }
+        \\fn pick(comptime T: type, v: T) u8 { return comptime check(v[2]); }
+        \\export fn main() u8 { return pick(@Vector(16, u8), .{ 42, 8, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }); }
+    , "main"));
+}
+
 test "ordinary anytype vector lanes remain runtime arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

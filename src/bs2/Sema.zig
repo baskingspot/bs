@@ -1920,7 +1920,9 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (local == .record_fields or local == .record_attrs or local == .optional_literal_string) return local;
     if (local == .function_type or local == .function_info or local == .function_params or local == .function_attrs or local == .param_attrs or local == .reflected_type) return local;
     if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
-    if (local == .wide_int or local == .spill or local == .extended_float) return local;
+    // Vector arguments contain only immutable numbers, including spill limbs.
+    // The enclosing specialization outlives this nested evaluation.
+    if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg) return local;
     if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
     if (local == .pointer_info or local == .array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
@@ -22232,7 +22234,7 @@ fn inlineVector(s: *Sema, value: Local, ordinary: bool) !Program.Argument {
 
 fn vectorArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, ty: Program.Vector) !Program.Argument {
     const p = &s.file.program;
-    if (s.locals.get(arg)) |value| {
+    if (try s.findLocal(arg)) |value| {
         if (value != .vector_arg) return error.RuntimeArgument;
         if (!std.meta.eql(value.vector_arg.ty, ty)) return error.TypeMismatch;
         return .{ .vector_arg = value.vector_arg };
