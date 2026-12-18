@@ -23,6 +23,81 @@ test "file comptime rechecks a local receiver across empty and nonempty layouts"
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "optional namespace selection follows folded edits and demands only selected members" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn width() ?comptime_int { return ";
+    const body =
+        \\export fn start() u8 { return bits(); }
+        \\fn bits() u8 {
+        \\    const Choice = if (
+    ;
+    const arms =
+        \\) |n| struct {
+        \\        pub const size = n;
+        \\        pub const Item = @Vector(size, u8);
+        \\        var tag = [_]u8{3};
+        \\        const unused = @compileError("cold");
+        \\    } else struct {
+        \\        pub const size = @sizeOf(usize);
+        \\        pub const Item = usize;
+        \\        var tag = [_]u8{7};
+        \\    };
+        \\    const Alias = Choice;
+        \\    return Choice.size + @bitSizeOf(Alias.Item) + Alias.tag[0];
+        \\}
+    ;
+    const folded = "; }\n" ++ body ++ "width()" ++ arms;
+    try tests.checkSource(&s, prefix ++ "16" ++ folded, "start", 147);
+    try tests.checkSource(&s, prefix ++ "null" ++ folded, "start", 79);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "4" ++ folded, "start", 39);
+    try testing.expectEqual(1, s.committed.?.reused);
+
+    // A folded call invalidates its unit. A literal lets replay rebind
+    // the fallback's static storage after its ZIR indices move.
+    const literal = body ++ "@as(?comptime_int, null)" ++ arms;
+    try tests.checkSource(&s, literal, "start", 79);
+    try tests.checkSource(&s, "const pad = 42;" ++ literal, "start", 79);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "local namespace sizes use their own captures and follow edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const width = ";
+    const body =
+        \\; const A = struct { pub const size = width; };
+        \\const B = struct { pub const size = @sizeOf(usize); };
+        \\const Alias = A;
+        \\return Alias.size * 2 + B.size;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "16" ++ body, "start", 40);
+    try tests.checkSource(&s, prefix ++ "4" ++ body, "start", 16);
+}
+
+test "local type aliases follow sibling edits and reuse unchanged callers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 { return bits(); }
+        \\fn bits() u8 {
+        \\    const A = struct { pub const Chunk = @Vector(size, u8); const size =
+    ;
+    const suffix =
+        \\; };
+        \\    const B = struct { pub const Chunk = Word; const Word = u16; };
+        \\    return @bitSizeOf(A.Chunk) + @bitSizeOf(B.Chunk);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "16" ++ suffix, "start", 144);
+    try tests.checkSource(&s, prefix ++ "8" ++ suffix, "start", 80);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "8" ++ suffix, "start", 80);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "local static borrows share writes only within their namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

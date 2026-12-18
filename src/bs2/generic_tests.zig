@@ -8,6 +8,76 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline ranges fill independent generic array results in a runtime loop" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\inline fn flip(comptime N: usize, comptime T: type, xs: []T) [N]T {
+        \\    var out: [N]T = undefined;
+        \\    inline for (1..N + 1) |i| {
+        \\        out[i - 1] = xs[N - i];
+        \\    }
+        \\    return out;
+        \\}
+        \\fn pairs(comptime T: type, xs: []T) void {
+        \\    var i: usize = 0;
+        \\    while (i + 3 <= xs.len) : (i += 3) {
+        \\        const chunk = xs[i .. i + 3];
+        \\        const result: [3]T = flip(3, T, chunk);
+        \\        @memcpy(chunk, &result);
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var xs = [_]u16{ 1, 4, 2, 7, 8, 5, 9 };
+        \\    pairs(u16, &xs);
+        \\    var digits: usize = 0;
+        \\    for (xs) |x| digits = digits * 10 + x;
+        \\    return digits;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 2415879);
+}
+
+test "array length specializes dependent returns while the alphabet stays runtime" {
+    const helper =
+        \\fn encode(xs: anytype, upper: bool) [xs.len * 2]u8 {
+        \\    if (xs.len == 0) return [_]u8{};
+        \\    comptime check(@TypeOf(xs[0]) == u8);
+        \\    const table = "0123456789" ++ if (upper) "ABCDEF" else "abcdef";
+        \\    var buf: [xs.len * 2]u8 = undefined;
+        \\    for (xs, 0..) |x, i| {
+        \\        buf[i * 2] = table[x >> 4];
+        \\        buf[i * 2 + 1] = table[x & 15];
+        \\    }
+        \\    return buf;
+        \\}
+        \\export fn start() u8 {
+        \\    const xs = [_]u8{ 0xab, 0, 0xf1 };
+        \\    const lo = encode(xs, false);
+        \\    const hi = encode(xs, true);
+        \\    if (lo.len != 6 or lo[0] != 'a' or lo[2] != '0' or lo[4] != 'f') return 1;
+        \\    if (hi[1] != 'B' or hi[3] != '0' or hi[4] != 'F') return 2;
+        \\
+    ;
+    const one = helper ++ "const tail = encode([_]u8{0xcd}, true); return tail[1]; }";
+    const two = helper ++ "const tail = encode([_]u8{0xcd, 0xe9}, false); return tail[2]; }";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const check = "fn check(ok: bool) void { if (!ok) unreachable; }\n";
+    try tests.checkSource(&s, check ++ helper ++ "const tail = encode([_]u8{}, true); return tail.len; }", "start", 0);
+    try tests.checkSource(&s, check ++ one, "start", 'D');
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try tests.checkSource(&s, check ++ two, "start", 'e');
+    // Replay the caller, but re-evaluate both specializations' comptime checks.
+    try testing.expectError(error.ReachedUnreachable, s.begin("fn check(ok: bool) void { if (ok) unreachable; }\n" ++ two, "start"));
+    try tests.checkSource(&s, "const moved = 1;\n" ++ check ++ two, "start", 'e');
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "discarded undefined scalars preserve stack arguments at the source parameter limit" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -92,11 +162,13 @@ test "free constructor preserves the returned factory's captures across method c
         \\    if (it.take() != null) return 4;
         \\    if (it.peek() != null) return 7;
         \\    if (first.value != a[0]) return 8;
+        \\    it = lib.reset(u8, "wxyz", 1);
+        \\    if (it.first()[0] != 'w') return 9;
         \\    return b[0] - a[0];
         \\}
     ;
     const lib =
-        \\const Kind = enum { many, one };
+        \\const Kind = enum { many, one, other };
         \\pub fn make(comptime T: type, bytes: []const T, step: T) Cursor(T, .one) {
         \\    return .{ .bytes = bytes, .pos = 0, .step = step };
         \\}
@@ -104,17 +176,18 @@ test "free constructor preserves the returned factory's captures across method c
         \\    return struct {
         \\        bytes: []const T,
         \\        pos: ?usize,
-        \\        step: switch (kind) { .many => []const T, .one => T },
+        \\        step: switch (kind) { .many => []const T, .one, .other => T },
         \\        const Self = @This();
-        \\        const Item = struct { value: switch (kind) { .many => []const T, .one => T } };
+        \\        const Item = struct { value: switch (kind) { .many => []const T, .one, .other => T } };
         \\        pub fn peek(self: *Self) ?Item {
         \\            const pos = self.pos orelse return null;
         \\            return .{ .value = self.bytes[pos] };
         \\        }
+        \\        pub fn first(self: *Self) []const T { return self.take().?; }
         \\        pub fn take(self: *Self) ?[]const T {
         \\            const pos = self.pos orelse return null;
         \\            const end = if (pos == 0) blk: {
-        \\                self.pos = pos + switch (kind) { .many => self.step.len, .one => 2 };
+        \\                self.pos = pos + switch (kind) { .many => self.step.len, .one, .other => 2 };
         \\                break :blk self.step;
         \\            } else blk: {
         \\                self.pos = null;
@@ -129,7 +202,14 @@ test "free constructor preserves the returned factory's captures across method c
     defer assert(heap.deinit() == 0);
     var s = Session.init(heap.allocator());
     defer s.deinit();
-    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 6);
+    const reset = lib ++ "\npub fn reset(comptime T: type, bytes: []const T, step: T) Cursor(T, .";
+    const tail = ") { return .{ .bytes = bytes, .pos = 0, .step = step }; }";
+    var files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = reset ++ "one" ++ tail } };
+    try tests.checkFiles(&s, &files, "start", 6);
+    files[1].bytes = reset ++ "other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = "const extra = 1;\n" ++ reset ++ "one" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 6);
 }
 
 test "dependent parameters preserve signedness and logical width across replay" {
@@ -1923,6 +2003,20 @@ test "checked subslices feed inline integer loads and imported enum literals" {
     try tests.checkFiles(&session, &.{ short, helper, order }, "start", error.OutOfBounds);
     const odd: Session.Source = .{ .path = "root.zig", .bytes = "export fn start() u7 { return @import(\"load.zig\").load(u7, \"\", .keep); }" };
     try testing.expectError(error.UnsupportedSignature, session.compileFiles(&.{ odd, helper, order }, "start"));
+    const wide: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const load = @import("load.zig").load;
+        \\fn read(bytes: []const u8) u128 {
+        \\    return load(u128, bytes[1..17], .swap);
+        \\}
+        \\export fn start() u64 {
+        \\    const x = read("_\x80\x01\x02\x03\x04\x05\x06\x07\x89\x0a\x0b\x0c\x0d\x0e\x0f\x10");
+        \\    if (@as(u64, @truncate(x >> 64)) != 0x8001020304050607) return 1;
+        \\    if (@as(u8, @truncate((x >> 60) & 0x3f)) != 0x38) return 2;
+        \\    if (@as(u8, @truncate(x >> 127)) != 1) return 3;
+        \\    return @truncate(x);
+        \\}
+    };
+    try tests.checkFiles(&session, &.{ wide, helper, order }, "start", 0x890a0b0c0d0e0f10);
 }
 
 test "generic slices share an instance per element type across edits" {

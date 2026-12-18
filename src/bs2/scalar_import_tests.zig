@@ -6,6 +6,75 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible file record keeps a guarded field and validates each captured slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const V = @import("v.zig");
+        \\fn read(input: []const u8) usize {
+        \\    const v = V.parse(input) catch return 7;
+        \\    const rest = v.rest orelse return 9;
+        \\    return v.n + rest.len;
+        \\}
+        \\export fn start() usize { return read("abc") + read("a!c") * 10 + read("") * 100; }
+    ;
+    const lib =
+        \\const Self = @This();
+        \\n: usize, rest: ?[]const u8 = null,
+        \\fn nonempty(x: []const u8) ?[]const u8 { if (x.len == 0) return null; return x; }
+        \\fn size(x: []const u8) usize { return x.len; }
+        \\pub fn parse(x: []const u8) !Self {
+        \\    var v = Self{ .n = size(nonempty(x) orelse return error.Empty) };
+        \\    v.rest = x[1..];
+        \\    while (v.rest) |text| {
+        \\        const ok = for (text) |c| { if (c == '!') break false; } else true;
+        \\        if (!ok) return error.Invalid;
+        \\        v.rest = null;
+        \\    }
+        \\    v.rest = x[1..];
+        \\    return v;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "v.zig", .bytes = lib } }, "start", 775);
+}
+
+test "file records bind methods to the defining file and replay layout edits" {
+    const version =
+        \\const Self = @This();
+        \\pub fn init(n: u8) Self { return .{ .major = n, .minor = 2 }; }
+    ;
+    const method = "fn number(self: Self) usize { return self.major * 10 + self.minor; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const V = @import("lib.zig").Version;
+        \\export fn start() usize {
+        \\    const v: V = V.init(4);
+        \\    return v.number();
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Version = @import(\"version.zig\");" },
+        .{ .path = "version.zig", .bytes = undefined },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "major: u8, minor: usize,", "major: usize, minor: u8,", "major: usize, minor: u8, const unrelated = 9;" }, .{ 0, 0, 3 }) |fields, reused| {
+        files[2].bytes = fields ++ "\n" ++ version ++ "\npub " ++ method;
+        try tests.checkFiles(&s, &files, "start", 42);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+    files[2].bytes = "major: usize, minor: u8,\n" ++ version ++ "\n" ++ method;
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+    files[2].bytes = "major: usize, minor: u8,\n" ++ version ++ "\npub " ++ method;
+    files[0].bytes =
+        \\const V = @import("lib.zig").Version;
+        \\export fn start() usize {
+        \\    const v = V{ .major = 6, .minor = 7 };
+        \\    return v.number();
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 67);
+}
+
 test "private integer results follow imported aliases through redirects and failed coercions" {
     inline for (.{ "", "?" }, .{ "", ".?" }) |wrapper, unwrap| {
         var s = Session.init(testing.allocator);

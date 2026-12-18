@@ -1,6 +1,6 @@
-//! One declaration's explicit comptime calls share an analysis budget. Each
-//! invocation owns a temporary graph and virtual memory. Scalar results,
-//! ordered namespace visits and queried declarations escape into the caller.
+//! One declaration's comptime calls share an analysis budget. Each invocation
+//! owns a temporary graph and virtual memory. Only values, ordered namespace
+//! visits and queried declarations escape into the caller.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -56,7 +56,29 @@ pub fn raiseQuota(ctx: *Comptime, requested: u32) void {
     ctx.quota = requested;
 }
 
-pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index) anyerror!Value {
+pub const RecordOutput = struct {
+    ty: *const Program.Record,
+    words: std.ArrayList(struct { offset: u32, width: ir.Width, bits: u64 }),
+
+    // Extract initialized words only, never padding or virtual addresses.
+    fn read(out: *RecordOutput, arena: Allocator, mem: *const memory.Memory, address: u64) !void {
+        for (out.ty.fields) |field| {
+            if (field.ty == .void_value) continue;
+            const width = if (field.ty == .array) field.ty.array.elem.storage() else try field.ty.storage();
+            const count = if (field.ty == .array) field.ty.array.len else 1;
+            if (count > max_values / 2 -| out.words.items.len) return error.NoSpaceLeft;
+            const size = @backingInt(width) / 8;
+            for (0..count) |j| {
+                const offset = field.offset + @as(u32, @intCast(j)) * size;
+                try out.words.append(arena, .{ .offset = offset, .width = width, .bits = try mem.load(address + offset, size) });
+            }
+            if (field.ty == .optional and field.ty.optional.bits() == 64)
+                try out.words.append(arena, .{ .offset = field.offset + 8, .width = .byte, .bits = try mem.load(address + field.offset + 8, 1) });
+        }
+    }
+};
+
+pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, output: ?*RecordOutput) anyerror!Value {
     // Nested explicit expressions recurse through Sema. Ordinary recursion
     // uses the interpreter's bounded frame stack instead of the host stack.
     if (ctx.depth == 8) return error.DepthExceeded;
@@ -67,7 +89,10 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     const a = arena.allocator();
     var graph: Graph = .{ .arena = a };
     var ty: Result = undefined;
-    const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .ty = &ty } });
+    const wrapper = if (output) |out|
+        try graph.lower(parent, owner, .{ .record = .{ .root = root, .ty = out.ty } })
+    else
+        try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .ty = &ty } });
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);
@@ -104,6 +129,10 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     };
     // Even an empty evaluation prevents replay without re-evaluating it.
     try parent.visit(try parent.arena.dupe(Files.Namespace, graph.reached.items));
+    if (output) |out| {
+        try out.read(parent.arena, &graph.mem, bits);
+        return .{ .result = .{ .word = .plain_void }, .bits = 0 };
+    }
     return .{ .result = ty, .bits = bits };
 }
 
@@ -113,6 +142,7 @@ const Graph = struct {
     const Key = struct { target: ir.Ref, words: [ir.max_arguments]u64 };
     const Input = union(enum) {
         wrapper: struct { root: Inst.Index, ty: *Result },
+        record: struct { root: Inst.Index, ty: *const Program.Record },
         arguments: []const u64,
     };
 
@@ -133,6 +163,7 @@ const Graph = struct {
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         const body = (switch (request) {
             .wrapper => |w| sema.wrapComptime(parent, w.root, w.ty),
+            .record => |r| sema.wrapRecord(r.root, r.ty),
             .arguments => |words| sema.analyze(words),
         }) catch |err| {
             // Locations and diagnostic names borrow the revision's source.

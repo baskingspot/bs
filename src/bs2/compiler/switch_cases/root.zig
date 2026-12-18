@@ -30,6 +30,7 @@ pub const Arm = struct {
     body: []const Inst.Index,
     result: Inst.Ref,
     index: Zir.UnwrappedSwitchBlock.Case.Index,
+    forwarded_error: ?[]const u8 = null,
 };
 
 pub const Selection = struct {
@@ -204,9 +205,17 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     for (cases) |*case| {
         const c = it.next().?;
         const info = c.prong_info;
-        if (info.capture != .none and !(mode == .literal_expression and info.capture == .by_val)) return error.UnsupportedExpression;
+        const capture = mode == .returns and tag == .switch_block_err_union and info.capture == .by_val;
+        if (info.capture != .none and !capture and !(mode == .literal_expression and info.capture == .by_val)) return error.UnsupportedExpression;
         if (info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
-        const arm = try reader.arm(reader.take(info.body_len), c.index);
+        var arm = try reader.arm(reader.take(info.body_len), c.index);
+        if (capture) {
+            if (c.item_infos.len != 1 or arm.result != (block.payload_capture_placeholder.unwrap() orelse i).toRef()) return error.UnsupportedExpression;
+            arm.forwarded_error = switch (c.item_infos[0].unwrap()) {
+                .error_value => |name| zir.nullTerminatedString(name),
+                else => return error.UnsupportedExpression,
+            };
+        }
         const items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
@@ -306,6 +315,7 @@ const Reader = struct {
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
             if (end.tag == .@"break" and try r.result(body, .@"break") == .void_value)
                 return .{ .body = body, .result = .void_value, .index = index };
+            if (end.tag == .ret_err_value) break :blk body[body.len - 1].toRef();
             if (end.tag != .ret_node) return error.UnsupportedBody;
             break :blk end.data.un_node.operand;
         } else try reader.result(body, .@"break");
@@ -313,7 +323,7 @@ const Reader = struct {
         // Sema follows the result ref. Never let it skip an independent
         // statement, a nested block or a store through a result pointer.
         for (body[0 .. body.len - 1], 1..) |i, next| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
-            .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (r.mode != .returns) return error.UnsupportedExpression,
+            .save_err_ret_index, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (r.mode != .returns) return error.UnsupportedExpression,
             .call => {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;

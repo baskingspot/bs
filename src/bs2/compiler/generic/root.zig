@@ -26,7 +26,8 @@ pub const Type = union(enum) {
 };
 
 pub const Array = struct {
-    mode: enum { value, read_only, writable },
+    pub const Mode = enum { value, read_only, writable };
+    mode: Mode,
     params: []const Inst.Index,
     len: Inst.Ref,
     elem: Inst.Ref,
@@ -214,7 +215,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             break :result .{ .type_call = try directCall(zir, body[0..3], try operand(zir, func, body[3]), params) };
         break :result try typeBody(zir, func, body, params);
     };
-    if (result == .pointer or result == .array) return error.UnsupportedSignature;
+    if (result == .pointer or (result == .array and result.array.mode != .value)) return error.UnsupportedSignature;
     return .{
         .params = buf[0..params.len],
         .result = result,
@@ -296,7 +297,7 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
     const array = zir.instructions.get(@backingInt(body[index]));
     if (array.tag != .array_type) return null;
     for (body[0..index]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
-        .int, .int_type, .type_info, .ref, .field_ptr, .field_ptr_load, .div_exact, .size_of, .bit_size_of => {},
+        .int, .int_type, .type_info, .ref, .field_ptr, .field_ptr_load, .div_exact, .add, .mul, .size_of, .bit_size_of => {},
         else => return error.UnsupportedSignature,
     };
     const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;

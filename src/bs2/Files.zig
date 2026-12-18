@@ -201,6 +201,10 @@ pub const Decl = struct {
                 .integer => |int| try name.writer.print("vi{d}:{d}", .{ @backingInt(int), v.bits }),
             },
             .inferred => |ty| try writeScalar(&name.writer, ty),
+            .inferred_array => |array| {
+                try name.writer.print("A{d}:", .{array.len});
+                try writeScalar(&name.writer, array.elem);
+            },
             .inferred_record => |record| {
                 const prefix = record.local().?.local_prefix.?;
                 try name.writer.print("R{d}:{s}", .{ prefix.len, prefix });
@@ -254,6 +258,7 @@ const Function = struct {
     file: *const File,
     index: usize,
     member: ?struct { owner: Inst.Index, index: Inst.Index, factory: ?Program.Factory },
+    receiver: ?struct { literal: Inst.Index, path: []const []const u8 } = null,
 };
 
 /// One step in evaluation order. Names borrow the current file's ZIR.
@@ -289,7 +294,7 @@ pub fn platformComparison(files: *const Files, p: *const Program, i: Inst.Index,
 // In a function body, record the declarations used to fold a target query.
 pub const alias_limit = 64;
 
-fn unalias(p: *const Program, operand: Inst.Ref, aliases: ?*std.ArrayList(usize)) !Inst.Ref {
+pub fn unalias(p: *const Program, operand: Inst.Ref, aliases: ?*std.ArrayList(usize)) !Inst.Ref {
     var ref = operand;
     for (0..alias_limit) |_| {
         const i = ref.toIndex() orelse return ref;
@@ -425,6 +430,17 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
             if (decl.kind != .@"const" or decl.type_body != null) return error.ExpectedNamespace;
             const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
             const ref = try p.result(body);
+            if (kind == .call and rest < fields.len and decl.linkage == .normal) {
+                if (ref.toIndex()) |i| if (p.tag(i) == .struct_init) {
+                    _ = try p.scalarResult(body, ref);
+                    return .{
+                        .file = file,
+                        .index = index,
+                        .member = null,
+                        .receiver = .{ .literal = i, .path = try scratch.dupe([]const u8, fields[rest..]) },
+                    };
+                };
+            }
             if (kind == .alias) {
                 // Only follow plain aliases. A final name alone cannot prove
                 // that discarding the initializer preserves its effects.

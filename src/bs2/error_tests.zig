@@ -517,6 +517,88 @@ test "nested try reads a slice length into a wide result only on success" {
     , "main", 20);
 }
 
+test "a returned catch switch remaps one error and forwards another by name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) error{Large, Bad}!u8 {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return error.Large;
+        \\    return n;
+        \\}
+        \\fn parse(n: u8) error{Invalid, Large}!u8 {
+        \\    return read(n) catch |err| switch (err) {
+        \\        error.Bad => return error.Invalid,
+        \\        error.Large => |e| return e,
+        \\    };
+        \\}
+        \\fn probe(n: u8) u8 {
+        \\    const x = parse(n) catch |e| switch (e) {
+        \\        error.Large => return 2,
+        \\        error.Invalid => return 1,
+        \\    };
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return probe(0) * 100 + probe(1) * 10 + probe(5); }
+    , "start", 125);
+}
+
+test "fallible records borrow caller bytes across try, forwarding and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const parser =
+        \\const Version = struct { major: usize, rest: []const u8 };
+        \\fn parse(text: []const u8) !Version {
+        \\    if (text.len < 2) return error.Short;
+        \\    return .{ .major = text[0], .rest = text[1..] };
+        \\}
+        \\fn decode(text: []const u8) E!Version { return try parse(text); }
+        \\
+    ;
+    const edited =
+        \\const Version = struct { rest: []const u8, major: u16 };
+        \\fn parse(text: []const u8) !Version {
+        \\    if (text.len < 2) return error.Short;
+        \\    return .{ .major = 19, .rest = text[1..] };
+        \\}
+        \\fn decode(text: []const u8) E!Version { const parsed = try parse(text); return parsed; }
+        \\
+    ;
+    const body =
+        \\fn forward(text: []const u8) error{Short}!Version { return decode(text); }
+        \\fn probe(text: []u8) usize {
+        \\    const v = forward(text) catch return 11;
+        \\    text[1] = 37;
+        \\    return v.major + v.rest[0] + v.rest.len;
+        \\}
+        \\export fn main() usize {
+        \\    var a = [_]u8{ 5, 7, 9 };
+        \\    return probe(&a) + probe(a[2..]);
+        \\}
+    ;
+    const narrow = "const E = error{Short};\n";
+    try tests.checkSource(&s, narrow ++ parser ++ body, "main", 55);
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{Short, Other};\n" ++ parser ++ body, "main"));
+    try testing.expectEqualStrings("'error.Other' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, narrow ++ parser ++ body, "main", 55);
+    try testing.expectEqual(5, s.committed.?.reused);
+    try tests.checkSource(&s, narrow ++ edited ++ body, "main", 69);
+}
+
+test "fallible record forwarding preserves nominal identity and local borrows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const R = struct { buf: []const u8 };
+        \\fn wrap(bytes: []const u8) !R { return .{ .buf = bytes }; }
+        \\export fn main() u8 { const r = bad() catch return 0; return r.buf[0]; }
+    ;
+    const local = prefix ++ "fn bad() !R { var a = [_]u8{1}; a[0] = 3; ";
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return wrap(&a); }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const r = try wrap(&a); return r; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const S = struct { buf: []const u8 }; fn bad() !S { return wrap(\"abc\"); }", "main"));
+}
+
 test "fallible slice calls evaluate once and keep the caller's mutable borrow" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -924,15 +1006,48 @@ test "known guards retain loop calls before the labeled exit and skip later call
     , "start", 42);
 }
 
+test "runtime labeled break joins the exchange count and skips loop writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn flip(xs: []u8, skip: bool) usize {
+        \\    var i: usize = 0;
+        \\    done: {
+        \\        if (skip) break :done;
+        \\        while (i < xs.len / 2) : (i += 1) {
+        \\            const right = xs.len - i - 1;
+        \\            const saved = xs[i];
+        \\            @memcpy(xs[i .. i + 1], xs[right .. right + 1]);
+        \\            xs[right] = saved;
+        \\        }
+        \\    }
+        \\    return i;
+        \\}
+        \\export fn start() usize {
+        \\    var a = [_]u8{ 1, 2, 1, 3, 4 };
+        \\    const n = flip(a[0..4], false);
+        \\    const m = flip(a[1..],
+    ;
+    const tail =
+        \\);
+        \\    var digits = n * 10 + m;
+        \\    for (a) |x| digits = digits * 10 + x;
+        \\    return digits;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "true" ++ tail, "start", 20_31214);
+    try tests.checkSource(&s, source ++ "false" ++ tail, "start", 22_34121);
+    try tests.checkSource(&s,
+        \\fn guard(x: bool) u8 { done: { if (x) break :done; } return 1; }
+        \\export fn start() u8 { return guard(true); }
+    , "start", 1);
+}
+
 test "statement blocks reject unsupported effects" {
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.UnsupportedBody, s.compile("export fn start() u8 { { defer unreachable; } return 1; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.compile("export fn start() u8 { done: { break :done; } return 1; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(
-        \\fn guard(x: bool) u8 { done: { if (x) break :done; } return 1; }
-        \\export fn start() u8 { return guard(true); }
-    , "start"));
 }
 
 test "nested try propagates the first error and reuses callers after a body edit" {

@@ -9,6 +9,86 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional record slices snapshot both words across writes and layout edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const fields = "pre: ?[]const u8 = null, build: ?[]const u8 = null,";
+    const main =
+        \\fn parse(input: []const u8) Version {
+        \\    var v = Version{};
+        \\    if (v.pre != null) return v;
+        \\    v.pre = input[1..];
+        \\    v.build = input[input.len..];
+        \\    return v;
+        \\}
+        \\export fn start() usize {
+        \\    var v = parse("-rc");
+        \\    const copy = v;
+        \\    v.pre = null;
+        \\    if (v.pre != null) return 1;
+        \\    const empty = copy.build orelse return 2;
+        \\    const pre = copy.pre orelse return 3;
+        \\    return pre[0] + pre.len + empty.len;
+        \\}
+    ;
+    try tests.checkSource(&s, "const Version = struct {" ++ fields ++ "};" ++ main, "start", 116);
+    try tests.checkSource(&s, "const Version = struct { major: usize = 1," ++ fields ++ "};" ++ main, "start", 116);
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
+test "empty array addresses stay present in returned optional fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main =
+        \\fn empty() View { return .{ .path = &.{} }; }
+        \\export fn start() usize {
+        \\    const v = empty();
+        \\    const path = v.path orelse return 9;
+        \\    return path.len;
+        \\}
+    ;
+    try tests.checkSource(&s, "const View = struct { path: ?[]const u8 };" ++ main, "start", 0);
+    try testing.expectError(error.TypeMismatch, s.begin("const View = struct { path: []const u8 };" ++ main, "start"));
+}
+
+test "optional slice fields retain local borrows through setters and copies" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const View = struct {
+        \\    path: ?[]u8 = null,
+        \\    fn set(v: *@This(), x: []u8) void { v.path = x[1..]; }
+        \\};
+        \\fn get(v: View) ?[]u8 { return v.path; }
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 5, 8, 9 };
+        \\    var v = View{};
+        \\    v.set(&buf);
+        \\    var copy = v;
+        \\    v.path = null;
+        \\    const saved = View{ .path = copy.path };
+        \\    copy.path = null;
+        \\    const path = get(saved) orelse return 7;
+        \\    path[0] = 42;
+        \\    return buf[1];
+        \\}
+    , "start", 42);
+    inline for (.{ "v.set(&buf);", "v.path = &buf;", "if (buf[0] != 0) { v.path = &buf; buf[0] = 2; }" }) |write| {
+        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+            \\fn leak() ?[]u8 {
+            \\    var buf = [_]u8{ 5, 8, 9 };
+            \\    var v = View{};
+        ++ write ++
+            \\    const copy = v;
+            \\    return get(copy);
+            \\}
+            \\export fn start() u8 { return leak().?[0]; }
+        , "start"));
+    }
+}
+
 test "optional nested records keep both slices and discard only the payload" {
     var s = Session.init(gpa);
     defer s.deinit();

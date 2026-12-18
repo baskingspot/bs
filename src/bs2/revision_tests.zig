@@ -72,6 +72,33 @@ test "lazy replay stops at the changed importer and keeps only eager exports" {
     }
 }
 
+test "record defaults follow enum and null aliases through failed edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\const E = enum(u8) { a = 4, b };
+        \\const F = enum(u8) { a = 8, b };
+        \\const pick = selected;
+        \\const R = struct { tag: Alias = pick, n: ?u8 = initial };
+        \\export fn start() u8 {
+        \\    const r = R{};
+        \\    return @backingInt(r.tag) + (r.n orelse 10);
+        \\}
+    ;
+    const first = "const Alias = E; const initial = null;";
+    const second = "const Alias = F; const initial = 0;";
+    const typed = "const selected: E = .b;" ++ body;
+    const qualified = "const selected = Alias.b;" ++ body;
+    try tests.checkSource(&s, first ++ typed, "start", 15);
+    try testing.expectError(error.TypeMismatch, s.compile(second ++ typed, "start"));
+    try tests.checkSource(&s, first ++ typed, "start", 15);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, first ++ qualified, "start", 15);
+    try tests.checkSource(&s, second ++ qualified, "start", 9);
+}
+
 test "a missing re-export rolls back the namespace gate and its reader together" {
     const root =
         \\const lib = @import("std");

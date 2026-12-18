@@ -24,6 +24,7 @@ pub const Loop = struct {
     index_start: ?Inst.Ref,
     continue_block: Inst.Index,
     ends_break: bool,
+    fallback: ?Inst.Ref,
     body: []const Inst.Index,
     /// Excludes the terminal break or continue checked by decode.
     statements: []const Node,
@@ -33,7 +34,7 @@ pub const Loop = struct {
 /// borrow the frontend data and, for short bodies, the caller's buffer.
 pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) error{UnsupportedBody}!Loop {
     const syntax = tree.fullFor(stmt) orelse return error.UnsupportedBody;
-    if (tree.language != .zig_0_17 or syntax.label_token != null or syntax.ast.else_expr != .none) return error.UnsupportedBody;
+    if (tree.language != .zig_0_17 or syntax.label_token != null) return error.UnsupportedBody;
     const inputs = syntax.ast.inputs;
     const range = tree.nodeTag(inputs[0]) == .for_range;
     const unroll = syntax.inline_token != null;
@@ -69,10 +70,16 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     if (indexed and (refs[2 * sources] != .none or refs[2 * sources + 1] != .none)) return error.UnsupportedBody;
 
     const branch = zir.extraData(Inst.CondBr, z.data(check[1]).pl_node.payload_index);
-    if (branch.data.condition != check[0].toRef() or branch.data.else_body_len != 1) return error.UnsupportedBody;
+    if (branch.data.condition != check[0].toRef() or branch.data.else_body_len == 0) return error.UnsupportedBody;
     const yes = zir.bodySlice(branch.end, branch.data.then_body_len);
-    const no = zir.bodySlice(branch.end + yes.len, 1);
-    if (yes.len == 0 or !z.voidBreak(no[0], loop) or !z.voidBreak(yes[yes.len - 1], steps[1])) return error.UnsupportedBody;
+    const no = zir.bodySlice(branch.end + yes.len, branch.data.else_body_len);
+    const exit = no[no.len - 1];
+    if (yes.len == 0 or !z.voidBreak(yes[yes.len - 1], steps[1])) return error.UnsupportedBody;
+    const fallback = syntax.ast.else_expr != .none;
+    if (fallback) {
+        if (unroll or z.tag(exit) != .@"break" or zir.extraData(Inst.Break, z.data(exit).@"break".payload_index).data.block_inst != loop) return error.UnsupportedBody;
+        for (no[0 .. no.len - 1]) |inst| if (z.tag(inst) != .dbg_stmt and z.tag(inst) != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
+    } else if (no.len != 1 or !z.voidBreak(exit, loop)) return error.UnsupportedBody;
     // Comptime scopes have neither a trace restore nor debug bindings.
     const restore = yes.len >= 2 and z.tag(yes[yes.len - 2]) == .restore_err_ret_index_unconditional;
     const discarded = std.mem.eql(u8, tree.tokenSlice(syntax.payload_token), "_");
@@ -125,6 +132,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         .index_start = index_start,
         .continue_block = steps[1],
         .ends_break = ends_break,
+        .fallback = if (fallback) z.data(exit).@"break".operand else null,
         .body = body,
         .statements = statements[0 .. statements.len - @intFromBool(terminal)],
     };
@@ -166,6 +174,11 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         const tag = z.tag(inst);
         switch (tag) {
             .call, .field_call, .builtin_call => if (!callStatement(zir, inst)) continue,
+            .memset, .memcpy, .memmove => {
+                if (scope != .runtime_body or n == statements.len or z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body) != statements[n]) return error.UnsupportedBody;
+                n += 1;
+                continue;
+            },
             .store_node, .store_to_inferred_ptr, .dbg_var_val, .ensure_result_used, .ensure_result_non_error => {},
             .dbg_var_ptr => return error.UnsupportedBody,
             else => continue,
@@ -182,11 +195,20 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             pos += 2;
         } else if (tag == .store_node and scope != .step and tree.nodeTag(stmt) == .simple_var_decl) {
             const local = tree.simpleVarDecl(stmt);
+            if (scope == .runtime_body and tree.fullFor(local.ast.init_node.unwrap() orelse return error.UnsupportedBody) != null) {
+                if (counter or !isCounter(zir, z.bin(inst))) return error.UnsupportedBody;
+                counter = true;
+                continue;
+            }
             if (tree.tokenTag(local.ast.mut_token) != .keyword_var) return error.UnsupportedBody;
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
             const expected: Inst.Tag = if (local.comptime_token == null) .alloc_mut else .alloc_comptime_mut;
             pos += 1;
             if (z.tag(ptr) != expected or pos == body.len or z.tag(body[pos]) != .dbg_var_ptr or z.data(body[pos]).str_op.operand != ptr.toRef()) return error.UnsupportedBody;
+        } else if (tag == .dbg_var_val and counter) {
+            const inner = z.data(inst).str_op.operand.toIndex() orelse return error.UnsupportedBody;
+            if (tree.nodeTag(stmt) != .simple_var_decl or z.tag(inner) != .loop or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != tree.simpleVarDecl(stmt).ast.init_node.unwrap()) return error.UnsupportedBody;
+            counter = false;
         } else if (tag == .store_node and scope == .runtime_body and tree.fullFor(stmt) != null) {
             // AstGen initializes the private index before evaluating the inputs.
             if (counter or !isCounter(zir, z.bin(inst))) return error.UnsupportedBody;
@@ -194,7 +216,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             continue;
         } else if (tag == .ensure_result_used and scope == .runtime_body and (counter or tree.fullWhile(stmt) != null)) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-            const token = if (counter) tree.fullFor(stmt).?.inline_token else tree.fullWhile(stmt).?.inline_token;
+            const token = if (counter) (tree.fullFor(stmt) orelse return error.UnsupportedBody).inline_token else tree.fullWhile(stmt).?.inline_token;
             const expected: Inst.Tag = if (token == null) .loop else .block_inline;
             if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
             counter = false;
@@ -242,6 +264,7 @@ pub fn simpleIf(tree: Ast, node: Node, loop_body: bool) bool {
     return switch (tree.nodeTag(action)) {
         .@"return", .unreachable_literal => true,
         .@"break", .@"continue" => loop_body and loopControl(tree, action),
+        .assign => !std.mem.eql(u8, tree.tokenSlice(tree.firstToken(action)), "_"),
         else => assignment(tree, action),
     };
 }

@@ -9,13 +9,85 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a nested constant receiver writes through a borrowed slice across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn main() u8 {
+        \\    var buf = [_]u8{ 3, 7, 1 };
+        \\    const out = lib.bundle.item.write(&buf);
+        \\    buf[1] += 3;
+        \\    return out[0];
+        \\}
+    };
+    const prefix =
+        \\const Item = struct {
+        \\    n: u8,
+        \\    pub fn write(self: *const Item, dst: []u8) []const u8 {
+        \\        dst[1] = self.n;
+        \\        return dst[1..2];
+        \\    }
+        \\};
+        \\const Bundle = struct { other: u8, item: Item };
+        \\pub const bundle = Bundle{ .item =
+    ;
+    inline for (.{ ".{ .n = 39 }", "Item{ .n = 14 }", "Item{ .n = 14 }" }, .{ 42, 17, 17 }) |item, expected| {
+        const lib: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ item ++ ", .other = 21 };" };
+        try helpers.checkFiles(&s, &.{ root, lib }, "main", expected);
+    }
+}
+
+test "a constant receiver executes its constructor in the declaring file on every edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn main() u8 {
+        \\    const first = lib.bundle.item.read();
+        \\    if (first != lib.bundle.item.read()) return 0;
+        \\    return first;
+        \\}
+    };
+    const prefix =
+        \\const Item = struct {
+        \\    a: [4]u8, b: ?u8,
+        \\    fn init(a: [4]u8, b: ?u8) Item {
+        \\        if (!@inComptime()) unreachable;
+        \\        // The initializer fits the branch quota once, not twice.
+        \\        var n: usize = 0;
+        \\        while (n < 550) : (n += 1) {}
+        \\        return Item{ .a = a, .b = b };
+        \\    }
+        \\    pub fn read(self: *const Item) u8 { return self.a[2] + self.b.?; }
+        \\};
+        \\const Bundle = struct { item: Item };
+        \\const table = @import("table.zig");
+        \\pub const bundle = Bundle{ .item =
+    ;
+    // Only read survives the edit. An identical revision reuses main too.
+    const call = "Item.init(table.digits, '=')";
+    inline for (.{
+        .{ call, "8341", 113, 0 },
+        .{ call, "8391", 118, 1 },
+        .{ call, "8391", 118, 2 },
+        .{ ".{ .a = table.digits, .b = '!' }", "8391", 90, 1 },
+    }) |edit| {
+        const item, const digits, const expected, const reused = edit;
+        const lib: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ item ++ " };" };
+        const table: Session.Source = .{ .path = "table.zig", .bytes = "pub const digits = \"" ++ digits ++ "\".*;" };
+        try helpers.checkFiles(&s, &.{ root, lib, table }, "main", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
 test "unsupported types follow the imported signature and body across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
     const call = "export fn main() u8 { return lib.run(1, 2); }";
     for ([_]struct { path: []const u8, source: [:0]const u8, line: u32, column: u32, ty: []const u8 }{
         .{ .path = "a.zig", .source = "pub fn run(_: u8, _: u128) u8 { return 0; }", .line = 1, .column = 22, .ty = "u128" },
-        .{ .path = "b.zig", .source = "\npub fn run(_: u8, _: u8) u128 { return 0; }", .line = 2, .column = 26, .ty = "u128" },
+        .{ .path = "b.zig", .source = "\npub fn run(_: u8, _: u8) i128 { return 0; }", .line = 2, .column = 26, .ty = "i128" },
         .{ .path = "b.zig", .source = "\n\npub fn run(_: anytype, _: [2]u128) u8 { return 0; }", .line = 3, .column = 27, .ty = "[2]u128" },
         .{ .path = "b.zig", .source = "pub fn run(_: u8, _: u8) u8 {\n    var x: u128 = 1;\n    _ = &x; return 0; }", .line = 2, .column = 12, .ty = "u128" },
     }) |edit| {

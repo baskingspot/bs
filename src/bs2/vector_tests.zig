@@ -182,6 +182,30 @@ test "index reductions require ascending indices and a noncompeting broadcast" {
     try testing.expectError(error.UnsupportedVectorValue, s.begin(prefix ++ "14, 15 }; const missing: @Vector(16, u8) = @splat(1); return @reduce(.Max, @select(u8, v == v, lanes, missing)); }", "main"));
 }
 
+test "inline local methods compare byte snapshots and splats in lane order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn width() ?comptime_int { return 8; }
+        \\export fn main() u8 {
+        \\    const Block = if (width()) |n| struct {
+        \\        pub const size = n;
+        \\        pub const Bytes = @Vector(size, u8);
+        \\        pub inline fn differences(a: Bytes, b: Bytes) u8 {
+        \\            return @bitCast(a != b);
+        \\        }
+        \\    } else struct {};
+        \\    const data = "aabaaaabaz";
+        \\    const left: Block.Bytes = @bitCast(data[0..8].*);
+        \\    const right: Block.Bytes = @bitCast(data[1..9].*);
+        \\    const fill: Block.Bytes = @splat('a');
+        \\    if (Block.differences(left, right) != 0b11000110) return 1;
+        \\    if (Block.differences(fill, left) != 0b10000100) return 2;
+    ;
+    try tests.checkSource(&s, prefix ++ "return Block.differences(right, right); }", "main", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const wide: @Vector(16, u8) = @splat(0); return Block.differences(left, wide); }", "main"));
+}
+
 test "vector loads snapshot before aliasing calls and subsequent writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -189,8 +213,14 @@ test "vector loads snapshot before aliasing calls and subsequent writes" {
         \\const V = @Vector(16, u8);
         \\fn mutate(a: []u8) usize { a[1] = 0; return 1; }
         \\fn check(a: []u8) u8 {
+        \\    const S = struct { pub const Chunk = @Vector(16, u8); };
+        \\    const saved = a[1..17].*;
+        \\    const chunk: S.Chunk = @bitCast(a[1..17].*);
         \\    const before: V = a[1..17].*;
         \\    const after = @as(V, a[mutate(a)..][0..16].*);
+        \\    const copy: @Vector(16, u8) = @bitCast(saved);
+        \\    if (!@reduce(.And, chunk == before)) return 6;
+        \\    if (!@reduce(.And, copy == before)) return 7;
         \\    if (@reduce(.And, before == after)) return 1;
         \\    if (!@reduce(.Or, before == after)) return 2;
         \\    @memset(a, 0);
@@ -489,6 +519,8 @@ test "a vector reduction cannot read adjacent storage or reinterpret other lanes
     const prefix = "export fn main() u8 { const a = \"abcdefghijklmnop\"; const v: ";
     const suffix = "; return @intFromBool(@reduce(.Or, v == v)); }";
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@Vector(16, u8) = a[0..15].*" ++ suffix, "main"));
+    try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "@Vector(16, u8) = @bitCast(a[0..15].*)" ++ suffix, "main"));
+    try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "@Vector(8, u8) = @bitCast(a[0..16].*)" ++ suffix, "main"));
     try testing.expectError(error.UnsupportedVectorValue, s.begin(prefix ++ "@Vector(16, i8) = a[0..16].*" ++ suffix, "main"));
     const mask = "export fn main() u8 { const v: @Vector(16, u8) = @splat(1); const matches = v == v; ";
     try testing.expectError(error.InvalidBitCast, s.begin(mask ++ "return @bitCast(matches); }", "main"));

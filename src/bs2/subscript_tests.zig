@@ -117,6 +117,38 @@ test "many pointer views preserve const, alignment and stack lifetime" {
     , "main"));
 }
 
+test "bool array membership tracks both splat values and byte endpoints" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn duplicate(chars: []const u8) u8 {
+        \\    var seen: [256]bool = @splat(false);
+        \\    var free: [256]bool = @splat(true);
+        \\    for (chars) |c| {
+        \\        if (seen[c] == free[c]) return 2;
+        \\        if (seen[c]) return 1;
+        \\        seen[c] = true;
+        \\        free[c] = false;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return comptime duplicate(
+    ;
+    try tests.checkSource(&s, prefix ++ "\"\\xff\\x00ab\"); }", "main", 0);
+    try tests.checkSource(&s, prefix ++ "\"\\xff\\x00ab\\xff\"); }", "main", 1);
+}
+
+test "bool array reads and writes check the logical length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn at(i: usize) u8 { var a: [3]bool = @splat(true); ";
+    const suffix = " } export fn main() u8 { return at(3); }";
+    try tests.checkSource(&s, prefix ++ "a[i] = false; return @intFromBool(a[0]);" ++ suffix, "main", error.OutOfBounds);
+    try tests.checkSource(&s, prefix ++ "a[0] = false; return @intFromBool(a[i]);" ++ suffix, "main", error.OutOfBounds);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "a[3] = false; return @intFromBool(a[i]);" ++ suffix, "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "a[i] = false; return @intFromBool(a[3]);" ++ suffix, "main"));
+}
+
 test "sentinel storage survives edits without extending iteration" {
     var s = Session.init(gpa);
     defer s.deinit();
