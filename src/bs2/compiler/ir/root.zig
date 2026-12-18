@@ -400,7 +400,7 @@ pub const Function = struct {
     /// Only exported integer results need ABI extension beyond their logical width.
     result_extension: ?std.lang.Signedness = null,
 
-    fn start(f: Function, block: usize) Ref {
+    fn start(f: *const Function, block: usize) Ref {
         return if (block == 0) 0 else f.blocks[block - 1].end;
     }
 
@@ -767,21 +767,21 @@ pub const Function = struct {
         if (len > count) return error.ExtraParameter;
     }
 
-    fn clearAllocations(f: Function, scratch: []u64) void {
+    fn clearAllocations(f: *const Function, scratch: []u64) void {
         // Memory never hands out zero. Reserve each object on first use only,
         // even when the definition sits inside a repeated block.
-        for (f.values, 0..) |v, i| {
+        for (f.values, 0..) |*v, i| {
             if (v.kind == .alloc) scratch[i] = 0;
         }
     }
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
-    fn runUntilCall(f: Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64) !?u64 {
+    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64) !?u64 {
         var index = frame.block;
         // Merges and loop parameters always precede the first possible call.
         var incoming: [max_join_values]u64 = undefined;
         while (true) {
-            const block = f.blocks[index];
+            const block = &f.blocks[index];
             const first = frame.next orelse blk: {
                 if (budget.blocks == 0) return error.BudgetExceeded;
                 budget.blocks -= 1;
@@ -789,7 +789,7 @@ pub const Function = struct {
             };
             frame.next = null;
             for (first..block.end) |i| {
-                const v = f.values[i];
+                const v = &f.values[i];
                 const value: u64 = switch (v.kind) {
                     .parameter => |slot| parameters[slot],
                     .constant => |n| n,
@@ -1026,14 +1026,14 @@ pub const Machine = struct {
         m.state = .stopped;
         while (true) {
             const frame = &m.frames[m.depth - 1];
-            const f = frame.body;
+            const f = &frame.body;
             const slots = m.scratch[m.used - f.values.len .. m.used];
             const args = if (m.depth == 1) m.parameters else slots;
             if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data)) |result| {
                 if (m.depth == 1) return .{ .done = result };
                 m.depth -= 1;
                 m.used -= slots.len;
-                const caller = m.frames[m.depth - 1];
+                const caller = &m.frames[m.depth - 1];
                 m.scratch[m.used - caller.body.values.len + (caller.next.? - 1)] = result;
                 continue;
             }
