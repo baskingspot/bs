@@ -1244,6 +1244,76 @@ test "generic format calls compute the branch quota from the specialized slice" 
     try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { @setEvalBranchQuota(1 << 32); return 0; }", "start"));
 }
 
+test "inferred integer repeats and calls spend the same quota in source order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var buf: [512]u8 = undefined;
+    for (999..1003) |n| for (1000..1004) |limit| for ([_]bool{ false, true }) |expand| {
+        const source = try std.mem.printSentinel(&buf,
+            \\fn check(ok: bool) void {{ if (!ok) unreachable; }}
+            \\{s}fn one() u8 {{ return 1; }}
+            \\export fn start() u8 {{
+            \\    comptime {{
+            \\        var i = 0;
+            \\        var sum = 0;
+            \\        @setEvalBranchQuota({d});
+            \\        while (i < {d}) : (i += 1) {{ sum += i; }}
+            \\        check(sum == {d});
+            \\    }}
+            \\    return one();
+            \\}}
+        , .{ if (expand) "inline " else "", limit, n, n * (n - 1) / 2 }, 0);
+        // Count source events, independently of how Sema splits the work
+        // with the interpreter. An ordinary runtime call costs nothing.
+        const spent = n + 1 + @as(usize, @intFromBool(expand));
+        if (spent > limit) {
+            try testing.expectError(error.BranchQuotaExceeded, s.begin(source, "start"));
+            try testing.expectEqual(limit, s.diagnostic.?.reason.branch_quota);
+        } else {
+            try s.begin(source, "start");
+            s.cancel();
+        }
+    };
+}
+
+test "folded value and type calls each cost one branch without an interpreter frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn id(comptime n: usize) comptime_int { return n; }
+        \\fn Make(comptime T: type) type { return struct { n: T }; }
+        \\export fn start() usize { inline for (0..1000) |_| {}
+        \\
+    ;
+    inline for (.{ "return id(1); }", "const S = Make(u8); return @sizeOf(S); }" }) |end| {
+        try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ end, "start"));
+        try s.begin(prefix ++ "@setEvalBranchQuota(1001);" ++ end, "start");
+        s.cancel();
+    }
+}
+
+test "a runtime generic inherits the largest call-site limit with a fresh count on each edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn loop(comptime n: usize) void {
+        \\    comptime var i = 0;
+        \\    inline while (i < n) : (i += 1) {}
+        \\}
+        \\export fn start() u8 {
+        \\    inline for (0..3) |_| {}
+        \\    loop(1001);
+        \\
+    ;
+    const raise = "@setEvalBranchQuota(1001);";
+    const end = "return 7; }";
+    const source = prefix ++ raise ++ "loop(1001);" ++ end;
+    gpa.free(try s.compile(source, "start"));
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ raise ++ end, "start"));
+    try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
+    gpa.free(try s.compile(source, "start"));
+}
+
 test "a declaration shares the backwards branch quota and can only raise it" {
     const helpers =
         \\fn count(n: u16) u16 {

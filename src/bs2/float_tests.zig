@@ -378,7 +378,9 @@ test "closed calls still charge each expansion's branches" {
         \\    return @intFromFloat(a + b);
         \\}
     ;
-    try tests.checkSource(&s, prefix ++ "499" ++ suffix, "start", 14);
+    // Each call costs one branch in addition to the loop it expands.
+    try tests.checkSource(&s, prefix ++ "498" ++ suffix, "start", 14);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "499" ++ suffix, "start"));
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "500" ++ suffix, "start"));
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "501" ++ suffix, "start"));
 }

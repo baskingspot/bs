@@ -481,8 +481,8 @@ pub const Value = struct {
         atomic_load: Ref,
         atomic_store: struct { ptr: Ref, value: Ref, seq_cst: bool },
         atomic_rmw: struct { ptr: Ref, value: Ref, op: AtomicRmw },
-        /// Enter an expanded call without pushing an interpreter frame.
-        comptime_call,
+        /// Charge an expanded call or unrolled repeat on the executed path.
+        comptime_branch,
         /// Raise the shared quota only if execution reaches this directive.
         comptime_quota: u32,
         /// Mark storage undefined and return dst. Only native Debug code chooses a byte pattern.
@@ -816,7 +816,7 @@ pub const Function = struct {
                     parameters += 1;
                 },
                 .constant => |n| if (n > v.width.mask()) return error.OutOfRange,
-                .comptime_call, .comptime_quota => {},
+                .comptime_branch, .comptime_quota => {},
                 .alloc => |a| {
                     if (v.width != .qword) return error.WidthMismatch;
                     if (a.size == 0) return error.InvalidSize;
@@ -1191,7 +1191,7 @@ pub const Function = struct {
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .syscall, .client_request, .return_address => return error.UnsupportedExecution,
-                    .comptime_call => blk: {
+                    .comptime_branch => blk: {
                         try budget.chargeBranch();
                         break :blk 0;
                     },

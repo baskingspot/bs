@@ -682,6 +682,8 @@ pub const Dependency = struct {
     assigned_from: ?usize,
     // Rebind and demand the same signature as a call, but emit a LEA.
     function_address: bool,
+    // A runtime specialization starts a fresh count at the caller's limit.
+    instance_quota: u32,
     check_retention: ?Location,
     kind: Kind,
 
@@ -2278,6 +2280,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
             .inferred_source = null,
             .assigned_from = null,
             .function_address = false,
+            .instance_quota = 0,
             .check_retention = null,
             .kind = if (global)
                 .{ .global = try p.global(decl) }
@@ -8994,6 +8997,7 @@ fn inlineData(s: *const Sema, kind: Dependency.Kind) Binding {
         .inferred_source = null,
         .assigned_from = null,
         .function_address = false,
+        .instance_quota = 0,
         .check_retention = null,
         .kind = kind,
     } };
@@ -9127,6 +9131,7 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
             .inferred_source = null,
             .assigned_from = null,
             .function_address = true,
+            .instance_quota = 0,
             .check_retention = null,
             .kind = .{ .call = info.signature },
         },
@@ -14660,6 +14665,19 @@ fn closeLoop(s: *Sema, carried: []const *ir.Ref, end: ir.Ref, header: ir.Ref, gu
     try s.beginElse(guard);
 }
 
+// In a comptime block an inferred integer has no IR storage width. Its
+// updates must run in Sema, just like those of an explicit inline loop.
+fn writesComptimeInteger(s: *Sema, updates: Program.LoopUpdates) bool {
+    if (s.evaluation.depth == 0) return false;
+    const p = &s.file.program;
+    for (updates.parts) |part| for (part) |i| {
+        if (p.tag(i) != .store_node) continue;
+        const local = s.locals.get(p.storeOperands(i).lhs) orelse continue;
+        if (local == .comptime_integer) return true;
+    };
+    return false;
+}
+
 fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, candidate: ?*LoopValue) anyerror!bool {
     const p = &s.file.program;
     const outer_block = if (candidate) |v| v.outer else null;
@@ -14722,7 +14740,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
-    } else if (p.tag(block) == .block_inline or s.folded_return != null) {
+    } else if (p.tag(block) == .block_inline or s.folded_return != null or
+        (value == null and handler == null and transfer == null and s.writesComptimeInteger(updates)))
+    {
         const loop = p.tree.fullWhile(stmt).?.ast;
         const body = p.tree.blockStatements(&buf, loop.then_expr) orelse &.{loop.then_expr};
         const terminal = iteration.loopExit(p.tree, body) != null;
@@ -15206,14 +15226,19 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
             const steps = s.file.program.tree.blockStatements(&buf, node) orelse &.{node};
             if (try s.statementsBeforeReturn(steps, updates.parts[1], result, 1, null)) return error.UnsupportedBody;
         }
-        try s.chargeRepeat(updates.block);
+        // Earlier instructions can call a helper, raise the limit or exit.
+        // Only a pure prefix can spend its quota before interpretation.
+        if (s.evaluation.depth != 0 and s.folded_return == null and s.values.items.len != 0) {
+            if (s.values.items.len >= Comptime.max_values) return error.NoSpaceLeft;
+            _ = try s.add(.{ .width = .byte, .kind = .comptime_branch });
+        } else try s.chargeBranch(updates.block);
     }
 }
 
-fn chargeRepeat(s: *Sema, block: Inst.Index) !void {
+fn chargeBranch(s: *Sema, inst: Inst.Index) !void {
     if (s.evaluation.branches_left == 0) {
         const p = &s.file.program;
-        const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+        const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
         s.report(s.file, p.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.quota });
         return error.BranchQuotaExceeded;
     }
@@ -19967,6 +19992,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         const index = callee.decls.getIndex(callee.zir.nullTerminatedString(decl.decl.name)) orelse break :factory_call;
         const returned = try callee.returnedStruct(index, instance) orelse break :factory_call;
         try checkFactoryArgs(instance);
+        if (s.query_depth == 0) try s.chargeBranch(i);
         const e = try s.symbols.create(Files.Decl.Enclosing);
         e.* = try s.factoryScope(decl.file, returned);
         // Like an inline call, the returned namespace depends on the whole
@@ -20035,8 +20061,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         };
         // Expansion removes the call frame. Keep its quota charge on the
         // executed path, after the arguments and before the callee body.
-        if (kind == .emitted and s.evaluation.depth != 0 and s.query_depth == 0)
-            _ = try s.add(.{ .width = .byte, .kind = .comptime_call });
+        if (s.query_depth == 0 and !runtime_call) {
+            if (kind == .emitted and s.evaluation.depth != 0)
+                _ = try s.add(.{ .width = .byte, .kind = .comptime_branch })
+            else
+                try s.chargeBranch(i);
+        }
         var expanded = try s.expand(decl, expansion.?, &sig, &named, frame.words(), kind, &tuples, codes, payload);
         // An inferred caller also propagates declared errors that the expanded
         // body never emits. Explicit anyerror cannot be exhausted by name.
@@ -20064,6 +20094,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             .inferred_source = null,
             .assigned_from = null,
             .function_address = false,
+            .instance_quota = if (spec != null) s.evaluation.quota else 0,
             .check_retention = result_borrow.check,
             .kind = .{ .call = sig },
         },

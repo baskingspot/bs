@@ -83,6 +83,7 @@ pub fn init(gpa: Allocator) Session {
 const Unit = struct {
     file: []const u8,
     source: []const u8,
+    instance_quota: u32,
     reads: []const Program.Read,
     scalars: []const Sema.ScalarRead,
     imports: []const Sema.ImportRead,
@@ -129,7 +130,10 @@ const Snapshot = struct {
         s.arena.deinit();
     }
 
-    const Work = union(enum) { function: Files.Decl, test_root: runner.Test };
+    const Work = union(enum) {
+        function: struct { decl: Files.Decl, quota: u32 = 0 },
+        test_root: runner.Test,
+    };
     const Queue = struct {
         scratch: Allocator,
         selection: ?TestSelection,
@@ -150,7 +154,7 @@ const Snapshot = struct {
             const slot = try q.work.getOrPut(q.scratch, function.symbol);
             if (slot.found_existing) return error.DuplicateSymbol;
             if (q.selection != null) try q.roots.append(q.scratch, slot.index);
-            slot.value_ptr.* = .{ .function = function };
+            slot.value_ptr.* = .{ .function = .{ .decl = function } };
         }
 
         fn exports(q: *Queue, file: *const Files.File) !void {
@@ -234,17 +238,21 @@ const Snapshot = struct {
                 if (s.files.by_path.values()[file].program.zir.typeDecls(r.inst).len != 0)
                     try q.reach(s, file, r.inst, r.name);
             }
-            for (sema.evaluation.queries.items) |decl| try q.demand(decl);
+            for (sema.evaluation.queries.items) |decl| try q.demand(decl, 0);
         }
 
-        fn demand(q: *Queue, decl: Files.Decl) !void {
+        fn demand(q: *Queue, decl: Files.Decl, quota: u32) !void {
             if (decl.decl.linkage == .@"extern") return;
             // Consecutive callers often demand the same callee.
             const keys = q.work.keys();
-            if (keys.len != 0 and std.mem.eql(u8, keys[keys.len - 1], decl.symbol)) return;
+            if (quota == 0 and keys.len != 0 and std.mem.eql(u8, keys[keys.len - 1], decl.symbol)) return;
             const slot = try q.work.getOrPut(q.scratch, decl.symbol);
-            if (slot.found_existing) return;
-            slot.value_ptr.* = .{ .function = decl };
+            if (slot.found_existing) {
+                const pending = &slot.value_ptr.function;
+                pending.quota = @max(pending.quota, quota);
+                return;
+            }
+            slot.value_ptr.* = .{ .function = .{ .decl = decl, .quota = quota } };
             if (q.selection != null) try q.functions.append(q.scratch, slot.index);
         }
 
@@ -255,7 +263,7 @@ const Snapshot = struct {
             const slot = try s.data.getOrPut(a, symbol);
             if (slot.found_existing) return;
             slot.value_ptr.* = try init_data.encodeTable(a, symbol);
-            for (init_data.functions) |field| try q.demand(field.decl);
+            for (init_data.functions) |field| try q.demand(field.decl, 0);
         }
 
         fn next(q: *Queue, i: usize) ?usize {
@@ -286,7 +294,8 @@ const Snapshot = struct {
             for (s.files.by_path.values()) |file| try queue.exports(file);
             const exported = if (s.entry) |name| queue.work.get(name) else null;
             if (exported) |entry| {
-                const signature = (try entry.function.file.program.function(entry.function.decl, &.{})).signature;
+                const function = entry.function.decl;
+                const signature = (try function.file.program.function(function.decl, &.{})).signature;
                 if (signature.count != 0 or signature.result != .scalar or signature.result.scalar != .integer) return error.UnsupportedEntry;
             } else switch (s.output) {
                 .explicit => return error.MissingEntry,
@@ -321,7 +330,7 @@ const Snapshot = struct {
         }
         s.startup.args = queue.main != null;
         s.entry = main.symbol;
-        try queue.demand(main);
+        try queue.demand(main, 0);
         return true;
     }
 
@@ -355,10 +364,11 @@ const Snapshot = struct {
             const i = queue.next(s.units.count()) orelse break;
             const key = queue.work.keys()[i];
             const work = queue.work.values()[i];
-            const file = if (work == .function) work.function.file else s.files.by_path.values()[work.test_root.file_index];
+            const quota = if (work == .function) work.function.quota else 0;
+            const file = if (work == .function) work.function.decl.file else s.files.by_path.values()[work.test_root.file_index];
             const p = &file.program;
             const caller: Files.Decl = switch (work) {
-                .function => |f| f,
+                .function => |f| f.decl,
                 .test_root => |t| .init(file, p.zir.getDeclaration(t.decl), key),
             };
             const decl = caller.decl;
@@ -369,7 +379,7 @@ const Snapshot = struct {
                 if (index < prev.units.count() and std.mem.eql(u8, prev.units.keys()[index], key)) break :blk &prev.units.values()[index];
                 break :blk prev.units.getPtr(key);
             } else null;
-            const valid = old != null and session.committed.?.files.sameTarget(&s.files) and
+            const valid = old != null and old.?.instance_quota == quota and session.committed.?.files.sameTarget(&s.files) and
                 std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source);
             if (valid and old.?.dependencies.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
                 // A leaf has no demands to replay. Its code and line rows
@@ -385,6 +395,7 @@ const Snapshot = struct {
                 continue;
             }
             var evaluation = Comptime.init(session.gpa, scratch, a);
+            ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, quota);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = valid and try sema.replay(old.?.bindings(), old.?.queries(), old.?.scalars, old.?.imports, old.?.reads);
             var state: Scheduler.State = undefined;
@@ -452,7 +463,7 @@ const Snapshot = struct {
                     .target_offset = 0,
                 };
                 switch (binding.dependency.kind) {
-                    .call => try queue.demand(binding.decl),
+                    .call => try queue.demand(binding.decl, binding.dependency.instance_quota),
                     .math => s.needs_math = true,
                     .error_name => {
                         const slot = try s.data.getOrPut(a, symbol);
@@ -496,7 +507,7 @@ const Snapshot = struct {
             for (sema.queries.items, queries) |binding, *query| {
                 query.* = binding.dependency;
                 if (query.target) |target| query.target = try target.clone(a);
-                if (query.kind == .call) try queue.demand(binding.decl);
+                if (query.kind == .call) try queue.demand(binding.decl, query.instance_quota);
                 if (query.kind == .error_name) query.kind.error_name = try a.dupe(u8, query.kind.error_name);
                 if (query.kind == .literal_aggregate) {
                     query.kind.literal_aggregate.bytes = try a.dupe(u8, query.kind.literal_aggregate.bytes);
@@ -516,6 +527,7 @@ const Snapshot = struct {
             try s.units.put(a, key, .{
                 .file = file.path,
                 .source = source,
+                .instance_quota = quota,
                 .line = decl.src_line + 1,
                 .rows = if (reuse) try a.dupe(Atom.Row, old.?.rows) else &.{},
                 .reads = reads,
