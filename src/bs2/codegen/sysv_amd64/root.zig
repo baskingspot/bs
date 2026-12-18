@@ -7,6 +7,22 @@ const testing = std.testing;
 pub const gp_count = 6;
 const xmm_count = 8;
 
+/// One naturally aligned 32-bit integer fills the record. Its INTEGER
+/// eightbyte uses the same low bits as the scalar, including in EAX.
+pub const record_bits = 32;
+
+pub fn integerRecord(size: u32, alignment: u32, offset: u32, bits: u16) bool {
+    return size == 4 and alignment == 4 and offset == 0 and bits == record_bits;
+}
+
+test "only the supported padding-free integer record uses a scalar slot" {
+    try testing.expect(integerRecord(4, 4, 0, 32));
+    try testing.expect(!integerRecord(4, 4, 0, 24));
+    try testing.expect(!integerRecord(8, 4, 0, 32));
+    try testing.expect(!integerRecord(4, 1, 0, 32));
+    try testing.expect(!integerRecord(4, 4, 1, 32));
+}
+
 /// Home the unused GP registers just below RBP, in argument order.
 /// The cursor skips saved RBP and RIP on reaching the stack arguments.
 pub fn gpOffset(index: u8) i32 {

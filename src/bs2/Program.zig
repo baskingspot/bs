@@ -23,6 +23,7 @@ const names = @import("names");
 const LineIndex = @import("source").LineIndex;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
+const sysv = @import("sysv_amd64");
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 const union_decl = @import("union_decl");
@@ -4444,6 +4445,9 @@ pub const Signature = struct {
     count: u8,
     variadic: bool,
     c_abi: bool,
+    // Supported C signatures have one slot per argument.
+    record_slots: std.bit_set.Static(max_parameters),
+    record_result: bool,
     result: Result,
     instance: []const Argument,
     // Explicit align(1) and the x86 default are distinct pointer types
@@ -4463,13 +4467,24 @@ pub const Signature = struct {
         }
     }
 
+    pub const record_width: ir.Width = @fromBackingInt(sysv.record_bits);
+
+    fn checkCRecord(record: *const Record) !void {
+        if (record.kind != .@"extern" or record.fields.len != 1) return error.UnsupportedSignature;
+        const field = record.fields[0];
+        if (field.ty != .scalar or field.ty.scalar != .integer or
+            !sysv.integerRecord(record.layout.size, record.layout.alignment, field.offset, field.ty.scalar.integer.bits())) return error.UnsupportedSignature;
+    }
+
     fn checkCScalars(sig: *const Signature) !void {
         for (0..sig.count) |i| {
+            if (sig.record_slots.isSet(i)) continue;
             // A nullable single pointer uses the address itself as its tag.
             if (sig.optional_pointers.isSet(i) and !sig.nested_optional_pointers.isSet(i) and
                 (sig.passing[i] == .read_only or sig.passing[i] == .writable)) continue;
             try checkCSlot(try sig.callbackScalarParameter(i));
         }
+        if (sig.record_result) return;
         switch (sig.result) {
             .plain_void => {},
             .scalar => |ty| try checkCSlot(ty),
@@ -4511,6 +4526,8 @@ pub const Signature = struct {
             .count = @intCast(count),
             .variadic = false,
             .c_abi = false,
+            .record_slots = .empty,
+            .record_result = false,
             .result = result_type,
             .instance = instance,
         };
@@ -5507,6 +5524,7 @@ pub const Signature = struct {
     fn sameParameters(a: *const Signature, b: *const Signature, comptime mode: enum { replay, callback }) bool {
         if (a.named_result != null or b.named_result != null or a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
         if (mode == .callback and a.c_abi != b.c_abi) return false;
+        if (a.record_result != b.record_result or !a.record_slots.eql(b.record_slots)) return false;
         if (a.variadic != b.variadic or a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
@@ -5662,7 +5680,7 @@ fn externType(p: *const Program, operand: Inst.Ref, passing: pointer.Passing) !E
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
         if (p.records.contains(name)) {
-            if (passing != .read_only and passing != .writable and !passing.isC()) return error.UnsupportedSignature;
+            if (passing != .value and passing != .read_only and passing != .writable and !passing.isC()) return error.UnsupportedSignature;
             return .{ .record = try p.externRecord(name) };
         }
         const body = decl.value_body orelse return error.UnsupportedSignature;
@@ -6003,9 +6021,15 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         body[body.len - 2].toRef()
     else
         info.ret_ty_ref;
-    if (decl.linkage == .@"extern") {
+    if (decl.linkage == .@"extern" or (decl.linkage == .@"export" and !info.inferred_error_set and
+        result_ref.toIndex() != null and p.tag(result_ref.toIndex().?) == .decl_val))
+    {
         if (result_ref == .void_type) return .plain_void;
-        return .{ .scalar = (try p.externType(result_ref, .value)).scalar };
+        return switch (try p.externType(result_ref, .value)) {
+            .scalar => |ty| .{ .scalar = ty },
+            .record => |r| .{ .record = r },
+            else => unreachable,
+        };
     }
     if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         if (result_ref == .anyerror_type) return .{ .bare_error = null };
@@ -6349,6 +6373,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         sig.variadic = true;
     }
     if (c_abi) sig.useCConvention();
+    if (c_abi and result_type == .record) {
+        errdefer site.* = .result;
+        try Signature.checkCRecord(result_type.record);
+        sig.record_result = true;
+    }
     var layout: CallLayout = .empty;
     for (params, 0..) |param, index| {
         errdefer site.* = .{ .parameter = index };
@@ -6537,7 +6566,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (!p.namedSignatureType(i) and !(p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) and p.backingQuery(i) == null) return err;
             break :blk try resolver.resolve(&sig, index, ref, &passing);
         };
-        if (decl.linkage == .@"export" and elem == .record and !passing.isC()) return error.UnsupportedSignature;
+        if (c_abi and elem == .record and passing == .value) {
+            if (sig.optional_records.isSet(index) or layout.count != index) return error.UnsupportedSignature;
+            try Signature.checkCRecord(elem.record);
+            sig.record_slots.set(index);
+        } else if (decl.linkage == .@"export" and elem == .record and !passing.isC()) return error.UnsupportedSignature;
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
         sig.setElement(index, elem);

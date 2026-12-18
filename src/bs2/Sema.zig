@@ -1403,6 +1403,7 @@ value_block: ?Inst.Index = null,
 inline_loop: ?*InlineLoop = null,
 inline_transfer: ?InlineLoop.Transfer = null,
 return_ptr: ?ir.Ref,
+record_result: bool,
 return_enum: ?*const Enum = null,
 return_packed: ?*const PackedParam = null,
 argument_enum: ?struct { call: Inst.Ref, ty: *const Enum },
@@ -1559,6 +1560,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .widened_result = false,
         .field_names_result = false,
         .return_ptr = null,
+        .record_result = false,
         .argument_enum = null,
         .deferred = .empty,
         .exit_defers = &.{},
@@ -3927,7 +3929,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     s.return_enum = named.result;
     s.beginFunction();
     var tuples: [Program.max_parameters][]Local = undefined;
-    var vector_slots: [Program.max_parameters]ir.Ref = undefined;
+    var pending_slots: [Program.max_parameters]ir.Ref = undefined;
     var erased: std.bit_set.Static(Program.max_parameters) = .empty;
     var layout: Program.CallLayout = .empty;
     for (info.params, 0..) |param, index| {
@@ -3966,7 +3968,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             continue;
         }
         if (info.signature.vector_lens[index] != 0) {
-            vector_slots[index] = try s.parameter(slot, .qword);
+            pending_slots[index] = try s.parameter(slot, .qword);
             continue;
         }
         if (info.signature.callbacks.isSet(index)) {
@@ -3982,6 +3984,10 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         }
         const ty = info.signature.parameter(index);
         try s.observeElement(ty.elem);
+        if (info.signature.record_slots.isSet(index)) {
+            pending_slots[index] = try s.parameter(slot, Program.Signature.record_width);
+            continue;
+        }
         if (span.len == 0) {
             erased.set(index);
             continue;
@@ -4020,7 +4026,8 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     const result = info.signature.result;
     if (result.recordPayload()) |ty| _ = try s.observeRecord(ty);
     if (result.slicePayload()) |slice| try s.observeElement(slice.elem);
-    if (result.indirectLayout() != null) {
+    s.record_result = info.signature.record_result;
+    if (!s.record_result and result.indirectLayout() != null) {
         s.return_ptr = try s.parameter(try layout.hiddenReturn(), .qword);
     }
     // IR numbers parameters by value index. Emit constants only after
@@ -4037,15 +4044,21 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             try s.bindKnown(local, words);
         }
     }
-    if (result == .record and result.record.fields.len == 0) s.return_ptr = try s.stackSpace(result.record.layout);
+    if (s.record_result or (result == .record and result.record.fields.len == 0)) s.return_ptr = try s.stackSpace(result.record.layout);
     for (info.params, 0..) |param, index| {
+        if (info.signature.record_slots.isSet(index)) {
+            const record = info.signature.parameter(index).elem.record;
+            const ptr = try s.stackSpace(record.layout);
+            try s.storeRecordBits(ptr, pending_slots[index]);
+            try s.locals.put(s.arena, param.toRef(), .{ .record = .{ .ty = record, .ptr = ptr } });
+        }
         if (info.signature.error_params.isSet(index)) if (info.signature.aggregate_info[index].error_type) |ty| {
             if (ty.errors()) |set| for (set.owners) |owner| try s.reads.append(s.arena, .declSource(p, owner));
             const local = s.locals.getPtr(param.toRef()).?;
             local.* = try s.decodeErrorWord(ty.*, local.error_identity);
         };
         if (info.signature.vector_lens[index] != 0) {
-            try s.locals.put(s.arena, param.toRef(), try s.vectorParameter(vector_slots[index], info.signature.scalars[index], info.signature.vector_lens[index]));
+            try s.locals.put(s.arena, param.toRef(), try s.vectorParameter(pending_slots[index], info.signature.scalars[index], info.signature.vector_lens[index]));
         }
         if (erased.isSet(index)) {
             try s.locals.put(s.arena, param.toRef(), try s.zeroParameter(info.signature.parameter(index), &named, index));
@@ -26653,8 +26666,9 @@ fn finishExit(s: *Sema, result: ir.Ref) anyerror!void {
         s.inline_result = result;
         return;
     }
+    const value = if (s.record_result) try s.loadRecordBits(result) else result;
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .ret = result } });
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .ret = value } });
 }
 
 fn endTrap(s: *Sema) !void {
@@ -26684,7 +26698,7 @@ pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped, name: []const u8)
 
 fn lowerBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Index, result: Program.Result) !ir.Function {
     try s.emitBody(statements, all, result);
-    return s.finish(result.storage());
+    return s.finish(if (s.record_result) Program.Signature.record_width else result.storage());
 }
 
 fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Index, result: Program.Result) !void {
@@ -31790,8 +31804,21 @@ const CallContext = struct {
     dest: ?Program.ErrorSet = null,
 };
 
+fn loadRecordBits(s: *Sema, ptr: ir.Ref) !ir.Ref {
+    return s.add(.{ .width = Program.Signature.record_width, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } });
+}
+
+fn storeRecordBits(s: *Sema, ptr: ir.Ref, bits: ir.Ref) !void {
+    _ = try s.add(.{ .width = Program.Signature.record_width, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = bits } } });
+}
+
 fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *CallArguments) !ir.Ref {
-    const inputs = frame.words();
+    // Expansion uses record addresses. Only an actual call transfers the
+    // bits, leaving the trailing result destination in the caller.
+    const words = frame.words();
+    const inputs = words[0 .. words.len - @intFromBool(sig.record_result)];
+    var slots = sig.record_slots.iterator(.{});
+    while (slots.next()) |slot| inputs[slot] = try s.loadRecordBits(inputs[slot]);
     // Both direct and indirect calls can write through an alias of a
     // by-value iterable. Only direct calls leave a binding to inspect.
     if (s.snapshot_loop) for (0..sig.count) |arg| {
@@ -31803,7 +31830,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     };
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs);
-    return s.add(.{ .width = sig.result.storage(), .kind = .{ .call = .{
+    const raw = try s.add(.{ .width = if (sig.record_result) Program.Signature.record_width else sig.result.storage(), .kind = .{ .call = .{
         .target = target,
         .extended_result = frame.extended_result,
         .variadic = sig.variadic,
@@ -31812,6 +31839,10 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
         .signed = frame.signed,
         .floats = .{ .args = sig.floats.args, .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 },
     } } });
+    if (!sig.record_result) return raw;
+    const dest = words[inputs.len];
+    try s.storeRecordBits(dest, raw);
+    return dest;
 }
 
 fn emptyTupleType(s: *Sema, operand: Inst.Ref) !bool {
