@@ -78,6 +78,54 @@ test "typed import locals use the file's contextual constructor and nominal iden
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "inferred and qualified factories use the selected imported record and its result" {
+    const writer =
+        \\buffer: []u8,
+        \\end: usize,
+        \\pub fn fixed(buffer: []u8) Writer { return .{ .buffer = buffer, .end = 3 }; }
+        \\pub const Discarding = struct {
+        \\    count: usize,
+        \\    writer: Writer,
+    ;
+    const init = "fn init(buffer: []u8) Discarding { return .{ .count = buffer.len, .writer = .{ .buffer = buffer, .end = ";
+    const tail = " } }; } }; const Writer = @This();";
+    inline for (.{ "", "lib.Writer" }, .{ "", "Writer.Discarding" }) |file, named| {
+        const root =
+            \\const lib = @import("lib.zig");
+            \\const Writer = lib.Writer;
+            \\fn run(buffer: []u8) usize {
+            \\    var w: lib.Writer =
+        ++ file ++ ".fixed(buffer);\n" ++
+            \\    w.end += 1;
+            \\    var d: Writer.Discarding =
+        ++ named ++ ".init(w.buffer);\n" ++
+            \\    d.count += 1;
+            \\    return w.end + d.count + d.writer.end;
+            \\}
+            \\export fn start() usize { var buf: [5]u8 = undefined; return run(&buf); }
+        ;
+        var files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "lib.zig", .bytes = "pub const Writer = @import(\"a.zig\");" },
+            .{ .path = "a.zig", .bytes = writer ++ "pub " ++ init ++ "7" ++ tail },
+            .{ .path = "b.zig", .bytes = writer ++ "pub " ++ init ++ "32" ++ tail },
+        };
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkFiles(&s, &files, "start", 17);
+        files[1].bytes = "pub const Writer = @import(\"b.zig\");";
+        try tests.checkFiles(&s, &files, "start", 42);
+        files[2].bytes = "";
+        try tests.checkFiles(&s, &files, "start", 42);
+        try testing.expectEqual(4, s.committed.?.reused);
+        files[3].bytes = writer ++ init ++ "32" ++ tail;
+        try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+        files[2].bytes = writer ++ "pub " ++ init ++ "7" ++ tail;
+        files[3].bytes = writer ++ "pub fn init(buffer: []u8) @import(\"a.zig\").Discarding { return @import(\"a.zig\").Discarding.init(buffer); } }; const Writer = @This();";
+        try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    }
+}
+
 test "nested constructors and mutable methods follow the selected record across edits" {
     const lib =
         \\pub fn open(n: u8) !Box { return .create(n); }

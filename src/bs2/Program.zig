@@ -326,6 +326,10 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
         if (try p.nestedField(p.zir.getStructDecl(container).decls, prefix, name)) |nested| return nested;
     }
     const body = try p.fieldBody(p.decls.get(name) orelse return error.UnsupportedSignature);
+    // A named container can embed its file's @This() by value, even when
+    // the alias follows the container in source order.
+    if (prefix.len != 0 and f.default_body == null and try p.isThisBody(body))
+        return .{ .record = try p.namedRecord("", .main_struct_inst) orelse return error.UnsupportedSignature };
     if (f.default_body == null) if (try p.sliceField(body, try p.result(body))) |slice| return slice;
     const owner = try p.enumDecl(f.ty);
     return p.enumField(owner.name, owner.inst);
@@ -658,6 +662,9 @@ pub const Record = struct {
 pub const Element = union(enum) {
     scalar: Scalar,
     record: *const Record,
+    // Only for single-pointer parameters. The container instruction is
+    // unique within a live file revision, even without a record layout.
+    incomplete: *const Inst.Data,
     slice: Slice,
     type_value,
 
@@ -682,6 +689,7 @@ pub const Element = union(enum) {
     }
 
     pub fn layout(e: Element) Layout {
+        assert(e != .incomplete);
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
         if (e == .type_value) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
@@ -1830,7 +1838,8 @@ pub const Signature = struct {
     // Every cached call retains this column. Fixed arrays have scalar
     // elements, so their extent can occupy the record pointer's slot.
     const Named = struct { file: []const u8, ref: Inst.Ref };
-    aggregate_info: [ir.max_arguments]extern union { record: ?*const Record, array_len: u32, callback: *const Signature, named: *const Named },
+    aggregate_info: [ir.max_arguments]extern union { record: ?*const Record, incomplete: *const Inst.Data, array_len: u32, callback: *const Signature, named: *const Named },
+    incomplete: std.bit_set.Static(ir.max_arguments),
     named_params: std.bit_set.Static(ir.max_arguments),
     callbacks: std.bit_set.Static(ir.max_arguments),
     scalars: [ir.max_arguments]Scalar,
@@ -1849,6 +1858,7 @@ pub const Signature = struct {
     pub fn init(count: usize, result_type: Result, instance: []const Argument) Signature {
         return .{
             .aggregate_info = undefined,
+            .incomplete = .empty,
             .named_params = .empty,
             .callbacks = .empty,
             .scalars = undefined,
@@ -2268,6 +2278,17 @@ pub const Signature = struct {
         sig.scalars[index] = .{ .integer = child.elem };
     }
 
+    pub fn setElement(sig: *Signature, index: usize, elem: Element) void {
+        if (elem == .incomplete) {
+            sig.incomplete.set(index);
+            sig.aggregate_info[index] = .{ .incomplete = elem.incomplete };
+            return;
+        }
+        sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
+        if (elem == .scalar) sig.scalars[index] = elem.scalar;
+        if (elem == .slice) sig.nestedSlice(index, elem.slice);
+    }
+
     pub fn parameter(sig: *const Signature, index: usize) Parameter {
         assert(sig.runtime(index) or sig.instance[index] == .value_arg);
         assert(!sig.callbacks.isSet(index));
@@ -2285,7 +2306,7 @@ pub const Signature = struct {
             .array_len = info.array_len,
         };
         return .{
-            .elem = if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
+            .elem = if (sig.incomplete.isSet(index)) .{ .incomplete = info.incomplete } else if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
             .alignment = if (sig.instance.len != 0 and sig.instance[index] == .inferred_pointer) sig.instance[index].inferred_pointer.attrs.alignment else null,
             .array_len = 0,
@@ -2293,7 +2314,7 @@ pub const Signature = struct {
     }
 
     pub fn acceptsCallback(expected: *const Signature, actual: *const Signature) !bool {
-        if (!expected.sameParameters(actual)) return false;
+        if (!expected.sameParameters(actual, .callback)) return false;
         // Zig permits representation-identical integers such as u64 and
         // usize here. Keep their identities distinct for dependency replay.
         var adjusted = actual.result;
@@ -2322,10 +2343,10 @@ pub const Signature = struct {
     }
 
     pub fn eql(a: *const Signature, b: *const Signature) bool {
-        return a.result.same(b.result) and a.sameParameters(b);
+        return a.result.same(b.result) and a.sameParameters(b, .replay);
     }
 
-    fn sameParameters(a: *const Signature, b: *const Signature) bool {
+    fn sameParameters(a: *const Signature, b: *const Signature, comptime mode: enum { replay, callback }) bool {
         if (a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
         if (a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
@@ -2362,6 +2383,12 @@ pub const Signature = struct {
             }
             const x = a.parameter(index);
             const y = b.parameter(index);
+            if (mode == .callback and (x.elem == .record or x.elem == .incomplete)) {
+                // A callback may read a writable argument, never the reverse.
+                if (x.passing != y.passing and !(x.passing == .writable and y.passing == .read_only)) return false;
+                if (!std.meta.eql(x.elem, y.elem)) return false;
+                continue;
+            }
             if (x.passing != y.passing or x.alignment != y.alignment or x.array_len != y.array_len or !x.elem.same(y.elem)) return false;
         }
         return true;
@@ -2686,31 +2713,33 @@ pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Inde
     var sig: Signature = .init(proto.params.len, result_type, &.{});
     var slots: u8 = 0;
     for (proto.params, 0..) |ref, i| {
-        const elem: Element = if (try pointer.decode(&p.zir, ref)) |ptr| blk: {
-            sig.passing[i] = ptr.passing;
-            break :blk switch (ptr.passing) {
-                .read_only, .writable => try p.pointerElement(ptr.elem),
-                .slice, .mutable_slice => if (try pointer.decode(&p.zir, ptr.elem)) |child|
-                    try Element.sliceType(child)
-                else
-                    .{ .scalar = .{ .integer = try intType(ptr.elem) } },
-                else => return error.UnsupportedSignature,
-            };
-        } else blk: {
-            sig.passing[i] = .value;
-            if (ref.toIndex()) |index| if (p.tag(index) == .decl_val or p.tag(index) == .field_ptr_load) {
-                const named = try cache.arena.create(Signature.Named);
-                named.* = .{ .file = p.file_path, .ref = ref };
-                sig.named_params.set(i);
-                sig.aggregate_info[i] = .{ .named = named };
-                slots = try afterWords(slots, 1);
-                continue;
-            };
-            break :blk .{ .scalar = try p.callbackScalar(ref) };
+        const ptr = try pointer.decode(&p.zir, ref);
+        sig.passing[i] = if (ptr) |ty| ty.passing else .value;
+        const operand = if (ptr) |ty| ty.elem else ref;
+        const is_named = if (operand.toIndex()) |index| switch (p.tag(index)) {
+            .decl_val, .field_ptr_load, .import => true,
+            else => false,
+        } else false;
+        const elem: ?Element = switch (sig.passing[i]) {
+            .read_only, .writable => p.pointerElement(operand) catch |err| switch (err) {
+                error.UnsupportedSignature => if (is_named) null else return err,
+                else => return err,
+            },
+            .slice, .mutable_slice => if (try pointer.decode(&p.zir, operand)) |child|
+                try Element.sliceType(child)
+            else
+                .{ .scalar = .{ .integer = try intType(operand) } },
+            .value => if (is_named) null else .{ .scalar = try p.callbackScalar(ref) },
+            else => return error.UnsupportedSignature,
         };
-        sig.aggregate_info[i] = .{ .record = if (elem == .record) elem.record else null };
-        if (elem == .slice) sig.nestedSlice(i, elem.slice);
-        if (elem == .scalar) sig.scalars[i] = elem.scalar;
+        sig.setElement(i, elem orelse {
+            const named = try cache.arena.create(Signature.Named);
+            named.* = .{ .file = p.file_path, .ref = operand };
+            sig.named_params.set(i);
+            sig.aggregate_info[i] = .{ .named = named };
+            slots = try afterWords(slots, 1);
+            continue;
+        });
         slots = try afterWords(slots, sig.parameter(i).words());
     }
     if (result_type.indirectLayout() != null) _ = try afterWords(slots, 1);
@@ -2797,7 +2826,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
             if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
-            break :blk .{ .record = try resolver.fileRecord(ref, .parameter) orelse return error.UnsupportedSignature };
+            break :blk try resolver.fileRecord(ref, .parameter) orelse return error.UnsupportedSignature;
         } else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.privateScalar(ref)) |scalar| blk: {
@@ -2813,9 +2842,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) sig.floats.args.set(index);
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
-        sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
-        if (elem == .scalar) sig.scalars[index] = elem.scalar;
-        if (elem == .slice) sig.nestedSlice(index, elem.slice);
+        sig.setElement(index, elem);
         slots = try afterWords(slots, sig.parameter(index).words());
     }
     if (sig.result.indirectLayout() != null) {
@@ -2834,7 +2861,10 @@ pub fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
     const decl = p.zir.getDeclaration(index);
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return false;
-    const body = decl.value_body orelse return false;
+    return p.isThisBody(decl.value_body orelse return false);
+}
+
+fn isThisBody(p: *const Program, body: []const Inst.Index) !bool {
     return body.len == 2 and try p.result(body) == body[0].toRef() and
         p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .this;
 }
@@ -3196,7 +3226,9 @@ pub const LoopUpdates = struct {
     condition_ref: Inst.Ref,
     produces_value: bool,
     fallback: ?Inst.Ref,
-    poll: ?iteration.ErrorLoop = null,
+    /// Statement arm after the last failed test, outside the back edge.
+    exhaustion: []const Inst.Index,
+    poll: ?iteration.ErrorLoop,
 };
 
 pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, baseline: Ast.Node.Index, produces_value: bool) !LoopUpdates {
@@ -3215,15 +3247,21 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     var cond = try p.conditional(body[0]);
     const poll = if (loop.error_token != null) try iteration.errorLoop(p.tree, p.zir, loop, cond.condition, &cond.yes, cond.no) else null;
     if (poll == null and loop.payload_token != null and p.tag(cond.condition.toIndex() orelse return error.UnsupportedBody) != .is_non_null) return error.UnsupportedBody;
-    if (p.tag(cond.yes[0]) != block_tag or try p.exitTarget(cond.no[cond.no.len - 1], exit_tag) != i) return error.UnsupportedBody;
-    const fallback = if (poll == null and loop.ast.else_expr != .none) try p.result(cond.no) else null;
-    if (poll != null) {
-        if (produces_value) return error.UnsupportedBody;
-    } else if (produces_value) {
+    if (p.tag(cond.yes[0]) != block_tag) return error.UnsupportedBody;
+    const has_else = loop.ast.else_expr != .none;
+    var fallback: ?Inst.Ref = null;
+    var exhaustion: []const Inst.Index = &.{};
+    if (has_else and !produces_value) {
+        if (unroll) return error.UnsupportedBody;
+        exhaustion = if (poll) |err| err.handler else cond.no;
+    } else {
+        if (poll != null or try p.exitTarget(cond.no[cond.no.len - 1], exit_tag) != i) return error.UnsupportedBody;
         // With an explicit result type AstGen can coerce even the implicit
         // void on this unreachable edge. Only the breaks supply values.
-        if (fallback == null and cond.condition != .bool_true) return error.UnsupportedBody;
-    } else if (fallback != null or cond.no.len != 1 or try p.result(cond.no) != .void_value) return error.UnsupportedBody;
+        if (produces_value) {
+            if (has_else) fallback = try p.result(cond.no) else if (cond.condition != .bool_true) return error.UnsupportedBody;
+        } else if (cond.no.len != 1 or try p.result(cond.no) != .void_value) return error.UnsupportedBody;
+    }
     // The continue expression appears before the body in source order,
     // but its instructions follow the body block on the true edge.
     const parts = [2][]const Inst.Index{ p.blockBody(cond.yes[0]), cond.yes[1..] };
@@ -3240,7 +3278,7 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const scope: iteration.Scope = if (unroll) .inline_body else .{ .runtime_body = baseline };
     try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], scope);
     try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, .step);
-    return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback, .poll = poll };
+    return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback, .exhaustion = exhaustion, .poll = poll };
 }
 
 pub fn comparisonOp(op: Inst.Tag) ?std.math.CompareOperator {

@@ -52,6 +52,8 @@ pub fn forUpdates(block: Inst.Index, each: iteration.Loop) Program.LoopUpdates {
         .condition_ref = .none,
         .produces_value = each.fallback != null,
         .fallback = each.fallback,
+        .exhaustion = &.{},
+        .poll = null,
     };
 }
 
@@ -84,7 +86,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
     // feeds ensure_result_used, and a scope feeds neither.
     for (updates.parts) |part| for (part) |inst| switch (p.tag(inst)) {
         .dbg_var_ptr, .alloc_comptime_mut => w.locals += 1,
-        .@"try", .try_ptr, .ret_node, .ret_err_value, .condbr => w.has_return = true,
+        .@"try", .try_ptr, .ret_node, .ret_err_value, .condbr, .switch_block_err_union => w.has_return = true,
         .store_node => {
             const store = p.storeOperands(inst);
             try w.record(store.lhs, try bindings.loopStore(input.snapshot, store));
@@ -99,9 +101,9 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
             else
                 continue;
             _ = try w.walk(input, loop, bindings, depth + 1);
-            if (loop.poll) |poll| {
+            if (loop.exhaustion.len != 0) {
                 var handler = loop;
-                handler.parts = .{ poll.handler, &.{} };
+                handler.parts = .{ loop.exhaustion, &.{} };
                 _ = try w.walk(input, handler, bindings, depth + 1);
             }
         },

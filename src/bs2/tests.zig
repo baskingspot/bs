@@ -2786,6 +2786,76 @@ test "a while saves the enclosing block result before cleanup and skips the fall
     try testing.expectEqual(70, try replay.execute(&.{ 0, 0 }, &.{done}, &scratch, 64));
 }
 
+test "while statement runs else only on exhaustion and cleans each scope once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn mark(n: usize) usize { return n; }
+        \\export fn score(n: usize, stop: usize, quit: usize) usize {
+        \\    defer _ = mark(99);
+        \\    var i: usize = 0;
+        \\    var sum: usize = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        defer _ = mark(i + 10);
+        \\        if (i == stop) break;
+        \\        if (i == quit) return 70 + i;
+        \\        if (i == 1) continue;
+        \\        sum += 3;
+        \\    } else {
+        \\        @branchHint(.likely);
+        \\        defer _ = mark(88);
+        \\        sum += 20;
+        \\    }
+        \\    return sum + i;
+        \\}
+        \\export fn start() usize { return score(3, 4, 5); }
+    , "start");
+    const replay = try s.state.building.units.get("score").?.state.ready.prepareReplay();
+    var scratch: [128]u64 = undefined;
+    const marks = [_]u64{ 10, 11, 12, 13, 14 };
+    for (0..6) |n| for (0..7) |stop| for (0..7) |quit| {
+        const steps = @min(n, stop, quit);
+        const exhausted = steps == n;
+        const visits = steps + @intFromBool(!exhausted);
+        var calls: [7]ir.Call = undefined;
+        for (0..visits) |i| calls[i] = .{ .arguments = marks[i..][0..1], .result = 0 };
+        if (exhausted) calls[visits] = .{ .arguments = &.{88}, .result = 0 };
+        calls[steps + 1] = .{ .arguments = &.{99}, .result = 0 };
+        const total = 4 * steps - 3 * @as(usize, @intFromBool(steps > 1));
+        const expected = if (exhausted) total + 20 else if (steps == stop) total else 70 + steps;
+        errdefer print("n={d} stop={d} quit={d}\n", .{ n, stop, quit });
+        try testing.expectEqual(expected, try replay.execute(&.{ n, stop, quit }, calls[0 .. steps + 2], &scratch, 128));
+    };
+}
+
+test "an inner while else can supply the outer loop's only write to a local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn nested(n: usize) usize {
+        \\    var sum: usize = 0;
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        var j: usize = 0;
+        \\        while (j < i) : (j += 1) {
+        \\            if (j == 2) break;
+        \\        } else {
+        \\            sum += j + 1;
+        \\        }
+        \\    } else {
+        \\        sum += 10;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() usize { return nested(5); }
+    , "start");
+    const replay = try s.state.building.units.get("nested").?.state.ready.prepareReplay();
+    var scratch: [64]u64 = undefined;
+    for ([_]usize{ 10, 11, 13, 16, 16, 16 }, 0..) |expected, n| {
+        try testing.expectEqual(expected, try replay.execute(&.{n}, &.{}, &scratch, 128));
+    }
+}
+
 test "while true carries the break value without charging a repeat for break" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -2931,6 +3001,45 @@ test "indexed slices advance past skipped elements and array breaks bypass the s
     , "answer");
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 19 });
+}
+
+test "for returns through the shortened buffer before restoring the slice" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn write(data: [][]u8) usize {
+        \\    data[0][0] = 42;
+        \\    return data[0].len;
+        \\}
+        \\fn fill(data: [][]u8) usize {
+        \\    var n: usize = 0;
+        \\    for (data, 0..) |buf, i| {
+        \\        buf[0] = @intCast(i + 7);
+        \\        n += 1;
+        \\        if (buf.len == 1) continue;
+        \\        data[i] = buf[1..];
+        \\        defer data[i] = buf;
+        \\        return n + write(data[i..]);
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn answer() u8 {
+        \\    var bytes = [4]u8{0, 0, 0, 0};
+        \\    var data: [3][]u8 = undefined;
+        \\    data[0] = bytes[0..1];
+        \\    data[1] = bytes[1..3];
+        \\    data[2] = bytes[3..4];
+        \\    if (fill(data[0..0]) != 0 or fill(data[0..1]) != 1) return 1;
+        \\    if (fill(&data) != 3 or data[1].len != 2 or data[1][0] != 8) return 2;
+        \\    if (bytes[0] != 7 or bytes[3] != 0) return 3;
+        \\    return bytes[2];
+        \\}
+    , "answer");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
 }
 
 test "nested loops seed fresh counters from each row and expand inline updates in order" {

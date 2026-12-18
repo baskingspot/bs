@@ -8,6 +8,44 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "dispatch pointers bind imported records independently of layout availability" {
+    const root =
+        \\const Reader = @import("Reader.zig");
+        \\fn ops() Ops { return .{ .send = @import("target.zig").send }; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+    ;
+    const writable = root ++ "const Ops = struct { send: *const fn (*Reader) u8 };";
+    const target =
+        \\const R = @import("alias.zig").T;
+        \\pub fn send(x: *R) u8 { return pass(x); }
+        \\fn pass(x: *const R) u8 { _ = x; return 1; }
+    ;
+    const incomplete = "n: u8, field: ?*u8,";
+    const alias = "pub const T = @import(\"Reader.zig\");";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = writable },
+        .{ .path = "target.zig", .bytes = target },
+        .{ .path = "alias.zig", .bytes = alias },
+        .{ .path = "Reader.zig", .bytes = incomplete },
+        .{ .path = "Other.zig", .bytes = incomplete },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[2].bytes = "pub const T = @import(\"Other.zig\");";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = alias;
+    files[0].bytes = root ++ "const Ops = struct { send: *const fn (*const Reader) u8 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = writable;
+    files[1].bytes = "pub fn send(x: *const @import(\"Reader.zig\")) u8 { _ = x; return 1; }";
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[1].bytes = "pub fn send(x: *@import(\"Reader.zig\")) u8 { return x.n; }";
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    files[3].bytes = "n: u8,";
+    try tests.checkFiles(&s, &files, "start", 37);
+}
+
 test "callback enum arguments rebind the prototype, target and value independently" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -231,6 +269,47 @@ test "constant record pointers relocate projected callbacks on fresh and replay"
     try testing.expectEqual(4, s.committed.?.units.count());
     try tests.checkSource(&s, two ++ changed ++ caller, "start", 45);
     try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "overridden callback defaults demand bodies without replacing table slots on replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const T = struct { cb: *const fn(u8) u8 = ";
+    const caller =
+        \\ };
+        \\const R = struct { ops: *const T };
+        \\fn chosen(x: u8) u8 { return x + 4; }
+        \\export fn start() u8 {
+        \\    const r = R{ .ops = &.{ .cb = chosen } };
+        \\    return r.ops.cb(5);
+        \\}
+    ;
+    const source = head ++ "fallback" ++ caller;
+    const valid = "fn fallback(x: u8) u8 { return x * 3; }";
+    const invalid = "fn fallback(_: u8) u8 { @compileError(\"bad body\"); }";
+    try tests.checkSource(&s, source ++ valid, "start", 9);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try testing.expectError(error.ComptimeError, s.begin(source ++ invalid, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn fallback(_: i8) u8 { return 7; }", "start"));
+    try tests.checkSource(&s, source ++ "fn fallback(x: u8) u8 { return x * 2; }", "start", 9);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, head ++ "chosen" ++ caller ++ invalid, "start", 9);
+    try testing.expectEqual(2, s.committed.?.units.count());
+}
+
+test "layout queries demand callback defaults even when a scalar keeps the same size" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const record = "const T = struct { cb: *const fn(u8) u8 = fallback };";
+    const invalid = "fn fallback(_: u8) u8 { @compileError(\"bad body\"); }";
+    const caller = "export fn start() u8 { return size; }";
+    const layout = record ++ caller ++ "const size = @sizeOf(T);";
+    const literal = record ++ caller ++ "const size = 8;" ++ invalid;
+    try tests.checkSource(&s, literal, "start", 8);
+    try testing.expectError(error.ComptimeError, s.begin(layout ++ invalid, "start"));
+    try tests.checkSource(&s, layout ++ "fn fallback(x: u8) u8 { return x; }", "start", 8);
+    try tests.checkSource(&s, literal, "start", 8);
+    try testing.expectError(error.ComptimeError, s.begin(record ++ invalid ++ "export fn start() u8 { return @sizeOf(T); }", "start"));
 }
 
 test "record callbacks retain their signatures and rebind default targets" {
@@ -979,7 +1058,8 @@ test "many pointers preserve the element type and can only lose write access" {
     const take = "fn take(p: [*]u16) usize { return read(p); } ";
     const main = "export fn main() usize { var a = [_]u16{1,2,3}; a[0] = 4; return relay(&a); }";
     try tests.checkSource(&s, read ++ take ++ "fn relay(xs: []u16) usize { return take(xs[1..].ptr) - @intFromPtr(xs.ptr); } " ++ main, "main", 2);
-    inline for (.{ "read(xs)", "take(xs.ptr)", "read(&xs[0])", "@intFromPtr(xs)" }) |expr| {
+    try tests.checkSource(&s, read ++ take ++ "fn relay(xs: []u16) usize { return take(xs.ptr + (xs.len - 1)) - @intFromPtr(xs.ptr); } " ++ main, "main", 4);
+    inline for (.{ "read(xs)", "take(xs.ptr)", "take(xs.ptr + 1)", "read(&xs[0])", "@intFromPtr(xs)" }) |expr| {
         try testing.expectError(error.TypeMismatch, s.begin(read ++ take ++ "fn relay(xs: []const u16) usize { return " ++ expr ++ "; } " ++ main, "main"));
     }
     inline for (.{ "read(&[_]i16{1})", "read(&[_]u8{1})", "read([_]u16{1})", "take(&[_]u16{1})", "@intFromPtr(1)" }) |expr| {

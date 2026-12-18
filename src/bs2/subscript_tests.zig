@@ -133,9 +133,31 @@ test "nested slice calls preserve independent access to slots and bytes" {
     , "main", 232);
 }
 
+test "nested slice arguments capture runtime bytes and descriptors in order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(p: *u8) u8 { p.* += 1; return p.*; }
+        \\fn read(rows: []const []const u8, n: u8) usize {
+        \\    return rows[0][0] * 10 + rows[0].len + rows[rows.len - 1][0] + n;
+        \\}
+        \\fn probe(f: *const fn ([]const []const u8, u8) usize, byte: u8, bytes: []const u8) usize {
+        \\    var i: u8 = 0;
+        \\    const a = read(&.{&.{byte}}, 0);
+        \\    const b = f(&.{bytes}, 0);
+        \\    const c = f(&.{&.{next(&i)}, &.{next(&i)}}, next(&i));
+        \\    return a + b + c;
+        \\}
+        \\export fn main() usize { return probe(read, 4, "\x05x"); }
+    , "main", 118);
+}
+
 test "nested slice coercion cannot grant writes to either level" {
     var s = Session.init(gpa);
     defer s.deinit();
+    const temporary = "fn pass(byte: u8) usize { return f(&.{&.{byte}}); } export fn main() usize { return pass(42); }";
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(rows: [][]const u8) usize { return rows.len; }" ++ temporary, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(rows: []const []u8) usize { return rows.len; }" ++ temporary, "main"));
     const main = "export fn main() usize { var a: [2]u8 = undefined; var rows: [1][]u8 = undefined; rows[0] = &a; f(&rows); return rows[0].len; }";
     try testing.expectError(error.TypeMismatch, s.begin("fn f(rows: [][]const u8) void { rows[0] = \"hi\"; }" ++ main, "main"));
     try testing.expectError(error.UnsupportedBody, s.begin("fn f(rows: []const []const u8) void { rows[0] = \"hi\"; }" ++ main, "main"));
@@ -145,6 +167,11 @@ test "nested slice coercion cannot grant writes to either level" {
 test "nested calls cannot return or publish a stack borrow" {
     var s = Session.init(gpa);
     defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn first(rows: []const []const u8) []const u8 { return rows[0]; }
+        \\fn leak(byte: u8) []const u8 { return first(&.{&.{byte}}); }
+        \\export fn main() u8 { return leak(42)[0]; }
+    , "main"));
     try testing.expectError(error.UnsupportedBody, s.begin(
         \\fn first(rows: []const []const u8) []const u8 { return rows[0]; }
         \\fn leak() []const u8 {

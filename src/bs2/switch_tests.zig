@@ -7,6 +7,46 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a terminating switch prong runs its loop before returning an error" {
+    const sink =
+        \\const Sink = @This();
+        \\buf: []u8,
+        \\pub fn put(s: *Sink, parts: []const []const u8) error{Full}!usize {
+        \\    switch (parts.len) {
+        \\        0 => return 0,
+        \\        1 => { s.buf[0] = parts[0][0]; return error.Full; },
+        \\        else => {
+        \\            for (0..parts.len) |i| {
+        \\                if (i == s.buf.len) return error.Full;
+        \\                s.buf[i] = parts[i][0];
+        \\            }
+        \\            unreachable;
+        \\        },
+        \\    }
+        \\}
+    ;
+    const root =
+        \\const Sink = @import("Sink.zig");
+        \\export fn start() usize {
+        \\    var buf = [_]u8{ 0, 0 };
+        \\    var s: Sink = undefined;
+        \\    s.buf = &buf;
+        \\    var parts: [3][]const u8 = undefined;
+        \\    parts[0] = "A";
+        \\    parts[1] = "Z";
+        \\    parts[2] = "!";
+        \\    const n = s.put(&parts) catch 3;
+        \\    return n + buf[0] + buf[1];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "Sink.zig", .bytes = sink },
+    }, "start", 158);
+}
+
 test "selected try propagates only the chosen failure and array literals write in order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -184,6 +184,14 @@ pub fn callStatement(zir: Zir, inst: Inst.Index) bool {
     };
 }
 
+/// AstGen emits no ensure_result_used for an unlabeled statement block.
+/// Other blocks, such as a value nested in an initializer, consume no slot.
+pub fn scopeStatement(tree: Ast, node: Node, remaining: []const Node) bool {
+    if (remaining.len == 0 or remaining[0] != node) return false;
+    var buf: [2]Node = undefined;
+    return tree.blockStatements(&buf, node) != null and !tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon });
+}
+
 pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, scope: Scope) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
     var counter = false;
@@ -193,12 +201,21 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         if (scope != .step) {
             while (n < statements.len and tree.nodeTag(statements[n]) == .@"defer") : (n += 1) {
                 const action = tree.nodeData(statements[n]).node;
-                if (tree.nodeTag(action) != .assign) return error.UnsupportedBody;
+                if (!assignment(tree, action)) return error.UnsupportedBody;
             }
         }
         const inst = body[pos];
         const tag = z.tag(inst);
         switch (tag) {
+            .block => {
+                if (scope == .runtime_body and scopeStatement(tree, z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body), statements[n..])) n += 1;
+                continue;
+            },
+            .ret_node, .ret_err_value, .condbr => {
+                if (scope != .runtime_body or pos + 1 != body.len or n + 1 != statements.len or tree.nodeTag(statements[n]) != .@"return") return error.UnsupportedBody;
+                n += 1;
+                continue;
+            },
             .call, .field_call, .builtin_call => if (!callStatement(zir, inst)) continue,
             .memset, .memcpy, .memmove => {
                 if (scope != .runtime_body or n == statements.len or z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body) != statements[n]) return error.UnsupportedBody;

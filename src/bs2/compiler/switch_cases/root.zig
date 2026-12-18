@@ -30,7 +30,12 @@ pub const Arm = struct {
     body: []const Inst.Index,
     result: Inst.Ref,
     index: Zir.UnwrappedSwitchBlock.Case.Index,
-    forwarded_error: ?[]const u8 = null,
+    terminal_statements: bool,
+    forwarded_error: ?[]const u8,
+
+    pub fn init(body: []const Inst.Index, result: Inst.Ref, index: Zir.UnwrappedSwitchBlock.Case.Index) Arm {
+        return .{ .body = body, .result = result, .index = index, .terminal_statements = false, .forwarded_error = null };
+    }
 };
 
 pub const Selection = struct {
@@ -205,7 +210,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         if (!residual and fallback.capture != .none and !(mode == .literal_expression and fallback.capture == .by_val)) return error.UnsupportedExpression;
         if (fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
         if (residual) break :blk try reader.forward(fallback.body, .@"else", block);
-        if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef(), .index = .@"else" };
+        if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
         break :blk try reader.arm(fallback.body, .@"else");
     } else if (named) null else return error.UnsupportedExpression;
     // Only forwarded groups need one exit per name. A residual capture
@@ -337,23 +342,25 @@ const Reader = struct {
             reader.target = i;
             body = nested;
         }
-        if (directExit(r.zir, body, .@"unreachable")) |trap|
-            return .{ .body = body, .result = trap.toRef(), .index = index };
+        if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
         // Statement lowering visits the whole body, including its stores.
         if (r.mode == .statement) {
             if (try r.result(body, .@"break") != .void_value) return error.UnsupportedBody;
-            return .{ .body = body, .result = .void_value, .index = index };
+            return .init(body, .void_value, index);
         }
         if (body.len != 0) {
             const last = body[body.len - 1];
-            if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error)
-                return .{ .body = body, .result = last.toRef(), .index = index };
+            if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error) return .init(body, last.toRef(), index);
         }
         const exits = r.mode == .returns or r.mode == .catch_return;
         const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union;
         const value = if (exits) blk: {
             if (body.len == 0) return error.UnsupportedBody;
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
+            // An ordinary switch statement must run the whole prong before
+            // returning or trapping, including stores and loops.
+            if (!catching and (end.tag == .ret_node or end.tag == .ret_err_value or end.tag == .@"unreachable"))
+                return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
             if (end.tag == .@"break" and r.mode == .catch_return) break :blk try r.result(body, .@"break");
             if (end.tag == .condbr and catching) {
                 const test_ref = r.zir.extraData(Inst.CondBr, end.data.pl_node.payload_index).data.condition;
@@ -362,8 +369,7 @@ const Reader = struct {
                 if (test_inst.tag != .ret_is_non_err) return error.UnsupportedBody;
                 break :blk test_inst.data.un_node.operand;
             }
-            if (end.tag == .@"break" and try r.result(body, .@"break") == .void_value)
-                return .{ .body = body, .result = .void_value, .index = index };
+            if (end.tag == .@"break" and try r.result(body, .@"break") == .void_value) return .init(body, .void_value, index);
             if (end.tag == .ret_err_value) break :blk body[body.len - 1].toRef();
             if (end.tag != .ret_node) return error.UnsupportedBody;
             break :blk end.data.un_node.operand;
@@ -452,7 +458,7 @@ const Reader = struct {
             .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {},
             else => return error.UnsupportedExpression,
         };
-        return .{ .body = body, .result = value, .index = index };
+        return .init(body, value, index);
     }
 
     fn qualified(r: Reader, body: []const Inst.Index, ref: Inst.Ref, labels: anytype) !i128 {

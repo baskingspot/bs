@@ -9,6 +9,50 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "short reads replace the slice descriptor and accumulate only successful calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const Reader = struct { calls: usize, fail: bool };
+        \\fn next(r: *Reader, data: [][]u8) error{Failed, End}!usize {
+        \\    r.calls += 1;
+        \\    if (r.calls == 3) {
+        \\        if (r.fail) return error.Failed;
+        \\        return error.End;
+        \\    }
+        \\    data[0][0] = @intCast(data[0].len + 10);
+        \\    return 1;
+        \\}
+        \\fn fill(r: *Reader, buffer: []u8) error{Failed}!usize {
+        \\    if (buffer.len == 0) {
+        \\        @branchHint(.likely);
+        \\        return 0;
+        \\    }
+        \\    var i: usize = 0;
+        \\    var data: [1][]u8 = undefined;
+        \\    while (true) {
+        \\        data[0] = buffer[i..];
+        \\        i += next(r, &data) catch |err| switch (err) {
+        \\            error.End => return i,
+        \\            error.Failed => |e| return e,
+        \\        };
+        \\        if (i == buffer.len) return i;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [3]u8{ 1, 2, 3 };
+        \\    var r = Reader{ .calls = 0, .fail = false };
+        \\    const n = fill(&r, &buf) catch return 1;
+        \\    if (n != 2 or r.calls != 3 or buf[0] != 13 or buf[1] != 12 or buf[2] != 3) return 2;
+        \\    var bad = Reader{ .calls = 0, .fail = true };
+        \\    const m = fill(&bad, &buf) catch return 42;
+        \\    return @intCast(m);
+        \\}
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "error while polls once per step and only handles exhaustion" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -249,6 +293,63 @@ test "a guarded loop carries switch writes and propagates a discarded try throug
     try tests.checkSource(&s, source ++ "export fn main() u8 { return run(\"\\x07\\x09\"); }", "main", 10);
     try tests.checkSource(&s, source ++ "export fn main() u8 { return run(\"\\x09\\x07\"); }", "main", 20);
     try tests.checkSource(&s, source ++ "export fn main() u8 { return run(\"\\x01\\x00\\x02\\x03\"); }", "main", 8);
+}
+
+test "discarding a try in a loop preserves each write and exits on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Failed};
+        \\fn drain(n: *u8, stop: u8) E!usize {
+        \\    n.* -= 1;
+        \\    if (n.* == stop) return error.Failed;
+        \\    return 99;
+        \\}
+        \\fn flush(n: *u8, stop: u8, f: *const fn (*u8, u8) E!usize) E!void {
+        \\    while (n.* != 0) _ = try f(n, stop);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 3;
+        \\    flush(&n, 4, drain) catch return 1;
+        \\    if (n != 0) return 2;
+        \\    n = 5;
+        \\    flush(&n, 2, drain) catch return n + 40;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
+test "a nested loop scope restores the hidden tail before the next statement or a failed return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Buffer = struct { end: usize, calls: usize };
+        \\fn drain(b: *Buffer, stop: usize) error{Failed}!void {
+        \\    b.calls += 1;
+        \\    if (b.calls == stop) return error.Failed;
+        \\    b.end -= 1;
+        \\}
+        \\fn run(b: *Buffer, stop: usize) !usize {
+        \\    var sum: usize = 0;
+        \\    while (b.end > 2) {
+        \\        {
+        \\            const tail = b.end - 2;
+        \\            b.end = 2;
+        \\            defer b.end += tail;
+        \\            try drain(b, stop);
+        \\        }
+        \\        sum += b.end;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() usize {
+        \\    var b = Buffer{ .end = 5, .calls = 0 };
+        \\    const n = run(&b, 4) catch return 1;
+        \\    if (n != 9 or b.end != 2 or b.calls != 3) return 2;
+        \\    b.end = 7;
+        \\    return run(&b, 5) catch b.end * 10 + b.calls;
+        \\}
+    , "start", 65);
 }
 
 test "a comptime switch selects the decoder used by a fallible loop" {
@@ -617,6 +718,34 @@ test "captured error aliases compare by name even through anyerror" {
     try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { _ = error.Bad; return 0; }", "main"));
 }
 
+test "statement catch checks the error and the call's writes across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const read =
+        \\fn read(x: u8, n: *u8) error{EndOfStream,Other}!void {
+        \\    n.* += 1;
+        \\    if (x == 0) return error.EndOfStream;
+        \\    if (x == 1) return error.Other;
+        \\}
+    ;
+    const check =
+        \\fn check(x: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    read(x, &n) catch |e| {
+        \\        if (e != error.EndOfStream or n != 1) return 1;
+        \\        if (x != 0) return 2;
+        \\        return 7;
+        \\    };
+        \\    return n + 3;
+        \\}
+        \\export fn main() u8 { return check(0) * 20 + check(1) * 5 + check(2); }
+    ;
+    try tests.checkSource(&s, read ++ check, "main", 149);
+    try testing.expectError(error.TypeMismatch, s.begin("fn read(_: u8, _: *u8) error{EndOfStream}!u8 { return 9; }" ++ check, "main"));
+    try tests.checkSource(&s, "fn read(_: u8, _: *u8) error{EndOfStream}!void { return error.EndOfStream; }" ++ check, "main", 26);
+    try tests.checkSource(&s, read ++ check, "main", 149);
+}
+
 test "discarded catch evaluates once and traps only on the wrong error" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -647,6 +776,101 @@ test "nested try reads a slice length into a wide result only on success" {
         \\fn add(ok: bool) !usize { return 10 + (try size(ok)); }
         \\export fn main() usize { return (add(true) catch 1) + (add(false) catch 7); }
     , "main", 20);
+}
+
+test "catch switch bindings join direct and callback payloads with recovery values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\const E = error{Cold, Hot};
+        \\fn read(x: u8) E!u8 {
+        \\    if (x == 0) return error.Cold;
+        \\    if (x == 1) return error.Hot;
+        \\    return x;
+        \\}
+        \\fn apply(cb: *const fn (u8) E!u8, x: u8) u16 {
+        \\    const a: u16 = cb(x) catch |e| switch (e) {
+        \\        error.Hot => 901,
+        \\        error.Cold => 407,
+        \\        else => unreachable,
+        \\    };
+        \\    const b = read(x) catch |e| switch (e) {
+        \\        error.Cold => 43,
+        \\        else => return a + 97,
+        \\    };
+        \\    return a + b;
+        \\}
+        \\export fn probe(x: u8) u16 { return apply(&read, x); }
+        \\export fn start() u8 { return @truncate(probe(0)); }
+    , "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..256) |x| {
+        const expected = switch (x) {
+            0 => 450,
+            1 => 998,
+            else => 2 * x,
+        };
+        try testing.expectEqual(expected, try graph.execute(&.{x}, &frames, &scratch, .{ .blocks = 64 }, &mem));
+    }
+}
+
+test "a read catch operand only recovers exhaustion after progress" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\const Reader = struct { mode: usize, calls: usize };
+        \\const Error = error{ReadFailed, EndOfStream};
+        \\fn script(r: *Reader, data: [][]u8) Error!usize {
+        \\    r.calls += 1;
+        \\    data[0][0] = 91;
+        \\    if (r.mode == 1) return error.EndOfStream;
+        \\    if (r.mode == 2) return error.ReadFailed;
+        \\    return 2;
+        \\}
+        \\fn readVec(r: *Reader, data: [][]u8, n: usize, read: *const fn (*Reader, [][]u8) Error!usize) error{EndOfStream, ReadFailed}!usize {
+        \\    const buf = data[0];
+        \\    data[0] = buf[n..];
+        \\    defer data[0] = buf;
+        \\    errdefer r.calls += 10;
+        \\    return n + (read(r, data) catch |err| switch (err) {
+        \\        error.EndOfStream => if (n == 0) return error.EndOfStream else 0,
+        \\        error.ReadFailed => |e| return e,
+        \\    });
+        \\}
+        \\export fn probe(n: usize, mode: usize) usize {
+        \\    var r = Reader{ .calls = 0, .mode = mode };
+        \\    var buf = [5]u8{ 1, 2, 3, 4, 5 };
+        \\    var data: [1][]u8 = undefined;
+        \\    data[0] = &buf;
+        \\    const v = readVec(&r, &data, n, script) catch |err| switch (err) {
+        \\        error.EndOfStream => 80,
+        \\        error.ReadFailed => 90,
+        \\    };
+        \\    if (data[0].len != 5 or data[0][n] != 91) return 0;
+        \\    return 100 * r.calls + v;
+        \\}
+        \\export fn start() u8 { return @truncate(probe(0, 0)); }
+    , "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [512]u64 = undefined;
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..4) |n| {
+        const outcomes = [_]error{ EndOfStream, ReadFailed }!usize{ n + 2, if (n == 0) error.EndOfStream else n, error.ReadFailed };
+        for (outcomes, 0..) |outcome, mode| {
+            const expected: usize = if (outcome) |v| 100 + v else |err| switch (err) {
+                error.EndOfStream => 1100 + 80,
+                error.ReadFailed => 1100 + 90,
+            };
+            var invocation = mem;
+            try testing.expectEqual(expected, try graph.execute(&.{ n, mode }, &frames, &scratch, .{ .blocks = 64 }, &invocation));
+        }
+    }
 }
 
 test "a returned catch switch remaps one error and forwards another by name" {
