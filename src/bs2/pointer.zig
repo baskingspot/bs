@@ -112,10 +112,12 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     }
     var flags = ptr.flags;
     flags.is_mutable = false;
+    if (ptr.size == .one) flags.is_volatile = false;
     if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
     const info = zir.extraData(Inst.PtrType, ptr.payload_index);
+    if (ptr.flags.is_volatile) _ = try Program.intType(info.data.elem_type);
     const passing: Passing = switch (ptr.size) {
-        .one => if (ptr.flags.is_mutable) .writable else .read_only,
+        .one => .forSingle(ptr.flags.is_mutable, ptr.flags.is_volatile),
         .c => if (ptr.flags.is_mutable) .mutable_c else .c,
         .many => .forMany(!ptr.flags.is_mutable, false),
         .slice => .forSlice(!ptr.flags.is_mutable, false),

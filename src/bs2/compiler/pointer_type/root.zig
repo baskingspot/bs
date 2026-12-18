@@ -23,6 +23,25 @@ pub const Passing = enum {
     array_value,
     read_only,
     writable,
+    volatile_read_only,
+    volatile_writable,
+
+    pub fn forSingle(writable: bool, is_volatile: bool) Passing {
+        if (is_volatile) return if (writable) .volatile_writable else .volatile_read_only;
+        return if (writable) .writable else .read_only;
+    }
+
+    pub fn isVolatile(self: Passing) bool {
+        return self == .volatile_writable or self == .volatile_read_only;
+    }
+
+    pub fn isSingle(self: Passing) bool {
+        return self == .writable or self == .read_only or self.isVolatile();
+    }
+
+    pub fn writableSingle(self: Passing) bool {
+        return self == .writable or self == .volatile_writable;
+    }
 
     pub fn words(self: Passing) usize {
         return if (self == .minimal) 4 else if (self.isSlice()) 2 else 1;

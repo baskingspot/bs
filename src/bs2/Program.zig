@@ -1708,7 +1708,17 @@ pub const Result = union(enum) {
     error_record: struct { payload: *const Record, errors: ?ErrorSet },
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet },
 
-    pub const Single = struct { child: Int, writable: bool, array_len: ?u32 = null };
+    pub const Single = struct {
+        child: Int,
+        writable: bool,
+        is_volatile: bool,
+        array_len: ?u32,
+
+        fn scalar(child: Int, passing: pointer.Passing) Single {
+            assert(passing.isSingle());
+            return .{ .child = child, .writable = passing.writableSingle(), .is_volatile = passing.isVolatile(), .array_len = null };
+        }
+    };
     pub const OptionalSingle = struct { child: Element, writable: bool, is_c: bool };
     pub const Slice = struct {
         elem: Element,
@@ -1723,7 +1733,7 @@ pub const Result = union(enum) {
 
     fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode) Single {
         assert(mode != .value);
-        return .{ .child = ty.elem.integer, .writable = mode == .writable, .array_len = ty.len };
+        return .{ .child = ty.elem.integer, .writable = mode == .writable, .is_volatile = false, .array_len = ty.len };
     }
 
     pub fn borrowsScalar(r: Result) bool {
@@ -1897,6 +1907,7 @@ pub const TypeValue = union(enum) {
     single_pointer: struct {
         child: union(enum) { scalar: Scalar, empty_tuple },
         writable: bool,
+        is_volatile: bool,
         optional: bool,
         alignment: ?std.mem.Alignment,
     },
@@ -2483,8 +2494,7 @@ pub const Factory = struct {
         if (ty == .pointer and ptr.passing.isSlice() and !ptr.passing.terminated())
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
         const child = try ty.integer();
-        if (ptr.passing == .writable or ptr.passing == .read_only)
-            return .{ .single = .{ .child = child, .writable = ptr.passing == .writable } };
+        if (ptr.passing.isSingle()) return .{ .single = .scalar(child, ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = child } }, .passing = ptr.passing } };
     }
@@ -4130,8 +4140,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     } else if (if (info.inferred_error_set) null else try pointer.decode(&p.zir, result_ref)) |ptr| blk: {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         if (ptr.passing.isMany()) break :blk .{ .slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing } };
-        if (ptr.passing == .writable or ptr.passing == .read_only)
-            break :blk .{ .single = .{ .child = try intType(ptr.elem), .writable = ptr.passing == .writable } };
+        if (ptr.passing.isSingle()) break :blk .{ .single = .scalar(try intType(ptr.elem), ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         if (nested and ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
         const elem = if (try pointer.decode(&p.zir, ptr.elem)) |child| try Element.sliceType(child) else try p.element(ptr.elem);
@@ -4152,12 +4161,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         };
         if (try p.resultRecord(ty.payload, resolver, context)) |record| break :blk .{ .error_record = .{ .payload = record, .errors = set } };
         if (try pointer.decode(&p.zir, ty.payload)) |ptr| {
-            if (ptr.passing == .writable or ptr.passing == .read_only) {
+            if (ptr.passing.isSingle()) {
                 const child = if (ptr.elem.toIndex()) |elem|
                     try (try (context orelse return error.UnsupportedSignature).factory.capturedArgument(p, elem)).integer()
                 else
                     try intType(ptr.elem);
-                break :blk .{ .error_single = .{ .payload = .{ .child = child, .writable = ptr.passing == .writable }, .errors = set } };
+                break :blk .{ .error_single = .{ .payload = .scalar(child, ptr.passing), .errors = set } };
             }
             if (!ptr.passing.isSlice() and !ptr.passing.isMany()) return error.UnsupportedSignature;
             const slice: Result.Slice = if (ptr.elem.toIndex()) |elem|
@@ -4464,7 +4473,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         } else if ((passing.isSlice() and ref.toIndex() == null) or
             (decl.linkage == .normal and passing.isMany() and (ref == .u0_type or ref == .void_type)))
             try p.element(ref)
-        else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
+        else if (passing.isSingle() or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.parameterScalar(ref)) |scalar| blk: {
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;

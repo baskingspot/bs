@@ -31,6 +31,113 @@ test "whole receiver stores preserve the snapshot taken before either write" {
     , "start", 9);
 }
 
+test "volatile scalar accesses retain order and discarded reads through x86" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn step(p: *volatile u32, q: *const volatile u8) u32 {
+        \\    _ = @TypeOf(p.*);
+        \\    _ = q.*;
+        \\    p.* = 7;
+        \\    _ = p.*;
+        \\    _ = q.*;
+        \\    p.* += 5;
+        \\    const plain = @volatileCast(p);
+        \\    return plain.*;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    var trace: std.ArrayList(u8) = .empty;
+    for (job.input.values) |v| switch (v.kind) {
+        .load => |l| try trace.append(arena.allocator(), if (!l.is_volatile) 'r' else if (v.width == .byte) 'B' else 'R'),
+        .store => |w| try trace.append(arena.allocator(), if (w.is_volatile) 'W' else 'w'),
+        else => {},
+    };
+    try testing.expectEqualStrings("BWRBRWr", trace.items);
+
+    // This leaf has no other indirect accesses. Inspect the actual MOVs,
+    // since final memory alone can't distinguish a missing discarded read.
+    const code = (try job.run()).code.bytes;
+    const byte_read = "\x0f\xb6\x00";
+    const read = "\x8b\x00";
+    const write = "\x89\x01";
+    try testing.expectEqual(2, std.mem.count(u8, code, byte_read));
+    try testing.expectEqual(3, std.mem.count(u8, code, read));
+    try testing.expectEqual(2, std.mem.count(u8, code, write));
+    var rest = code;
+    for ([_][]const u8{ byte_read, write, read, byte_read, read, write, read }) |op| {
+        const at = std.mem.find(u8, rest, op) orelse return error.MissingAccess;
+        rest = rest[at + op.len ..];
+    }
+}
+
+test "volatile scalar borrows preserve const and reject implicit qualifier loss" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: *const volatile u32) u32 { return p.*; }
+        \\export fn answer() u8 {
+        \\    var n: u32 = 5;
+        \\    const p: *volatile u32 = &n;
+        \\    const c: *const volatile u32 = p;
+        \\    const q = @volatileCast(c);
+        \\    if (@TypeOf(q) != *const u32 or @TypeOf(c) == *const u32) return 1;
+        \\    if (!@typeInfo(@TypeOf(c)).pointer.attrs.@"volatile") return 2;
+        \\    const before = read(c);
+        \\    p.* += 7;
+        \\    return @intCast(before + q.*);
+        \\}
+    , "answer", 17);
+    inline for (.{
+        "const q: *const u32 = p; _ = q;",
+        "const q: ?*u32 = p; _ = q;",
+        "const q: [*c]u32 = p; _ = q;",
+        "const q: *[1]u32 = p; _ = q;",
+        "var q: *u32 = &n; q = p; _ = q.*;",
+        "const q: [*]u32 = @ptrCast(p); _ = q;",
+        "const q: *i32 = @ptrCast(p); _ = q;",
+        "const c: *const volatile u32 = p; const q = @volatileCast(c); q.* = 2;",
+        "const c: *const volatile u32 = p; c.* = 2;",
+        "const q: *const u32 = @constCast(p); _ = q;",
+        "_ = read(p);",
+    }) |bad| {
+        const src = "fn read(p: *const u32) u32 { return p.*; } export fn answer() u8 { var n: u32 = 5; const p: *volatile u32 = &n; " ++ bad ++ " return 0; }";
+        try testing.expectError(error.TypeMismatch, s.begin(src, "answer"));
+    }
+}
+
+test "volatile field borrows retain their qualifiers and lifetime across calls and rebinding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u32, b: u32 };
+        \\fn update(p: *volatile u32) *const volatile u32 {
+        \\    p.* += 11;
+        \\    return p;
+        \\}
+        \\export fn start() u8 {
+        \\    var pair = Pair{ .a = 20, .b = 37 };
+        \\    const first: *volatile u32 = &pair.a;
+        \\    var p = first;
+        \\    const saved = update(p);
+        \\    p = &pair.b;
+        \\    p.* = saved.* + p.*;
+        \\    if (@TypeOf(p) != *volatile u32 or @TypeOf(saved) != *const volatile u32) return 1;
+        \\    if (first != saved or p == first or pair.a != 31 or pair.b != 68) return 2;
+        \\    return @intCast(p.*);
+        \\}
+    , "start", 68);
+    inline for (.{ "id(&x)", "@ptrFromInt(@intFromPtr(&x))" }) |init| {
+        const src = "fn id(p: *volatile u32) *volatile u32 { return p; } " ++
+            "fn leak() *u32 { var x: u32 = 2; const p: *volatile u32 = " ++ init ++ "; return @volatileCast(p); } " ++
+            "export fn start() u32 { return leak().*; }";
+        try testing.expectError(error.UnsupportedBody, s.begin(src, "start"));
+    }
+}
+
 test "pointer type equality preserves qualifiers, child identity and array sentinels" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3355,7 +3462,7 @@ test "C signatures reject single pointer results, non-ABI borrows and aggregate 
         try testing.expectError(error.UnsupportedSignature, s.begin("const R = struct { x: u8 }; extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }
     try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f([*]u8) u8; export fn start() u8 { return f(); }", "start"));
-    inline for (.{ "[]const u8", "R", "*bool", "**u8", "[*]bool", "[*c]volatile u8", "*volatile u8", "*allowzero u8", "*align(1) u32" }) |ty| {
+    inline for (.{ "[]const u8", "R", "*bool", "**u8", "[*]bool", "[*c]volatile u8", "*volatile R", "*allowzero u8", "*align(1) u32" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }

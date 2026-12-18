@@ -474,8 +474,10 @@ pub const Value = struct {
         client_request: struct { ptr: Ref, default: Ref },
         alloc: Layout,
         data: u32,
-        load: struct { ptr: Ref, offset: u32 },
-        store: struct { ptr: Ref, offset: u32, value: Ref },
+        /// A volatile access executes exactly once in program order, even
+        /// when its result is unused. It does not imply atomic ordering.
+        load: struct { ptr: Ref, offset: u32, is_volatile: bool = false },
+        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false },
         /// Naturally aligned, in program order. Loads and RMWs always
         /// provide seq_cst; only stores need a weaker variant on x86.
         atomic_load: Ref,
