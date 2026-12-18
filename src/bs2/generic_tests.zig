@@ -1,12 +1,14 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
-const gpa = testing.allocator;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
 test "noinline calls keep separate bodies across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     inline for (.{ "7", "8" }, 0..) |expected, revision| {
@@ -27,6 +29,9 @@ test "noinline calls keep separate bodies across edits" {
 }
 
 test "noinline preserves noalias checks and runtime arguments" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -41,6 +46,9 @@ test "noinline preserves noalias checks and runtime arguments" {
 }
 
 test "always_inline cannot expand a noinline function" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.UnsupportedSignature, s.begin(
@@ -64,6 +72,9 @@ test "anytype slice results preserve mutability and stride on replay" {
         \\    return a[0] + pass(src)[1] + pass(small)[0] + view.len;
         \\}
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, caller ++ "\nfn part(xs: anytype) @TypeOf(xs) { return xs; }", "start", 352);
@@ -72,6 +83,9 @@ test "anytype slice results preserve mutability and stride on replay" {
 }
 
 test "anytype preserves slice borrows and does not coerce array pointers" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const funcs =
@@ -88,6 +102,9 @@ test "anytype preserves slice borrows and does not coerce array pointers" {
 }
 
 test "generic floats preserve precision and signed zero across specializations" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -154,6 +171,9 @@ test "comptime fields specialize by resolved value and replay changed defaults" 
 }
 
 test "comptime option enums follow imports and compare by declaration across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const root: Session.Source = .{ .path = "root.zig", .bytes =
@@ -199,6 +219,9 @@ test "optional byte fields preserve the payload across edits and distinguish equ
 }
 
 test "invalid option defaults fail even when overridden" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix = "fn read(comptime o: struct { n: u8 = ";
@@ -237,6 +260,9 @@ test "mixed generic arguments leave the seventh slot for the wide optional statu
     try checkRevisions(&cases);
     // Only machine code passes the status pointer on the stack.
     if (tests.native) {
+        var heap = tests.simulationHeap();
+        defer assert(heap.deinit() == 0);
+        const gpa = heap.allocator();
         var session = Session.init(gpa);
         defer session.deinit();
         for (cases[0..2]) |case| {
@@ -250,6 +276,9 @@ test "mixed generic arguments leave the seventh slot for the wide optional statu
 test "generic slice search returns a full-width optional or takes the fallback" {
     const ir = @import("ir");
     const memory = @import("memory");
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     try session.begin(
@@ -288,6 +317,9 @@ test "function arguments specialize by declaration and forward through inline ca
         \\inline fn pass(comptime f: fn (void, u8, u8) u8, x: u8) u8 { return apply(u8, {}, f, x, 3); }
         \\export fn start() u8 { return pass(add, 20) + pass(sub, 22) + pass(chosen, 8); }
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, "const chosen = add;\n" ++ body, "start", 53);
@@ -312,6 +344,9 @@ test "comptime anytype forwards declarations and replays the selected callback" 
 }
 
 test "comptime anytype delays generic callback specialization until the call" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -327,6 +362,9 @@ test "comptime anytype keeps named integers distinct from callbacks" {
         \\fn pass(comptime x: anytype) u8 { return use(x); }
         \\export fn start() u8 { return pass(n); }
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, body ++ "\nfn use(comptime x: anytype) u8 { return x + 2; }", "start", 42);
@@ -334,6 +372,9 @@ test "comptime anytype keeps named integers distinct from callbacks" {
 }
 
 test "comptime calls keep callback identity with identical scalar words" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -367,6 +408,9 @@ test "private and imported callbacks with the same name keep distinct loop bodie
         \\    return true;
         \\}
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     for ([_]struct { [:0]const u8, u8, usize }{
@@ -384,6 +428,9 @@ test "callback parameter and result types are checked even when unused" {
         \\fn apply(comptime _: fn (void, u8) bool) u8 { return 42; }
         \\export fn start() u8 { return apply(f); }
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     inline for (.{
@@ -410,6 +457,9 @@ test "generic writes recheck callback and error set edits across a void context"
         \\    return update(u8, &x, {}, cmp, 7) catch return x;
         \\}
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, set ++ less ++ body, "start", 42);
@@ -423,6 +473,9 @@ test "replay rechecks a generic borrow when the callee starts writing" {
     const caller = "export fn start() u8 { const x: u8 = 17; return get(u8, &x); }";
     const read = "fn get(comptime T: type, noalias p: *const T) T { return p.*; }";
     const write = "fn get(comptime T: type, noalias p: *T) T { p.* += 1; return p.*; }";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, read ++ caller, "start", 17);
@@ -443,6 +496,9 @@ test "byte views cannot discard const, increase alignment or overrun the shorter
         \\}
         \\export fn start() u8 { var x: u8 = 7; const y: u16 = 3; copy(u8, u16, &x, &y); return x; }
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const T" ++ tail ++ "T" ++ body, "start"));
@@ -472,6 +528,9 @@ test "conditional generic writes through paired byte views survive caller and ca
     ;
     const swap = head ++ body;
     const changed = head ++ " ^ 1" ++ body;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     for ([_]struct { [:0]const u8, u32, usize }{
@@ -503,6 +562,9 @@ test "forward slices and a wide literal through inline tuple expansion across fo
         \\    @compileError("invalid pattern");
         \\}
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const left = "const fmt = \"L\";\n" ++ body;
@@ -525,6 +587,9 @@ test "comptime byte slices specialize by content across named edits and replay" 
         \\fn wrap(comptime fmt: []const u8) usize { return read(fmt); }
         \\export fn start() usize { return wrap("\x00A") + wrap(word); }
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     for ([_]struct { [:0]const u8, usize, usize }{
@@ -546,6 +611,9 @@ test "comptime byte slices specialize by content across named edits and replay" 
 }
 
 test "inline tuples evaluate all elements once in argument order" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const image = try session.compile(
@@ -570,6 +638,9 @@ test "inline tuples evaluate all elements once in argument order" {
 }
 
 test "inline tuples preserve scalar types and static indices across forwarding" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     _ = try session.request("root.zig", null);
@@ -644,6 +715,9 @@ test "private tuple slots include adjacent parameters and evaluate unused fields
         \\fn run(x: u8) u8 { return read(.{ first(), 3, unused(), x, x, x, x, x, x, x, x, x, x, x, x, last(),
     ;
     const suffix = " }, after()); } export fn start() u8 { return run(7); }";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const image = try session.compile(prefix ++ suffix, "start");
@@ -659,6 +733,9 @@ test "private tuple slots include adjacent parameters and evaluate unused fields
 }
 
 test "tuple reads require static in-range indices" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const body = "fn pick(xs: anytype, i: usize) u8 { return xs[i]; }";
@@ -725,6 +802,9 @@ test "always_inline binds generic pointers and callbacks across method edits" {
 }
 
 test "always_inline checks the alias and diagnoses the callee before tuple operands" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const prefix =
@@ -766,6 +846,9 @@ test "always_inline preserves error propagation and catch in both arms" {
 }
 
 test "inline returns in a guarded block rejoin before the outer false edge" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     _ = try session.request("root.zig", null);
@@ -798,6 +881,9 @@ test "inline returns in a guarded block rejoin before the outer false edge" {
 }
 
 test "imported inline bodies bind arguments once and resolve helpers in their own file" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const image = try session.compileFiles(&.{
@@ -833,6 +919,9 @@ test "inline parameters retain call-site constants" {
 }
 
 test "inline recursion stops at the expansion limit" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     try testing.expectError(error.DepthExceeded, session.compile(
@@ -842,6 +931,9 @@ test "inline recursion stops at the expansion limit" {
 }
 
 test "generic inline wrappers propagate errors" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     _ = try session.requestTests("root.zig", &.{});
@@ -880,6 +972,9 @@ test "forward typed constants but reject runtime values" {
         \\fn choose(comptime T: type, comptime a: T, comptime b: bool, x: T) T { return if (b) a else x; }
         \\
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const image = try session.compile(helpers ++ "export fn start() i8 { return if (choose(bool, true, true, false)) wrap(-12, true, 30) else 0; }", "start");
@@ -927,6 +1022,9 @@ test "private array borrows preserve extent and element type on replay" {
         .{ head ++ tail, 42, 3, 0 },
         .{ "const pad = 1;\n" ++ head ++ tail, 42, 3, 3 },
     });
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const call = "export fn start() u8 { return first(\"ab\"); }";
@@ -938,6 +1036,9 @@ test "private array borrows preserve extent and element type on replay" {
 }
 
 test "inline and ordinary calls keep mutable slices distinct from aliased const arrays" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     inline for (.{ "", "inline " }) |prefix| {
@@ -962,6 +1063,9 @@ test "inline and ordinary calls keep mutable slices distinct from aliased const 
 }
 
 test "array pointer and trailing scalar fit in the final two private slots" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const image = try session.compile(
@@ -976,6 +1080,9 @@ test "array pointer and trailing scalar fit in the final two private slots" {
 }
 
 test "dereferencing a borrowed array snapshots it before a write through another pointer" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     try tests.checkSource(&session,
@@ -994,6 +1101,9 @@ test "dereferencing a borrowed array snapshots it before a write through another
 }
 
 test "checked subslices feed inline integer loads and imported enum literals" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const helper: Session.Source = .{ .path = "load.zig", .bytes =
@@ -1061,6 +1171,9 @@ test "mutable slice calls write into the caller's array across edits" {
 }
 
 test "generic slices require matching integer elements and runtime storage" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const size = "fn size(comptime T: type, xs: []const T) usize { return xs.len; }\n";
@@ -1078,6 +1191,9 @@ test "generic slices count two runtime slots and type arguments count none" {
     const pair = "_: []const T, _: []const T, ";
     const params = "fn last(comptime T: type, " ++ pair ++ pair ++ pair ++ "_: []const T, xs: []const T";
     const body = ") usize { return xs.len; } export fn start() usize { return last(u8, \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"end\"";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const image = try session.compile(params ++ body ++ "); }", "start");
@@ -1115,6 +1231,9 @@ test "generic peer types preserve runtime checks, literals and mixed widths" {
         \\fn sum(x: anytype, y: anytype) @TypeOf(x, y) { return x + y; }
         \\fn pass(x: u8, lo: i8, hi: i16) i16 { return limit(x, lo, hi); }
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(helpers ++
@@ -1159,6 +1278,9 @@ test "switch on peer type selects a primitive label or captures the actual type"
         \\    return @typeInfo(N).int.bits;
         \\}
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(helper ++
@@ -1208,6 +1330,9 @@ test "private anytype specializes literals by value and runtime arguments by typ
         \\export fn start() u8 { return @import("lib.zig").run(2, 4); }
     };
     const run = "pub fn run(a: u8, b: u8) u8 { return add(-7) + add(5) + add(-7) + add(a) + add(b); }\n";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     for ([_]struct { [:0]const u8, u8, usize }{
@@ -1246,6 +1371,9 @@ test "typed anytype emits each nested call once in argument order" {
         \\fn sub(x: anytype, y: @TypeOf(x)) @TypeOf(y) { return y - x; }
         \\export fn start() i16 { return sub(first(), second()); }
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const image = try session.compile(source, "start");
@@ -1258,6 +1386,9 @@ test "typed anytype emits each nested call once in argument order" {
 }
 
 test "generic helpers preserve void calls and propagate the first error" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     _ = try session.requestTests("root.zig", &.{});
@@ -1277,6 +1408,9 @@ test "generic helpers preserve void calls and propagate the first error" {
 }
 
 test "inline bound integer locals wrap at the source width" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     _ = try s.request("root.zig", null);
@@ -1357,6 +1491,9 @@ test "forwarded sub-byte arguments keep their bounds and reject bool" {
         \\}
     ;
     try checkRevisions(&.{.{ helpers ++ "export fn start() u8 { return wrap(u0, 0) + wrap(u1, 1) + wrap(u7, 127); }", 136, 7, 0 }});
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.ArgumentOutOfRange, s.compile(helpers ++ "export fn start() u8 { return wrap(u5, 32); }", "start"));
@@ -1391,6 +1528,9 @@ test "padded peer types survive explicit error sets and switch captures" {
         \\    return @intCast(check(u29, 512));
         \\}
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const image = try session.compile(source, "start");
@@ -1402,6 +1542,9 @@ test "forwarded type arguments and unsupported generic work" {
     const id = "fn id(comptime T: type, x: T) T { return x; }\n";
     const wrap = "fn wrap(comptime T: type, x: T) T { return id(T, x) + @as(T, 2); }\n";
     const caller = "export fn start() u16 { return wrap(u16, 530) - 500; }";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var session = Session.init(gpa);
     defer session.deinit();
     const image = try session.compile(id ++ wrap ++ caller, "start");

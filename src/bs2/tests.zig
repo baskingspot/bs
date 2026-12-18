@@ -4,7 +4,6 @@ const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-const gpa = testing.allocator;
 const builtin = @import("builtin");
 
 const elf_relocatable = @import("elf_relocatable");
@@ -40,6 +39,7 @@ pub fn execute(image: []const u8, expected: std.process.Child.Term) !void {
 }
 
 pub fn executeOutput(image: []const u8, expected: std.process.Child.Term, output: ?[]const u8) !void {
+    const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
@@ -283,6 +283,9 @@ test "array lengths follow scalar edits and recover without replacing committed 
     const explicit = "export fn main() u8 { const xs = [N]u8{1, 2, 3}; return xs[2]; }";
     const layout = "const bytes = @sizeOf([N]u8); export fn main() u8 { const n = bytes; const xs: [n]u8 = .{1, 2, 3}; return xs[2]; }";
     inline for (.{ global, local, explicit, layout }) |body| {
+        var heap = simulationHeap();
+        defer assert(heap.deinit() == 0);
+        const gpa = heap.allocator();
         var s = Session.init(gpa);
         defer s.deinit();
         const original = try s.compile(three ++ body, "main");
@@ -304,6 +307,9 @@ test "a resized local array rebuilds only its consumer" {
         \\}
         \\export fn main() usize { return size(); }
     ;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const first = try s.compile("const N = 3;" ++ body, "main");
@@ -318,6 +324,9 @@ test "a resized local array rebuilds only its consumer" {
 }
 
 test "an invalid scalar edit cannot replace committed data and empty arrays remain borrowable" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const body =
@@ -354,6 +363,9 @@ test "local and direct records retain distinct identities and replay their own d
         \\    return local() + r.x + r.y + @sizeOf(struct { a: u32 });
         \\}
     ;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try checkSource(&s, "const base = 9;" ++ body, "main", 23);
@@ -401,6 +413,9 @@ test "only omitted record fields depend on defaults across edits and rollback" {
         \\    return a.x + b.y + c.x + c.y + explicit();
         \\}
     ;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const revisions = [_]struct { base: u8, x: ?u16, reused: usize = 0 }{
@@ -432,6 +447,9 @@ test "only omitted record fields depend on defaults across edits and rollback" {
 }
 
 test "an explicit override still checks the default on replay" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix = "const R = struct { x: u8 = ";
@@ -445,6 +463,9 @@ test "an explicit override still checks the default on replay" {
 }
 
 test "partial records preserve explicit call order and signed and boolean defaults" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(
@@ -474,6 +495,9 @@ test "typed locals initialize in place in source order, including mixed record l
         \\    return rows[0].y + rows[0].x + rows[1].y + a[1];
         \\}
     ;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(source, "main");
@@ -498,6 +522,9 @@ test "typed locals initialize in place in source order, including mixed record l
 }
 
 test "typed aggregate addresses feed read-only arguments and iteration without granting writes" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(
@@ -531,6 +558,9 @@ test "typed aggregate addresses feed read-only arguments and iteration without g
 }
 
 test "internal aggregate parameters use scalar slots without exporting a private ABI" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const shape = "const Pair = struct { a: u32, b: u16 };";
@@ -547,6 +577,9 @@ test "internal aggregate parameters use scalar slots without exporting a private
 }
 
 test "a constant slice splits across R9 and the stack before mixed signed and unsigned arguments" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(
@@ -569,6 +602,9 @@ test "a constant slice splits across R9 and the stack before mixed signed and un
 }
 
 test "extern prototypes bind calls without demanding a body" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     _ = try s.request("root.zig", null);
@@ -585,6 +621,9 @@ test "extern prototypes bind calls without demanding a body" {
 }
 
 test "translated integer typedef edits replay the resolved extern signature" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "export fn wrap() u16 { return @import(\"api.zig\").add(201); }";
@@ -652,6 +691,9 @@ test "unused declarations keep their names and visibility across demand and repl
 }
 
 test "unused declarations still undergo lowering and cannot hide required roots" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const main = "export fn main() u8 { return 2; }";
@@ -668,6 +710,9 @@ test "unused declarations still undergo lowering and cannot hide required roots"
 }
 
 test "extern declarations enforce the supported C signature before linking" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "export fn main() u8 { return f(); }";
@@ -682,6 +727,9 @@ test "extern declarations enforce the supported C signature before linking" {
 
 test "C calls extend narrow values in registers, stack slots and exported results" {
     if (!native) return error.SkipZigTest;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     _ = try s.request("root.zig", null);
@@ -716,6 +764,9 @@ test "signed stack arguments and extern results use only their declared bits" {
         }
     };
     inline for (.{ i8, i16, i32, i64 }) |T| {
+        var heap = simulationHeap();
+        defer assert(heap.deinit() == 0);
+        const gpa = heap.allocator();
         var s = Session.init(gpa);
         defer s.deinit();
         _ = try s.request("root.zig", null);
@@ -737,6 +788,9 @@ test "signed stack arguments and extern results use only their declared bits" {
 
 test "extern calls zero-extend narrow arguments in C registers" {
     if (!native) return error.SkipZigTest;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -760,6 +814,9 @@ test "extern calls zero-extend narrow arguments in C registers" {
 }
 
 test "relink observes replacement objects and failed links preserve the last Zig generation" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "export fn main() u8 { return leaf(); }";
@@ -799,6 +856,9 @@ test "relink observes replacement objects and failed links preserve the last Zig
 }
 
 test "unreachable traps on exactly the taken branch" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const source = "export fn check(x: u8) u8 { if (x != 42) unreachable; return x; }";
@@ -939,6 +999,9 @@ test "root scalar reads invalidate only consumers, including through boolean neg
 
 test "root constant checks survive failed edits and reject effects" {
     const body = "export fn main() i8 { return value; }\n";
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     gpa.free(try s.compile(body ++ "const value: i8 = -128;", "main"));
@@ -962,6 +1025,9 @@ test "root constant checks survive failed edits and reject effects" {
 }
 
 test "source locations include the declaration offset only on the first line" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix = "\nfn a() u8 { return 1; }  ";
@@ -988,6 +1054,9 @@ test "executable and object rows follow call instructions through line-only edit
         .{ .src = head ++ "\n" ++ tail, .reused = 2, .lines = .{ 1, 2, 4, 5 } },
     };
     for ([_]?[]const u8{ "main", null }) |entry| {
+        var heap = simulationHeap();
+        defer assert(heap.deinit() == 0);
+        const gpa = heap.allocator();
         var s = Session.init(gpa);
         defer s.deinit();
         for (edits) |edit| {
@@ -1003,6 +1072,7 @@ test "executable and object rows follow call instructions through line-only edit
 }
 
 test "direct and archived text retain the same line program as in-memory functions" {
+    const gpa = testing.allocator;
     const Atom = @import("atom").Atom;
     const elf = @import("elf");
     const functions = [_]Atom{
@@ -1075,6 +1145,9 @@ fn checkLines(image: []const u8, expected: [4]i64) !void {
 }
 
 test "discard evaluates non-void calls and checks arithmetic on mutable locals" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const body =
@@ -1099,6 +1172,9 @@ test "discard evaluates non-void calls and checks arithmetic on mutable locals" 
 }
 
 test "discarded void calls retain only the demanded u0 checks across edits" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const body =
@@ -1125,6 +1201,9 @@ test "discarded void calls retain only the demanded u0 checks across edits" {
 }
 
 test "only explicit discards of supported non-error expressions are accepted" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.UnsupportedExpression, s.compile("export fn start() u8 { var n: u8 = 1; _ = &n.missing; return 0; }", "start"));
@@ -1134,6 +1213,9 @@ test "only explicit discards of supported non-error expressions are accepted" {
 
 test "Debug byte addition traps on overflow only" {
     if (!native) return error.SkipZigTest;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const root = "export fn start() u8 { return number() + 1; }";
@@ -1146,6 +1228,9 @@ test "Debug byte addition traps on overflow only" {
 }
 
 test "signed locals retain their sign on both incoming edges and loop iterations" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
@@ -1183,6 +1268,9 @@ test "signed locals retain their sign on both incoming edges and loop iterations
 
 test "Debug signed arithmetic and casts trap at the operand boundaries" {
     if (!native) return error.SkipZigTest;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -1205,6 +1293,9 @@ test "Debug signed arithmetic and casts trap at the operand boundaries" {
 }
 
 test "u0 truncation and private returns are typed known zeros after evaluation" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -1235,6 +1326,9 @@ test "u0 truncation and private returns are typed known zeros after evaluation" 
 }
 
 test "u0 folding retains checked narrowing and calls even when their results are known" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -1256,6 +1350,9 @@ test "u0 folding retains checked narrowing and calls even when their results are
 }
 
 test "signedness invalidates equal-width signatures and constants keep mathematical values" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const root = "export fn start() u8 { return if (take(-1) < 0) 42 else 0; } ";
@@ -1278,6 +1375,9 @@ test "signedness invalidates equal-width signatures and constants keep mathemati
 }
 
 test "multiplication checks or wraps at operand width before widening" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix = "fn triple(x: u8) u16 { return x ";
@@ -1308,6 +1408,9 @@ test "boolean and byte signatures invalidate callers despite identical storage" 
     };
     const pred = "pub fn pred(x: u8) bool { if (x == 0) return false; return 100 / x > 2; } ";
     const take = "pub fn take(ok: bool) u8 { return if (ok) 42 else 1; }";
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compileFiles(&.{ root, library(pred ++ take) }, "start");
@@ -1333,6 +1436,9 @@ test "a narrowing argument follows its imported parameter across revisions" {
         \\    return @truncate(n);
         \\}
     };
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     inline for (.{ u16, u8 }) |T| {
@@ -1344,6 +1450,9 @@ test "a narrowing argument follows its imported parameter across revisions" {
 }
 
 test "division clears high product bits and checks zero at the first known stage" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -1415,6 +1524,9 @@ test "saturation, masks, joined products and typed locals use the operand width 
 }
 
 test "pointer-sized words preserve their high bits through swaps, calls and casts" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
@@ -1450,6 +1562,9 @@ test "pointer-sized words preserve their high bits through swaps, calls and cast
 test "failed or cancelled revisions cannot publish, and signatures are dependencies" {
     const root = "export fn start() u8 { return other(); }";
     const base = root ++ "fn other() u8 { return 5; }";
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const original = try s.compile(base, "start");
@@ -1480,6 +1595,7 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
 }
 
 test "archive indexes only definitions and extracts duplicate basenames independently" {
+    const gpa = testing.allocator;
     const obj = try elf_relocatable.link(gpa, &.{
         .{ .name = "root:f", .file = "a", .line = 1, .code = "\xe8....\xc3", .calls = &.{.call("external", 1)} },
         .{ .name = "api", .file = "a", .line = 2, .code = "\xc3", .calls = &.{} },
@@ -1564,6 +1680,9 @@ test "archive edits move the requested export and retire its old neighbor" {
 }
 
 test "object relinks reuse exports and local calls without bypassing executable entry checks" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const exports = "export fn a() u8 { return leaf(); } export fn b() u8 { return a(); }";
@@ -1595,6 +1714,9 @@ test "object relinks reuse exports and local calls without bypassing executable 
 }
 
 test "identical inputs relink without borrowing caller storage or changing the baseline on cancel" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const src = "export fn a() u8 { return 7; } export fn b() u8 { return 8; }";
@@ -1631,6 +1753,9 @@ fn library(bytes: [:0]const u8) Session.Source {
 }
 
 test "the session requests each reachable sibling once and releases the driver's input" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const cycle = "const root = @import(\"app.zig\"); pub fn leaf() u8 { return 31; }";
@@ -1671,6 +1796,9 @@ test "the session requests each reachable sibling once and releases the driver's
 }
 
 test "frontend diagnostics outlive failed discovery until the next request" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     _ = try s.request("app.zig", "answer");
@@ -1699,6 +1827,9 @@ test "frontend diagnostics outlive failed discovery until the next request" {
 }
 
 test "frontend primary errors match Zig Debug even after releasing the input" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     for ([_]struct { [:0]const u8, anyerror, []const u8 }{
@@ -1741,6 +1872,9 @@ test "allocation failure cannot publish a partial frontend diagnostic" {
 }
 
 test "an import edit reparses one file and validates the cached caller" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const first = library("pub fn leaf() u8 { return 7; }");
@@ -1785,6 +1919,9 @@ test "a signature edit changes checked arithmetic before a widening return" {
         \\const lib = @import("lib.zig");
         \\export fn answer() u32 { return lib.leaf() + 1; }
     };
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     comptime var previous: ?type = null;
@@ -1804,6 +1941,9 @@ test "a failed replay diagnoses the outer call before its arguments" {
     };
     const before = library("pub fn outer(x: u8) u8 { return x; } pub fn inner() u8 { return 3; }");
     const after = library("pub fn outer() u8 { return 4; } fn inner() u8 { return 3; }");
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     var fresh = Session.init(gpa);
@@ -1828,6 +1968,9 @@ test "an imported parameter edit rechecks the argument even with the same result
         \\const lib = @import("lib.zig");
         \\export fn answer() u32 { return lib.leaf(300) - 260; }
     };
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try checkFiles(&s, &.{ root, library("pub fn leaf(x: u16) u32 { return x + 2; }") }, "answer", 300 + 2 - 260);
@@ -1842,6 +1985,9 @@ test "an imported parameter edit rechecks the argument even with the same result
 }
 
 test "nested calls preserve earlier stack operands and reuse the outgoing area" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(
@@ -1871,6 +2017,9 @@ test "six arguments survive nested calls, register reversal and a late signature
         \\}
     };
     const pack = "pub fn pack(a: u8, b: u8, c: u32, d: u32, e: u8, f: u16) u32 { return @as(u32, a) * 100000 + @as(u32, b) * 10000 + c * 1000 + d * 100 + e * 10 + f; }";
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compileFiles(&.{ root, library(pack) }, "answer");
@@ -1884,6 +2033,9 @@ test "six arguments survive nested calls, register reversal and a late signature
 }
 
 test "parameter arithmetic checks before widening and the entry has no argument" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix = "export fn f(x: u8) u32 { return x + 1; } export fn answer() u32 { return f(";
@@ -1899,6 +2051,9 @@ test "parameter arithmetic checks before widening and the entry has no argument"
 }
 
 test "widened results preserve high bits and subtraction checks borrow" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const root = "fn wide() u32 { return leaf(); } export fn answer() u32 { return wide() - 65500; }";
@@ -1921,6 +2076,9 @@ test "a local function alias rebinds a reused call through a public name" {
         \\export fn answer() u8 { const f = lib.f; return f(); }
     };
     const functions = "fn left() u8 { return 7; } fn right() u8 { return 23; }";
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const first = try s.compileFiles(&.{ root, library(functions ++ "pub const f = left;") }, "answer");
@@ -1942,6 +2100,9 @@ test "a local function alias rebinds a reused call through a public name" {
 }
 
 test "changing an import alias rebinds a reused call and drops the old file" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const original = try s.compileFiles(&.{ importing, library("pub fn leaf() u8 { return 7; }") }, "answer");
@@ -1971,6 +2132,9 @@ test "imports keep equal local names distinct across a transitive edit" {
         \\pub fn pick() u8 { return lib.leaf(); }
     };
     const right: Session.Source = .{ .path = "right.zig", .bytes = "pub fn pick() u8 { return 12; }" };
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const one = library("pub fn leaf() u8 { return 7; }");
@@ -2034,6 +2198,9 @@ test "test selection changes the roots even with unchanged files" {
         \\test "fail" { return error.Bad; }
         \\test "unsupported" { @compileError("not selected"); }
     ;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     for ([_]struct { []const u8, usize, usize }{
@@ -2063,6 +2230,9 @@ test "test selection changes the roots even with unchanged files" {
 }
 
 test "a stream can stop on EOF or a failed write without a loop-carried local" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2098,6 +2268,9 @@ test "a stream can stop on EOF or a failed write without a loop-carried local" {
 }
 
 test "while without mutable locals selects a scalar exit and types earlier literals" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(
@@ -2120,6 +2293,9 @@ test "while without mutable locals selects a scalar exit and types earlier liter
 }
 
 test "while results evaluate only the chosen exit and preserve the last writes" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2167,6 +2343,9 @@ test "while results evaluate only the chosen exit and preserve the last writes" 
 }
 
 test "while true carries the break value without charging a repeat for break" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
@@ -2187,6 +2366,9 @@ test "while true carries the break value without charging a repeat for break" {
 }
 
 test "loop guards see the updated value and retain parameters across calls" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2231,6 +2413,9 @@ test "loop guards see the updated value and retain parameters across calls" {
 }
 
 test "bounded for checks length and transfers current values on continue and break" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2277,6 +2462,9 @@ test "bounded for checks length and transfers current values on continue and bre
 }
 
 test "indexed slices advance past skipped elements and array breaks bypass the step" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(
@@ -2302,6 +2490,9 @@ test "indexed slices advance past skipped elements and array breaks bypass the s
 }
 
 test "nested loops seed fresh counters from each row and expand inline updates in order" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2338,6 +2529,9 @@ test "nested loops seed fresh counters from each row and expand inline updates i
 }
 
 test "inline while needs a known condition and charges the backwards branch quota" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -2358,6 +2552,9 @@ test "inline while needs a known condition and charges the backwards branch quot
 }
 
 test "while restarts a string for and carries its writes across local exits" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2399,6 +2596,9 @@ test "while restarts a string for and carries its writes across local exits" {
 }
 
 test "nested while carries inner writes through outer steps and keeps exits local" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2449,6 +2649,9 @@ test "nested while carries inner writes through outer steps and keeps exits loca
 }
 
 test "inner terminal transfers can supply the outer loop's only update" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(
@@ -2486,6 +2689,9 @@ test "inner terminal transfers can supply the outer loop's only update" {
 }
 
 test "while control transfers the current locals and runs only the selected calls" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2544,6 +2750,9 @@ test "while control transfers the current locals and runs only the selected call
 }
 
 test "boolean locals cannot implicitly convert to or from integers" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.UnsupportedExpression, s.compile("export fn answer() u8 { const b = 1 < 2; return b; }", "answer"));
@@ -2551,6 +2760,9 @@ test "boolean locals cannot implicitly convert to or from integers" {
 }
 
 test "short-circuit conditions call the right operand only on its live path" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2579,6 +2791,9 @@ test "short-circuit conditions call the right operand only on its live path" {
 }
 
 test "a repeat rechecks the entire short-circuit guard" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2603,6 +2818,9 @@ test "a repeat rechecks the entire short-circuit guard" {
 }
 
 test "a loop guard returns the updated local before the continue expression" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2633,6 +2851,9 @@ test "a loop guard returns the updated local before the continue expression" {
 }
 
 test "loop assignments see earlier writes and transfer the final values together" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2691,6 +2912,9 @@ test "loop assignments see earlier writes and transfer the final values together
 }
 
 test "joined locals keep the selected value across calls and skip untaken traps" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2724,6 +2948,9 @@ test "joined locals keep the selected value across calls and skip untaken traps"
 }
 
 test "early returns and nested arms preserve shared values across the full byte range" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2765,6 +2992,9 @@ test "runtime branches demand both arms but skip untaken traps and recursive cal
         \\fn pick(x: u8) u8 { return if (x < 128) low(x) else high(x); }
         \\export fn answer() u8 { return count(pick(0) + pick(169)); }
     ;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(source, "answer");
@@ -2784,6 +3014,9 @@ test "runtime branches demand both arms but skip untaken traps and recursive cal
 test "a field width edit changes the operand type without changing its value" {
     const body = " = 10; }; export fn add(x: u8) u16 { return x + C.n; } export fn answer() u16 { return add(250); }";
     const prefix = "const C = struct { pub const n: ";
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     inline for (.{ u8, u16 }) |T| {
@@ -2793,6 +3026,9 @@ test "a field width edit changes the operand type without changing its value" {
 }
 
 test "nested arguments and repeated local uses evaluate each initializer once" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     try s.begin(
@@ -2844,6 +3080,9 @@ test "ordered calls preserve locals and check both signatures across edits" {
         \\    return a - b;
         \\}
     };
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const cases = [_]struct { [:0]const u8, usize, u32 }{
