@@ -551,10 +551,43 @@ test "embedded optional integers copy Zig payloads without reading nulls or padd
     }
 }
 
+test "generic optional arguments distinguish absence, zero and full-width payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn echo(comptime T: type, comptime x: T) T { return x; }
+        \\fn absent(comptime T: type) bool { return echo(?T, null) == null; }
+        \\export fn start() u8 {
+        \\    if (!absent(i1) or !absent(u64) or !absent(f32)) unreachable;
+        \\    if (echo(?u8, null) == echo(?u8, 0)) unreachable;
+        \\    if (echo(?u64, 0x8000000000000000).? != 0x8000000000000000) unreachable;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "wide numeric optional casts keep the payload for unwrapping" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn present(comptime T: type, x: T) bool { return @as(?T, x) != null; }
+        \\noinline fn same(x: f80, y: f80) bool { return x == @as(?f80, y); }
+        \\export fn start() u8 {
+        \\    if (!present(i65, 0) or !present(u129, 1 << 128) or !present(f80, -0.0)) unreachable;
+        \\    if (@as(?u65, null) != null or @as(?u65, 1 << 64).? != 1 << 64) unreachable;
+        \\    if (@as(?u65, null) == @as(?u65, 0)) unreachable;
+        \\    if (@as(?u65, 0) == @as(?u65, 1 << 64)) unreachable;
+        \\    if (!same(-0.0, 0.0) or same(1.0, 2.0)) unreachable;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "optional floats preserve every payload bit and distinguish zero from null" {
     var s = Session.init(gpa);
     defer s.deinit();
     inline for (.{
+        .{ "f16", "u16", "0x8000", "0xfe45", "0x7c00", "0xfc00", "0xfa57" },
         .{ "f32", "u32", "0x80000000", "0xffc12345", "0x7f800000", "0xff800000", "0xfe123457" },
         .{ "f64", "u64", "0x8000000000000000", "0xfff8123456789abc", "0x7ff0000000000000", "0xfff0000000000000", "0xfe123456789abcdf" },
     }) |case| {

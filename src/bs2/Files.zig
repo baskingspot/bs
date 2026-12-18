@@ -237,7 +237,7 @@ pub const Decl = struct {
                 try name.writer.print("{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name });
                 for (key.factory_args) |binding| switch (binding) {
                     .type_arg => |ty| try writeType(&name.writer, ty),
-                    .value_arg => |v| try writeValue(&name.writer, v.ty, v.bits),
+                    .value_arg => |v| try writeValue(&name.writer, v),
                     else => unreachable,
                 };
             },
@@ -283,7 +283,11 @@ pub const Decl = struct {
                 }
                 try name.writer.writeByte('}');
             },
-            .value_arg => |v| try writeValue(&name.writer, v.ty, v.bits),
+            .value_arg => |v| try writeValue(&name.writer, v),
+            .undef_arg => |ty| {
+                try name.writer.writeByte('U');
+                try writeType(&name.writer, ty);
+            },
             .inferred => |ty| try writeScalar(&name.writer, ty),
             .inferred_extended => |ref| try name.writer.print("e{s}", .{@tagName(ref)}),
             .inferred_vector => |v| {
@@ -299,12 +303,14 @@ pub const Decl = struct {
         d.instance = args;
     }
 
-    fn writeValue(writer: *Io.Writer, ty: Program.Scalar, bits: ?u64) !void {
-        switch (ty) {
-            .void_value, .optional => return error.UnsupportedSignature,
-            .float => |width| try writer.print("vr{d}:{?d}", .{ @backingInt(width), bits }),
-            .boolean => try writer.print("vb{?d}", .{bits}),
-            .integer => |int| try writer.print("vi{d}:{?d}", .{ @backingInt(int), bits }),
+    fn writeValue(writer: *Io.Writer, value: Program.ScalarArgument) !void {
+        if (value.ty == .void_value) return error.UnsupportedSignature;
+        try writer.writeByte('v');
+        try writeScalar(writer, value.ty);
+        switch (value.value) {
+            .undef => try writer.writeAll(":undef"),
+            .null_value => try writer.writeAll(":null"),
+            .bits => |bits| try writer.print(":{d}", .{bits}),
         }
     }
 

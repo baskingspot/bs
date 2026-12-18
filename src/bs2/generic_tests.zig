@@ -4714,6 +4714,30 @@ test "erased comptime scalars distinguish undefined from zero through forwarding
     });
 }
 
+test "undefined numeric arguments retain their type across comptime and runtime calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn take(comptime T: type, value: T, n: u8) u8 {
+        \\    if (@TypeOf(value) != T) unreachable;
+        \\    return n;
+        \\}
+        \\fn leaf(comptime T: type, comptime x: T) u8 {
+        \\    if (@TypeOf(x) != T) unreachable;
+        \\    return take(T, x, 17);
+        \\}
+        \\fn pass(comptime T: type, comptime x: T) u8 { return leaf(T, x); }
+        \\export fn start() u8 {
+        \\    return pass(i1, undefined) + pass(u65, undefined) + pass(i1025, undefined) +
+        \\        pass(f80, undefined) + pass(@Vector(3, f32), undefined);
+        \\}
+    , "start", 85);
+    try testing.expectError(error.Uninitialized, s.compile(
+        \\fn read(comptime T: type, comptime x: T) u8 { return @intFromBool(x == 0); }
+        \\export fn start() u8 { return read(i65, undefined); }
+    , "start"));
+}
+
 test "editing an erased parameter type rekeys its forwarded undefined value" {
     const prefix =
         \\fn width(comptime x: anytype) u8 { return @bitSizeOf(@TypeOf(x)); }

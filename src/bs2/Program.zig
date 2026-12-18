@@ -886,7 +886,7 @@ pub const Payload = union(enum) {
             .void_value => .void_value,
             .boolean => .boolean,
             .integer => |int| .{ .integer = int },
-            .float => |width| if (width == .word) error.UnsupportedSignature else .{ .float = width },
+            .float => |width| .{ .float = width },
             .optional => error.UnsupportedSignature,
         };
     }
@@ -2247,6 +2247,13 @@ pub const TypeValue = union(enum) {
         return if (ty == .layout_int and ty.layout_int.bits() > 128) ty.layout_int else null;
     }
 
+    // The private call representation is not the Zig memory layout.
+    pub fn indirectStride(ty: TypeValue) usize {
+        if (ty.is(.bool_type)) return 1;
+        if (ty.extendedFloat()) return 16;
+        return wordBytes(ty.layout_int);
+    }
+
     // Interpreter words preserve the union tag and identity, including
     // distinct C types with identical storage. Never encode file-local refs.
     pub fn identity(ty: TypeValue) !u64 {
@@ -2523,7 +2530,15 @@ pub const Wide = struct { ty: Int, lo: ir.Ref, hi: ir.Ref };
 pub const WideVector = struct { len: u32, lanes: []const Wide };
 
 // A typed undefined argument has specialization identity but no readable bits.
-pub const ScalarArgument = struct { ty: Scalar, bits: ?u64 };
+pub const ScalarArgument = struct {
+    ty: Scalar,
+    value: union(enum) { undef, null_value, bits: u64 },
+
+    pub fn integerBits(arg: ScalarArgument) !u64 {
+        if (arg.ty != .integer) return error.TypeMismatch;
+        return if (arg.value == .bits) arg.value.bits else error.Uninitialized;
+    }
+};
 
 // These constants never occupy a runtime scalar slot.
 pub const ExtendedFloat = union(enum) {
@@ -2582,6 +2597,7 @@ pub const Argument = union(enum) {
     type_arg: TypeValue,
     record_type: RecordType,
     value_arg: ScalarArgument,
+    undef_arg: TypeValue,
     extended_float: ExtendedFloat,
     vector_arg: VectorArg,
     wide_int: WideInt,
@@ -3289,7 +3305,7 @@ pub fn factory(callee: *const Program, index: usize, file: *const Files.File, ar
                 .integer => |v| @intCast(v.number & ty.storage().mask()),
                 .tag, .optional_bytes => unreachable,
             };
-            arg.* = .{ .value_arg = .{ .ty = ty, .bits = bits } };
+            arg.* = .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
         }
     }
     return result_factory;
@@ -3405,7 +3421,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -3642,7 +3658,7 @@ pub const Signature = struct {
                 const arg = instance[std.mem.findScalar(Inst.Index, params, i) orelse return error.UnsupportedSignature];
                 if (arg == .literal) return std.math.cast(u64, arg.literal) orelse error.OutOfRange;
                 if (arg != .value_arg or arg.value_arg.ty != .integer or arg.value_arg.ty.integer.signedness() != .unsigned) return error.UnsupportedSignature;
-                return arg.value_arg.bits orelse return error.Uninitialized;
+                return arg.value_arg.integerBits();
             },
             .size_of, .bit_size_of => {
                 const value = try arrayTypeValue(instance, p, params, p.data(i).un_node.operand);
@@ -3787,10 +3803,21 @@ pub const Signature = struct {
         return if (ty == .layout_int) ty.layout_int else null;
     }
 
+    pub fn nonScalarComptime(sig: *const Signature, p: *const Program, param: generic.Parameter) ?TypeValue {
+        if (!param.is_comptime) return null;
+        const ty = sig.boundType(p, param.ty) orelse return null;
+        return if (ty == .layout_int or ty.extendedFloat() or sig.comptimeVector(param) != null) ty else null;
+    }
+
     // Resolve from left to right, both while emitting arguments and when
     // replaying their saved type choices against a new declaration.
     pub fn specialize(sig: *Signature, p: *const Program, decl: Decl, param: generic.Parameter, index: usize, resolver: anytype) !void {
         const arg = sig.instance[index];
+        if (arg == .undef_arg) {
+            const ty = sig.nonScalarComptime(p, param) orelse return error.UnsupportedSignature;
+            if (!std.meta.eql(ty, arg.undef_arg)) return error.UnsupportedSignature;
+            return;
+        }
         if (arg == .extended_float or arg == .float_literal) {
             if (arg == .extended_float and !param.is_comptime) return error.UnsupportedSignature;
             const ty: Inst.Ref = if (arg == .extended_float) arg.extended_float.ref() else .comptime_float_type;
@@ -3976,7 +4003,7 @@ pub const Signature = struct {
             sig.scalars[index] = .{ .integer = try intType(child) };
             if (ptr.many_sentinel) |source| {
                 const end = sig.instance[source];
-                if (end != .value_arg or end.value_arg.bits != 0 or !std.meta.eql(end.value_arg.ty, sig.scalars[index])) return error.UnsupportedSignature;
+                if (end != .value_arg or !std.meta.eql(end.value_arg.ty, sig.scalars[index]) or try end.value_arg.integerBits() != 0) return error.UnsupportedSignature;
                 sig.passing[index] = .many_z;
             }
             return;
@@ -4214,7 +4241,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }
 
@@ -4248,6 +4275,23 @@ pub const Signature = struct {
         if (sig.indirect_ints.isSet(index)) return .{ .layout_int = sig.scalars[index].integer };
         const source = sig.indirect_vectors[index] orelse return null;
         return sig.instance[source].type_arg;
+    }
+
+    pub const UndefinedInput = union(enum) { word: Scalar, pair, snapshot: usize };
+
+    pub fn undefinedInput(sig: *const Signature, index: usize, ty: TypeValue) !UndefinedInput {
+        if (sig.indirectType(index) != null) {
+            if (ty == .vector) {
+                if (ty.vector.len > Vector.max_lanes) return error.UnsupportedSignature;
+                return .{ .snapshot = ty.vector.len * ty.vector.lane.child().indirectStride() };
+            }
+            return .{ .snapshot = ty.indirectStride() };
+        }
+        if (sig.vector_lens[index] != 0) return .{ .snapshot = sig.vector_lens[index] * sig.scalars[index].layout().size };
+        if (ty.wordPair() != null or ty.extendedFloat()) return .pair;
+        const scalar = try ty.scalar();
+        if (scalar != .integer and scalar != .float and scalar != .boolean) return error.UnsupportedSignature;
+        return .{ .word = scalar };
     }
 
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
