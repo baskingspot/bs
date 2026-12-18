@@ -232,7 +232,7 @@ fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst
     const value = (p.result(body) catch return null).toIndex() orelse return null;
     // AstGen anchors functions at their prototypes. Compare the entire
     // definition when deciding whether an old body is still valid.
-    if (generic.isRegular(p.zir, value) or generic.isInline(p.zir, value) or (decl.linkage == .@"export" and p.tag(value) == .func_fancy))
+    if (generic.isRegular(p.zir, value) or p.tag(value) == .func_fancy)
         slot.value_ptr.src_node = p.data(value).pl_node.src_node.toAbsolute(decl.src_node);
     return value;
 }
@@ -3049,6 +3049,7 @@ pub const Signature = struct {
     // address. Retain the source type argument, not an index into the IR.
     indirect: [max_parameters]?u8,
     count: u8,
+    variadic: bool,
     result: Result,
     instance: []const Argument,
 
@@ -3072,6 +3073,7 @@ pub const Signature = struct {
             .vectors = .empty,
             .indirect = @splat(null),
             .count = @intCast(count),
+            .variadic = false,
             .result = result_type,
             .instance = instance,
         };
@@ -3712,7 +3714,7 @@ pub const Signature = struct {
 
     fn sameParameters(a: *const Signature, b: *const Signature, comptime mode: enum { replay, callback }) bool {
         if (a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
-        if (a.count != b.count or a.instance.len != b.instance.len) return false;
+        if (a.variadic != b.variadic or a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
         if (!a.optional_pointers.eql(b.optional_pointers)) return false;
@@ -3774,22 +3776,21 @@ pub const Signature = struct {
     }
 };
 
-fn checkCPrototype(p: *const Program, decl: Decl, i: Inst.Index) !void {
+fn checkCPrototype(p: *const Program, decl: Decl, i: Inst.Index) !bool {
     var buf: [1]Ast.Node.Index = undefined;
     const proto = p.tree.fullFnProto(&buf, decl.src_node).?;
     if (proto.ast.callconv_expr.unwrap()) |cc| {
         if (p.tree.nodeTag(cc) != .enum_literal or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(cc)), "c")) return error.UnsupportedSignature;
-    }
-    const flags = p.zir.extraData(Inst.FuncFancy, p.data(i).pl_node.payload_index).data.bits;
-    if (flags.is_var_args) return error.UnsupportedSignature;
+    } else if (decl.linkage == .normal) return error.UnsupportedSignature;
+    const variadic = p.zir.extraData(Inst.FuncFancy, p.data(i).pl_node.payload_index).data.bits.is_var_args;
+    if (decl.linkage == .normal and !variadic) return error.UnsupportedSignature;
+    return variadic;
 }
 
 // AstGen puts an extern prototype in a type block rather than a value body.
 fn externPrototype(p: *const Program, decl: Decl) !Inst.Index {
     const block = (try p.result(decl.type_body.?)).toIndex().?;
-    const i = (try p.result(p.blockBody(block))).toIndex().?;
-    try p.checkCPrototype(decl, i);
-    return i;
+    return (try p.result(p.blockBody(block))).toIndex().?;
 }
 
 pub fn inlineBody(p: *const Program, decl: Decl) ?Zir.FnInfo {
@@ -3880,8 +3881,10 @@ pub const Context = struct { arena: Allocator, factory: *Factory };
 pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument, expansion: ?Zir.FnInfo, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits: u32 = 0;
+    var variadic = false;
     const info = expansion orelse if (external) blk: {
         const func = try p.externPrototype(decl);
+        variadic = try p.checkCPrototype(decl, func);
         const info = p.zir.getFnInfo(func);
         noalias_bits = generic.noaliasBits(p.zir, func, info);
         break :blk info;
@@ -3889,12 +3892,12 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
         const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
         if (!generic.isRegular(p.zir, func)) {
-            if (decl.linkage != .@"export" or p.tag(func) != .func_fancy) return error.UnsupportedSignature;
-            try p.checkCPrototype(decl, func);
+            if (p.tag(func) != .func_fancy) return error.UnsupportedSignature;
+            variadic = try p.checkCPrototype(decl, func);
         }
         const info = p.zir.getFnInfo(func);
         if (instance.len == 0 and p.tag(func) == .func_fancy) {
-            if (decl.linkage != .@"export" and !generic.isNoInline(p.zir, func)) return error.UnsupportedSignature;
+            if (!variadic and decl.linkage != .@"export" and !generic.isNoInline(p.zir, func)) return error.UnsupportedSignature;
             noalias_bits = generic.noaliasBits(p.zir, func, info);
         }
         break :blk info;
@@ -3920,7 +3923,13 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         if (sig.result.indirectLayout() != null) _ = try layout.hiddenReturn();
         return .{ .body = info.body, .params = params, .signature = sig };
     }
-    return p.parameters(decl, info, noalias_bits, resolver, context, site);
+    return p.parameters(decl, info, noalias_bits, variadic, resolver, context, site);
+}
+
+/// Only already-promoted integers occupying one GP slot.
+pub fn varArgInt(ty: Int) !Int {
+    if (ty.bits() != 32 and ty.bits() != 64) return error.UnsupportedSignature;
+    return ty;
 }
 
 pub const Main = struct { param: Inst.Index, ty: Inst.Ref, result: Result, body: []const Inst.Index };
@@ -4335,7 +4344,7 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
     return saved;
 }
 
-fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
+fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variadic: bool, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits = bits;
     const params = info.param_body[0..info.total_params_len];
@@ -4344,6 +4353,12 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         return err;
     };
     var sig: Signature = .init(info.total_params_len, result_type, &.{});
+    if (variadic) {
+        errdefer site.* = .result;
+        if (info.inferred_error_set or info.ret_ty_body.len != 0) return error.UnsupportedSignature;
+        if (info.ret_ty_ref != .void_type) _ = try varArgInt(try intType(info.ret_ty_ref));
+        sig.variadic = true;
+    }
     sig.floats.result = decl.linkage != .normal and sig.result == .scalar and sig.result.scalar == .float;
     // Private functions pass binary16 in integer slots. SysV XMM slots
     // still support only single and double precision.
@@ -4355,6 +4370,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
         const param_body = p.zir.bodySlice(ty.end, ty.data.type.body_len);
         var ref = try p.result(param_body);
+        if (variadic) _ = try varArgInt(try intType(ref));
         if (context) |c| if (try c.factory.capturedParameter(p, param_body)) |arg| {
             if (arg == .void_value or (arg == .type_arg and arg.type_arg.is(.void_type))) {
                 sig.void_params.set(index);

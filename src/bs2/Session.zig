@@ -299,7 +299,7 @@ const Snapshot = struct {
             if (exported) |entry| {
                 const function = entry.function.decl;
                 const signature = (try function.file.program.function(function.decl, &.{})).signature;
-                if (signature.count != 0 or signature.result != .scalar or signature.result.scalar != .integer) return error.UnsupportedEntry;
+                if (signature.variadic or signature.count != 0 or signature.result != .scalar or signature.result.scalar != .integer) return error.UnsupportedEntry;
             } else switch (s.output) {
                 .explicit => return error.MissingEntry,
                 .implicit => if (!try s.demandMain(&queue)) return error.MissingEntry,

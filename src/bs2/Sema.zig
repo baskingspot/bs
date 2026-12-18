@@ -428,6 +428,7 @@ const TupleStorage = struct {
 };
 
 const Local = union(enum) {
+    va_list: ir.Ref,
     undef: Program.TypeValue,
     undef_error: error_flow.Set,
     function_pointer: FunctionPointer,
@@ -851,6 +852,7 @@ switch_loop: ?*const SwitchLoop = null,
 loop_continue: ?struct { header: ir.Ref, target: Inst.Index, exit: ?Inst.Index, flow: iteration.Flow, limit: ?ir.Ref, step: []const Inst.Index, carried: []const *ir.Ref, keys: []const Inst.Ref, base: usize } = null,
 error_names: ?*ErrorNames = null,
 body_result: ?Program.Result = null,
+variadic_prefix: ?u8 = null,
 extended_result: ?Inst.Ref = null,
 optional_literal_result: bool,
 widened_result: bool,
@@ -2841,6 +2843,10 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     }
     try s.bindInstance(info.params, &info.signature);
     try s.borrowParameters(info.params);
+    if (info.signature.variadic) {
+        if (known != null) return error.UnsupportedSignature;
+        s.variadic_prefix = layout.count;
+    }
     var input = try s.functionBody(info.body, result);
     if (s.caller.decl.linkage == .@"export" or layout.vectors.count() != 0) {
         input.floats = info.signature.floats;
@@ -3026,7 +3032,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (tag == .@"errdefer" and !result.fallible()) return unsupported;
             const action = p.tree.nodeData(stmt).node;
             if (depth != 0 and !scopedAction(p.tree, stmt, s.loop_continue == null and s.switch_loop == null)) return unsupported;
-            if (!iteration.assignment(p.tree, action) and !error_flow.callSyntax(p.tree, action)) {
+            if (!iteration.assignment(p.tree, action) and !error_flow.callSyntax(p.tree, action) and !isVaEnd(p.tree, action)) {
                 var buf: [2]Ast.Node.Index = undefined;
                 const inner = p.tree.blockStatements(&buf, action) orelse return unsupported;
                 if (inner.len != 0) return unsupported;
@@ -3307,6 +3313,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             errdefer if (p.data(inst).un_node.src_node.toAbsolute(s.baseline) == stmt) s.statementFailure(stmt);
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
+            if (p.tag(block) == .extended and p.data(block).extended.opcode == .c_va_end) {
+                const end = p.zir.extraData(Inst.UnNode, p.data(block).extended.operand).data;
+                if (end.node.toAbsolute(s.baseline) != stmt) return unsupported;
+                _ = try s.vaList(end.operand); // No cleanup code on SysV AMD64.
+                continue;
+            }
             var nested_buf: [2]Ast.Node.Index = undefined;
             if (p.tree.blockStatements(&nested_buf, stmt)) |nested| {
                 if (p.tag(block) != .block or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != stmt) return unsupported;
@@ -8979,6 +8991,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .bool_not, .bool_br_and, .bool_br_or, .has_decl, .has_field => true,
         .extended => blk: {
             const opcode = p.data(i).extended.opcode;
+            if (opcode == .c_va_arg) return s.vaArg(i);
             if (isTupleDecl(p, i)) return s.tupleDecl(i, depth);
             if (opcode == .error_cast) {
                 const cast = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
@@ -9828,6 +9841,7 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
     var named: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = bound.enclosing, .call = &reached };
     var site: Program.generic.Site = .declaration;
     var info = bound.file.program.resolveFunction(bound.decl, &.{}, null, &named, bound.context(s.symbols), &site) catch |err| return s.signatureFailure(bound, site, err);
+    if (info.signature.variadic) return error.UnsupportedSignature;
     info.signature.discarded = .empty;
     if (use == .infer) {
         if (bound.decl.linkage != .normal or named.unsupportedCallback() or bound.file.program.inlineBody(bound.decl) != null) return error.UnsupportedSignature;
@@ -9954,11 +9968,14 @@ fn referencedInteger(s: *const Sema, ref: Inst.Ref) ?Operand {
 
 fn derefBase(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (ref.toIndex()) |i| {
-        if (s.file.program.tag(i) == .decl_val and !s.locals.contains(ref)) {
+        const p = &s.file.program;
+        if ((p.tag(i) == .extended and p.data(i).extended.opcode == .c_va_arg) or
+            (p.tag(i) == .decl_val and !s.locals.contains(ref)))
+        {
             const value = try s.infer(ref, depth + 1, null);
             return value;
         }
-        if (s.file.program.tag(i) == .field_ptr_load and !s.locals.contains(ref)) {
+        if (p.tag(i) == .field_ptr_load and !s.locals.contains(ref)) {
             const field = try s.fieldLocal(i, depth);
             return field;
         }
@@ -10138,7 +10155,39 @@ fn bindFunctionSlot(s: *Sema, dest: Inst.Ref, value: FunctionPointer) !void {
     try s.locals.put(s.arena, dest, .{ .function_slot = .{ .ptr = ptr, .signature = value.signature } });
 }
 
+fn isVaEnd(tree: Ast, node: Ast.Node.Index) bool {
+    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@cVaEnd");
+}
+
+fn vaList(s: *Sema, ref: Inst.Ref) !ir.Ref {
+    const local = s.locals.get(ref) orelse return error.UnsupportedBody;
+    return if (local == .va_list) local.va_list else error.TypeMismatch;
+}
+
+fn vaArg(s: *Sema, i: Inst.Index) !Local {
+    const p = &s.file.program;
+    const arg = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
+    const cursor = try s.vaList(arg.lhs);
+    if (try pointer.decode(&p.zir, arg.rhs)) |ptr| {
+        if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
+        return .{ .pointer = .{
+            .ty = try Program.intType(ptr.elem),
+            .ptr = try s.add(.{ .width = .qword, .kind = .{ .va_arg = cursor } }),
+            .writable = ptr.passing == .writable,
+            .local_storage = false,
+        } };
+    }
+    const ty = try Program.varArgInt(try Program.intType(arg.rhs));
+    return .{ .integer = .typed(ty, try s.add(.{ .width = Program.storageWidth(ty), .kind = .{ .va_arg = cursor } })) };
+}
+
 fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
+    if (rhs.toIndex()) |i| if (s.file.program.tag(i) == .extended and s.file.program.data(i).extended.opcode == .c_va_start) {
+        if (s.values.items.len != (s.variadic_prefix orelse return error.UnsupportedBody) or s.blocks.items.len != 0) return error.UnsupportedBody;
+        const cursor = try s.add(.{ .width = .qword, .kind = .va_start });
+        try s.locals.put(s.arena, dest, .{ .va_list = cursor });
+        return null;
+    };
     if (s.locals.get(s.recordSource(rhs))) |initial| if (initial == .union_slot or initial == .union_value) {
         try s.bindMutableAggregate(dest, if (initial == .union_slot) try s.unionCopy(initial.union_slot) else try initial.union_value.snapshot(s));
         return null;
@@ -18235,7 +18284,19 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     const ty = (commonType(lhs, rhs) catch blk: {
         // Unlike arithmetic, a mixed comparison can use a wider signed carrier.
         const both = s.extrema(lhs).inputs.hull(s.extrema(rhs).inputs);
-        break :blk try both.comparisonType();
+        break :blk both.comparisonType() catch {
+            // A signed count and a usize index have no common machine
+            // integer. Negative counts precede every unsigned value.
+            const reverse = lhs.value.ty.signedness() == .unsigned;
+            const pred = if (reverse) op.reverse() else op;
+            const x = try s.coerce(if (reverse) rhs else lhs, .isize);
+            const y = try s.coerce(if (reverse) lhs else rhs, usize_type);
+            const lt = std.math.compare(-1, pred, 0);
+            const sign = try s.edgeValue(try s.compare(if (lt) .lt else .gte, x, try s.coerce(.{ .literal = 0 }, .isize), .isize));
+            const magnitude = try s.edgeValue(try s.compare(pred, x, y, usize_type));
+            const result = try s.binary(if (lt) .bit_or else .bit_and, byte, .typed(byte, sign), .typed(byte, magnitude));
+            return s.compare(.neq, result.value.ref, try s.coerce(.{ .literal = 0 }, byte), byte);
+        };
     }) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
     // Every representable value orders like zero against an out-of-range literal.
     if (lhs == .literal and !ty.fits(lhs.literal)) return .{ .known = std.math.compare(lhs.literal, op, 0) };
@@ -20010,6 +20071,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     try s.arguments.appendSlice(s.arena, inputs);
     return s.add(.{ .width = sig.result.storage(), .kind = .{ .call = .{
         .target = target,
+        .variadic = sig.variadic,
         .start = start,
         .len = @intCast(inputs.len),
         .signed = frame.signed,
@@ -20959,7 +21021,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         expansion = callee.zir.getFnInfo(func);
     }
     const skip: u8 = @intFromBool(receiver != null or namespace_receiver != null);
-    try args.prepare(s, i, sig.count, skip, depth);
+    if (sig.variadic) {
+        if (!ordinary or builtin_call or skip != 0) return error.UnsupportedSignature;
+        if (args.refs.len < sig.count) return error.ArgumentCount;
+    } else try args.prepare(s, i, sig.count, skip, depth);
     // Infer and emit each argument once. Nested calls precede the outer
     // relocation, even when their result determines the instance.
     const argument_start = s.values.items.len;
@@ -21297,6 +21362,19 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             }
         }
     }
+    if (sig.variadic) for (args.refs[sig.count..]) |ref| {
+        const slot = (try frame.layout.place(.{ .passing = .value })).start;
+        const value = try s.inferArgument(i, ref, depth + 1);
+        frame.inputs[slot] = switch (value) {
+            .integer => |operand| blk: {
+                if (operand != .value) return error.TypeMismatch;
+                _ = try Program.varArgInt(operand.value.ty);
+                break :blk operand.value.ref;
+            },
+            .pointer => |ptr| if (s.snapshot_loop) return error.UnsupportedBody else ptr.ptr,
+            else => return error.UnsupportedSignature,
+        };
+    };
     const slots = frame.layout.count;
     const kind: std.meta.Tag(CallResult) = result: {
         const g = spec orelse break :result .emitted;
@@ -23249,6 +23327,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         },
         .extended => {
             const ext = d.extended;
+            if (ext.opcode == .c_va_arg) return s.integerOperand(ref, try s.vaArg(i));
             if (ext.opcode == .ret_addr) {
                 // Zig 0.17.1 defines the comptime result as zero_usize.
                 const folded = s.comptime_argument or s.evaluation.depth != 0;
@@ -24352,7 +24431,7 @@ fn optionalPeer(s: *const Sema, ref: Inst.Ref) bool {
 }
 
 fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scalar, slice: ?Program.Result.Slice) !Local {
-    const target = slice orelse return s.infer(ref, depth, scalar);
+    const target = slice orelse return s.infer(if (scalar == null) s.armOperand(ref) else ref, depth, scalar);
     return .{ .sequence = try s.sequenceAs(s.armOperand(ref), target, depth) };
 }
 
@@ -24620,7 +24699,7 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
     const first = if (left == .value) left.value.ref else try s.add(undefined);
     const yes = try s.endArm(first);
     try s.beginElse(split);
-    const right = try s.expression(else_ref, depth + 1, if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else null);
+    const right = try s.expression(if (arg_type == null) s.armOperand(else_ref) else else_ref, depth + 1, if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else null);
     const ty = try commonType(left, right) orelse return error.UnsupportedExpression;
     if (left == .literal) s.values.items[first] = try s.constant(left.literal, ty);
     const no = try s.endArm(if (right == .value) right.value.ref else try s.coerce(right, ty));

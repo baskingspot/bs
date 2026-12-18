@@ -52,6 +52,32 @@ test "private unsigned parameters and results preserve logical widths across car
     if (tests.native) try tests.execute(image, .{ .exited = 0 });
 }
 
+test "mixed comparisons need no signed carrier wider than a machine word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn compare(x: i64, y: u64) u8 {
+        \\    if (x < y and y > x and x != y and !(y <= x)) return 1;
+        \\    if (x == y and x <= y and y >= x) return 2;
+        \\    if (x > y and y < x and y != x and !(x <= y)) return 3;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return compare(0, 0); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const page = try mapLeaf(job);
+    defer std.posix.munmap(page);
+    const compare: *const fn (i64, u64) callconv(.c) u8 = @ptrCast(page.ptr);
+    for ([_]i64{ std.math.minInt(i64), -1, 0, 1, std.math.maxInt(i64) }) |x| {
+        for ([_]u64{ 0, 1, std.math.maxInt(i64), 1 << 63, std.math.maxInt(u64) }) |y| {
+            const expected: u8 = if (x < y) 1 else if (x == y) 2 else 3;
+            try testing.expectEqual(expected, compare(x, y));
+        }
+    }
+}
+
 test "dependent integer arithmetic agrees with Zig at both word and type limits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

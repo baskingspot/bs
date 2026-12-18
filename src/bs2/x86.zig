@@ -35,6 +35,7 @@ const Frame = struct {
     size: u32 = 0,
     relocations: usize = 0,
     args_intact: bool = true,
+    first_unnamed: u8 = sysv.gp_count,
     rax: ?ir.Ref = null,
 
     fn reserve(f: *Frame, ref: ir.Ref) !void {
@@ -86,6 +87,12 @@ const Frame = struct {
             for (f.values[start..block.end], start..) |v, i| {
                 switch (v.kind) {
                     .constant => continue,
+                    .va_start => {
+                        f.first_unnamed = incoming.gp;
+                        f.size = (sysv.gp_count - incoming.gp) * 8;
+                        try f.reserve(@intCast(i));
+                    },
+                    .va_arg => {}, // The cursor always has its own slot.
                     .return_address => {
                         // CALL saved RIP just above the prologue's saved RBP.
                         f.slots[i] = 8;
@@ -1130,6 +1137,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     try e.put(.mov_rbp_rsp);
     if (e.frame.size != 0) {
         try e.put(.{ .sub_rsp = e.frame.size });
+        for (e.frame.first_unnamed..sysv.gp_count) |index| {
+            try e.put(.{ .mov_rax_arg = @intCast(index) });
+            try e.put(.{ .store_rax_rbp = sysv.gpOffset(@intCast(index)) });
+        }
         // Save incoming arguments before any register shuffles or arithmetic.
         for (input.values, e.frame.slots, 0..) |v, slot, i| {
             if (slot >= 0 or (v.kind != .parameter and v.kind != .constant)) continue;
@@ -1167,6 +1178,19 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             const slot = e.frame.slots[i];
             switch (v.kind) {
                 .parameter, .constant, .return_address => continue,
+                .va_start => try e.memory(.{ .lea_rax_rbp = sysv.gpOffset(@intCast(i)) }),
+                .va_arg => |cursor| {
+                    const home = e.frame.slots[cursor];
+                    try e.put(.{ .load_rax_rbp = home });
+                    try e.put(.mov_rcx_rax);
+                    try e.put(.{ .add_rax_imm8 = 8 });
+                    try e.put(.cmp_rax_rbp);
+                    try e.put(.{ .jnz_rel8 = 4 });
+                    try e.put(.{ .add_rax_imm8 = 16 });
+                    try e.put(.{ .store_rax_rbp = home });
+                    try e.put(.mov_rax_rcx);
+                    try e.memory(if (v.width == .dword) .{ .load_eax_rax = 0 } else .{ .load_rax_rax = 0 });
+                },
                 .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) continue,
                 .loop_param => |loop| if (input.blocks[loop.entry].exit.enter.len > 1) continue,
                 .alloc => |a| {
@@ -1425,6 +1449,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         try e.load(ref);
                         try e.put(.call_rax);
                     } else {
+                        // SysV AL counts vector registers, after the last argument transfer.
+                        if (args.variadic) try e.put(.{ .mov_al = outgoing.xmm });
                         try e.put(.{ .call_rel32 = 0 });
                         rel32[relocation] = e.bytes.items.len - 4;
                         relocation += 1;

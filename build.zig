@@ -608,6 +608,46 @@ pub fn build(b: *std.Build) void {
         c_test.expectExitCode(0);
         c_test.expectStdErrMatch("external.test.external...OK");
         cc_step.dependOn(&c_test.step);
+        const variadic = b.addRunArtifact(driver_exe);
+        variadic.addArg("run");
+        variadic.addFileArg(inputs.add("variadic.zig",
+            \\extern fn observe(c_int, ...) c_int;
+            \\export fn sum(n: c_int, ...) c_int {
+            \\    var ap = @cVaStart();
+            \\    defer @cVaEnd(&ap);
+            \\    var i: usize = 0;
+            \\    var total: c_int = 0;
+            \\    while (i < n) : (i += 1) total += @cVaArg(&ap, c_int);
+            \\    return total + @cVaArg(&ap, *c_int).*;
+            \\}
+            \\export fn main() c_int {
+            \\    var x: c_int = 11;
+            \\    return observe(7, @as(c_int, -3), @as(c_int, 2), @as(c_int, 4), @as(c_int, 8), @as(c_int, 16), &x, @as(c_int, 32));
+            \\}
+        ));
+        variadic.addFileArg(inputs.add("observe.c",
+            \\#include <stdarg.h>
+            \\extern int sum(int, ...);
+            \\// Check AL before the C prologue can overwrite it. The last
+            \\// stack argument leaves 32 there if the caller forgets.
+            \\__attribute__((naked)) int observe(int n, ...) {
+            \\    __asm__("test %al, %al; jz check_args; ud2");
+            \\}
+            \\__attribute__((no_stack_protector, used))
+            \\static int check_args(int n, ...) {
+            \\    va_list ap;
+            \\    va_start(ap, n);
+            \\    if (n != 7 || va_arg(ap, int) != -3) return 1;
+            \\    for (unsigned i = 2; i <= 16; i *= 2) if (va_arg(ap, int) != (int)i) return 2;
+            \\    int *p = va_arg(ap, int *);
+            \\    if (va_arg(ap, int) != 32) return 3;
+            \\    va_end(ap);
+            \\    if (sum(-1, p) != 11) return 4;
+            \\    return sum(6, -2, 3, 5, 7, 8, 10, p);
+            \\}
+        ));
+        variadic.expectExitCode(42);
+        cc_step.dependOn(&variadic.step);
         const borrow = b.addRunArtifact(driver_exe);
         borrow.addArg("run");
         borrow.addFileArg(inputs.add("borrow.zig",

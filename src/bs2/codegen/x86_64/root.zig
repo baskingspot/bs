@@ -223,6 +223,8 @@ pub const Instruction = union(enum) {
     dec_rax,
     test_rcx_rcx,
     cmp_rax_rcx,
+    cmp_rax_rbp,
+    add_rax_imm8: i8,
 };
 
 /// Writes exactly one instruction to the caller's buffer and returns its
@@ -478,6 +480,8 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .dec_rax => put(out, "\x48\xff\xc8"),
         .test_rcx_rcx => put(out, "\x48\x85\xc9"),
         .cmp_rax_rcx => put(out, "\x48\x39\xc8"),
+        .cmp_rax_rbp => put(out, "\x48\x39\xe8"),
+        .add_rax_imm8 => |n| immediate(out, "\x48\x83\xc0", n),
     };
 }
 
@@ -716,6 +720,8 @@ test "GNU as --64 encodings and exact buffer bounds" {
         .{ .div_rcx, "\x48\xf7\xf1" },
         .{ .test_rcx_rcx, "\x48\x85\xc9" },
         .{ .cmp_rax_rcx, "\x48\x39\xc8" },
+        .{ .cmp_rax_rbp, "\x48\x39\xe8" },
+        .{ .{ .add_rax_imm8 = 8 }, "\x48\x83\xc0\x08" },
         .{ .{ .mov_rax_arg = 0 }, "\x48\x89\xf8" },
         .{ .{ .mov_arg_rax = 0 }, "\x48\x89\xc7" },
         .{ .{ .load_arg64_rbp = .{ .index = 0, .displacement = -128 } }, "\x48\x8b\x7d\x80" },

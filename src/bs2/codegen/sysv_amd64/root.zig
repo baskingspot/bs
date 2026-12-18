@@ -4,8 +4,27 @@
 const std = @import("std");
 const testing = std.testing;
 
-const gp_count = 6;
+pub const gp_count = 6;
 const xmm_count = 8;
+
+/// Home the unused GP registers just below RBP, in argument order.
+/// The cursor skips saved RBP and RIP on reaching the stack arguments.
+pub fn gpOffset(index: u8) i32 {
+    const offset = (@as(i32, index) - gp_count) * 8;
+    return if (offset < 0) offset else offset + 16;
+}
+
+test "GP cursor matches register homes and incoming stack slots" {
+    var args: Arguments = .empty;
+    for (0..255) |i| {
+        const expected = switch (args.next(false)) {
+            .gp => |reg| @as(i32, reg) * 8 - 48,
+            .stack => |slot| 16 + @as(i32, slot) * 8,
+            .xmm => unreachable,
+        };
+        try testing.expectEqual(expected, gpOffset(@intCast(i)));
+    }
+}
 
 /// Bank-relative register index, or eight-byte slot above the return address.
 pub const Location = union(enum) { gp: u8, xmm: u8, stack: u8 };

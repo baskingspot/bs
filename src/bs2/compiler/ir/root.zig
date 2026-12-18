@@ -451,6 +451,9 @@ pub const Value = struct {
         parameter: u8,
         constant: u64,
         return_address,
+        /// Opaque mutable GP cursor immediately after the fixed parameters.
+        va_start,
+        va_arg: Ref,
         /// Block indices of the split and each arm's final jump, in branch order.
         merge: struct { branch: Ref, yes: Ref, no: Ref },
         /// Entry supplies the initial values. Back is the last repeat, so
@@ -460,6 +463,7 @@ pub const Value = struct {
         call: struct {
             /// Qword callee address, or null for a direct binding by site.
             target: ?Ref = null,
+            variadic: bool = false,
             start: Ref,
             len: u8,
             // Signedness belongs to the argument slot, not its source bits.
@@ -830,6 +834,15 @@ pub const Function = struct {
                     if (@popCount(a.alignment) != 1) return error.InvalidAlignment;
                 },
                 .data, .return_address => if (v.width != .qword) return error.WidthMismatch,
+                .va_start => {
+                    if (index != 0 or i != parameters or floats.args.count() != 0 or floats.vectors.count() != 0) return error.InvalidRef;
+                    if (v.width != .qword) return error.WidthMismatch;
+                },
+                .va_arg => |cursor| {
+                    _ = try f.widthOf(chain, index, i, cursor);
+                    if (f.values[cursor].kind != .va_start) return error.InvalidRef;
+                    if (v.width != .dword and v.width != .qword) return error.WidthMismatch;
+                },
                 inline .load, .store => |access, tag| {
                     if (try f.widthOf(chain, index, i, access.ptr) != .qword) return error.WidthMismatch;
                     if (access.offset > std.math.maxInt(i32)) return error.OutOfRange;
@@ -922,6 +935,7 @@ pub const Function = struct {
                     try f.validateArm(chain, exit.branch.no, m.no, index, f.values[i..merged]);
                 },
                 .call => |call| {
+                    if (call.variadic and (call.target != null or call.floats.args.count() != 0 or call.floats.vectors.count() != 0 or call.floats.result)) return error.InvalidRef;
                     if (call.target) |ref| {
                         if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
                     }
@@ -1208,7 +1222,7 @@ pub const Function = struct {
                     },
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
-                    .syscall, .client_request, .return_address => return error.UnsupportedExecution,
+                    .syscall, .client_request, .return_address, .va_start, .va_arg => return error.UnsupportedExecution,
                     .comptime_branch => blk: {
                         try budget.chargeBranch();
                         break :blk 0;

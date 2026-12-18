@@ -113,6 +113,56 @@ test "late stack words survive comptime erasure and the first long displacement"
     }
 }
 
+test "C variadic cursor starts after the named words and consumes discarded values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    comptime var functions: []const u8 = "";
+    comptime var checks: []const u8 = "";
+    inline for (.{ 0, 4, 5, 6, 7, 19 }) |fixed| {
+        const n = std.fmt.comptimePrint("{d}", .{fixed});
+        functions = comptime functions ++ "fn pick" ++ n ++ "(" ++ repeat("_: c_int, ", fixed) ++
+            "...) callconv(.c) u64 { var ap = @cVaStart(); defer @cVaEnd(&ap); " ++
+            "_ = @cVaArg(&ap, c_int); return @cVaArg(&ap, u64); } ";
+        checks = comptime checks ++ "if (pick" ++ n ++ "(" ++ repeat("7, ", fixed) ++
+            "@as(c_int, -8), @as(u64, 0x10000002a)) != 0x10000002a) return " ++ n ++ "; ";
+    }
+    const image = try s.compile(functions ++ "export fn start() u8 { " ++ checks ++ "return 42; }", "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "C variadic calls infer both arms without a formal argument type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn read(...) callconv(.c) c_int {
+        \\    var ap = @cVaStart();
+        \\    defer @cVaEnd(&ap);
+        \\    return @cVaArg(&ap, c_int);
+        \\}
+        \\fn pick(flag: bool, a: i32, b: i32) c_int { return read(if (flag) a else b); }
+        \\export fn start() c_int { return pick(true, 40, 0) + pick(false, 0, 2); }
+    , "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "C variadic calls reject non-GP arguments and replay the fixed prefix" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller = "export fn start() c_int { return pick(1, @as(c_int, 42)); }";
+    const prefix = "fn pick(_: c_int, ...) callconv(.c) c_int { return 42; }";
+    const image = try s.compile(prefix ++ caller, "start");
+    defer s.gpa.free(image);
+    try testing.expectError(error.ArgumentCount, s.begin("fn pick(_: c_int) c_int { return 42; }" ++ caller, "start"));
+    try testing.expectError(error.ArgumentCount, s.begin(prefix ++ "export fn start() c_int { return pick(); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "export fn start() c_int { return pick(1, 2); }", "start"));
+    inline for (.{ "@as(f64, 1.5)", "@as(u8, 2)", "true" }) |arg| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "export fn start() c_int { return pick(1, " ++ arg ++ "); }", "start"));
+    }
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn pick(_: c_int, ...) callconv(.c) c_int { var ap = @cVaStart(); _ = @cVaArg(&ap, f64); return 42; }" ++ caller, "start"));
+}
+
 test "private argument slots include the final status pointer and recover after overflow" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
