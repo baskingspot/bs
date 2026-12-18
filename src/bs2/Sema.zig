@@ -10203,12 +10203,22 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     return .{ .union_type = ty };
 }
 
+fn unionList(s: *Sema, ref: Inst.Ref, count: usize) ![]const Inst.Ref {
+    const p = &s.file.program;
+    const i = try aggregate.unionOperand(&p.zir, ref);
+    if (p.tag(i) == .ref) return s.reifiedSplat(i, count);
+    const refs = try aggregate.referenceOperands(&p.zir, i) orelse return error.TypeMismatch;
+    if (refs.len != count) return error.ArrayLengthMismatch;
+    return refs;
+}
+
 fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyUnion, p.data(i).extended.operand).data;
     const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, args.layout)) orelse return error.TypeMismatch;
     const labels = try s.reifiedNames(try s.enumOperands(args.field_names, null));
-    const types = try aggregate.unionFields(&p.zir, args, labels.len);
+    const types = try s.unionList(args.field_types, labels.len);
+    try aggregate.validateUnionAttributes(&p.zir, try s.unionList(args.field_attrs, labels.len));
     const tagged = args.arg_ty != .null_value;
     if (tagged and layout != .auto) return error.UnsupportedUnionTag;
     const ty = try s.arena.create(UnionType);

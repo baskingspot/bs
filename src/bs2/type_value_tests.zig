@@ -1717,6 +1717,7 @@ test "@Union retains the explicit tag and its sparse values across edits" {
     ;
     const valid = prefix ++ "const U = @Union(.auto, E, &.{\"a\", \"b\"}, &.{u16, u32}, &.{.{}, .{}});" ++ suffix;
     try tests.checkSource(&session, valid, "start", 42);
+    try tests.checkSource(&session, prefix ++ "const U = @Union(.auto, E, &.{\"a\", \"b\"}, &@splat(u32), &@splat(.{}));" ++ suffix, "start", 42);
     inline for (.{
         .{ ".auto, E, &.{\"b\", \"a\"}, &.{u16, u32}, &.{.{}, .{}}", error.TypeMismatch },
         .{ ".auto, E, &.{\"a\", \"a\"}, &.{u16, u32}, &.{.{}, .{}}", error.DuplicateName },
@@ -1724,6 +1725,7 @@ test "@Union retains the explicit tag and its sparse values across edits" {
         .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16, false}, &.{.{}, .{}}", error.UnsupportedUnionType },
         .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16, u32}, &.{.{}}", error.ArrayLengthMismatch },
         .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16, u32}, &.{.{}, undefined}", error.TypeMismatch },
+        .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16, u32}, &@splat(undefined)", error.TypeMismatch },
         .{ ".auto, E, &.{\"a\", \"b\"}, &.{u16, u32}, &[2]u8{0, 0}", error.TypeMismatch },
         .{ ".@\"extern\", E, &.{\"a\", \"b\"}, &.{u16, u32}, &.{.{}, .{}}", error.UnsupportedUnionTag },
     }) |case| {
