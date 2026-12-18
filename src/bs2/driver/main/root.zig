@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 
 const c_sources = @import("c_sources");
 const cli = @import("cli");
+const Diagnostic = @import("diagnostic").Diagnostic;
 const protocol = @import("protocol");
 const Session = @import("session");
 const target = @import("target");
@@ -126,6 +127,8 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         try serve(init, &session, command, root);
         return 0;
     }
+    var failure_path: [Dir.max_path_bytes]u8 = undefined;
+    session.failure_path = &failure_path;
     var revision: Revision = .init(init.arena.allocator(), root);
     const analysis = revision.analyze(Host{ .process = init }, &session, command);
     try errors.writeAll(revision.cc_errors.written());
@@ -136,6 +139,9 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             try d.write(errors);
         } else if (revision.reading) |path| {
             try errors.print("bs2: cannot read {f}: {t}\n", .{ std.zig.fmtString(path), err });
+        } else if (session.failed_decl) |decl| {
+            try Diagnostic.writePrefix(errors, try revision.path(decl.file), decl.location);
+            try errors.print("{t} while analyzing declaration\n", .{err});
         } else return err;
         return 1;
     };
@@ -533,6 +539,7 @@ test "listener retries publication after an edit, independent of earlier diagnos
         .{ .leaf = original },
         .{ .leaf = "pub fn leaf() u8 { return (; }", .message = "expected expression, found ';'", .column = 27 },
         .{ .leaf = null, .message = "cannot read src/lib.zig: FileNotFound" },
+        .{ .leaf = "pub fn leaf() u256 { return 1; }", .message = "UnsupportedSignature" },
         .{ .leaf = "pub fn leaf() u8 { @compileError(\"stop\"); }", .message = "stop", .column = 19 },
         .{ .leaf = "pub fn leaf() u8 { @compileError(\"stop\\n\\n\"); }", .message = "stop\n\n", .column = 19 },
         .{ .leaf = "pub fn leaf() u8 { return 256; }", .message = "type 'u8' cannot represent integer value '256'", .column = 26 },

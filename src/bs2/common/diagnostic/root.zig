@@ -52,17 +52,21 @@ pub const Diagnostic = struct {
         return .{ .file = file, .location = location, .reason = reason, .span = .{ .start = 0, .main = 0, .end = 0 } };
     }
 
+    pub fn write(d: Diagnostic, w: *Io.Writer) !void {
+        try writePrefix(w, d.file, d.location);
+        try d.writeMessage(w);
+    }
+
     /// Use Zig string escapes, also escaping the field separator. A failed
     /// write may leave a prefix in the caller's writer. No allocation or flush.
-    pub fn write(d: Diagnostic, w: *Io.Writer) !void {
-        var parts = std.mem.splitScalar(u8, d.file, ':');
+    pub fn writePrefix(w: *Io.Writer, file: []const u8, location: Location) !void {
+        var parts = std.mem.splitScalar(u8, file, ':');
         try std.zig.stringEscape(parts.first(), w);
         while (parts.next()) |part| {
             try w.writeAll("\\x3a");
             try std.zig.stringEscape(part, w);
         }
-        try w.print(":{d}:{d}: error: ", .{ d.location.line, d.location.column });
-        try d.writeMessage(w);
+        try w.print(":{d}:{d}: error: ", .{ location.line, location.column });
     }
 
     pub fn writeMessage(d: Diagnostic, w: *Io.Writer) !void {

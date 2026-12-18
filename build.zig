@@ -234,6 +234,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .imports = &.{
             .{ .name = "session", .module = bs2 },
+            .{ .name = "diagnostic", .module = diagnostic },
             .{ .name = "test_runner", .module = runner },
             .{ .name = "target", .module = platform },
             .{ .name = "cli", .module = cli },
@@ -281,6 +282,14 @@ pub fn build(b: *std.Build) void {
         smoke.expectStdOutEqual("B\x00aB\n");
         smoke.expectExitCode(42);
         bs2_step.dependOn(&smoke.step);
+
+        _ = inputs.add("dep.zig", "// header\n  pub fn wide(x: u256) void { _ = x; }");
+        const blocked = b.addRunArtifact(driver_exe);
+        blocked.addArg("test");
+        blocked.addFileArg(inputs.add("blocked.zig", "test { @import(\"dep.zig\").wide(1); }"));
+        blocked.expectExitCode(1);
+        blocked.expectStdErrMatch("/dep.zig:2:3: error: UnsupportedSignature while analyzing declaration\n");
+        bs2_step.dependOn(&blocked.step);
 
         const build_test = b.step("test-bs2-build", "Check Debug builds directly and through upstream Maker");
         const project = b.addWriteFiles();

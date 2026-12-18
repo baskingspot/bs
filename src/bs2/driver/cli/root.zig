@@ -84,7 +84,8 @@ pub const Graph = struct {
         if (g.modules.contains(id)) return error.DuplicateModule;
         const logical = if (g.modules.count() == 0) base else try arena.print("mod:{s}:{s}", .{ id, base });
         try g.modules.put(arena, id, .{ .root = logical, .deps = deps });
-        try g.roots.append(arena, file);
+        // Read the same lexical path we claim, even if a canceled directory doesn't exist.
+        try g.roots.append(arena, try Io.Dir.path.resolveAllocPosix(arena, &.{file}));
     }
 
     fn validate(g: *const Graph, arena: Allocator) !void {
@@ -641,6 +642,8 @@ test "module options bind to the next -M, including forward references and cycle
     const host, const relative = b.graph.source(b.root, "mod:first:sub/x.zig");
     try testing.expectEqualStrings("one/main.zig", host);
     try testing.expectEqualStrings("sub/x.zig", relative);
+    const second, _ = b.graph.source(b.root, "mod:second:sub/x.zig");
+    try testing.expectEqualStrings("/work/two/main.zig", second);
     try testing.expectError(error.UnknownModule, parse(a, &.{ "run", "--dep", "x", "-Ma=a.zig" }));
     try testing.expectError(error.UnusedModule, parse(a, &.{ "run", "-Ma=a.zig", "-Mx=x.zig" }));
     try testing.expectError(error.MissingModule, parse(a, &.{ "run", "-Ma=a.zig", "--dep", "x" }));
