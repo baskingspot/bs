@@ -3477,6 +3477,35 @@ test "fallible callback fields retain qualified enum results across forwarding" 
     try tests.checkFiles(&s, &files, "main", 42);
 }
 
+test "fallible callback fields follow imported integer aliases across result ABI changes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const net = @import("net.zig");
+        \\const Table = struct { connect: *const fn (bool) error{Denied}!net.Handle };
+        \\export fn main() u8 {
+        \\    const t = Table{ .connect = net.connect };
+        \\    const h = t.connect(false) catch return 1;
+        \\    if (h != net.expected) return 2;
+        \\    _ = t.connect(true) catch |err| return if (err == error.Denied) 42 else 3;
+        \\    return 4;
+        \\}
+    ;
+    const net =
+        \\pub fn connect(fail: bool) error{Denied}!Handle {
+        \\    if (fail) return error.Denied;
+        \\    return expected;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "net.zig", .bytes = net ++ "pub const Handle = i32; pub const expected = -123456789;" },
+    };
+    try tests.checkFiles(&s, &files, "main", 42);
+    files[1].bytes = net ++ "pub const Handle = u64; pub const expected = 0x100000002;";
+    try tests.checkFiles(&s, &files, "main", 42);
+}
+
 test "fallible callback fields reject distinct enum payloads and incompatible errors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

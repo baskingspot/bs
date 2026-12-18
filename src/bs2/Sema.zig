@@ -15820,7 +15820,8 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = if (file == s.file) null else &reached };
         sig.result = try params.resolveResult(named.ref, false);
-        if (sig.result != .bare_error or named.error_set != null) result.result_enum = params.result orelse return error.UnsupportedSignature;
+        if (sig.result != .scalar and (sig.result != .bare_error or named.error_set != null)) return error.UnsupportedSignature;
+        result.result_enum = params.result;
         if (named.error_set) |ref| {
             const set = try file.program.errorSet(ref, &params) orelse return error.UnsupportedSignature;
             sig.result = try .errorScalar(sig.result.scalar, set);
