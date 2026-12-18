@@ -13944,11 +13944,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     if (p.tag(src) == .array_init_anon) return s.vectorLiteral(target.vector, (try aggregate.arrayInit(&p.zir, src)).operands, depth);
                     if (p.tag(src) == .array_init) return s.aggregateInit(src, depth + 1, cast.dest_type);
                 };
+                if (s.vectorSource(cast.operand)) |local| if (local.arrayValue()) {
+                    return s.coerceVector(local, target.vector);
+                };
                 if (target.vector.lane.isPointer() or target.vector.lane == .layout_int or target.vector.lane.child().extendedFloat()) return s.coerceVector(try s.infer(cast.operand, depth + 1, null), target.vector);
                 const elem = try vectorScalar(target.vector);
-                if (s.vectorSource(cast.operand)) |local| if (local.arrayValue()) {
-                    return s.coerceLanes(local, target.vector.len, elem);
-                };
                 if (cast.operand.toIndex()) |load| if (p.tag(load) == .load) {
                     if (s.locals.get(p.data(load).un_node.operand)) |local| if (local == .comptime_array) {
                         if (local.comptime_array.slots != .integers) return error.TypeMismatch;
@@ -14287,6 +14287,13 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
 
 fn coerceVector(s: *Sema, value: Local, dest: Program.Vector) !Local {
     if (value == .empty_vector and std.meta.eql(value.empty_vector, dest)) return value;
+    if (value.arrayValue() and (value.sequence.elem == .extended or dest.lane.child().extendedFloat())) {
+        const seq = value.sequence;
+        if (try seq.fixedLen(s) != dest.len or seq.elem != .extended or !dest.lane.child().is(seq.elem.extended)) return error.TypeMismatch;
+        // Extended array elements and indirect lanes both use two words.
+        const view: IndirectVector = .{ .ty = dest, .ptr = seq.ptr };
+        return .{ .indirect_vector = try view.snapshot(s) };
+    }
     if (value == .pair_array) {
         const a = value.pair_array;
         if (a.lanes.len != dest.len or !std.meta.eql(a.lane, dest.lane)) return error.TypeMismatch;
@@ -14336,6 +14343,13 @@ fn coerceVector(s: *Sema, value: Local, dest: Program.Vector) !Local {
 // Arrays and mutable vectors use scalar slots, not the vector ABI. Read all
 // logical lanes before storing any result, excluding an array's sentinel.
 fn coerceLanes(s: *Sema, source: Local, len: u32, elem: Program.Scalar) !Local {
+    if (source == .tuple or source == .tuple_storage) {
+        if (tupleLen(source) != len) return error.TypeMismatch;
+        const refs = try s.arena.alloc(ir.Ref, len);
+        const payload = try Program.Payload.fromScalar(elem);
+        for (refs, 0..) |*r, j| r.* = try s.payloadBits(payload, try s.tupleElement(source, j));
+        return .lanes(elem, refs);
+    }
     const value = if (source.arrayValue()) blk: {
         const seq = source.sequence;
         if (try seq.fixedLen(s) != len or seq.elem != .scalar or seq.elem.scalar == .optional) return error.TypeMismatch;
@@ -25113,12 +25127,15 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return v.write(s, index, try s.infer(store.rhs, 0, null));
         };
         if (s.locals.get(target.lhs)) |base| if (base == .vector_storage or
-            (base.arrayValue() and base.sequence.elem == .scalar and base.sequence.elem.scalar == .float and base.sequence.writer == target.lhs))
+            (base.arrayValue() and base.sequence.writer == target.lhs and (base.sequence.elem == .extended or
+                (base.sequence.elem == .scalar and base.sequence.elem.scalar == .float))))
         {
             const seq = if (base == .vector_storage) base.vector_storage else base.sequence;
             const index = try s.coerce(try s.expression(target.rhs, 0, usize_type), usize_type);
             try s.checkBound(index, .lt, seq.len);
-            return s.storeScalar(try s.elementPtr(seq, index), 0, seq.elem.scalar, store.rhs, 0);
+            const ptr = try s.elementPtr(seq, index);
+            if (seq.elem == .extended) return s.storeExtended(ptr, seq.elem.extended, try s.infer(store.rhs, 0, null));
+            return s.storeScalar(ptr, 0, seq.elem.scalar, store.rhs, 0);
         };
         const addr = try s.checkedElement(target, 0, .store);
         if (addr == .union_slot) return s.assignUnion(addr.union_slot, store.rhs);
@@ -31756,8 +31773,8 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
                     .extended_slot => |slot| return .{ .type_value = .{ .ref = slot.ty } },
-                    .vector_storage => |seq| if (p.tag(i) == .typeof or p.tag(i) == .extended)
-                        return .{ .type_value = try vectorTypeValue(try seq.fixedLen(s), seq.elem.scalar) },
+                    .vector_storage, .indirect_vector_slot => if (p.tag(i) == .typeof or p.tag(i) == .extended)
+                        return .{ .type_value = (try s.aggregateLoadType(local)).? },
                     .integer_slot => |slot| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
                         .{ .small = slot.ty.shiftCount() }
                     else

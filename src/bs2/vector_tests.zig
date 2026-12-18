@@ -842,6 +842,54 @@ test "an inferred mutable float vector copies even a single half lane" {
     , "main", 0);
 }
 
+test "extended float vectors snapshot mutable arrays at runtime and comptime" {
+    inline for (.{ "f80", "f128" }) |ty| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const source = std.fmt.comptimePrint(
+            \\fn check() u8 {{
+            \\    var a: [2]{s} = .{{ 1.5, -2.5 }};
+            \\    const v: @Vector(2, {s}) = a;
+            \\    a[0] = 0;
+            \\    if (v[0] != 1.5 or v[1] != -2.5) return 1;
+            \\    return 42;
+            \\}}
+        , .{ ty, ty });
+        try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return check(); }", "start", 42);
+        try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return comptime check(); }", "start", 42);
+    }
+}
+
+test "extended float vectors snapshot only arrays with compatible shape" {
+    inline for (.{ "@Vector(3, f128)", "@Vector(2, u128)" }) |dest| {
+        inline for (.{ "", "comptime " }) |mode| {
+            var s = Session.init(testing.allocator);
+            defer s.deinit();
+            try testing.expectError(error.TypeMismatch, s.begin(
+                "fn check() u8 { var a: [2]f128 = .{ 1.5, -2.5 }; const v: " ++ dest ++
+                    " = a; a[0] = 0; _ = v; return 42; }\nexport fn start() u8 { return " ++ mode ++ "check(); }",
+                "start",
+            ));
+        }
+    }
+}
+
+test "compound vector assignment coerces array elements and tuple arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check() u8 {
+        \\    const V = @Vector(3, i32);
+        \\    var v: V = .{ 1, 0, 0 };
+        \\    for ([_]V{ .{ 0, 2, 0 }, .{ 0, 0, 3 } }) |it| v += it;
+        \\    const tuple = .{ 4, 5, 6 };
+        \\    v += tuple;
+        \\    return @intCast(v[0] + 2 * v[1] + 3 * v[2]);
+        \\}
+        \\export fn start() u8 { return check() + comptime check(); }
+    , "start", 92);
+}
+
 test "array vector conversions widen floats without sharing mutable storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
