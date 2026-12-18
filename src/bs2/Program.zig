@@ -320,6 +320,10 @@ pub fn invariantBody(p: *const Program, body: []const Inst.Index) ![]const Inst.
     const block = (try p.result(body)).toIndex() orelse return body;
     if (p.tag(block) != .block and p.tag(block) != .block_inline) return body;
     try p.checkSelector(body, block);
+    return p.invariantArm(block);
+}
+
+fn invariantArm(p: *const Program, block: Inst.Index) ![]const Inst.Index {
     const branch = try p.conditional(block);
     try p.checkSelector(p.blockBody(block), branch.condition.toIndex() orelse block);
     const ref = try p.unalias(branch.condition, null);
@@ -1497,6 +1501,61 @@ fn scalarGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declare
     };
 }
 
+fn checkGlobalBreak(p: *const Program, body: []const Inst.Index, target: Inst.Index) !void {
+    if (body.len == 0) return error.UnsupportedExpression;
+    const actual = p.breakTarget(body[body.len - 1]) catch return error.UnsupportedExpression;
+    if (actual != target) return error.UnsupportedExpression;
+}
+
+// AstGen refers directly to a const's initializer at each use. Check the
+// entire executed body first, including instructions no field refers to.
+fn globalInit(p: *const Program, body: []const Inst.Index) !Inst.Ref {
+    const result_ref = try p.result(body);
+    const block = if (body.len == 2 and body[0].toRef() == result_ref and p.tag(body[0]) == .block) body[0] else null;
+    const init = if (block) |i| p.blockBody(i) else body;
+    if (block) |i| try p.checkGlobalBreak(init, i);
+    for (init[0 .. init.len - 1]) |i| switch (p.tag(i)) {
+        .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value => {},
+        .decl_ref, .validate_ref_ty, .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
+        .validate_const, .save_err_ret_index => if (block == null) return error.UnsupportedExpression,
+        .block, .as_node => {
+            if (block == null) return error.UnsupportedExpression;
+            _ = try p.globalOperand(i.toRef());
+        },
+        else => return error.UnsupportedExpression,
+    };
+    return p.result(init);
+}
+
+pub fn globalOperand(p: *const Program, operand: Inst.Ref) !Inst.Ref {
+    var ref = operand;
+    for (0..alias_limit) |_| {
+        const i = ref.toIndex() orelse return ref;
+        switch (p.tag(i)) {
+            .block => {
+                const arm = try p.invariantArm(i);
+                try p.checkGlobalBreak(arm, i);
+                ref = try p.result(arm);
+                for (arm[0 .. arm.len - 1]) |step| switch (p.tag(step)) {
+                    .int, .negate, .decl_literal, .enum_literal, .decl_val, .decl_ref, .field_ptr, .field_ptr_load => {},
+                    .as_node => if (step.toRef() != ref) return error.UnsupportedExpression,
+                    else => return error.UnsupportedExpression,
+                };
+            },
+            .as_node => {
+                const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+                ref = cast.operand;
+                if (cast.dest_type == .bool_type) {
+                    if (ref != .bool_true and ref != .bool_false) return error.TypeMismatch;
+                } else if (!(try intType(cast.dest_type)).fits(try p.integer(ref))) return error.OutOfRange;
+                return ref;
+            },
+            else => return ref,
+        }
+    }
+    return error.NameTooDeep;
+}
+
 pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anytype) !Global {
     try p.checkDecl(decl);
     const exported = owner == null and p.exportedData(decl);
@@ -1538,9 +1597,13 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     if (record.layout.size == 0) return error.UnsupportedSignature;
     // A file container can initialize its singleton from a named constant.
     // Copy the literal into the instance, never alias the constant's storage.
-    const init = if (owner == null and record.inst == .main_struct_inst and body.len == 2 and p.tag(body[0]) == .decl_literal and operand == body[0].toRef()) blk: {
-        const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
-        const source = p.decls.get(p.zir.nullTerminatedString(field.field_name_start)) orelse return error.MissingMember;
+    const init = if (owner == null and record.inst == .main_struct_inst and body.len == 2 and operand == body[0].toRef()) blk: {
+        const name = switch (p.tag(body[0])) {
+            .decl_literal => p.zir.nullTerminatedString(p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data.field_name_start),
+            .decl_val => try p.declName(operand),
+            else => break :blk body,
+        };
+        const source = p.decls.get(name) orelse return error.MissingMember;
         try p.checkDecl(source);
         if (source.kind != .@"const" or source.linkage != .normal) return error.TypeMismatch;
         const annotation = source.type_body orelse return error.UnsupportedDeclaration;
@@ -1548,11 +1611,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (!try p.fileType(annotation[0].toRef())) return error.TypeMismatch;
         break :blk source.value_body orelse return error.UnsupportedDeclaration;
     } else body;
-    for (init[0 .. init.len - 1]) |i| switch (p.tag(i)) {
-        .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value => {},
-        .decl_ref, .validate_ref_ty, .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
-        else => return error.UnsupportedExpression,
-    };
+    const value = try p.globalInit(init);
     var tag_count: usize = 0;
     for (record.fields) |field| {
         if (@TypeOf(resolver) != @TypeOf(null) and field.ty == .tag) {
@@ -1574,7 +1633,6 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context or field.ty == .optional_error) continue;
         if (field.ty != .scalar or (field.ty.scalar != .integer and field.ty.scalar != .boolean)) return error.UnsupportedSignature;
     }
-    const value = try p.result(init);
     const tags = if (@TypeOf(resolver) != @TypeOf(null) and tag_count != 0) try resolver.globalTags(record, value, tag_count) else &.{};
     return .{ .ty = .{ .record = record }, .indirect = null, .operand = value, .owner = owner, .alignment = null, .read_only = decl.kind == .@"const", .tags = tags };
 }

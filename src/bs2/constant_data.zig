@@ -216,7 +216,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, row: []u8, record: *const 
         if (field.ty == .tag) continue;
         if (field.default_body == null) missing -= 1;
         if (field.ty == .scalar) {
-            try write(p, row[field.offset..], field.ty.scalar, item.operand);
+            try write(p, row[field.offset..], field.ty.scalar, try p.globalOperand(item.operand));
         } else if (field.ty == .optional_error) {
             if (item.operand == .null_value) continue;
             const bytes = row[field.offset..][0..Program.ErrorSet.layout.size];

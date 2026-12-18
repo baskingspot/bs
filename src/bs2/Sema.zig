@@ -4409,7 +4409,7 @@ const LayoutQuery = struct {
             const walk = q.scalar.?.walk;
             var number: ?Literal = if (field.default_body) |body| try s.tagInitializer(q.file, ty, try p.scalarBody(try p.invariantBody(body)), walk) else null;
             for (items) |item| {
-                if (std.mem.eql(u8, field.name, item.name)) number = try s.tagInitializer(q.file, ty, item.operand, walk);
+                if (std.mem.eql(u8, field.name, item.name)) number = try s.tagInitializer(q.file, ty, try p.globalOperand(item.operand), walk);
             }
             tags[index] = (try s.constant(number orelse return error.MissingMember, tag.ty)).kind.constant;
             index += 1;
@@ -14922,9 +14922,14 @@ fn tagInitializer(s: *Sema, file: *const Files.File, ty: *const Enum, initialize
         ref = try p.scalarBody(decl.value_body orelse return error.UnsupportedExpression);
     } else return error.NameTooDeep;
     const i = ref.toIndex() orelse return error.TypeMismatch;
-    if (p.tag(i) != .field_ptr_load) return try s.tagMember(file, ty, try literalName(p, ref)) orelse error.MissingMember;
+    if (p.tag(i) != .field_ptr_load and p.tag(i) != .decl_literal) return try s.tagMember(file, ty, try literalName(p, ref)) orelse error.MissingMember;
     const item = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    try s.checkTagOwner(file, ty, item.lhs, walk);
+    // A typed local supplies its own enum, unlike an inferred field literal.
+    const implied = p.tag(i) == .decl_literal and switch (p.tag(item.lhs.toIndex() orelse return error.TypeMismatch)) {
+        .extended, .declaration, .struct_init_field_type => true,
+        else => false,
+    };
+    if (!implied) try s.checkTagOwner(file, ty, item.lhs, walk);
     return try s.tagMember(file, ty, p.zir.nullTerminatedString(item.field_name_start)) orelse error.MissingMember;
 }
 

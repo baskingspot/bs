@@ -1077,6 +1077,51 @@ test "a file record singleton copies a named initializer and relinks its opaque 
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "singleton block bindings follow the defining file across edits and failed revisions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Self = @This();
+        \\const Mode = enum(u8) { cold = 3, hot = 17 };
+        \\n: usize,
+        \\mode: Mode,
+        \\pub const initial: Self = init: {
+        \\    const m: Choice = if (hot) .hot else .cold;
+        \\    const n0: usize =
+    ;
+    const suffix =
+        \\;
+        \\    break :init .{ .n = n0, .mode = m };
+        \\};
+        \\var state: Self = .initial;
+        \\var other: Self = initial;
+        \\pub const ptr: *Self = &state;
+        \\pub fn bump() usize {
+        \\    ptr.n += 1;
+        \\    if (other.n == ptr.n) return 0;
+        \\    return ptr.n + @backingInt(ptr.mode);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const hot = false;
+        \\export fn start() usize { return @import("state.zig").bump(); }
+        },
+        .{ .path = "state.zig", .bytes = prefix ++ "24" ++ suffix ++ "const hot = true; const Choice = Mode;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = prefix ++ "24; stop()" ++ suffix ++ "const hot = true; const Choice = Mode; fn stop() void { @compileError(\"stop\"); }";
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    files[1].bytes = prefix ++ "24" ++ suffix ++ "const hot = true; const Choice = enum(u8) { cold = 3, hot = 17 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = prefix ++ "24" ++ suffix ++ "const hot = false; const Choice = Mode;";
+    try tests.checkFiles(&s, &files, "start", 28);
+    try testing.expectEqual(2, s.committed.?.reused);
+    files[1].bytes = prefix ++ "35" ++ suffix ++ "const hot = false; const Choice = Mode;";
+    try tests.checkFiles(&s, &files, "start", 39);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "global record edges follow edits independently of text reuse" {
     // Zig's own layout is the oracle. The initializer reverses both pointers,
     // and the backing cell is reachable only by following a relocation.
