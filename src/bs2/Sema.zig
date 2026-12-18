@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
+const assignment_join = @import("assignment_join");
 const backend = @import("backend");
 const cleanups = @import("cleanups");
 const comptime_call = @import("comptime_call");
@@ -7261,28 +7262,18 @@ fn joinGuardedReturns(s: *Sema, split: ir.Ref, pending: usize, taken: ir.Ref, wi
 }
 
 fn joinAssignments(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, left: Variables, right: Variables) !void {
-    var lhs: [ir.max_join_values]ir.Ref = undefined;
-    var rhs: [ir.max_join_values]ir.Ref = undefined;
-    var count: u8 = 0;
-    // Walk only outer variables. A declaration in either arm goes out of
-    // scope here, and an untouched variable still dominates the join.
-    for (s.variables.keys(), s.variables.values()) |key, *current| {
-        const a = left.get(key) orelse return error.UnsupportedBody;
-        const b = right.get(key) orelse return error.UnsupportedBody;
-        if (a.ref == current.ref and b.ref == current.ref) continue;
-        if (count == lhs.len) return error.UnsupportedBody;
-        lhs[count] = a.ref orelse return error.UnsupportedBody;
-        rhs[count] = b.ref orelse return error.UnsupportedBody;
-        current.ref = try s.merge(split, yes, no, current.ty.storage());
-        count += 1;
-    }
-    if (count == 0) {
+    const plan = try assignment_join.plan(s.variables, left, right);
+    if (plan.len == 0) {
         // Memory stores need control flow but no new scalar definition.
         const operand = s.blocks.items[split].exit.branch.lhs;
         _ = try s.merge(split, yes, no, s.values.items[operand].width);
         return;
     }
-    try s.joinOperands(yes, no, lhs[0..count], rhs[0..count]);
+    for (plan.slots[0..plan.len]) |slot| {
+        const current = &s.variables.values()[slot];
+        current.ref = try s.merge(split, yes, no, current.ty.storage());
+    }
+    try s.joinOperands(yes, no, plan.lhs[0..plan.len], plan.rhs[0..plan.len]);
 }
 
 fn joinOperands(s: *Sema, yes: ir.Ref, no: ir.Ref, lhs: []const ir.Ref, rhs: []const ir.Ref) !void {
@@ -7369,9 +7360,8 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
         const flag = if (s.inline_depth != 0 and second == null) try s.coerce(.{ .literal = 1 }, byte) else null;
         if (try s.lowerArm(block, first, taken, ty, depth, null)) |left| {
             if (before != s.early_returns.items.len) {
-                for (s.variables.keys(), s.variables.values()) |key, current| {
-                    if (left.get(key).?.ref != current.ref) return unsupported;
-                }
+                const plan = assignment_join.plan(s.variables, left, s.variables) catch return unsupported;
+                if (plan.len != 0) return unsupported;
                 try s.joinGuardedReturns(edge.runtime, before, flag orelse return unsupported, ty.storage());
                 return false;
             }

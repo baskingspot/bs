@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 
 const Row = @import("atom").Atom.Row;
 const ir = @import("ir");
+const copies = @import("parallel_copies");
 const sysv = @import("sysv_amd64");
 const x86 = @import("x86_64");
 
@@ -334,44 +335,20 @@ const Emitter = struct {
 
     fn loopTransfer(e: *Emitter, first: ir.Ref, refs: []const ir.Ref) !void {
         if (refs.len == 1) return e.load(refs[0]);
-        var readers: [ir.max_loop_values]u8 = @splat(0);
-        for (refs) |ref| {
-            const src = ref -% first;
-            if (src < refs.len) readers[src] += 1;
-        }
-
-        // Overwrite a slot only after its last reader. Follow each newly
-        // freed source until another copy still needs it.
-        const done = std.math.maxInt(u8);
-        for (0..refs.len) |i| {
-            var dst = i;
-            while (readers[dst] == 0) {
-                readers[dst] = done;
-                if (e.frame.slots[refs[dst]] == e.frame.slots[first + dst]) break;
+        var buffer: copies.Buffer = undefined;
+        for (copies.schedule(first, refs, &buffer)) |step| switch (step) {
+            .save => |i| try e.loadRcx(first + i),
+            .copy => |dst| {
+                if (e.frame.slots[refs[dst]] == e.frame.slots[first + dst]) continue;
                 try e.load(refs[dst]);
                 try e.store(first + dst);
-                dst = refs[dst] -% first;
-                if (dst >= refs.len) break;
-                readers[dst] -= 1;
-            }
-        }
-
-        // Each remaining cycle has one width. Save one value in RCX per cycle.
-        for (refs, 0..) |ref, i| {
-            if (readers[i] == done or ref == first + i) continue;
-            try e.loadRcx(first + i);
-            var dst = i;
-            while (true) {
-                readers[dst] = done;
-                const src = refs[dst] - first;
-                if (src == i) break;
-                try e.load(refs[dst]);
+            },
+            .restore => |dst| {
+                const width = e.frame.values[first + dst].width;
+                try e.put(if (width == .qword) .mov_rax_rcx else .mov_eax_ecx);
                 try e.store(first + dst);
-                dst = src;
-            }
-            try e.put(if (e.frame.values[ref].width == .qword) .mov_rax_rcx else .mov_eax_ecx);
-            try e.store(first + dst);
-        }
+            },
+        };
     }
 
     fn clearPadding(e: *Emitter, bits: u8) !void {

@@ -190,7 +190,13 @@ pub fn build(b: *std.Build) void {
     ir.addImport("memory", memory);
     bs2.addImport("memory", memory);
     bs2.addImport("ir", ir);
+    const assignment_join = domains.add("compiler/assignment_join");
+    assignment_join.addImport("ir", ir);
+    bs2.addImport("assignment_join", assignment_join);
     _ = domains.add("codegen/aarch64");
+    const copies = domains.add("codegen/parallel_copies");
+    copies.addImport("ir", ir);
+    bs2.addImport("parallel_copies", copies);
     bs2.addImport("sysv_amd64", domains.add("codegen/sysv_amd64"));
     bs2.addImport("x86_64", domains.add("codegen/x86_64"));
     bs2.addImport("scheduler", domains.add("session/scheduler"));
@@ -198,6 +204,7 @@ pub fn build(b: *std.Build) void {
     // Only test-bs2 batches tests. Keep the encoders cheap to rebuild and
     // the frontend out of the other leaf and component tests.
     const codegen = domains.group("codegen_tests");
+    codegen.addImport("ir", ir);
     codegen.addImport("target", platform);
     codegen.addImport("atom", atom);
     codegen.addImport("import_path", import_path);

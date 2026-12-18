@@ -3434,6 +3434,8 @@ test "loop assignments see earlier writes and transfer the final values together
         \\fn swap(n: u8) u8 {
         \\    var a: u8 = 3;
         \\    var b: u8 = 7;
+        \\    var x: u64 = 0x123456781234abcd;
+        \\    var y: u64 = 0xfedcba981234abcd;
         \\    var lag: u8 = 0;
         \\    var tail: u8 = 0;
         \\    var i: u8 = 0;
@@ -3441,9 +3443,14 @@ test "loop assignments see earlier writes and transfer the final values together
         \\        const old = a;
         \\        a = b;
         \\        b = old;
+        \\        const wide = x;
+        \\        x = y;
+        \\        y = wide;
         \\        tail = lag;
         \\        lag = old;
         \\    }
+        \\    if (x != (if (a == 3) @as(u64, 0x123456781234abcd) else 0xfedcba981234abcd)) return 0;
+        \\    if (y != (if (b == 3) @as(u64, 0x123456781234abcd) else 0xfedcba981234abcd)) return 0;
         \\    if (lag != b) return 0;
         \\    if (tail != a) return 0;
         \\    return a * 2 + b;
