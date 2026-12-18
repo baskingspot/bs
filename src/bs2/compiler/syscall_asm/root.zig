@@ -5,7 +5,7 @@ const std = @import("std");
 
 const Ast = @import("frontend").Ast;
 
-const registers = [_][]const u8{ "\"{rax}\"", "\"{rdi}\"", "\"{rsi}\"", "\"{rdx}\"", "\"{r10}\"" };
+const registers = [_][]const u8{ "\"{rax}\"", "\"{rdi}\"", "\"{rsi}\"", "\"{rdx}\"", "\"{r10}\"", "\"{r8}\"", "\"{r9}\"" };
 pub const max_inputs = registers.len;
 
 fn slot(options: []const []const u8, name: []const u8) !usize {
@@ -59,7 +59,8 @@ test "fourth argument is r10, not the SysV rcx or another argument" {
             if (tree.fullAsm(@fromBackingInt(@intCast(n)))) |node| break node;
         } else return error.MissingAssembly;
         if (i == 0) {
-            try testing.expectEqual([_]usize{ 4, 3, 0, 1, 2 }, try decode(tree, node));
+            const slots = try decode(tree, node);
+            try testing.expectEqualSlices(usize, &.{ 4, 3, 0, 1, 2 }, slots[0..node.inputs.len]);
         } else try testing.expectError(error.UnsupportedAssembly, decode(tree, node));
     }
 }

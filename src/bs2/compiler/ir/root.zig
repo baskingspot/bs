@@ -306,7 +306,7 @@ pub const Value = struct {
         loop_param: struct { entry: Ref, guard: Ref, back: Ref },
         // Signedness belongs to the argument slot, not its source bits.
         call: struct { start: Ref, len: u8, signed: std.bit_set.Static(max_arguments) = .empty },
-        /// Volatile Linux syscall: RAX in/out, then RDI, RSI, RDX, R10 in order.
+        /// Volatile Linux syscall: RAX in/out, then RDI, RSI, RDX, R10, R8, R9 in order.
         /// Clobbers RCX, R11 and memory. No symbol binding or relocation.
         syscall: struct { start: Ref, len: u8 },
         alloc: struct { size: u32, alignment: u8 },
@@ -641,7 +641,7 @@ pub const Function = struct {
                     for (f.arguments[call.start..][0..call.len]) |ref| _ = try f.widthOf(chain, index, i, ref);
                 },
                 .syscall => |args| {
-                    if (args.len == 0 or args.len > 5 or args.start > f.arguments.len or args.len > f.arguments.len - args.start) return error.InvalidRef;
+                    if (args.len == 0 or args.len > 7 or args.start > f.arguments.len or args.len > f.arguments.len - args.start) return error.InvalidRef;
                     if (v.width != .qword) return error.WidthMismatch;
                     for (f.arguments[args.start..][0..args.len]) |ref| {
                         if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
