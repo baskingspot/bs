@@ -660,7 +660,7 @@ pub const Value = struct {
         bit_count: BitCount,
         shift: struct { op: Shift, operand: Ref, count: Ref },
         /// Logical bits for padded unsigned arithmetic and signed quotients; zero uses storage width.
-        binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0, overflow_site: u32 = 0 },
+        binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0, overflow_site: u32 = 0, pointer_offset: bool = false },
         /// Second result of the immediately preceding wrapping binary in this block.
         overflow: std.lang.Signedness,
         /// A multiword operation combines all lost bits in one word. Trap if any are set.
@@ -1423,9 +1423,13 @@ pub const Function = struct {
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
                     .bit_count => |c| c.eval(scratch[c.operand]),
                     .shift => |s| try s.op.eval(v.width, scratch[s.operand], scratch[s.count]),
-                    .binary => |b| b.op.evalBits(v.width, b.bits, scratch[b.lhs], scratch[b.rhs]) catch |err| {
-                        frame.overflow_site = b.overflow_site;
-                        return err;
+                    .binary => |b| blk: {
+                        const result = b.op.evalBits(v.width, b.bits, scratch[b.lhs], scratch[b.rhs]) catch |err| {
+                            frame.overflow_site = b.overflow_site;
+                            return err;
+                        };
+                        if (b.pointer_offset) try mem.checkOffset(scratch[b.lhs], result);
+                        break :blk result;
                     },
                     .overflow => |sign| blk: {
                         const prev = f.values[i - 1];

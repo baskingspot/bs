@@ -7,8 +7,8 @@ const testing = std.testing;
 
 pub const Cell = struct {
     value: ?u8,
-    /// Zero in padding, capped at the widest load.
-    remaining: u8,
+    /// Exclusive cell index of the owning allocation, zero in padding.
+    end: u32,
     read_only: bool,
 };
 
@@ -16,12 +16,20 @@ pub const Memory = struct {
     cells: []Cell,
     base: u64,
     used: usize,
-    // The comptime interpreter reserves a disjoint range for addresses
-    // that can be compared but whose storage exists only at runtime.
-    runtime_start: ?u64 = null,
+    // Comptime pointers carry the allocation end in the high word. A
+    // displaced address must still belong to that same allocation, even
+    // after the pointer itself has been stored and reloaded.
+    tagged: bool,
+
+    /// Tagged addresses above this boundary name storage available only at runtime.
+    pub const runtime_start: u64 = 1 << 63;
 
     pub fn init(cells: []Cell) Memory {
-        return .{ .cells = cells, .base = 1, .used = 0 };
+        return .{ .cells = cells, .base = 1, .used = 0, .tagged = false };
+    }
+
+    pub fn initComptime(cells: []Cell) Memory {
+        return .{ .cells = cells, .base = 1, .used = 0, .tagged = true };
     }
 
     /// Reuse storage, never virtual addresses. Reserve maxInt(u64) as the
@@ -41,14 +49,14 @@ pub const Memory = struct {
         if (size > std.math.maxInt(u64) - address) return error.Exhausted;
         const start = if (m.used == 0) 0 else address - m.base;
         if (start > m.cells.len or size > m.cells.len - start) return error.Exhausted;
+        const end = std.math.cast(u32, start + size) orelse return error.Exhausted;
+        if (m.tagged and (end >= 1 << 31 or address + size > 1 << 32)) return error.Exhausted;
 
         if (m.used == 0) m.base = address;
-        @memset(m.cells[m.used..start], .{ .value = null, .remaining = 0, .read_only = false });
-        m.used = start + size;
-        for (m.cells[start..m.used], 0..) |*cell, i| {
-            cell.* = .{ .value = null, .remaining = @intCast(@min(16, size - i)), .read_only = false };
-        }
-        return address;
+        @memset(m.cells[m.used..start], .{ .value = null, .end = 0, .read_only = false });
+        m.used = end;
+        @memset(m.cells[start..end], .{ .value = null, .end = end, .read_only = false });
+        return if (m.tagged) (@as(u64, end) << 32) | address else address;
     }
 
     /// Copy an immutable input. The source need not survive this call.
@@ -69,31 +77,24 @@ pub const Memory = struct {
         return m.range(address, width);
     }
 
-    fn range(m: *const Memory, address: u64, width: u8) ![]Cell {
-        if (m.runtime_start) |start| if (address >= start) return error.RuntimeArgument;
-        const offset = address -% m.base;
-        if (offset >= m.used or m.cells[offset].remaining < width) return error.OutOfBounds;
-        return m.cells[offset..][0..width];
+    /// A large displacement must not carry into a different allocation tag.
+    pub fn checkOffset(m: *const Memory, base: u64, address: u64) !void {
+        if (m.tagged and base >> 32 != address >> 32) return error.OutOfBounds;
     }
 
-    fn copyRange(m: *const Memory, address: u64, len: usize) ![]Cell {
-        if (m.runtime_start) |start| if (address >= start) return error.RuntimeArgument;
-        const offset = address -% m.base;
-        if (offset >= m.used or len > m.used - offset) return error.OutOfBounds;
-        const cells = m.cells[offset..][0..len];
-        // Remaining is capped. Overlap successive checks by one byte
-        // so two adjacent allocations cannot pass as one object.
-        var i: usize = 0;
-        while (len - i > cells[i].remaining) {
-            if (cells[i].remaining <= 1) return error.OutOfBounds;
-            i += cells[i].remaining - 1;
-        }
-        return cells;
+    fn range(m: *const Memory, address: u64, width: usize) ![]Cell {
+        if (m.tagged and address >= runtime_start) return error.RuntimeArgument;
+        const raw = if (m.tagged) address & 0xffffffff else address;
+        const offset = raw -% m.base;
+        if (offset >= m.used) return error.OutOfBounds;
+        const end = m.cells[offset].end;
+        if (end == 0 or width > end - offset or (m.tagged and address >> 32 != end)) return error.OutOfBounds;
+        return m.cells[offset..][0..width];
     }
 
     pub fn poison(m: *Memory, dst: u64, len: usize) !void {
         if (len == 0) return;
-        const cells = try m.copyRange(dst, len);
+        const cells = try m.range(dst, len);
         if (cells[0].read_only) return error.ReadOnly;
         for (cells) |*cell| cell.value = null;
     }
@@ -102,8 +103,8 @@ pub const Memory = struct {
     /// bounds or permissions. Validate both ranges before the first write.
     pub fn move(m: *Memory, dst: u64, src: u64, len: usize) !void {
         if (len == 0) return;
-        const from = try m.copyRange(src, len);
-        const to = try m.copyRange(dst, len);
+        const from = try m.range(src, len);
+        const to = try m.range(dst, len);
         if (to[0].read_only) return error.ReadOnly;
         if (dst > src) {
             var i = len;
@@ -165,7 +166,23 @@ test "adjacent objects, partial writes and reuse" {
     try testing.expectError(error.Uninitialized, m.load(c + 9, 1));
 }
 
-test "moves preserve holes and allocation boundaries even across the remaining cap" {
+test "displaced comptime pointers cannot access adjacent storage" {
+    var cells: [12]Cell = undefined;
+    var m: Memory = .initComptime(&cells);
+    const a = try m.alloc(4, 4);
+    const b = try m.alloc(8, 4);
+    try m.store(a, 4, 0x12345678);
+    try m.store(b, 8, 0xfedcba9876543210);
+    try testing.expectError(error.OutOfBounds, m.load(a + 4, 8));
+    try testing.expectError(error.OutOfBounds, m.store(b - 1, 1, 0));
+    try testing.expectError(error.OutOfBounds, m.move(a + 6, a, 2));
+    try testing.expectError(error.OutOfBounds, m.poison(b - 4, 4));
+    try testing.expectError(error.OutOfBounds, m.checkOffset(a, b));
+    try testing.expectEqual(0x12345678, try m.load(a, 4));
+    try testing.expectEqual(0xfedcba9876543210, try m.load(b, 8));
+}
+
+test "moves preserve holes and allocation boundaries" {
     var cells: [80]Cell = undefined;
     var m: Memory = .init(&cells);
     const a = try m.alloc(32, 1);

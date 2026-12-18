@@ -1821,7 +1821,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.assignComptimeRecord(record, store.rhs);
                         continue;
                     },
-                    .comptime_integer, .comptime_optional, .union_slot, .pointer => {},
+                    .comptime_integer, .comptime_optional, .union_slot, .pointer, .cursor => {},
                     else => return error.TypeMismatch,
                 };
                 try s.assign(store, null);
@@ -10191,9 +10191,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if ((tag == .add or tag == .sub) and lhs == .slice_ptr and rhs == .integer) {
                 var ptr = lhs.slice_ptr;
-                // An offset can change explicit alignment and the remaining extent.
-                if (ptr.alignment != null or ptr.extent != null) return error.UnsupportedExpression;
+                if (ptr.extent != null) return error.UnsupportedExpression;
                 const index = try s.coerce(rhs.integer, usize_type);
+                const proof = s.offsetProof(ptr.alignment, ptr.allow_zero, ptr.elem, index);
+                ptr.alignment = proof.alignment;
+                ptr.allow_zero = proof.allow_zero;
                 ptr.ptr = try s.offsetPtr(ptr.ptr, index, ptr.elem.layout().size, if (tag == .sub) .sub else .add);
                 return .{ .slice_ptr = ptr };
             }
@@ -10762,7 +10764,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             };
             if (PointerCast.read(p, cast.operand)) |ptr| {
                 if (ptr.dest != cast.dest_type) return error.UnsupportedExpression;
-                const source = try s.infer(ptr.source, depth + 1, null);
+                const source = try ptr.operand(s, depth);
                 if (ptr.flags.volatile_cast and source != .pointer) return error.UnsupportedExpression;
                 if (try ptr.bytePointer(p, source)) |value| return value;
                 if (source == .incomplete_pointer) {
@@ -12883,7 +12885,9 @@ fn stackSpace(s: *Sema, layout: Layout) !ir.Ref {
 }
 
 fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
-    if (initial.comptime_depth == null and initial.ref != null and s.file.program.addresses.contains(ref)) return s.borrowVariable(ref, initial);
+    // A comptime alias can initialize an integer one byte at a time.
+    const needs_storage = initial.ref != null or (s.evaluation.depth != 0 and initial.ty == .integer);
+    if (initial.comptime_depth == null and needs_storage and s.file.program.addresses.contains(ref)) return s.borrowVariable(ref, initial);
     try s.variables.put(s.arena, ref, initial);
 }
 
@@ -12891,8 +12895,8 @@ fn borrowVariable(s: *Sema, ref: Inst.Ref, value: Variable) !void {
     if (value.comptime_depth != null) return error.UnsupportedBody;
     if (value.ty == .optional) return s.bindOptionalSlot(ref, .{ .ty = value.ty.optional, .ref = value.ref.? });
     if (value.ty != .integer or value.enum_type != null or value.packed_type != null) return error.UnsupportedBody;
-    const ptr = try s.stackInteger(.{ .ty = value.ty.integer, .ref = value.ref.? }, true);
-    try s.locals.put(s.arena, ref, .{ .pointer = ptr });
+    const ptr = try s.stackScalar(value.ty, value.ref, value.ty.layout().alignment);
+    try s.locals.put(s.arena, ref, .{ .pointer = .{ .ty = value.ty.integer, .ptr = ptr, .writable = true, .local_storage = true } });
 }
 
 fn stackInteger(s: *Sema, value: Typed, writable: bool) !Pointer {
@@ -13219,16 +13223,36 @@ const PointerCast = struct {
 
     fn single(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
         // A byte view includes the physical sentinel, unlike iteration.
-        if (source == .sequence and source.sequence.array_ptr and target == .array_pointer) {
+        if (source == .sequence and source.sequence.array_ptr and target == .array_pointer and target.array_pointer.mode == .read_only and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const seq = source.sequence;
             const dst = target.array_pointer;
-            if (dst.mode != .read_only or dst.alignment != null or dst.sentinel != null or dst.ty.elem != .integer or dst.ty.elem.integer != byte) return error.UnsupportedExpression;
+            if (dst.alignment != null or dst.sentinel != null) return error.UnsupportedExpression;
             if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedExpression;
             const count = try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel);
             if (dst.ty.len > count * seq.elem.layout().size) return error.TypeMismatch;
             return .{ .sequence = .{ .ptr = seq.ptr, .len = try s.coerce(.{ .literal = dst.ty.len }, usize_type), .elem = .byte, .array = false, .array_ptr = true, .local_storage = seq.local_storage } };
         }
-        // A scalar borrow proves one cell, even when it came from an array.
+        const child, const writable, const alignment = switch (target) {
+            .single_pointer => |one| if (!one.optional and one.child == .scalar) .{ one.child.scalar, one.writable, one.alignment } else return error.UnsupportedExpression,
+            .array_pointer => |a| if (a.sentinel == null) .{ a.ty.elem, a.mode == .writable, a.alignment } else return error.UnsupportedExpression,
+            else => return error.UnsupportedExpression,
+        };
+        if (child != .integer) return error.TypeMismatch;
+        const is_volatile = target == .single_pointer and target.single_pointer.is_volatile;
+        if (s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or !source.pointer.is_volatile)) {
+            if (source == .pointer and source.pointer.ty.bits() != source.pointer.element().layout().size * 8) return error.UnsupportedExpression;
+            if (child.integer.bits() != child.layout().size * 8) return error.TypeMismatch;
+            const info = try pointer.Info.fromPassing(child.integer, .forMany(!writable, false), alignment);
+            const view = (try s.pointerCast(owner, info, source, cast.flags)).slice_ptr;
+            if (target == .array_pointer) {
+                var seq = view.view(owner, try s.coerce(.{ .literal = target.array_pointer.ty.len }, usize_type));
+                seq.array_ptr = true;
+                return .{ .sequence = seq };
+            }
+            return .{ .pointer = .{ .ptr = view.ptr, .ty = child.integer, .writable = writable, .field_alignment = alignment, .local_storage = view.local_storage, .is_volatile = is_volatile } };
+        }
+        // A runtime scalar borrow proves one cell, even when it came from an array.
+        if (alignment != null or (target == .array_pointer and target.array_pointer.ty.len != 1)) return error.UnsupportedExpression;
         var ptr: Pointer = switch (source) {
             .pointer => |v| v,
             .packed_ptr => |v| blk: {
@@ -13238,17 +13262,9 @@ const PointerCast = struct {
             },
             else => return error.UnsupportedExpression,
         };
-        const child = switch (target) {
-            .single_pointer => |one| if (!one.optional and one.alignment == null and one.child == .scalar) one.child.scalar else return error.UnsupportedExpression,
-            .array_pointer => |a| if (a.ty.len == 1 and a.sentinel == null and a.alignment == null) a.ty.elem else return error.UnsupportedExpression,
-            else => return error.UnsupportedExpression,
-        };
-        if (child != .integer) return error.TypeMismatch;
         if (child.integer.bits() != ptr.ty.bits() and !(target == .single_pointer and child.integer == byte)) return error.TypeMismatch;
         if (child.integer.bits() != child.layout().size * 8) return error.UnsupportedExpression;
-        const writable = if (target == .single_pointer) target.single_pointer.writable else target.array_pointer.mode == .writable;
         if (writable and !ptr.writable and !cast.flags.const_cast) return error.TypeMismatch;
-        const is_volatile = target == .single_pointer and target.single_pointer.is_volatile;
         if (ptr.is_volatile and !is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
         if (child.layout().alignment > alignmentBytes(ptr.element(), ptr.field_alignment)) {
             if (!cast.flags.align_cast) return error.TypeMismatch;
@@ -13294,14 +13310,24 @@ const PointerCast = struct {
         return .{ .dest = bin.lhs, .source = bin.rhs, .flags = flags };
     }
 
+    fn operand(cast: PointerCast, s: *Sema, depth: u32) !Local {
+        var value = try s.infer(cast.source, depth + 1, null);
+        if (s.evaluation.depth != 0 and value == .record and value.record.borrow == .none and value.record.writer == cast.source) {
+            value.record.borrow = .writable;
+            value.record.local_projection = true;
+        }
+        return value;
+    }
+
     fn contextual(cast: PointerCast, s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.Passing, alignment: ?std.mem.Alignment, depth: u32) !Local {
         switch (s.file.program.tag(cast.dest.toIndex() orelse return error.UnsupportedExpression)) {
             .ret_type, .call, .field_call => {},
+            .elem_type => if (s.evaluation.depth == 0) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
         if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedExpression;
         const target = try pointer.Info.fromPassing(elem.scalar.integer, passing, alignment);
-        return s.pointerCast(arg, target, try s.infer(cast.source, depth + 1, null), cast.flags);
+        return s.pointerCast(arg, target, try cast.operand(s, depth), cast.flags);
     }
 };
 
@@ -13309,7 +13335,8 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, f
     if (target.terminated) return error.UnsupportedExpression;
     var view: Many = switch (source) {
         .record => |r| blk: {
-            if (r.borrow == .none or r.ty.hasBorrow(.any) or target.child != byte) return error.TypeMismatch;
+            if (r.borrow == .none or r.ty.hasBorrow(.any)) return error.TypeMismatch;
+            if (target.child != byte and (s.evaluation.depth == 0 or r.ty.kind != .@"extern")) return error.TypeMismatch;
             break :blk .{
                 .elem = .byte,
                 .ptr = r.ptr,
@@ -13361,6 +13388,9 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, f
         try s.requireCastAlignment(view.ptr, if (between_slices) source.sequence.len else null, target.alignment());
     }
     const elem: Program.Element = .{ .scalar = .{ .integer = target.child } };
+    // A comptime pointer can walk back from a subobject. The interpreter
+    // checks the backing allocation on access, not the cast's source type.
+    if (s.evaluation.depth != 0 and target.size == .many) view.extent = null;
     // Only a slice promises that its elements cover every source byte.
     if (view.extent) |n| {
         const old = view.elem.layout().size;
@@ -16047,7 +16077,10 @@ fn indexPtr(s: *Sema, ptr: ir.Ref, index: ir.Ref, size: u64) !ir.Ref {
 fn offsetPtr(s: *Sema, ptr: ir.Ref, index: ir.Ref, size: u64, op: ir.Op) !ir.Ref {
     if (size == 0) return ptr;
     const offset = try s.binary(.mul, usize_type, Operand.typed(usize_type, index), .{ .literal = size });
-    return (try s.binary(op, usize_type, Operand.typed(usize_type, ptr), offset)).value.ref;
+    const result = (try s.binary(op, usize_type, Operand.typed(usize_type, ptr), offset)).value.ref;
+    const kind = &s.values.items[result].kind;
+    if (s.evaluation.depth != 0 and kind.* == .binary) kind.binary.pointer_offset = true;
+    return result;
 }
 
 fn writableElement(seq: Sequence, base: Inst.Ref) bool {

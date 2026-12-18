@@ -1513,18 +1513,66 @@ test "comptime integer pointer views alias the original cell in both directions"
     }
 }
 
-test "integer pointer casts keep the element offset and a single cell's bounds" {
+test "integer pointer casts respect both the array type and the allocation" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head = "export fn start() u8 { comptime { var a = [_]i16{ 11, 23, 47 }; const p = @as(";
     const tail = "u16, @ptrCast(&a[1])); ";
     const end = " } return 42; }";
-    inline for (.{ "[*]", "*[1]" }) |shape| {
+    inline for (.{ "[*]", "*[1]" }, .{ error.OutOfBounds, error.IndexOutOfBounds }) |shape, failure| {
         try tests.checkSource(&s, head ++ shape ++ tail ++ "p[0] = 65534; if (a[0] != 11 or a[1] != -2 or a[2] != 47) unreachable;" ++ end, "start", 42);
         const last = head ++ shape ++ "u16, @ptrCast(&a[2])); ";
-        try testing.expectError(error.IndexOutOfBounds, s.begin(last ++ "p[1] = 0;" ++ end, "start"));
-        try testing.expectError(error.IndexOutOfBounds, s.begin(last ++ "_ = p[1];" ++ end, "start"));
+        try testing.expectError(failure, s.begin(last ++ "p[1] = 0;" ++ end, "start"));
+        try testing.expectError(failure, s.begin(last ++ "_ = p[1];" ++ end, "start"));
     }
+}
+
+test "comptime pointer offsets use the cast stride and keep the original allocation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 { comptime {
+        \\    var a: [3]u32 = undefined;
+        \\    var p: [*]u16 = @ptrCast(&a[2]);
+        \\    p -= 3;
+        \\    const q: *[9]u16 = p[0..9];
+        \\    q[1] = 0x1234;
+        \\    q[2] = 0xabcd;
+    ;
+    const end = " } return 42; }";
+    try tests.checkSource(&s, head ++ "if (a[1] != 0xabcd1234) unreachable;" ++ end, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "_ = a[0];" ++ end, "start"));
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "q[5] = 1;" ++ end, "start"));
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "_ = (p - 2)[0];" ++ end, "start"));
+}
+
+test "a borrowed undefined scalar becomes readable after the last partial store" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { comptime { var x: u32 = undefined; const p = @as(*[2]u16, @ptrCast(&x)); p[0] = 0xcafe; ";
+    const end = "if (x != 0xdeadcafe) unreachable; } return 42; }";
+    try testing.expectError(error.Uninitialized, s.begin(head ++ end, "start"));
+    try tests.checkSource(&s, head ++ "p[1] = 0xdead; " ++ end, "start", 42);
+}
+
+test "unaligned extern record and field views observe the same initialized bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 { comptime {
+        \\    const R = extern struct { x: [4]u8 };
+        \\    var r: R = .{ .x = [4]u8{ 1, 2, 3, 4 } };
+        \\    const word = @as(*align(1) u32, @ptrCast(&r));
+        \\    const halves = @as(*align(1) [2]u16, @ptrCast(&r.x));
+        \\    const old = word.*;
+        \\    halves[1] = 0xabcd;
+        \\    if (old != 0x04030201 or word.* != 0xabcd0201) unreachable;
+        \\    word.* = 0x81924354;
+        \\    if (r.x[0] != 0x54 or r.x[1] != 0x43 or r.x[2] != 0x92 or r.x[3] != 0x81) unreachable;
+    ;
+    const end = "if (halves[0] != 0x4354) unreachable; } return 42; }";
+    try tests.checkSource(&s, head ++ end, "start", 42);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "r.x[1] = 0x44;" ++ end, "start"));
 }
 
 test "integer pointer views reject unsupported layouts and local escapes" {
@@ -1532,9 +1580,10 @@ test "integer pointer views reject unsupported layouts and local escapes" {
     defer s.deinit();
     const head = "export fn start() u8 { comptime { var x: u32 = 0; const p = @as(";
     const end = ", @ptrCast(&x)); _ = p; } return 42; }";
-    inline for (.{ "*i16", "*i64", "*[1]i31" }) |ty|
+    inline for (.{ "*i64", "*[1]i31" }) |ty|
         try testing.expectError(error.TypeMismatch, s.begin(head ++ ty ++ end, "start"));
-    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "*[2]i32" ++ end, "start"));
+    try tests.checkSource(&s, head ++ "*i16, @ptrCast(&x)); p.* = -2; if (x != 65534) unreachable; } return 42; }", "start", 42);
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "*[2]i32, @ptrCast(&x)); p[1] = 7; } return 42; }", "start"));
     try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { comptime { var x: u31 = 0; const p = @as(*i31" ++ end, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const i32, @ptrCast(&x)); p.* = -1; } return 42; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(

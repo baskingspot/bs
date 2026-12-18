@@ -299,7 +299,7 @@ const Graph = struct {
 
     // Keep a full u32 offset between identities. Only the exact base can
     // escape, never a projected address or a pointer into interpreter cells.
-    const global_base: u64 = 1 << 63;
+    const global_base = memory.Memory.runtime_start;
 
     fn freezeGlobal(g: *const Graph, parent: *Sema, ptr: u64) !*const Sema.Binding {
         const index = (ptr -% global_base) >> 32;
@@ -357,8 +357,9 @@ const Graph = struct {
         var data: []u64 = &.{};
         var cursor: usize = 0;
         for (body.values, 0..) |v, i| {
-            if ((v.kind == .alloc or v.kind == .comptime_snapshot or v.kind == .data) and g.mem.cells.len == 0)
-                g.mem = .init(try a.alloc(memory.Cell, 65536));
+            if ((v.kind == .alloc or v.kind == .comptime_snapshot or v.kind == .data) and g.mem.cells.len == 0) {
+                g.mem = .initComptime(try a.alloc(memory.Cell, 65536));
+            }
             if (v.kind != .data and v.kind != .call) continue;
             if (v.kind == .call and v.kind.call.target != null) continue;
             const binding = sema.bindings.items[cursor];
@@ -377,7 +378,6 @@ const Graph = struct {
                     .global => blk: {
                         const slot = try g.globals.getOrPut(a, decl.symbol);
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
-                        g.mem.runtime_start = global_base;
                         break :blk global_base + (@as(u64, slot.index) << 32);
                     },
                     .literal_aggregate => |literal| try g.mem.input(literal.bytes, literal.alignment),
