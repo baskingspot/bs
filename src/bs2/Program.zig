@@ -2185,6 +2185,7 @@ pub const Result = union(enum) {
     extended: Inst.Ref,
     record: *const Record,
     optional_record: *const Record,
+    const_record_ptr: *const Record,
     array: FixedArray,
     slice: Slice,
     optional_slice: Slice,
@@ -2333,6 +2334,7 @@ pub const Result = union(enum) {
         if (a == .array) return std.meta.eql(a.array, b.array);
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
+        if (a == .const_record_ptr) return a.const_record_ptr.same(b.const_record_ptr);
         if (a == .optional_single) return std.meta.eql(a.optional_single, b.optional_single);
         if (a == .error_optional_single and !std.meta.eql(a.error_optional_single.payload, b.error_optional_single.payload)) return false;
         if (a.recordPayload()) |record| if (!record.same(b.recordPayload().?)) return false;
@@ -2386,7 +2388,7 @@ pub const Result = union(enum) {
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .wide, .extended, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .bare_error, .optional_error, .optional_union => .qword,
+            .wide, .extended, .record, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .bare_error, .optional_error, .optional_union => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
@@ -5145,6 +5147,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         return .{ .optional_slice = try c.factory.capturedSlice(p, body[0], body[1].toRef()) };
     };
     if (body.len >= 2 and !info.inferred_error_set) {
+        if (decl.linkage == .normal and !info.ret_ty_is_generic and try p.isConstSelfPointer(body)) {
+            return .{ .const_record_ptr = try p.resultRecord(body[0].toRef(), resolver, context) orelse return error.UnsupportedSignature };
+        }
         if (try generic.fixedArray(p.zir, body[0 .. body.len - 1], try p.result(body), &.{})) |array| {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             const ty = try Signature.fixedArray(&.{}, p, array);
@@ -5698,6 +5703,12 @@ fn thisAliasDecl(p: *const Program, decl: Decl) !bool {
 
 pub fn isThisBody(p: *const Program, body: []const Inst.Index) !bool {
     return body.len == 2 and try p.result(body) == body[0].toRef() and names.isThis(&p.zir, body[0].toRef());
+}
+
+pub fn isConstSelfPointer(p: *const Program, body: []const Inst.Index) !bool {
+    if (body.len != 3 or !names.isThis(&p.zir, body[0].toRef()) or try p.result(body) != body[1].toRef()) return false;
+    const ptr = try pointer.decode(&p.zir, body[1].toRef()) orelse return false;
+    return ptr.passing == .read_only and ptr.elem == body[0].toRef();
 }
 
 test "only a bare member falls back to the file inside a container" {

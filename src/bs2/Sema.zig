@@ -2736,6 +2736,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     const ordinal = try s.localOrdinal(owner);
     var decl = try s.localMember(ordinal, p.zir.nullTerminatedString(field.field_name_start));
     if (decl.kind == .@"const") {
+        if (p.tag(i) == .field_ptr_load) if (try s.selfRecordConstant(owner, decl)) |value| return value;
         if (try p.constantArray(decl) != null) {
             const value = try s.dataLocal((try s.bindLocalStorage(ordinal, decl, s.next_order)).binding);
             return value;
@@ -4281,7 +4282,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         }
         if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const) return unsupported;
         if (isTry(p.tree, init_node)) {
-            if (try s.lowerTry(init_node, ref.toIndex() orelse return unsupported, result, .payload)) return true;
+            const i = ref.toIndex() orelse return unsupported;
+            if (p.tag(i) == .as_node) {
+                const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+                const ty = try s.contextRecordType(try p.typeOperand(cast.dest_type)) orelse return error.UnsupportedBody;
+                if (try s.lowerTry(init_node, cast.operand.toIndex() orelse return unsupported, result, .payload)) return true;
+                try s.bindConst(ref, .{ .record = try s.recordOperand(cast.operand, ty, depth) });
+            } else if (try s.lowerTry(init_node, i, result, .payload)) return true;
             continue;
         }
         if (ref.toIndex()) |i| if (p.tag(i) == .switch_block and !s.locals.contains(ref)) {
@@ -14965,12 +14972,81 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
     try s.memoryLoop(seq, .{ .fill = fill }, false);
 }
 
+// AstGen wraps both the contextual type and its child in comptime blocks.
+// Unwrap for namespace lookup only. The result still has to fit the wrapper.
+fn literalOwner(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
+    const p = &s.file.program;
+    const ref = try p.typeOperand(ty);
+    const i = ref.toIndex() orelse return null;
+    const child = switch (p.tag(i)) {
+        .optional_type => p.data(i).un_node.operand,
+        .ptr_type => blk: {
+            const ptr = try pointer.decode(&p.zir, ref) orelse return null;
+            if (ptr.passing != .read_only) return null;
+            break :blk ptr.elem;
+        },
+        else => ref,
+    };
+    return s.contextRecordType(try p.typeOperand(child));
+}
+
+fn recordLiteral(s: *Sema, record: *const Program.Record, name: []const u8) !Local {
+    const p = &s.file.program;
+    if (!std.mem.eql(u8, record.file, s.file.path)) return error.UnsupportedExpression;
+    const decl = if (record.fileOwned()) blk: {
+        const index = p.decls.getIndex(record.name) orelse return error.UnsupportedExpression;
+        const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(record.inst), name) orelse return error.MissingMember;
+        const decl = p.zir.getDeclaration(member);
+        try p.checkDecl(decl);
+        // Layout alone cannot guard a folded initializer across edits.
+        try s.reads.append(s.arena, .declSource(p, index));
+        break :blk decl;
+    } else try s.localMember(try s.localOrdinal(record.inst), name);
+    if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
+    return try s.selfRecordConstant(record.inst, decl) orelse error.TypeMismatch;
+}
+
+fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl) anyerror!?Local {
+    const p = &s.file.program;
+    const annotation = decl.type_body orelse return null;
+    const optional = annotation.len == 3 and names.isThis(&p.zir, annotation[0].toRef()) and p.tag(annotation[1]) == .optional_type and
+        p.data(annotation[1]).un_node.operand == annotation[0].toRef() and try p.result(annotation) == annotation[1].toRef();
+    const address = try p.isConstSelfPointer(annotation);
+    if (!optional and !address and !try p.isThisBody(annotation)) return null;
+    const body = decl.value_body orelse return null;
+    const rhs = try p.result(body);
+    const init_inst = rhs.toIndex() orelse return null;
+    if (p.tag(init_inst) != .struct_init and p.tag(init_inst) != .struct_init_empty_result and p.tag(init_inst) != .struct_init_ref) return null;
+    const record = try s.bodyRecord(owner) orelse return null;
+    // Never replay a block or a call as a literal in the caller's frame.
+    for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
+        .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .int, .negate, .float, .float128 => {},
+        .validate_ref_ty, .elem_type, .struct_init_ref => if (!address) return error.TypeMismatch,
+        else => return error.UnsupportedExpression,
+    };
+    if (address) return .{ .record = .{ .ty = record, .ptr = try s.staticRecordAddress(record, false, rhs, 0), .borrow = .immutable_data } };
+    const literal = try s.readStruct(p, init_inst);
+    if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration) return error.TypeMismatch;
+    const value = try s.recordInit(.{ .record = record }, literal.fields, null, 0);
+    return if (optional) .{ .optional_record = value.record } else value;
+}
+
 fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Local {
     const p = &s.file.program;
     const ref = try p.typeOperand(ty);
     const target = ref.toIndex() orelse return null;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     const name = p.zir.nullTerminatedString(field.field_name_start);
+    if (try s.literalOwner(ref)) |owner| {
+        const value = try s.recordLiteral(owner, name);
+        if (p.tag(target) == .optional_type) {
+            if (value == .optional_record) return value;
+            if (value != .record or value.record.borrow != .none) return error.TypeMismatch;
+            return .{ .optional_record = value.record };
+        }
+        if (value != .record or (p.tag(target) == .ptr_type) != (value.record.borrow != .none)) return error.TypeMismatch;
+        return value;
+    }
     if (try s.localUnion(ref)) |variants| {
         const value = try s.unionFromTag(variants, .{ .enum_literal = name }, depth);
         return value;
@@ -15125,7 +15201,7 @@ const OptionalRecordSlot = struct {
     }
 };
 
-fn optionalRecordType(s: *Sema, child: Inst.Ref) !?*const Program.Record {
+fn contextRecordType(s: *Sema, child: Inst.Ref) !?*const Program.Record {
     const p = &s.file.program;
     if (s.locals.get(child)) |local| if (local == .record_type) return local.record_type.record;
     const i = child.toIndex() orelse return null;
@@ -15262,7 +15338,12 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
                 if (s.locals.contains(rhs)) return error.UnsupportedBody;
                 return try s.checkArrayValue(target.toRef(), try s.lowerCall(i, 0));
             }
-            const local = if (p.tag(target) == .decl_val) try p.recordType(target) else null;
+            if (p.tag(target) == .ptr_type) if (try s.literalOwner(type_ref)) |record| {
+                const value = try s.infer(rhs, 0, null);
+                if (value != .record or value.record.borrow == .none or !record.sameType(value.record.ty)) return error.TypeMismatch;
+                return value;
+            };
+            const local = try s.contextRecordType(type_ref);
             const record = local orelse try s.tryImportRecord(target.toRef()) orelse return null;
             const value = try s.recordOperand(rhs, record, 0);
             if (s.locals.contains(rhs)) return try s.recordCopy(value);
@@ -23240,6 +23321,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         try s.copyArray(s.return_ptr.?, .{ .scalar = result.array.elem }, result.array.len, ref, depth + 1);
         return s.endReturn(s.return_ptr.?);
     }
+    if (result == .const_record_ptr) return s.endReturn(try s.staticRecordAddress(result.const_record_ptr, false, ref, depth));
     if (result == .error_tagged) {
         if (try s.initVariant(s.return_ptr.?, 0, result.error_tagged.payload, ref, null, depth)) return error.UnsupportedBody;
         return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
@@ -25115,7 +25197,7 @@ fn errorSetType(s: *Sema, child: Inst.Ref) !?error_flow.Set {
 }
 
 fn optionalAggregateType(s: *Sema, child: Inst.Ref) !?Local {
-    if (try s.optionalRecordType(child)) |r| return .{ .optional_record_type = r };
+    if (try s.contextRecordType(child)) |r| return .{ .optional_record_type = r };
     if (child.toIndex()) |idx| if (s.file.program.tag(idx) == .array_type) return .{ .optional_array_type = child };
     return null;
 }
@@ -25339,7 +25421,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
     if (p.tag(inst) == .make_ptr_const or p.tag(inst) == .alloc_mut) return error.TypeMismatch;
     const obj = try s.findLocal(s.recordSource(arg)) orelse switch (p.tag(inst)) {
         .decl_literal => blk: {
-            const factory = ty.factory orelse return error.TypeMismatch;
+            const factory = ty.factory orelse break :blk try s.recordLiteral(ty, try literalName(p, arg));
             const e = try s.factoryScope(s.files.by_path.get(ty.file).?, factory.*);
             break :blk try s.factoryLiteral(e, try literalName(p, arg), depth + 1);
         },
@@ -25528,6 +25610,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
         .local_storage = true,
     } };
     if (call.ty == .record) return .{ .record = call.recordValue() };
+    if (call.ty == .const_record_ptr) return .{ .record = .{ .ty = call.ty.const_record_ptr, .ptr = call.value, .borrow = .immutable_data } };
     if (call.ty == .optional_record) return .{ .optional_record = call.recordValue() };
     if (call.ty == .slice or call.ty == .optional_slice) return s.sliceResult(i.toRef(), call);
     if (call.ty == .single or call.ty == .optional_single) return s.singleResult(i.toRef(), call);
@@ -27308,11 +27391,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .decl_literal_no_coerce) {
             const field = p.zir.extraData(Inst.Field, p.data(ref.toIndex().?).pl_node.payload_index).data;
             target = .decl(p.zir.nullTerminatedString(field.field_name_start));
-            const record = call_context.record;
+            const record = call_context.record orelse try s.literalOwner(field.lhs);
             if (call_context.enum_type orelse try s.enumTarget(field.lhs)) |ty| {
                 scope = .{ .file_namespace = try ty.namespace(s.files) };
             } else if (record != null and record.?.fileOwned()) {
                 scope = .{ .file_record = try s.observeRecord(record.?) };
+            } else if (record != null and record.?.factory == null and std.mem.eql(u8, record.?.file, s.file.path)) {
+                scope = .{ .local = try s.localOrdinal(record.?.inst) };
             } else if (record != null and p.tag(field.lhs.toIndex() orelse return error.UnsupportedExpression) == .ret_type) {
                 const factory = record.?.factory orelse return error.UnsupportedExpression;
                 if (factory.origin == .local or factory.parent != null or !std.mem.eql(u8, record.?.file, s.file.path)) return error.UnsupportedExpression;

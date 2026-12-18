@@ -5,6 +5,63 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record declaration literals replay their own members and static results" {
+    const prefix =
+        \\export fn start() u8 {
+        \\    const A = struct { x: u8, const item: @This() = .{ .x = 7 }; };
+        \\    const B = struct {
+        \\        x: u8,
+        \\        const item: ?@This() = .{ .x =
+    ;
+    const suffix =
+        \\        };
+        \\        fn make() *const @This() { return &.{ .x = 31 }; }
+        \\    };
+        \\    const a: A = .item;
+        \\    const b: ?B = .item;
+        \\    const c: *const B = .make();
+        \\    return a.x + b.?.x + c.x;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "5" ++ suffix, "start", 43);
+    const edited = prefix ++ "19" ++ suffix;
+    try tests.checkSource(&s, edited, "start", 57);
+    try tests.checkSource(&s, "const pad = 1;\n" ++ edited, "start", 57);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "file record literal invalidates a caller even when the layout stays the same" {
+    const prefix = "const S = struct { x: u8, const item: *const @This() = &.{ .x = ";
+    const suffix =
+        \\ }; };
+        \\export fn start() u8 { const value: *const S = .item; return value.x; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "21" ++ suffix, "start", 21);
+    try tests.checkSource(&s, prefix ++ "38" ++ suffix, "start", 38);
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
+test "record declaration literals reject a different owner with the same fields" {
+    inline for (.{ ".item", ".make()" }) |rhs| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try testing.expectError(error.TypeMismatch, s.begin(
+            \\const Other = struct { x: u8 };
+            \\export fn start() u8 {
+            \\    const S = struct {
+            \\        x: u8,
+            \\        const item: Other = .{ .x = 5 };
+            \\        fn make() Other { return .{ .x = 9 }; }
+            \\    };
+            \\    const value: S =
+        ++ rhs ++ "; return value.x; }", "start"));
+    }
+}
+
 test "nested enum resolves its own tag alias" {
     var s = Session.init(gpa);
     defer s.deinit();
