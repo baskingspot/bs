@@ -1,7 +1,185 @@
-const testing = @import("std").testing;
+const std = @import("std");
+const testing = std.testing;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "integer round trips can return static addresses but not stack borrows after edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const alias = &cell;
+        \\export fn start() u16 {
+        \\    const aligned: *align(32) const u16 = alias;
+        \\    const p = recover();
+        \\    if (p != aligned or @intFromPtr(p) % 32 != 0) return 1;
+        \\    return p.*;
+        \\}
+    ;
+    const recover = "fn recover() *const u16 { return @ptrFromInt(@intFromPtr(&cell)); }";
+    const first = "export const cell: u16 align(32) = 17;";
+    try tests.checkSource(&s, body ++ recover ++ first, "start", 17);
+    try testing.expectError(error.UnsupportedBody, s.begin(body ++ first ++
+        "fn recover() *const u16 { var x: u16 align(32) = 9; return @ptrFromInt(@intFromPtr(&x)); }", "start"));
+    const files = [_]Session.Source{.{ .path = "root.zig", .bytes = body ++ recover ++ "export const cell: u16 align(32) = 53;" }};
+    const image = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(image);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkImage(&files, "start", 53, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 53 });
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ recover ++ "export const cell: u16 align(16) = 53;", "start"));
+}
+
+test "a comptime opaque alias cannot regain write access after an export becomes const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\ cell: u8 = 1;
+        \\const V = struct { p: *anyopaque };
+        \\fn view() V { return .{ .p = &cell }; }
+        \\export fn start() u8 {
+        \\    const v = comptime view();
+        \\    if (@intFromPtr(v.p) != @intFromPtr(&cell)) return 1;
+        \\    return 2;
+        \\}
+    ;
+    try tests.checkSource(&s, "export var" ++ body, "start", 2);
+    try testing.expectError(error.TypeMismatch, s.begin("export const" ++ body, "start"));
+}
+
+test "inferred static arrays relink initial values and preserve aliases across writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var pos = [2]f32{ -1.5, 0.0 };
+        \\fn update(a: []u8, copy: [2]u8) u8 {
+        \\    a[1] += 3;
+        \\    pos = [2]f32{ 0.0, 1.0 };
+        \\    return copy[1];
+        \\}
+        \\export fn start() u8 {
+        \\    if (pos[0] != -1.5) return 1;
+        \\    const saved = data;
+        \\    if (update(&data, data) != saved[1]) return 3;
+        \\    if (pos[1] != 1.0) return 2;
+        \\    data[0] = 7;
+        \\    return saved[0] + data[0] + data[1];
+        \\}
+        \\var data = [_]u8{ 4,
+    ;
+    try tests.checkSource(&s, source ++ " 5 };", "start", 19);
+    try tests.checkSource(&s, source ++ " 11 };", "start", 25);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "replay cannot store into an array that became const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\ data = [_]u8{ 3, 9 };
+        \\export fn start() u8 {
+        \\    data[0] = data[1];
+        \\    return data[0];
+        \\}
+    ;
+    try tests.checkSource(&s, "var" ++ source, "start", 9);
+    try testing.expectError(error.UnsupportedBody, s.begin("const" ++ source, "start"));
+}
+
+test "a local namespace and its method share the array address at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const data = [_]u8{ 2, 5, 8 };
+        \\        fn same(view: []const u8) bool { return &view[1] == &data[1]; }
+        \\    };
+        \\    if (!comptime S.same(&S.data)) return 1;
+        \\    if (!S.same(&S.data)) return 2;
+        \\    return 3;
+        \\}
+    , "start", 3);
+}
+
+test "a data-only object defines each exported integer once with its ELF storage contract" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export var first: u8 = 1;
+        \\export var counter: i32 align(64) = -1234;
+        \\export var blank: u64 = 0;
+        \\export const @"if": u16 align(32) = 0xabcd;
+    ));
+    try s.generate();
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+
+    const expected = [_]struct { name: []const u8, alignment: u64, writable: bool, bytes: ?[]const u8 }{
+        .{ .name = "first", .alignment = 1, .writable = true, .bytes = "\x01" },
+        .{ .name = "counter", .alignment = 64, .writable = true, .bytes = "\x2e\xfb\xff\xff" },
+        .{ .name = "blank", .alignment = 8, .writable = true, .bytes = null },
+        .{ .name = "if", .alignment = 32, .writable = false, .bytes = "\xcd\xab" },
+    };
+    var seen: [expected.len]bool = @splat(false);
+    const Elf = std.elf.Elf64;
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+    const sections = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+    for (sections) |table| {
+        if (table.type != .SYMTAB) continue;
+        const strings = image[sections[table.link].offset..];
+        for (std.mem.bytesAsSlice(Elf.Sym, image[table.offset..][0..table.size])) |sym| {
+            if (sym.info.type != .OBJECT) continue;
+            const name = std.mem.sliceTo(strings[sym.name..], 0);
+            for (expected, &seen) |want, *found| {
+                if (!std.mem.eql(u8, name, want.name)) continue;
+                try testing.expect(!found.* and sym.info.bind == .GLOBAL and sym.shndx != 0);
+                found.* = true;
+                const section = sections[sym.shndx];
+                try testing.expect(section.flags.shf.ALLOC and section.flags.shf.WRITE == want.writable);
+                try testing.expect(section.addralign >= want.alignment and sym.value % want.alignment == 0);
+                if (want.bytes) |bytes| {
+                    try testing.expect(section.type == .PROGBITS and sym.size == bytes.len);
+                    try testing.expectEqualSlices(u8, bytes, image[section.offset + sym.value ..][0..sym.size]);
+                } else try testing.expect(section.type == .NOBITS and sym.size == 8);
+                break;
+            } else return error.UnexpectedSymbol;
+        }
+    }
+    try testing.expect(std.mem.allEqual(bool, &seen, true));
+}
+
+test "export edits rebind the same cell through direct and pointer accesses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const ptr = &count;
+        \\const delta = &step;
+        \\export const step: u8 = 3;
+        \\export fn start() u8 { ptr.* += delta.*; return count + step; }
+    ;
+    try tests.checkSource(&s, body ++ "\nvar count: u8 = 1;", "start", 7);
+    try tests.checkSource(&s, body ++ "\nexport var count: u8 = 0;", "start", 6);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "\nexport const count: u8 = 2;", "start"));
+    inline for (.{ "0", "3" }) |n| try testing.expectError(error.OutOfRange, s.begin(body ++ "\nexport var count: u8 align(" ++ n ++ ") = 4;", "start"));
+    try tests.checkSource(&s, body ++ "\nexport var count: u8 align(32) = 19;", "start", 25);
+    try tests.checkSource(&s, body ++ "\nexport var count: u8 align(32) = 73;", "start", 79);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, body ++ "\nvar count: u8 = 5;", "start", 11);
+}
+
+test "data and code exports share a namespace across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "export const cell: u8 = 2;", "export fn cell() u8 { return 2; }" }) |other| {
+        try testing.expectError(error.DuplicateSymbol, s.beginFiles(&.{
+            .{ .path = "root.zig", .bytes = "const dep = @import(\"dep.zig\"); export var cell: u8 = 1; export fn start() u8 { return cell; }" },
+            .{ .path = "dep.zig", .bytes = other },
+        }, "start"));
+    }
+}
 
 test "generic address space uses ordinary storage and calls across declaration edits" {
     var s = Session.init(testing.allocator);
@@ -345,6 +523,79 @@ test "unsupported scopes cannot bypass cleanup" {
     }
 }
 
+test "comptime returns the selected global address across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\var a: u8 = 3;
+        \\var b: u8 = 7;
+        \\fn choose() *u8 { return &
+    ;
+    const body =
+        \\; }
+        \\export fn start() u8 {
+        \\    const p = comptime choose();
+        \\    const q = comptime &a;
+        \\    p.* = 11;
+        \\    return q.* + b;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "a" ++ body, "start", 18);
+    try tests.checkSource(&s, prefix ++ "b" ++ body, "start", 14);
+}
+
+test "comptime record preserves a pointer to mutable storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cell = struct { n: u8 };
+        \\var cell = Cell{ .n = 5 };
+        \\const View = struct { ptr: *Cell };
+        \\fn view() View { return .{ .ptr = &cell }; }
+        \\export fn start() u8 {
+        \\    const v = comptime view();
+        \\    const p = v.ptr;
+        \\    p.n += 4;
+        \\    return cell.n;
+        \\}
+    , "start", 9);
+}
+
+test "comptime compares global identities without demanding runtime storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var a: u8 = 7;
+        \\var b: u8 = 7;
+        \\fn address() *u8 { return &a; }
+        \\fn check() u8 {
+        \\    if (address() != &a) return 1;
+        \\    if (address() == &b) return 2;
+        \\    return 3;
+        \\}
+        \\export fn start() u8 { return comptime check(); }
+    , "start", 3);
+    try testing.expectEqual(0, s.committed.?.data.count());
+}
+
+test "comptime returns a mutable global as an opaque context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cell = struct { n: u8 };
+        \\var cell = Cell{ .n = 5 };
+        \\var other: u8 = 5;
+        \\const View = struct { context: ?*anyopaque, second: *anyopaque };
+        \\fn view(p: *Cell) View { return .{ .context = p, .second = &other }; }
+        \\export fn start() u8 {
+        \\    const v = comptime view(&cell);
+        \\    if (@intFromPtr(v.context) != @intFromPtr(&cell)) return 1;
+        \\    if (@intFromPtr(v.second) != @intFromPtr(&other)) return 2;
+        \\    return 9;
+        \\}
+    , "start", 9);
+}
+
 test "comptime arguments and transitive callees cannot access runtime globals" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -353,11 +604,20 @@ test "comptime arguments and transitive callees cannot access runtime globals" {
         \\fn id(x: u8) u8 { return x; }
         \\fn read() u8 { return n; }
         \\fn write() void { n = 9; }
+        \\fn address() *u8 { return &n; }
+        \\fn indirect() u8 { const p = address(); return p.*; }
+        \\fn store(p: *u8) void { p.* = 9; }
+        \\fn leak() usize { return @intFromPtr(&n); }
+        \\fn forged() *u8 { return @as(*u8, @ptrFromInt(0x8000000000000000)); }
         \\fn nested() void { write(); }
         \\export fn start() u8 {
     ;
     try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "return comptime id(n); }", "start"));
     try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "return comptime read(); }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "return comptime indirect(); }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "comptime store(&n); return n; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "return comptime leak(); }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "const p = comptime forged(); return p.*; }", "start"));
     try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "comptime nested(); return n; }", "start"));
     try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "comptime { n += 1; } return n; }", "start"));
 }
@@ -498,6 +758,56 @@ test "qualified and lexical stores share the declaring namespace across alias ed
     try testing.expectEqual(2, s.committed.?.data.count());
     try testing.expectEqual(2, s.committed.?.reused);
     try tests.checkSource(&s, prefix ++ " A;" ++ body, "start", 139);
+}
+
+test "a frozen receiver preserves the global pointer but cannot read mutable storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\var state: State = .{ .n = 17 };
+        \\const selected: ?*State = &state;
+        \\const view: View = selected.?.view();
+        \\const State = struct {
+        \\    n: u32,
+        \\    fn view(self: *State) View { return .{ .data = self
+    ;
+    const body =
+        \\ }; }
+        \\};
+        \\const View = struct { data:
+    ;
+    const start = " }; export fn start() u32 { const v = view; ";
+    const write = start ++ "v.data.n += 25; return state.n; }";
+    try tests.checkSource(&s, prefix ++ body ++ "*State" ++ write, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ body ++ "*const State" ++ write, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ body ++ "*State" ++ start ++ "v.data = &state; return state.n; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ ".n" ++ body ++ "u32" ++ start ++ "return v.data; }", "start"));
+}
+
+test "a file singleton follows imported field layout changes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const Part = @import("child.zig").Part;
+        \\part: Part,
+        \\count: u8 = 3,
+        \\const initial: Self = .{ .part = .{ .large = 21, .small = 18 } };
+        \\var state: Self = .initial;
+        \\export fn start() u32 {
+        \\    state.count += 1;
+        \\    return state.part.large * 2 + state.part.small + state.count;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "child.zig", .bytes = "pub const Part = struct { small: u8, large: u32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 64);
+    files[1].bytes = "pub const Part = struct { small: u32, large: u32 };";
+    try tests.checkFiles(&s, &files, "start", 64);
+    files[1].bytes = "pub const Part = struct { small: u32, large: u32, extra: u8 };";
+    try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
 }
 
 test "a file record singleton copies a named initializer and relinks its opaque context" {

@@ -35,7 +35,7 @@ pub const Type = struct { passing: Passing, elem: Inst.Ref };
 
 pub fn byteAlignment(n: Int.Literal) !std.mem.Alignment {
     const bytes = std.math.cast(u29, n) orelse return error.OutOfRange;
-    if (!std.math.isPowerOfTwo(bytes)) return error.OutOfRange;
+    if (bytes == 0 or !std.math.isPowerOfTwo(bytes)) return error.OutOfRange;
     return .fromByteUnits(bytes);
 }
 
@@ -177,6 +177,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
                 .alloc_mut, .resolve_inferred_alloc => try result.put(arena, ref, {}),
+                .extended => if (data[@backingInt(alloc)].extended.opcode == .alloc) try result.put(arena, ref, {}),
                 // AstGen also forms a payload pointer for `x.? = value`.
                 // That write stays in the evaluator's shared cell.
                 .alloc_comptime_mut => if (tag != .optional_payload_safe_ptr and tag != .optional_payload_unsafe_ptr)

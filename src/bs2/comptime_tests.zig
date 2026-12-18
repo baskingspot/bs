@@ -49,6 +49,81 @@ test "labeled comptime array survives the interpreter frame" {
     , "start", 513);
 }
 
+test "comptime field and cast aliases share storage while loads snapshot it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Pair = extern struct { lo: u8, hi: u8 };
+        \\    comptime var pair = Pair{ .lo = 3, .hi = 7 };
+        \\    const first: *u8 = @ptrCast(&pair);
+        \\    const alias = &pair.lo;
+        \\    const old = first.*;
+        \\    alias.* = 11;
+        \\    const middle = first.*;
+        \\    first.* = 19;
+        \\    return old + middle + alias.* + pair.hi;
+        \\}
+    , "start", 40);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime var n: u8 = 4;
+        \\    const alias = &n;
+        \\    const old = alias.*;
+        \\    alias.* += 9;
+        \\    const middle = n;
+        \\    n = 29;
+        \\    return old + middle + alias.*;
+        \\}
+    , "start", 46);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Source = extern struct { whole: u16, tail: u8 };
+        \\    const View = extern struct { a: u8, b: u8, last: u8 };
+        \\    comptime var src: Source = .{ .whole = 123, .tail = 9 };
+        \\    const view: *const View = @ptrCast(&src);
+        \\    const old = view.last;
+        \\    src.tail += 13;
+        \\    return old + view.last;
+        \\}
+    , "start", 31);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Source = extern struct { a: u8, b: u8 };
+        \\    const View = extern struct { x: u8, y: u8 };
+        \\    comptime var src = Source{ .a = 3, .b = 6 };
+        \\    const view: *View = @ptrCast(&src);
+        \\    view.y = 18;
+        \\    @as(*u8, @ptrCast(&src)).* = 5;
+        \\    return src.a + src.b;
+        \\}
+    , "start", 23);
+}
+
+test "comptime field and cast aliases cannot escape or write runtime data" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 { return change(1); }
+        \\fn change(x: u8) u8 {
+        \\    const Pair = extern struct { lo: u8, hi: u8 };
+        \\    comptime var pair = Pair{ .lo = 3, .hi = 7 };
+        \\    const p = &pair.lo;
+    ;
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "p.* = x; return pair.lo; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "if (x == 0) { p.* = 6; } return pair.lo; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "return read(p) + x; } fn read(q: *u8) u8 { return q.*; }", "start"));
+    const cast =
+        \\export fn start() u8 {
+        \\    const Source = extern struct { whole: u16, tail: u8 };
+        \\    const View = extern struct { a: u8, b: u8, last: u8 };
+        \\    comptime var src: Source = .{ .whole = 123, .tail = 9 };
+        \\    const view: *const View = @ptrCast(&src);
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(cast ++ "return view.b; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(cast ++ "view.last = 1; return src.tail; }", "start"));
+}
+
 test "comptime overflow after a nested call reports the logical operands' result at the operator" {
     var s = Session.init(gpa);
     defer s.deinit();

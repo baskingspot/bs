@@ -69,7 +69,7 @@ pub const Cell = struct {
             else => unreachable,
         };
         if (decl.decl.kind != .@"var" and (writable or decl.decl.kind != .@"const")) return error.TypeMismatch;
-        const target = try p.global(decl.decl, if (binding == .sibling) cell.global.owner else null);
+        const target = try p.global(decl.decl, if (binding == .sibling) cell.global.owner else null, null);
         if (address.field.ty == .record_pointer) {
             const expected = if (address.field.ty.record_pointer.target) |name| blk: {
                 if (name.start != .decl or name.fields.len != 0) return error.UnsupportedSignature;
@@ -94,6 +94,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, atoms: *std.array_hash_map.
         addresses.clearRetainingCapacity();
         const kind: Data.Kind = if (current.decl.decl.kind == .@"const") .rodata else .data;
         var data = try storage(arena, scratch, &current.decl.file.program, symbol, kind, current.global, &addresses);
+        if (current.global.alignment) |alignment| data.alignment = alignment.toByteUnits();
         const pointers = try arena.alloc(Pointer, addresses.items.len);
         for (addresses.items, pointers) |address, *ptr| {
             const target = try current.resolve(arena, address);
@@ -169,6 +170,16 @@ fn writeRecord(scratch: Allocator, p: *const Program, row: []u8, record: *const 
         if (field.default_body == null) missing -= 1;
         if (field.ty == .scalar) {
             try write(p, row[field.offset..], field.ty.scalar, item.operand);
+        } else if (field.ty == .record) {
+            const child = field.ty.record;
+            const bytes = row[field.offset..][0..child.layout.size];
+            if (item.operand == .undef) {
+                @memset(bytes, 0xaa);
+                continue;
+            }
+            const fields = try scratch.alloc(aggregate.InitField, child.fields.len);
+            const nested = try p.recordFields(.{ .record = child }, item.operand, fields);
+            try writeRecord(scratch, p, bytes, child, nested, null);
         } else if (item.operand == .undef) {
             @memset(row[field.offset..][0..8], 0xaa);
         } else if (item.operand == .null_value) {

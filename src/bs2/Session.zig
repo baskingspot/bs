@@ -161,19 +161,30 @@ const Snapshot = struct {
         needs_error_table: bool = false,
         needs_error_names: bool = false,
 
-        fn addExport(q: *Queue, function: Files.Decl) !void {
-            const slot = try q.work.getOrPut(q.scratch, function.symbol);
+        fn addExport(q: *Queue, s: *Snapshot, root: Files.Decl) !void {
+            if (s.data.contains(root.symbol)) return error.DuplicateSymbol;
+            const p = &root.file.program;
+            if (p.exportedData(root.decl)) {
+                if (root.enclosing != null) return error.UnsupportedDeclaration;
+                if (q.work.contains(root.symbol)) return error.DuplicateSymbol;
+                // References and unreferenced exports share the defining cell.
+                return constant_data.globals(s.arena.allocator(), q.scratch, &s.data, .{
+                    .decl = root,
+                    .global = try p.global(root.decl, null, null),
+                });
+            }
+            const slot = try q.work.getOrPut(q.scratch, root.symbol);
             if (slot.found_existing) return error.DuplicateSymbol;
             if (q.selection != null) try q.roots.append(q.scratch, slot.index);
-            slot.value_ptr.* = .{ .function = .{ .decl = function } };
+            slot.value_ptr.* = .{ .function = .{ .decl = root } };
         }
 
-        fn exports(q: *Queue, file: *const Files.File) !void {
+        fn exports(q: *Queue, s: *Snapshot, file: *const Files.File) !void {
             if (file.export_count == 0) return;
             if (q.selection != null) try q.work.ensureUnusedCapacity(q.scratch, file.export_count);
             for (file.program.decls.values(), 0..) |decl, index| {
                 if (decl.linkage != .@"export") continue;
-                try q.addExport(file.declaration(index));
+                try q.addExport(s, file.declaration(index));
             }
         }
 
@@ -204,13 +215,13 @@ const Snapshot = struct {
                         if (std.mem.findScalar(u8, method.name, ':') != null) return error.UnsupportedName;
                         var function: Files.Decl = .init(file, method.decl, method.name);
                         function.enclosing = enclosing;
-                        try q.addExport(function);
+                        try q.addExport(s, function);
                     }
                 }
             }
             const selection = q.selection orelse return;
             if (!import_path.isMain(file.path)) return;
-            if (owner == null) try q.exports(file);
+            if (owner == null) try q.exports(s, file);
             const a = s.arena.allocator();
             const tests = switch (selection) {
                 .none => return,
@@ -302,7 +313,7 @@ const Snapshot = struct {
             var count: usize = 0;
             for (s.files.by_path.values()) |file| count += file.export_count;
             try queue.work.ensureTotalCapacity(scratch, count);
-            for (s.files.by_path.values()) |file| try queue.exports(file);
+            for (s.files.by_path.values()) |file| try queue.exports(s, file);
             const exported = if (s.entry) |name| queue.work.get(name) else null;
             if (exported) |entry| {
                 const function = entry.function.decl;

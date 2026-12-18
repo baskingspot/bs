@@ -16,6 +16,9 @@ pub const Memory = struct {
     cells: []Cell,
     base: u64,
     used: usize,
+    // The comptime interpreter reserves a disjoint range for addresses
+    // that can be compared but whose storage exists only at runtime.
+    runtime_start: ?u64 = null,
 
     pub fn init(cells: []Cell) Memory {
         return .{ .cells = cells, .base = 1, .used = 0 };
@@ -67,12 +70,14 @@ pub const Memory = struct {
     }
 
     fn range(m: *const Memory, address: u64, width: u8) ![]Cell {
+        if (m.runtime_start) |start| if (address >= start) return error.RuntimeArgument;
         const offset = address -% m.base;
         if (offset >= m.used or m.cells[offset].remaining < width) return error.OutOfBounds;
         return m.cells[offset..][0..width];
     }
 
     fn copyRange(m: *const Memory, address: u64, len: usize) ![]Cell {
+        if (m.runtime_start) |start| if (address >= start) return error.RuntimeArgument;
         const offset = address -% m.base;
         if (offset >= m.used or len > m.used - offset) return error.OutOfBounds;
         const cells = m.cells[offset..][0..len];

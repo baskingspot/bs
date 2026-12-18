@@ -1054,7 +1054,7 @@ test "unused declarations still undergo lowering and cannot hide required roots"
     const main = "export fn main() u8 { return 2; }";
     try testing.expectError(error.Lowering, s.begin("extern var f: u8; fn f() void {}" ++ main, "main"));
     try testing.expectError(error.UnsupportedName, s.begin("extern var @\"a:b\": u8;" ++ main, "main"));
-    try testing.expectError(error.UnsupportedDeclaration, s.begin("export var x: u8 = 1;" ++ main, "main"));
+    try testing.expectError(error.OutOfRange, s.begin("export var x: u8 = 256;" ++ main, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("export fn f() align(32) u8 { return 1; }" ++ main, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern fn f() align(32) u8; export fn main() u8 { return f(); }", "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("const a align(32) = [_]u8{1,2}; export fn main() u8 { return a[0]; }", "main"));

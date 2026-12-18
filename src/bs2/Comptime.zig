@@ -27,7 +27,7 @@ pub const max_values = 65536;
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
 pub const Result = union(enum) { word: Program.Result, enumeration: struct { ty: *const Enum, optional: bool }, literal: Number, float_literal: f128, extended_float: Program.ExtendedFloat, null_value, optional_literal: ?Number, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
 pub const Vector = struct { lane: Int, values: []const Literal };
-pub const Value = struct { result: Result, bits: u64 };
+pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding = null };
 
 gpa: Allocator,
 scratch: Allocator,
@@ -65,7 +65,7 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
 }
 
 pub const RecordOutput = struct {
-    pub const Word = struct { offset: u32, width: ir.Width, bits: u64, bytes: ?[]const u8 };
+    pub const Word = struct { offset: u32, width: ir.Width, bits: u64, bytes: ?[]const u8, global: ?*const Sema.Binding = null };
 
     ty: *const Program.Record,
     words: std.ArrayList(Word),
@@ -76,7 +76,9 @@ pub const RecordOutput = struct {
     }
 
     // Extract initialized words only, never padding or virtual addresses.
-    fn read(out: *RecordOutput, arena: Allocator, mem: *const memory.Memory, address: u64) !void {
+    fn read(out: *RecordOutput, parent: *Sema, graph: *const Graph, address: u64) !void {
+        const arena = parent.arena;
+        const mem = &graph.mem;
         var remaining: usize = max_values;
         for (out.ty.fields) |field| {
             if (field.ty == .void_value) continue;
@@ -91,7 +93,14 @@ pub const RecordOutput = struct {
                 if (ty == .void_value) continue;
                 base += tagged.payloadOffset();
             }
-            if (ty == .record_pointer or ty == .context or ty == .callback) return error.UnsupportedBody;
+            if (ty == .callback) return error.UnsupportedBody;
+            if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .optional_many or ty == .many_z) {
+                const ptr = try mem.load(address + base, 8);
+                const nullable = ty == .optional_context or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional);
+                const global = if (ptr == 0 and nullable) null else try graph.freezeGlobal(parent, ptr);
+                try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .global = global });
+                continue;
+            }
             if (ty == .optional) {
                 const payload: Program.Scalar = .{ .integer = ty.optional };
                 const size = payload.layout().size;
@@ -213,11 +222,17 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     };
     // Even an empty evaluation prevents replay without re-evaluating it.
     try parent.visit(try parent.arena.dupe(Files.Namespace, graph.reached.items));
-    // Freeze the wrapper's result before committing any scalar writes. Only
-    // array data survives analysis as a symbol; record views are copied into
-    // the caller's arena and become literal bindings when materialized.
+    // Freeze the wrapper's result before committing any scalar writes.
     const result: Value = switch (graph.outputs.result) {
-        .direct => |ty| .{ .result = ty, .bits = bits },
+        .direct => |ty| blk: {
+            if (ty == .word) switch (ty.word) {
+                .single, .optional_single, .descriptor_ptr, .optional_many, .slice, .optional_slice => {
+                    if (bits != 0) break :blk .{ .result = ty, .bits = 0, .global = try graph.freezeGlobal(parent, bits) };
+                },
+                else => {},
+            };
+            break :blk .{ .result = ty, .bits = bits };
+        },
         .wide => |w| blk: {
             const absent = try graph.mem.load(machine.scratch[w.status], 1) != 0;
             break :blk .{ .result = .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } }, .bits = 0 };
@@ -226,7 +241,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
         .record => |ty| blk: {
             const out = try parent.arena.create(RecordOutput);
             out.* = .{ .ty = ty, .words = .empty };
-            try out.read(parent.arena, &graph.mem, bits);
+            try out.read(parent, &graph, bits);
             break :blk .{ .result = .{ .record = out }, .bits = 0 };
         },
     };
@@ -260,8 +275,26 @@ const Graph = struct {
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     mem: memory.Memory = .init(&.{}),
     error_strings: ?u64 = null,
+    arrays: std.array_hash_map.String(u64) = .empty,
+    globals: std.array_hash_map.String(*const Sema.Binding) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(Files.Namespace) = .empty,
+
+    // Keep a full u32 offset between identities. Only the exact base can
+    // escape, never a projected address or a pointer into interpreter cells.
+    const global_base: u64 = 1 << 63;
+
+    fn freezeGlobal(g: *const Graph, parent: *Sema, ptr: u64) !*const Sema.Binding {
+        const index = (ptr -% global_base) >> 32;
+        if (@as(u32, @truncate(ptr)) != 0 or index >= g.globals.count()) return error.UnsupportedBody;
+        const binding = try parent.arena.create(Sema.Binding);
+        binding.* = g.globals.values()[index].*;
+        binding.decl.symbol = try parent.symbols.dupe(u8, binding.decl.symbol);
+        binding.dependency.target = try binding.dependency.target.?.clone(parent.arena);
+        // evaluate already recorded the graph's ordered namespace visits.
+        binding.reached = &.{};
+        return binding;
+    }
 
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
@@ -323,7 +356,13 @@ const Graph = struct {
                 assert(v.kind.data == cursor);
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
-                    .call, .math, .global => unreachable,
+                    .call, .math => unreachable,
+                    .global => blk: {
+                        const slot = try g.globals.getOrPut(a, decl.symbol);
+                        if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
+                        g.mem.runtime_start = global_base;
+                        break :blk global_base + (@as(u64, slot.index) << 32);
+                    },
                     .literal_aggregate => |literal| try g.mem.input(literal.bytes, literal.alignment),
                     // Identities are opaque, never dereferenced. The virtual
                     // table can start at zero since no error has offset zero.
@@ -335,8 +374,11 @@ const Graph = struct {
                         break :blk g.error_strings.?;
                     },
                     .data => |array| blk: {
+                        const slot = try g.arrays.getOrPut(a, decl.symbol);
+                        if (slot.found_existing) break :blk slot.value_ptr.*;
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
-                        break :blk try g.mem.input(input.bytes, input.alignment);
+                        slot.value_ptr.* = try g.mem.input(input.bytes, input.alignment);
+                        break :blk slot.value_ptr.*;
                     },
                     .string => |str| blk: {
                         const terminated = try str.terminated(a);

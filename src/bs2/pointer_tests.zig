@@ -495,6 +495,62 @@ test "fallible many pointers preserve high addresses and check the specialized a
     }) |case| try tests.checkSource(&s, source ++ "const pool = Pool{ .n = " ++ case[0] ++ " }; const ptr = pool.get(." ++ case[1] ++ ") catch return 3; return @intCast(@intFromPtr(ptr)); }", "start", case[2]);
 }
 
+test "scalar integer addresses retain the pointer type and check alignment before use" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const p = @as(*const u16, @ptrFromInt(0xb8000));
+        \\    const q: ?*u16 = @ptrFromInt(0xb8000);
+        \\    const absent: ?*u16 = @ptrFromInt(0);
+        \\    if (q != p or @intFromPtr(p) != 0xb8000) return 1;
+        \\    const zero = comptime @intFromPtr(absent);
+        \\    if (zero != 0) return 2;
+        \\    if (comptime @intFromPtr(q) != 0xb8000) return 3;
+        \\    const z: *allowzero u32 = @ptrFromInt(0);
+        \\    const unaligned: *align(1) u32 = @ptrFromInt(3);
+        \\    if (@intFromPtr(z) != 0 or @intFromPtr(unaligned) != 3) return 4;
+        \\    const n = comptime @intFromPtr(@as(?*u16, @ptrFromInt(42)));
+        \\    return @intCast(n);
+        \\}
+    , "start", 42);
+    const source =
+        \\fn read(n: u32) u8 {
+        \\    const p: *align(8) u16 = @ptrFromInt(n);
+        \\    if (@typeInfo(@TypeOf(p)).pointer.attrs.@"align" != 8) return 1;
+        \\    return @intCast(@intFromPtr(p));
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return read(40); }", "start", 40);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return read(42); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return read(0); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s,
+        \\fn from() *u16 { return @ptrFromInt(42); }
+        \\fn addr(p: *const u16) usize { return @intFromPtr(p); }
+        \\export fn start() u8 {
+        \\    if (addr(@ptrFromInt(20)) != 20) return 1;
+        \\    var p: *u16 = from();
+        \\    if (@intFromPtr(p) != 42) return 2;
+        \\    p = @ptrFromInt(38);
+        \\    return @intCast(@intFromPtr(p));
+        \\}
+    , "start", 38);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn addr(n: usize) u8 {
+        \\    const p: *u8 = @ptrFromInt(n);
+        \\    const x = comptime @intFromPtr(p);
+        \\    return @intCast(x);
+        \\}
+        \\export fn start() u8 { return addr(42); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: *const u8 = @ptrFromInt(1); const q: *u8 = p; _ = q; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: *u8 = @ptrFromInt(4); const q: *u16 = p; _ = q; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: *align(1) u16 = @ptrFromInt(3); const q: *u16 = p; _ = q; return 0; }", "start"));
+    inline for (.{ "*u16 = @ptrFromInt(0)", "*u16 = @ptrFromInt(3)", "?*u16 = @ptrFromInt(3)", "*u8 = @ptrFromInt(-1)" }) |init| {
+        try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { const p: " ++ init ++ "; _ = p; return 1; }", "start"));
+    }
+}
+
 test "integer addresses must be nonzero and aligned before use" {
     const source =
         \\fn read(n: usize) u8 {
@@ -2787,6 +2843,79 @@ test "replay rechecks many pointer access and the number of words passed" {
     }
     try tests.checkSource(&s, "fn f(xs: []const u8, n: usize) usize { return xs.len + n; }" ++ body, "main", 10);
     try testing.expectEqual(0, s.committed.?.reused);
+}
+
+test "integer round trips preserve reduced alignment without extending a stack borrow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u32 {
+        \\    comptime var n: u32 = 9;
+        \\    const alias = &n;
+        \\    alias.* += 4;
+        \\    var x: u32 align(1) = n;
+        \\    var p = @as(*align(1) u32, @ptrFromInt(3));
+        \\    var q: *align(1) u32 = @ptrFromInt(5);
+        \\    q = p;
+        \\    if (@intFromPtr(q) != 3) return 1;
+        \\    p = @ptrFromInt(@intFromPtr(&x));
+        \\    if (@typeInfo(@TypeOf(p)).pointer.attrs.@"align" != 1) return 0;
+        \\    p.* += 17;
+        \\    return x;
+        \\}
+    , "probe", 30);
+    inline for (.{
+        "return @ptrFromInt(n);",
+        "return id(@ptrFromInt(n));",
+        "var p: *u32 = @ptrFromInt(4); p = @ptrFromInt(n); return p;",
+    }) |body| {
+        const source = "fn id(p: *u32) *u32 { return p; } fn leak() *u32 { var x: u32 align(16) = 9; const n = @intFromPtr(&x); " ++ body ++ " } export fn probe() u32 { return leak().*; }";
+        try testing.expectError(error.UnsupportedBody, s.begin(source, "probe"));
+    }
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak() ?*u32 { var x: u32 align(16) = 9; return @ptrFromInt(@intFromPtr(&x)); }
+        \\export fn probe() u32 { return leak().?.*; }
+    , "probe"));
+}
+
+test "aligned scalar borrows keep one slot and the declared pointer alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() usize {
+        \\    var x: u32 align(1) = 17;
+        \\    const p: *align(1) u32 = &x;
+        \\    var y: u8 align(64) = undefined;
+        \\    const before = @intFromPtr(&y);
+        \\    y = 21;
+        \\    p.* += y;
+        \\    if (before % 64 != 0 or before != @intFromPtr(&y)) return 0;
+        \\    if (@typeInfo(@TypeOf(&y)).pointer.attrs.@"align".? != 64) return 1;
+        \\    return x + @typeInfo(@TypeOf(&x)).pointer.attrs.@"align".?;
+        \\}
+    , "probe", 39);
+    try tests.checkSource(&s,
+        \\export fn probe() usize {
+        \\    var x align(32) = @as(u32, 17);
+        \\    const p: *u32 = &x;
+        \\    p.* += 2;
+        \\    if (@typeInfo(@TypeOf(p)).pointer.attrs.@"align" != null) return 0;
+        \\    return @intFromPtr(p) % 32 + x;
+        \\}
+    , "probe", 19);
+    try tests.checkSource(&s,
+        \\export fn probe() usize {
+        \\    const x: f32 align(4) = 3;
+        \\    var y: bool align(32) = undefined;
+        \\    y = true;
+        \\    if (!y or @intFromPtr(&y) % 32 != 0) return 0;
+        \\    return @typeInfo(@TypeOf(&x)).pointer.attrs.@"align".?;
+        \\}
+    , "probe", 4);
+    const prefix = "fn read(p: *const u32) u32 { return p.*; } export fn probe() u32 { var x: u32 align(2) = undefined; x = 7; ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return read(&x); }", "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const p: *u32 = &x; return p.*; }", "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return @atomicLoad(u32, &x, .monotonic); }", "probe"));
 }
 
 test "a borrowed empty array has Zig Debug's aligned undefined address" {

@@ -201,10 +201,19 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
     return p;
 }
 
+pub fn exportedData(p: *const Program, decl: Decl) bool {
+    return decl.linkage == .@"export" and p.tree.tokenTag(p.tree.nodeMainToken(decl.src_node)) != .keyword_fn;
+}
+
+// An exported constant has a linkable address even if every Zig use is a read.
+pub fn hasStorage(p: *const Program, decl: Decl) bool {
+    return decl.kind == .@"var" or p.exportedData(decl);
+}
+
 /// Unsupported declarations still occupy their names. Check visibility before
 /// demanding one, and never interpret extern data as a function prototype.
 pub fn checkDecl(p: *const Program, decl: Decl) !void {
-    if (decl.lib_name != .empty or decl.align_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
+    if (decl.lib_name != .empty or (decl.align_body != null and !p.exportedData(decl)) or decl.linksection_body != null) return error.UnsupportedDeclaration;
     if (decl.addrspace_body) |body| {
         // On x86_64 .generic is the default for both code and data. Require
         // AstGen's entire literal body so no comptime work is skipped.
@@ -216,7 +225,6 @@ pub fn checkDecl(p: *const Program, decl: Decl) !void {
             field.lhs != body[0].toRef() or !std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "generic")) return error.UnsupportedDeclaration;
     }
     if (decl.linkage == .@"extern" and p.tree.tokenTag(p.tree.nodeMainToken(decl.src_node)) != .keyword_fn) return error.UnsupportedDeclaration;
-    if (decl.linkage == .@"export" and decl.kind == .@"var") return error.UnsupportedDeclaration;
 }
 
 fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst.Index {
@@ -474,6 +482,10 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
         }
     }
     const body = try p.fieldBody(p.decls.get(name) orelse return error.UnsupportedSignature);
+    if (@TypeOf(resolver) != @TypeOf(null) and container == .main_struct_inst) {
+        if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .field_ptr_load or p.tag(i) == .import)
+            return .{ .record = try resolver.fileRecord(f.ty, .value) orelse return error.UnsupportedSignature };
+    }
     // A named container can embed its file's @This() by value, even when
     // the alias follows the container in source order.
     if (prefix.len != 0 and f.default_body == null and try p.isThisBody(body))
@@ -679,7 +691,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             try c.fieldType(p, arena, f, resolver)
         else
             p.autoField(f, value, name, resolver) catch |err| switch (err) {
-                error.OutOfMemory => return err,
+                error.OutOfMemory, error.MissingFile => return err,
                 else => return null,
             };
         if (ty != .scalar and ty != .array and container.layout != .auto) {
@@ -1247,7 +1259,7 @@ pub fn element(p: *const Program, ref: Inst.Ref) !Element {
 
 pub const Array = struct {
     elem: Element,
-    /// A block supplies interpreted bytes. Undefined static arrays need
+    /// Evaluated bytes include any sentinel. Undefined static arrays need
     /// only an extent, never one synthetic operand per element.
     storage: union(enum) { operands: []const Inst.Ref, evaluated: []const u8, uninitialized: u32 },
     /// Coerced storage bits. The terminator isn't an initializer operand.
@@ -1264,7 +1276,7 @@ pub const Array = struct {
     pub fn len(a: Array) usize {
         return switch (a.storage) {
             .operands => |operands| operands.len,
-            .evaluated => |bytes| @divExact(bytes.len, a.elem.layout().size),
+            .evaluated => |bytes| @divExact(bytes.len, a.elem.layout().size) - @intFromBool(a.sentinel != null),
             .uninitialized => |count| count,
         };
     }
@@ -1277,7 +1289,9 @@ pub const Array = struct {
 pub const Global = struct {
     ty: Element,
     operand: Inst.Ref,
-    owner: ?Inst.Index = null,
+    owner: ?Inst.Index,
+    alignment: ?std.mem.Alignment,
+    read_only: bool,
 
     pub fn scalar(g: Global) !Scalar {
         return if (g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
@@ -1323,29 +1337,40 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
     return .{ .access = .{ .writable = ptr.passing == .writable, .optional = optional }, .child = elem, .address = address };
 }
 
-fn integerGlobal(p: *const Program, body: []const Inst.Index, declared: Inst.Ref, operand: Inst.Ref) !Global {
+fn integerGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declared: Inst.Ref, operand: Inst.Ref) !Global {
     for (body) |i| switch (p.tag(i)) {
         .int, .negate => {},
         else => return error.UnsupportedExpression,
     };
-    return .{ .ty = .{ .scalar = .{ .integer = try intType(declared) } }, .operand = operand };
+    return .{
+        .ty = .{ .scalar = .{ .integer = try intType(declared) } },
+        .operand = operand,
+        .owner = null,
+        .alignment = if (decl.align_body) |align_body| explicit: {
+            for (align_body[0 .. align_body.len - 1]) |i| if (p.tag(i) != .int) return error.UnsupportedExpression;
+            break :explicit try pointer.byteAlignment(try p.integer(try p.result(align_body)));
+        } else null,
+        .read_only = decl.kind == .@"const",
+    };
 }
 
-pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index) !Global {
+pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anytype) !Global {
     try p.checkDecl(decl);
-    if (decl.is_pub or decl.is_threadlocal or decl.linkage != .normal) return error.UnsupportedDeclaration;
+    const exported = owner == null and p.exportedData(decl);
+    if (decl.is_threadlocal or (!exported and (decl.is_pub or decl.linkage != .normal))) return error.UnsupportedDeclaration;
+    if (exported and (decl.type_body == null or decl.type_body.?.len != 1)) return error.UnsupportedDeclaration;
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const operand = try p.result(body);
     const ty = if (decl.type_body) |annotation| blk: {
         const declared = try p.result(annotation);
-        if (annotation.len == 1) return p.integerGlobal(body[0 .. body.len - 1], declared, operand);
+        if (annotation.len == 1) return p.integerGlobal(decl, body[0 .. body.len - 1], declared, operand);
         if (annotation.len != 2 or annotation[0].toRef() != declared) return error.UnsupportedDeclaration;
         break :blk declared;
     } else blk: {
         if (operand.toIndex()) |i| if (p.tag(i) == .as_node and body.len >= 2 and body[body.len - 2] == i) {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (cast.dest_type.toIndex() != null) return error.UnsupportedDeclaration;
-            return p.integerGlobal(body[0 .. body.len - 2], cast.dest_type, cast.operand);
+            return p.integerGlobal(decl, body[0 .. body.len - 2], cast.dest_type, cast.operand);
         };
         // T{ ... } starts with the type name. recordFields checks the
         // initializer's actual container against this type when encoding.
@@ -1355,7 +1380,10 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index) !Global {
     const record = (if (names.isThis(&p.zir, ty))
         try p.recordType(owner orelse .main_struct_inst)
     else
-        try p.argumentRecord(try p.declName(ty))) orelse return error.UnsupportedSignature;
+        try p.argumentRecord(try p.declName(ty))) orelse blk: {
+        if (@TypeOf(resolver) == @TypeOf(null) or owner != null or !try p.fileType(ty)) return error.UnsupportedSignature;
+        break :blk try resolver.globalRecord();
+    };
     if (record.layout.size == 0) return error.UnsupportedSignature;
     // A file container can initialize its singleton from a named constant.
     // Copy the literal into the instance, never alias the constant's storage.
@@ -1366,7 +1394,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index) !Global {
         if (source.kind != .@"const" or source.linkage != .normal) return error.TypeMismatch;
         const annotation = source.type_body orelse return error.UnsupportedDeclaration;
         if (annotation.len != 2 or try p.result(annotation) != annotation[0].toRef()) return error.UnsupportedDeclaration;
-        if (!try p.isThisBody(annotation) and try p.argumentRecord(try p.declName(annotation[0].toRef())) != record) return error.TypeMismatch;
+        if (!try p.fileType(annotation[0].toRef())) return error.TypeMismatch;
         break :blk source.value_body orelse return error.UnsupportedDeclaration;
     } else body;
     for (init[0 .. init.len - 1]) |i| switch (p.tag(i)) {
@@ -1374,10 +1402,25 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index) !Global {
         else => return error.UnsupportedExpression,
     };
     for (record.fields) |field| {
+        if (field.ty == .record) {
+            const child = field.ty.record;
+            for (child.fields) |member| {
+                if (member.ty != .scalar or (member.ty.scalar != .integer and member.ty.scalar != .boolean)) return error.UnsupportedSignature;
+                // Nested literals belong to this file. Defaults from a different
+                // file cannot be interpreted in its ZIR.
+                if (member.default_body != null and !std.mem.eql(u8, child.file, p.file_path)) return error.UnsupportedSignature;
+            }
+            continue;
+        }
         if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context) continue;
         if (field.ty != .scalar or (field.ty.scalar != .integer and field.ty.scalar != .boolean)) return error.UnsupportedSignature;
     }
-    return .{ .ty = .{ .record = record }, .operand = try p.result(init), .owner = owner };
+    return .{ .ty = .{ .record = record }, .operand = try p.result(init), .owner = owner, .alignment = null, .read_only = decl.kind == .@"const" };
+}
+
+fn fileType(p: *const Program, ty: Inst.Ref) !bool {
+    if (names.isThis(&p.zir, ty)) return true;
+    return p.thisAliasDecl(p.decls.get(try p.declName(ty)) orelse return false);
 }
 
 pub const StringInit = union(enum) { literal: []const u8, array: []const u8, embed: []const u8 };
@@ -1433,7 +1476,13 @@ pub fn constantArray(p: *const Program, decl: Decl) !?struct { init: aggregate.A
         },
         else => return null,
     }
-    return .{ .init = try p.arrayInit(i), .pointer = p.tag(i) == .array_init_ref };
+    const init = try p.arrayInit(i);
+    // Empty record literals and vectors share initializer tags with arrays.
+    if (decl.kind == .@"var") switch (p.tag(init.ty.toIndex() orelse return null)) {
+        .array_type, .array_type_sentinel => {},
+        else => return null,
+    };
+    return .{ .init = init, .pointer = p.tag(i) == .array_init_ref };
 }
 
 pub fn arrayInit(p: *const Program, i: Inst.Index) !aggregate.ArrayInit {
@@ -1462,7 +1511,7 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
         else => try aggregate.structInit(&p.zir, value, fields),
     };
     if (record.ty.toIndex()) |ty| {
-        if (p.tag(ty) == .array_init_elem_type or p.tag(ty) == .declaration) return record.fields;
+        if (p.tag(ty) == .array_init_elem_type or p.tag(ty) == .struct_init_field_type or p.tag(ty) == .declaration) return record.fields;
     }
     if (record.ty != .none and !std.meta.eql(try p.element(record.ty), elem)) return error.TypeMismatch;
     return record.fields;
@@ -4818,7 +4867,10 @@ pub fn lexicalBinding(p: *const Program, ns: ?names.Container, path: names.Path)
 }
 
 pub fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
-    const decl = p.zir.getDeclaration(index);
+    return p.thisAliasDecl(p.zir.getDeclaration(index));
+}
+
+fn thisAliasDecl(p: *const Program, decl: Decl) !bool {
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return false;
     return p.isThisBody(decl.value_body orelse return false);
