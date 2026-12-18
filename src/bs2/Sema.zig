@@ -1153,7 +1153,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         const info = p.zir.getFnInfo((try p.result(s.caller.decl.value_body.?)).toIndex().?);
         const sig: Program.Signature = .init(s.caller.instance.len, undefined, s.caller.instance);
         for (s.caller.instance) |arg| if (arg == .tuple or arg == .inline_tuple or arg == .inline_mask or arg == .inline_vector) return error.UnsupportedSignature;
-        try s.bindInstance(info.param_body[0..info.total_params_len], &sig, &.{});
+        try s.bindInstance(info.param_body[0..info.total_params_len], &sig);
         const extra = p.zir.extraData(Inst.PtrType, p.data(root).ptr_type.payload_index);
         var alignment = p.zir.refSlice(extra.end, 1)[0];
         if (alignment.toIndex()) |block| if (p.tag(block) == .block) {
@@ -2769,12 +2769,13 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             for (s.caller.instance[index].tuple, tuples[index]) |field, *element| {
                 if (field == .array_ptr) element.sequence.len = try s.coerce(.{ .literal = field.array_ptr.ty.len }, usize_type);
             }
+            try s.locals.put(s.arena, param.toRef(), .{ .tuple = .{ .values = tuples[index] } });
         }
         if (info.signature.runtime(index) and info.signature.passing[index].isArray()) {
             s.locals.getPtr(param.toRef()).?.sequence.len = try s.coerce(.{ .literal = info.signature.parameter(index).array_len }, usize_type);
         }
     }
-    try s.bindInstance(info.params, &info.signature, &tuples);
+    try s.bindInstance(info.params, &info.signature);
     try s.borrowParameters(info.params);
     var input = try s.functionBody(info.body, result);
     if (s.caller.decl.linkage == .@"export" or layout.vectors.count() != 0) {
@@ -2823,7 +2824,7 @@ fn bindKnown(s: *Sema, local: *Local, words: []const u64) !void {
     local.* = .typed(ty, ref);
 }
 
-fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signature, tuples: []const []const Local) !void {
+fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signature) !void {
     var voids = sig.void_params.iterator(.{});
     while (voids.next()) |index| try s.locals.put(s.arena, params[index].toRef(), .void_value);
     for (s.caller.instance, 0..) |arg, index| {
@@ -2832,8 +2833,8 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .function => .{ .function = .{ .parameter = @intCast(index) } },
             .target_cpu => .target_cpu,
             .options => |o| .{ .options = o.fields },
-            .inline_tuple => |addr| if (addr) |ptr| .{ .empty_tuple_ptr = ptr } else .{ .tuple = .{ .values = tuples[index] } },
-            .tuple => .{ .tuple = .{ .values = tuples[index] } },
+            .inline_tuple => |addr| if (addr) |ptr| .{ .empty_tuple_ptr = ptr } else continue,
+            .tuple => continue,
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_vector => |v| .{ .int_vector = v },
@@ -3609,7 +3610,7 @@ fn nominalIdentity(s: *const Sema, local: Local) ?NominalType {
     return switch (local) {
         .nominal_type => |t| t,
         .record_type => |t| if (t.record.factory == null) .{ .file = s.files.by_path.get(t.record.file).?, .index = t.record.inst } else null,
-        .struct_type => |t| if (t == .record) .{ .file = t.record.file, .index = t.record.owner } else null,
+        .struct_type => |t| if (t == .record) .{ .file = t.record.file, .index = t.record.ty.inst } else null,
         else => null,
     };
 }
@@ -12402,7 +12403,7 @@ fn fieldName(s: *Sema, fields: Program.StructFields, index: usize) ![]const u8 {
     return switch (fields) {
         .tuple => try s.symbols.print("{d}", .{index}),
         .anonymous => |labels| labels[index],
-        .record => |r| r.file.program.zir.nullTerminatedString(r.file.program.zir.getStructDecl(r.owner).field_names[index]),
+        .record => |r| r.file.program.zir.nullTerminatedString(r.file.program.zir.getStructDecl(r.ty.inst).field_names[index]),
     };
 }
 
@@ -17262,7 +17263,11 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const b = s.nominalIdentity(right) orelse return error.TypeMismatch;
             return .{ .known = std.meta.eql(a, b) == (op == .eq) };
         }
-        if (left == .struct_type or right == .struct_type) return error.UnsupportedExpression;
+        if (left == .struct_type or right == .struct_type) {
+            const a = recordIdentity(left) orelse return error.UnsupportedExpression;
+            const b = recordIdentity(right) orelse return error.UnsupportedExpression;
+            return .{ .known = a.sameType(b) == (op == .eq) };
+        }
         if (left == .optional_record_type and right == .optional_record_type) return .{ .known = left.optional_record_type.sameType(right.optional_record_type) == (op == .eq) };
         if (left == .record_type and right == .record_type) return .{ .known = std.mem.eql(u8, left.record_type.symbol, right.record_type.symbol) == (op == .eq) };
         if (left == .type_value and right == .type_value) return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
@@ -17723,6 +17728,25 @@ fn optionalBinding(s: *const Sema, ref: Inst.Ref) ?Program.Payload {
     return null;
 }
 
+// A bare record or tuple already carries its type. Its runtime fields
+// belong to the outer frame and need not be captured for a type query.
+fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
+    if (s.outer) |outer| if (outer.locals.get(arg)) |value| {
+        if (value == .tuple or (value == .record and value.record.borrow == .none)) return value;
+    };
+    return s.bindingValue(arg, 0);
+}
+
+fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
+    if (local == .record and local.record.borrow == .none) return .{ .record = local.record.ty };
+    if (local == .tuple) return .{ .tuple = local.tuple.fields orelse return error.UnsupportedSignature };
+    if (local == .sequence and local.sequence.array) {
+        const array = try local.sequence.arrayInfo(s);
+        return .{ .array = .{ .ty = array.ty, .sentinel = array.sentinel } };
+    }
+    return null;
+}
+
 fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter, instance: []const Program.Argument) anyerror!Local {
     if (s.query_depth >= 64) return error.ExpressionTooDeep;
     s.query_depth += 1;
@@ -17793,7 +17817,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             };
         };
         const shape = s.optionalBinding(arg) orelse if (s.outer) |outer| outer.optionalBinding(arg) else null;
-        const inferred = if (shape == null) try s.bindingValue(arg, 0) else null;
+        const inferred = if (shape == null) try s.queryOperand(arg) else null;
         if (shape != null or inferred.? == .optional) {
             if (enum_peer != null or optional_peer or error_peer != null or type_peer or vector_len != null) return error.TypeMismatch;
             const child = shape orelse inferred.?.optional.ty;
@@ -17804,6 +17828,16 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         const local = inferred.?;
+        if (args.len == 2 and index == 0) if (try s.aggregatePeer(local)) |lhs| {
+            const rhs = try s.aggregatePeer(try s.queryOperand(args[1])) orelse return error.TypeMismatch;
+            const result = try lhs.resolve(rhs, s.evaluation.scratch);
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return switch (result) {
+                .array => |array| .{ .type_value = .{ .array = array } },
+                .record => (try s.structType(local)).?,
+                .tuple => |fields| .{ .struct_type = .{ .tuple = .{ .count = fields.len, .fields = fields } } },
+            };
+        };
         if (args.len == 1 and local == .pointer) {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = .{ .integer = local.pointer.ty } }, .writable = local.pointer.writable, .optional = false, .alignment = null } } };
@@ -17968,6 +18002,14 @@ fn typeIdentity(s: *Sema, value: Local) !ir.Ref {
     };
 }
 
+fn recordIdentity(local: Local) ?*const Program.Record {
+    return switch (local) {
+        .record_type => |r| r.record,
+        .struct_type => |t| if (t == .record) t.record.ty else null,
+        else => null,
+    };
+}
+
 fn structType(s: *Sema, local: Local) !?Local {
     if (local == .empty_tuple_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .empty_tuple, .writable = false, .optional = false, .alignment = null } } };
     if (local == .optional_record) return .{ .optional_record_type = local.optional_record.ty };
@@ -17981,7 +18023,7 @@ fn structType(s: *Sema, local: Local) !?Local {
         }
     }
     const file = s.files.by_path.get(record.file) orelse return error.UnsupportedDeclaration;
-    return .{ .struct_type = .{ .record = .{ .file = file, .owner = record.inst } } };
+    return .{ .struct_type = .{ .record = .{ .file = file, .ty = record } } };
 }
 
 fn pointerType(s: *Sema, ref: Inst.Ref) anyerror!?pointer.Info {
@@ -18008,6 +18050,15 @@ fn factoryLayout(s: *Sema, scope: *const Program.Enclosing) !*const Program.Reco
     const file = scope.factory_file.?;
     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = scope.* };
     return scope.factory.?.resolveLayout(s.symbols, &file.program, &params);
+}
+
+fn recordTypeArgument(s: *Sema, record: *const Program.Record) !Program.Argument.RecordType {
+    const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
+    const symbol = if (record.factory) |f| identity: {
+        if (f.parent != null) return error.UnsupportedSignature;
+        break :identity if (f.origin == .local) f.origin.local.prefix else (try s.factoryScope(file, f.*)).prefix;
+    } else (try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature).symbol;
+    return .{ .record = record, .symbol = symbol };
 }
 
 fn typeArgument(s: *Sema, arg: Inst.Ref, returns_names: bool) !Program.Argument {
@@ -18040,7 +18091,12 @@ fn typeArgument(s: *Sema, arg: Inst.Ref, returns_names: bool) !Program.Argument 
     return switch (ty) {
         .record_type => |r| .{ .record_type = r },
         .factory => |e| .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
-        .struct_type => |fields| if (returns_names) .{ .inline_struct = fields } else error.TypeMismatch,
+        .struct_type => |fields| if (returns_names)
+            .{ .inline_struct = fields }
+        else if (fields == .record)
+            .{ .record_type = try s.recordTypeArgument(fields.record.ty) }
+        else
+            error.TypeMismatch,
         .type_value => |value| .{ .type_arg = value },
         else => error.TypeMismatch,
     };
@@ -19966,7 +20022,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // relocation, even when their result determines the instance.
     const argument_start = s.values.items.len;
     var frame: CallArguments = .{};
-    var tuples: [Program.max_parameters][]const Local = undefined;
+    var tuples: [Program.max_parameters]TupleValue = undefined;
     var first_table: ?struct { index: usize, table: Table } = null;
     var inline_only = false;
     if (namespace_receiver) |obj| {
@@ -20162,15 +20218,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :blk .{ .inline_mask = value.bool_vector };
                 }
                 if (value == .record) {
-                    if (value.record.borrow != .none or expansion != null) return error.UnsupportedSignature;
+                    if (value.record.borrow != .none) return error.UnsupportedSignature;
                     op.inferred = .{ .record = value.record };
-                    const record = value.record.ty;
-                    const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
-                    const symbol = if (record.factory) |f| identity: {
-                        if (f.parent != null) return error.UnsupportedSignature;
-                        break :identity if (f.origin == .local) f.origin.local.prefix else (try s.factoryScope(file, f.*)).prefix;
-                    } else (try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature).symbol;
-                    break :blk .{ .inferred_record = .{ .record = record, .symbol = symbol } };
+                    break :blk .{ .inferred_record = try s.recordTypeArgument(value.record.ty) };
                 }
                 if (value == .slice_ptr) {
                     op.inferred = .{ .many = value.slice_ptr };
@@ -20187,7 +20237,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :blk .{ .inline_tuple = value.empty_tuple_ptr };
                 }
                 if (value == .tuple) {
-                    tuples[index] = value.tuple.values;
+                    tuples[index] = value.tuple;
                     var remaining: usize = 4096;
                     const nested = try s.checkTuple(value.tuple.values, param.is_comptime, &frame.local.data, &remaining, 0);
                     if (expansion != null or param.is_comptime or nested) {
@@ -20531,7 +20581,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
     };
 }
 
-fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, kind: std.meta.Tag(CallResult), tuples: []const []const Local, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature) !CallResult {
+fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature) !CallResult {
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
     child.error_names = codes;
     child.inline_depth = s.inline_depth + 1;
@@ -20553,14 +20603,18 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         s.error_file = child.error_file orelse decl.file;
     }
     const params = info.param_body[0..sig.count];
-    try child.bindInstance(params, sig, tuples);
+    try child.bindInstance(params, sig);
     const body_start = child.values.items.len;
     var layout: Program.CallLayout = .empty;
     for (params, 0..) |param, index| {
+        if (decl.instance.len != 0 and decl.instance[index] == .inline_tuple and decl.instance[index].inline_tuple == null) {
+            try child.locals.put(s.arena, param.toRef(), .{ .tuple = tuples[index] });
+            continue;
+        }
         // A later argument can force expansion after a tuple already took
         // runtime slots. Bind those inputs just like a separately emitted body.
         if (decl.instance.len != 0 and decl.instance[index] == .tuple) {
-            const elements = try s.arena.dupe(Local, tuples[index]);
+            const elements = try s.arena.dupe(Local, tuples[index].values);
             for (decl.instance[index].tuple, elements) |field, *element| {
                 const slot = (try layout.field(field)).start;
                 switch (field) {
@@ -20572,7 +20626,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                     },
                 }
             }
-            try child.locals.put(s.arena, param.toRef(), .{ .tuple = .{ .values = elements } });
+            try child.locals.put(s.arena, param.toRef(), .{ .tuple = .{ .values = elements, .fields = tuples[index].fields } });
             continue;
         }
         if (!sig.runtime(index)) continue;

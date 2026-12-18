@@ -1979,17 +1979,53 @@ pub const TupleField = struct {
     }
 };
 
+/// The two operands of an aggregate @TypeOf. Only a tuple that loses
+/// comptime fields needs new storage, owned by the query's scratch arena.
+pub const AggregatePeer = union(enum) {
+    array: ArrayType,
+    record: *const Record,
+    tuple: []const TupleField,
+
+    pub fn resolve(a: AggregatePeer, b: AggregatePeer, scratch: Allocator) !AggregatePeer {
+        if (a == .record or b == .record) {
+            if (a != .record or b != .record or !a.record.sameType(b.record)) return error.TypeMismatch;
+            return a;
+        }
+        if (a == .array or b == .array) {
+            var array = if (a == .array) a.array else b.array;
+            const other = if (a == .array) b else a;
+            if (other == .tuple) {
+                if (array.ty.len != other.tuple.len) return error.TypeMismatch;
+                // Zig checks element coercions when the tuple is consumed.
+                array.sentinel = null;
+            } else {
+                if (!std.meta.eql(array.ty, other.array.ty)) return error.TypeMismatch;
+                if (array.sentinel != other.array.sentinel) array.sentinel = null;
+            }
+            return .{ .array = array };
+        }
+        if (TupleField.same(a.tuple, b.tuple)) return a;
+        if (a.tuple.len != b.tuple.len) return error.TypeMismatch;
+        const fields = try scratch.dupe(TupleField, a.tuple);
+        for (fields, b.tuple) |*field, other| {
+            if (!std.meta.eql(field.ty, other.ty)) return error.UnsupportedSignature;
+            if (field.fixed != other.fixed) field.fixed = null;
+        }
+        return .{ .tuple = fields };
+    }
+};
+
 // Names-only projections (including generic tuples) have no type identity.
 pub const StructFields = union(enum) {
     tuple: struct { count: usize, fields: ?[]const TupleField = null },
     anonymous: []const []const u8,
-    record: struct { file: *const Files.File, owner: Inst.Index },
+    record: struct { file: *const Files.File, ty: *const Record },
 
     pub fn len(fields: StructFields) usize {
         return switch (fields) {
             .tuple => |t| t.count,
             .anonymous => |labels| labels.len,
-            .record => |r| r.file.program.zir.getStructDecl(r.owner).field_names.len,
+            .record => |r| r.file.program.zir.getStructDecl(r.ty.inst).field_names.len,
         };
     }
 };

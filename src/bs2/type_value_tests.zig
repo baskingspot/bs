@@ -1634,6 +1634,68 @@ test "comptime type queries still demand the queried generic body after an edit"
     }
 }
 
+test "aggregate peers keep only shared sentinels and fixed fields" {
+    const Peer = Program.AggregatePeer;
+    const array: Peer = .{ .array = .{ .ty = .{ .len = 2, .elem = .boolean }, .sentinel = 1 } };
+    const plain: Peer = .{ .array = .{ .ty = .{ .len = 2, .elem = .boolean }, .sentinel = null } };
+    const yes: Program.TupleField = .{ .ty = .{ .ref = .bool_type }, .fixed = 1 };
+    const no: Program.TupleField = .{ .ty = .{ .ref = .bool_type }, .fixed = 0 };
+    const runtime: Program.TupleField = .{ .ty = .{ .ref = .bool_type } };
+    const tuple: Peer = .{ .tuple = &.{ yes, no } };
+    const short: Peer = .{ .tuple = &.{yes} };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try testing.expectEqual(array.array, (try array.resolve(array, scratch)).array);
+    for ([_]Peer{ plain, tuple }) |other| {
+        try testing.expectEqual(plain.array, (try array.resolve(other, scratch)).array);
+        try testing.expectEqual(plain.array, (try other.resolve(array, scratch)).array);
+        try testing.expectError(error.TypeMismatch, other.resolve(short, scratch));
+        try testing.expectError(error.TypeMismatch, short.resolve(other, scratch));
+    }
+    const other: Peer = .{ .tuple = &.{ yes, yes } };
+    const merged: []const Program.TupleField = &.{ yes, runtime };
+    try testing.expectEqualDeep(merged, (try tuple.resolve(other, scratch)).tuple);
+    try testing.expectEqualDeep(merged, (try other.resolve(tuple, scratch)).tuple);
+}
+
+test "inline peer queries preserve array, record and tuple identity" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    const source =
+        \\const A = struct { a: u8 };
+        \\const B = struct { a: u8 };
+        \\const Pair = struct { u8, bool };
+        \\inline fn array(a: anytype, b: anytype) bool { return @TypeOf(a, b) == [2]u8; }
+        \\inline fn record(a: anytype, b: anytype) bool {
+        \\    comptime { if (@TypeOf(a, b) != A) @compileError("wrong record"); }
+        \\    return a.a == 1 and b.a == 2;
+        \\}
+        \\inline fn tuple(a: anytype, b: anytype) bool { return @TypeOf(a, b) == Pair; }
+        \\
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 {
+        \\    if (!array([2:7]u8{1, 2}, [2:8]u8{3, 4})) return 1;
+        \\    if (!array(.{1, 2}, [2]u8{3, 4})) return 2;
+        \\    if (!array([2]u8{3, 4}, .{1, 2})) return 3;
+        \\    if (!record(A{.a = 1}, A{.a = 2})) return 4;
+        \\    if (!tuple(Pair{1, true}, Pair{2, false})) return 5;
+        \\    if (!tuple(.{@as(u8, 1), true}, .{@as(u8, 2), false})) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    inline for (.{
+        "record(A{.a = 1}, B{.a = 1})",
+        "record(B{.a = 1}, A{.a = 1})",
+        "array([2]u8{1, 2}, [2]u16{1, 2})",
+        "array([2]u8{1, 2}, [1]u8{1})",
+        "tuple(.{1, true}, .{1})",
+    }) |call| {
+        try testing.expectError(error.TypeMismatch, s.compile(source ++ "export fn start() u8 { return @intFromBool(" ++ call ++ "); }", "start"));
+    }
+}
+
 test "inline equality forwards peer types to a type info switch" {
     var session: Session = .init(gpa);
     defer session.deinit();
