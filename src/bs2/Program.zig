@@ -2163,7 +2163,7 @@ pub fn selfInitializer(p: *const Program, decl: Decl) bool {
 pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anytype) !Global {
     try p.checkDecl(decl);
     const exported = owner == null and p.exportedData(decl);
-    if (!exported and (decl.is_pub or decl.linkage != .normal)) return error.UnsupportedDeclaration;
+    if (!exported and (decl.linkage != .normal or (decl.is_pub and decl.kind != .@"var"))) return error.UnsupportedDeclaration;
     if (exported and (decl.type_body == null or decl.type_body.?.len != 1)) return error.UnsupportedDeclaration;
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const operand = try p.result(body);

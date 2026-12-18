@@ -68,6 +68,39 @@ test "declared storage identity specializes nested types by comptime string cont
     }
 }
 
+test "direct imports share public mutable storage across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const a = @import("state.zig");
+        \\const b = @import("./state.zig");
+        \\export fn start() u8 {
+        \\    a.x += 5;
+        \\    return b.x;
+        \\}
+        },
+        .{ .path = "state.zig", .bytes = "pub var x: u8 = 37;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "var x: u8 = 37;";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    inline for (.{
+        .{ "pub var x: u8 = 37;", false, 42, 1 },
+        .{ "pub var x: u8 = 38;", false, 43, 1 },
+        .{ "pub threadlocal var x: u8 = 38;", true, 43, 0 },
+        .{ "pub threadlocal var x: u8 = 39;", true, 44, 1 },
+        .{ "pub var x: u8 = 39;", false, 44, 0 },
+    }) |case| {
+        files[1].bytes = case[0];
+        try tests.checkFiles(&s, &files, "start", case[2]);
+        const snapshot = &s.committed.?;
+        try testing.expectEqual(case[3], snapshot.reused);
+        try testing.expectEqual(1, snapshot.data.count());
+        try testing.expectEqual(case[1], snapshot.data.values()[0].is_tls);
+    }
+}
+
 test "TLS class changes rebuild addresses, initializer changes only relink" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
