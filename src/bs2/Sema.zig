@@ -1214,9 +1214,24 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .bool_not => {
             const value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
-            if (value == .integer) s.reason = .{ .expected_bool = if (value.integer.ty) |t| diagnosticInt(t) else null };
-            if (value != .boolean) return error.TypeMismatch;
-            return .{ .boolean = !value.boolean };
+            return .{ .boolean = !(try s.coerceScalar(value, .boolean)).boolean };
+        },
+        .bool_br_and, .bool_br_or => |tag| {
+            const b = p.zir.extraData(Inst.BoolBr, p.data(i).pl_node.payload_index);
+            const lhs = try s.coerceScalar(try s.scalarExpr(file, b.data.lhs, walk, depth + 1, baseline), .boolean);
+            if (lhs.boolean != (tag == .bool_br_and)) return lhs;
+            const rhs = try p.scalarBody(p.zir.bodySlice(b.end, b.data.body_len));
+            return s.coerceScalar(try s.scalarExpr(file, rhs, walk, depth + 1, baseline), .boolean);
+        },
+        .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => |tag| {
+            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
+            const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
+            const op = comparisonOp(tag);
+            if (lhs == .boolean and rhs == .boolean and (op == .eq or op == .neq))
+                return .{ .boolean = (lhs.boolean == rhs.boolean) == (op == .eq) };
+            if (lhs != .integer or rhs != .integer) return error.TypeMismatch;
+            return .{ .boolean = std.math.compare(lhs.integer.number, op, rhs.integer.number) };
         },
         .switch_block => {
             const block = p.zir.getSwitchBlock(i);
@@ -3112,6 +3127,18 @@ fn conditionFailure(s: *Sema, owner: Inst.Index, ref: Inst.Ref, part: enum { fir
     return err;
 }
 
+fn comparisonOp(tag: Inst.Tag) std.math.CompareOperator {
+    return switch (tag) {
+        .cmp_eq => .eq,
+        .cmp_neq => .neq,
+        .cmp_lt => .lt,
+        .cmp_lte => .lte,
+        .cmp_gt => .gt,
+        .cmp_gte => .gte,
+        else => unreachable,
+    };
+}
+
 // Seal the current block. The false edge follows the entire true subtree.
 fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -3200,12 +3227,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             s.next_order += 1;
             return .{ .known = present };
         },
-        .cmp_eq => .eq,
-        .cmp_neq => .neq,
-        .cmp_lt => .lt,
-        .cmp_lte => .lte,
-        .cmp_gt => .gt,
-        .cmp_gte => .gte,
+        .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => |tag| comparisonOp(tag),
         else => return error.UnsupportedCondition,
     };
     if (try s.platformCondition(cmp)) |yes| return .{ .known = yes };

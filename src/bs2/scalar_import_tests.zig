@@ -107,6 +107,56 @@ test "imported @as constants replay type and value and recover from invalid cast
     }
 }
 
+test "scalar comparisons short circuit imports and diagnostics across edits" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\test "root" { if (!@import("config.zig").ok) return error.Bad; }
+    };
+    const leaf: Session.Source = .{ .path = "leaf.zig", .bytes = "pub const n: u8 = 1; test \"leaf\" {}" };
+    const read = "@import(\"leaf.zig\").n <= 256";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var previous: ?bool = null;
+    for ([_]struct { expr: []const u8, demand: bool = false, ok: bool = true, failure: ?anyerror = null }{
+        .{ .expr = "true or " ++ read },
+        .{ .expr = "false or " ++ read, .demand = true },
+        .{ .expr = "false or @import(\"leaf.zig\").missing", .failure = error.MissingMember },
+        .{ .expr = "true or @import(\"leaf.zig\").missing" },
+        .{ .expr = "!(false and @compileError(\"dead\"))" },
+        .{ .expr = "@as(i8, -2) < @as(u8, 1) and ((" ++ read ++ ") != false)", .demand = true },
+        .{ .expr = "(2 >= 2 and 3 > 2) == true" },
+        .{ .expr = "false < true", .failure = error.TypeMismatch },
+        .{ .expr = "1 and @import(\"leaf.zig\").missing", .failure = error.TypeMismatch },
+        .{ .expr = "false or 1", .failure = error.TypeMismatch },
+        .{ .expr = "3 != 3 or 2 > 2", .ok = false },
+        .{ .expr = "3 == 3 or 2 > 2" },
+    }) |step| {
+        errdefer print("expr: {s}\n", .{step.expr});
+        var buf: [128]u8 = undefined;
+        const files = [_]Session.Source{ root, .{ .path = "config.zig", .bytes = try std.mem.printSentinel(&buf, "pub const ok: bool = {s};", .{step.expr}, 0) }, leaf };
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        if (step.failure) |err| {
+            try testing.expectError(err, buildTests(&s, &files));
+            try testing.expectError(err, buildTests(&fresh, &files));
+            try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+            continue;
+        }
+        const image = try buildTests(&s, &files);
+        defer gpa.free(image);
+        const clean = try buildTests(&fresh, &files);
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        const selected = s.committed.?.tests.?;
+        try testing.expectEqual(@as(usize, if (step.demand) 2 else 1), selected.len);
+        if (step.demand) try testing.expectEqualStrings("leaf.test.leaf", selected[1].name);
+        // Only the root can be reused: the leaf is never selected twice in a row.
+        try testing.expectEqual(@intFromBool(previous == step.ok), s.committed.?.reused);
+        previous = step.ok;
+        const output = if (step.ok) "\x00\x00" else "\x01\x00";
+        if (tests.native) try tests.executeOutput(image, .{ .exited = @intFromBool(!step.ok) }, output[0..selected.len]);
+    }
+}
+
 const Edit = struct {
     enabled: bool = true,
     right: bool = false,

@@ -797,6 +797,7 @@ pub fn scalarBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
         .switch_block, .dbg_stmt => {},
         .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+        .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .mod_rem => {},
         .size_of, .align_of, .bit_size_of, .offset_of, .str, .array_type, .int_type => {},
         else => return error.UnsupportedExpression,
