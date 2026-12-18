@@ -243,7 +243,7 @@ The 64 generic and float checks went from 91 process launches to 30. With alloca
 
 The behavior sweep borrows each root's inventory syntax for all its retries. It can also share syntax for up to 32 dependencies with a combined source budget of 2 MiB. It rereads and compares their bytes on every request. Each session still owns its indexing, names, diagnostics and code. Sharing large imports cut the median sweep from 3.90 to 3.01 seconds across five interleaved runs per version. All 2,258 results matched byte for byte.
 
-For repeated source edits, run `just bs2-live`, open the URL Zig prints and click **Rebuild** after saving. Read failures and source locations in the terminal. Zig keeps the compilers alive and reruns the whole suite, including the driver checks. A fixed seed and one build job keep failure order repeatable. Restart after changing the build graph and verify with `zig build test-bs2` before landing. Zig 0.17.1's `--watch` aborts on the orb's Linux 6.1 kernel because the kernel rejects `AT_HANDLE_FID`.
+For repeated source edits, run `just bs2-live`, open the URL Zig prints and click **Rebuild** after saving. Read failures and source locations in the terminal. Zig keeps the compilers alive and reruns the whole suite, including the driver checks. The seed stays fixed. Twelve Maker jobs let the three session shards overlap the driver checks. Use `just bs2-live 1` for repeatable failure order. Restart after changing the build graph and verify with `zig build test-bs2` before landing. Zig 0.17.1's `--watch` aborts on the orb's Linux 6.1 kernel because the kernel rejects `AT_HANDLE_FID`.
 
 | Area | Independently testable leaves, in dependency order | Contract between owners |
 | --- | --- | --- |
