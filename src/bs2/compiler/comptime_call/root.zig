@@ -130,7 +130,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
             if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
-        .builtin_call, .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+        .as_node, .builtin_call, .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .shl, .shr, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {
             .round_op, .ret_addr, .min_multi, .max_multi => {},
@@ -168,6 +168,16 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
         },
         else => return error.UnsupportedBody,
     };
+    // A labeled break can carry the enclosing call's result location.
+    // The caller coerces the evaluated argument, outside this block.
+    if (!mask and tags[@backingInt(root)] == .as_node) {
+        const cast = zir.extraData(Inst.As, zir.instructions.items(.data)[@backingInt(root)].pl_node.payload_index).data;
+        if (cast.dest_type.toIndex()) |dest| {
+            const tag = tags[@backingInt(dest)];
+            if ((tag == .call or tag == .field_call) and std.mem.findScalar(Inst.Index, body, dest) == null)
+                return cast.operand.toIndex() orelse return error.UnsupportedBody;
+        }
+    }
     return root;
 }
 

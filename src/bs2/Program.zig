@@ -1095,6 +1095,7 @@ pub const Element = union(enum) {
     // anyopaque has no container identity.
     incomplete: ?*const Inst.Data,
     slice: Slice,
+    callback: *const Signature,
     type_value,
 
     pub const Slice = struct {
@@ -1121,7 +1122,7 @@ pub const Element = union(enum) {
         assert(e != .incomplete);
         if (e == .row) return e.row.layout();
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
-        if (e == .type_value) return .{ .size = 8, .alignment = 8 };
+        if (e == .type_value or e == .callback) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
 };
@@ -2170,6 +2171,12 @@ pub const Argument = union(enum) {
         name: []const u8,
         factory_args: []const Argument,
         local: ?*const Enclosing,
+
+        pub fn same(x: *const Callback, y: *const Callback) bool {
+            if (x.local != y.local or !std.mem.eql(u8, x.file, y.file) or !std.mem.eql(u8, x.name, y.name) or x.factory_args.len != y.factory_args.len) return false;
+            for (x.factory_args, y.factory_args) |left, right| if (!std.meta.eql(left, right)) return false;
+            return true;
+        }
     };
 
     fn sameRecordType(a: Argument, b: Argument) bool {
@@ -2177,12 +2184,7 @@ pub const Argument = union(enum) {
     }
 
     fn sameFunction(a: Argument, b: Argument) bool {
-        if (b != .function) return false;
-        const x = a.function;
-        const y = b.function;
-        if (x.local != y.local or !std.mem.eql(u8, x.file, y.file) or !std.mem.eql(u8, x.name, y.name) or x.factory_args.len != y.factory_args.len) return false;
-        for (x.factory_args, y.factory_args) |left, right| if (!std.meta.eql(left, right)) return false;
-        return true;
+        return b == .function and a.function.same(b.function);
     }
 
     fn sameOptions(a: Argument, b: Argument) bool {

@@ -2780,7 +2780,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .callback => return error.UnsupportedSignature,
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
                 .ref = try s.parameter(slot, .qword),
@@ -3959,7 +3959,10 @@ const LayoutQuery = struct {
         const p = &q.file.program;
         const ref = if (q.scalar == null and q.file == q.sema.file) try q.sema.localTypeOperand(operand) else try p.typeOperand(operand);
         if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
-        if (try pointer.decode(&p.zir, ref)) |ptr| return Program.Element.sliceType(ptr);
+        if (try pointer.decode(&p.zir, ref)) |ptr| {
+            if (q.scalar == null and q.file == q.sema.file) if (try q.sema.callbackType(ref, ptr)) |sig| return .{ .callback = sig };
+            return Program.Element.sliceType(ptr);
+        }
         if (ref.toIndex()) |i| {
             if (p.tag(i) == .array_type or p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null or
                 (q.scalar == null and q.file == q.sema.file and q.sema.locals.contains(ref)))
@@ -8508,6 +8511,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return arrayAddress(value.sequence);
         },
         .ref, .decl_ref => {
+            if (try s.functionAddress(ref)) |callback_value| {
+                if (s.evaluation.depth != 0) return error.RuntimeArgument;
+                const binding = try s.callbackBinding(callback_value, .infer);
+                const sig = try s.arena.create(Program.Signature);
+                sig.* = binding.dependency.kind.call;
+                return .{ .function_pointer = .{ .signature = sig, .ptr = try s.dataAddress(binding) } };
+            }
             if (try s.localAt(ref, depth)) |base| {
                 if (p.tag(i) == .decl_ref and base == .record) return base;
                 if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
@@ -9031,7 +9041,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return if (value == .type_value or value == .type_id or value == .enum_type or value == .error_set or value == .optional_error_type) value else error.TypeMismatch;
             }
             if (try pointer.decode(&p.zir, dest)) |ty| {
-                if (dest.toIndex()) |index| if (try p.callbackType(index, null)) |sig| return .{ .function_pointer = .{
+                if (try s.callbackType(dest, ty)) |sig| return .{ .function_pointer = .{
                     .signature = sig,
                     .ptr = try s.callbackArgument(cast.operand, sig, depth),
                 } };
@@ -9561,13 +9571,40 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
     return result;
 }
 
+fn callbackType(s: *Sema, ref: Inst.Ref, ptr: pointer.Type) anyerror!?*const Program.Signature {
+    if (ptr.passing != .read_only) return null;
+    const p = &s.file.program;
+    const elem = (try p.typeOperand(ptr.elem)).toIndex() orelse return null;
+    if (p.tag(elem) != .typeof_builtin) return p.callbackType(ref.toIndex().?, null);
+    const body = p.blockBody(elem);
+    const operand = try p.result(body);
+    if (body.len != 2 or body[0].toRef() != operand or p.tag(body[0]) != .decl_val) return null;
+    const name = try p.declName(operand);
+    const decl = p.decls.get(name) orelse return null;
+    if (p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
+    const binding = try s.bindFunctionAddress(.decl(name), .lexical, .infer);
+    _ = try s.functionQuery(binding);
+    const sig = try s.arena.create(Program.Signature);
+    sig.* = binding.dependency.kind.call;
+    return sig;
+}
+
+fn callbackBinding(s: *Sema, value: Callback, use: FunctionUse) !Binding {
+    const key = try s.callbackKey(value);
+    return s.bindFunctionAddress(.decl(key.name), .{ .callback = value }, use);
+}
+
 fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature, depth: u32) !ir.Ref {
     const local = try s.findLocal(arg) orelse blk: {
-        if (try s.functionBinding(arg, expected)) |binding| return s.dataAddress(binding);
         const i = arg.toIndex() orelse return error.TypeMismatch;
-        if (s.file.program.tag(i) != .field_ptr_load) return error.TypeMismatch;
+        const tag = s.file.program.tag(i);
+        if (tag == .load or tag == .elem_ptr_load or tag == .as_node) break :blk try s.infer(arg, depth + 1, null);
+        if (tag == .ref) if (try s.functionAddress(arg)) |value| break :blk Local{ .function = value };
+        if (try s.functionBinding(arg, expected)) |binding| return s.dataAddress(binding);
+        if (tag != .field_ptr_load) return error.TypeMismatch;
         break :blk try s.fieldLocal(i, depth + 1);
     };
+    if (local == .function) return s.dataAddress(try s.callbackBinding(local.function, .{ .check = expected }));
     if (local != .function_pointer) return error.TypeMismatch;
     const params = try s.callbackParams(expected);
     if (!try params.accepts(try s.callbackParams(local.function_pointer.signature))) return error.TypeMismatch;
@@ -9893,35 +9930,31 @@ fn recordSource(s: *const Sema, ref: Inst.Ref) Inst.Ref {
     return if (p.tag(i) == .load and !s.locals.contains(ref)) p.data(i).un_node.operand else ref;
 }
 
-fn inferredFunctionAddress(s: *Sema, rhs: Inst.Ref) !?Binding {
+fn functionAddress(s: *Sema, rhs: Inst.Ref) !?Callback {
     const p = &s.file.program;
     const i = rhs.toIndex() orelse return null;
-    if (s.evaluation.depth != 0) return null;
-    if (p.tag(i) == .decl_ref) {
-        const name = try p.declName(rhs);
-        const decl = p.decls.get(name) orelse return null;
-        if (p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
-        const binding = try s.bindFunctionAddress(.decl(name), .lexical, .infer);
-        return binding;
-    }
-    if (p.tag(i) != .ref) return null;
-    const value = s.locals.get(p.data(i).un_tok.operand) orelse return null;
-    if (value != .function) return null;
-    const key = try s.callbackKey(value.function);
-    const binding = try s.bindFunctionAddress(.decl(key.name), .{ .callback = value.function }, .infer);
-    return binding;
+    const ref = switch (p.tag(i)) {
+        .decl_ref => rhs,
+        .ref => blk: {
+            const base = p.data(i).un_tok.operand;
+            if (s.locals.get(base)) |value| return if (value == .function) value.function else null;
+            if (p.tag(base.toIndex() orelse return null) != .decl_val) return null;
+            break :blk base;
+        },
+        else => return null,
+    };
+    const decl = p.decls.get(try p.declName(ref)) orelse return null;
+    if (p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
+    return .{ .returned = try s.functionArgument(ref, 0) };
+}
+
+fn bindFunctionSlot(s: *Sema, dest: Inst.Ref, value: FunctionPointer) !void {
+    const ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 });
+    _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value.ptr } } });
+    try s.locals.put(s.arena, dest, .{ .function_slot = .{ .ptr = ptr, .signature = value.signature } });
 }
 
 fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
-    if (try s.inferredFunctionAddress(rhs)) |binding| {
-        const sig = try s.arena.create(Program.Signature);
-        sig.* = binding.dependency.kind.call;
-        const ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 });
-        const address = try s.dataAddress(binding);
-        _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = address } } });
-        try s.locals.put(s.arena, dest, .{ .function_slot = .{ .ptr = ptr, .signature = sig } });
-        return null;
-    }
     if (s.locals.get(s.recordSource(rhs))) |initial| if (initial == .union_slot or initial == .union_value) {
         try s.bindMutableAggregate(dest, if (initial == .union_slot) try s.unionCopy(initial.union_slot) else try initial.union_value.snapshot(s));
         return null;
@@ -9932,6 +9965,10 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
     };
     if (try s.bindInferredAggregate(dest, rhs)) return null;
     var value = try s.bindingValue(rhs, 0);
+    if (value == .function_pointer) {
+        try s.bindFunctionSlot(dest, value.function_pointer);
+        return null;
+    }
     if (value == .tuple) {
         try s.bindMutableAggregate(dest, value);
         return null;
@@ -10145,11 +10182,16 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         }
         return null;
     }
+    const decoded = try pointer.decode(&p.zir, operand);
+    if (decoded) |ptr| if (try s.callbackType(operand, ptr)) |sig| {
+        try s.bindFunctionSlot(store.lhs, .{ .signature = sig, .ptr = try s.callbackArgument(store.rhs, sig, 0) });
+        return null;
+    };
     const cursor = if (try s.addressType(operand)) |address| blk: {
         const slot = try s.newCursor(address.elem, if (address.writable) .writable else .read_only, false);
         slot.field_alignment = address.alignment;
         break :blk slot;
-    } else if (try pointer.decode(&p.zir, operand)) |ptr| blk: {
+    } else if (decoded) |ptr| blk: {
         if (ptr.passing.isSlice()) {
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
             break :blk try s.newCursor(try query.element(ptr.elem), ptr.passing, false);
@@ -12123,8 +12165,8 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
             .slice => |child| {
                 if (try s.storeDescriptor(.{ .ptr = ptr, .child = child, .ownership = .owned }, offset, operand, depth)) nonlocal_children = false;
             },
-            .type_value => {
-                const value = try s.typeIdentity(try s.infer(operand, depth + 1, null));
+            .type_value, .callback => {
+                const value = if (elem == .callback) try s.callbackArgument(operand, elem.callback, depth) else try s.typeIdentity(try s.infer(operand, depth + 1, null));
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
             },
             .record => |r| {
@@ -12738,6 +12780,7 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
         .row => return error.UnsupportedBody,
         .slice => |child| s.loadDescriptor(.{ .ptr = ptr, .child = child, .local_storage = seq.local_storage, .table = seq.table }, owner),
         .type_value => .{ .type_id = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }) },
+        .callback => |sig| .{ .function_pointer = .{ .signature = sig, .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }) } },
         .record => |r| blk: {
             const record: RecordValue = .{ .ptr = ptr, .ty = r, .borrows_local = seq.local_storage and r.hasBorrow(.any) };
             // A projection reads the field in place. A value must survive a
@@ -17616,6 +17659,8 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
 const Comparison = union(enum) { scalar: Edge, mask: ir.Ref, lanes: []const ir.Ref };
 
 fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local {
+    // Comparing two known addresses needs no relocation, even at comptime.
+    if (try s.functionAddress(ref)) |value| return .{ .function = value };
     // A type comparison needs the declaration identity, not a runtime
     // representation of a record, enum or union.
     if (peer.toIndex()) |i| if (s.file.program.tag(i) == .field_type_ref) if (try s.nominalLocal(ref)) |ty| return ty;
@@ -17640,6 +17685,20 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         return .{ .scalar = try s.compare(op, left.function_pointer.ptr, rhs, usize_type) };
     }
     const right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
+    if (left == .function and (op == .eq or op == .neq)) {
+        if (right == .function_pointer) {
+            const lhs = try s.dataAddress(try s.callbackBinding(left.function, .{ .check = right.function_pointer.signature }));
+            return .{ .scalar = try s.compare(op, lhs, right.function_pointer.ptr, usize_type) };
+        }
+        if (right != .function) return error.TypeMismatch;
+        const lhs = try s.functionQuery(try s.callbackBinding(left.function, .infer));
+        const rhs = try s.functionQuery(try s.callbackBinding(right.function, .infer));
+        const a = &s.queries.items[lhs].dependency.kind.call;
+        const b = &s.queries.items[rhs].dependency.kind.call;
+        if (!try a.acceptsCallback(b) and !try b.acceptsCallback(a)) return error.TypeMismatch;
+        const same = (try s.callbackKey(left.function)).same(try s.callbackKey(right.function));
+        return .{ .scalar = .{ .known = same == (op == .eq) } };
+    }
     if (left == .float_vector and right == .float_vector) {
         if (left.float_vector.len != right.float_vector.len) return error.TypeMismatch;
         const lanes = try s.arena.alloc(ir.Ref, left.float_vector.len);

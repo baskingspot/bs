@@ -5,6 +5,70 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "known function identity and runtime callback comparisons follow edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn a() u8 { return 7; }
+        \\fn b() u8 { return 9; }
+        \\fn flag(same: bool) u8 { return if (same) 10 else 20; }
+        \\fn check(p: *const fn () u8) u8 {
+        \\    var q = &a;
+        \\    _ = &q;
+        \\    var copy: *const fn () u8 = q;
+        \\    copy = p;
+        \\    if (copy != p or &a != q) return 0;
+        \\    if (p == q and a == p) return 1;
+        \\    return if (q != p and p != &a) 2 else 0;
+        \\}
+        \\export fn answer() u8 {
+        \\    const alias =
+    ;
+    const suffix =
+        \\;
+        \\    const addr = comptime &a == &alias;
+        \\    const same = flag(comptime x: { break :x a == alias; });
+        \\    if (addr != (same == 10)) return 0;
+        \\    return check(alias) + same;
+        \\}
+    ;
+    inline for (.{ .{ "a", 11 }, .{ "b", 22 } }) |case| {
+        try tests.checkSource(&s, prefix ++ case[0] ++ suffix, "answer", case[1]);
+    }
+}
+
+test "function comparisons reject incompatible signatures even when both names are known" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn a() u8 { return 7; }
+        \\fn b() i8 { return 7; }
+        \\export fn answer() u8 {
+    ;
+    inline for (.{ "const x = comptime a == b;", "var p = &a; _ = &p; const x = p != &b;", "var p = &a; _ = &p; const x = b == p;" }) |expr| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ expr ++ "return if (x) 1 else 0; }", "answer"));
+    }
+}
+
+test "callback arrays check every address against the element prototype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn a() u8 { return 7; } fn b";
+    const suffix =
+        \\export fn answer() u8 {
+        \\    const items = [_]*const @TypeOf(a){ &a, &b };
+        \\    var sum: u8 = 0;
+        \\    for (items) |f| sum += f();
+        \\    return sum;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "() u8 { return 9; }" ++ suffix, "answer", 16);
+    inline for (.{ "() u16 { return 8; }", "(_: u8) u8 { return 9; }" }) |bad| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ bad ++ suffix, "answer"));
+    }
+    try tests.checkSource(&s, prefix ++ "() u8 { return 13; }" ++ suffix, "answer", 20);
+}
+
 test "invalid conditions point to the use and recover on the next edit" {
     const prefix =
         \\fn get() i8 { return 3; }
