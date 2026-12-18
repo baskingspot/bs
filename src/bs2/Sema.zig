@@ -16437,6 +16437,16 @@ fn staticUnionSlot(s: *Sema, elem: Program.Element, ptr: ir.Ref) !UnionSlot {
     return .{ .ty = try s.namedUnion(s.file, u.inst), .storage = u.storage, .ptr = ptr, .writable = true };
 }
 
+fn globalLocal(s: *Sema, binding: Binding, ref: Inst.Ref) !?Local {
+    const g = binding.dependency.kind.global;
+    const tag = s.file.program.tag(ref.toIndex().?);
+    if (tag == .decl_val or tag == .field_ptr_load or g.storage == .pointer) return try s.globalValue(binding, ref);
+    if (g.storage == .optional_record) return .{ .optional_record_storage = .global(g, try s.dataAddress(binding)) };
+    if (g.ty == .union_storage) return .{ .union_slot = try s.staticUnionSlot(g.ty, try s.dataAddress(binding)) };
+    if (g.ty != .record) return null;
+    return .{ .record = .global(g, try s.dataAddress(binding)) };
+}
+
 fn globalValue(s: *Sema, binding: Binding, ref: Inst.Ref) !Local {
     const g = binding.dependency.kind.global;
     const ty = g.ty;
@@ -16640,7 +16650,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
             if (try s.wrappedField(field, depth)) |value| break :blk value;
             if (try s.localMemberValue(inst, field)) |value| break :blk if (value == .cursor) try s.loadCursor(base, value.cursor) else value;
-            if (p.tag(inst) == .field_ptr_load) break :blk try s.importedData(base);
+            if (p.tag(inst) == .field_ptr_load) break :blk try s.importedData(base, .value);
             const name = p.zir.nullTerminatedString(field.field_name_start);
             if (std.mem.eql(u8, name, "param_types") or std.mem.eql(u8, name, "param_attrs") or std.mem.eql(u8, name, "return_type")) {
                 if (try s.infoOwner(field.lhs)) |info| if (info == .function_info) break :blk try s.functionInfoField(info.function_info, name);
@@ -16665,7 +16675,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     break :blk .{ .pointer_attrs = info.pointer_info.attrs };
                 }
             }
-            const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse break :blk try s.importedData(base);
+            const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse break :blk try s.importedData(base, .value);
             if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };
             if (p.tag(inst) == .field_ptr) if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(name) };
             if (obj == .anonymous) return obj.anonymous.values[try obj.anonymous.ty.index(name)];
@@ -16746,12 +16756,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (binding.dependency.sequence_form == .mutable_array) value.sequence.writer = base;
                 break :blk value;
             }
-            const g = binding.dependency.kind.global;
-            if (p.tag(inst) == .decl_val or g.storage == .pointer) break :blk try s.globalValue(binding, base);
-            if (g.storage == .optional_record) return .{ .optional_record_storage = .global(g, try s.dataAddress(binding)) };
-            if (g.ty == .union_storage) return .{ .union_slot = try s.staticUnionSlot(g.ty, try s.dataAddress(binding)) };
-            if (g.ty != .record) return null;
-            break :blk .{ .record = .global(g, try s.dataAddress(binding)) };
+            break :blk try s.globalLocal(binding, base);
         },
         .elem_ptr_node, .elem_ptr_load, .slice_start, .slice_end, .slice_sentinel, .slice_length => try s.lowerSubscript(inst, depth),
         .extended => switch (p.data(inst).extended.opcode) {
@@ -25575,6 +25580,18 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
     const root = referenceBase(p, address);
     if (s.locals.contains(root)) return null;
     const i = root.toIndex() orelse return null;
+    if (p.tag(i) == .decl_ref or p.tag(i) == .import) {
+        // Stop at the storage declaration, leaving the remaining fields to fieldTarget.
+        var base = ref;
+        while (base != address) {
+            base = p.zir.extraData(Inst.Field, p.data(base.toIndex().?).pl_node.payload_index).data.lhs;
+            if (base == address) break;
+            const value = try s.importedData(base, .store) orelse continue;
+            if (value != .record) return null;
+            try s.locals.put(s.arena, base, value);
+            return base;
+        }
+    }
     if (p.tag(i) == .field_ptr) {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
         var value = try s.localMemberValue(i, field) orelse return null;
@@ -38808,15 +38825,23 @@ fn processField(obj: Local, name: []const u8) !Local {
     return .{ .process = value };
 }
 
-fn importedData(s: *Sema, ref: Inst.Ref) !?Local {
+fn importedData(s: *Sema, ref: Inst.Ref, use: enum { value, store }) !?Local {
     var fields: [names.max_fields][]const u8 = undefined;
     var target = names.read(&s.file.program.zir, ref, null, &fields) catch return null;
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const found = try s.importedDecl(target, &reached) orelse return null;
+    if (use == .store and !found.file.program.hasStorage(found.decl)) return null;
     if (try s.fileLiteral(found, reached.items)) |local| return local;
-    var binding = try s.dataBinding(target, .lexical, s.next_order, found.file.declaration(found.index orelse return null), reached, null) orelse return null;
+    var binding = if (found.index) |index|
+        try s.dataBinding(target, .lexical, s.next_order, found.file.declaration(index), reached, null) orelse return null
+    else if (found.decl.kind == .@"var")
+        try s.globalData(target, s.next_order, found, reached)
+    else
+        return null;
+    if (use == .store and binding.dependency.kind != .global) return null;
     target.fields = try s.arena.dupe([]const u8, target.fields);
     binding.dependency.target = target;
+    if (binding.dependency.kind == .global) return s.globalLocal(binding, ref);
     const value = try s.dataLocal(binding);
     return value;
 }

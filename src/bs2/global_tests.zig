@@ -492,6 +492,39 @@ test "constant record fields distinguish null from a present zero" {
     , "start", 42);
 }
 
+test "qualified global field stores and reads share storage across initializer edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const state = "pub const State = struct { alignment: u8 }; ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn read() u8 { return api.tls.area.alignment; }
+        \\export fn start() u8 {
+        \\    api.tls.area.alignment = read() + 31;
+        \\    return read();
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const tls = @import(\"state.zig\");" },
+        .{ .path = "state.zig", .bytes = state ++ "pub var area: State = .{ .alignment = 11 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = state ++ "pub var area: State = .{ .alignment = 19 };";
+    try tests.checkFiles(&s, &files, "start", 50);
+    try testing.expectEqual(2, s.committed.?.reused);
+    const reexport = files[1].bytes;
+    files[1].bytes = state ++ "pub const tls = struct { pub var area: State = .{ .alignment = 7 }; };";
+    try tests.checkFiles(&s, &files, "start", 38);
+    files[1].bytes = reexport;
+    files[2].bytes = state ++ "pub const area: State = .{ .alignment = 23 };";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 { return api.tls.area.alignment; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 23);
+}
+
 test "mutable global optional field reads follow stores and captures snapshot the payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
