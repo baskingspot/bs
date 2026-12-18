@@ -30,12 +30,40 @@ pub const Path = struct {
 
 pub const max_fields = 32;
 
+pub fn setCall(zir: *const Zir, index: Inst.Index) error{UnsupportedSignature}!struct { callee: Inst.Ref, field: ?[]const u8, argument: []const Inst.Index } {
+    const inst = zir.instructions.get(@backingInt(index));
+    const callee, const field, const start = switch (inst.tag) {
+        .call => blk: {
+            const call = zir.extraData(Inst.Call, inst.data.pl_node.payload_index);
+            if (call.data.flags.args_len != 1) return error.UnsupportedSignature;
+            break :blk .{ call.data.callee, @as(?[]const u8, null), call.end };
+        },
+        .field_call => blk: {
+            const call = zir.extraData(Inst.FieldCall, inst.data.pl_node.payload_index);
+            if (call.data.flags.args_len != 1) return error.UnsupportedSignature;
+            break :blk .{ call.data.obj_ptr, zir.nullTerminatedString(call.data.field_name_start), call.end };
+        },
+        else => return error.UnsupportedSignature,
+    };
+    return .{ .callee = callee, .field = field, .argument = zir.bodySlice(start + 1, zir.extra[start] - 1) };
+}
+
 /// Consume exactly the explicit set before an error union's payload. Leave
 /// computed types to a resolver that can evaluate their effects.
 pub fn setPrefix(zir: *const Zir, body: []const Inst.Index, ref: Inst.Ref) error{UnsupportedSignature}![]const Inst.Index {
     if (ref == .anyerror_type) return body;
     const index = ref.toIndex() orelse return error.UnsupportedSignature;
     const tags = zir.instructions.items(.tag);
+    if (tags[@backingInt(index)] == .call or tags[@backingInt(index)] == .field_call) {
+        const pos = std.mem.findScalar(Inst.Index, body, index) orelse return error.UnsupportedSignature;
+        if (pos < 2 or tags[@backingInt(body[pos - 1])] != .dbg_stmt) return error.UnsupportedSignature;
+        if ((try setCall(zir, index)).callee != body[pos - 2].toRef()) return error.UnsupportedSignature;
+        for (body[0 .. pos - 1]) |step| switch (tags[@backingInt(step)]) {
+            .decl_val, .decl_ref, .import, .ref, .field_ptr => {},
+            else => return error.UnsupportedSignature,
+        };
+        return body[pos + 1 ..];
+    }
     for (body, 0..) |i, pos| {
         if (i == index) return switch (tags[@backingInt(i)]) {
             .decl_val, .error_set_decl => if (pos == 0) body[1..] else error.UnsupportedSignature,

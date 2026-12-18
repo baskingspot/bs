@@ -372,6 +372,32 @@ test "fallible file record keeps a guarded field and validates each captured sli
     try testing.expectEqual(5, s.committed.?.reused);
 }
 
+test "by-value file parameters replay imported handle layouts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const File = @import("file.zig");
+        \\fn forward(f: File) u64 { return f.number(); }
+        \\export fn start() u64 { return forward(.{ .handle = 39, .flags = .{ .extra = 3 } }); }
+        },
+        .{ .path = "file.zig", .bytes =
+        \\const File = @This();
+        \\const Handle = @import("types.zig").Handle;
+        \\const Flags = struct { extra: u32 };
+        \\handle: Handle,
+        \\flags: Flags,
+        \\pub fn number(f: File) u64 { return f.handle + f.flags.extra; }
+        },
+        .{ .path = "types.zig", .bytes = undefined },
+    };
+    inline for (.{ "u64", "u8", "u8; const unrelated = 4" }, .{ 0, 0, 3 }) |ty, reused| {
+        files[2].bytes = "pub const Handle = " ++ ty ++ ";";
+        try tests.checkFiles(&s, &files, "start", 42);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
 test "file records bind methods to the defining file and replay layout edits" {
     const version =
         \\const Self = @This();

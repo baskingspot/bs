@@ -584,6 +584,7 @@ test "default callback borrows an imported embedded receiver across layout edits
         },
         .{ .path = "state.zig", .bytes =
         \\const R = @This();
+        \\pub const Offset = u32;
         \\pos: u64, ctx: ?*anyopaque, inner: @import("inner.zig"),
         \\pub fn position(r: *const R) u64 { return r.pos - r.inner.count(); }
         },
@@ -592,9 +593,18 @@ test "default callback borrows an imported embedded receiver across layout edits
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const method = "pub fn count(i: *const @This()) usize { return i.end - i.seek; }";
-    inline for (.{ struct { ctx: ?*anyopaque, end: usize, seek: usize }, struct { seek: usize, end: usize } }, .{ "ctx: ?*anyopaque, end: usize, seek: usize,", "seek: usize, end: usize," }) |Inner, fields| {
+    const by_value = "const Self = @This(); const Offset = @import(\"state.zig\").Offset; seek: Offset, end: usize, pub fn count(i: Self) usize { return i.end - i.seek; }";
+    inline for (.{
+        struct { ctx: ?*anyopaque, end: usize, seek: usize },
+        struct { seek: usize, end: usize },
+        struct { seek: u32, end: usize },
+    }, .{
+        "ctx: ?*anyopaque, end: usize, seek: usize," ++ method,
+        "seek: usize, end: usize," ++ method,
+        by_value,
+    }) |Inner, source| {
         const R = struct { pos: u64, ctx: ?*anyopaque, inner: Inner };
-        files[2].bytes = fields ++ method;
+        files[2].bytes = source;
         var fresh = Session.init(testing.allocator);
         defer fresh.deinit();
         try fresh.beginFiles(&files, "start");
@@ -605,7 +615,7 @@ test "default callback borrows an imported embedded receiver across layout edits
         const inner = ptr + @offsetOf(R, "inner");
         try mem.store(ptr + @offsetOf(R, "pos"), 8, 100);
         try mem.store(inner + @offsetOf(Inner, "end"), 8, 23);
-        try mem.store(inner + @offsetOf(Inner, "seek"), 8, 7);
+        try mem.store(inner + @offsetOf(Inner, "seek"), @sizeOf(@FieldType(Inner, "seek")), 7);
         var frames: [4]ir.Frame = undefined;
         var scratch: [64]u64 = undefined;
         try testing.expectEqual(84, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
@@ -616,10 +626,60 @@ test "default callback borrows an imported embedded receiver across layout edits
         defer testing.allocator.free(edited);
         try testing.expectEqualSlices(u8, image, edited);
     }
+    files[2].bytes = "const Self = @This(); ctx: ?*anyopaque, pub fn count(i: Self) usize { _ = i.ctx; return 0; }";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[2].bytes = "const Self = @This(); time: i96, pub fn count(_: Self) usize { return 0; }";
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
     files[2].bytes = "ctx: ?*anyopaque, pub fn count(_: *@This()) usize { return 0; }";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[2].bytes = "ctx: ?*anyopaque, pub fn count(_: *const @This()) usize { @compileError(\"demanded\"); }";
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+}
+
+test "embedded by-value contexts and writable enum fields follow Zig offsets across edits" {
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("state.zig");
+        \\const Ops = struct { read: *const fn (*R) u64 = read };
+        \\fn ops() Ops { return .{}; }
+        \\fn read(r: *R) u64 { return r.position(); }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        },
+        .{ .path = "state.zig", .bytes =
+        \\const Mode = enum { first, last, pub fn next(m: Mode) u64 { return if (m == .last) 3 else 0; } };
+        \\const Io = @import("io.zig");
+        \\mode: Mode, io: Io, stamp: i96,
+        \\fn number(io: Io) u64 { return io.number; }
+        \\pub fn position(r: *@This()) u64 { r.mode = .last; return number(r.io) + r.mode.next(); }
+        },
+        .{ .path = "io.zig", .bytes = undefined },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ struct { ctx: ?*anyopaque, number: u64 }, struct { number: u64, ctx: ?*anyopaque } }, .{ "ctx: ?*anyopaque, number: u64,", "number: u64, ctx: ?*anyopaque," }) |Context, fields| {
+        const State = struct { mode: enum { first, last }, io: Context, stamp: i96 };
+        files[2].bytes = fields;
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try fresh.beginFiles(&files, "start");
+        var cells: [128]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&fresh, "root.zig:read", &mem);
+        const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
+        const io = ptr + @offsetOf(State, "io");
+        try mem.store(io + @offsetOf(Context, "number"), 8, 39);
+        try mem.store(io + @offsetOf(Context, "ctx"), 8, 0);
+        var frames: [4]ir.Frame = undefined;
+        var scratch: [64]u64 = undefined;
+        try testing.expectEqual(42, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+        try testing.expectEqual(1, try mem.load(ptr + @offsetOf(State, "mode"), 1));
+        try fresh.generate();
+        const image = try fresh.finish();
+        defer testing.allocator.free(image);
+        const edited = try s.compileFiles(&files, "start");
+        defer testing.allocator.free(edited);
+        try testing.expectEqualSlices(u8, image, edited);
+    }
 }
 
 test "borrowed optional integers follow Zig storage across a header edit" {

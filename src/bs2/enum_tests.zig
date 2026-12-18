@@ -71,6 +71,42 @@ test "optional enum returns reject another declaration with the same tags" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn forward() ?B { return pick(); }", "start"));
 }
 
+test "enum method @This() follows the declaring enum across same-width tag edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    pub fn next(m: @This(), fallback: @This()) @This() {
+        \\        return switch (m) {
+        \\            .first, .second => .last,
+        \\            .last => fallback,
+        \\        };
+        \\    }
+        \\};
+    ;
+    const original = "pub const Mode = enum(u8) { first, second, last = 42," ++ body;
+    const edited = "pub const Mode = enum(u8) { second, first, last = 19," ++ body;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Mode = @import("lib.zig").Mode;
+        \\fn use(m: Mode) u8 { return @backingInt(m.next(.second)); }
+        \\export fn start() u8 { return use(.first); }
+        },
+        .{ .path = "lib.zig", .bytes = original },
+    };
+    inline for (.{ original, edited, "const unused = 5;" ++ edited, original }, .{ 42, 19, 19, 42 }, .{ 0, 0, 1, 0 }) |source, expected, reused| {
+        files[1].bytes = source;
+        try tests.checkFiles(&s, &files, "start", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+    files[0].bytes =
+        \\const Mode = @import("lib.zig").Mode;
+        \\const Other = enum(u8) { first, second, last = 42 };
+        \\fn use(m: Mode, other: Other) u8 { return @backingInt(m.next(other)); }
+        \\export fn start() u8 { return use(.first, .second); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "computed enum backing types follow imported aliases through runtime methods" {
     var s = Session.init(gpa);
     defer s.deinit();

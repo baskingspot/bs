@@ -5,6 +5,83 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local packed literals follow their declaration across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { return bits(); } fn bits() u8 { const S = packed struct { low: u4 = ";
+    const body = ", high: u4 = 9 }; const Alias = S; const a: Alias = .{}; return @bitCast(a); }";
+    try tests.checkSource(&s, prefix ++ "5" ++ body, "start", 0x95);
+    try tests.checkSource(&s, "const pad = 42;" ++ prefix ++ "5" ++ body, "start", 0x95);
+    try tests.checkSource(&s, prefix ++ "2" ++ body, "start", 0x92);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const F = packed struct { n: u8 };
+        \\fn bits(f: F) u8 { return @bitCast(f); }
+        \\export fn start() u8 { const G = packed struct { n: u8 }; return bits(G{ .n = 1 }); }
+    , "start"));
+}
+
+test "typed packed stores preserve snapshots, field offsets and signedness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn unpack(raw: u8) u8 {
+        \\    const Byte = packed struct { bits: u7, more: bool };
+        \\    var b: Byte = undefined;
+        \\    b = @bitCast(raw);
+        \\    if (!b.more) return 0;
+        \\    const first = b.bits;
+        \\    b = @bitCast(@as(u8, 126));
+        \\    if (b.more) return 1;
+        \\    const last: i7 = @bitCast(b.bits);
+        \\    return @intCast(@as(i16, first) + last);
+        \\}
+        \\export fn start() u8 { return unpack(0xe5); }
+    , "start", 99);
+    try tests.checkSource(&s,
+        \\fn unpack(raw: u16) i16 {
+        \\    const P = packed struct { low: u6, delta: i6, high: u4 };
+        \\    const p: P = @bitCast(raw);
+        \\    return @as(i16, p.high) + p.delta;
+        \\}
+        \\export fn start() u8 { return @intCast(50 + unpack(0xec35)); }
+    , "start", 48);
+    try testing.expectError(error.InvalidBitCast, s.begin(
+        \\export fn start() u8 {
+        \\    const P = packed struct { n: u7 };
+        \\    var p: P = undefined;
+        \\    p = @bitCast(@as(u8, 1));
+        \\    return p.n;
+        \\}
+    , "start"));
+}
+
+test "selected switch prongs write typed destructure destinations before a hinted return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, raw: u8) u8 {
+        \\    const info = @typeInfo(T).int;
+        \\    const bits: u7, var fits: bool = switch (info.signedness) {
+        \\        .signed => blk: {
+        \\            const sign: i7 = -1;
+        \\            break :blk .{ @bitCast(sign), raw > 1 };
+        \\        },
+        \\        .unsigned => blk: {
+        \\            const ok = raw < 128;
+        \\            break :blk .{ 0, ok };
+        \\        },
+        \\    };
+        \\    if (raw == 0) fits = false;
+        \\    return if (fits) blk: {
+        \\        @branchHint(.likely);
+        \\        break :blk bits;
+        \\    } else 5;
+        \\}
+        \\export fn start() u8 { return read(i16, 245) + read(u32, 249); }
+    , "start", 132);
+}
+
 test "packed parameters keep their type through ordinary and inline calls" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

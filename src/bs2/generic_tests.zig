@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "implicit type arguments specialize fallible calls without a runtime slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const parse =
+        \\fn parse(T: type, x: u8) error{OutOfMemory, ParseZon}!T { return x; }
+    ;
+    try tests.checkSource(&s, parse ++
+        \\export fn start() u8 {
+        \\    const wide = parse(u16, 255) catch return 1;
+        \\    if (wide + 1 != 256) return 2;
+        \\    return parse(u8, 44) catch 3;
+        \\}
+    , "start", 44);
+    try testing.expectError(error.TypeMismatch, s.compile(parse ++
+        \\fn bad(x: u8) u8 { return parse(x, 44) catch 3; }
+        \\export fn start() u8 { return bad(7); }
+    , "start"));
+}
+
 test "factory locals bind methods by specialization across imported member edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -163,6 +163,27 @@ test "record queries invalidate unchanged bodies even when only offsets change" 
     try testing.expectError(error.MissingMember, s.compile("const R = struct { a:u8 }; export fn start() u64 { return @offsetOf(R, \"b\"); }", "start"));
 }
 
+test "record slice layout stops at the descriptor across child edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn start() usize { return @sizeOf(D) * 100 + @alignOf(D) * 10 + @offsetOf(D, "errors"); }
+    ;
+    const outer = "const D = struct { errors: []const E };" ++ body;
+    try check(&s, outer ++ "const E = struct { n: u8 };", 1680);
+    testing.allocator.free(try s.compile(outer ++ "const E = struct { parent: D, n: u64 };", "start"));
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.UnsupportedSignature, s.begin(outer ++ "const E = 5;", "start"));
+    const nested = "const D = struct { n: u8, errors: []E, const E = struct { x: @compileError(\"lazy\") }; };";
+    try check(&s, nested ++ body, 2480);
+    try testing.expectError(error.UnsupportedExpression, s.begin(nested ++
+        \\fn read(d: *const D) u8 { return d.errors[0].x; }
+        \\export fn start() u8 { var d: D = undefined; return read(&d); }
+    , "start"));
+    try check(&s, "const D = struct { errors: []@This() };" ++ body, 1680);
+    try testing.expectError(error.UnsupportedSignature, s.begin("const D = struct { errors: D };" ++ body, "start"));
+}
+
 test "scalar replay reevaluates record queries without a direct layout read" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

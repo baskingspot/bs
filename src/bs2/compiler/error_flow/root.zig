@@ -109,6 +109,7 @@ pub const ReturnType = struct {
     /// `.none` means an inferred error set. Explicit sets still need checking.
     error_set: Inst.Ref,
     payload: Inst.Ref,
+    array_body: []const Inst.Index,
 };
 
 /// Pass getFnInfo for a .func or .func_inferred declaration. A plain
@@ -116,7 +117,7 @@ pub const ReturnType = struct {
 pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?ReturnType {
     const body = info.ret_ty_body;
     if (info.ret_ty_is_generic) return error.UnsupportedSignature;
-    if (info.inferred_error_set and body.len == 0) return .{ .error_set = .none, .payload = info.ret_ty_ref };
+    if (info.inferred_error_set and body.len == 0) return .{ .error_set = .none, .payload = info.ret_ty_ref, .array_body = &.{} };
     if (body.len == 0) return null;
 
     if (body.len < 2) return error.UnsupportedSignature;
@@ -125,23 +126,27 @@ pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?Retur
     if (end.tag != .break_inline or end.data.@"break".operand != ty.toRef()) return error.UnsupportedSignature;
     const union_type = zir.instructions.get(@backingInt(ty));
     if (info.inferred_error_set) {
-        try checkPayload(zir, body[0 .. body.len - 1], ty.toRef());
-        return .{ .error_set = .none, .payload = ty.toRef() };
+        const result = try checkedResult(zir, body[0 .. body.len - 1], ty.toRef(), .none);
+        return result;
     }
     if (union_type.tag != .error_union_type) return error.UnsupportedSignature;
     const bin = zir.extraData(Inst.Bin, union_type.data.pl_node.payload_index).data;
     const payload = try names.setPrefix(&zir, body[0 .. body.len - 2], bin.lhs);
-    try checkPayload(zir, payload, bin.rhs);
-    return .{ .error_set = bin.lhs, .payload = bin.rhs };
+    const result = try checkedResult(zir, payload, bin.rhs, bin.lhs);
+    return result;
 }
 
-fn checkPayload(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) error{UnsupportedSignature}!void {
-    const payload = ref.toIndex() orelse return if (body.len == 0) {} else error.UnsupportedSignature;
+fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Ref) error{UnsupportedSignature}!ReturnType {
+    const result: ReturnType = .{ .error_set = set, .payload = ref, .array_body = &.{} };
+    const payload = ref.toIndex() orelse return if (body.len == 0) result else error.UnsupportedSignature;
     if (body.len == 0 or body[body.len - 1] != payload) return error.UnsupportedSignature;
     const ty = zir.instructions.get(@backingInt(payload));
     switch (ty.tag) {
         .int_type, .decl_val, .import => if (body.len != 1) return error.UnsupportedSignature,
         .ptr_type => if (body.len != 1) {
+            // Program validates the entire dimension expression with generic.fixedArray.
+            if (zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .array_type)
+                return .{ .error_set = set, .payload = ref, .array_body = body };
             if (body.len != 2) return error.UnsupportedSignature;
             const elem = body[0];
             const inst = zir.instructions.get(@backingInt(elem));
@@ -156,6 +161,7 @@ fn checkPayload(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) error{Unsuppo
         },
         else => return error.UnsupportedSignature,
     }
+    return result;
 }
 
 /// A stored call result can have the same ZIR ref as the original call.

@@ -86,7 +86,7 @@ pub const Parameter = struct {
     ty: Type,
 
     pub fn isTypeArgument(param: Parameter) bool {
-        return param.is_comptime and param.ty == .ref and param.ty.ref == .type_type;
+        return param.ty == .ref and param.ty.ref == .type_type;
     }
 
     pub fn isStringArgument(param: Parameter) bool {
@@ -218,6 +218,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .is_comptime = inst.tag == .param_comptime or inst.tag == .param_anytype_comptime,
             .ty = ty,
         };
+        if (buf[i].isTypeArgument()) buf[i].is_comptime = true;
     }
     errdefer site.* = .result;
     const body = info.ret_ty_body;
@@ -278,7 +279,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         }
         break :result try typeBody(zir, func, body, params);
     };
-    if (result == .pointer or (result == .array and result.array.mode != .value)) return error.UnsupportedSignature;
+    if (result == .pointer or (result == .array and result.array.mode != .value and !info.inferred_error_set)) return error.UnsupportedSignature;
     return .{
         .params = buf[0..params.len],
         .result = result,
@@ -348,12 +349,16 @@ pub fn directCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
     return .{ .name = data[@backingInt(body[0])].str_tok.get(zir), .inst = body[2], .start = call.end, .count = call.data.flags.args_len, .params = params };
 }
 
-/// Account for the entire body so no comptime work is skipped.
-pub fn typeFunction(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Type {
+pub fn typeParameters(zir: Zir, func: Inst.Index, buf: []Parameter) Error!void {
     const sig = try decode(zir, func, buf);
     if (sig.params.len != buf.len or sig.wrapper != .plain or sig.result != .ref or sig.result.ref != .type_type)
         return error.UnsupportedSignature;
     for (sig.params) |param| if (!param.isTypeArgument()) return error.UnsupportedSignature;
+}
+
+/// Account for the entire body so no comptime work is skipped.
+pub fn typeFunction(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Type {
+    try typeParameters(zir, func, buf);
     const info = zir.getFnInfo(func);
     const params = info.param_body[0..info.total_params_len];
     const body = info.body;
@@ -698,13 +703,15 @@ test "a forwarding helper retains the original argument slots and rejects extra 
 }
 
 test "type argument supplies both parameter and return type" {
-    var zir = try lower("fn id(comptime T: type, x: T) T { return x; }");
+    var zir = try lower("fn id(T: type, x: T) T { return x; }");
     defer zir.deinit(testing.allocator);
     var buf: [2]Parameter = undefined;
     const func = function(zir);
     try testing.expectError(error.UnsupportedSignature, decode(zir, func, buf[0..1]));
     const sig = try decode(zir, func, &buf);
     try testing.expectEqual(2, sig.params.len);
+    try testing.expectEqual(.param, zir.instructions.items(.tag)[@backingInt(sig.params[0].inst)]);
+    try testing.expect(sig.params[0].is_comptime);
     try testing.expect(sig.params[0].isTypeArgument());
     try testing.expectEqual(.type_type, sig.params[0].ty.ref);
     try testing.expect(!sig.params[1].is_comptime);

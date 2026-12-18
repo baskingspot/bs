@@ -1191,6 +1191,34 @@ test "discarded catch evaluates once and traps only on the wrong error" {
     try tests.checkSource(&s, source, "trap", error.ReachedUnreachable);
 }
 
+test "nested try passes an array pointer once and propagates failure before the read" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(a: *[2]u8, comptime n: usize) error{Short}!*[n]u8 {
+        \\    a[0] += 1;
+        \\    if (a[0] == 3) return error.Short;
+        \\    return a;
+        \\}
+        \\fn read(a: *const [2]u8) u8 { return a[1]; }
+        \\fn run(a: *[2]u8) !u8 { return read(try get(a, 2)); }
+        \\export fn main() u8 {
+        \\    var a = [_]u8{ 1, 23 };
+        \\    const first = run(&a) catch return 0;
+        \\    const second = run(&a) catch 7;
+        \\    return first + second + a[0];
+        \\}
+    , "main", 33);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn get(a: *[2]u8) !*[2]u8 { return a; }
+        \\fn leak() !*[2]u8 {
+        \\    var a = [_]u8{ 1, 23 };
+        \\    return try get(&a);
+        \\}
+        \\export fn main() u8 { const a = leak() catch return 0; return a[1]; }
+    , "main"));
+}
+
 test "nested try reads a slice length into a wide result only on success" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1444,6 +1472,42 @@ test "comptime fallible receiver calls copy independent tagged results into fiel
     ;
     try tests.checkSource(&s, source ++ "const p = comptime parse(\"abc\"); return p.a.number + p.b.named[0]; }", "main", 611);
     try testing.expectError(error.ReachedUnreachable, s.begin(source ++ "const p = comptime parse(\"\"); return p.a.number; }", "main"));
+}
+
+test "fallible record results resolve integer field aliases in their defining file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Index = @import("types.zig").Index;
+        \\const Stat = struct { inode: Index, size: u64, kind: Kind };
+        \\pub fn stat() error{Denied}!Stat { return .{ .inode = 17, .size = 59, .kind = .file }; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const file = @import("file.zig");
+        \\export fn start() u64 {
+        \\    const st = file.stat() catch return 1;
+        \\    if (st.kind != .file) return 2;
+        \\    return st.size - st.inode;
+        \\}
+        },
+        .{ .path = "file.zig", .bytes = "const Kind = enum { dir, file };" ++ body },
+        .{ .path = "types.zig", .bytes = "pub const Index = u64;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const Index = u8;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "const Kind = enum { file, dir };" ++ body;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes =
+        \\const Kind = enum { file, dir };
+        \\const Stat = struct { inode: u64, time: ?@import("types.zig").Time, size: u64, kind: Kind };
+        \\pub fn stat() error{Denied}!Stat { return error.Denied; }
+    ;
+    files[2].bytes = "pub const Time = struct { ns: i96 };";
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[0].bytes = "const file = @import(\"file.zig\"); export fn start() u64 { const st = file.stat() catch return 1; _ = st.time; return 0; }";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
 test "if captures the imported record or its error across layout and body edits" {
@@ -2506,6 +2570,41 @@ test "private merged errors recheck both an imported signature and its unchanged
     files[1].bytes = lib ++ "\nconst Base = error{B,A,C};";
     try tests.checkFiles(&s, &files, "main", 0x10ffff);
     try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "a type function merges errors in the helper and argument namespaces by name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\const Src = @import("source.zig");
+        \\fn parse(comptime T: type) api.Errors(Src)!T { return error.Bad; }
+        \\fn checked() error{Absent,Bad,Fail,Other}!u8 { return parse(u8); }
+        \\export fn main() u8 {
+        \\    const n = checked() catch |err| return if (err == error.Bad) 42 else 9;
+        \\    return n;
+        \\}
+    ;
+    const api =
+        \\pub fn Errors(comptime S: type) type { return Base || S.E || error{Other}; }
+        \\const Base = error{Fail};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api },
+        .{ .path = "source.zig", .bytes = "pub const E = error{Other,Bad};" },
+    };
+    try tests.checkFiles(&s, &files, "main", 42);
+    files[2].bytes = "pub const E = error{Other};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("'error.Bad' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    files[2].bytes = "pub const E = error{Bad};";
+    files[1].bytes = "pub fn Errors(comptime S: type) type { return S.E || error{New,Fail}; }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("'error.New' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    files[1].bytes = api;
+    try tests.checkFiles(&s, &files, "main", 42);
+    try testing.expectEqual(3, s.committed.?.reused);
 }
 
 test "imported error sets replay the whole merge by name" {
