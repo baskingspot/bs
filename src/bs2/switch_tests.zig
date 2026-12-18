@@ -291,6 +291,61 @@ test "tagged switch pointer captures follow the replacement allocation" {
     , "start", 58);
 }
 
+test "a single constant break leaves every switch loop write live" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const E = enum { a, b };
+        \\const U = union(E) { a: u8, b: u16 };
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\export fn start() u32 {
+        \\    var visits: u32 = 0;
+        \\    var sum: u32 = 0;
+        \\    const ok = again: switch (U{ .a = 3 }) {
+        \\        else => |u| {
+        \\            const n: u32 = switch (u) { inline else => |x| x };
+        \\            visits += 1;
+        \\            if (false) continue :again true;
+        \\            sum += n;
+        \\            if (n == 400) break :again true;
+    ;
+    const suffix =
+        \\            continue :again .{ .b = 400 };
+        \\        },
+        \\    };
+        \\    comptime check(ok);
+        \\    return visits * 1000 + sum;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 2403);
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "if (n == 7) break :again true;" ++ suffix, "start"));
+}
+
+test "a zero-bit union redispatch carries writes on both continue edges" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { only };
+        \\const U = union(E) { only: u0 };
+        \\export fn start() u32 {
+        \\    var n: u32 = 0;
+        \\    var sum: u32 = 0;
+        \\    skip: switch (E.only) { .only => if (false) continue :skip true }
+        \\    again: switch (U{ .only = 0 }) {
+        \\        .only => |v| {
+        \\            n += 1;
+        \\            sum += n;
+        \\            if (n == 5) break :again;
+        \\            if (n >= 3) continue :again .{ .only = v };
+        \\            sum += 10;
+        \\            continue :again .{ .only = 0 };
+        \\        },
+        \\    }
+        \\    return n * 100 + sum;
+        \\}
+    , "start", 535);
+}
+
 test "switch loop evaluates only taken operands and charges only redispatches" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

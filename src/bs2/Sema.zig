@@ -1115,7 +1115,7 @@ type_result: bool,
 inline_line: ?u32,
 inline_result: ?ir.Ref,
 loop_return: ?struct { header: ir.Ref, carried: []const *ir.Ref, limit: ?ir.Ref, slot: u8 } = null,
-switch_loop: ?*const SwitchLoop = null,
+switch_loop: ?*SwitchLoop = null,
 loop_continue: ?struct { header: ir.Ref, target: Inst.Index, exit: ?Inst.Index, flow: iteration.Flow, limit: ?ir.Ref, step: []const Inst.Index, carried: []const *ir.Ref, keys: []const Inst.Ref, base: usize } = null,
 error_names: ?*ErrorNames = null,
 body_result: ?Program.Result = null,
@@ -32029,8 +32029,10 @@ const SwitchLoop = struct {
     value: ?*LoopValue,
     carried: []const *ir.Ref,
     base: usize,
+    first_break: ?Inst.Index = null,
+    constant_result: ?u64 = null,
 
-    fn arm(loop: *const SwitchLoop, s: *Sema, target: Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!void {
+    fn arm(loop: *SwitchLoop, s: *Sema, target: Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!void {
         const p = &s.file.program;
         if (depth >= 63) return error.ExpressionTooDeep;
         const end = body[body.len - 1];
@@ -32085,6 +32087,16 @@ const SwitchLoop = struct {
             .finish => |operand| if (loop.value) |v| {
                 outgoing = try v.arm(s, operand);
                 refs[loop.carried.len - 2] = &outgoing;
+                // A single break needs no peer join. Union dispatch can lower
+                // that same break several times, with different captures.
+                const bits = if (v.literals.items.len == 0) switch (s.values.items[outgoing].kind) {
+                    .constant => |n| n,
+                    else => null,
+                } else null;
+                if (loop.first_break == null) {
+                    loop.first_break = end;
+                    loop.constant_result = bits;
+                } else if (loop.first_break != end or loop.constant_result != bits) loop.constant_result = null;
             } else if (p.tree.fullIf(target) != null) {
                 if (try s.statementIf(operand.toIndex() orelse return error.UnsupportedBody, target, result, depth + 1)) return;
             } else try s.voidBreakOperand(end),
@@ -32187,7 +32199,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
     const first = try s.enterLoop(header, carried[0..len]);
     const guard = (try s.compare(.neq, active, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
-    const loop: SwitchLoop = .{
+    var loop: SwitchLoop = .{
         .dispatch = dispatch,
         .owner = i,
         .header = header,
@@ -32234,6 +32246,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     const value = result_value orelse return .void_value;
     if (value.ty == null) value.ty = value.arg_type;
     try value.finish(s, seed, active, null);
+    if (loop.constant_result) |bits| value.ref = try s.add(.{ .width = value.ty.?.storage(), .kind = .{ .constant = bits } });
     return value.result();
 }
 
