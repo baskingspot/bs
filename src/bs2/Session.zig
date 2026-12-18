@@ -381,9 +381,9 @@ const Snapshot = struct {
         return true;
     }
 
-    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator) !?Files.Need {
+    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, temporary: *std.heap.ArenaAllocator) !?Files.Need {
         const a = s.arena.allocator();
-        var targets: std.ArrayList(Sema.Target) = .empty;
+        const scratch = temporary.allocator();
         if (queue.main) |m| {
             var reached: std.ArrayList(Files.Namespace) = .empty;
             s.files.checkMainParameter(scratch, m.ty, &reached) catch |err| {
@@ -393,6 +393,10 @@ const Snapshot = struct {
             for (reached.items) |ns| try queue.reach(s, ns.file, ns.container, ns.name);
         }
         while (true) {
+            // The queue and copied IR live in pending. Reuse Sema's scratch
+            // between units instead of retaining every expanded body.
+            var targets: std.ArrayList(Sema.Target) = .empty;
+            defer _ = temporary.reset(.retain_capacity);
             // A file check may reach more files, but never emits a unit.
             // Advance only after success so a missing file retries this check.
             while (queue.checked < queue.checks.items.len) : (queue.checked += 1) {
@@ -890,7 +894,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     if (d.queue == null) d.queue = try d.snapshot.roots(d.selection);
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
-    while (try d.snapshot.prepare(s, &d.queue.?, scratch.allocator())) |needed| {
+    while (try d.snapshot.prepare(s, &d.queue.?, &scratch)) |needed| {
         if (needed.kind == .bytes) return needed.path;
         try files.enqueue(arena, needed.path);
         const bytes = files.embeds.get(needed.path) orelse return needed.path;
