@@ -18,6 +18,7 @@ const x86 = @import("x86.zig");
 pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
 test {
+    _ = @import("asm_tests.zig");
     _ = @import("conditional_assignment_tests.zig");
     _ = @import("global_tests.zig");
     _ = @import("memcpy_tests.zig");

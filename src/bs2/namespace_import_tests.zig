@@ -5,6 +5,73 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "target namespace replay follows the selected import across edits and ABI changes" {
+    const router =
+        \\const b = @import("builtin");
+        \\const arch = b.cpu.arch;
+        \\const abi = b.abi;
+        \\const bits = switch (arch) {
+        \\    .x86_64 => switch (abi) {
+        \\        .gnux32, .muslx32, .x32 => @import("missing.zig"),
+        \\        .gnu => @import("gnu.zig"),
+        \\        else => @import("other.zig"),
+        \\    },
+        \\    else => @compileError("wrong arch"),
+        \\};
+        \\const api = if (arch.isThumb()) @import("thumb.zig") else bits;
+        \\pub const run = api.run;
+    ;
+    const original = "pub fn run() u8 { return 17; }";
+    const edited = "pub fn run() u8 { return 31; }";
+    const unrelated = router ++ "\nconst unrelated = 5;";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]struct { std.Target.Abi, [:0]const u8, [:0]const u8, u8, usize }{
+        .{ .musl, router, original, 17, 0 },
+        .{ .musl, unrelated, original, 17, 2 },
+        .{ .musl, unrelated, edited, 31, 1 },
+        .{ .gnu, unrelated, edited, 42, 0 },
+        .{ .musl, unrelated, edited, 31, 0 },
+    }) |edit| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = "export fn answer() u8 { return @import(\"std\").run(); }" },
+            .{ .path = "std:std.zig", .bytes = edit[1] },
+            .{ .path = "std:gnu.zig", .bytes = "pub fn run() u8 { return 42; }" },
+            .{ .path = "std:other.zig", .bytes = edit[2] },
+        };
+        s.abi = edit[0];
+        const image = try s.compileFiles(&files, "answer");
+        defer s.gpa.free(image);
+        try testing.expectEqual(edit[4], s.committed.?.reused);
+        try testing.expectEqual(3, s.committed.?.files.by_path.count());
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        fresh.abi = edit[0];
+        try fresh.beginFiles(&files, "answer");
+        try tests.checkScalarRevision(&fresh, image, edit[3], if (edit[0] == .gnu) "std:gnu.zig:run" else "std:other.zig:run");
+    }
+}
+
+test "a target predicate cannot survive replacing its receiver with a user namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller = "export fn answer() u8 { return if (arch.isThumb()) 19 else 3; }";
+    try tests.checkSource(&s, "const arch = @import(\"builtin\").cpu.arch;" ++ caller, "answer", 3);
+    try tests.checkSource(&s, "const arch = struct { pub fn isThumb() bool { return true; } };" ++ caller, "answer", 19);
+}
+
+test "hasDecl uses the selected struct rather than the enclosing switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = switch (@import("builtin").cpu.arch) {
+        \\    .x86_64 => struct { pub const item = 7; },
+        \\    else => struct {},
+        \\};
+        \\export fn answer() u8 { return if (@hasDecl(Box, "item")) 23 else 5; }
+    , "answer", 23);
+}
+
 test "static calls follow re-exports, private siblings and edits without resolving fields" {
     const caller = "export fn answer() u8 { return @import(\"api.zig\").Hash.mix(6); }";
     const api = "pub const Hash = @import(\"lib.zig\").";

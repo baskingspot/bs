@@ -1,4 +1,4 @@
-//! Storage decisions for plain single-item pointers in Zig 0.17.1 ZIR.
+//! Storage decisions for pointer borrows in Zig 0.17.1 ZIR.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -12,12 +12,18 @@ pub const Passing = enum {
     value,
     slice,
     mutable_slice,
+    many,
+    mutable_many,
     const_array,
     read_only,
     writable,
 
     pub fn isSlice(self: Passing) bool {
         return self == .slice or self == .mutable_slice;
+    }
+
+    pub fn isMany(self: Passing) bool {
+        return self == .many or self == .mutable_many;
     }
 };
 
@@ -38,6 +44,8 @@ pub const Type = struct { passing: Passing, elem: Inst.Ref };
 
 pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     if (ref == .slice_const_u8_type) return .{ .passing = .slice, .elem = .u8_type };
+    if (ref == .manyptr_const_u8_type) return .{ .passing = .many, .elem = .u8_type };
+    if (ref == .manyptr_u8_type) return .{ .passing = .mutable_many, .elem = .u8_type };
     const i = @backingInt(ref.toIndexAllowNone() orelse return null);
     if (zir.instructions.items(.tag)[i] != .ptr_type) return null;
     const ptr = zir.instructions.items(.data)[i].ptr_type;
@@ -46,6 +54,7 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
     const passing: Passing = switch (ptr.size) {
         .one => if (ptr.flags.is_mutable) .writable else .read_only,
+        .many => if (ptr.flags.is_mutable) .mutable_many else .many,
         .slice => if (ptr.flags.is_mutable) .mutable_slice else .slice,
         else => return error.UnsupportedSignature,
     };
@@ -76,7 +85,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             },
             .break_inline, .@"break" => &.{data[i].@"break".operand},
             .dbg_var_val => &.{data[i].str_op.operand},
-            .ref_deref, .deref => &.{data[i].un_node.operand},
+            .ref_deref, .deref, .int_from_ptr => &.{data[i].un_node.operand},
             .as_node => &.{zir.extraData(Inst.As, data[i].pl_node.payload_index).data.operand},
             else => continue,
         };

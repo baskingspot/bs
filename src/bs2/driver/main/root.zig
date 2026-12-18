@@ -120,6 +120,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     }
     const cwd = Dir.cwd();
     var session = Session.init(init.gpa);
+    session.abi = platform.abi;
     defer session.deinit();
     if (command.listener() != null) {
         try serve(init, &session, command, root);

@@ -1104,28 +1104,23 @@ fn privateResult(p: *const Program, ref: Inst.Ref) !?Scalar {
 }
 
 pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !Function {
+    return p.resolveFunction(decl, instance, null, null);
+}
+
+pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument, expansion: ?Zir.FnInfo, resolver: anytype) !Function {
     const external = decl.linkage == .@"extern";
-    const i = if (external) try p.externPrototype(decl) else blk: {
+    var noalias_bits: u32 = 0;
+    const info = expansion orelse if (external) p.zir.getFnInfo(try p.externPrototype(decl)) else blk: {
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
         const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
         if (!generic.isRegular(p.zir, func)) return error.UnsupportedSignature;
-        break :blk func;
-    };
-    const info = p.zir.getFnInfo(i);
-    const result_fn = try p.functionInfo(decl, instance, info);
-    if (!external and instance.len == 0 and p.tag(i) == .func_fancy) {
-        if (!generic.isNoInline(p.zir, i)) return error.UnsupportedSignature;
-        var mask = generic.noaliasBits(p.zir, i, info);
-        while (mask != 0) : (mask &= mask - 1) {
-            const index = @ctz(mask);
-            if (!result_fn.signature.runtime(index) or result_fn.signature.passing[index] == .value) return error.UnsupportedSignature;
+        const info = p.zir.getFnInfo(func);
+        if (instance.len == 0 and p.tag(func) == .func_fancy) {
+            if (!generic.isNoInline(p.zir, func)) return error.UnsupportedSignature;
+            noalias_bits = generic.noaliasBits(p.zir, func, info);
         }
-    }
-    return result_fn;
-}
-
-pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, info: Zir.FnInfo) !Function {
-    const external = decl.linkage == .@"extern";
+        break :blk info;
+    };
     if (info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
     if (instance.len != 0) {
@@ -1200,24 +1195,23 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         else if (try p.privateScalar(ref)) |scalar| blk: {
             if (passing != .value or decl.linkage != .normal) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
-        } else try p.element(ref);
-        if (decl.linkage != .normal and (passing.isSlice() or elem == .record)) return error.UnsupportedSignature;
+        } else p.element(ref) catch |err| blk: {
+            if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
+            const i = ref.toIndex() orelse return err;
+            if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return err;
+            break :blk .{ .scalar = .{ .integer = try resolver.resolve(index, ref) } };
+        };
+        if (decl.linkage != .normal and (passing.isSlice() or passing.isMany() or elem == .record)) return error.UnsupportedSignature;
         if (external and elem.scalar != .integer) return error.UnsupportedSignature;
         sig.passing[index] = passing;
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
         if (elem == .scalar) sig.scalars[index] = elem.scalar;
     }
+    while (noalias_bits != 0) : (noalias_bits &= noalias_bits - 1) {
+        const index = @ctz(noalias_bits);
+        if (!sig.runtime(index) or sig.passing[index] == .value) return error.UnsupportedSignature;
+    }
     return .{ .body = info.body, .params = params, .signature = sig };
-}
-
-pub fn member(p: *const Program, owner: []const u8, name: []const u8) !?Decl {
-    const ns = p.decls.get(owner) orelse return error.UnknownNamespace;
-    try p.checkDecl(ns);
-    const i = (try p.result(ns.value_body orelse return error.ExpectedNamespace)).toIndex() orelse return error.ExpectedNamespace;
-    if (p.tag(i) != .extended or p.data(i).extended.opcode != .struct_decl) return error.ExpectedNamespace;
-    const container = p.zir.getStructDecl(i);
-    const index = try p.findMember(.file, container.decls, name) orelse return null;
-    return p.zir.getDeclaration(index);
 }
 
 pub fn isThisAlias(p: *const Program, index: Inst.Index) !bool {

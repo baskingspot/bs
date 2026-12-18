@@ -6,11 +6,13 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Inst = @import("frontend").Zir.Inst;
 const import_path = @import("import_path");
 const namespace = @import("local_namespace");
 const names = @import("names");
+const switch_cases = @import("switch_cases");
 
 const Program = @import("Program.zig");
 
@@ -23,6 +25,7 @@ pub const root = "root.zig";
 /// Discovery queues paths in this same index. Only the observed prefix
 /// has file pointers; binding starts once the queue is drained.
 by_path: std.array_hash_map.String(*File),
+abi: std.Target.Abi,
 observed: usize,
 owners: std.StringHashMapUnmanaged(usize),
 parsed: usize,
@@ -36,6 +39,7 @@ pub const Need = struct { path: []const u8, kind: enum { source, bytes } };
 
 pub const empty: Files = .{
     .by_path = .empty,
+    .abi = .default(.x86_64, .linux),
     .observed = 0,
     .owners = .empty,
     .parsed = 0,
@@ -226,10 +230,98 @@ pub const Namespace = struct {
 
     pub fn hasDecl(ns: Namespace, files: *const Files, name: []const u8) !bool {
         const p = &files.by_path.values()[ns.file].program;
-        const decl = if (ns.name) |owner| try p.member(owner, name) else p.decls.get(name);
-        return decl != null and decl.?.is_pub;
+        if (ns.name == null) return (p.decls.get(name) orelse return false).is_pub;
+        const index = try p.findMember(.file, p.zir.getStructDecl(ns.container).decls, name) orelse return false;
+        return p.zir.getDeclaration(index).is_pub;
     }
 };
+
+fn builtinNamespace(p: *const Program, start: @FieldType(names.Path, "start")) bool {
+    return switch (start) {
+        .import => |path| std.mem.eql(u8, path, "builtin"),
+        .decl => |name| p.isBuiltin(name),
+    };
+}
+
+pub fn platformComparison(files: *const Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
+    var query = backend.query(&p.zir, i) orelse return null;
+    query.subject = unalias(p, query.subject, aliases) catch return null;
+    const comparison = query.bind(&p.zir, files.abi) orelse return null;
+    if (!builtinNamespace(p, comparison.namespace)) return null;
+    return comparison;
+}
+
+// Namespace and scalar reads replay from the original path on every edit.
+// In a function body, record the declarations used to fold a target query.
+pub const alias_limit = 64;
+
+fn unalias(p: *const Program, operand: Inst.Ref, aliases: ?*std.ArrayList(usize)) !Inst.Ref {
+    var ref = operand;
+    for (0..alias_limit) |_| {
+        const i = ref.toIndex() orelse return ref;
+        if (p.tag(i) != .decl_val and p.tag(i) != .decl_ref) return ref;
+        const index = p.decls.getIndex(p.data(i).str_tok.get(p.zir)) orelse return error.UnknownNamespace;
+        const decl = p.decls.values()[index];
+        try p.checkDecl(decl);
+        if (decl.type_body != null) return error.UnsupportedExpression;
+        ref = (try p.scalarInit(decl)).operand;
+        if (aliases) |list| list.appendAssumeCapacity(index);
+    }
+    return error.NameTooDeep;
+}
+
+pub fn targetArm(files: *const Files, p: *const Program, i: Inst.Index) ![]const Inst.Index {
+    const block = p.zir.getSwitchBlock(i);
+    const ref = try unalias(p, block.main_operand, null);
+    const operand = backend.readEnum(&p.zir, ref, files.abi) orelse return error.UnsupportedExpression;
+    if (!builtinNamespace(p, operand.namespace)) return error.UnsupportedExpression;
+    const selected = switch (operand.field) {
+        .boolean => unreachable,
+        inline else => |key| try switch_cases.selectEnum(p.zir, block, key),
+    };
+    return selected.body;
+}
+
+fn condition(files: *const Files, p: *const Program, operand: Inst.Ref) !bool {
+    const ref = try unalias(p, operand, null);
+    if (ref == .bool_true or ref == .bool_false) return ref == .bool_true;
+    const i = ref.toIndex() orelse return error.UnsupportedExpression;
+    const cmp = files.platformComparison(p, i, null) orelse return error.UnsupportedExpression;
+    return (try cmp.resolve(.builtin)).?;
+}
+
+fn checkSelector(p: *const Program, body: []const Inst.Index, result: Inst.Index) !void {
+    for (body[0 .. body.len - 1]) |inst| {
+        if (inst == result) continue;
+        switch (p.tag(inst)) {
+            .decl_val, .decl_ref, .ref, .import, .field_ptr, .field_ptr_load, .enum_literal, .cmp_eq, .cmp_neq, .dbg_stmt => {},
+            .field_call => if (p.callStatement(inst)) return error.UnsupportedExpression,
+            else => return error.UnsupportedExpression,
+        }
+    }
+}
+
+/// Keep the selected body's instructions so consumers still check effects.
+pub fn selectedBody(files: *const Files, p: *const Program, init_body: []const Inst.Index) ![]const Inst.Index {
+    var body = init_body;
+    for (0..64) |_| {
+        const ref = try p.result(body);
+        const i = ref.toIndex() orelse return body;
+        switch (p.tag(i)) {
+            .block, .block_inline, .switch_block => {},
+            else => return body,
+        }
+        try checkSelector(p, body, i);
+        if (p.tag(i) == .switch_block) {
+            body = try files.targetArm(p, i);
+        } else {
+            const branch = try p.conditional(i);
+            try checkSelector(p, p.blockBody(i), i);
+            body = if (try files.condition(p, branch.condition)) branch.yes else branch.no;
+        }
+    }
+    return error.NameTooDeep;
+}
 
 /// A scalar stops at its declaration so Sema checks each alias initializer.
 /// An alias returns its final namespace, or null for a function alias.
@@ -284,7 +376,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                 }
             }
             if (decl.kind != .@"const" or decl.type_body != null) return error.ExpectedNamespace;
-            const body = decl.value_body orelse return error.ExpectedNamespace;
+            const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
             const ref = try p.result(body);
             if (kind == .alias) {
                 // Only follow plain aliases. A final name alone cannot prove

@@ -87,7 +87,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call) {
+                            if (body.kind == .call or body.kind == .syscall) {
                                 f.args_intact = false;
                                 break;
                             }
@@ -115,10 +115,12 @@ const Frame = struct {
                         try f.use(b.index, false);
                         try f.reserve(b.len);
                     },
-                    .call => |args| {
-                        outgoing = @max(outgoing, args.len -| register_args);
+                    inline .call, .syscall => |args, tag| {
+                        if (tag == .call) {
+                            outgoing = @max(outgoing, args.len -| register_args);
+                            f.relocations += 1;
+                        }
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
-                        f.relocations += 1;
                         f.args_intact = false;
                     },
                     .unary => |u| try f.use(u.operand, false),
@@ -777,6 +779,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.cmp_rax_rcx);
                     try e.put(.{ .jcc_rel32 = .{ .condition = if (b.inclusive) .below_equal else .below, .displacement = 2 } });
                     try e.put(.ud2);
+                },
+                .syscall => |args| {
+                    const operands = input.arguments[args.start..][0..args.len];
+                    // The first three Linux argument registers match SysV.
+                    // Load the number last since each transfer uses RAX.
+                    for (operands[1..], 0..) |ref, arg| {
+                        try e.load(ref);
+                        try e.put(.{ .mov_arg_rax = @intCast(arg) });
+                    }
+                    try e.load(operands[0]);
+                    try e.put(.syscall);
                 },
                 .call => |args| {
                     const operands = input.arguments[args.start..][0..args.len];

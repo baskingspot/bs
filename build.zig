@@ -251,10 +251,22 @@ pub fn build(b: *std.Build) void {
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         const inputs = b.addWriteFiles();
         _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");
-        const root = inputs.add("app.zig", "const lib = @import(\"lib.zig\"); export fn main() u8 { return lib.leaf() + 2; }");
+        const root = inputs.add("app.zig",
+            \\const lib = @import("lib.zig");
+            \\const linux = @import("std").os.linux;
+            \\export fn main() u8 {
+            \\    var data: [16]u8 = undefined;
+            \\    const n = linux.read(linux.STDIN_FILENO, &data, data.len);
+            \\    if (n > data.len) return 1;
+            \\    if (linux.write(linux.STDOUT_FILENO, &data, n) != n) return 2;
+            \\    return lib.leaf() + 2;
+            \\}
+        );
         const smoke = b.addRunArtifact(driver_exe);
-        smoke.addArg("run");
+        smoke.addArgs(&.{ "run", "--zig-lib-dir", zig_lib_dir });
         smoke.addFileArg(root);
+        smoke.setStdIn(.{ .bytes = "a\x00b\n" });
+        smoke.expectStdOutEqual("a\x00b\n");
         smoke.expectExitCode(42);
         bs2_step.dependOn(&smoke.step);
 

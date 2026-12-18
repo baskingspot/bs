@@ -7,6 +7,83 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "many pointers forward a single full-width address between scalar arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn write(fd: i32, buf: [*]const u8, count: usize) usize {
+        \\    return sink(fd, @intFromPtr(buf), count);
+        \\}
+        \\fn sink(fd: i32, addr: usize, n: usize) usize { return addr + n + @as(u32, @bitCast(fd)); }
+        \\export fn start() usize { return write(3, "hello", 5); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:write")) continue;
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const args = &[_]u64{ 7, (1 << 40) + 13, 23 };
+        const calls = &[_]ir.Call{.{ .arguments = args, .result = 91 }};
+        try testing.expectEqual(91, try job.input.execute(args, calls, scratch, 1));
+        const replay = try job.input.prepareReplay();
+        try testing.expectEqual(91, try replay.execute(args, calls, scratch, 1));
+        return;
+    }
+    return error.MissingWrite;
+}
+
+test "many pointer coercion keeps the backing address and slice offset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn address(p: [*]const u8) usize { return @intFromPtr(p); }
+        \\inline fn forward(p: [*]const u8) usize { return address(p); }
+        \\fn offset(p: [*]const u8, xs: []const u8, i: usize) usize {
+        \\    const q: [*]const u8 = xs[i..].ptr;
+        \\    return forward(q) - address(p);
+        \\}
+        \\export fn start() usize {
+        \\    const a = [_]u8{ 8, 4, 2, 1 };
+        \\    const b = "hello";
+        \\    if (address(&a) != @intFromPtr(&a)) return 1;
+        \\    return offset(&a, &a, 3) + 10 * offset(b, b, 2);
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 23, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 23 });
+}
+
+test "many pointers preserve the element type and can only lose write access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const read = "fn read(p: [*]const u16) usize { return @intFromPtr(p); } ";
+    const take = "fn take(p: [*]u16) usize { return read(p); } ";
+    const main = "export fn main() usize { var a = [_]u16{1,2,3}; a[0] = 4; return relay(&a); }";
+    try tests.checkSource(&s, read ++ take ++ "fn relay(xs: []u16) usize { return take(xs[1..].ptr) - @intFromPtr(xs.ptr); } " ++ main, "main", 2);
+    inline for (.{ "read(xs)", "take(xs.ptr)", "read(&xs[0])", "@intFromPtr(xs)" }) |expr| {
+        try testing.expectError(error.TypeMismatch, s.begin(read ++ take ++ "fn relay(xs: []const u16) usize { return " ++ expr ++ "; } " ++ main, "main"));
+    }
+    inline for (.{ "read(&[_]i16{1})", "read(&[_]u8{1})", "read([_]u16{1})", "take(&[_]u16{1})", "@intFromPtr(1)" }) |expr| {
+        try testing.expectError(error.TypeMismatch, s.begin(read ++ take ++ "export fn main() usize { return " ++ expr ++ "; }", "main"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin("fn take(p: [*]u8) usize { return @intFromPtr(p); } export fn main() usize { return take(\"abc\"); }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(read ++ take ++ "fn relay(xs: []u16) usize { const p: [*]const u16 = xs.ptr; return take(p); } " ++ main, "main"));
+}
+
+test "replay rechecks many pointer access and the number of words passed" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body = "export fn main() usize { return f(\"abc\", 7); }";
+    try tests.checkSource(&s, "fn f(_: [*]const u8, n: usize) usize { return n; }" ++ body, "main", 7);
+    inline for (.{ "[*]u8", "[*]const i8", "[*]const u16" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin("fn f(_: " ++ ty ++ ", n: usize) usize { return n; }" ++ body, "main"));
+    }
+    try tests.checkSource(&s, "fn f(xs: []const u8, n: usize) usize { return xs.len + n; }" ++ body, "main", 10);
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
 test "empty arrays and contextual slice borrows have no elements" {
     const prefix =
         \\fn count(xs: []const u8) usize {

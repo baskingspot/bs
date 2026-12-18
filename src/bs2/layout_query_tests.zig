@@ -65,6 +65,42 @@ test "scalar replay reevaluates record queries without a direct layout read" {
     }
 }
 
+test "file checks and replay follow nested extern layouts without runtime records" {
+    const body =
+        \\const Outer = extern struct { tag: u8, flags: Flags, pairs: [2]Pair, tail: [1]u32 };
+        \\const Flags = packed struct(u32) { active: bool = false, pad: u31 = 0 };
+        \\const Id = u32;
+        \\fn assert(ok: bool) void { if (!ok) unreachable; }
+        \\export fn start() u64 { return @sizeOf(Outer); }
+        \\
+    ;
+    const small = body ++ "const Pair = extern struct { id: Id, value: u16 };\n";
+    const large = body ++ "const Pair = extern struct { id: Id, value: u64 };\n";
+    const guard = "comptime { assert(@sizeOf(Outer) == 28); }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try check(&s, small ++ guard, 28);
+    try testing.expectError(error.ReachedUnreachable, s.begin(large ++ guard, "start"));
+    try check(&s, large ++ "comptime { assert(@sizeOf(Outer) == 48); }", 48);
+    testing.allocator.free(try s.compile(large, "start"));
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.ExpressionTooDeep, s.begin(body ++ "const Pair = extern struct { parent: Outer };", "start"));
+}
+
+test "scalar replay checks packed field widths and nested array stride" {
+    const body =
+        \\const Packet = extern struct { flags: Flags, data: [3]u8 };
+        \\const bytes = @sizeOf([2]Packet);
+        \\export fn start() u64 { return bytes; }
+        \\
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try check(&s, body ++ "const Flags = packed struct(u16) { n: u16 };", 12);
+    try check(&s, body ++ "const Flags = packed struct(u64) { n: u64 };", 32);
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "const Flags = packed struct(u64) { n: u16 };", "start"));
+}
+
 test "layout queries bind generic types, aliases and unevaluated expressions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

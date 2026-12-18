@@ -41,6 +41,7 @@ pub const TestSelection = union(enum) {
 };
 
 gpa: Allocator,
+abi: std.Target.Abi,
 jobs: Scheduler,
 committed: ?Snapshot,
 state: union(enum) {
@@ -64,6 +65,7 @@ failed_decl: ?struct { file: []const u8, location: Location },
 pub fn init(gpa: Allocator) Session {
     return .{
         .gpa = gpa,
+        .abi = Files.empty.abi,
         .jobs = .empty,
         .committed = null,
         .state = .idle,
@@ -291,7 +293,8 @@ const Snapshot = struct {
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.source();
             const old = if (session.committed) |*prev| prev.units.getPtr(key) else null;
-            const valid = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source);
+            const valid = old != null and session.committed.?.files.abi == s.files.abi and
+                std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source);
             if (valid and old.?.bindings.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
                 // A leaf has no demands to replay. Its code and line rows
                 // must outlive the previous snapshot, even after a move.
@@ -474,6 +477,7 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     } } };
     errdefer s.cancel();
     const d = &s.state.discovering;
+    d.snapshot.files.abi = s.abi;
     const arena = d.snapshot.arena.allocator();
     if (entry) |name| d.snapshot.entry = try arena.dupe(u8, name);
     const first = try arena.dupe(u8, root);
@@ -549,7 +553,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     try files.observe(s.gpa, arena, input, previous, &s.diagnostic);
     if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
     // Unchanged Zig sources say nothing about this revision's embedded bytes.
-    if (d.selection == null and previous.embeds.count() == 0 and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
+    if (d.selection == null and previous.abi == files.abi and previous.embeds.count() == 0 and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
         s.committed.?.tests == null and std.mem.eql(u8, files.by_path.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(&d.snapshot, &s.committed.?))
     {

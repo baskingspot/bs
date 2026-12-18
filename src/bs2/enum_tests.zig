@@ -5,6 +5,70 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "private calls resolve aliases in the declaring file and recheck imported enum tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const linux =
+        \\const arch = @import("linux/x86.zig");
+        \\const syscalls = @import("linux/syscalls.zig");
+        \\pub const fd_t = i32;
+        \\pub fn write(fd: fd_t, count: usize) usize {
+        \\    return arch.syscall3(.write, @as(u32, @bitCast(fd)), 12, count);
+        \\}
+    ;
+    const arch =
+        \\const std = @import("../../std.zig");
+        \\const SYS = std.os.linux.SYS;
+        \\pub const syscall_arg_t = u64;
+        \\pub fn syscall3(number: SYS, a: syscall_arg_t, b: syscall_arg_t, c: syscall_arg_t) u64 {
+        \\    return @backingInt(number) + a + b + c;
+        \\}
+    ;
+    const tags = "pub const X64 = enum(usize){ read=0, write=1 }; pub const Other = enum(usize){write=7};";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const fd_t = u8; export fn start() u8 { return @intCast(@import(\"os/linux.zig\").write(9, 20)); }" },
+        .{ .path = "std.zig", .bytes = "pub const os = @import(\"os.zig\");" },
+        .{ .path = "os.zig", .bytes = "pub const linux = @import(\"os/linux.zig\");" },
+        .{ .path = "os/linux.zig", .bytes = linux ++ "\npub const SYS = syscalls.X64;" },
+        .{ .path = "os/linux/x86.zig", .bytes = arch },
+        .{ .path = "os/linux/syscalls.zig", .bytes = tags },
+    };
+    const image = try s.compileFiles(&files, "start");
+    defer gpa.free(image);
+    try tests.checkImage(&files, "start", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    files[5].bytes = "pub const X64 = enum(usize){ write=4 };";
+    try tests.checkFiles(&s, &files, "start", 45);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[5].bytes = "pub const X64 = enum(usize){ renamed=4 };";
+    try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
+    files[5].bytes = tags;
+    files[3].bytes = linux ++ "\npub const SYS = syscalls.Other;";
+    try tests.checkFiles(&s, &files, "start", 48);
+    files[0].bytes = "const arch = @import(\"os/linux/x86.zig\"); const SYS = @import(\"os/linux/syscalls.zig\").Other; export fn start() u8 { return @intCast(arch.syscall3(SYS.write, 1, 2, 3)); }";
+    try tests.checkFiles(&s, &files, "start", 13);
+    files[3].bytes = linux ++ "\npub const SYS = syscalls.X64;";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "private parameters distinguish enums from peers and their backing integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const A = enum(u8){write=42}; const B = enum(u8){write=42}; fn take(x:A) u8 { return @backingInt(x); } ";
+    const body = "export fn start() u8 { return take(A.write); }";
+    try tests.checkSource(&s, prefix ++ body, "start", 42);
+    inline for (.{ "B.write", "42", "@as(u8, 42)" }) |arg| {
+        try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "export fn start() u8 { return take(" ++ arg ++ "); }", "start"));
+    }
+    const call = "fn take(x:Fd) i32 { return x; } export fn start() u8 { return @intCast(-take(-42)); }";
+    try tests.checkSource(&s, "const Fd = i32; " ++ call, "start", 42);
+    try tests.checkSource(&s, "const Fd = i32; const unused = 0; " ++ call, "start", 42);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try testing.expectError(error.ArgumentOutOfRange, s.compile("const Fd = u32; " ++ call, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile("const Fd = enum(i32){ fd = -42 }; " ++ call, "start"));
+    try tests.checkSource(&s, prefix ++ "inline fn pass(x:A) u8 { return take(x); } export fn start() u8 { return pass(.write); }", "start", 42);
+}
+
 test "local namespace rebinds a captured enum and its inferred type after edits" {
     var s = Session.init(gpa);
     defer s.deinit();
