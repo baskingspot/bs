@@ -108,11 +108,12 @@ fn definedDataTarget(sym: Elf.Sym) bool {
     };
 }
 
-// Debug C stores and comparisons can have an immediate after disp32.
+// Stores, comparisons and PINSRW can have an immediate after disp32.
 // ELF counts from the field; the CPU counts from the end of the immediate.
 fn immediateSize(before: []const u8) u3 {
     const op = before.len - 2;
     return switch (before[op]) {
+        0xc4 => if (op != 0 and before[op - 1] == 0x0f) 1 else 0,
         0xc6, 0x80, 0x83 => 1,
         0xc7, 0x81 => if (op != 0 and before[op - 1] == 0x66) 2 else 4,
         else => 0,

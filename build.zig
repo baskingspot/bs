@@ -8,6 +8,7 @@ const fused = @import("src/bs2/compiler/ir/fused.zig");
 const component_tests = @import("src/bs2/component_tests.zig");
 const host_tests = @import("src/bs2/host_tests.zig");
 const leaf_tests = @import("src/bs2/leaf_tests.zig");
+const math_symbols = @import("src/bs2/math_symbols.zig");
 const syntax_tests = @import("src/bs2/syntax_tests.zig");
 
 pub fn build(b: *std.Build) void {
@@ -2959,7 +2960,6 @@ fn defaultZigLibDir(b: *std.Build) []const u8 {
 /// Use the pinned compiler_rt's range reduction and rounding without a system
 /// libm. Keep the big integer routines out of scalar-only executables.
 fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) void {
-    const ops = .{ "sin", "cos", "tan", "exp", "exp2", "log", "log2", "log10", "fma", "fmod" };
     const rt = b.addObject(.{ .name = "compiler_rt", .use_llvm = true, .root_module = b.createModule(.{
         .root_source_file = b.path("src/bs2/math_runtime.zig"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 } }),
@@ -2986,12 +2986,16 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) v
         .optimize = .debug,
     }) });
     tool.incremental = false;
-    inline for (.{ "math.o", "wide_math.o", "unary_math.o" }, 0..) |name, i| {
+    const runtimes = [_]math_symbols.Runtime{ .scalar, .wide, .unary };
+    inline for (.{ "math.o", "wide_math.o", "unary_math.o" }, runtimes) |name, runtime| {
         const math = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-r", "--gc-sections", "-T" });
         math.addFileArg(script);
-        inline for (ops) |op| math.addArgs(&.{ "-u", op, "-u", op ++ "f" });
+        for (math_symbols.symbols(extended.Unary)) |entry| {
+            const symbol, const required = entry;
+            if (runtime.includes(required)) math.addArgs(&.{ "-u", symbol });
+        }
         math.addArgs(&.{ "-u", "__udivmodti4" });
-        if (i >= 1) {
+        if (runtime.includes(.wide)) {
             math.addArgs(&.{ "-u", "__bs_word_math" });
             math.addArgs(&.{ "-u", "__bs2_fma16" });
             inline for (.{ false, true }) |quad|
@@ -2999,7 +3003,7 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) v
             inline for (std.enums.values(extended.Op)) |op|
                 math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
         }
-        if (i == 2) {
+        if (runtime.includes(.unary)) {
             inline for (std.enums.values(extended.Unary)) |op|
                 math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
         }

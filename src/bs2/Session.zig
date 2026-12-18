@@ -27,6 +27,7 @@ const runner = @import("test_runner");
 const Comptime = @import("Comptime.zig");
 const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
+const math_symbols = @import("math_symbols.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
 const test_start = @import("test_start.zig");
@@ -133,8 +134,14 @@ const Snapshot = struct {
     startup: elf.Startup = .plain,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
-    math: enum { none, scalar, wide, unary } = .none,
+    math: math_symbols.Runtime = .none,
     reused: usize = 0,
+
+    fn demandExtern(s: *Snapshot, name: []const u8) void {
+        const names = std.StaticStringMap(math_symbols.Runtime).initComptime(math_symbols.symbols(ir.FloatUnary));
+        const required = names.get(name) orelse return;
+        if (!s.math.includes(required)) s.math = required;
+    }
 
     fn release(s: *const Snapshot, keep: *const Files) void {
         s.files.releaseExcept(s.arena.child_allocator, keep);
@@ -547,8 +554,14 @@ const Snapshot = struct {
                     .target_offset = 0,
                 };
                 switch (binding.dependency.kind) {
-                    .call => try queue.demand(binding.decl, binding.dependency.instance_quota),
-                    .extern_address => bindings[index].kind.extern_address = symbol,
+                    .call => {
+                        if (binding.decl.decl.linkage == .@"extern") s.demandExtern(symbol);
+                        try queue.demand(binding.decl, binding.dependency.instance_quota);
+                    },
+                    .extern_address => {
+                        bindings[index].kind.extern_address = symbol;
+                        s.demandExtern(symbol);
+                    },
                     .math => |name| {
                         if (std.mem.startsWith(u8, name, ir.FloatUnary.prefix)) {
                             s.math = .unary;

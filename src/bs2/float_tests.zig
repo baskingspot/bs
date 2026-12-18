@@ -1666,6 +1666,40 @@ test "@extern resolves a computed name and calls the exported C signature" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "extern math selects the smallest retained runtime across revisions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const address =
+        \\export fn start() u8 {
+        \\    const f = @extern(*const fn (f80) callconv(.c) f80, .{ .name = "__floorx" });
+        \\    return @intFromBool(@intFromPtr(f) != 0);
+        \\}
+    ;
+    const half =
+        \\export fn start() u8 {
+        \\    const f = @extern(*const fn (f16) callconv(.c) f16, .{ .name = "__floorh" });
+        \\    return @intFromBool(f(-2.25) == -3);
+        \\}
+    ;
+    const scalar =
+        \\extern fn cos(x: f64) f64;
+        \\export fn start() u8 { return @intFromBool(cos(0) == 1); }
+    ;
+    const unrelated =
+        \\export fn __floorxy() u8 { return 1; }
+        \\export fn start() u8 {
+        \\    const f = @extern(*const fn () callconv(.c) u8, .{ .name = "__floorxy" });
+        \\    return f();
+        \\}
+    ;
+    inline for (.{ address, half, scalar, unrelated }, .{ .unary, .unary, .scalar, .none }) |source, expected| {
+        const image = try s.compile(source, "start");
+        defer testing.allocator.free(image);
+        try testing.expectEqual(expected, s.committed.?.math);
+        if (tests.native) try tests.execute(image, .{ .exited = 1 });
+    }
+}
+
 test "@extern passes binary16 in an XMM slot and preserves the returned bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
