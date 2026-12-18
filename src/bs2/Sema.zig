@@ -3148,7 +3148,22 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
     const name = target.start.decl;
     const bound = switch (try s.caller.lookup(name)) {
         .missing => return null,
-        .file => |index| s.file.declaration(index),
+        .file => |index| blk: {
+            // Replay starts at the spelling used by the caller. A pointer
+            // alias borrows the original string's symbol, even after edits.
+            const p = &s.file.program;
+            var current = index;
+            for (0..Program.alias_limit) |_| {
+                const decl = p.decls.values()[current];
+                if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break;
+                const body = decl.value_body orelse break;
+                if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) break;
+                try p.checkDecl(decl);
+                current = p.decls.getIndex(try p.declName(body[0].toRef())) orelse break;
+            }
+            if (current != index and try p.constantString(p.decls.values()[current]) != null) break :blk s.file.declaration(current);
+            break :blk s.file.declaration(index);
+        },
         .sibling => |index| blk: {
             const e = s.caller.enclosing.?;
             const p = &s.file.program;
@@ -3228,7 +3243,7 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
     const name = p.zir.nullTerminatedString(decl.name);
     if (decl.kind != .@"var") {
         if (decl.kind != .@"const") return error.TypeMismatch;
-        if (try p.constantArray(decl) == null) {
+        if (!p.selfInitializer(decl) and try p.constantArray(decl) == null) {
             const ty = decl.type_body orelse return error.TypeMismatch;
             if (ty.len != 1 and !try p.isThisBody(ty)) return error.TypeMismatch;
         }
@@ -3437,7 +3452,8 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         const value = try s.localFunction(ordinal, decl);
         return value;
     }
-    if (decl.kind == .@"const") {
+    const ordinary_const = decl.kind == .@"const" and !p.selfInitializer(decl);
+    if (ordinary_const) {
         if (p.tag(i) == .field_ptr_load) if (try s.selfRecordConstant(owner, decl)) |value| return value;
         if (try p.constantArray(decl)) |array| {
             if (array.pointer) if (try functionPointerArray(p, array.init.ty)) |proto| {
@@ -3462,9 +3478,9 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     }
     // The enclosing source guards the alias definition. Record the backing
     // declaration, so every borrow relocates to the same storage on replay.
-    const scalar_const = decl.kind == .@"const" and decl.type_body.?.len == 1;
+    const scalar_const = ordinary_const and decl.type_body.?.len == 1;
     if (s.evaluation.depth != 0 and !scalar_const) return error.RuntimeArgument;
-    const slice = if (decl.kind == .@"const" and !scalar_const and !try p.isThisBody(decl.type_body orelse return error.UnsupportedDeclaration)) blk: {
+    const slice = if (ordinary_const and !scalar_const and !try p.isThisBody(decl.type_body orelse return error.UnsupportedDeclaration)) blk: {
         const ty = try pointer.decode(&p.zir, try p.result(decl.type_body orelse return error.UnsupportedDeclaration)) orelse return error.TypeMismatch;
         if (ty.passing != .slice and ty.passing != .mutable_slice) return error.TypeMismatch;
         const operand = try p.result(decl.value_body orelse return error.UnsupportedDeclaration);
@@ -15967,7 +15983,7 @@ fn globalBinding(s: *Sema, ref: Inst.Ref) !?Binding {
         if (s.namespaceOwner(field.lhs)) |owner| {
             const ordinal = try s.localOrdinal(owner);
             const decl = try s.localMember(ordinal, p.zir.nullTerminatedString(field.field_name_start));
-            if (decl.kind != .@"var") return null;
+            if (decl.kind != .@"var" and !p.selfInitializer(decl)) return null;
             if (s.evaluation.depth != 0) return error.RuntimeArgument;
             const binding = (try s.bindLocalStorage(ordinal, decl, s.next_order)).binding;
             return if (binding.dependency.kind == .global) binding else null;
@@ -16577,11 +16593,17 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         return null;
     }
     if (value == .record) {
+        if (value.record.borrow != .none) {
+            // Reassigning the pointer changes the slot, never its pointee.
+            const slot = try s.bindRecordPointerSlot(dest, value.record.ty, value.record.borrow == .writable, value.record.field_alignment);
+            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = slot, .offset = 0, .value = value.record.ptr } } });
+            return null;
+        }
         // Calls produce fresh slots. Loads and dereferences already took a snapshot.
         if (s.locals.contains(rhs)) return error.UnsupportedBody;
         const tag = s.file.program.tag(rhs.toIndex() orelse return error.UnsupportedBody);
         // A selected block can yield an existing const binding.
-        if (tag == .block and value.record.borrow == .none) {
+        if (tag == .block) {
             try s.bindMutableAggregate(dest, try s.recordCopy(value.record));
             return null;
         }
@@ -16885,6 +16907,19 @@ fn bindWords(s: *Sema, dest: Inst.Ref, ty: Int, value: Local) !void {
     try s.locals.put(s.arena, dest, .{ .integer_slot = try s.copyWords(.{ .ptr = ptr, .ty = ty }) });
 }
 
+fn bindRecordPointerSlot(s: *Sema, dest: Inst.Ref, record: *const Program.Record, writable: bool, alignment: ?std.mem.Alignment) !ir.Ref {
+    const slot = try s.stackSpace(.{ .size = 8, .alignment = 8 });
+    try s.locals.put(s.arena, dest, .{ .record_pointer_slot = .{
+        .ptr = slot,
+        .ty = record,
+        .borrow = if (writable) .writable else .read_only,
+        .field_alignment = alignment,
+        .local_projection = true,
+        .borrows_local = true,
+    } });
+    return slot;
+}
+
 // Return the resolved type to the scalar path only when no local was bound.
 fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeValue {
     const p = &s.file.program;
@@ -16895,14 +16930,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         if (try namespace.typeMember(&p.zir, operand, s.namespaces.items, s.localOwner())) |member| {
             if (try p.alignedSelfDecl(member.index)) |ty| {
                 const record = try s.bodyRecord(projection.owner) orelse return error.UnsupportedSignature;
-                try s.locals.put(s.arena, store.lhs, .{ .record_pointer_slot = .{
-                    .ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 }),
-                    .ty = record,
-                    .borrow = if (ty.record_pointer.writable) .writable else .read_only,
-                    .field_alignment = ty.record_pointer.alignment,
-                    .local_projection = true,
-                    .borrows_local = true,
-                } });
+                _ = try s.bindRecordPointerSlot(store.lhs, record, ty.record_pointer.writable, ty.record_pointer.alignment);
                 return null;
             }
         }
@@ -21362,7 +21390,7 @@ fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, o
     // The evaluator checks that an escaping pointer names a global at freeze time.
     if (s.evaluation.depth != 0 and p.tag(i) == .param)
         return (try s.recordAddress(operand, .{ .record = child }, writable, false, null, depth)).ptr;
-    if (p.tag(i) == .decl_ref) if (try s.globalBinding(operand)) |binding| {
+    if (p.tag(i) == .decl_ref or p.tag(i) == .field_ptr) if (try s.globalBinding(operand)) |binding| {
         const g = binding.dependency.kind.global;
         if (g.storage != .direct or (writable and g.read_only) or g.ty != .record or !g.ty.record.sameType(child)) return error.TypeMismatch;
         return s.dataAddress(binding);
@@ -35705,7 +35733,7 @@ fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
 
 fn checkFactoryArgs(instance: []const Program.Argument) !void {
     for (instance) |arg| switch (arg) {
-        .record_type, .function, .options, .value_arg, .enum_arg, .null_enum => {},
+        .record_type, .function, .options, .value_arg, .enum_arg, .null_enum, .string => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small => {},

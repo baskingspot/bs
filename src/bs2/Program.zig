@@ -1813,8 +1813,10 @@ pub const Global = struct {
     tags: []const u64,
     // Snapshot-owned when a field was evaluated outside the initializer's ZIR.
     evaluated: ?[]const aggregate.InitField = null,
-    // A copied file literal retains its own call sites and source baseline.
-    initializer: ?usize = null,
+    // A copied literal retains its own call sites and source baseline.
+    initializer: ?Initializer = null,
+
+    const Initializer = union(enum) { file: usize, member: Inst.Index };
 
     pub fn scalar(g: Global) !Scalar {
         return if (g.storage == .direct and g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
@@ -1970,6 +1972,7 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
             if (block == null) return error.UnsupportedExpression;
             _ = try p.globalOperand(i.toRef());
         },
+        .extended => if (!names.isThis(&p.zir, i.toRef())) return error.UnsupportedExpression,
         else => return error.UnsupportedExpression,
     };
     return .{ .operand = value, .evaluated = evaluated };
@@ -2098,6 +2101,23 @@ pub fn globalOperand(p: *const Program, operand: Inst.Ref) !Inst.Ref {
     return error.NameTooDeep;
 }
 
+pub fn selfInitializer(p: *const Program, decl: Decl) bool {
+    if (decl.type_body != null) return false;
+    const body = decl.value_body orelse return false;
+    if (body.len < 3 or !names.isThis(&p.zir, body[0].toRef())) return false;
+    const value = (p.result(body) catch return false).toIndex() orelse return false;
+    const ty = switch (p.tag(value)) {
+        .struct_init => blk: {
+            const header = p.zir.extraData(Inst.StructInit, p.data(value).pl_node.payload_index);
+            const field = p.zir.extraData(Inst.StructInit.Item, header.end).data.field_type;
+            break :blk p.zir.extraData(Inst.FieldType, p.data(field).pl_node.payload_index).data.container_type;
+        },
+        .struct_init_empty => p.data(value).un_node.operand,
+        else => return false,
+    };
+    return ty == body[0].toRef();
+}
+
 pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anytype) !Global {
     try p.checkDecl(decl);
     const exported = owner == null and p.exportedData(decl);
@@ -2148,7 +2168,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         };
         // T{ ... } starts with the type name. recordFields checks the
         // initializer's actual container against this type when encoding.
-        if (p.tag(body[0]) != .decl_val) return error.UnsupportedDeclaration;
+        if (p.tag(body[0]) != .decl_val and !p.selfInitializer(decl)) return error.UnsupportedDeclaration;
         break :blk body[0].toRef();
     };
     const resolved: ?Element = if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and decl.type_body != null)
@@ -2171,22 +2191,33 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         break :blk try resolver.globalRecord(container, name);
     };
     if (record.layout.size == 0) return error.UnsupportedSignature;
-    // A file container can initialize its singleton from a named constant.
+    // A container can initialize its singleton from a named constant.
     // Copy the literal into the instance, never alias the constant's storage.
-    var initializer: ?usize = null;
-    const init = if (owner == null and record.inst == .main_struct_inst and body.len == 2 and operand == body[0].toRef()) blk: {
+    var initializer: ?Global.Initializer = null;
+    const init = if (record.inst == (owner orelse .main_struct_inst) and body.len == 2 and operand == body[0].toRef()) blk: {
         const name = switch (p.tag(body[0])) {
             .decl_literal => p.zir.nullTerminatedString(p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data.field_name_start),
             .decl_val => try p.declName(operand),
             else => break :blk body,
         };
-        initializer = p.decls.getIndex(name) orelse return error.MissingMember;
-        const source = p.decls.values()[initializer.?];
+        const source = if (owner) |container| member: {
+            const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(container), name) orelse return error.MissingMember;
+            initializer = .{ .member = index };
+            break :member p.zir.getDeclaration(index);
+        } else file: {
+            const index = p.decls.getIndex(name) orelse return error.MissingMember;
+            initializer = .{ .file = index };
+            break :file p.decls.values()[index];
+        };
         try p.checkDecl(source);
         if (source.kind != .@"const" or source.linkage != .normal) return error.TypeMismatch;
-        const annotation = source.type_body orelse return error.UnsupportedDeclaration;
-        if (annotation.len != 2 or try p.result(annotation) != annotation[0].toRef()) return error.UnsupportedDeclaration;
-        if (!try p.fileType(annotation[0].toRef())) return error.TypeMismatch;
+        if (owner != null) {
+            if (!p.selfInitializer(source) and !try p.isThisBody(source.type_body orelse return error.TypeMismatch)) return error.TypeMismatch;
+        } else {
+            const annotation = source.type_body orelse return error.UnsupportedDeclaration;
+            if (annotation.len != 2 or try p.result(annotation) != annotation[0].toRef()) return error.UnsupportedDeclaration;
+            if (!try p.fileType(annotation[0].toRef())) return error.TypeMismatch;
+        }
         break :blk source.value_body orelse return error.UnsupportedDeclaration;
     } else body;
     const value = try p.globalInit(init, resolver, record);
@@ -2377,6 +2408,7 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
         else => try aggregate.structInit(&p.zir, value, fields),
     };
     if (record.ty.toIndex()) |ty| {
+        if (elem == .record and default_owner == elem.record.inst and names.isThis(&p.zir, record.ty)) return record.fields;
         // AstGen uses the containing struct as the result location of a field default.
         if (ty == default_owner) return record.fields;
         if (p.tag(ty) == .array_init_elem_type or p.tag(ty) == .struct_init_field_type or p.tag(ty) == .declaration) return record.fields;
@@ -3583,6 +3615,7 @@ pub const Argument = union(enum) {
 
     fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
+            .string => b == .string and std.mem.eql(u8, a.string, b.string),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
             .options => a.sameOptions(b),
             .function => a.sameFunction(b),

@@ -534,8 +534,12 @@ const Graph = struct {
                         break :blk slot.value_ptr.*;
                     },
                     .string => |str| blk: {
+                        const slot = if (binding.dependency.target != null) try g.inputs.getOrPut(a, decl.symbol) else null;
+                        if (slot) |entry| if (entry.found_existing) break :blk entry.value_ptr.*;
                         const terminated = try str.terminated(a);
-                        break :blk try g.mem.input(terminated[0 .. terminated.len + 1], 1);
+                        const ptr = try g.mem.input(terminated[0 .. terminated.len + 1], 1);
+                        if (slot) |entry| entry.value_ptr.* = ptr;
+                        break :blk ptr;
                     },
                 };
             }

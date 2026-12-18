@@ -192,9 +192,13 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
     const bytes = try arena.alloc(u8, layout.size);
     @memset(bytes, 0);
     const record = global.ty.record;
-    const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), null);
+    const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
     const defaults = files.by_path.get(record.file).?;
-    const decl = if (global.initializer) |index| cell.decl.file.declaration(index) else cell.decl;
+    var decl = cell.decl;
+    if (global.initializer) |source| switch (source) {
+        .file => |index| decl = cell.decl.file.declaration(index),
+        .member => |index| decl.decl = p.zir.getDeclaration(index),
+    };
     try writeRecord(scratch, p, &defaults.program, bytes, record, init, .{ .files = files, .decl = decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema });
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }

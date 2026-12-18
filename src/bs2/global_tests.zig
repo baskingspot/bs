@@ -6,6 +6,68 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "declared storage identity keeps a record initializer separate from its mutable copy" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "1", "7" }, .{ 13, 79 }) |x, expected| {
+        const source =
+            \\export fn start() u8 {
+            \\    const S = struct {
+            \\        x: i32, y: i32,
+            \\        const c = @This(){ .x =
+        ++ x ++
+            \\, .y = 2 };
+            \\        var v: @This() = c;
+            \\    };
+            \\    var p = &S.c;
+            \\    if (p != &S.c or p == &S.v) return 0;
+            \\    S.v.x += S.v.y;
+            \\    if (p.x != S.c.x) return 0;
+            \\    const before = p.x;
+            \\    p = &S.v;
+            \\    return @intCast(before * 10 + p.x);
+            \\}
+        ;
+        try tests.checkSource(&s, source, "start", expected);
+    }
+}
+
+test "declared storage identity follows string aliases across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "a", "other", "a" }, .{ 'i', 'k', 'i' }, 0..) |name, expected, revision| {
+        try tests.checkSource(&s, "const b = " ++ name ++ ";" ++
+            \\const a = "hi";
+            \\const other = "ok";
+            \\fn same(x: *const u8, y: *const u8) bool { return x == y; }
+            \\fn read() u8 { return b[1]; }
+            \\export fn start() u8 {
+            \\    const equal = comptime &a[0] == &b[0];
+            \\    if (same(&a[0], &b[0]) != equal) return 0;
+            \\    if (equal != (read() == 'i')) return 0;
+            \\    return read();
+            \\}
+        , "start", expected);
+        if (revision != 0) try testing.expectEqual(2, s.committed.?.reused);
+    }
+}
+
+test "declared storage identity specializes nested types by comptime string contents" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "link", "line" }, .{ 1, 0 }) |name, expected| {
+        try tests.checkSource(&s, "const key = \"" ++ name ++ "\";" ++
+            \\fn F(comptime text: []const u8) type {
+            \\    return struct { pub const Node = struct { pub const name = text; }; };
+            \\}
+            \\export fn start() u8 {
+            \\    if (comptime F(key).Node == F("link").Node) return 1;
+            \\    return 0;
+            \\}
+        , "start", expected);
+    }
+}
+
 test "TLS class changes rebuild addresses, initializer changes only relink" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
