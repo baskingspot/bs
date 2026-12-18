@@ -244,7 +244,7 @@ pub const Decl = struct {
 
     fn writeValue(writer: *Io.Writer, ty: Program.Scalar, bits: ?u64) !void {
         switch (ty) {
-            .optional => return error.UnsupportedSignature,
+            .void_value, .optional => return error.UnsupportedSignature,
             .float => |width| try writer.print("vr{d}:{?d}", .{ @backingInt(width), bits }),
             .boolean => try writer.print("vb{?d}", .{bits}),
             .integer => |int| try writer.print("vi{d}:{?d}", .{ @backingInt(int), bits }),
@@ -283,6 +283,7 @@ pub const Decl = struct {
         if (ty == .optional) try writer.writeByte('O');
         switch (if (ty == .optional) ty.optional.scalar() else ty) {
             .optional => unreachable,
+            .void_value => try writer.writeByte('v'),
             .float => |width| try writer.print("r{d}", .{@backingInt(width)}),
             .boolean => try writer.writeByte('b'),
             .integer => |int| try writer.print("i{d}", .{@backingInt(int)}),

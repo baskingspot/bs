@@ -16,6 +16,55 @@ fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !voi
     if (tests.native) try tests.execute(image, expected);
 }
 
+test "zero stride preserves element count, index and value effects, and pointer identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn index(n: *u8) usize { n.* += 1; return 2; }
+        \\fn zero(n: *u8) u0 { n.* += 10; return 0; }
+        \\export fn main() u8 {
+        \\    var n: u8 = 0;
+        \\    var a: [4]u0 = undefined;
+        \\    a[index(&n)] = zero(&n);
+        \\    const view: []u0 = &a;
+        \\    const many: [*]const u0 = view.ptr;
+        \\    if (&many[index(&n)] != &view[1]) return 1;
+        \\    for (view[1..]) |*p| { p.* = zero(&n); }
+        \\    if (@sizeOf(@TypeOf(a)) != 0 or view.len != 4) return 2;
+        \\    if (view[index(&n)] != 0) return 3;
+        \\    return n;
+        \\}
+    , "main", 43);
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a: [4]void = undefined;
+        \\    a[0] = {};
+        \\    a[1] = a[2];
+        \\    const p = &a[0];
+        \\    p.* = a[1];
+        \\    if (p != &a[3]) return 2;
+        \\    const b = [_]u16{ 12, 34 };
+        \\    if (&b[0] == &b[1]) return 1;
+        \\    return a.len + @sizeOf(@TypeOf(a)) + @sizeOf(@TypeOf(b));
+        \\}
+    , "main", 8);
+}
+
+test "zero stride does not bypass bounds or checked stores" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn f(i: usize, x: u8) u8 { var a: [2]u0 = undefined; a[i] = @intCast(x); return 7; } export fn main() u8 { return f(";
+    try run(&s, prefix ++ "1, 0); }", .{ .exited = 7 });
+    try run(&s, prefix ++ "2, 0); }", .{ .signal = .ILL });
+    try run(&s, prefix ++ "1, 1); }", .{ .signal = .ILL });
+    const read = "fn f(a: []const u0, i: usize) u8 { return a[i]; } export fn main() u8 { return f(&.{0, 0}, ";
+    try run(&s, read ++ "1); }", .{ .exited = 0 });
+    try run(&s, read ++ "2); }", .{ .signal = .ILL });
+    inline for (.{ "u0", "u16" }) |ty| {
+        try testing.expectError(error.IndexOutOfBounds, s.begin("export fn main() u8 { var a: [0]" ++ ty ++ " = undefined; a[0] = 0; return 0; }", "main"));
+    }
+}
+
 test "anonymous array references take the element and sentinel from the result location" {
     var s = Session.init(gpa);
     defer s.deinit();

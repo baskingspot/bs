@@ -615,7 +615,7 @@ const Local = union(enum) {
             .boolean => .{ .bool_lanes = refs },
             .integer => |int| .{ .int_vector = .{ .lane = int, .refs = refs } },
             .float => .{ .float_vector = refs },
-            .optional => unreachable,
+            .void_value, .optional => unreachable,
         };
     }
 
@@ -673,6 +673,7 @@ const Local = union(enum) {
 
     fn typed(ty: Program.Scalar, ref: ir.Ref) Local {
         return switch (ty) {
+            .void_value => .void_value,
             .boolean => .{ .boolean = ref },
             .float => .{ .float = ref },
             .integer => |int| .{ .integer = Operand.typed(int, ref) },
@@ -3102,8 +3103,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (try s.valueBlock(inst, nested, result, depth) == null) return true;
                     continue;
                 }
-                // A void initializer in a declaration or return is checked with its aggregate.
-                if (nested.len == 0 and (count == statements.len or p.tree.nodeTag(statements[count]) == .simple_var_decl)) continue;
+                // The enclosing expression checks a void initializer, including an assignment RHS.
+                if (nested.len == 0 and (count == statements.len or statements[count] != node)) continue;
                 // Evaluate both blocks in ZIR order, before the comparison
                 // chooses which side supplies the optional type.
                 if (count < statements.len) if (discardRhs(p.tree, statements[count])) |rhs| {
@@ -4004,7 +4005,8 @@ const LayoutQuery = struct {
         const ty = try p.arrayType(i.toRef());
         const len = std.math.cast(u32, try q.length(ty.len, depth + 1)) orelse return error.Overflow;
         const child = try q.resolveType(ty.elem_type, depth + 1);
-        return .{ .array = .{ .ty = .{ .len = len, .elem = try child.scalar() }, .sentinel = try q.sentinel(ty, depth + 1) } };
+        const elem: Program.Scalar = if (child.is(.void_type)) .void_value else try child.scalar();
+        return .{ .array = .{ .ty = .{ .len = len, .elem = elem }, .sentinel = try q.sentinel(ty, depth + 1) } };
     }
 
     const ArraySpec = struct { elem: Program.Element, len: u64, sentinel: ?u64 };
@@ -4324,6 +4326,7 @@ const LayoutQuery = struct {
         }
         const t = if (ty == .array) ty.array.ty.elem else try ty.scalar();
         const bits: u64 = switch (t) {
+            .void_value => 0,
             .boolean => 1,
             .integer => |int| int.bits(),
             .float => |width| @backingInt(width),
@@ -4550,7 +4553,7 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
                         .integer => |ty| .{ .integer = .{ .number = decode(ty, evaluated.bits), .ty = ty } },
                         .boolean => .{ .boolean = evaluated.bits != 0 },
                         .float => |width| .{ .float = .{ .width = width, .bits = evaluated.bits } },
-                        .optional => return error.UnsupportedExpression,
+                        .void_value, .optional => return error.UnsupportedExpression,
                     },
                     .type_value => |ty| .{ .type_value = ty },
                     .extended_float, .null_value, .optional_literal, .optional_int, .field_names, .array, .vector, .record, .enumeration => return error.UnsupportedExpression,
@@ -5650,6 +5653,7 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
 
 fn checkUndefinedCast(from: Program.Scalar, to: Program.Scalar) !void {
     switch (from) {
+        .void_value => if (to != .void_value) return error.TypeMismatch,
         .integer => if (to != .integer and to != .float) return error.TypeMismatch,
         .float => if (to != .float) return error.TypeMismatch,
         .boolean => if (to != .boolean) return error.TypeMismatch,
@@ -8361,6 +8365,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .elem_ptr_node => return switch (try s.checkedElement(s.elementTarget(ref).?, depth, .borrow)) {
             .integer => |ptr| .{ .pointer = ptr },
             .slice => |slot| .{ .descriptor = slot },
+            .void_value => |address| .{ .field_address = address },
             .scalar, .record, .tuple_slice => error.TypeMismatch,
         },
         .deref => blk: {
@@ -8371,6 +8376,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
             if (base == .pointer) return s.loadScalar(base.pointer.ptr, .{ .integer = base.pointer.ty });
+            if (base == .field_address and base.field_address.elem.scalar == .void_value) return .void_value;
             if (base == .record and base.record.borrow != .none) return s.recordCopy(base.record);
             if (base == .descriptor) return s.loadDescriptor(base.descriptor, ref);
             if (base != .sequence or !base.sequence.array_ptr or base.sequence.elem != .scalar) return error.TypeMismatch;
@@ -9949,7 +9955,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             break :blk try s.newCursor(try query.element(ptr.elem), ptr.passing, false);
         }
         const child = try s.boundType(ptr.elem);
-        if (child != .ref) return error.UnsupportedSignature;
+        if (child != .ref and !(child == .small and child.small == Program.zero_bit)) return error.UnsupportedSignature;
         break :blk try s.newCursor(.{ .scalar = .{ .integer = try child.integer() } }, ptr.passing, false);
     } else blk: {
         const local = try s.typeBinding(target);
@@ -9979,6 +9985,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
 }
 
 fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref) !void {
+    if (rhs == .undef) return s.poison(cursor.slot, try s.coerce(.{ .literal = if (cursor.passing.isSlice()) 16 else 8 }, usize_type));
     if (cursor.passing.isSlice()) {
         const seq = if (cursor.optional)
             try s.optionalSliceValue(.{ .elem = cursor.elem, .passing = cursor.passing }, rhs, 0)
@@ -9986,7 +9993,6 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref) !void {
             try s.sequenceArgument(rhs, cursor.elem, cursor.passing, 0);
         return s.storeCursor(cursor, seq);
     }
-    if (rhs == .undef) return s.poison(cursor.slot, try s.coerce(.{ .literal = 8 }, usize_type));
     if (cursor.passing.isMany()) {
         const ptr = (try s.manyArgument(rhs, .{ .elem = cursor.elem, .passing = cursor.passing }, 0)).slice_ptr;
         return s.storeCursorAddress(cursor, ptr.ptr, ptr.local_storage);
@@ -10138,6 +10144,7 @@ fn payloadBits(s: *Sema, payload: Program.Payload, value: Local) !ir.Ref {
 }
 
 fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
+    if (ty == .void_value) return s.payloadBits(.void_value, try s.infer(ref, depth, null));
     if (ty == .float) return s.coerceFloat(try s.infer(ref, depth, ty), ty.float);
     if (ty == .optional) {
         const payload = ty.optional;
@@ -10171,7 +10178,7 @@ fn borrowVariable(s: *Sema, ref: Inst.Ref, value: Variable) !void {
 fn stackInteger(s: *Sema, value: Typed, writable: bool) !Pointer {
     const scalar: Program.Scalar = .{ .integer = value.ty };
     const ptr = try s.stackSpace(scalar.layout());
-    _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value.ref } } });
+    if (!scalar.zeroBit()) _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value.ref } } });
     return .{ .ty = value.ty, .ptr = ptr, .writable = writable, .local_storage = true };
 }
 
@@ -10197,6 +10204,7 @@ fn pointerAt(s: *const Sema, ref: Inst.Ref) ?Pointer {
 }
 
 const ElementAddress = union(enum) {
+    void_value: FieldAddress,
     integer: Pointer,
     scalar: struct { ptr: ir.Ref, ty: Program.Scalar, writable: bool },
     slice: Descriptor,
@@ -10264,6 +10272,12 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
     }
     if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float))
         return .{ .scalar = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar, .writable = writableElement(seq, target.lhs) } };
+    if (seq.elem == .scalar and seq.elem.scalar == .void_value) return .{ .void_value = .{
+        .elem = seq.elem,
+        .ptr = seq.ptr,
+        .writable = writableElement(seq, target.lhs),
+        .local = seq.local_storage,
+    } };
     return .{ .integer = try s.integerElement(seq, target.lhs, index, use) };
 }
 
@@ -10480,6 +10494,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, f
     if (view.extent) |n| {
         const old = view.elem.layout().size;
         const new = elem.layout().size;
+        if (old != new and (old == 0 or new == 0)) return error.UnsupportedExpression;
         if (old > new) view.extent = (try s.binary(.mul, usize_type, .typed(usize_type, n), .{ .literal = old / new })).value.ref;
         if (old < new) {
             const op: ir.Op = if (target.size == .slice) .div_exact else .div;
@@ -11812,6 +11827,7 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
 }
 
 fn storeSentinel(s: *Sema, ptr: ir.Ref, elem: Program.Scalar, len: u32, bits: u64) !void {
+    if (elem.zeroBit()) return;
     const width = elem.storage();
     const value = try s.add(.{ .width = width, .kind = .{ .constant = bits } });
     _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = len * elem.layout().size, .value = value } } });
@@ -12400,6 +12416,7 @@ fn aggregateScalar(s: *Sema, ty: Program.Scalar, operand: Inst.Ref, depth: u32) 
 }
 
 fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: Inst.Ref, depth: u32) !void {
+    if (operand == .undef and ty.zeroBit()) return;
     const value = try s.aggregateScalar(ty, operand, depth);
     if (ty.zeroBit()) return;
     _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
@@ -12414,6 +12431,7 @@ fn indexPtr(s: *Sema, ptr: ir.Ref, index: ir.Ref, size: u64) !ir.Ref {
 }
 
 fn offsetPtr(s: *Sema, ptr: ir.Ref, index: ir.Ref, size: u64, op: ir.Op) !ir.Ref {
+    if (size == 0) return ptr;
     const offset = try s.binary(.mul, usize_type, Operand.typed(usize_type, index), .{ .literal = size });
     return (try s.binary(op, usize_type, Operand.typed(usize_type, ptr), offset)).value.ref;
 }
@@ -12431,6 +12449,7 @@ fn integerElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref, use: E
 }
 
 fn loadScalar(s: *Sema, ptr: ir.Ref, scalar: Program.Scalar) !Local {
+    if (scalar.zeroBit()) return Local.typed(scalar, try s.add(try s.constant(0, Program.zero_bit)));
     return Local.typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }));
 }
 
@@ -13076,7 +13095,7 @@ fn checkCopy(s: *Sema, dst: Sequence, src: Sequence, allow_overlap: bool) !void 
             try s.beginElse(mismatch);
         },
     }
-    if (allow_overlap) return;
+    if (allow_overlap or dst.elem.layout().size == 0) return;
     // Pointer differences are in bytes, but slice lengths count elements.
     const bytes = try s.sequenceBytes(dst);
     // Only one saturating difference can be nonzero.
@@ -13182,6 +13201,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     }
     const move = p.tag(inst) == .memmove;
     try s.checkCopy(seq, src, move);
+    if (seq.elem.layout().size == 0) return;
     const input: MemoryInput = .{ .copy = src };
     if (!move) return s.memoryLoop(seq, input, false);
 
@@ -13195,6 +13215,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
 }
 
 fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerror!void {
+    if (seq.elem.layout().size == 0) return;
     const zero = try s.coerce(.{ .literal = 0 }, usize_type);
     const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
     const initial = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
@@ -13346,6 +13367,10 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     const p = &s.file.program;
     const lhs = store.lhs.toIndex() orelse return false;
     if (p.tag(lhs) != .ref_deref and p.tag(lhs) != .field_ptr) return false;
+    if (p.tag(lhs) == .ref_deref) if (s.pointerLocal(store.lhs)) |dest| if (dest == .field_address and dest.field_address.elem.scalar == .void_value) {
+        try dest.field_address.storeVoid(s, store.rhs);
+        return true;
+    };
     if (p.tag(lhs) == .ref_deref) if (s.pointerLocal(store.lhs)) |dest| if (dest == .incomplete_pointer) {
         const ptr = dest.incomplete_pointer;
         if (!ptr.writable or ptr.optional) return error.TypeMismatch;
@@ -13558,6 +13583,7 @@ fn comptimeMove(s: *Sema, dst: ir.Ref, src: ir.Ref, bytes: u32) !void {
 }
 
 fn snapshotArray(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Scalar, len: usize) !void {
+    if (elem.zeroBit()) return;
     if (s.evaluation.depth != 0) return s.comptimeMove(dst, src, (try elem.layout().array(len)).size);
     // Snapshot all loads before emitting stores, since the ranges can overlap.
     if (len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
@@ -14130,6 +14156,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             const index = addr.tuple_slice.index;
             return t.write(s, index, try s.tupleOperand(t.fields[index].ty, store.rhs, 0));
         }
+        if (addr == .void_value) return addr.void_value.storeVoid(s, store.rhs);
         if (addr == .slice) {
             _ = try s.storeDescriptor(addr.slice, 0, store.rhs, 0);
             return;
@@ -17400,6 +17427,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         const b = try s.comptimeInteger(right);
         return .{ .known = a.order(b).compare(op) };
     }
+    if ((op == .eq or op == .neq) and left == .field_address and right == .field_address) {
+        if (!left.field_address.matches(right.field_address.elem)) return error.TypeMismatch;
+        return s.compare(op, left.field_address.ptr, right.field_address.ptr, usize_type);
+    }
     if ((op == .eq or op == .neq) and (left == .optional_single or right == .optional_single or (left == .pointer and right == .pointer))) {
         const a = try OptionalSingle.fromLocal(left);
         const b = try OptionalSingle.fromLocal(right);
@@ -18136,6 +18167,7 @@ fn integerVectorType(len: u32, lane: Int) !Local {
 
 fn scalarTypeValue(ty: Program.Scalar) !Program.TypeValue {
     return switch (ty) {
+        .void_value => .{ .ref = .void_type },
         .integer => |int| (try integerTypeValue(int)).type_value,
         .boolean => .{ .ref = .bool_type },
         .float => |width| .{ .ref = switch (width) {
@@ -19383,6 +19415,11 @@ const FieldAddress = struct {
     fn matches(a: FieldAddress, elem: Program.Element) bool {
         if (a.elem == .record) return elem == .record and a.elem.record.sameType(elem.record);
         return elem == .scalar and std.meta.eql(a.elem.scalar, elem.scalar);
+    }
+
+    fn storeVoid(a: FieldAddress, s: *Sema, rhs: Inst.Ref) !void {
+        if (!a.writable) return error.TypeMismatch;
+        try s.storeScalar(a.ptr, 0, .void_value, rhs, 0);
     }
 
     fn value(a: FieldAddress) Local {
@@ -22383,6 +22420,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 .function_pointer => |fp| fp.ptr,
                 .empty_tuple_ptr => |ptr| ptr,
                 .slice_ptr => |ptr| ptr.ptr,
+                .field_address => |address| address.ptr,
                 .pointer => |ptr| ptr.ptr,
                 .sequence => |seq| if (seq.array_ptr) seq.ptr else return error.TypeMismatch,
                 else => return error.TypeMismatch,
@@ -22422,8 +22460,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 return Operand.typed(field.ty.scalar.integer, load);
             }
             if (s.pointerAt(d.un_node.operand)) |ptr| {
-                const load = try s.add(.{ .width = Program.storageWidth(ptr.ty), .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = 0 } } });
-                return Operand.typed(ptr.ty, load);
+                return (try s.loadScalar(ptr.ptr, .{ .integer = ptr.ty })).integer;
             }
             if (tag == .deref) {
                 if (s.referencedInteger(d.un_node.operand)) |value| return value;

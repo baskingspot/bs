@@ -660,7 +660,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
             .record => |r| r.layout,
             .record_pointer, .context, .optional_context, .callback, .optional_many, .many_z => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
-            .scalar => |scalar| if (scalar.zeroBit()) .{ .size = 0, .alignment = 1 } else scalar.layout(),
+            .scalar => |scalar| scalar.layout(),
             .array => |a| try a.leaf.layout().array(a.rows orelse 1),
             .optional => |int| try (Scalar{ .integer = int }).layout().array(2),
             .optional_error => .{ .size = 2, .alignment = 2 },
@@ -778,6 +778,7 @@ pub const Payload = union(enum) {
 
     pub fn fromScalar(ty: Scalar) !Payload {
         return switch (ty) {
+            .void_value => .void_value,
             .boolean => .boolean,
             .integer => |int| .{ .integer = int },
             .float => |width| if (width == .word) error.UnsupportedSignature else .{ .float = width },
@@ -797,6 +798,7 @@ pub const Payload = union(enum) {
 };
 
 pub const Scalar = union(enum) {
+    void_value,
     boolean,
     integer: Int,
     float: ir.Width,
@@ -807,7 +809,7 @@ pub const Scalar = union(enum) {
     }
 
     pub fn zeroBit(ty: Scalar) bool {
-        return ty == .integer and ty.integer == zero_bit;
+        return ty == .void_value or (ty == .integer and ty.integer == zero_bit);
     }
 
     fn fromElementRef(ref: Inst.Ref) !Scalar {
@@ -820,6 +822,7 @@ pub const Scalar = union(enum) {
 
     pub fn storage(ty: Scalar) ir.Width {
         return switch (ty) {
+            .void_value => .byte,
             .boolean => .byte,
             .integer => |int| storageWidth(int),
             .float => |width| width,
@@ -828,6 +831,7 @@ pub const Scalar = union(enum) {
     }
 
     pub fn layout(ty: Scalar) Layout {
+        if (ty.zeroBit()) return .{ .size = 0, .alignment = 1 };
         const bytes = @divExact(@backingInt(ty.storage()), 8);
         return .{ .size = bytes, .alignment = bytes };
     }
@@ -1185,6 +1189,8 @@ pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {
 
 pub fn element(p: *const Program, ref: Inst.Ref) !Element {
     const ty = try p.typeOperand(ref);
+    if (ty == .u0_type) return .{ .scalar = .{ .integer = zero_bit } };
+    if (ty == .void_type) return .{ .scalar = .void_value };
     const i = ty.toIndex() orelse return .{ .scalar = try Scalar.fromElementRef(ty) };
     if (p.tag(i) == .int_type) return error.UnsupportedSignature;
     return .{ .record = try p.recordType(i) orelse return error.UnsupportedSignature };
@@ -4389,7 +4395,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             const i = ref.toIndex().?;
             if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
             break :blk try resolver.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature;
-        } else if (passing.isSlice() and ref.toIndex() == null)
+        } else if ((passing.isSlice() and ref.toIndex() == null) or
+            (decl.linkage == .normal and passing.isMany() and (ref == .u0_type or ref == .void_type)))
             try p.element(ref)
         else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
