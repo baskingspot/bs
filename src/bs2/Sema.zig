@@ -665,6 +665,7 @@ const Local = union(enum) {
     comptime_element: struct { lane: Int, value: *?Literal },
     selected_lanes: struct { lane: Int, mask: ir.Ref, selection: vector_scan.Selection },
     reflected_pointer: pointer.Reflection,
+    optional_pointer_type: pointer.Reflection,
     pointer_info: pointer.Reflection,
     array_info: Program.ArrayType,
     optional_info: Program.TypeValue,
@@ -1045,11 +1046,12 @@ const ErrorUnionType = struct {
 // A source prototype retains comptime and unknown slots that a specialized
 // call signature would erase. All type values belong to this analysis.
 const FunctionType = struct {
+    const Convention = enum { auto, c, @"inline" };
     const Param = struct { ty: ?*const Local, is_comptime: bool, is_noalias: bool };
     params: []const Param,
     result: ?*const Local,
     generic_error: ?Inst.Index = null,
-    convention: enum { auto, c, @"inline" } = .auto,
+    convention: Convention = .auto,
     varargs: bool = false,
 
     fn genericSlot(slot: ?*const Local) bool {
@@ -9274,20 +9276,26 @@ fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
         if (body.len < 2) return null;
         const i = body[body.len - 2];
         if ((p.result(body) catch return null) != i.toRef()) return null;
-        if (body.len != 2 and (!isTupleDecl(p, i) or !aggregate.Tuple.validPrefix(&p.zir, body[0 .. body.len - 2], .file))) return null;
+        if (body.len != 2) {
+            const prefix = body[0 .. body.len - 2];
+            if (p.tag(i) == .extended and p.data(i).extended.opcode == .reify_fn) {
+                if (!validFnPrefix(p, prefix, .file)) return null;
+            } else if (!isTupleDecl(p, i) or !aggregate.Tuple.validPrefix(&p.zir, prefix, .file)) return null;
+        }
         if (body.ptr != init_body.ptr) {
             if (p.tag(i) != .extended or p.data(i).extended.opcode != .enum_decl) return null;
             // The declaration source alone cannot replay the selector's aliases.
             try s.visit(reached.items);
         }
         if (try s.findLocal(i.toRef())) |local| {
-            if (local != .enum_type and local != .union_type and local != .struct_type) return null;
+            if (local != .enum_type and local != .union_type and local != .struct_type and local != .function_type) return null;
             break local;
         }
         switch (p.tag(i)) {
             .extended => {
                 const ty: Local = switch (p.data(i).extended.opcode) {
                     .enum_decl => .{ .enum_type = try s.fileEnum(s.file, i, current) },
+                    .reify_fn => .{ .function_type = try s.reifyFn(i) },
                     .tuple_decl, .reify_tuple => try s.tupleDecl(i, 0),
                     .union_decl => if (isPacked(p, i.toRef())) return null else .{ .union_type = try s.namedUnion(s.file, i) },
                     else => return null,
@@ -11362,6 +11370,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const sentinel = try s.pointerSentinel(args.sentinel, child, depth + 1);
                 return pointerTypeValue(try pointer.Reflection.init(child, size.pointer_size, attrs.pointer_attrs, sentinel));
             }
+            if (opcode == .reify_fn) return .{ .function_type = try s.reifyFn(i) };
             if (opcode == .reify_enum) return .{ .enum_type = try s.reifyEnum(i) };
             if (opcode == .enum_decl) return .{ .enum_type = try s.fileEnum(s.file, i, null) };
             if (s.opaqueType(i)) |ty| return ty;
@@ -24362,7 +24371,12 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = a.file == b.file and try a.factory.sameType(b.factory, &a.file.program);
             return .{ .known = equal == (op == .eq) };
         };
+        if (left == .optional_pointer_type or right == .optional_pointer_type) {
+            const equal = left == .optional_pointer_type and right == .optional_pointer_type and std.meta.eql(left.optional_pointer_type, right.optional_pointer_type);
+            return .{ .known = equal == (op == .eq) };
+        }
         if (left == .nominal_type or right == .nominal_type) {
+            if (left == .reflected_pointer or right == .reflected_pointer) return .{ .known = op == .neq };
             if (left == .type_value or right == .type_value) return .{ .known = op == .neq };
             const a = s.nominalIdentity(left) orelse return error.TypeMismatch;
             const b = s.nominalIdentity(right) orelse return error.TypeMismatch;
@@ -25658,12 +25672,15 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
             } else |_| {}
         }
         if (p.tag(i) == .extended) if (s.opaqueType(i)) |ty| return ty;
-        const inline_union = p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl;
+        const inline_type = p.tag(i) == .extended and switch (p.data(i).extended.opcode) {
+            .union_decl, .reify_pointer, .reify_fn => true,
+            else => false,
+        };
         switch (p.tag(i)) {
             .block_inline, .error_union_type, .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .field_type_ref, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block => try s.bindLocal(ref),
             // A bare call can be the result location of its own argument.
             .call, .field_call => if (ref != target) try s.bindLocal(ref),
-            else => if (inline_union or isTypeQuery(p, i) or isTupleDecl(p, i) or (p.tag(i) == .extended and p.data(i).extended.opcode == .reify_pointer)) try s.bindLocal(ref),
+            else => if (inline_type or isTypeQuery(p, i) or isTupleDecl(p, i)) try s.bindLocal(ref),
         }
         if (try s.findLocal(ref)) |local| return local;
         if (p.tag(i) == .load or p.tag(i) == .deref) {
@@ -29460,8 +29477,25 @@ fn scalarMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Reas
 fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
     const slot = try s.arena.create(Local);
     const p = &s.file.program;
-    const tag = if (ref.toIndex()) |i| p.tag(i) else null;
-    slot.* = if (tag == .ptr_type or tag == .call or tag == .field_call) try s.infer(ref, 0, null) else try s.reflectionBinding(ref);
+    slot.* = blk: {
+        if (ref.toIndex()) |i| switch (p.tag(i)) {
+            .call, .field_call => break :blk try s.infer(ref, 0, null),
+            .ptr_type => {
+                const ptr = p.data(i).ptr_type;
+                if (try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type) == .anyopaque_type)
+                    break :blk pointerTypeValue(try s.pointerReflection(ptr));
+                break :blk try s.infer(ref, 0, null);
+            },
+            .optional_type => {
+                const child = try p.typeOperand(p.data(i).un_node.operand);
+                if (child.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size != .one)
+                    break :blk .{ .optional_pointer_type = try s.pointerReflection(p.data(idx).ptr_type) };
+                break :blk try s.infer(ref, 0, null);
+            },
+            else => {},
+        };
+        break :blk try s.reflectionBinding(ref);
+    };
     _ = try typeId(slot.*);
     return slot;
 }
@@ -29476,6 +29510,105 @@ fn functionType(s: *Sema, value: Callback) anyerror!*const FunctionType {
     }
     const func = (try p.result(decl.decl.value_body orelse return error.ExpectedFunction)).toIndex() orelse return error.ExpectedFunction;
     return s.prototype(func);
+}
+
+fn convention(p: *const Program, ref: Inst.Ref) !FunctionType.Convention {
+    const cc = ref.toIndex() orelse return error.UnsupportedCallConv;
+    if (p.tag(cc) == .extended and p.data(cc).extended.opcode == .std_lang_value and p.data(cc).extended.small == @backingInt(Inst.StdLangValue.calling_convention_c)) return .c;
+    const name = literalName(p, ref) catch return error.UnsupportedCallConv;
+    return std.meta.stringToEnum(FunctionType.Convention, name) orelse error.UnsupportedCallConv;
+}
+
+fn attributeFields(p: *const Program, ref: Inst.Ref, buf: []aggregate.InitField) ![]const aggregate.InitField {
+    const i = ref.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) == .struct_init_empty_result) return &.{};
+    if (p.tag(i) != .struct_init) return error.TypeMismatch;
+    return (aggregate.structInit(&p.zir, i, buf) catch return error.TypeMismatch).fields;
+}
+
+fn attributeBool(ref: Inst.Ref) !bool {
+    return switch (ref) {
+        .bool_true => true,
+        .bool_false => false,
+        else => error.TypeMismatch,
+    };
+}
+
+// Only look through literal construction. In particular, a file constant
+// must not resolve names in the namespace of the function that uses it.
+fn validFnPrefix(p: *const Program, prefix: []const Inst.Index, scope: enum { file, local }) bool {
+    for (prefix) |step| switch (p.tag(step)) {
+        .extended => switch (p.data(step).extended.opcode) {
+            .std_lang_value, .reify_slice_arg_ty => {},
+            else => return false,
+        },
+        .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result => {},
+        .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result => {},
+        .elem_type, .splat_op_result_ty, .splat, .coerce_ptr_elem_ty, .ref => {},
+        .int_type, .ptr_type, .optional_type, .decl_literal, .enum_literal => {},
+        .decl_val => if (scope == .file) return false,
+        else => return false,
+    };
+    return true;
+}
+
+fn fnOperand(p: *const Program, ref: Inst.Ref) !Inst.Ref {
+    const i = ref.toIndex() orelse return ref;
+    if (p.tag(i) != .block_comptime) return ref;
+    const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
+    const body = p.zir.bodySlice(block.end, block.data.body_len);
+    if (!validFnPrefix(p, body[0 .. body.len - 1], .local)) return error.UnsupportedSignature;
+    return p.result(body);
+}
+
+fn reifyFn(s: *Sema, i: Inst.Index) !*const FunctionType {
+    const p = &s.file.program;
+    const args = p.zir.extraData(Inst.ReifyFn, p.data(i).extended.operand).data;
+    const types_inst = (try fnOperand(p, args.param_types)).toIndex() orelse return error.TypeMismatch;
+    const types = try aggregate.referenceOperands(&p.zir, types_inst) orelse return error.UnsupportedSignature;
+    if (types.len > Program.max_parameters) return error.UnsupportedSignature;
+    const attrs_inst = (try fnOperand(p, args.param_attrs)).toIndex() orelse return error.TypeMismatch;
+    var repeated: [Program.max_parameters]Inst.Ref = undefined;
+    const attrs = try aggregate.referenceOperands(&p.zir, attrs_inst) orelse blk: {
+        // &@splat(...) takes its element type from the parameter count.
+        if (p.tag(attrs_inst) != .ref) return error.UnsupportedSignature;
+        const cast = p.data(attrs_inst).un_tok.operand.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(cast) != .coerce_ptr_elem_ty) return error.TypeMismatch;
+        const splat = p.storeOperands(cast).rhs.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(splat) != .splat) return error.TypeMismatch;
+        @memset(repeated[0..types.len], s.splatOperand(p.storeOperands(splat).rhs));
+        break :blk repeated[0..types.len];
+    };
+    if (attrs.len != types.len) return error.TypeMismatch;
+    const params = try s.arena.alloc(FunctionType.Param, types.len);
+    for (params, types, attrs) |*param, ty, attr| {
+        const slot = try s.prototypeSlot(ty);
+        const kind = try typeId(slot.*);
+        if (kind == .@"opaque" or kind == .noreturn) return error.TypeMismatch;
+        var buf: [1]aggregate.InitField = undefined;
+        const fields = try attributeFields(p, attr, &buf);
+        if (fields.len != 0 and !std.mem.eql(u8, fields[0].name, "noalias")) return error.TypeMismatch;
+        const is_noalias = fields.len != 0 and try attributeBool(fields[0].operand);
+        if (is_noalias and kind != .pointer) switch (slot.*) {
+            .optional_pointer_type => |ptr| if (ptr.attrs.allow_zero) return error.TypeMismatch,
+            .type_value => |v| if (v != .single_pointer or v.single_pointer.allow_zero) return error.TypeMismatch,
+            else => return error.TypeMismatch,
+        };
+        param.* = .{ .ty = slot, .is_comptime = false, .is_noalias = is_noalias };
+    }
+    const f = try s.arena.create(FunctionType);
+    f.* = .{ .params = params, .result = try s.prototypeSlot(try fnOperand(p, args.ret_ty)) };
+    if (try typeId(f.result.?.*) == .@"opaque") return error.TypeMismatch;
+    var buf: [2]aggregate.InitField = undefined;
+    for (try attributeFields(p, try fnOperand(p, args.fn_attrs), &buf)) |field| {
+        if (std.mem.eql(u8, field.name, "callconv")) {
+            f.convention = try convention(p, field.operand);
+        } else if (std.mem.eql(u8, field.name, "varargs")) {
+            f.varargs = try attributeBool(field.operand);
+        } else return error.TypeMismatch;
+    }
+    if (f.varargs and f.convention != .c) return error.UnsupportedCallConv;
+    return f;
 }
 
 fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
@@ -29497,14 +29630,7 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
             f.convention = .@"inline";
         } else if (bits.has_cc_body or bits.has_cc_ref) {
             const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
-            const cc = ref.toIndex() orelse return error.UnsupportedCallConv;
-            const name = switch (p.tag(cc)) {
-                .decl_literal => p.zir.nullTerminatedString(p.zir.extraData(Inst.Field, p.data(cc).pl_node.payload_index).data.field_name_start),
-                .enum_literal => p.data(cc).str_tok.get(p.zir),
-                .extended => if (p.data(cc).extended.opcode == .std_lang_value and p.data(cc).extended.small == @backingInt(Inst.StdLangValue.calling_convention_c)) "c" else return error.UnsupportedCallConv,
-                else => return error.UnsupportedCallConv,
-            };
-            f.convention = std.meta.stringToEnum(@TypeOf(f.convention), name) orelse return error.UnsupportedCallConv;
+            f.convention = try convention(p, ref);
         }
     }
     var noalias_bits = Program.generic.noaliasBits(p.zir, func, info);
@@ -31462,7 +31588,8 @@ fn typeId(local: Local) !std.lang.TypeId {
         .error_union_type => return .error_union,
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",
-        .nominal_type => |t| return if (t.isOpaque()) .@"opaque" else error.TypeMismatch,
+        .optional_pointer_type => return .optional,
+        .nominal_type => |t| return if (t.pointer_mutable != null) .pointer else if (t.isOpaque()) .@"opaque" else error.TypeMismatch,
         .union_type, .reflected_union => return .@"union",
         .type_value => |value| value,
         else => return error.TypeMismatch,

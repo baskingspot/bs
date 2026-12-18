@@ -110,6 +110,40 @@ test "global block records with equal layouts have distinct identities" {
     try tests.checkSource(&s, "const A" ++ block ++ "const B = A;" ++ probe, "probe", 1);
 }
 
+test "reified functions compare by prototype including nominal pointees and attributes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @Fn(&.{?[*]u8}, &@splat(.{}), *const anyopaque, .{ .varargs = true, .@"callconv" = .c });
+        \\export fn start() u8 {
+        \\    const A = opaque {};
+        \\    const B = opaque {};
+        \\    const F = @Fn(&.{ *A, *A }, &.{ .{}, .{ .@"noalias" = true } }, u8, .{});
+        \\    if (F != fn (*A, noalias *A) u8) return 1;
+        \\    if (F == fn (noalias *A, *A) u8) return 2;
+        \\    if (F == fn (*A, noalias *B) u8) return 3;
+        \\    if (F == fn (*const A, noalias *A) u8) return 4;
+        \\    if (F == fn (*A, noalias *A) u16) return 5;
+        \\    if (F == fn (*A, noalias *A) callconv(.c) u8) return 6;
+        \\    if (V != fn (?[*]u8, ...) callconv(.c) *const anyopaque) return 7;
+        \\    if (V == fn (?[*]u8) callconv(.c) *const anyopaque) return 8;
+        \\    if (V == fn (?[*]const u8, ...) callconv(.c) *const anyopaque) return 9;
+        \\    if (@Fn(&.{}, &.{}, void, .{}) != fn () void) return 10;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "reified functions reject mismatched or invalid attributes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const F = @Fn(&.{u32}, ";
+    const suffix = "); return @intFromBool(F == fn (u32) u8); }";
+    try testing.expectError(error.UnsupportedCallConv, s.begin(prefix ++ "&.{.{}}, u8, .{ .varargs = true }" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "&.{}, u8, .{}" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "&.{.{ .@\"noalias\" = true }}, u8, .{}" ++ suffix, "start"));
+}
+
 test "function reflection reads prototypes without analyzing bodies" {
     var s = Session.init(gpa);
     defer s.deinit();
