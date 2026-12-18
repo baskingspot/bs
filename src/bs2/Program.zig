@@ -1117,6 +1117,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .vector => |v| try v.layout(),
             .array => |a| try a.elem.layout().array(try Array.storageCount(a.len, a.sentinel)),
             .optional => |payload| try payload.optionalLayout(),
+            .optional_tag => |backing| try (Payload{ .integer = backing.ty }).optionalLayout(),
             .optional_record => |r| .{ .size = try std.math.add(u32, r.layout.size, r.layout.alignment), .alignment = r.layout.alignment },
             .optional_storage => |storage| storage.layout,
             .optional_error => ErrorSet.layout,
@@ -1451,13 +1452,33 @@ pub const Record = struct {
         many: Element.Address,
         optional_error: *error_flow.Capture,
         error_union: struct { codes: *error_flow.Capture, layout: Layout, error_offset: u32 },
-        tag: struct { file: []const u8, name: []const u8, ty: Int, inst: Inst.Index },
+        tag: EnumTag,
+        optional_tag: EnumTag,
         slice: struct { elem: Element, writable: bool, optional: bool = false },
         slice_string,
         sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer } },
         record_slice: struct { name: []const u8, writable: bool },
         void_value,
         layout_only,
+
+        const EnumTag = struct {
+            file: []const u8,
+            name: []const u8,
+            ty: Int,
+            inst: Inst.Index,
+
+            fn eql(a: EnumTag, b: EnumTag) bool {
+                return a.ty == b.ty and std.mem.eql(u8, a.file, b.file) and std.mem.eql(u8, a.name, b.name);
+            }
+        };
+
+        pub fn scalarOptional(ty: FieldType) ?Payload {
+            return switch (ty) {
+                .optional => |payload| payload,
+                .optional_tag => |backing| .{ .integer = backing.ty },
+                else => null,
+            };
+        }
 
         pub fn globalVariant(ty: FieldType) bool {
             return ty == .tagged or ty == .void_value or ty == .error_union or ty == .optional_error;
@@ -1516,7 +1537,8 @@ pub const Record = struct {
                     .deferred => |body| b.callback == .deferred and body.ptr == b.callback.deferred.ptr,
                 };
             }
-            if (a == .tag) return b == .tag and a.tag.ty == b.tag.ty and std.mem.eql(u8, a.tag.file, b.tag.file) and std.mem.eql(u8, a.tag.name, b.tag.name);
+            if (a == .optional_tag) return b == .optional_tag and a.optional_tag.eql(b.optional_tag);
+            if (a == .tag) return b == .tag and a.tag.eql(b.tag);
             return std.meta.eql(a, b);
         }
 
@@ -1536,7 +1558,7 @@ pub const Record = struct {
                 .record_pointer, .context, .optional_context, .optional_single, .optional_many, .many => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
-                .optional_storage => error.UnsupportedBody,
+                .optional_storage, .optional_tag => error.UnsupportedBody,
                 .wide, .optional, .optional_record, .tagged, .record, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }

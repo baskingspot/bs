@@ -139,6 +139,45 @@ test "by-value callback records follow selected enum layout and scalar defaults 
     try tests.checkFiles(&s, &files, "start", 1);
 }
 
+test "nested options preserve qualified modes and optional protocols across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const net = @import("net.zig");
+        \\fn open(o: net.Address.Bind) u8 {
+        \\    if (o.only != null or o.broadcast) return 1;
+        \\    const mode = @backingInt(o.mode);
+        \\    if (o.protocol) |p| return mode + @as(u8, @intCast(@backingInt(p)));
+        \\    return mode;
+        \\}
+        \\fn forward(o: net.Address.Connect) u8 {
+        \\    return open(.{ .mode = o.mode, .protocol = o.protocol });
+        \\}
+        \\export fn start() u8 {
+        \\    return open(.{ .mode = .stream }) + forward(.{ .protocol = .tcp });
+        \\}
+    ;
+    const options =
+        \\pub const Protocol = enum(u32) { tcp = 30, _ };
+        \\pub const Other = enum(u32) { tcp = 30, _ };
+        \\pub const Address = struct {
+        \\    pub const Bind = struct { only: ?bool = null, broadcast: bool = false, mode: Socket.Mode, protocol: ?Protocol = null };
+        \\    pub const Connect = struct { mode: Socket.Mode = .dgram, protocol: ?Selected = null };
+        \\};
+    ;
+    const socket = "pub const Socket = struct { pub const Mode = enum(u8) { stream = 5, dgram = ";
+    const selected = " }; }; const Selected = Protocol;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "net.zig", .bytes = options ++ socket ++ "7" ++ selected },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = options ++ socket ++ "9" ++ selected;
+    try tests.checkFiles(&s, &files, "start", 44);
+    files[1].bytes = options ++ socket ++ "9 }; }; const Selected = Other;";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "anonymous enum parameters keep their declaration identity across calls" {
     var s = Session.init(gpa);
     defer s.deinit();

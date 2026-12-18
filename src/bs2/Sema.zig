@@ -7661,7 +7661,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
         }
     };
     const default = field.default_body.?;
-    const initializer = try p.scalarBody(if (field.ty == .tag or field.ty == .tagged) try p.invariantBody(default) else default);
+    const initializer = try p.scalarBody(if (field.ty == .tag or field.ty == .optional_tag or field.ty == .tagged) try p.invariantBody(default) else default);
     var walk: ScalarWalk = .{ .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file }, .default_record = record };
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
@@ -7685,7 +7685,8 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             if (payload != .integer) return error.UnsupportedExpression;
             break :blk try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), payload.scalar());
         },
-        .tag => |tag| blk: {
+        .tag, .optional_tag => |tag| blk: {
+            if (field.ty == .optional_tag and initializer == .null_value) break :blk .null_value;
             // Replay already rebound the layout. Resolve the tag again without
             // appending another declaration read on every successful replay.
             const owner_file = s.files.by_path.get(tag.file).?;
@@ -21804,6 +21805,15 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });
         },
         .optional => |payload| try s.storeOptional(ptr, offset, try s.optionalValue(payload, operand, depth + 1)),
+        .optional_tag => |tag| {
+            const e = try s.fieldEnum(record.?, .{ .tag = tag });
+            const value: ?Local = if (operand == .null_value) null else if (literalName(&s.file.program, operand)) |name|
+                .{ .enum_literal = name }
+            else |_|
+                try s.infer(operand, depth + 1, null);
+            const opt = try s.optionalEnum(s.baseline, e, value);
+            try s.storeOptional(ptr, offset, .{ .ty = .{ .integer = tag.ty }, .ref = opt.optional_enum.ref });
+        },
         .tag => try s.storeTag(ptr, offset, try s.fieldEnum(record.?, ty), operand, depth),
         else => return error.UnsupportedBody,
     }
@@ -22217,7 +22227,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value);
             },
             .optional_record => |child| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset + field.offset), child, init_field.operand, stores),
-            .scalar, .wide, .optional, .optional_many, .many, .optional_error, .optional_storage, .tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .scalar, .wide, .optional, .optional_many, .many, .optional_error, .optional_storage, .optional_tag, .tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .vector => |v| {
                 const p = &s.file.program;
                 if (init_field.operand.toIndex()) |rhs| if (p.tag(rhs) == .validate_ptr_array_init) {
@@ -22518,8 +22528,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (overridden) continue;
         initialized += 1;
         if (field.fixed) continue;
-        if (field.ty == .optional) {
-            const payload = field.ty.optional;
+        if (field.ty.scalarOptional()) |payload| {
             const bits = if (default == .null_value) null else (try s.constant(default.integer.number, payload.integer)).kind.constant;
             const opt = try s.optionalScalarConstant(payload, bits);
             try s.storeOptional(ptr, offset + field.offset, opt.optional);
@@ -24642,9 +24651,9 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             try s.snapshotElements(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), array.elem, try Program.Array.storageCount(array.len, array.sentinel));
             continue;
         }
-        if (field.ty == .optional) {
-            if (field.ty.optional == .never) continue;
-            const value = try s.loadOptional(src, field.offset, field.ty.optional);
+        if (field.ty.scalarOptional()) |payload| {
+            if (payload == .never) continue;
+            const value = try s.loadOptional(src, field.offset, payload);
             try s.storeOptional(dest, field.offset, value.optional);
             continue;
         }
@@ -24811,6 +24820,8 @@ const PointerLayout = struct {
         const fields = try arena.alloc(Program.Record.Field, layout.fields.len);
         for (layout.fields, fields, 0..) |f, *field, i| {
             var ty = f.value;
+            // typeDefinition builds qualified names in scratch, unlike file-level names.
+            if (ty == .tag and std.mem.findScalar(u8, ty.tag.name, ':') != null) ty.tag.name = try arena.dupe(u8, ty.tag.name);
             if (mode == .global) {
                 if (f.raw.align_body != null) return error.UnsupportedSignature;
                 if (ty == .optional_error or ty == .optional_storage) if (f.raw.default_body) |body| {
@@ -24829,7 +24840,7 @@ const PointerLayout = struct {
                 // Binding a signature does not construct the record. Keep
                 // unsupported defaults opaque until an initializer needs them.
                 switch (ty) {
-                    .tag, .tagged, .scalar => {},
+                    .tag, .optional_tag, .tagged, .scalar, .optional => {},
                     .optional_error, .optional_storage => if (body.len != 1 or try p.result(body) != .null_value) {
                         ty = .layout_only;
                     },
@@ -25017,7 +25028,10 @@ const PointerLayout = struct {
             return .{ .size = 0, .alignment = 1 };
         }
         if (child.toIndex() == null or ty == .small) {
-            if (child != ref) if (try p.optionalPayload(ref)) |payload| return payload.optionalLayout();
+            if (child != ref) if (try p.optionalPayload(ref)) |payload| {
+                if (field) |f| f.value = .{ .optional = payload };
+                return payload.optionalLayout();
+            };
             const scalar = if (ty == .small) try ty.scalar() else try Program.Scalar.fromRef(child);
             if (field != null and child == ref) field.?.value = .{ .scalar = scalar };
             return payloadLayout(scalar.layout(), child != ref);
@@ -25025,7 +25039,8 @@ const PointerLayout = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, child, null, &fields);
         var origin: Files.Origin = .empty;
-        const ns: ?Files.Namespace = if (try siblingDecl(p, scope, path)) |idx| blk: {
+        const sibling = try siblingDecl(p, scope, path);
+        const ns: ?Files.Namespace = if (sibling) |idx| blk: {
             if (child != ref) break :blk null;
             const alias = p.zir.getDeclaration(idx);
             if (path.fields.len == 0 and try conditionalAlias(p, alias)) {
@@ -25062,7 +25077,7 @@ const PointerLayout = struct {
             return if (child == ref) payload else optionalStorage(payload, field);
         }
         if (child != ref) {
-            if (path.fields.len != 0 and try siblingDecl(p, scope, path) == null) {
+            if (path.fields.len != 0 and sibling == null) {
                 const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
                 if (try reflectedTag(s, bound)) |tag| return optionalStorage(tag, field);
             }
@@ -25073,6 +25088,14 @@ const PointerLayout = struct {
                 if (namespace.containerIndex(&member.file.program.zir, member.ref)) |index| {
                     if (member.file.program.data(index).extended.opcode != .enum_decl) return err;
                     const e = try s.fileEnum(member.file, index, null);
+                    // Only file-level names can replay directly. Wider tags lack
+                    // room for optionalEnum's presence byte in the register.
+                    if (field) |f| if (member.prefix) |name| {
+                        if (sibling == null and e.tag.bits() > 0 and e.tag.bits() <= 32 and member.file.program.decls.contains(name)) {
+                            f.value = .{ .optional_tag = .{ .file = member.file.path, .name = name, .ty = e.tag, .inst = index } };
+                            return payloadLayout(integerLayout(s, e.tag), true);
+                        }
+                    };
                     return optionalStorage(integerLayout(s, e.tag), field);
                 }
                 const payload: Program.Payload = switch (member.ref) {
@@ -25118,7 +25141,7 @@ const PointerLayout = struct {
             const e = try s.fileEnum(def.file, i, def.enum_name);
             if (field) |f| {
                 f.enumeration = e;
-                if (e.tag.bits() <= 64 and std.mem.findScalar(u8, def.enum_name.?, ':') == null) {
+                if (e.tag.bits() <= 64) {
                     f.value = .{ .tag = .{ .file = def.file.path, .name = def.enum_name.?, .ty = e.tag, .inst = i } };
                 }
             }
@@ -39580,6 +39603,11 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .local_storage = record.borrow == .none or record.local_projection,
         } },
         .tag => try s.loadTag(record.ptr, f.offset, try s.fieldEnum(record.ty, f.ty)),
+        .optional_tag => |tag| blk: {
+            const e = try s.fieldEnum(record.ty, .{ .tag = tag });
+            const opt = try s.loadOptional(record.ptr, f.offset, .{ .integer = tag.ty });
+            break :blk .{ .optional_enum = .{ .ty = e, .ref = opt.optional.ref } };
+        },
         .wide => |int| s.loadWide(try s.fieldPtr(record.ptr, f.offset), int),
         .optional => |payload| try s.loadOptional(record.ptr, f.offset, payload),
         .optional_record => |child| s.loadOptionalRecord(try s.fieldPtr(record.ptr, f.offset), child),
