@@ -39801,23 +39801,7 @@ fn extrema(s: *const Sema, operand: Operand) IntegerExtrema {
     return .runtime(operand.value.ty);
 }
 
-const Extrema = struct {
-    refs: []const Inst.Ref,
-    minimum: bool,
-
-    fn read(p: *const Program, i: Inst.Index) ?Extrema {
-        switch (p.tag(i)) {
-            .min, .max => |tag| return .{ .refs = p.zir.refSlice(p.data(i).pl_node.payload_index, 2), .minimum = tag == .min },
-            .extended => {
-                const ext = p.data(i).extended;
-                if (ext.opcode != .min_multi and ext.opcode != .max_multi) return null;
-                const extra = p.zir.extraData(Inst.NodeMultiOp, ext.operand);
-                return .{ .refs = p.zir.refSlice(extra.end, ext.small), .minimum = ext.opcode == .min_multi };
-            },
-            else => return null,
-        }
-    }
-};
+const Extrema = Program.Extrema;
 
 // Keep the original bits until all peers have contributed their width. In
 // particular, comparing a signaling NaN must not quiet the selected payload.

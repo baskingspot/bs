@@ -800,7 +800,38 @@ pub fn capturedRecord(p: *const Program, owner: Inst.Index, ref: Inst.Ref, paren
     return p.recordType(capture.instruction);
 }
 
+pub const Extrema = struct {
+    refs: []const Inst.Ref,
+    minimum: bool,
+
+    pub fn read(p: *const Program, i: Inst.Index) ?Extrema {
+        switch (p.tag(i)) {
+            .min, .max => |op| return .{ .refs = p.zir.refSlice(p.data(i).pl_node.payload_index, 2), .minimum = op == .min },
+            .extended => {
+                const ext = p.data(i).extended;
+                if (ext.opcode != .min_multi and ext.opcode != .max_multi) return null;
+                const extra = p.zir.extraData(Inst.NodeMultiOp, ext.operand);
+                return .{ .refs = p.zir.refSlice(extra.end, ext.small), .minimum = ext.opcode == .min_multi };
+            },
+            else => return null,
+        }
+    }
+};
+
 fn fieldDimension(p: *const Program, owner: Inst.Index, ref: Inst.Ref, resolver: anytype) !?u32 {
+    return p.fieldDimensionAt(owner, ref, resolver, 0);
+}
+
+fn fieldDimensionAt(p: *const Program, owner: Inst.Index, ref: Inst.Ref, resolver: anytype, depth: u32) !?u32 {
+    if (depth >= 64) return null;
+    if (ref.toIndex()) |i| if (Extrema.read(p, i)) |op| {
+        var best: u32 = if (op.minimum) std.math.maxInt(u32) else 0;
+        for (op.refs) |arg| {
+            const n = try p.fieldDimensionAt(owner, arg, resolver, depth + 1) orelse return null;
+            best = if (op.minimum) @min(best, n) else @max(best, n);
+        }
+        return best;
+    };
     if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
         const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), try p.declName(ref)) orelse return null;
         const decl = p.zir.getDeclaration(member);
@@ -814,14 +845,17 @@ fn fieldDimension(p: *const Program, owner: Inst.Index, ref: Inst.Ref, resolver:
         return std.math.cast(u32, n);
     };
     if (ref.toIndex()) |i| if (p.tag(i) == .size_of or p.tag(i) == .align_of) {
-        const parent = if (@TypeOf(resolver) != @TypeOf(null)) resolver.enclosing else null;
-        if (try p.capturedRecord(owner, p.data(i).un_node.operand, parent)) |child| {
-            return if (p.tag(i) == .size_of) child.layout.size else child.layout.alignment;
-        }
-        if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.capturedLayout(owner, p.data(i).un_node.operand)) |layout|
-            return if (p.tag(i) == .size_of) layout.size else layout.alignment;
+        const operand = p.data(i).un_node.operand;
+        const layout: ?Layout = blk: {
+            if (operand.toIndex() == null) break :blk (p.element(operand) catch return null).layout();
+            if (try p.optionalPointer(operand)) |ptr| if (ptr == .optional_single) break :blk ptr.optional_single.layout();
+            const parent = if (@TypeOf(resolver) != @TypeOf(null)) resolver.enclosing else null;
+            if (try p.capturedRecord(owner, operand, parent)) |child| break :blk child.layout;
+            break :blk if (@TypeOf(resolver) != @TypeOf(null)) try resolver.capturedLayout(owner, operand) else null;
+        };
+        if (layout) |l| return if (p.tag(i) == .size_of) l.size else l.alignment;
     };
-    return std.math.cast(u32, Signature.dimension(&.{}, p, &.{}, ref, 0) catch return null);
+    return std.math.cast(u32, Signature.dimension(&.{}, p, &.{}, ref, depth) catch return null);
 }
 
 fn dependentArray(p: *const Program, field: aggregate.Field) bool {

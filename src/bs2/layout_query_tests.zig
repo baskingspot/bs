@@ -5,6 +5,25 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "field alignment follows layout extrema across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const R = extern struct {
+        \\    tag: u8,
+        \\    data: u8 align(@max(@alignOf(?*anyopaque),
+    ;
+    const suffix =
+        \\)),
+        \\};
+        \\export fn start() usize { return @offsetOf(R, "data") + @sizeOf(R); }
+    ;
+    try tests.checkSource(&s, prefix ++ "4" ++ suffix, "start", 24);
+    try tests.checkSource(&s, prefix ++ "16" ++ suffix, "start", 48);
+    try tests.checkSource(&s, prefix ++ "@min(64, 2 * @sizeOf(usize), 32)" ++ suffix, "start", 48);
+    try tests.checkSource(&s, prefix ++ "4" ++ suffix, "start", 24);
+}
+
 test "by-value records follow an imported union tag across the zero-bit boundary" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
