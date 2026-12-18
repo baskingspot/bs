@@ -147,7 +147,7 @@ pub fn build(b: *std.Build) void {
     startup.root_module.addAssemblyFile(b.path("src/bs2/test_start.s"));
     const text = b.addObjCopy(startup.getEmittedBin(), .{ .format = .binary, .only_section = ".text" });
     bs2.addAnonymousImport("test_start.bin", .{ .root_source_file = text.getOutput() });
-    bs2.addAnonymousImport("math.o", .{ .root_source_file = mathRuntime(b, zig_lib_dir) });
+    mathRuntime(b, bs2, zig_lib_dir);
     const atom = domains.add("link/atom");
     const objects = domains.add("link/objects");
     const archive = domains.add("link/archive");
@@ -178,6 +178,8 @@ pub fn build(b: *std.Build) void {
         module.addImport("types", types);
         bs2.addImport(name, module);
     }
+    const division = domains.add("compiler/division");
+    bs2.import_table.get("wide_literal").?.addImport("division", division);
     const names = domains.add("compiler/names");
     names.addImport(frontend.name, frontend.module);
     bs2.addImport("names", names);
@@ -188,6 +190,7 @@ pub fn build(b: *std.Build) void {
         bs2.addImport(name, module);
     }
     const ir = domains.add("compiler/ir");
+    ir.addImport("division", division);
     ir.addImport("half", domains.add("compiler/half"));
     ir.addImport("types", types);
     const memory = domains.add("compiler/memory");
@@ -393,7 +396,7 @@ pub fn build(b: *std.Build) void {
         smoke.expectExitCode(42);
         bs2_step.dependOn(&smoke.step);
 
-        _ = inputs.add("dep.zig", "// header\n  pub fn wide(x: u256) void { _ = x; }");
+        _ = inputs.add("dep.zig", "// header\n  pub fn wide(x: [2]u128) void { _ = x; }");
         const blocked = b.addRunArtifact(driver_exe);
         blocked.addArg("test");
         blocked.addFileArg(inputs.add("blocked.zig", "test { @import(\"dep.zig\").wide(1); }"));
@@ -2952,11 +2955,11 @@ fn defaultZigLibDir(b: *std.Build) []const u8 {
 }
 
 /// Use the pinned compiler_rt's range reduction and rounding without a system
-/// libm. Retain only the scalar entry points bs2 calls and their dependencies.
-fn mathRuntime(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
+/// libm. Keep the big integer routines out of scalar-only executables.
+fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) void {
     const ops = .{ "sin", "cos", "tan", "exp", "exp2", "log", "log2", "log10", "fma" };
     const rt = b.addObject(.{ .name = "compiler_rt", .use_llvm = true, .root_module = b.createModule(.{
-        .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "compiler_rt.zig" }) },
+        .root_source_file = b.path("src/bs2/math_runtime.zig"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 } }),
         .optimize = .debug,
         .pic = true,
@@ -2966,26 +2969,33 @@ fn mathRuntime(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
         .valgrind = false,
         .error_tracing = false,
     }) });
+    rt.root_module.addImport("compiler_rt", b.createModule(.{
+        .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "compiler_rt.zig" }) },
+    }));
     // Otherwise LLVM re-emits the unchanged runtime on each live Debug edit.
     rt.incremental = false;
     rt.link_function_sections = true;
     rt.link_data_sections = true;
     rt.bundle_compiler_rt = false;
-    const math = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-r", "--gc-sections", "-T" });
-    math.addFileArg(b.addWriteFiles().add("runtime.ld", "SECTIONS { /DISCARD/ : { *(.debug*) } }"));
-    inline for (ops) |op| math.addArgs(&.{ "-u", op, "-u", op ++ "f" });
-    math.addArgs(&.{ "-u", "__udivmodti4" });
-    math.addFileArg(rt.getEmittedBin());
-    math.addArg("-o");
+    const script = b.addWriteFiles().add("runtime.ld", "SECTIONS { /DISCARD/ : { *(.debug*) } }");
     const tool = b.addExecutable(.{ .name = "math_object", .root_module = b.createModule(.{
         .root_source_file = b.path("tools/math_object.zig"),
         .target = b.graph.host,
         .optimize = .debug,
     }) });
     tool.incremental = false;
-    const trim = b.addRunArtifact(tool);
-    trim.addFileArg(math.addOutputFileArg("exports.o"));
-    return trim.addOutputFileArg("math.o");
+    inline for (.{ "math.o", "wide_math.o" }, 0..) |name, i| {
+        const math = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-r", "--gc-sections", "-T" });
+        math.addFileArg(script);
+        inline for (ops) |op| math.addArgs(&.{ "-u", op, "-u", op ++ "f" });
+        math.addArgs(&.{ "-u", "__udivmodti4" });
+        if (i == 1) math.addArgs(&.{ "-u", "__bs_divide" });
+        math.addFileArg(rt.getEmittedBin());
+        math.addArg("-o");
+        const trim = b.addRunArtifact(tool);
+        trim.addFileArg(math.addOutputFileArg("exports.o"));
+        bs2.addAnonymousImport(name, .{ .root_source_file = trim.addOutputFileArg(name) });
+    }
 }
 
 /// Upstream zig builds the docs viewer and web client. Debug bs embeds

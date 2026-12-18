@@ -1997,7 +1997,8 @@ pub const Result = union(enum) {
         if (r == .record and r.record.fields.len == 0) return null;
         if (r.recordPayload()) |record| return record.layout;
         return switch (r) {
-            .wide, .extended => .{ .size = 8, .alignment = 8 }, // high word
+            .wide => |int| .{ .size = if (int.isWordPair()) 8 else wordBytes(int), .alignment = 8 },
+            .extended => .{ .size = 8, .alignment = 8 }, // high word
             .error_wide => .{ .size = 16, .alignment = 8 }, // status occupies the return register
             .error_single => .{ .size = 8, .alignment = 8 },
             .array => |a| a.layout(),
@@ -2026,6 +2027,10 @@ pub const Result = union(enum) {
         };
     }
 };
+
+pub fn wordBytes(int: Int) u32 {
+    return @divCeil(@as(u32, int.bits()), 64) * 8;
+}
 
 pub const Lane = union(enum) {
     ref: Inst.Ref,
@@ -2122,6 +2127,10 @@ pub const TypeValue = union(enum) {
 
     pub fn wordPair(ty: TypeValue) ?Int {
         return if (ty == .layout_int and ty.layout_int.isWordPair()) ty.layout_int else null;
+    }
+
+    fn indirectInt(ty: TypeValue) ?Int {
+        return if (ty == .layout_int and ty.layout_int.bits() > 128) ty.layout_int else null;
     }
 
     // Interpreter words preserve the union tag and identity, including
@@ -3303,9 +3312,10 @@ pub const Signature = struct {
     extended: std.bit_set.Static(max_parameters),
     // Source positions, before erasure and multi-word expansion. scalars holds the lane.
     vector_lens: [max_parameters]u16,
-    // A dependent value outside the scalar and SIMD ABIs travels by immutable
-    // address. Retain the source type argument, not an index into the IR.
-    indirect: [max_parameters]?u8,
+    // Immutable addresses occupy one slot. Retain the integer type in
+    // scalars and the vector's source type argument here for replay.
+    indirect_ints: std.bit_set.Static(max_parameters),
+    indirect_vectors: [max_parameters]?u8,
     count: u8,
     variadic: bool,
     result: Result,
@@ -3331,7 +3341,8 @@ pub const Signature = struct {
             .floats = .empty,
             .extended = .empty,
             .vector_lens = @splat(0),
-            .indirect = @splat(null),
+            .indirect_ints = .empty,
+            .indirect_vectors = @splat(null),
             .count = @intCast(count),
             .variadic = false,
             .result = result_type,
@@ -3533,6 +3544,7 @@ pub const Signature = struct {
         return switch (ty) {
             .ref => |ref| p.typeValue(ref),
             .parameter => |i| if (sig.instance[i] == .type_arg) sig.instance[i].type_arg else return null,
+            .type_of => |i| sig.indirectType(i),
             else => return null,
         };
     }
@@ -3770,7 +3782,11 @@ pub const Signature = struct {
         } else if (param.is_comptime) blk: {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
             break :blk try p.resolveType(param.ty, sig);
-        } else if (param.ty == .any_type) arg.inferred else blk: {
+        } else if (param.ty == .any_type) blk: {
+            if (arg.inferred == .integer and arg.inferred.integer.bits() > 128) break :blk sig.indirectInteger(index, arg.inferred.integer);
+            break :blk arg.inferred;
+        } else blk: {
+            if (sig.boundType(p, param.ty)) |ty| if (ty.indirectInt()) |int| break :blk sig.indirectInteger(index, int);
             if (param.ty == .type_of) {
                 const source = sig.instance[param.ty.type_of];
                 if (source == .inferred_vector) break :blk try sig.vectorLane(index, source.inferred_vector);
@@ -3781,15 +3797,14 @@ pub const Signature = struct {
             }
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
-                if (ty == .type_arg and switch (ty.type_arg) {
-                    .layout_int => |int| int.bits() > 128,
-                    .vector => |v| v.len != 0 and (v.lane == .layout_int or v.lane.child().is(.bool_type) or v.lane.child().extendedFloat()),
-                    else => false,
-                }) {
-                    sig.indirect[index] = @intCast(param.ty.parameter);
-                    break :blk .{ .integer = .usize };
+                if (ty == .type_arg and ty.type_arg == .vector) {
+                    const v = ty.type_arg.vector;
+                    if (v.len != 0 and (v.lane == .layout_int or v.lane.child().is(.bool_type) or v.lane.child().extendedFloat())) {
+                        sig.indirect_vectors[index] = @intCast(param.ty.parameter);
+                        break :blk .{ .integer = .usize };
+                    }
+                    break :blk try sig.vectorLane(index, v);
                 }
-                if (ty == .type_arg and ty.type_arg == .vector) break :blk try sig.vectorLane(index, ty.type_arg.vector);
                 if (ty == .type_arg and ty.type_arg == .pointer) {
                     const slice = try Element.Slice.fromInfo(ty.type_arg.pointer);
                     sig.passing[index] = ty.type_arg.pointer.passing();
@@ -3929,6 +3944,10 @@ pub const Signature = struct {
             };
             return;
         }
+        if (spec.wrapper == .plain) if (sig.boundType(p, spec.result)) |bound| if (bound.indirectInt()) |int| {
+            sig.result = .{ .wide = int };
+            return;
+        };
         const ty = try p.resolveValueType(spec.result, sig);
         if (ty == .integer and ty.integer.isWordPair()) {
             const int = ty.integer;
@@ -3998,9 +4017,20 @@ pub const Signature = struct {
         return sig.instance.len != 0 and sig.instance[index] == .shared_table;
     }
 
+    fn indirectInteger(sig: *Signature, index: usize, int: Int) Scalar {
+        sig.indirect_ints.set(index);
+        return .{ .integer = int };
+    }
+
+    pub fn indirectType(sig: *const Signature, index: usize) ?TypeValue {
+        if (sig.indirect_ints.isSet(index)) return .{ .layout_int = sig.scalars[index].integer };
+        const source = sig.indirect_vectors[index] orelse return null;
+        return sig.instance[source].type_arg;
+    }
+
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
         if (sig.extended.isSet(index)) return error.UnsupportedSignature;
-        if (sig.passing[index] != .value or sig.callbacks.isSet(index) or sig.error_params.isSet(index) or sig.vector_lens[index] != 0 or sig.indirect[index] != null) return error.UnsupportedSignature;
+        if (sig.passing[index] != .value or sig.callbacks.isSet(index) or sig.error_params.isSet(index) or sig.vector_lens[index] != 0 or sig.indirectType(index) != null) return error.UnsupportedSignature;
         return sig.scalars[index];
     }
 
@@ -4083,7 +4113,8 @@ pub const Signature = struct {
         if (!a.discarded.eql(b.discarded)) return false;
         if (!std.mem.eql(u16, &a.vector_lens, &b.vector_lens)) return false;
         if (!a.extended.eql(b.extended)) return false;
-        if (!std.mem.eql(?u8, &a.indirect, &b.indirect)) return false;
+        if (!a.indirect_ints.eql(b.indirect_ints)) return false;
+        if (!std.mem.eql(?u8, &a.indirect_vectors, &b.indirect_vectors)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
@@ -4493,8 +4524,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     }
     if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         if (result_ref == .anyerror_type) return .error_identity;
-        if (p.typeValue(result_ref).wordPair()) |int| return .{ .wide = int };
-        if (p.typeValue(result_ref).extendedFloat()) return .{ .extended = result_ref };
+        const ty = p.typeValue(result_ref);
+        if (ty == .layout_int and ty.layout_int.bits() > 64) return .{ .wide = ty.layout_int };
+        if (ty.extendedFloat()) return .{ .extended = result_ref };
     }
     if (body.len >= 2 and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         const last = body[body.len - 2];
@@ -4873,7 +4905,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (passing == .value and decl.linkage == .normal and p.typeValue(ref).extendedFloat())
             .{ .scalar = sig.extendedParameter(index, ref) }
-        else if (try p.parameterScalar(ref)) |scalar| blk: {
+        else if (p.typeValue(ref).indirectInt()) |int| blk: {
+            if (decl.linkage != .normal or passing != .value) return error.UnsupportedSignature;
+            break :blk .{ .scalar = sig.indirectInteger(index, int) };
+        } else if (try p.parameterScalar(ref)) |scalar| blk: {
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         } else p.element(ref) catch |err| blk: {

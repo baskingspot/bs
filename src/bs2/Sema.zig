@@ -1473,6 +1473,13 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
     const emitted = call.emitted;
     if (emitted.ty == .record and emitted.ty.record.fileOwned()) {
         result.* = .{ .record = emitted.ty.record };
+    } else if (emitted.ty == .wide) {
+        result.* = .{ .words = emitted.ty.wide };
+        if (emitted.ty.wide.isWordPair()) {
+            const pair = try s.wideResult(emitted);
+            try s.endReturn((try s.stackWide(pair.wide)).ptr);
+            return s.finish(.qword);
+        }
     } else if (emitted.ty.wideOptional()) {
         if (emitted.ty.scalar.optional != .integer) return error.UnsupportedSignature;
         result.* = .{ .wide = .{ .ty = emitted.ty.scalar.optional.integer, .status = emitted.result_ptr orelse return error.UnsupportedSignature } };
@@ -3003,8 +3010,8 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             try s.locals.put(s.arena, param.toRef(), PackedPointer.parameter(info.signature.instance[index].inferred_packed_pointer, try s.parameter(slot, .qword)));
             continue;
         }
-        if (info.signature.indirect[index]) |source| {
-            try s.locals.put(s.arena, param.toRef(), indirectLocal(info.signature.instance[source].type_arg, try s.parameter(slot, .qword)));
+        if (info.signature.indirectType(index)) |ty| {
+            try s.locals.put(s.arena, param.toRef(), indirectLocal(ty, try s.parameter(slot, .qword)));
             continue;
         }
         if (info.signature.vector_lens[index] != 0) {
@@ -4994,7 +5001,7 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
                         .void_value, .optional => return error.UnsupportedExpression,
                     },
                     .type_value => |ty| .{ .type_value = ty },
-                    .extended_float, .null_value, .optional_literal, .optional_int, .field_names, .array, .vector, .record, .enumeration => return error.UnsupportedExpression,
+                    .words, .extended_float, .null_value, .optional_literal, .optional_int, .field_names, .array, .vector, .record, .enumeration => return error.UnsupportedExpression,
                 };
             }
         }
@@ -6332,6 +6339,12 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     if (value.result == .literal) return .{ .literal = value.result.literal };
     if (value.result == .float_literal) return .{ .float_literal = value.result.float_literal };
     if (value.result == .extended_float) return .{ .extended_float = value.result.extended_float };
+    if (value.result == .words) {
+        const words = value.result.words;
+        const ptr = try s.dataAddress(s.inlineData(.{ .string = .{ .literal = words.bytes } }));
+        if (words.ty.isWordPair()) return .{ .emitted = .{ .ty = .{ .wide = words.ty }, .value = try s.wordAt(ptr, 0), .result_ptr = try s.fieldPtr(ptr, 8) } };
+        return .{ .emitted = .{ .ty = .{ .wide = words.ty }, .value = ptr, .result_ptr = ptr } };
+    }
     if (value.result == .array) {
         const a = value.result.array;
         const elem: Program.Scalar = .{ .integer = a.lane };
@@ -6472,6 +6485,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     if (value == .extended_float) return .{ .extended_float = value.extended_float };
     if (value == .optional_literal) return .{ .optional_literal = value.optional_literal };
     if (value.emitted.ty == .plain_void) return .void_value;
+    if (value.emitted.ty == .wide) return s.wideResult(value.emitted);
     if (value.emitted.ty == .array) return .{ .sequence = .{
         .elem = .{ .scalar = value.emitted.ty.array.elem },
         .ptr = value.emitted.value,
@@ -8446,8 +8460,12 @@ fn optionalEnum(s: *Sema, site: anytype, ty: *const Enum, value: ?Local) !Local 
 }
 
 fn shiftCount(s: *Sema, ty: Int, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
+    return s.checkedShiftCount(ty, try s.expression(ref, depth, ty.shiftCount()));
+}
+
+fn checkedShiftCount(s: *Sema, ty: Int, operand: Operand) !ir.Ref {
     const t = ty.shiftCount();
-    const count = try s.coerce(try s.expression(ref, depth, t), t);
+    const count = try s.coerce(operand, t);
     if (ty != Program.zero_bit and !std.math.isPowerOfTwo(ty.bits())) {
         if (s.knownInt(.typed(t, count))) |n| {
             if (n >= ty.bits()) return error.OutOfRange;
@@ -8585,6 +8603,15 @@ fn wideOperand(s: *Sema, value: Local, ty: Int) !Wide {
         return .{ .ty = ty, .lo = lo, .hi = try s.shiftWord(lo, .right_signed, .{ .literal = 63 }) };
     }
     return .{ .ty = ty, .lo = try s.coerce(operand, usize_type), .hi = try s.add(try s.constant(0, usize_type)) };
+}
+
+fn coerceWords(s: *Sema, value: Local, to: Int, from: Int) !Local {
+    if (from == to) return value;
+    if (!from.canCoerceTo(to)) {
+        s.reason = narrowing(from, to);
+        return error.NarrowingReturn;
+    }
+    return s.indirectCast(value, to, true);
 }
 
 // Normalize the source to sign- or zero-extended words. Only indirect
@@ -8819,6 +8846,13 @@ fn multiwordType(value: Local) ?Int {
     return if (ty.bits() > 128) ty else null;
 }
 
+fn multiwordPeer(lhs: Local, rhs: Local) !?Int {
+    const left = multiwordType(lhs) orelse return multiwordType(rhs);
+    const right = multiwordType(rhs) orelse return left;
+    const ty = try left.peer(right);
+    return ty;
+}
+
 fn wordAt(s: *Sema, ptr: ir.Ref, index: usize) !ir.Ref {
     return s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = @intCast(index * 8) } } });
 }
@@ -8850,7 +8884,9 @@ fn signedAddSubOverflow(s: *Sema, subtract: bool, sign: ir.Ref, left: ir.Ref, ri
     return s.wordOp(.bit_and, sign, try s.wordOp(.bit_and, changed, other));
 }
 
-fn multiwordAddSub(s: *Sema, ty: Int, lhs: Local, rhs: Local, subtract: bool, flag: ?*ir.Ref) !IntegerSlot {
+const AddSubMode = union(enum) { wrap, saturate, overflow: *ir.Ref };
+
+fn multiwordAddSub(s: *Sema, ty: Int, lhs: Local, rhs: Local, subtract: bool, mode: AddSubMode) !IntegerSlot {
     const a = try s.wordPointer(.{ .integer = ty }, lhs);
     const b = try s.wordPointer(.{ .integer = ty }, rhs);
     const bytes = indirectStride(.{ .layout_int = ty });
@@ -8865,6 +8901,21 @@ fn multiwordAddSub(s: *Sema, ty: Int, lhs: Local, rhs: Local, subtract: bool, fl
 
     const left = try s.wordAt(a, last);
     const right = try s.wordAt(b, last);
+    // Wrapping consumes the incoming carry but never observes the outgoing
+    // one. storeWord reduces the result modulo 2^bits for either sign.
+    if (mode == .wrap) {
+        words[last] = try s.wordOp(op, try s.wordOp(op, left, right), carry);
+    } else {
+        try s.finishAddSub(ty, words, op, left, right, carry, mode);
+    }
+    const ptr = try s.stackSpace(.{ .size = @intCast(bytes), .alignment = 8 });
+    for (words, 0..) |word, i| try s.storeWord(ptr, ty, i, word);
+    return .{ .ptr = ptr, .ty = ty };
+}
+
+fn finishAddSub(s: *Sema, ty: Int, words: []ir.Ref, op: ir.Op, left: ir.Ref, right: ir.Ref, carry: ir.Ref, mode: AddSubMode) !void {
+    const last = words.len - 1;
+    const subtract = op == .sub_wrap;
     const sign_bit = @as(u64, 1) << @intCast(topBits(ty) - 1);
     const mask = ir.lowMask(topBits(ty));
     const signed = ty.signedness() == .signed;
@@ -8880,8 +8931,8 @@ fn multiwordAddSub(s: *Sema, ty: Int, lhs: Local, rhs: Local, subtract: bool, fl
         break :blk try s.wordOp(.bit_and, result, try s.add(try s.constant(mask + 1, usize_type)));
     };
     const overflow = try s.nonzeroMask(lost);
-    if (flag) |out| {
-        out.* = try s.intCast(.typed(usize_type, overflow), s.file.program.countType(.u1_type).?, false);
+    if (mode == .overflow) {
+        mode.overflow.* = try s.intCast(.typed(usize_type, overflow), s.file.program.countType(.u1_type).?, false);
     } else {
         const limit = try s.add(try s.constant(if (!signed and subtract) 0 else std.math.maxInt(u64), usize_type));
         var low = limit;
@@ -8894,9 +8945,6 @@ fn multiwordAddSub(s: *Sema, ty: Int, lhs: Local, rhs: Local, subtract: bool, fl
         }
         for (words, 0..) |*word, i| word.* = try s.selectWord(overflow, if (i == last) high else low, word.*);
     }
-    const ptr = try s.stackSpace(.{ .size = @intCast(bytes), .alignment = 8 });
-    for (words, 0..) |word, i| try s.storeWord(ptr, ty, i, word);
-    return .{ .ptr = ptr, .ty = ty };
 }
 
 fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide, flag: ?*ir.Ref) !Wide {
@@ -8929,6 +8977,50 @@ fn applySign(s: *Sema, x: Wide, mask: ir.Ref) !Wide {
 fn wideMagnitude(s: *Sema, x: Wide) !struct { Wide, ir.Ref } {
     const sign = try s.shiftWord(x.hi, .right_signed, .{ .literal = 63 });
     return .{ try s.applySign(x, sign), sign };
+}
+
+fn multiwordDivision(s: *Sema, tag: Inst.Tag, ty: ?Int, lhs: Local, rhs: Local) !Local {
+    const op: ir.division.Op = switch (tag) {
+        .div, .div_trunc => .trunc,
+        .div_floor => .floor,
+        .div_ceil => .ceil,
+        .div_exact => .exact,
+        .mod => .mod,
+        .mod_rem, .rem => .rem,
+        else => unreachable,
+    };
+    if (s.runtimeInteger(rhs) == null) {
+        const b = try s.comptimeInteger(rhs);
+        if (b == .small and b.small == 0) {
+            s.reason = .division_by_zero;
+            return error.DivisionByZero;
+        }
+        if (s.runtimeInteger(lhs) == null) {
+            const a = try s.comptimeInteger(lhs);
+            if (ty) |t| if (!a.fits(t) or !b.fits(t)) return error.OutOfRange;
+            const n = a.divide(s.arena, op, b) catch |err| {
+                if (err == error.UnexpectedRemainder) s.reason = .unexpected_remainder;
+                return err;
+            };
+            const zero: Number = .{ .small = 0 };
+            if (tag == .mod_rem and (a.order(zero) == .lt or b.order(zero) == .lt) and n.order(zero) != .eq) return error.UnsupportedSignedDivision;
+            const t = ty orelse return numberLocal(n);
+            if (!n.fits(t)) {
+                s.reason = .{ .overflow = .{ .bits = t.bits(), .signed = t.signedness() == .signed } };
+                return error.Overflow;
+            }
+            return s.integerResult(.{ .layout_int = t }, null, n);
+        }
+    }
+    const t = ty.?;
+    const plan: ir.division.Plan = .{ .bits = t.bits(), .signed = t.signedness() == .signed, .op = op };
+    if (plan.signed and (tag == .div or tag == .mod_rem)) return error.UnsupportedSignedDivision;
+    const a = try s.wordPointer(.{ .integer = t }, lhs);
+    const b = try s.wordPointer(.{ .integer = t }, rhs);
+    const dst = try s.stackSpace(.{ .size = @intCast(plan.bytes()), .alignment = 8 });
+    try s.bindMath("__bs_divide");
+    const result = try s.add(.{ .width = .qword, .kind = .{ .divide_words = .{ .args = .{ dst, a, b }, .plan = plan } } });
+    return indirectLocal(.{ .layout_int = t }, result);
 }
 
 fn wideDivision(s: *Sema, tag: Inst.Tag, lhs: Wide, rhs: Wide) !Wide {
@@ -9388,14 +9480,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (tag == .int_cast and target.is(.comptime_int_type))
                 return s.integerResult(target, arg_type, try s.comptimeInteger(try s.infer(cast.rhs, depth + 1, null)));
-            if (target == .layout_int and target.layout_int.bits() > 128) {
-                const value = try s.infer(cast.rhs, depth + 1, null);
-                return s.indirectCast(value, target.layout_int, tag == .int_cast);
-            }
-            const ty = target.wordPair() orelse if (arg_type != null and arg_type.?.isWordPair()) try s.castType(target, arg_type) else break :blk false;
-            if (!ty.isWordPair()) break :blk false;
+            const ty = if (target == .layout_int) target.layout_int else if (arg_type != null and arg_type.?.bits() > 64) try s.castType(target, arg_type) else break :blk false;
+            if (ty.bits() <= 64) break :blk false;
             const value = try s.infer(cast.rhs, depth + 1, null);
-            if (multiwordType(value) != null) return s.indirectCast(value, ty, tag == .int_cast);
+            if (ty.bits() > 128 or multiwordType(value) != null) return s.indirectCast(value, ty, tag == .int_cast);
             return .{ .wide = try s.wideCast(value, ty, tag == .int_cast) };
         },
         .shl, .shr, .shl_sat => return s.inferShift(i, depth),
@@ -9511,15 +9599,18 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 .add, .addwrap, .add_sat => return numberLocal(try a.arithmetic(s.arena, .add, b)),
                 .sub, .subwrap, .sub_sat => return numberLocal(try a.arithmetic(s.arena, .sub, b)),
                 .mul, .mulwrap, .mul_sat => return numberLocal(try a.arithmetic(s.arena, .mul, b)),
-                .div => if (a == .spill or b == .spill) return numberLocal(try a.divTrunc(s.arena, b)),
+                .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (a == .spill or b == .spill) return s.multiwordDivision(tag, null, lhs, rhs),
                 else => {},
             };
             if (lhs == .integer and rhs == .integer) return .{ .integer = try s.arithmetic(i, tag, lhs.integer, rhs.integer) };
-            if (tag == .add_sat or tag == .sub_sat) {
-                if (multiwordType(lhs) orelse multiwordType(rhs)) |ty| {
-                    const result = try s.multiwordAddSub(ty, lhs, rhs, tag == .sub_sat, null);
+            switch (tag) {
+                .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (try multiwordPeer(lhs, rhs)) |ty| return s.multiwordDivision(tag, ty, lhs, rhs),
+                .add_sat, .sub_sat, .addwrap, .subwrap => if (try multiwordPeer(lhs, rhs)) |ty| {
+                    const mode: AddSubMode = if (tag == .addwrap or tag == .subwrap) .wrap else .saturate;
+                    const result = try s.multiwordAddSub(ty, lhs, rhs, tag == .sub_sat or tag == .subwrap, mode);
                     return indirectLocal(.{ .layout_int = ty }, result.ptr);
-                }
+                },
+                else => {},
             }
             if (lhs == .boolean and rhs == .boolean) {
                 const result = try s.binaryRefs(try booleanOp(tag), byte, lhs.boolean, rhs.boolean, null, null);
@@ -10190,7 +10281,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (target.is(.comptime_int_type) or (target == .layout_int and !target.layout_int.isWordPair())) {
                 const input = try s.infer(cast.operand, depth + 1, null);
-                if (input == .packed_words and target == .layout_int and multiwordType(input) == target.layout_int) return input;
+                if (target == .layout_int) if (s.runtimeInteger(input)) |from| return s.coerceWords(input, target.layout_int, from);
                 return s.integerResult(target, arg_type, try s.coercedInteger(input));
             }
             if (target.wordPair()) |int| {
@@ -12897,6 +12988,10 @@ fn vectorParameter(s: *Sema, ptr: ir.Ref, lane: Program.Scalar, len: u32) !Local
 
 fn loadLanes(s: *Sema, ptr: ir.Ref, lane: Program.Scalar, len: usize) !Local {
     const refs = try s.arena.alloc(ir.Ref, len);
+    if (lane.zeroBit()) {
+        @memset(refs, try s.add(try s.constant(0, Program.zero_bit)));
+        return .lanes(lane, refs);
+    }
     for (refs, 0..) |*ref, n| {
         ref.* = try s.add(.{ .width = lane.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = @intCast(n * lane.layout().size) } } });
     }
@@ -12940,6 +13035,7 @@ fn assignVector(s: *Sema, seq: Sequence, operand: Inst.Ref, depth: u32) !void {
 fn storeVector(s: *Sema, seq: Sequence, source: Local) !void {
     if (seq.elem != .scalar) return error.TypeMismatch;
     const value = try s.coerceLanes(source, try seq.fixedLen(s), seq.elem.scalar);
+    if (seq.elem.scalar.zeroBit()) return;
     for (0..vectorLen(value)) |n| {
         const ref = try s.vectorLane(value, @intCast(n));
         _ = try s.add(.{ .width = seq.elem.scalar.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = @intCast(n * seq.elem.layout().size), .value = ref } } });
@@ -13718,6 +13814,9 @@ fn wordBuffer(s: *Sema, int: Int) ![]u8 {
 // Keep known numbers numeric until a bit view or a runtime operand needs
 // storage. Packed and ordinary integers share the same zero-padded image.
 fn wordPointer(s: *Sema, ty: PackedParam, value: Local) !ir.Ref {
+    if (ty == .integer and ty.integer.bits() > 128) if (s.runtimeInteger(value)) |from| {
+        return (try s.coerceWords(value, ty.integer, from)).packed_words.ptr;
+    };
     if (value == .packed_words) {
         if (!ty.same(value.packed_words.ty)) return error.TypeMismatch;
         return value.packed_words.ptr;
@@ -14950,6 +15049,10 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
     };
     const bin = p.zir.extraData(Inst.BinNode, ext.operand).data;
     const left = try s.unaryInput(bin.lhs, depth + 1);
+    if (left.integerVector()) {
+        const value = try s.vectorOverflow(tag, left, try s.unaryInput(bin.rhs, depth + 1));
+        return value;
+    }
     var flag: ir.Ref = undefined;
     if (tag == .shl) {
         const ty = switch (left) {
@@ -14963,17 +15066,13 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
             const wrapped = try s.checkedShiftLeft(left.wide, amount, &flag);
             return .{ .overflow = .{ .wrapped = .{ .wide = wrapped }, .flag = flag } };
         }
-        const x = left.integer.value;
-        if (ty == Program.zero_bit) return .{ .overflow = .{ .wrapped = .{ .scalar = x }, .flag = x.ref } };
-        const wrapped = (try s.shiftRefs(.shl, x, count)).value;
-        const restored = (try s.shiftRefs(.shr, wrapped, count)).value;
-        flag = try s.edgeValue(try s.compare(.neq, restored.ref, x.ref, x.ty));
+        const wrapped = try s.overflowRefs(tag, left.integer.value, count, &flag);
         return .{ .overflow = .{ .wrapped = .{ .scalar = wrapped }, .flag = flag } };
     }
     const right = try s.unaryInput(bin.rhs, depth + 1);
     if (tag == .add or tag == .sub) {
-        if (multiwordType(left) orelse multiwordType(right)) |ty| {
-            const wrapped = try s.multiwordAddSub(ty, left, right, tag == .sub, &flag);
+        if (try multiwordPeer(left, right)) |ty| {
+            const wrapped = try s.multiwordAddSub(ty, left, right, tag == .sub, .{ .overflow = &flag });
             return .{ .overflow = .{ .wrapped = .{ .words = wrapped }, .flag = flag } };
         }
     }
@@ -14994,14 +15093,48 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
             return err;
         };
     }
+    const wrapped = try s.overflowRefs(tag, .{ .ty = ty, .ref = args[0] }, args[1], &flag);
+    return .{ .overflow = .{ .wrapped = .{ .scalar = wrapped }, .flag = flag } };
+}
+
+fn overflowRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, rhs: ir.Ref, flag: *ir.Ref) !Typed {
+    if (tag == .shl) {
+        if (lhs.ty == Program.zero_bit) {
+            flag.* = lhs.ref;
+            return lhs;
+        }
+        const wrapped = (try s.shiftRefs(.shl, lhs, rhs)).value;
+        const restored = (try s.shiftRefs(.shr, wrapped, rhs)).value;
+        flag.* = try s.edgeValue(try s.compare(.neq, restored.ref, lhs.ref, lhs.ty));
+        return wrapped;
+    }
     const op: ir.Op = switch (tag) {
         .add => .add_wrap,
         .sub => .sub_wrap,
         .mul => .mul_wrap,
         else => unreachable,
     };
-    const wrapped = (try s.binaryRefs(op, ty, args[0], args[1], &flag, null)).value;
-    return .{ .overflow = .{ .wrapped = .{ .scalar = wrapped }, .flag = flag } };
+    return (try s.binaryRefs(op, lhs.ty, lhs.ref, rhs, flag, null)).value;
+}
+
+fn vectorOverflow(s: *Sema, tag: Inst.Tag, lhs: Local, rhs: Local) !Local {
+    const len = vectorLen(lhs);
+    if (!rhs.integerVector() or vectorLen(rhs) != len) return error.TypeMismatch;
+    const x = vectorInt(lhs);
+    const y = vectorInt(rhs);
+    const lane = if (tag == .shl) x else try x.peer(y);
+    const wrapped = try s.arena.alloc(ir.Ref, len);
+    const flags = try s.arena.alloc(ir.Ref, len);
+    for (wrapped, flags, 0..) |*result, *flag, n| {
+        const left = try s.coerce(.typed(x, try s.vectorLane(lhs, @intCast(n))), lane);
+        const right: Operand = .typed(y, try s.vectorLane(rhs, @intCast(n)));
+        const arg = if (tag == .shl) try s.checkedShiftCount(lane, right) else try s.coerce(right, lane);
+        result.* = (try s.overflowRefs(tag, .{ .ty = lane, .ref = left }, arg, flag)).ref;
+    }
+    const pair = try s.arena.alloc(Local, 2);
+    pair[0] = .{ .int_vector = .{ .lane = lane, .refs = wrapped } };
+    pair[1] = .{ .int_vector = .{ .lane = s.file.program.countType(.u1_type).?, .refs = flags } };
+    return .{ .tuple = .{ .values = pair } };
 }
 
 fn stringAt(s: *Sema, table: ir.Ref, index: ir.Ref, nullable: bool) !Local {
@@ -20203,6 +20336,11 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
     }
     if (result == .wide or result == .extended) {
+        if (result == .wide and !result.wide.isWordPair()) {
+            const src = try s.wordPointer(.{ .integer = result.wide }, try s.indirectInput(.{ .layout_int = result.wide }, ref, depth + 1));
+            try s.copyToFreshArray(s.return_ptr.?, src, Program.wordBytes(result.wide));
+            return s.endReturn(s.return_ptr.?);
+        }
         const value = if (result == .wide) try s.wideValue(ref, depth + 1, result.wide) else blk: {
             const previous = s.extended_result;
             defer s.extended_result = previous;
@@ -22148,6 +22286,7 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
 }
 
 fn wideResult(s: *Sema, call: Emitted) !Local {
+    if (call.ty == .wide and !call.ty.wide.isWordPair()) return indirectLocal(.{ .layout_int = call.ty.wide }, call.result_ptr.?);
     const hi = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = 0 } } });
     const ty = if (call.ty == .wide) call.ty.wide else extendedCarrier(call.ty.extended);
     return pairLocal(call.ty == .extended, ty, call.value, hi);
@@ -23267,12 +23406,20 @@ const CallOperands = struct {
 fn indirectStride(ty: Program.TypeValue) usize {
     if (ty.is(.bool_type)) return 1;
     if (ty.extendedFloat()) return 16;
-    return @divCeil(@as(usize, ty.layout_int.bits()), 64) * 8;
+    return Program.wordBytes(ty.layout_int);
 }
 
 fn indirectLocal(ty: Program.TypeValue, ptr: ir.Ref) Local {
     if (ty == .vector) return .{ .indirect_vector = .{ .ty = ty.vector, .ptr = ptr } };
     return .{ .packed_words = .{ .ty = .{ .integer = ty.layout_int }, .ptr = ptr } };
+}
+
+fn indirectInput(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Local {
+    if (ty == .layout_int) if (ref.toIndex()) |i| switch (s.file.program.tag(i)) {
+        .int_cast, .truncate => return s.infer(ref, depth, .{ .integer = ty.layout_int }),
+        else => {},
+    };
+    return s.infer(ref, depth, null);
 }
 
 fn indirectValue(s: *Sema, ty: Program.TypeValue, value: Local) !ir.Ref {
@@ -23402,9 +23549,12 @@ const CallArguments = struct {
         const index = op.index;
         const arg = op.ref;
         const slot = span.start;
-        if (sig.indirect[index]) |source| {
-            const ty = sig.instance[source].type_arg;
-            const value = if (op.value) |v| v.* else try s.infer(arg, depth + 1, null);
+        if (sig.indirectType(index)) |ty| {
+            if (op.inferred == .word) {
+                a.inputs[slot] = op.inferred.word;
+                return null;
+            }
+            const value = if (op.value) |v| v.* else try s.indirectInput(ty, arg, depth + 1);
             a.inputs[slot] = s.indirectValue(ty, value) catch |err| {
                 s.conversionFailure(s.file, op.node(s));
                 return if (err == error.OutOfRange) error.ArgumentOutOfRange else err;
@@ -24200,6 +24350,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     }
                     break :blk .{ .tuple = shape };
                 }
+                if (multiwordType(value)) |ty| {
+                    op.inferred = .{ .word = try s.wordPointer(.{ .integer = ty }, value) };
+                    break :blk .{ .inferred = .{ .integer = ty } };
+                }
                 if (value == .wide or (value == .wide_int and value.wide_int.ty.isWordPair())) {
                     const wide = if (value == .wide) value.wide else try s.wideOperand(value, value.wide_int.ty);
                     op.inferred = .{ .wide = wide };
@@ -24600,8 +24754,8 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             try child.locals.put(s.arena, param.toRef(), PackedPointer.parameter(sig.instance[index].inferred_packed_pointer, inputs[slot]));
             continue;
         }
-        if (sig.indirect[index]) |source| {
-            try child.locals.put(s.arena, param.toRef(), indirectLocal(sig.instance[source].type_arg, inputs[slot]));
+        if (sig.indirectType(index)) |ty| {
+            try child.locals.put(s.arena, param.toRef(), indirectLocal(ty, inputs[slot]));
             continue;
         }
         if (sig.vector_lens[index] != 0) {

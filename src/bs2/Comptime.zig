@@ -25,7 +25,7 @@ pub const max_values = 65536;
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
-pub const Result = union(enum) { word: Program.Result, enumeration: struct { ty: *const Enum, optional: bool }, literal: Number, float_literal: f128, extended_float: Program.ExtendedFloat, null_value, optional_literal: ?Number, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
+pub const Result = union(enum) { word: Program.Result, words: struct { ty: Int, bytes: []const u8 }, enumeration: struct { ty: *const Enum, optional: bool }, literal: Number, float_literal: f128, extended_float: Program.ExtendedFloat, null_value, optional_literal: ?Number, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
 pub const Vector = struct { lane: Int, values: []const Literal };
 pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding = null };
 
@@ -141,6 +141,7 @@ fn readBytes(arena: Allocator, mem: *const memory.Memory, ptr: u64, len: usize) 
 pub const Outputs = struct {
     result: union(enum) {
         direct: Result,
+        words: Int,
         wide: struct { ty: Int, status: ir.Ref },
         record: *const Program.Record,
         array: struct { lane: Int, size: usize },
@@ -233,6 +234,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             };
             break :blk .{ .result = ty, .bits = bits };
         },
+        .words => |ty| .{ .result = .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } }, .bits = 0 },
         .wide => |w| blk: {
             const absent = try graph.mem.load(machine.scratch[w.status], 1) != 0;
             break :blk .{ .result = .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } }, .bits = 0 };

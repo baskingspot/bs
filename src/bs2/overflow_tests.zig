@@ -9,6 +9,33 @@ const tests = @import("tests.zig");
 
 const Operation = enum { add, sub, mul };
 
+test "vector overflow returns wrapped lanes and independent u1 flags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "add", "u8", "250, 250, 250, 250", "0, 5, 6, 10", "250, 255, 0, 4", "0, 0, 1, 1" },
+        .{ "add", "i8", "-125, -125, 125, 125", "-3, -4, 2, 3", "-128, 127, 127, -128", "0, 1, 0, 1" },
+        .{ "add", "u1", "0, 0, 1, 1", "0, 1, 0, 1", "0, 1, 1, 0", "0, 0, 0, 1" },
+        .{ "add", "u0", "0, 0, 0, 0", "0, 0, 0, 0", "0, 0, 0, 0", "0, 0, 0, 0" },
+        .{ "sub", "u8", "5, 5, 0, 255", "5, 6, 255, 1", "0, 255, 1, 254", "0, 1, 1, 0" },
+        .{ "sub", "i8", "-120, -120, 120, 120", "8, 9, -7, -8", "-128, 127, 127, -128", "0, 1, 0, 1" },
+        .{ "mul", "u8", "10, 10, 10, 10", "25, 26, 0, 30", "250, 4, 0, 44", "0, 1, 0, 1" },
+        .{ "mul", "i8", "-128, -64, 64, 63", "-1, 2, 2, 2", "-128, -128, -128, 126", "1, 0, 1, 0" },
+        .{ "shl", "u8", "0, 1, 8, 255", "7, 7, 5, 1", "0, 128, 0, 254", "0, 0, 1, 1" },
+        .{ "shl", "i8", "-1, -65, 1, 63", "7, 1, 7, 0", "-128, 126, -128, 63", "0, 1, 1, 0" },
+    }) |case| {
+        const rhs = if (comptime std.mem.eql(u8, case[0], "shl")) "u3" else case[1];
+        try tests.checkSource(&s, "export fn main() u8 {" ++
+            "var a = @Vector(4, " ++ case[1] ++ "){" ++ case[2] ++ "};" ++
+            "var b = @Vector(4, " ++ rhs ++ "){" ++ case[3] ++ "};" ++
+            "_ = &a; _ = &b;" ++
+            "const p = @" ++ case[0] ++ "WithOverflow(a, b);" ++
+            "if (@reduce(.Or, p[0] != @Vector(4, " ++ case[1] ++ "){" ++ case[4] ++ "})) return 1;" ++
+            "if (@reduce(.Or, p[1] != @Vector(4, u1){" ++ case[5] ++ "})) return 2;" ++
+            "return 0;}", "main", 0);
+    }
+}
+
 test "multiword carry, borrow and signed saturation agree with exact arithmetic" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

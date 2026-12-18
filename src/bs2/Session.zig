@@ -130,7 +130,7 @@ const Snapshot = struct {
     startup: elf.Startup = .plain,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
-    needs_math: bool = false,
+    math: enum { none, scalar, wide } = .none,
     reused: usize = 0,
 
     fn release(s: *const Snapshot, keep: *const Files) void {
@@ -501,7 +501,9 @@ const Snapshot = struct {
                 };
                 switch (binding.dependency.kind) {
                     .call => try queue.demand(binding.decl, binding.dependency.instance_quota),
-                    .math => s.needs_math = true,
+                    .math => |name| {
+                        if (std.mem.eql(u8, name, "__bs_divide")) s.math = .wide else if (s.math == .none) s.math = .scalar;
+                    },
                     .error_base => queue.needs_error_table = true,
                     .error_strings => queue.needs_error_names = true,
                     .error_name => |name| {
@@ -984,10 +986,10 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         if (attempt.output == .object) break :object obj;
         defer s.gpa.free(obj);
         break :object try writeArchive(s.gpa, obj, direct);
-    } else if (direct.len != 0 or archives.len != 0 or attempt.needs_math) linked: {
+    } else if (direct.len != 0 or archives.len != 0 or attempt.math != .none) linked: {
         const entry = attempt.entry.?;
-        const runtime = [_]LinkInput{.{ .name = "math.o", .bytes = @embedFile("math.o") }};
-        const inputs = if (attempt.needs_math) try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &runtime }) else direct;
+        const runtime = [_]LinkInput{.{ .name = "math.o", .bytes = if (attempt.math == .wide) @embedFile("wide_math.o") else @embedFile("math.o") }};
+        const inputs = if (attempt.math != .none) try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &runtime }) else direct;
         var resolved = try objects.resolve(s.gpa, atoms, inputs, archives, entry);
         defer resolved.deinit();
         const data = try std.mem.concat(resolved.arena.allocator(), Data, &.{ attempt.data.values(), resolved.data });

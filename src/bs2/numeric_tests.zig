@@ -50,6 +50,38 @@ test "indirect bitwise results match native Zig across word boundaries" {
     }
 }
 
+test "private wrapping calls match Zig across signed and partial top words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ i127, u128, u129, i129, u159, i191, u192, i192, u257, i257 }) |T| {
+        const max: T = std.math.maxInt(T);
+        const min: T = std.math.minInt(T);
+        const delta: T = 0x123456789abcdef0123456789;
+        inline for (.{ max, max - delta, delta }, .{ min, min + delta, max }, .{ @as(T, 1), delta + 7, delta }) |a, b, c| {
+            const source = try testing.allocator.printSentinel(
+                \\noinline fn add(comptime T: type, x: T, y: T) T {{ return x +% y; }}
+                \\noinline fn sub(comptime T: type, x: T, y: T) T {{ return x -% y; }}
+                \\fn same(x: anytype, y: @TypeOf(x)) bool {{ return x == y; }}
+                \\fn check(comptime T: type, x: T, y: T, z: T) u8 {{
+                \\    const sum = add(T, x, z);
+                \\    const diff = sub(T, y, z);
+                \\    if (!same(sum, {d}) or !same(diff, {d})) return 1;
+                \\    if ((comptime add(T, {d}, {d})) != {d}) return 2;
+                \\    return 42;
+                \\}}
+                \\export fn start() u8 {{ return check({s}, {d}, {d}, {d}); }}
+            , .{ a +% c, b -% c, a, c, a +% c, @typeName(T), a, b, c }, 0);
+            defer testing.allocator.free(source);
+            try tests.checkSource(&s, source, "start", 42);
+            if (tests.native and T == i257 and c == 1) {
+                const image = try s.compile(source, "start");
+                defer testing.allocator.free(image);
+                try tests.execute(image, .{ .exited = 42 });
+            }
+        }
+    }
+}
+
 test "private unsigned parameters and results preserve logical widths across carriers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -253,6 +285,54 @@ test "indirect integer conversions preserve logical bits across word boundaries"
         \\}
         \\export fn start() u8 { return check(i140, u257, -128, (1 << 128) - 1, -(1 << 139), (1 << 256) + (1 << 139) + 129); }
     , "start", 42);
+}
+
+test "private calls widen integer words without retyping extended floats" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn pass(comptime T: type, x: T) T { return x; }
+        \\noinline fn check(x: i129, a: f80, b: f128, y: i193) u8 {
+        \\    if (pass(f80, a) != -3.5 or pass(f128, b) != 2.25) return 1;
+        \\    if (pass(i129, x) +% y != (1 << 192) - 3) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(-2, -3.5, 2.25, (1 << 192) - 1); }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\noinline fn pass(x: i193) i193 { return x; }
+        \\noinline fn widen(x: i129) i257 { return @intCast(x); }
+        \\noinline fn check(x: i129, z: i64, u: u128) u8 {
+        \\    if (@as(i257, x) -% z != -5) return 3;
+        \\    if (pass(u) != (1 << 128) - 1) return 4;
+        \\    if (widen(-(1 << 128)) != -(1 << 128)) return 5;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(-2, 3, (1 << 128) - 1); }
+    , "start", 42);
+}
+
+test "private multiword calls preserve signed high bits and independent results" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn flip(comptime T: type, x: T) T { return ~x; }
+        \\noinline fn pass(comptime T: type, x: T) T { return x; }
+        \\fn check(x: i140) i140 { return pass(i140, flip(i140, x)); }
+        \\export fn start() u8 {
+        \\    const a = check(-(1 << 139) + 7);
+        \\    const b = check(-2);
+        \\    if (a != (1 << 139) - 8 or b != 1) return 1;
+        \\    if (pass(u256, 1 << 255) != 1 << 255) return 2;
+        \\    const folded = comptime flip(i140, (1 << 139) - 8);
+        \\    if (folded != -(1 << 139) + 7) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    const root = "export fn start() u8 { return check(-1); }";
+    try tests.checkSource(&s, root ++ "fn check(_: i140) u8 { return 42; }", "start", 42);
+    try testing.expectError(error.ArgumentOutOfRange, s.begin(root ++ "fn check(_: u140) u8 { return 42; }", "start"));
+    try tests.checkSource(&s, root ++ "fn check(_: i140) u8 { return 42; }", "start", 42);
 }
 
 test "typed multiword assignment snapshots the old value and clears padding" {
@@ -705,7 +785,10 @@ test "padded integers cannot inherit overflow flags or external ABI from their c
     try tests.checkSource(&s, "fn f(x: i3) i3 { return @addWithOverflow(x, 1)[0]; } export fn start() i32 { return f(3); }", "start", 0xfffffffc);
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: u32) u29 { return @truncate(x); }" ++ call, "start"));
     try tests.checkSource(&s, "fn f(x: u65) u32 { return @truncate(x); }" ++ call, "start", 1);
-    try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: u129) u32 { return @truncate(x); }" ++ call, "start"));
+    try tests.checkSource(&s, "fn f(x: u129) u32 { return @truncate(x); }" ++ call, "start", 1);
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(u129) u32;" ++ call, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: u129) u32 { return @truncate(x); }" ++ call, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(u32) u129;" ++ call, "start"));
     try tests.checkSource(&s, "fn f(x: i21) u32 { return @intCast(x); }" ++ call, "start", 1);
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: u22) u21 { return x; }" ++ call, "start"));
     try testing.expectError(error.ArgumentOutOfRange, s.begin("fn f(x: u21) u32 { return x; } export fn start() u32 { return f(0x200000); }", "start"));
@@ -1261,6 +1344,57 @@ test "word pair division checks both limbs in replay and linked code" {
     try testing.expectError(error.DivisionByZero, s.begin("export fn start() u8 { var x:u128 = 1; _=&x; return @intFromBool(x % 0 == 0); }", "start"));
     try testing.expectError(error.UnexpectedRemainder, s.begin("export fn start() u8 { return @intFromBool(@divExact(@as(i128,-7), 3) == 0); }", "start"));
     try testing.expectError(error.Overflow, s.begin("export fn start() u8 { return @intFromBool(@divTrunc(@as(i128,-0x80000000000000000000000000000000), -1) == 0); }", "start"));
+}
+
+test "indirect arithmetic widens either operand before reading the words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(a: i129, b: i201, c: u8, d: i96) u8 {
+        \\    if (@divFloor(a, b) != -2) return 1;
+        \\    if (@divTrunc(b, c) != 2) return 2;
+        \\    if (@rem(d, b) != -4) return 3;
+        \\    const sum = @addWithOverflow(a, b);
+        \\    if (sum[0] != -1 or sum[1] != 0) return 4;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(-7, 6, 3, -10); }
+    , "start", 42);
+}
+
+test "indirect division checks exactness before returning a fresh result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn check(comptime T: type, x: T, y: T) u8 {
+        \\    const q = @divExact(x, y);
+        \\    if (@divExact(x, q) != y) return 2;
+        \\    return @intFromBool(q == -(1 << 100));
+        \\}
+        \\fn rounded(comptime T: type, x: T, y: T) u8 {
+        \\    if (@divFloor(x, y) != -0x59b73b3384bb4f53e) return 3;
+        \\    if (@mod(x, y) != 0xa865030ba89db75eb8fe0ad75721808bc) return 4;
+        \\    return check(i200, -(1 << 180), 1 << 80);
+        \\}
+        \\export fn start() u8 {
+        \\    return rounded(i200, -0x66139af77cd9aafe12345678bcaafe2947c09f71a330be1234, 0x123456789abcdeff001122334455667788);
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 1, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 1 });
+    const prefix = "fn f(comptime T:type,x:T,y:T) u8 { return @intFromBool(@divExact(x,y) == 0); } export fn start() u8 { return f(i200,";
+    const inexact = prefix ++ "1 << 128, 1 << 129); }";
+    const trap = try s.compile(inexact, "start");
+    defer s.gpa.free(trap);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = inexact }}, "start", error.UnexpectedRemainder, trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+    try tests.checkSource(&s, prefix ++ "0,0); }", "start", error.DivisionByZero);
+    try tests.checkSource(&s, prefix ++ "-(1 << 199),-1); }", "start", error.Overflow);
+    try testing.expectError(error.UnexpectedRemainder, s.begin("export fn start() u8 { return @truncate(@divExact(@as(u200, 1 << 128), 1 << 129)); }", "start"));
+    try testing.expectError(error.Overflow, s.begin("export fn start() u8 { return @intFromBool(@divTrunc(@as(i200,-(1 << 199)), -1) == 0); }", "start"));
+    try testing.expectError(error.DivisionByZero, s.begin("fn f(comptime T:type,x:T) u8 { return @truncate(x / 0); } export fn start() u8 { return f(u200,1); }", "start"));
 }
 
 test "signed division distinguishes constant results and runtime faults" {

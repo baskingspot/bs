@@ -9,6 +9,8 @@ const memory = @import("memory");
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
+pub const division = @import("division");
+
 pub const Width = enum(u8) {
     byte = 8,
     word = 16,
@@ -531,6 +533,8 @@ pub const Value = struct {
         /// Returns the low quotient word; quotient_high immediately follows.
         divmod: [5]Ref,
         quotient_high,
+        /// Fresh destination, dividend and divisor, all by address. Returns dst.
+        divide_words: struct { args: [3]Ref, plan: division.Plan },
         check_exact: Ref,
         float_unary: struct { op: FloatUnary, operand: Ref },
         mul_add: [3]Ref,
@@ -988,6 +992,12 @@ pub const Function = struct {
                 },
                 .nonnegative => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
                 .check_overflow, .check_exact => |ref| if (v.width != .qword or try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch,
+                .divide_words => |d| {
+                    if (v.width != .qword or d.plan.bits <= 128) return error.WidthMismatch;
+                    for (d.args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
+                    const dst = f.values[d.args[0]].kind;
+                    if (dst != .alloc or dst.alloc.size < d.plan.bytes()) return error.InvalidRef;
+                },
                 .divmod => |args| {
                     if (v.width != .qword) return error.WidthMismatch;
                     for (args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
@@ -1131,6 +1141,16 @@ pub const Function = struct {
         for (f.values, 0..) |*v, i| {
             if (v.kind == .alloc) scratch[i] = 0;
         }
+    }
+
+    fn divideWords(plan: division.Plan, mem: *memory.Memory, dst: u64, lhs: u64, rhs: u64) !void {
+        var buffers: [3][8192]u8 = undefined;
+        const n = plan.bytes();
+        for ([_]u64{ lhs, rhs }, buffers[0..2]) |ptr, *buf| {
+            for (0..n / 8) |i| std.mem.writeInt(u64, buf[i * 8 ..][0..8], try mem.load(ptr + i * 8, 8), .little);
+        }
+        try plan.run(buffers[2][0..n], buffers[0][0..n], buffers[1][0..n]);
+        for (0..n / 8) |i| try mem.store(dst + i * 8, 8, std.mem.readInt(u64, buffers[2][i * 8 ..][0..8], .little));
     }
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
@@ -1298,6 +1318,10 @@ pub const Function = struct {
                         break :blk @intFromBool(b.op.overflowed(sign, prev.width, scratch[b.lhs], scratch[b.rhs]));
                     },
                     .copy, .widen => |ref| scratch[ref],
+                    .divide_words => |d| blk: {
+                        try divideWords(d.plan, mem, scratch[d.args[0]], scratch[d.args[1]], scratch[d.args[2]]);
+                        break :blk scratch[d.args[0]];
+                    },
                     .divmod => |args| blk: {
                         const a = @as(u128, scratch[args[1]]) << 64 | scratch[args[0]];
                         const b = @as(u128, scratch[args[3]]) << 64 | scratch[args[2]];

@@ -691,7 +691,7 @@ test "isolated blockers follow the failing declaration across files and reset be
         \\pub fn bad() void {
         \\    @compileError("first");
         \\}
-        \\pub fn wide(x: u256) void { _ = x; }
+        \\pub fn wide(x: [2]u128) void { _ = x; }
         \\pub fn run(x: f16) f16 {
         \\    return 1.0 +
         \\        @mulAdd(f16, x, x, 1);

@@ -117,7 +117,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .divmod or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
+                            if (body.kind == .call or body.kind == .divmod or body.kind == .divide_words or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null))
                             {
                                 f.args_intact = false;
@@ -193,7 +193,8 @@ const Frame = struct {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.args_intact = false;
                     },
-                    inline .divmod, .mul_add => |args| {
+                    inline .divmod, .mul_add, .divide_words => |payload, tag| {
+                        const args = if (tag == .divide_words) payload.args else payload;
                         for (args) |ref| try f.use(ref, true);
                         f.relocations += 1;
                         f.args_intact = false;
@@ -1390,16 +1391,22 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(operands[0]);
                     try e.put(.syscall);
                 },
-                .divmod => |args| {
+                inline .divmod, .divide_words => |payload, tag| {
+                    const args = if (tag == .divide_words) payload.args else payload;
                     for (args, 0..) |ref, reg| {
                         try e.load(ref);
                         try e.put(.{ .mov_arg_rax = @intCast(reg) });
                     }
-                    // __udivmodti4 takes b in RDX:RCX (low:high) and returns RDX:RAX.
-                    try e.put(.mov_rax_rdx);
-                    try e.put(.or_rax_rcx);
-                    try e.put(.{ .jnz_rel8 = 2 });
-                    try e.put(.ud2);
+                    if (tag == .divide_words) {
+                        try e.put(.{ .mov_eax = @bitCast(payload.plan) });
+                        try e.put(.{ .mov_arg_rax = 3 });
+                    } else {
+                        // __udivmodti4 takes b in RDX:RCX (low:high) and returns RDX:RAX.
+                        try e.put(.mov_rax_rdx);
+                        try e.put(.or_rax_rcx);
+                        try e.put(.{ .jnz_rel8 = 2 });
+                        try e.put(.ud2);
+                    }
                     try e.put(.{ .call_rel32 = 0 });
                     rel32[relocation] = e.bytes.items.len - 4;
                     relocation += 1;

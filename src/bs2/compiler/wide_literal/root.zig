@@ -8,6 +8,7 @@ const Limb = std.math.big.Limb;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const division = @import("division");
 const Int = @import("types").Int;
 const Small = Int.Literal;
 
@@ -178,17 +179,15 @@ pub const Number = union(enum) {
         return .{ .spill = .{ .value = n } };
     }
 
-    pub fn divTrunc(a: Number, arena: Allocator, b: Number) !Number {
+    pub fn divide(a: Number, arena: Allocator, op: division.Op, b: Number) !Number {
         var left: Buffer = undefined;
         var right: Buffer = undefined;
         const x = a.view(&left);
         const y = b.view(&right);
-        if (y.eqlZero()) return error.DivisionByZero;
-        var q = big.Mutable.init(try arena.alloc(Limb, x.limbs.len), 0);
-        var r = big.Mutable.init(try arena.alloc(Limb, y.limbs.len), 0);
+        var q = big.Mutable.init(try arena.alloc(Limb, x.limbs.len + 1), 0);
+        var r = big.Mutable.init(try arena.alloc(Limb, y.limbs.len + 1), 0);
         const scratch = try arena.alloc(Limb, big.calcDivLimbsBufferLen(x.limbs.len, y.limbs.len));
-        q.divTrunc(&r, x, y, scratch);
-        const n = q.toConst();
+        const n = try division.divide(op, x, y, &q, &r, scratch);
         if (n.fits(Small)) return .{ .small = try n.toInt(Small) };
         return .{ .spill = .{ .value = n } };
     }
@@ -305,9 +304,9 @@ test "arithmetic crosses the inline limit in both directions and enforces the ma
     const min: Number = .{ .small = std.math.minInt(Small) };
     const product = try min.arithmetic(alloc, .mul, max);
     try testing.expectEqual(.eq, (try product.arithmetic(alloc, .add, min)).order(try min.shiftLeft(alloc, 129)));
-    try testing.expectEqual(min.small, (try product.divTrunc(alloc, max)).small);
-    try testing.expectEqual(-1, (try product.divTrunc(alloc, try one.shiftLeft(alloc, 257))).small);
-    try testing.expectError(error.DivisionByZero, product.divTrunc(alloc, .{ .small = 0 }));
+    try testing.expectEqual(min.small, (try product.divide(alloc, .trunc, max)).small);
+    try testing.expectEqual(-1, (try product.divide(alloc, .trunc, try one.shiftLeft(alloc, 257))).small);
+    try testing.expectError(error.DivisionByZero, product.divide(alloc, .trunc, .{ .small = 0 }));
     try testing.expectEqual(0, (try product.arithmetic(alloc, .mul, .{ .small = 0 })).small);
     const limit = try one.shiftLeft(alloc, max_bits - 1);
     try testing.expectError(error.BudgetExceeded, limit.arithmetic(alloc, .add, limit));
