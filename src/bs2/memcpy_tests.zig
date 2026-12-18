@@ -404,6 +404,79 @@ test "memcpy reads independent arrays, literals and sentinel bytes in comptime b
     , "main");
 }
 
+test "memcpy updates comptime arrays through aliases without copying the endpoint" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const bytes =
+        \\export fn main() u8 {
+        \\    comptime var a: [2:7]u8 = @splat(19);
+        \\    const dst: [:7]u8 = &a;
+        \\    const src: []const u8 = &.{ 31, 42 };
+    ;
+    try s.begin(bytes ++
+        \\    @memcpy(dst, src);
+        \\    comptime {
+        \\        if (a[0] != 31) unreachable;
+        \\        if (dst[1] != 42) unreachable;
+        \\        if (a[2] != 7) unreachable;
+        \\    }
+        \\    return 0;
+        \\}
+    , "main");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(bytes ++ "@memcpy(dst, \"x\"); return src[0]; }", "main"));
+    try testing.expectError(error.RuntimeArgument, s.begin(bytes ++ "var b: [2]u8 = undefined; @memcpy(dst, &b); return src[0]; }", "main"));
+    try testing.expectError(error.RuntimeArgument, s.begin("extern fn cond() bool; " ++ bytes ++ "if (cond()) { @memcpy(dst, src); } return 0; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(bytes ++ "const bad: [:0]u8 = &a; @memcpy(bad, src); return dst[0]; }", "main"));
+    const types =
+        \\export fn main() u8 {
+        \\    const src: [2]type = .{ u32, bool };
+        \\    comptime var dst: [2]type = undefined;
+    ;
+    try s.begin(types ++
+        \\    @memcpy(&dst, &src);
+        \\    comptime {
+        \\        if (dst[0] != u32) unreachable;
+        \\        if (dst[1] != bool) unreachable;
+        \\    }
+        \\    return 0;
+        \\}
+    , "main");
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ "@memcpy(&dst, src[1..]); return 0; }", "main"));
+}
+
+test "zero-bit memcpy evaluates both endpoints and checks lengths even when aliased" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn end(id: u8) usize;
+        \\export fn main() u8 {
+        \\    var a: [3]void = @splat({});
+        \\    @memcpy(a[0..end(1)], a[0..end(2)]);
+        \\    comptime { if (a[2] != {}) unreachable; }
+        \\    return 17;
+        \\}
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    for (0..5) |n| {
+        var cells: [1]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const result = f.executeMemory(&.{}, &.{
+            .{ .arguments = &.{1}, .result = 2 },
+            .{ .arguments = &.{2}, .result = n },
+        }, scratch, 32, &mem, &.{});
+        switch (n) {
+            2 => try testing.expectEqual(17, try result),
+            4 => try testing.expectError(error.OutOfBounds, result),
+            else => try testing.expectError(error.ReachedUnreachable, result),
+        }
+    }
+}
+
 test "bounded copies reject static mismatches and immutable destinations" {
     var s = Session.init(gpa);
     defer s.deinit();

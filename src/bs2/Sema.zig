@@ -719,6 +719,7 @@ const Local = union(enum) {
     tuple: TupleValue,
     tuple_ref: []const Local,
     type_list: struct { values: []const Local, kind: enum { array, pointer, slice } },
+    array_snapshot: struct { cell: *ComptimeArray, slice: bool = false },
     empty_tuple_ptr: ir.Ref,
     tuple_storage: TupleStorage,
 
@@ -2082,6 +2083,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     };
     const outer = s.outer orelse return null;
     const local = try outer.findLocal(ref) orelse return null;
+    if (local == .array_snapshot) return local;
     if (s.address_bits == ref or s.query_depth != 0) switch (local) {
         inline .pointer, .optional_single, .field_address => |v, tag| {
             if (tag == .optional_single and v.present != null) return error.RuntimeArgument;
@@ -2188,6 +2190,8 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
             try s.comptimeBytes(if (empty) "" else try outer.knownBytes(seq))
         else if (empty)
             try s.initArray(.literal(seq.elem, &.{}, null), null, 0)
+        else if (seq.array and seq.elem == .scalar and seq.elem.scalar.zeroBit())
+            Local{ .sequence = try s.arrayStorage(seq.elem, try seq.fixedLen(outer), null) }
         else
             return error.RuntimeArgument;
         captured.sequence.array = seq.array;
@@ -4220,6 +4224,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 .alloc_comptime_mut => blk: {
                     if (init_store.lhs != ref) return unsupported;
                     const target = p.data(ptr).un_node.operand;
+                    if (try s.bindComptimeArray(ref, target, init_store.rhs)) continue;
                     if (target == .type_type) {
                         try s.bindComptimeType(ref, try s.typeInitializer(init_store.rhs));
                         continue;
@@ -11457,6 +11462,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     .sentinel_bits = try query.sentinelBits(ty.elem, ty.sentinel, depth + 1),
                 };
                 if (ty.passing.isMany()) return s.manyArgument(cast.operand, dst, depth + 1);
+                if (s.locals.get(cast.operand)) |local| if (local == .array_snapshot) {
+                    const cell = local.array_snapshot.cell;
+                    if (local.array_snapshot.slice or !dst.passing.isMutableSlice() or !cell.spec.elem.same(dst.elem) or cell.spec.sentinel != dst.sentinel()) return error.TypeMismatch;
+                    return .{ .array_snapshot = .{ .cell = cell, .slice = true } };
+                };
                 return .{ .sequence = try s.sequenceAs(cast.operand, dst, depth + 1) };
             }
             if (cast.operand.toIndex()) |op| if (try aggregate.referenceOperands(&p.zir, op)) |items| {
@@ -15014,10 +15024,13 @@ fn arraySplat(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) !?Local {
     if (!try s.isArrayType(target)) return null;
     const value = (try s.undefinedAggregate(ty)) orelse return null;
     if (value != .sequence) return error.UnsupportedBody;
-    try s.fillSplat(value.sequence, i, depth);
-    const seq = value.sequence;
-    if (seq.sentinel) |bits| try s.storeSentinel(seq.ptr, seq.elem.scalar, try seq.fixedLen(s), bits);
+    try s.initSplat(value.sequence, i, depth);
     return value;
+}
+
+fn initSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) !void {
+    try s.fillSplat(seq, i, depth);
+    if (seq.sentinel) |bits| try s.storeSentinel(seq.ptr, seq.elem.scalar, try seq.fixedLen(s), bits);
 }
 
 // Array and vector destinations already supply the lane type for AstGen's implicit cast.
@@ -17966,6 +17979,16 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const index = try s.tupleIndex(start_ref, depth, base.function_array.len);
         return .{ .function = base.function_array[index] };
     }
+    if (base == .array_snapshot and op == .elem_ptr_load) {
+        const cell = base.array_snapshot.cell;
+        const index = try s.tupleIndex(start_ref, depth, try Program.Array.storageCount(cell.spec.len, cell.spec.sentinel));
+        const value = if (index == cell.spec.len) cell.spec.sentinel.? else switch (cell.contents) {
+            .types => |values| return (values orelse return error.Uninitialized)[index],
+            .bytes => |bytes| bytes[index],
+            .fill => |b| b,
+        };
+        return .typed(.{ .integer = byte }, try s.coerce(.{ .literal = value }, byte));
+    }
     if (base == .type_list) {
         const values = base.type_list.values;
         if (op == .elem_ptr_load) return values[try s.tupleIndex(start_ref, depth, values.len)];
@@ -18450,6 +18473,51 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
     } } }));
 }
 
+// Whole-array copies can share immutable snapshots. Only the binding changes,
+// so an existing slice sees the new elements and retains its own endpoint.
+const ComptimeArray = struct {
+    runtime_depth: u32,
+    spec: LayoutQuery.ArraySpec,
+    contents: union(enum) { types: ?[]const Local, fill: u8, bytes: []const u8 },
+};
+
+fn bindComptimeArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !bool {
+    const p = &s.file.program;
+    const ty = (try p.typeOperand(target)).toIndex() orelse return false;
+    if (p.tag(ty) != .array_type and p.tag(ty) != .array_type_sentinel) return false;
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const spec = try query.arraySpec(ty.toRef());
+    var cell: ComptimeArray = .{ .runtime_depth = s.runtime_depth, .spec = spec, .contents = .{ .types = null } };
+    if (spec.elem == .type_value) {
+        if (rhs != .undef or s.evaluation.depth != 0) return error.UnsupportedBody;
+    } else {
+        if (!spec.elem.same(.{ .scalar = .{ .integer = byte } })) return false;
+        const i = rhs.toIndex() orelse return false;
+        if (p.tag(i) != .block_comptime) return false;
+        const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
+        const body = p.zir.bodySlice(block.end, block.data.body_len);
+        for (body) |step| switch (p.tag(step)) {
+            .typeof, .elem_type, .splat_op_result_ty, .as_node, .int, .splat, .break_inline => {},
+            else => return error.UnsupportedBody,
+        };
+        const splat = (try p.result(body)).toIndex() orelse return false;
+        if (p.tag(splat) != .splat) return false;
+        if (s.evaluation.depth != 0) {
+            const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel);
+            try s.initSplat(seq, splat, 0);
+            try s.bindMutableAggregate(ref, .{ .sequence = seq });
+            return true;
+        }
+        _ = try spec.elem.layout().array(try Program.Array.storageCount(spec.len, spec.sentinel));
+        const n = try p.integer(s.splatOperand(p.storeOperands(splat).rhs));
+        cell.contents = .{ .fill = std.math.cast(u8, n) orelse return error.Overflow };
+    }
+    const storage = try s.arena.create(ComptimeArray);
+    storage.* = cell;
+    try s.locals.put(s.arena, ref, .{ .array_snapshot = .{ .cell = storage } });
+    return true;
+}
+
 fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     const p = &s.file.program;
     if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != stmt) return error.UnsupportedBody;
@@ -18466,6 +18534,22 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         .field_ptr, .field_ptr_load => try s.infer(bin.lhs, 0, null),
         else => try s.localAt(bin.lhs, 0) orelse return error.UnsupportedBody,
     };
+    if (dest == .array_snapshot and p.tag(inst) == .memcpy) {
+        const cell = dest.array_snapshot.cell;
+        if (s.evaluation.depth != 0 or s.query_depth != 0 or s.runtime_depth != cell.runtime_depth) return error.RuntimeArgument;
+        if (cell.contents == .types) {
+            const src = try s.infer(bin.rhs, 0, null);
+            if (src != .type_list or src.type_list.values.len != cell.spec.len) return error.TypeMismatch;
+            if (src.type_list.kind == .array and !isAddress(p, bin.rhs.toIndex() orelse return error.TypeMismatch)) return error.TypeMismatch;
+            cell.contents = .{ .types = src.type_list.values };
+        } else {
+            const src = try s.sequenceArgument(bin.rhs, cell.spec.elem, .slice, 0);
+            const bytes = try s.knownBytes(src);
+            if (bytes.len != cell.spec.len) return error.TypeMismatch;
+            cell.contents = .{ .bytes = bytes };
+        }
+        return;
+    }
     if (dest == .union_array and p.tag(inst) == .memcpy) {
         const array = dest.union_array;
         if (!array.first.writable) return error.TypeMismatch;
