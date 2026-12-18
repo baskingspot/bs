@@ -290,6 +290,44 @@ fn checkFloatProgram(source: [:0]const u8) !void {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "switch arms accept nested unary float operations" {
+    try checkFloatProgram(
+        \\const Mode = enum { strict, approx, overflow };
+        \\fn tolerance(comptime mode: Mode, epsilon: f16) f16 {
+        \\    const value = switch (mode) {
+        \\        .strict => comptime unreachable,
+        \\        .approx => @sqrt(@abs(epsilon)),
+        \\        .overflow => @exp2(@log2(epsilon) * 0.4),
+        \\    };
+        \\    return value;
+        \\}
+        \\export fn main() u8 {
+        \\    if (tolerance(.approx, -0x1p-10) != 0x1p-5) return 1;
+        \\    if (tolerance(.overflow, 0x1p-10) != 0x1p-4) return 2;
+        \\    return 42;
+        \\}
+    );
+}
+
+test "switch arms preserve comptime operands under call argument coercions" {
+    try checkFloatProgram(
+        \\const Mode = enum { strict, approx, integer };
+        \\fn identity(comptime T: type, x: T) T { return x; }
+        \\fn pick(comptime mode: Mode, x: f32) f32 {
+        \\    return identity(f32, switch (mode) {
+        \\        .strict => comptime unreachable,
+        \\        .approx => x,
+        \\        .integer => comptime 1,
+        \\    });
+        \\}
+        \\export fn main() u8 {
+        \\    if (pick(.approx, 0.25) != 0.25) return 1;
+        \\    if (pick(.integer, 0.25) != 1) return 2;
+        \\    return 42;
+        \\}
+    );
+}
+
 test "mixed numeric arms select the float in either order" {
     try checkFloatProgram(
         \\fn check(t: bool, x: i65, f: f80) u8 {
