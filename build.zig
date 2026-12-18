@@ -2933,6 +2933,7 @@ fn mathRuntime(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
     const math = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-r", "--gc-sections", "-T" });
     math.addFileArg(b.addWriteFiles().add("runtime.ld", "SECTIONS { /DISCARD/ : { *(.debug*) } }"));
     inline for (ops) |op| math.addArgs(&.{ "-u", op, "-u", op ++ "f" });
+    math.addArgs(&.{ "-u", "__udivmodti4" });
     math.addFileArg(rt.getEmittedBin());
     math.addArg("-o");
     const tool = b.addExecutable(.{ .name = "math_object", .root_module = b.createModule(.{

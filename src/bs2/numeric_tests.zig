@@ -1027,6 +1027,91 @@ test "nested counts drive signed shifts, saturation and division before widening
     }
 }
 
+test "word pair division checks both limbs in replay and linked code" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ i65, i128, u128 }) |T| {
+        const signed = @typeInfo(T).int.signedness == .signed;
+        const Carrier = if (signed) i128 else u128;
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        const word = 1 << 64;
+        const inputs = [_]T{
+            min,                      min + 1,                      0,                                            1,                              3,                                 max - 1, max,
+            if (signed) -1 else word, if (signed) -2 else word + 2, if (T == i128) -(3 * word + 2) else word - 1, if (T == i65) -3 else word + 1, if (T == i128) -(word + 1) else 2,
+        };
+        // Exact integers keep min / -1 and the negation in ceil representable.
+        const answers = comptime blk: {
+            @setEvalBranchQuota(10000);
+            const Answer = error{ DivisionByZero, Overflow, UnexpectedRemainder }!T;
+            var table: [inputs.len][inputs.len][6]Answer = undefined;
+            for (inputs, &table) |a, *row| for (inputs, row) |b, *cell| {
+                const x: comptime_int = a;
+                const y: comptime_int = b;
+                if (y == 0) {
+                    @memset(cell, error.DivisionByZero);
+                    continue;
+                }
+                for (.{ @divTrunc(x, y), @divFloor(x, y), -@divFloor(-x, y), @rem(x, y), @mod(x, y), @divTrunc(x, y) }, 0..) |v, n| {
+                    cell[n] = if (v < min or v > max) error.Overflow else if (n == 5 and v * y != x) error.UnexpectedRemainder else v;
+                }
+            };
+            break :blk table;
+        };
+        for ([_][]const u8{ "@divTrunc(x,y)", "@divFloor(x,y)", "@divCeil(x,y)", "@rem(x,y)", "@mod(x,y)", "@divExact(x,y)" }, 0..) |op, index| {
+            var arena = std.heap.ArenaAllocator.init(s.gpa);
+            defer arena.deinit();
+            const source = try arena.allocator().printSentinel(
+                \\fn check(x: {0s}, y: {0s}, expected: {0s}) u8 {{ return @intFromBool({1s} == expected); }}
+                \\export fn start() u8 {{ return check(1, 1, 1); }}
+            , .{ @typeName(T), op }, 0);
+            try s.begin(source, "start");
+            defer s.cancel();
+            const job = while (try s.next(arena.allocator())) |job| {
+                if (job.input.values[0].kind == .parameter) break job;
+            } else return error.MissingFunction;
+            const replay = try job.input.prepareReplay();
+            const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+            var cells: [16]memory.Cell = undefined;
+            for (inputs, &answers) |x, *row| for (inputs, row) |y, *cell| {
+                errdefer print("{s} {s}, x={d}, y={d}\n", .{ @typeName(T), op, x, y });
+                const expected = cell[index];
+                const args: [6]u64 = @bitCast([_]Carrier{ x, y, expected catch 0 });
+                var mem = memory.Memory.init(&cells);
+                const result = replay.executeMemory(&args, &.{}, scratch, 16, &mem, &.{});
+                if (expected) |_| try testing.expectEqual(1, try result) else |err| try testing.expectError(err, result);
+            };
+        }
+    }
+    // One linked image checks both return registers, the out pointer and
+    // live arguments across successive compiler-rt calls.
+    const example =
+        \\fn check(x: u128, y: u128, a: i128, b: i128) u8 {
+        \\    if (x / y != 0x10000000000000001) return 1;
+        \\    if (x % (y + 3) != 3) return 2;
+        \\    if (@divCeil(x, y + 1) != 0x10000000000000000) return 3;
+        \\    if (@divExact(x, y + 2) != y) return 4;
+        \\    if (@rem(a, b) != -0x10000000000000000) return 5;
+        \\    if (@divFloor(a, b) != -3 or @divCeil(a, -b) != 3) return 6;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return check(0xffffffffffffffffffffffffffffffff, 0xffffffffffffffff, -0x30000000000000002, 0x10000000000000001); }
+    ;
+    const image = try s.compile(example, "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 0 });
+    const zero = "fn f(x: u128) u8 { return @truncate(1 / x); } export fn start() u8 { return f(0); }";
+    const trap = try s.compile(zero, "start");
+    defer s.gpa.free(trap);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = zero }}, "start", error.DivisionByZero, trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+    try testing.expectError(error.DivisionByZero, s.begin("export fn start() u8 { var x:u128 = 1; _=&x; return @intFromBool(x % 0 == 0); }", "start"));
+    try testing.expectError(error.UnexpectedRemainder, s.begin("export fn start() u8 { return @intFromBool(@divExact(@as(i128,-7), 3) == 0); }", "start"));
+    try testing.expectError(error.Overflow, s.begin("export fn start() u8 { return @intFromBool(@divTrunc(@as(i128,-0x80000000000000000000000000000000), -1) == 0); }", "start"));
+}
+
 test "signed division distinguishes constant results and runtime faults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

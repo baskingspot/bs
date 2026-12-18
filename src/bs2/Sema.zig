@@ -7777,7 +7777,6 @@ fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide, flag: ?*ir.Ref) !Wi
             const op = @field(ir.Op, @tagName(bitwise));
             return .{ .ty = a.ty, .lo = try s.wordOp(op, a.lo, b.lo), .hi = try s.wordOp(op, a.hi, b.hi) };
         },
-        .div => return error.UnsupportedExpression,
         else => unreachable,
     };
     const lo, const carry = try s.wordWithFlag(op, .unsigned, a.lo, b.lo);
@@ -7800,15 +7799,76 @@ fn applySign(s: *Sema, x: Wide, mask: ir.Ref) !Wide {
     return .{ .ty = x.ty, .lo = lo, .hi = try s.wordOp(.sub_wrap, top, borrow) };
 }
 
+fn wideMagnitude(s: *Sema, x: Wide) !struct { Wide, ir.Ref } {
+    const sign = try s.shiftWord(x.hi, .right_signed, .{ .literal = 63 });
+    return .{ try s.applySign(x, sign), sign };
+}
+
+fn wideDivision(s: *Sema, tag: Inst.Tag, lhs: Wide, rhs: Wide) !Wide {
+    const ty = lhs.ty;
+    const signed = ty.signedness() == .signed;
+    if (s.knownWide(rhs)) |y| {
+        if (y == 0) {
+            s.reason = .division_by_zero;
+            return error.DivisionByZero;
+        }
+        if (s.knownWide(lhs)) |x| {
+            const result = try s.arithmetic(null, tag, .{ .literal = x }, .{ .literal = y });
+            if (!ty.fits(result.literal)) {
+                s.reason = .{ .overflow = .{ .bits = ty.bits(), .signed = signed } };
+                return error.Overflow;
+            }
+            return s.wideOperand(.{ .integer = result }, ty);
+        }
+    }
+    if (signed and (tag == .div or tag == .mod_rem)) return error.UnsupportedSignedDivision;
+
+    const zero = try s.add(try s.constant(0, usize_type));
+    const a, const left = if (signed) try s.wideMagnitude(lhs) else .{ lhs, zero };
+    const b, const right = if (signed) try s.wideMagnitude(rhs) else .{ rhs, zero };
+    const negative = if (signed) try s.wordOp(.xor, left, right) else zero;
+    const dst = try s.stackSpace(.{ .size = 16, .alignment = 16 });
+    try s.bindMath("__udivmodti4");
+    var q: Wide = .{
+        .ty = ty,
+        .lo = try s.add(.{ .width = .qword, .kind = .{ .divmod = .{ a.lo, a.hi, b.lo, b.hi, dst } } }),
+        .hi = try s.add(.{ .width = .qword, .kind = .quotient_high }),
+    };
+    const remainder = tag == .mod or tag == .rem or tag == .mod_rem;
+    if (signed and !remainder) {
+        // Only min / -1 produces a positive magnitude with the sign bit set.
+        const positive = try s.wordOp(.xor, negative, try s.add(try s.constant(std.math.maxInt(u64), usize_type)));
+        const overflow = try s.shiftWord(try s.wordOp(.bit_and, q.hi, positive), .right, .{ .literal = ty.bits() - 65 });
+        _ = try s.add(.{ .width = .qword, .kind = .{ .check_overflow = overflow } });
+        q = try s.applySign(q, negative);
+    }
+    if (tag == .div or tag == .div_trunc or (!signed and tag == .div_floor)) return q;
+    const magnitude = (try s.loadWide(dst, ty)).wide;
+    const r = if (signed and remainder) try s.applySign(magnitude, left) else magnitude;
+    if (remainder and (!signed or tag == .rem)) return r;
+    const discarded = try s.wordOp(.bit_or, magnitude.lo, magnitude.hi);
+    if (tag == .div_exact) {
+        _ = try s.add(.{ .width = .qword, .kind = .{ .check_exact = discarded } });
+        return q;
+    }
+    // Floor and modulo adjust opposite signs. Ceiling adjusts like signs.
+    const nonzero = try s.nonzeroMask(discarded);
+    const floor = try s.wordOp(.bit_and, nonzero, negative);
+    if (tag == .mod) {
+        const delta: Wide = .{ .ty = ty, .lo = try s.wordOp(.bit_and, rhs.lo, floor), .hi = try s.wordOp(.bit_and, rhs.hi, floor) };
+        return s.wideArithmetic(.addwrap, r, delta, null);
+    }
+    const mask = if (tag == .div_ceil) try s.wordOp(.xor, nonzero, floor) else floor;
+    return s.wideArithmetic(if (tag == .div_ceil) .subwrap else .addwrap, q, .{ .ty = ty, .lo = mask, .hi = mask }, null);
+}
+
 fn wideProduct(s: *Sema, lhs: Wide, rhs: Wide, tag: Inst.Tag, flag: ?*ir.Ref) !Wide {
     var a = lhs;
     var b = rhs;
     var negative: ?ir.Ref = null;
     if (tag != .mulwrap and a.ty.signedness() == .signed) {
-        const left = try s.shiftWord(a.hi, .right_signed, .{ .literal = 63 });
-        const right = try s.shiftWord(b.hi, .right_signed, .{ .literal = 63 });
-        a = try s.applySign(a, left);
-        b = try s.applySign(b, right);
+        a, const left = try s.wideMagnitude(lhs);
+        b, const right = try s.wideMagnitude(rhs);
         negative = try s.wordOp(.xor, left, right);
     }
     const lo = try s.wordOp(.mul_wrap, a.lo, b.lo);
@@ -7973,13 +8033,16 @@ fn wideShiftRight(s: *Sema, lhs: Wide, count: ir.Ref) !Wide {
     };
 }
 
+fn bindMath(s: *Sema, name: []const u8) !void {
+    if (s.evaluation.depth != 0) return;
+    try s.bindings.append(s.arena, s.inlineData(.{ .math = name }));
+    s.next_order += 1;
+}
+
 fn floatUnary(s: *Sema, op: ir.FloatUnary, operand: ir.Ref) !ir.Ref {
     const input = s.values.items[operand];
     if (input.kind == .constant) return s.add(.{ .width = input.width, .kind = .{ .constant = op.bits(input.width, input.kind.constant, true) } });
-    if (s.evaluation.depth == 0) if (op.libcall(input.width)) |name| {
-        try s.bindings.append(s.arena, s.inlineData(.{ .math = name }));
-        s.next_order += 1;
-    };
+    if (op.libcall(input.width)) |name| try s.bindMath(name);
     return s.add(.{ .width = input.width, .kind = .{ .float_unary = .{ .op = op, .operand = operand } } });
 }
 
@@ -8205,7 +8268,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (value != .float) return error.TypeMismatch;
             return .{ .float = try s.floatSign(value.float, tag == .abs) };
         },
-        .add, .sub, .mul, .div, .bit_and, .bit_or, .xor, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => |tag| {
+        .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .bit_and, .bit_or, .xor, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => |tag| {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else try s.infer(bin.lhs, depth + 1, null);
             const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else try s.infer(bin.rhs, depth + 1, null);
@@ -8222,7 +8285,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (lhs == .wide or rhs == .wide) {
                 const ty = widePeer(lhs, rhs);
-                return .{ .wide = try s.wideArithmetic(tag, try s.wideOperand(lhs, ty), try s.wideOperand(rhs, ty), null) };
+                const a = try s.wideOperand(lhs, ty);
+                const b = try s.wideOperand(rhs, ty);
+                return .{ .wide = switch (tag) {
+                    .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => try s.wideDivision(tag, a, b),
+                    else => try s.wideArithmetic(tag, a, b, null),
+                } };
             }
             if (tag == .bit_and or tag == .bit_or or tag == .xor) {
                 if (!lhs.integerVector() or !rhs.integerVector()) return error.TypeMismatch;

@@ -110,7 +110,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
+                            if (body.kind == .call or body.kind == .divmod or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null))
                             {
                                 f.args_intact = false;
@@ -185,6 +185,12 @@ const Frame = struct {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.args_intact = false;
                     },
+                    .divmod => |args| {
+                        for (args) |ref| try f.use(ref, true);
+                        f.relocations += 1;
+                        f.args_intact = false;
+                    },
+                    .quotient_high => {},
                     .unary => |u| try f.use(u.operand, false),
                     .float_unary => |u| {
                         try f.use(u.operand, false);
@@ -219,7 +225,7 @@ const Frame = struct {
                         try f.use(if (vector) b.rhs.ref else b.rhs, false);
                         if (tag == .and_bytes) try f.reserve(b.dst);
                     },
-                    .copy, .widen, .widen_signed, .nonnegative, .check_overflow, .float_cast => |ref| try f.use(ref, false),
+                    .copy, .widen, .widen_signed, .nonnegative, .check_overflow, .check_exact, .float_cast => |ref| try f.use(ref, false),
                     .narrow_signed => |n| try f.use(n.operand, false),
                     .narrow => |n| try f.use(n.operand, false),
                 }
@@ -1347,6 +1353,21 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(operands[0]);
                     try e.put(.syscall);
                 },
+                .divmod => |args| {
+                    for (args, 0..) |ref, reg| {
+                        try e.load(ref);
+                        try e.put(.{ .mov_arg_rax = @intCast(reg) });
+                    }
+                    // __udivmodti4 takes b in RDX:RCX (low:high) and returns RDX:RAX.
+                    try e.put(.mov_rax_rdx);
+                    try e.put(.or_rax_rcx);
+                    try e.put(.{ .jnz_rel8 = 2 });
+                    try e.put(.ud2);
+                    try e.put(.{ .call_rel32 = 0 });
+                    rel32[relocation] = e.bytes.items.len - 4;
+                    relocation += 1;
+                },
+                .quotient_high => try e.put(.mov_rax_rdx),
                 .call => |args| {
                     const operands = input.arguments[args.start..][0..args.len];
                     var outgoing: sysv.Arguments = .empty;
@@ -1504,7 +1525,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(ref);
                     try e.signExtend(input.values[ref].width);
                 },
-                .check_overflow => |ref| {
+                .check_overflow, .check_exact => |ref| {
                     try e.load(ref);
                     try e.put(.mov_rcx_rax);
                     try e.put(.test_rcx_rcx);

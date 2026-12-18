@@ -60,7 +60,7 @@ pub fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u
     try testing.expectEqualSlices(u8, image, actual);
 }
 
-pub const Outcome = error{ Overflow, OutOfRange, OutOfBounds, ReachedUnreachable, UnexpectedRemainder }!u64;
+pub const Outcome = error{ Overflow, OutOfRange, OutOfBounds, ReachedUnreachable, UnexpectedRemainder, DivisionByZero }!u64;
 
 pub fn checkSource(s: *Session, source: [:0]const u8, entry: []const u8, expected: Outcome) !void {
     try checkFiles(s, &.{.{ .path = "root.zig", .bytes = source }}, entry, expected);
@@ -115,11 +115,16 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
         var call_count: usize = 0;
         var n: usize = 0;
         for (body.values, 0..) |v, site| {
-            if (v.kind == .float_unary) if (v.kind.float_unary.op.libcall(v.width)) |name| {
+            const runtime: ?[]const u8 = switch (v.kind) {
+                .float_unary => |u| u.op.libcall(v.width),
+                .divmod => "__udivmodti4",
+                else => null,
+            };
+            if (runtime) |name| {
                 if (n == unit.relocations.len or unit.relocations[n].kind != .call or !std.mem.eql(u8, name, unit.relocations[n].target)) return error.RelocationMismatch;
                 n += 1;
                 continue;
-            };
+            }
             if (v.kind != .call and v.kind != .data) continue;
             if (v.kind == .call and v.kind.call.target != null) continue;
             if (n == unit.relocations.len) return error.RelocationMismatch;

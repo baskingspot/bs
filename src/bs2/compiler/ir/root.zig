@@ -506,6 +506,11 @@ pub const Value = struct {
         reduce_mask: struct { mask: Ref, op: Reduce },
         /// Lowest or highest true lane, or the false-lane splat for an empty mask.
         scan_mask: struct { mask: Ref, empty: u8, reverse: bool },
+        /// Unsigned dividend and divisor, low words first, then remainder storage.
+        /// Returns the low quotient word; quotient_high immediately follows.
+        divmod: [5]Ref,
+        quotient_high,
+        check_exact: Ref,
         float_unary: struct { op: FloatUnary, operand: Ref },
         float_binary: struct { op: FloatOp, lhs: Ref, rhs: Ref },
         float_compare: struct { op: std.math.CompareOperator, lhs: Ref, rhs: Ref },
@@ -949,7 +954,18 @@ pub const Function = struct {
                     if (c.bits == 0 or Width.forBits(c.bits) != from or v.width != .byte) return error.WidthMismatch;
                 },
                 .nonnegative => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
-                .check_overflow => |ref| if (v.width != .qword or try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch,
+                .check_overflow, .check_exact => |ref| if (v.width != .qword or try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch,
+                .divmod => |args| {
+                    if (v.width != .qword) return error.WidthMismatch;
+                    for (args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
+                    const dst = f.values[args[4]].kind;
+                    if (dst != .alloc or dst.alloc.size < 16 or dst.alloc.alignment < 16) return error.InvalidRef;
+                    if (i + 1 >= f.blocks[index].end or f.values[i + 1].kind != .quotient_high) return error.InvalidRef;
+                },
+                .quotient_high => {
+                    if (v.width != .qword) return error.WidthMismatch;
+                    if (i == f.start(index) or f.values[i - 1].kind != .divmod) return error.InvalidRef;
+                },
 
                 .shift => |s| {
                     if (try f.widthOf(chain, index, i, s.operand) != v.width) return error.WidthMismatch;
@@ -1238,6 +1254,19 @@ pub const Function = struct {
                         break :blk @intFromBool(b.op.overflowed(sign, prev.width, scratch[b.lhs], scratch[b.rhs]));
                     },
                     .copy, .widen => |ref| scratch[ref],
+                    .divmod => |args| blk: {
+                        const a = @as(u128, scratch[args[1]]) << 64 | scratch[args[0]];
+                        const b = @as(u128, scratch[args[3]]) << 64 | scratch[args[2]];
+                        if (b == 0) return error.DivisionByZero;
+                        const q = a / b;
+                        const r = a % b;
+                        try mem.store(scratch[args[4]], 8, @truncate(r));
+                        try mem.store(scratch[args[4]] + 8, 8, @intCast(r >> 64));
+                        scratch[i + 1] = @intCast(q >> 64);
+                        break :blk @truncate(q);
+                    },
+                    .quotient_high => scratch[i],
+                    .check_exact => |ref| if (scratch[ref] != 0) return error.UnexpectedRemainder else 0,
                     .check_overflow => |ref| if (scratch[ref] != 0) return error.Overflow else 0,
                     .nonnegative => |ref| if (v.width.signedValue(scratch[ref]) < 0) return error.OutOfRange else scratch[ref],
                     .widen_signed => |ref| @as(u64, @bitCast(f.values[ref].width.signedValue(scratch[ref]))) & v.width.mask(),
