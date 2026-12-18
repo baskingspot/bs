@@ -2865,16 +2865,6 @@ pub const Signature = struct {
         };
     }
 
-    // Half values can specialize a function but have no machine calling convention.
-    pub fn checkFloatAbi(sig: *const Signature) !void {
-        if (sig.result == .scalar and sig.result.scalar == .float and sig.result.scalar.float == .word) return error.UnsupportedSignature;
-        for (0..sig.count) |i| {
-            if (!sig.runtime(i) or sig.callbacks.isSet(i) or sig.named_params.isSet(i)) continue;
-            const elem = sig.parameter(i).elem;
-            if (elem == .scalar and elem.scalar == .float and elem.scalar.float == .word) return error.UnsupportedSignature;
-        }
-    }
-
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
@@ -3485,6 +3475,9 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
     };
     var sig: Signature = .init(info.total_params_len, result_type, &.{});
     sig.floats.result = decl.linkage != .normal and sig.result == .scalar and sig.result.scalar == .float;
+    // Private functions pass binary16 in integer slots. SysV XMM slots
+    // still support only single and double precision.
+    if (sig.floats.result and sig.result.scalar.float == .word) return error.UnsupportedSignature;
     var slots: u8 = 0;
     for (params, 0..) |param, index| {
         errdefer site.* = .{ .parameter = index };
@@ -3611,7 +3604,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             break :blk try resolver.resolve(index, ref, &passing);
         };
         if (decl.linkage == .@"export" and elem == .record) return error.UnsupportedSignature;
-        if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) sig.floats.args.set(index);
+        if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) {
+            if (elem.scalar.float == .word) return error.UnsupportedSignature;
+            sig.floats.args.set(index);
+        }
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
         sig.setElement(index, elem);

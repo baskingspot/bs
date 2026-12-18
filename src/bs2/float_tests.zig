@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -12,6 +13,110 @@ const from_bits =
     \\    return @bitCast(@as(U, bits));
     \\}
 ;
+
+test "binary16 keeps its identity and rounds at each operation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn half(x: anytype) bool {
+        \\    const T = @TypeOf(x);
+        \\    return T == f16 and @bitSizeOf(T) == 16 and @sizeOf(T) == 2 and @typeInfo(T).float.bits == 16;
+        \\}
+        \\fn delta(x: f16, y: f16) f16 { return (x + y) - x; }
+        \\fn check(n: u16, d: f64) u8 {
+        \\    var x: f16 = @floatFromInt(n);
+        \\    x += 1;
+        \\    if (!half(x) or half(d)) return 1;
+        \\    if (@as(u16, @intFromFloat(x)) != 2048) return 2;
+        \\    if (@as(u16, @bitCast(delta(x, 1))) != 0) return 3;
+        \\    if (@as(u16, @bitCast(@as(f16, @floatCast(d)))) != 0x3c01) return 4;
+        \\    if (@TypeOf(x, d) != f64 or @TypeOf(@as(f32, 1), x) != f32) return 5;
+        \\    return 42;
+        \\}
+        \\export fn answer() u8 { return check(2048, 0x1.0020000000001p0); }
+    , "answer", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("fn bad(x: f32) f16 { return x; } export fn answer() u16 { return @bitCast(bad(1)); }", "answer"));
+}
+
+test "binary16 arithmetic distinguishes propagated and synthesized NaNs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(x: f16, y: f16, z: f16) u8 {
+        \\    if (@as(u16, @bitCast(x - y)) != 0xfe01) return 1;
+        \\    if (@as(u16, @bitCast(y + z)) != 0x7e01) return 2;
+        \\    if (@as(u16, @bitCast(x / x)) != 0x7e00) return 3;
+        \\    if (@as(u16, @bitCast(z * x)) != 0xfe22) return 4;
+        \\    return 42;
+        \\}
+        \\export fn answer() u8 { return check(0, @bitCast(@as(u16, 0x7c01)), @bitCast(@as(u16, 0xfe22))); }
+    , "answer", 42);
+}
+
+test "native binary16 narrowing rounds both neighbors of every midpoint" {
+    inline for (.{ f32, f64 }, .{ u32, u64 }) |F, U| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin("export fn f(raw: " ++ @typeName(U) ++ ") u16 { const x: " ++ @typeName(F) ++ " = @bitCast(raw); return @bitCast(@as(f16, @floatCast(x))); } export fn start() u8 { return @truncate(f(0)); }", "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const page = try numeric.mapLeaf((try s.next(arena.allocator())).?);
+        defer std.posix.munmap(page);
+        const run: *const fn (U) callconv(.c) u16 = @ptrCast(page.ptr);
+        for (0..0x7c00) |i| {
+            const lo: u16 = @intCast(i);
+            const a: F = @as(f16, @bitCast(lo));
+            const b: F = if (lo == 0x7bff) 65536 else @as(f16, @bitCast(lo + 1));
+            const mid: U = @bitCast((a + b) / 2);
+            for ([_]U{ mid - 1, mid, mid + 1 }) |raw| {
+                const expected: u16 = @bitCast(@as(f16, @floatCast(@as(F, @bitCast(raw)))));
+                try testing.expectEqual(expected, run(raw));
+                try testing.expectEqual(expected | 0x8000, run(raw | (1 << (@bitSizeOf(U) - 1))));
+            }
+        }
+    }
+}
+
+test "binary16 casts and unary operations agree in replay and machine code on every encoding" {
+    inline for (.{ "@as(f32, @floatCast(x))", "@as(f64, @floatCast(x))", "@sqrt(x)", "@ceil(x)", "@floor(x)", "@trunc(x)", "@round(x)" }, 0..) |expr, i| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const U = if (i == 0) u32 else if (i == 1) u64 else u16;
+        try s.begin("export fn f(raw: u16) " ++ @typeName(U) ++ " { const x: f16 = @bitCast(raw); return @bitCast(" ++ expr ++ "); } export fn start() u8 { return @truncate(f(0)); }", "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const page = try numeric.mapLeaf(job);
+        defer std.posix.munmap(page);
+        const run: *const fn (u16) callconv(.c) U = @ptrCast(page.ptr);
+        for (0..65536) |raw| {
+            const bits: u16 = @intCast(raw);
+            const x: f16 = @bitCast(bits);
+            // The host may have F16C, whose signaling NaN behavior differs
+            // from Zig's software helpers on the x86-64-v2 target.
+            const expected: U = if (std.math.isNan(x)) switch (i) {
+                0 => (@as(u32, bits & 0x8000) << 16) | 0x7f800000 | (@as(u32, bits & 1023) << 13),
+                1 => (@as(u64, bits & 0x8000) << 48) | 0x7ff0000000000000 | (@as(u64, bits & 1023) << 42),
+                2 => 0x7e00,
+                6 => bits | 0x200,
+                else => bits,
+            } else switch (i) {
+                0 => @bitCast(@as(f32, x)),
+                1 => @bitCast(@as(f64, x)),
+                2 => if (x < 0) 0x7e00 else @bitCast(@sqrt(x)),
+                3 => @bitCast(@ceil(x)),
+                4 => @bitCast(@floor(x)),
+                5 => @bitCast(@trunc(x)),
+                6 => @bitCast(@round(x)),
+                else => unreachable,
+            };
+            try testing.expectEqual(@as(u64, expected), try replay.execute(&.{bits}, &.{}, scratch, 1));
+            try testing.expectEqual(expected, run(bits));
+        }
+    }
+}
 
 test "half type and typed value specializations stay distinct across edits" {
     var s = Session.init(testing.allocator);
@@ -679,8 +784,6 @@ test "unsupported float signatures and implicit reinterpretation stay rejected" 
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() callconv(.naked) f64 { return 1.0; }" ++ start, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: f16) u16 { return @bitCast(x); }" ++ start, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() f16 { return 1.0; }" ++ start, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: anytype) u16 { return @bitCast(x); } export fn start() u16 { return f(@as(f16, 1)); }", "start"));
-    try testing.expectError(error.UnsupportedExpression, s.begin("export fn f(x: u16) u16 { const y: f16 = @bitCast(x); return @bitCast(y + 1); }" ++ start, "start"));
     inline for (.{ "2049", "65536", "@as(f32, 0x1.002p0)" }) |value| {
         try testing.expectError(error.TypeMismatch, s.begin("export fn start() u16 { const x: f16 = " ++ value ++ "; return @bitCast(x); }", "start"));
     }

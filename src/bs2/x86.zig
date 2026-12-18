@@ -555,10 +555,170 @@ const Emitter = struct {
         try e.put(if (width == .qword) .{ .movq_xmm_rax = reg } else .{ .movd_xmm_eax = reg });
     }
 
+    fn widenHalf(e: *Emitter, to: ir.Width) !void {
+        const wide = to == .qword;
+        const bias: u32 = if (wide) 1023 else 127;
+        try e.put(.mov_rcx_rax);
+        try e.put(.{ .and_ecx = 0x8000 });
+        try e.put(.{ .and_eax = 0x7fff });
+        try e.put(.{ .cmp_eax = 0x400 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        const subnormal = e.bytes.items.len;
+        // Rebase the exponent before shifting the fraction into place. All
+        // ones maps to all ones without quieting a signaling NaN.
+        try e.put(.{ .cmp_eax = 0x7c00 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        const normal = e.bytes.items.len;
+        try e.put(.{ .add_eax = (bias - 15) << 10 });
+        try e.bind(normal, e.bytes.items.len);
+        try e.put(.{ .add_eax = (bias - 15) << 10 });
+        try e.put(.{ .shl_rax = if (wide) 42 else 13 });
+        try e.put(.{ .jmp_rel32 = 0 });
+        const sign = e.bytes.items.len;
+        try e.bind(subnormal, e.bytes.items.len);
+        // One ulp at 0.5f is exactly the binary16 subnormal step, 2^-24.
+        try e.put(.{ .or_eax = 0x3f000000 });
+        try e.toXmm(.dword, .xmm0);
+        try e.put(.{ .mov_eax = 0x3f000000 });
+        try e.toXmm(.dword, .xmm1);
+        try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = .single, .op = .sub } });
+        if (wide) try e.put(.cvtss2sd_xmm0_xmm0);
+        try e.fromXmm(to, .xmm0);
+        try e.bind(sign, e.bytes.items.len);
+        try e.put(.{ .shl_rcx = if (wide) 48 else 16 });
+        try e.put(.or_rax_rcx);
+    }
+
+    fn halfBinary(e: *Emitter, op: ir.FloatOp, lhs: ir.Ref, rhs: ir.Ref) !void {
+        // Zig's software helpers propagate the first NaN (sub negates rhs),
+        // but synthesize positive NaN on invalid operations, unlike SSE.
+        var nan: [2]usize = undefined;
+        for ([_]ir.Ref{ lhs, rhs }, 0..) |ref, i| {
+            try e.load(ref);
+            try e.widen(.word);
+            if (i == 1 and op == .sub) try e.put(.{ .xor_eax = 0x8000 });
+            try e.put(.mov_ecx_eax);
+            try e.put(.{ .and_eax = 0x7fff });
+            try e.put(.{ .cmp_eax = 0x7c00 });
+            try e.put(.mov_eax_ecx);
+            try e.put(.{ .jcc_rel32 = .{ .condition = .above, .displacement = 0 } });
+            nan[i] = e.bytes.items.len;
+            try e.widenHalf(.dword);
+            if (i == 0) try e.put(.mov_r10_rax);
+        }
+        try e.toXmm(.dword, .xmm1);
+        try e.put(.mov_rax_r10);
+        try e.toXmm(.dword, .xmm0);
+        try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = .single, .op = switch (op) {
+            .add, .sub => .add,
+            .mul => .mul,
+            .div => .div,
+            .min, .max => unreachable,
+        } } });
+        try e.fromXmm(.dword, .xmm0);
+        try e.narrowHalf(.dword);
+        try e.put(.{ .cmp_eax = 0xfe00 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .ne, .displacement = 0 } });
+        const done = e.bytes.items.len;
+        try e.put(.{ .mov_eax = 0x7e00 });
+        for (nan) |after| try e.bind(after, e.bytes.items.len);
+        try e.put(.{ .or_eax = 0x200 });
+        try e.bind(done, e.bytes.items.len);
+    }
+
+    fn narrowHalf(e: *Emitter, from: ir.Width) !void {
+        // f32 extends exactly. Never pass f64 through f32 on the way down.
+        if (from == .dword) {
+            try e.toXmm(.dword, .xmm0);
+            try e.put(.cvtss2sd_xmm0_xmm0);
+            try e.fromXmm(.qword, .xmm0);
+        }
+        try e.put(.mov_r10_rax);
+        try e.put(.{ .mov_rdx = 0x7fffffffffffffff });
+        try e.put(.and_rax_rdx);
+        try e.put(.{ .mov_rdx = @bitCast(@as(f64, 65520)) });
+        try e.put(.cmp_rax_rdx);
+        try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
+        const overflow = e.bytes.items.len;
+        try e.put(.{ .mov_rdx = @bitCast(@as(f64, 0x1p-14)) });
+        try e.put(.cmp_rax_rdx);
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        const subnormal = e.bytes.items.len;
+        // Discard 42 bits. Add half a step minus one, plus the retained
+        // low bit so that only odd ties round up. Carry may raise the exponent.
+        try e.put(.mov_rcx_rax);
+        try e.put(.{ .shr_rcx = 42 });
+        try e.put(.{ .and_ecx = 1 });
+        try e.put(.add_rax_rcx);
+        try e.put(.mov_rcx_rax);
+        try e.put(.{ .mov_rax = (1 << 41) - 1 });
+        try e.put(.add_rax_rcx);
+        try e.put(.{ .shr_rax = 42 });
+        try e.put(.{ .sub_eax = (1023 - 15) << 10 });
+        try e.put(.{ .jmp_rel32 = 0 });
+        const normal_done = e.bytes.items.len;
+        try e.bind(subnormal, e.bytes.items.len);
+        // One ulp at 2^28 in f64 is 2^-24. The add rounds once to that grid.
+        try e.toXmm(.qword, .xmm0);
+        try e.floatLimit(0x1p28);
+        try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = .double, .op = .add } });
+        try e.fromXmm(.dword, .xmm0);
+        try e.put(.{ .jmp_rel32 = 0 });
+        const small_done = e.bytes.items.len;
+        try e.bind(overflow, e.bytes.items.len);
+        try e.put(.mov_rcx_rax);
+        try e.put(.{ .mov_rdx = @bitCast(std.math.inf(f64)) });
+        try e.put(.cmp_rax_rdx);
+        try e.put(.{ .mov_eax = 0x7c00 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below_equal, .displacement = 0 } });
+        const inf_done = e.bytes.items.len;
+        try e.put(.{ .shr_rcx = 42 });
+        try e.put(.{ .and_ecx = 0x3ff });
+        try e.put(.{ .or_eax = 0x200 });
+        try e.put(.or_eax_ecx);
+        for ([_]usize{ normal_done, small_done, inf_done }) |after| try e.bind(after, e.bytes.items.len);
+        try e.put(.mov_ecx_eax);
+        try e.put(.mov_rax_r10);
+        try e.put(.{ .shr_rax = 48 });
+        try e.put(.{ .and_eax = 0x8000 });
+        try e.put(.or_eax_ecx);
+    }
+
     fn floatUnary(e: *Emitter, width: ir.Width, op: ir.FloatUnary, operand: ir.Ref) !void {
-        const size: x86.Scalar = if (width == .dword) .single else .double;
         try e.load(operand);
-        try e.toXmm(width, .xmm0);
+        const work: ir.Width = if (width == .word) .dword else width;
+        const size: x86.Scalar = if (work == .dword) .single else .double;
+        var skip: usize = 0;
+        if (width == .word) {
+            try e.widen(.word);
+            switch (op) {
+                .sqrt => {
+                    // __sqrth canonicalizes negative inputs and NaNs, except -0.
+                    try e.put(.{ .cmp_eax = 0x8000 });
+                    try e.put(.{ .jcc_rel32 = .{ .condition = .eq, .displacement = 0 } });
+                    const zero = e.bytes.items.len;
+                    try e.put(.mov_ecx_eax);
+                    try e.put(.{ .cmp_eax = 0x7c00 });
+                    try e.put(.{ .mov_eax = 0x7e00 });
+                    try e.put(.{ .jcc_rel32 = .{ .condition = .above, .displacement = 0 } });
+                    skip = e.bytes.items.len;
+                    try e.put(.mov_eax_ecx);
+                    try e.bind(zero, e.bytes.items.len);
+                },
+                .floor, .ceil, .trunc => {
+                    // These operations preserve signaling NaNs on x86-64-v2.
+                    try e.put(.mov_ecx_eax);
+                    try e.put(.{ .and_eax = 0x7fff });
+                    try e.put(.{ .cmp_eax = 0x6400 });
+                    try e.put(.mov_eax_ecx);
+                    try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
+                    skip = e.bytes.items.len;
+                },
+                .round => {},
+            }
+            try e.widenHalf(work);
+        }
+        try e.toXmm(work, .xmm0);
         switch (op) {
             .sqrt => try e.put(.{ .sqrt_scalar_xmm0 = size }),
             inline .floor, .ceil, .trunc => |mode| try e.put(.{ .round_scalar_xmm0 = .{ .size = size, .mode = @field(x86.RoundMode, @tagName(mode)) } }),
@@ -582,13 +742,15 @@ const Emitter = struct {
                     try e.put(.{ .mov_rax = 0x3fdfffffffffffff });
                     try e.put(.or_rax_rcx);
                 }
-                try e.toXmm(width, .xmm1);
+                try e.toXmm(work, .xmm1);
                 try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = size, .op = .add } });
                 try e.put(.{ .round_scalar_xmm0 = .{ .size = size, .mode = .trunc } });
                 try e.bind(done, e.bytes.items.len);
             },
         }
-        try e.fromXmm(width, .xmm0);
+        try e.fromXmm(work, .xmm0);
+        if (width == .word) try e.narrowHalf(work);
+        try e.bind(skip, e.bytes.items.len);
     }
 
     fn floatOperands(e: *Emitter, lhs: ir.Ref, rhs: ir.Ref, swap: bool) !x86.Scalar {
@@ -1033,7 +1195,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (args.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
                 .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand),
-                .float_binary => |b| {
+                .float_binary => |b| if (v.width == .word) try e.halfBinary(b.op, b.lhs, b.rhs) else {
                     // MIN/MAX choose their source on ties and unordered pairs.
                     // Put lhs there, restoring rhs from RAX only if lhs is NaN.
                     const extrema = b.op == .min or b.op == .max;
@@ -1096,7 +1258,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 .float_cast => |ref| {
                     try e.load(ref);
-                    if (v.width == .dword) {
+                    const from = input.values[ref].width;
+                    if (from == .word) {
+                        try e.widenHalf(v.width);
+                    } else if (v.width == .word) {
+                        try e.narrowHalf(from);
+                    } else if (v.width == .dword) {
                         try e.put(.{ .movq_xmm_rax = .xmm0 });
                         try e.put(.cvtsd2ss_xmm0_xmm0);
                         try e.fromXmm(.dword, .xmm0);

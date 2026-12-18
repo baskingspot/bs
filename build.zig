@@ -185,6 +185,7 @@ pub fn build(b: *std.Build) void {
         bs2.addImport(name, module);
     }
     const ir = domains.add("compiler/ir");
+    ir.addImport("half", domains.add("compiler/half"));
     ir.addImport("types", types);
     const memory = domains.add("compiler/memory");
     ir.addImport("memory", memory);

@@ -22,13 +22,12 @@ test "a trailing half never narrows scalar, interpreted or native extrema" {
         \\    if (@TypeOf(cap) != f32 or @TypeOf(floor) != f32 or @TypeOf(bounded) != u9) return 2;
         \\    if (@max(z, floor, h) != 1.001953125) return 3;
         \\    if (@min(@max(z, bounded, floor, h), cap) != 256.125) return 4;
+        \\    if (@max(@as(f32, 2), stored) != 2) return 5;
         \\    return 42;
         \\}
         \\export fn start() u8 { return check(32000, 255, 0x7d23, -1); }
     , "start", 42);
-    inline for (.{ "@min(x, 1)", "@max(@as(f32, 2), x)" }) |expr| {
-        try testing.expectError(error.UnsupportedExpression, s.begin("export fn f(raw: u16) f32 { const x: f16 = @bitCast(raw); return " ++ expr ++ "; } export fn start() u8 { return 0; }", "start"));
-    }
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn f(raw: u16) f32 { const x: f16 = @bitCast(raw); return @min(x, 1); } export fn start() u8 { return 0; }", "start"));
 }
 
 test "mixed extrema promote known winners by value and runtime peers by type" {

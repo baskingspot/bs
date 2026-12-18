@@ -4,6 +4,7 @@ pub const protocol = @import("build/protocol/root.zig");
 pub const import_path = @import("common/import_path/root.zig");
 pub const source = @import("common/source/root.zig");
 pub const target = @import("common/target/root.zig");
+pub const half = @import("compiler/half/root.zig");
 pub const memory = @import("compiler/memory/root.zig");
 pub const types = @import("compiler/types/root.zig");
 pub const toolchain = @import("driver/toolchain/root.zig");

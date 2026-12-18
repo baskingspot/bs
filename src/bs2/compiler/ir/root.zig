@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 
+const binary16 = @import("half");
 const memory = @import("memory");
 const Int = @import("types").Int;
 
@@ -124,8 +125,6 @@ pub const Shift = enum {
 
 pub const FloatOp = enum { add, sub, mul, div, min, max };
 
-// Folding also accepts half precision. Runtime float instructions still
-// require dword or qword operands in Function.validate.
 pub fn FloatType(comptime w: Width) type {
     return switch (w) {
         .word => f16,
@@ -158,6 +157,14 @@ pub const FloatUnary = enum {
                 const U = @Int(.unsigned, @backingInt(w));
                 const F = FloatType(w);
                 const x: F = @bitCast(@as(U, @truncate(input)));
+                if (w == .word) {
+                    const single = binary16.widen(f32, @truncate(input));
+                    if (!folded) {
+                        if (op == .sqrt and !(single >= 0)) return 0x7e00;
+                        if (op != .round and std.math.isNan(single)) return input;
+                    }
+                    return binary16.narrow(op.apply(single));
+                }
                 // Zig folds rounding operations without quieting signaling NaNs.
                 // SSE rounds quiet them; Debug @round passes them through.
                 if (op != .sqrt and std.math.isNan(x)) {
@@ -180,6 +187,20 @@ pub fn floatValue(width: Width, bits: u64) f64 {
     };
 }
 
+pub fn floatCastBits(from: Width, to: Width, bits: u64, folded: bool) u64 {
+    if (from == to) return bits;
+    if (to == .word) return binary16.narrow(floatValue(from, bits));
+    if (from == .word) {
+        const single = binary16.widen(f32, @truncate(bits));
+        if (to == .dword) return @as(u32, @bitCast(single));
+        // Zig's folder quiets signaling NaNs when extending to double.
+        if (folded) return @bitCast(@as(f64, single));
+        return @bitCast(binary16.widen(f64, @truncate(bits)));
+    }
+    if (to == .qword) return @bitCast(floatValue(from, bits));
+    return @as(u32, @bitCast(@as(f32, @floatCast(@as(f64, @bitCast(bits))))));
+}
+
 pub fn intFromFloat(width: Width, sign: std.lang.Signedness, input: anytype) error{OutOfRange}!u64 {
     const n = @trunc(input);
     const limit: @TypeOf(input) = width.floatLimit(sign);
@@ -197,6 +218,10 @@ pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64, folded: bool)
             const lhs: F = @bitCast(@as(U, @truncate(left)));
             const rhs: F = @bitCast(@as(U, @truncate(right)));
             if (@TypeOf(op) == std.math.CompareOperator) return @intFromBool(std.math.compare(lhs, op, rhs));
+            if (w == .word and !folded) {
+                if (std.math.isNan(lhs)) return left | 0x200;
+                if (std.math.isNan(rhs)) return (right | 0x200) ^ @as(u16, if (op == .sub) 0x8000 else 0);
+            }
             const result: F = switch (op) {
                 .add => lhs + rhs,
                 .sub => lhs - rhs,
@@ -210,6 +235,7 @@ pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64, folded: bool)
                     return if ((lhs < rhs) == (op == .min)) left else right;
                 },
             };
+            if (w == .word and !folded and std.math.isNan(result)) return 0x7e00;
             return @as(U, @bitCast(result));
         },
         else => unreachable,
@@ -864,17 +890,19 @@ pub const Function = struct {
                 inline .binary, .float_binary, .float_compare => |b, tag| {
                     const lhs = try f.widthOf(chain, index, i, b.lhs);
                     const rhs = try f.widthOf(chain, index, i, b.rhs);
-                    if (tag != .binary and lhs != .dword and lhs != .qword) return error.WidthMismatch;
+                    if (tag == .float_binary and lhs == .byte) return error.WidthMismatch;
+                    if (tag == .float_binary and lhs == .word and (b.op == .min or b.op == .max)) return error.WidthMismatch;
+                    if (tag == .float_compare and lhs != .dword and lhs != .qword) return error.WidthMismatch;
                     if (tag == .binary and b.bits != 0 and (Width.forBits(b.bits) != lhs or b.bits >= @backingInt(lhs) or !b.op.supportsPadding())) return error.WidthMismatch;
                     if (lhs != rhs or v.width != (if (tag == .float_compare) .byte else lhs)) return error.WidthMismatch;
                 },
                 .float_unary => |u| {
                     const from = try f.widthOf(chain, index, i, u.operand);
-                    if (from != v.width or (from != .dword and from != .qword)) return error.WidthMismatch;
+                    if (from != v.width or from == .byte) return error.WidthMismatch;
                 },
                 .float_cast => |ref| {
                     const from = try f.widthOf(chain, index, i, ref);
-                    if (!(from == .dword and v.width == .qword) and !(from == .qword and v.width == .dword)) return error.WidthMismatch;
+                    if (from == .byte or v.width == .byte or from == v.width) return error.WidthMismatch;
                 },
                 .float_from_int => |c| {
                     _ = try f.widthOf(chain, index, i, c.operand);
@@ -1093,14 +1121,7 @@ pub const Function = struct {
                         }
                         break :blk try intFromFloat(v.width, c.sign, x);
                     },
-                    .float_cast => |ref| blk: {
-                        if (v.width == .dword) {
-                            const wide: f64 = @bitCast(scratch[ref]);
-                            break :blk @as(u32, @bitCast(@as(f32, @floatCast(wide))));
-                        }
-                        const n: f32 = @bitCast(@as(u32, @truncate(scratch[ref])));
-                        break :blk @bitCast(@as(f64, n));
-                    },
+                    .float_cast => |ref| floatCastBits(f.values[ref].width, v.width, scratch[ref], folded),
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
                     .bit_count => |c| c.eval(scratch[c.operand]),
                     .shift => |s| try s.op.eval(v.width, scratch[s.operand], scratch[s.count]),
@@ -1436,13 +1457,13 @@ test "float operands and results require exact carriers and earlier definitions"
         f.result = result;
         const pair = (a == .dword or a == .qword) and a == b;
         values[2].kind = .{ .float_unary = .{ .op = .sqrt, .operand = 0 } };
-        if ((a == .dword or a == .qword) and result == a) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
+        if (a != .byte and result == a) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
         values[2].kind = .{ .float_binary = .{ .op = .div, .lhs = 0, .rhs = 1 } };
-        if (pair and result == a) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
+        if (a != .byte and a == b and result == a) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
         values[2].kind = .{ .float_compare = .{ .op = .lt, .lhs = 0, .rhs = 1 } };
         if (pair and result == .byte) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
         values[2].kind = .{ .float_cast = 0 };
-        if ((a == .dword and result == .qword) or (a == .qword and result == .dword)) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
+        if (a != .byte and result != .byte and a != result) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
         values[2].kind = .{ .float_from_int = .{ .operand = 0, .sign = .unsigned } };
         if (result == .dword or result == .qword) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
         values[2].kind = .{ .int_from_float = .{ .operand = 0, .sign = .signed } };
