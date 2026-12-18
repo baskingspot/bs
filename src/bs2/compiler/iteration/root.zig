@@ -17,8 +17,8 @@ pub const Loop = struct {
     iterable: Inst.Ref,
     range_end: ?Inst.Ref,
     element: Inst.Ref,
-    /// Two pointer captures share a counter and must have equal lengths.
-    paired: ?struct { iterable: Inst.Ref, element: Inst.Ref },
+    /// Both captures share a counter and use the same capture mode.
+    paired: ?struct { iterable: Inst.Ref, element: Inst.Ref, by_ref: bool },
     index: ?Inst.Ref,
     index_start: ?Inst.Ref,
     continue_block: Inst.Index,
@@ -72,7 +72,8 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     var prefix: usize = 0;
     var elements = [2]Inst.Ref{ .none, .none };
     const count: usize = if (paired) 2 else @intFromBool(!range and !discarded);
-    const capture_tag: Inst.Tag = if (paired) .elem_ptr else .elem_val;
+    const by_ref = paired and end != 0 and z.tag(yes[0]) == .elem_ptr;
+    const capture_tag: Inst.Tag = if (by_ref) .elem_ptr else .elem_val;
     for (elements[0..count], 0..) |*element, n| {
         if (prefix >= end or z.tag(yes[prefix]) != capture_tag) return error.UnsupportedBody;
         const elem = z.bin(yes[prefix]);
@@ -109,7 +110,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         .iterable = refs[0],
         .range_end = if (range) refs[1] else null,
         .element = elements[0],
-        .paired = if (paired) .{ .iterable = refs[2], .element = elements[1] } else null,
+        .paired = if (paired) .{ .iterable = refs[2], .element = elements[1], .by_ref = by_ref } else null,
         .index = capture,
         .index_start = index_start,
         .continue_block = steps[1],
@@ -121,8 +122,15 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
 
 pub const Scope = union(enum) { for_body, while_body: Node, step, inline_assignments };
 
+pub fn isCounter(zir: Zir, store: Inst.Bin) bool {
+    const z: Reader = .{ .zir = zir };
+    const alloc = store.lhs.toIndex() orelse return false;
+    return store.rhs == .zero_usize and z.tag(alloc) == .alloc and z.data(alloc).un_node.operand == .usize_type;
+}
+
 pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, scope: Scope) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
+    var counter = false;
     var n: usize = 0;
     var pos: usize = 0;
     while (pos < body.len) : (pos += 1) {
@@ -144,10 +152,16 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const expected: Inst.Tag = if (local.comptime_token == null) .alloc_mut else .alloc_comptime_mut;
             pos += 1;
             if (z.tag(ptr) != expected or pos == body.len or z.tag(body[pos]) != .dbg_var_ptr or z.data(body[pos]).str_op.operand != ptr.toRef()) return error.UnsupportedBody;
-        } else if (tag == .ensure_result_used and scope == .while_body and tree.fullWhile(stmt) != null) {
+        } else if (tag == .store_node and scope == .while_body and tree.fullFor(stmt) != null) {
+            // AstGen initializes the private index before evaluating the inputs.
+            if (counter or !isCounter(zir, z.bin(inst))) return error.UnsupportedBody;
+            counter = true;
+            continue;
+        } else if (tag == .ensure_result_used and scope == .while_body and (counter or tree.fullWhile(stmt) != null)) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-            const expected: Inst.Tag = if (tree.fullWhile(stmt).?.inline_token == null) .loop else .block_inline;
+            const expected: Inst.Tag = if (counter or tree.fullWhile(stmt).?.inline_token == null) .loop else .block_inline;
             if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(scope.while_body) != stmt) return error.UnsupportedBody;
+            counter = false;
         } else if (!matches(tree, stmt, tag, scope != .step)) return error.UnsupportedBody;
         n += 1;
     }
@@ -360,7 +374,8 @@ test "reject extra inputs, unsupported captures and unaccounted statements" {
         "for (xs) |x| { s += x; } else { s += 1; }",
         "for (xs) |*x| s += x.*;",
         "for (0..3, 0..) |i, j| s += i + j;",
-        "for (xs, xs) |x, y| s += x + y;",
+        "for (xs, xs) |x, *y| s += x + y.*;",
+        "for (xs, xs) |*x, y| s += x.* + y;",
         "for (xs, 0..3) |x, i| s += x + i;",
         "for (xs) |x| { defer touch(x); s += x; }",
         "for (xs) |x| { touch(x); s += x; }",

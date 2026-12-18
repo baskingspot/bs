@@ -3006,9 +3006,7 @@ fn statementLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Prog
 }
 
 fn checkCounter(s: *Sema, counter: Inst.Bin) !void {
-    const p = &s.file.program;
-    const alloc = counter.lhs.toIndex() orelse return error.UnsupportedBody;
-    if (counter.rhs != .zero_usize or p.tag(alloc) != .alloc or p.data(alloc).un_node.operand != .usize_type) return error.UnsupportedBody;
+    if (!iteration.isCounter(s.file.program.zir, counter)) return error.UnsupportedBody;
 }
 
 const LoopValue = struct {
@@ -3061,6 +3059,18 @@ fn loopValue(s: *Sema, block: Inst.Index, depth: u32, arg_type: ?Program.Scalar)
     return Local.typed(value.ty.?, value.ref);
 }
 
+fn forUpdates(block: Inst.Index, each: iteration.Loop) Program.LoopUpdates {
+    return .{
+        .block = block,
+        .continue_block = each.continue_block,
+        .parts = .{ each.body, &.{} },
+        .ends_break = each.ends_break,
+        .condition_ref = .none,
+        .produces_value = false,
+        .fallback = null,
+    };
+}
+
 fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, value: ?*LoopValue) anyerror!void {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
@@ -3095,8 +3105,15 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const other = try s.localAt(pair.iterable, 0) orelse return error.UnsupportedExpression;
                 if (other != .sequence or seq.array or other.sequence.array) return error.UnsupportedExpression;
                 second = other.sequence;
-                const n = s.knownInt(.typed(usize_type, seq.len)) orelse return error.UnsupportedBody;
-                if (s.knownInt(.typed(usize_type, second.len)) != n) return error.UnsupportedBody;
+                if (!pair.by_ref and (seq.elem != .scalar or second.elem != .scalar)) return error.UnsupportedExpression;
+                // Check before the empty-loop shortcut or any element load.
+                if (seq.len != second.len) switch (try s.compare(.neq, seq.len, second.len, usize_type)) {
+                    .known => |mismatch| if (mismatch) return error.UnsupportedBody,
+                    .runtime => |split| {
+                        try s.endTrap();
+                        try s.beginElse(split);
+                    },
+                };
             }
             if (e.index_start) |offset| {
                 start = Operand.typed(usize_type, try s.coerce(try s.expression(offset, 0, usize_type), usize_type));
@@ -3107,15 +3124,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
-        updates = .{
-            .block = block,
-            .continue_block = e.continue_block,
-            .parts = .{ e.body, &.{} },
-            .ends_break = e.ends_break,
-            .condition_ref = .none,
-            .produces_value = false,
-            .fallback = null,
-        };
+        updates = forUpdates(block, e);
     } else {
         updates = try p.loopUpdates(block, stmt, s.baseline, value != null);
         if (p.tag(block) == .block_inline) return s.unrollLoop(updates);
@@ -3185,8 +3194,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     if (edge != .runtime) return error.UnsupportedCondition;
     if (each) |e| {
         if (e.paired) |pair| {
-            try s.bindConst(e.element, .{ .pointer = try s.borrowElement(seq, e.iterable, index) });
-            try s.bindConst(pair.element, .{ .pointer = try s.borrowElement(second, pair.iterable, index) });
+            if (pair.by_ref) {
+                try s.bindConst(e.element, .{ .pointer = try s.borrowElement(seq, e.iterable, index) });
+                try s.bindConst(pair.element, .{ .pointer = try s.borrowElement(second, pair.iterable, index) });
+            } else {
+                try s.bindConst(e.element, try s.elementValue(seq, index));
+                try s.bindConst(pair.element, try s.elementValue(second, index));
+            }
         } else if (e.element != .none) try s.bindConst(e.element, try s.elementValue(seq, index));
         if (e.index) |counter| {
             const position: Operand = .typed(usize_type, index);
@@ -3202,6 +3216,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             .ensure_result_non_error => try s.checkPrototype(p.data(inst).un_node.operand),
             .store_node => {
                 const store = p.storeOperands(inst);
+                if (iteration.isCounter(p.zir, store)) continue;
                 if (pos + 1 < parts[0].len and p.tag(parts[0][pos + 1]) == .dbg_var_ptr) {
                     const alloc = store.lhs.toIndex().?;
                     if (p.addresses.contains(store.lhs)) return error.UnsupportedBody;
@@ -3302,7 +3317,11 @@ fn loopWrites(s: *Sema, updates: Program.LoopUpdates, snapshot: Inst.Ref, writes
         if (p.tag(inst) == .dbg_var_ptr) writes.locals += 1;
         if (p.nestedLoop(inst)) |inner| {
             const stmt = p.data(inner).pl_node.src_node.toAbsolute(s.baseline);
-            const loop = try p.loopUpdates(inner, stmt, s.baseline, false);
+            var buf: [2]Ast.Node.Index = undefined;
+            const loop = if (p.tree.fullFor(stmt) != null)
+                forUpdates(inner, try iteration.decode(p.tree, p.zir, stmt, inner, &buf))
+            else
+                try p.loopUpdates(inner, stmt, s.baseline, false);
             _ = try s.loopWrites(loop, snapshot, writes, depth + 1);
             continue;
         }
@@ -3313,6 +3332,7 @@ fn loopWrites(s: *Sema, updates: Program.LoopUpdates, snapshot: Inst.Ref, writes
         }
         if (p.tag(action) != .store_node) continue;
         const store = p.storeOperands(action);
+        if (iteration.isCounter(p.zir, store)) continue;
         // Memory stores don't need a loop-carried scalar.
         const target_tag = p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody);
         if (target_tag == .decl_ref) continue;

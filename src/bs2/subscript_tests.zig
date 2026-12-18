@@ -355,6 +355,60 @@ test "loop stores see preceding iterations without carrying array contents as sc
     , .{ .exited = 25 });
 }
 
+test "paired slice values check lengths before iteration and return at the first difference" {
+    const same =
+        \\fn same(comptime T: type, a: []const T, b: []const T) bool {
+        \\    if (a.len != b.len) return false;
+        \\    if (a.len == 0) return true;
+        \\    for (a, b) |x, y| {
+        \\        if (x != y) return false;
+        \\    }
+        \\    return true;
+        \\}
+        \\export fn main() u8 { return @intFromBool(same(u8,
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, same ++ "\"abc\", \"abc\")); }", "main", 1);
+    try tests.checkSource(&s, same ++ "\"abc\", \"abd\")); }", "main", 0);
+    try tests.checkSource(&s, same ++ "\"abc\", \"ab\")); }", "main", 0);
+    try tests.checkSource(&s, same ++ "\"\", \"\")); }", "main", 1);
+
+    const raw =
+        \\fn first(a: []const u8, b: []const u8) u8 {
+        \\    for (a, b) |x, y| {
+        \\        if (x != y) return y;
+        \\        if (x == 33) unreachable;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return first(
+    ;
+    try tests.checkSource(&s, raw ++ "\"a!\", \"b!\"); }", "main", 'b');
+    try tests.checkSource(&s, raw ++ "\"a!\", \"a!\"); }", "main", error.ReachedUnreachable);
+    try tests.checkSource(&s, raw ++ "\"a!\", \"b\"); }", "main", error.ReachedUnreachable);
+    try tests.checkSource(&s, raw ++ "\"\", \"b\"); }", "main", error.ReachedUnreachable);
+}
+
+test "paired values load before body writes and observe earlier iterations through aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(a: []u8, b: []const u8) u8 {
+        \\    var n: u8 = 0;
+        \\    for (a, b) |x, y| {
+        \\        a[0] = 7;
+        \\        n += x + y;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn main() u8 {
+        \\    var a = [_]u8{ 1, 2, 3 };
+        \\    return sum(a[1..3], a[0..2]);
+        \\}
+    , "main", 13);
+}
+
 test "offset counters advance independently of element loads and discarded captures" {
     var s = Session.init(gpa);
     defer s.deinit();

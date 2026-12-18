@@ -2300,6 +2300,47 @@ test "inline while needs a known condition and charges the backwards branch quot
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "j < 1001" ++ suffix, "answer"));
 }
 
+test "while restarts a string for and carries its writes across local exits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn score(rows: u8, stop: u8) u16 {
+        \\    var i: u8 = 0;
+        \\    var n: u16 = 5;
+        \\    var bonus: u16 = 0;
+        \\    while (i < rows) : (i += 1) {
+        \\        for ("abdc") |c| {
+        \\            if (c == stop) break;
+        \\            if (c == 'b') continue;
+        \\            n += c + i;
+        \\        }
+        \\        if (i == 1) continue;
+        \\        if (i == 3) break;
+        \\        for ("") |c| bonus += c + 1;
+        \\        bonus += 7;
+        \\    }
+        \\    return n + bonus;
+        \\}
+        \\export fn main() u16 { return score(5, 99); }
+    , "main");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try prepareGraph(&s, "score", &mem);
+    for (0..6) |rows| for ("abcd!") |stop| {
+        const prefix = "abdc"[0 .. std.mem.findScalar(u8, "abdc", stop) orelse 4];
+        var expected: usize = 5;
+        for (0..@min(rows, 4)) |row| {
+            for (prefix) |c| if (c != 'b') {
+                expected += c + row;
+            };
+            if (row == 0 or row == 2) expected += 7;
+        }
+        try testing.expectEqual(expected, try graph.execute(&.{ rows, stop }, &frames, &scratch, .{ .blocks = 256 }, &mem));
+    };
+}
+
 test "nested while carries inner writes through outer steps and keeps exits local" {
     var s = Session.init(gpa);
     defer s.deinit();
