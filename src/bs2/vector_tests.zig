@@ -11,6 +11,25 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "undefined vector locals use the lanes of the comptime type" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fill(comptime T: type, x: T) T {
+        \\    var res: T = undefined;
+        \\    inline for (0..@typeInfo(T).vector.len) |i| res[i] = x[i];
+        \\    return res;
+        \\}
+        \\export fn start() u8 {
+        \\    const v = fill(@Vector(3, f32), .{ 1.5, -2.0, 7.25 });
+        \\    if (v[0] != 1.5 or v[1] != -2.0 or v[2] != 7.25) return 1;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "vector saturation clamps each exact result to the logical lane range" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -1412,6 +1431,25 @@ test "folded and mutable float vectors reach an inferred parameter through a com
         \\}
         \\export fn start() u8 { return check(@Vector(2, f32), .{ 3, -1 }, .{ 3, 4 }, .{ 3, -1 }); }
     , "start", 42);
+}
+
+test "rounding a generated extended float vector reads each initialized lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn down(comptime T: type, x: T) T {
+        \\    var res: T = undefined;
+        \\    res[1] = x[0];
+        \\    res[0] = x[1];
+        \\    return @floor(res);
+        \\}
+        \\export fn start() u8 {
+        \\    const V = @Vector(2, f128);
+        \\    const v = down(V, V{ -1.5, 3.75 });
+        \\    if (v[0] != 3 or v[1] != -2) return 1;
+        \\    return 0;
+        \\}
+    , "start", 0);
 }
 
 test "folded extended float vector arguments keep their lanes through a computed result" {

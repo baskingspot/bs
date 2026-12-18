@@ -11890,6 +11890,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         const dest_width = if (b.dest) |dest| blk: {
             const source = p.floatOperandType(dest);
             const target = try s.boundType(source);
+            if (target == .vector) {
+                const lane = target.vector.lane.child();
+                if (lane.extendedFloat() or (lane == .ref and Program.floatWidth(lane.ref) != null)) break :blk null;
+            }
             if (target == .ref) {
                 if (try s.floatType(target.ref, expected)) |w| break :blk w;
                 if (target.is(.comptime_float_type) or target.extendedFloat()) {
@@ -11909,6 +11913,15 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             for (value.float_vector, refs) |lane, *r| r.* = try s.floatUnary(b.op, lane);
             return .{ .float_vector = refs };
         }
+        if (dest_width == null) if (value.extendedVector()) |v| {
+            const out = try IndirectVector.init(s, v);
+            for (0..v.len) |j| {
+                const lane = try s.extendedLane(value, v, j);
+                const result = if (lane == .extended_pair) try s.extendedUnary(b.op, lane) else b.applyExtended(lane.extended_float);
+                try out.write(s, j, result);
+            }
+            return .{ .indirect_vector = out };
+        };
         if (dest_width == null and value == .extended_pair) return s.extendedUnary(b.op, value);
         if (dest_width == null and value == .extended_float) return b.applyExtended(value.extended_float);
         if (value != .float and value != .float_literal) return error.TypeMismatch;
@@ -15591,6 +15604,10 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         }
         if (local != .type_value) return error.TypeMismatch;
         const bound = local.type_value;
+        if (bound == .vector and store.rhs == .undef) {
+            try s.locals.put(s.arena, store.lhs, try s.undefinedVector(bound.vector));
+            return null;
+        }
         if (bound.extendedFloat()) {
             // @bitCast in the initializer needs the destination type.
             const ptr = try s.bindExtended(store.lhs, bound.ref);
@@ -16833,13 +16850,19 @@ fn isArrayType(s: *Sema, i: Inst.Index) !bool {
     return tag == .array_type or tag == .array_type_sentinel or try s.localArrayType(i.toRef()) != null;
 }
 
+fn undefinedVector(s: *Sema, v: Program.Vector) !Local {
+    if (v.lane.child().extendedFloat()) return .{ .indirect_vector_slot = try IndirectVector.init(s, v) };
+    return .{ .vector_storage = try s.arrayStorage(.{ .scalar = try vectorScalar(v) }, v.len, null) };
+}
+
 fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
     const p = &s.file.program;
     const i = (try p.typeOperand(ty)).toIndex() orelse return null;
     if (p.tag(i) == .typeof_builtin and (try s.packedAddressType(ty) != null or try s.addressType(ty) != null)) return null;
     if (p.tag(i) == .vector_type) {
-        const v = (try s.literalVector(ty)).?;
-        return .{ .vector_storage = try s.arrayStorage(.{ .scalar = try vectorScalar(v) }, v.len, null) };
+        const vector = try s.literalVector(ty) orelse return error.UnsupportedSignature;
+        const value = try s.undefinedVector(vector);
+        return value;
     }
     if (!try s.isArrayType(i)) {
         if (try s.localUnion(ty)) |u| return .{ .union_slot = try s.unionSlot(u, null) };
