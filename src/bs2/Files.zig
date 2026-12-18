@@ -419,6 +419,7 @@ fn condition(files: *const Files, p: *const Program, operand: Inst.Ref, budget: 
     if (ref == .bool_true or ref == .bool_false) return ref == .bool_true;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     switch (p.tag(i)) {
+        .bool_not => return !try files.condition(p, p.data(i).un_node.operand, budget),
         .bool_br_and, .bool_br_or => |tag| {
             const branch = p.zir.extraData(Inst.BoolBr, p.data(i).pl_node.payload_index);
             const lhs = try files.condition(p, branch.data.lhs, budget);

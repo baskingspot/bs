@@ -364,6 +364,9 @@ const Wide = Program.Wide;
 const FunctionPointer = struct { ptr: ir.Ref, signature: *const Program.Signature };
 
 const UnionType = struct {
+    const Key = struct { file: *const Files.File, index: Inst.Index };
+
+    file: *const Files.File,
     owner: Inst.Index,
     kind: enum { tagged, ordinary, @"extern" },
     tag: ?*const Enum = null,
@@ -1033,6 +1036,7 @@ reads: std.ArrayList(Program.Read),
 locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
 scratch_tables: std.AutoHashMapUnmanaged(Table, call_borrow.ScratchTable),
 resolved_enums: std.AutoHashMapUnmanaged(Enum.Key, *const Enum),
+resolved_unions: std.AutoHashMapUnmanaged(UnionType.Key, *const UnionType),
 variables: Variables,
 location: Location,
 observed_position: bool,
@@ -1175,6 +1179,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .locals = .empty,
         .scratch_tables = .empty,
         .resolved_enums = .empty,
+        .resolved_unions = .empty,
         .variables = .empty,
         .location = undefined,
         .observed_position = false,
@@ -4465,7 +4470,7 @@ const LayoutQuery = struct {
         const decl = p.zir.getUnionDecl(owner);
         const explicit_tag = if (decl.kind == .tagged_explicit or decl.kind == .tagged_enum_explicit) blk: {
             if (q.file != q.sema.file or q.scalar != null) return error.UnsupportedUnionTag;
-            break :blk (try q.sema.unionType(owner)).union_type.tag.?;
+            break :blk (try q.sema.unionType(q.file, owner)).union_type.tag.?;
         } else null;
         if (decl.field_align_body_lens != null) return error.UnsupportedUnionAlignment;
         if (decl.field_names.len == 0) return error.EmptyUnion;
@@ -4483,7 +4488,7 @@ const LayoutQuery = struct {
                 // A field can name an alias in the union's own namespace.
                 if (q.scalar == null and q.file == q.sema.file) if (ref.toIndex()) |i| {
                     const alias = p.tag(i) == .decl_val and (decl.kind == .auto or decl.kind == .@"extern");
-                    if (alias or Program.generic.captureSlot(p.zir, i) != null) break :blk try q.sema.unionPayloadType(owner, ref);
+                    if (alias or Program.generic.captureSlot(p.zir, i) != null) break :blk try q.sema.unionPayloadType(q.file, owner, ref);
                 };
                 break :blk ref;
             } else if (decl.kind == .tagged_enum or explicit_tag != null) Inst.Ref.void_type else return error.UnsupportedUnionType;
@@ -7606,11 +7611,15 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
             if (call) |ns| try ns.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             return ty;
         }
-        if (opcode == .union_decl and call != null and def.file == s.file and target.start == .decl and target.fields.len == 0) {
-            const ty = try s.rootContainer(target.start.decl) orelse return error.UnsupportedSignature;
-            if (ty != .union_type or ty.union_type.owner != i or ty.union_type.kind != .tagged) return error.UnsupportedSignature;
-            try call.?.appendSlice(s.arena, reached.items);
-            return .{ .union_type = ty.union_type };
+        if (opcode == .union_decl and call != null) {
+            const ty = try s.namedUnion(def.file, i);
+            if (ty.kind != .tagged) return error.UnsupportedSignature;
+            // Only primitive payload refs have the same meaning in both frames.
+            if (def.file != s.file or def.file != owner) {
+                for (ty.fields.values()) |field| if (field.toIndex() != null) return error.UnsupportedUnionType;
+            }
+            try s.visit(reached.items);
+            return .{ .union_type = ty };
         }
         if (opcode != .enum_decl) return error.UnsupportedSignature;
         // A carrier alone cannot replay nominal identity or a chosen tag.
@@ -7800,10 +7809,11 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
 
 // Resolve simple sibling and file aliases without building an aggregate
 // layout. A file alias must still invalidate the consuming function.
-fn unionPayloadType(s: *Sema, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
-    const p = &s.file.program;
+fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
+    const p = &file.program;
     var ty = ref;
     if (ref.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
+        if (file != s.file) return error.UnsupportedUnionCapture;
         const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
         if (capture != .instruction) return error.UnsupportedUnionCapture;
         // Container bindings can be lazy namespaces without a Local. A
@@ -7833,14 +7843,16 @@ fn unionPayloadType(s: *Sema, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
             .sibling => |index| p.zir.getDeclaration(index),
             .file => |index| blk: {
                 ns = null;
-                try s.reads.append(s.arena, .declSource(p, index));
+                if (file == s.file) try s.reads.append(s.arena, .declSource(p, index));
                 break :blk p.decls.values()[index];
             },
         };
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.UnsupportedUnionType;
-        try s.checkConstantError(s.file, decl);
-        const body = decl.value_body orelse return error.UnsupportedUnionType;
+        try s.checkConstantError(file, decl);
+        const init_body = decl.value_body orelse return error.UnsupportedUnionType;
+        const body = try s.files.selectedBody(p, init_body);
+        if (body.ptr != init_body.ptr) try s.visit(&.{});
         ty = try p.result(body);
         if (body.len != 1 and (body.len != 2 or ty != body[0].toRef())) return error.UnsupportedUnionType;
     }
@@ -7878,17 +7890,29 @@ fn checkExternField(p: *const Program, field: Inst.Ref) !void {
     return error.ExpressionTooDeep;
 }
 
-fn unionType(s: *Sema, i: Inst.Index) !Local {
-    const p = &s.file.program;
+// Intern named declarations across expansions, never local captures.
+fn namedUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*const UnionType {
+    const key: UnionType.Key = .{ .file = file, .index = i };
+    var scope: ?*const Sema = s;
+    while (scope) |frame| : (scope = frame.outer) {
+        if (frame.resolved_unions.get(key)) |ty| return ty;
+    }
+    const ty = (try s.unionType(file, i)).union_type;
+    try s.resolved_unions.put(s.arena, key, ty);
+    return ty;
+}
+
+fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
+    const p = &file.program;
     var decl = try union_decl.read(&p.zir, i);
     const ty = try s.arena.create(UnionType);
-    ty.* = .{ .owner = i, .kind = switch (decl.tag) {
+    ty.* = .{ .file = file, .owner = i, .kind = switch (decl.tag) {
         .inferred, .backing, .explicit => .tagged,
         .ordinary => .ordinary,
         .@"extern" => .@"extern",
     } };
     const backing: ?Int = if (decl.tag == .backing) blk: {
-        const value = p.typeValue(try s.unionPayloadType(i, decl.tag.backing));
+        const value = p.typeValue(try s.unionPayloadType(file, i, decl.tag.backing));
         const int = if (value == .layout_int) value.layout_int else try value.integer();
         if (int.bits() > 64) return error.UnsupportedUnionTag;
         break :blk int;
@@ -7897,7 +7921,7 @@ fn unionType(s: *Sema, i: Inst.Index) !Local {
     var tags = enum_tags.Assignment.init(backing, count);
     const generated = if (decl.tag == .inferred or decl.tag == .backing) blk: {
         const e = try s.arena.create(Enum);
-        e.* = .{ .key = .{ .file = s.file, .index = i, .capture = null }, .name = null, .tag = tags.tag, .nonexhaustive = false, .fields = .empty };
+        e.* = .{ .key = .{ .file = file, .index = i, .capture = null }, .name = null, .tag = tags.tag, .nonexhaustive = false, .fields = .empty };
         try e.fields.ensureTotalCapacity(s.arena, count);
         break :blk e;
     } else null;
@@ -7908,7 +7932,7 @@ fn unionType(s: *Sema, i: Inst.Index) !Local {
         if (fields.contains(field.name)) return error.DuplicateName;
         if (field.value != null and backing == null) return error.UnsupportedUnionTag;
         if (generated) |e| e.fields.putAssumeCapacityNoClobber(field.name, try tags.assign(if (field.value) |ref| try p.integer(ref) else null));
-        const payload = try s.unionPayloadType(i, field.payload);
+        const payload = try s.unionPayloadType(file, i, field.payload);
         if (ty.kind == .@"extern") try checkExternField(p, payload);
         try fields.putNoClobber(s.arena, field.name, payload);
     }
@@ -7920,9 +7944,9 @@ fn unionType(s: *Sema, i: Inst.Index) !Local {
         };
         ty.tag = e;
     } else if (decl.tag == .explicit) {
-        const tag = (try s.unionPayloadType(i, decl.tag.explicit)).toIndex() orelse return error.UnsupportedUnionTag;
+        const tag = (try s.unionPayloadType(file, i, decl.tag.explicit)).toIndex() orelse return error.UnsupportedUnionTag;
         if (p.tag(tag) != .extended or p.data(tag).extended.opcode != .enum_decl) return error.UnsupportedUnionTag;
-        const e = try s.fileEnum(s.file, tag, null);
+        const e = try s.fileEnum(file, tag, null);
         if (e.nonexhaustive) return error.UnsupportedUnionTag;
         try union_decl.checkTag(fields.keys(), e.fields.keys());
         ty.tag = e;
@@ -7939,7 +7963,7 @@ fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
     if (try s.localContainer(ref)) |child| {
         if (p.data(child).extended.opcode != .union_decl) return null;
         if (s.locals.get(child.toRef())) |local| return local.union_type;
-        const value = try s.unionType(child);
+        const value = try s.unionType(s.file, child);
         try s.locals.put(s.arena, child.toRef(), value);
         return value.union_type;
     }
@@ -8023,7 +8047,7 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
         } else blk: {
             const literal = try s.readStruct(p, initializer);
             if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .struct_init_field_type and
-                try s.unionPayloadType(owner.owner, try Program.generic.castTarget(p.zir, literal.ty)) != ty) return error.TypeMismatch;
+                try s.unionPayloadType(s.file, owner.owner, try Program.generic.castTarget(p.zir, literal.ty)) != ty) return error.TypeMismatch;
             break :blk literal.fields;
         };
         if (p.data(inst).extended.opcode == .struct_decl) {
@@ -8031,7 +8055,7 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
             payload.* = try s.recordInit(.{ .record = record }, children, stores, depth + 1);
         } else {
             if (p.data(inst).extended.opcode != .union_decl) return error.TypeMismatch;
-            const nested = s.locals.get(ty) orelse try s.unionType(inst);
+            const nested = s.locals.get(ty) orelse try s.unionType(s.file, inst);
             payload.* = try s.unionInit(nested.union_type, children, stores, depth + 1);
         }
     } else {
@@ -8068,6 +8092,7 @@ fn unionSlot(s: *Sema, ty: *const UnionType, ptr: ?ir.Ref) !UnionSlot {
 }
 
 fn unionStorage(s: *Sema, ty: *const UnionType) !Layout.Union {
+    if (ty.file != s.file) return error.UnsupportedUnionLayout;
     if (ty.kind == .ordinary and ty.fields.count() > 256) return error.UnsupportedUnionLayout;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     var shapes: LayoutQuery.Shapes = .empty;
@@ -8161,7 +8186,7 @@ fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
                 const ty: Local = switch (p.data(i).extended.opcode) {
                     .enum_decl => .{ .enum_type = try s.fileEnum(s.file, i, current) },
                     .tuple_decl, .reify_tuple => try s.tupleDecl(i, 0),
-                    .union_decl => if (isPacked(p, i.toRef())) return null else try s.unionType(i),
+                    .union_decl => if (isPacked(p, i.toRef())) return null else .{ .union_type = try s.namedUnion(s.file, i) },
                     else => return null,
                 };
                 try s.bindRootContainer(index, i.toRef(), ty);
@@ -10026,7 +10051,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (opcode == .enum_decl) return .{ .enum_type = try s.fileEnum(s.file, i, null) };
             if (s.opaqueType(i)) |ty| return ty;
-            if (opcode == .union_decl) return s.unionType(i);
+            if (opcode == .union_decl) return s.unionType(s.file, i);
             if (try s.overflowPair(i, depth)) |pair| return pair;
             break :blk opcode == .in_comptime;
         },
@@ -24413,6 +24438,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.snapshot_loop = from.snapshot_loop;
     s.retention = from.retention;
     s.resolved_enums = from.resolved_enums;
+    s.resolved_unions = from.resolved_unions;
     s.incomplete_types = from.incomplete_types;
     s.pointer_layouts = from.pointer_layouts;
     s.values = from.values;
@@ -24541,7 +24567,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         if (named.unions[index]) |u| {
             // A qualified label or type query in the expanded body must
             // see the argument's declaration and its generated enum.
-            try child.locals.put(s.arena, u.fields.owner.toRef(), .{ .union_type = u.fields });
+            if (u.fields.file == decl.file) try child.locals.put(s.arena, u.fields.owner.toRef(), .{ .union_type = u.fields });
             try child.locals.put(s.arena, param.toRef(), u.value);
             continue;
         }

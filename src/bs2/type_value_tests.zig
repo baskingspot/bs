@@ -1509,6 +1509,33 @@ test "generated union tags validate values independently of field indices" {
     try tests.checkSource(&session, head ++ "1); }", "start", error.ReachedUnreachable);
 }
 
+test "qualified tagged union parameters follow the defining file across redirects" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source = "const enabled = false; pub const Mode = union(enum) { off, on, other: Extra, const Extra = if (!enabled) noreturn else u8; };";
+    const alias = "pub const Device = @import(\"a.zig\");";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn read(comptime T: type, m: lib.Device.Mode) T { return @import("api.zig").get(m); }
+        \\export fn start() u8 { return read(u8, .on); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const Device = @import("a.zig");
+        \\pub fn get(m: Device.Mode) u8 { return @backingInt(m); }
+        },
+        .{ .path = "lib.zig", .bytes = alias },
+        .{ .path = "a.zig", .bytes = source },
+        .{ .path = "b.zig", .bytes = source },
+    };
+    try tests.checkFiles(&session, &files, "start", 1);
+    files[2].bytes = "pub const Device = @import(\"b.zig\");";
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+    files[2].bytes = alias;
+    files[3].bytes = "pub const Mode = union(enum) { on, off };";
+    try tests.checkFiles(&session, &files, "start", 0);
+}
+
 test "qualified union switch labels use the declared enum in expanded calls" {
     var session = Session.init(gpa);
     defer session.deinit();
