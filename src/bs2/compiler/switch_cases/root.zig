@@ -922,10 +922,11 @@ const Reader = struct {
                 if (kind == .name or (cast.lhs == r.target.toRef() and (kind != .integer or inst.toRef() != ref))) return error.UnsupportedExpression;
             },
             .extended => if (kind == .name or r.zir.instructions.items(.data)[@backingInt(inst)].extended.opcode != .struct_decl) return error.UnsupportedExpression,
-            // A computed namespace such as std.meta.Tag(U).member. The
-            // field lookup must consume the call, including its arguments.
-            .call => {
-                if (kind == .integer and ref == inst.toRef()) continue;
+            .block => if (kind != .integer or inst.toRef() != ref) return error.UnsupportedExpression,
+            .call, .field_call => {
+                if (inst.toRef() == ref) continue;
+                // A computed namespace such as std.meta.Tag(U).member. The
+                // field lookup must consume the call, including its arguments.
                 const load = r.zir.instructions.get(@backingInt(ref.toIndex() orelse return error.UnsupportedExpression));
                 if (load.tag != .field_ptr_load) return error.UnsupportedExpression;
                 const lhs = r.zir.extraData(Inst.Field, load.data.pl_node.payload_index).data.lhs;

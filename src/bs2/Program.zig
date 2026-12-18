@@ -7059,6 +7059,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             else => return error.UnsupportedExpression,
         },
         .reify_int => {},
+        .from_backing_int_arg_ty, .from_backing_int => {},
         .float, .float128, .bitcast, .int_cast, .float_cast, .float_from_int, .int_from_float, .abs => {},
         .int, .int_big, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bit_not, .shl, .shr, .typeof_log2_int_type, .typeof_builtin, .as_shift_operand => {},

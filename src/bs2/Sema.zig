@@ -1896,6 +1896,10 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         },
         .field_call, .block => |tag| receiver: {
             if (in_decl) break :receiver;
+            if (tag == .block) if (p.tree.blockStatements(&buf, p.data(root).pl_node.src_node.toAbsolute(s.baseline))) |statements| {
+                block_value = try s.valueBlock(root, statements, .plain_void, 0) orelse return error.UnsupportedBody;
+                break :receiver;
+            };
             // An orelse expression tests the call and unwraps its saved result.
             const method = if (tag == .field_call) root else blk: {
                 const test_inst = (try p.conditional(root)).condition.toIndex() orelse break :receiver;
@@ -7657,7 +7661,25 @@ fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local 
         if (bound.index == null or (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty)) return null;
         const literal = try s.readStruct(p, initializer);
         const def = try s.packedDefinition(bound.file, literal.ty, walk);
-        if (!isPacked(&def.file.program, def.ref)) return null;
+        if (!isPacked(&def.file.program, def.ref)) {
+            const inst = def.extended() orelse return null;
+            if (def.file.program.data(inst).extended.opcode != .union_decl) return null;
+            _ = try p.scalarBody(body);
+            const ty = try s.namedUnion(def.file, inst);
+            if (ty.kind != .tagged or literal.fields.len != 1) return error.UnsupportedUnionType;
+            const field = literal.fields[0];
+            const active = ty.fields.getIndex(field.name) orelse return error.MissingMember;
+            const scalar = try unionScalar(&def.file.program, ty.fields.values()[active]);
+            if (scalar != .integer and scalar != .float and scalar != .boolean) return error.UnsupportedUnionType;
+            // The initializer belongs to the file, even inside a method.
+            walk.container = null;
+            walk.captures = null;
+            const value = try s.scalarExpr(bound.file, field.operand, walk, 0, decl.src_node);
+            const payload = try s.arena.create(Local);
+            payload.* = try s.scalarLocal(try s.coerceScalar(value, scalar));
+            try s.visit(walk.reached.items);
+            return .{ .union_value = .{ .ty = ty, .active = active, .payload = payload } };
+        }
         try s.checkConstantError(bound.file, decl);
         _ = try p.scalarBody(body);
         const record = try s.packedLayout(def, walk, 0);
@@ -20020,6 +20042,28 @@ fn tagMember(s: *Sema, file: *const Files.File, ty: *const Enum, name: []const u
         const n: Number = .{ .small = input.integer.number };
         return (try n.truncated(s.arena, ty.tag)).small;
     };
+    if (value.toIndex()) |i| if (p.tag(i) == .from_backing_int) {
+        // The backing expression may read sibling declarations or imports
+        // the tag list doesn't observe. Replay cannot add a new visit.
+        if (s.replaying) return error.UnsupportedExpression;
+        const cast = p.storeOperands(i);
+        if (cast.lhs != index.toRef() or ty.tag.bits() > 128) return error.UnsupportedEnum;
+        var input = cast.rhs;
+        if (input.toIndex()) |arg| if (p.tag(arg) == .int_cast) {
+            const inner = p.storeOperands(arg);
+            const dest = inner.lhs.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(dest) != .from_backing_int_arg_ty or p.data(dest).un_node.operand != cast.lhs) return error.TypeMismatch;
+            input = inner.rhs;
+        };
+        var walk: ScalarWalk = .{ .container = .{ .owner = ty.key.index, .scope = .file } };
+        const number = try s.scalarExpr(owner, input, &walk, 0, decl.src_node);
+        if (number != .integer) return error.TypeMismatch;
+        const tag = number.integer.number;
+        try s.checkRange(tag, ty.tag);
+        if (!ty.nonexhaustive and std.mem.findScalar(Literal, ty.fields.values(), tag) == null) return error.InvalidEnumTag;
+        try s.visit(walk.reached.items);
+        return tag;
+    };
     return ty.fields.get(try literalName(p, value)) orelse error.MissingMember;
 }
 
@@ -31816,6 +31860,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
             .enum_decl, .union_decl, .reify_union, .reify_pointer, .reify_fn, .reify_struct, .reify_enum => true,
             else => false,
         };
+        if (p.tag(i) == .switch_block) if (try s.findLocal(ref)) |local| return local;
         switch (p.tag(i)) {
             .block_inline, .error_union_type, .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .field_type_ref, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block, .optional_payload_safe => try s.bindLocal(ref),
             // A bare call can be the result location of its own argument.
@@ -39619,7 +39664,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         return selected;
     }
     const operand = block.main_operand.toIndex() orelse return null;
-    if (isTypeQuery(p, operand)) try s.bindLocal(block.main_operand);
+    if (isTypeQuery(p, operand) or p.tag(operand) == .decl_val) try s.bindLocal(block.main_operand);
     if (p.tag(operand) == .field_ptr_load) {
         const field = p.zir.extraData(Inst.Field, p.data(operand).pl_node.payload_index).data;
         const lhs = field.lhs.toIndex() orelse return null;
@@ -39847,20 +39892,33 @@ const ScalarLabels = struct {
             try s.discardComptimeArgument(start);
             return @intCast(n);
         }
-        const n = try s.switchNumber(labels.owner, ref, 0);
+        const n = try s.switchNumber(labels.owner, labels.ty, ref, 0);
         if (n == .spill) return error.OutOfRange;
         return std.math.cast(i128, n.small) orelse error.OutOfRange;
     }
 };
 
-// AstGen uses the switch itself as the result type of @intCast.
-// Check its input here; the caller checks the destination range.
-fn switchNumber(s: *Sema, owner: Inst.Index, ref: Inst.Ref, depth: u32) anyerror!Number {
+fn switchNumber(s: *Sema, owner: Inst.Index, ty: ?Int, ref: Inst.Ref, depth: u32) anyerror!Number {
     const p = &s.file.program;
+    const start = s.values.items.len;
+    const previous = s.comptime_argument;
+    defer s.comptime_argument = previous;
+    s.comptime_argument = true;
+    // AstGen coerces a labeled break to the switch operand type. Capture
+    // that type, never the runtime operand, in the comptime wrapper.
+    if (ref.toIndex()) |i| if (p.tag(i) == .block) {
+        const value: Local = if (ty) |t| try integerTypeValue(t) else .{ .type_value = .{ .ref = .comptime_int_type } };
+        try s.locals.putNoClobber(s.arena, owner.toRef(), value);
+        defer _ = s.locals.swapRemove(owner.toRef());
+        const n = try s.comptimeInteger(try s.comptimeValue(i));
+        try s.discardComptimeArgument(start);
+        return n;
+    };
+    // AstGen uses the switch itself as the result type of @intCast.
+    // Check its input here; the caller checks the destination range.
     if (ref.toIndex()) |i| if (p.tag(i) == .int_cast) {
         const cast = p.storeOperands(i);
         if (cast.lhs == owner.toRef()) {
-            const start = s.values.items.len;
             const input = try s.comptimeInteger(try s.infer(cast.rhs, depth, null));
             try s.discardComptimeArgument(start);
             return input;
@@ -39918,6 +39976,13 @@ const SwitchLabels = struct {
 
     fn enumTag(labels: SwitchLabels, ref: Inst.Ref) anyerror!Literal {
         const s = labels.sema;
+        const previous = s.comptime_argument;
+        defer s.comptime_argument = previous;
+        // Only a value call needs interpretation. A call forming a namespace
+        // such as Tag(U).field stays in the caller's type environment.
+        if (ref.toIndex()) |i| if (error_flow.isCall(s.file.program.tag(i))) {
+            s.comptime_argument = true;
+        };
         const start = s.values.items.len;
         const ty = labels.ty.enumeration;
         const value = try s.enumValue(labels.owner, ty, try s.enumArgument(labels.owner, ref, 0, ty));
@@ -39933,8 +39998,13 @@ const SwitchLabels = struct {
     pub fn qualified(labels: SwitchLabels, ref: Inst.Ref) anyerror!i128 {
         const s = labels.sema;
         if (labels.ty == .errors) {
+            const previous = s.comptime_argument;
+            defer s.comptime_argument = previous;
+            s.comptime_argument = true;
+            const start = s.values.items.len;
             const value = try s.infer(ref, 0, null);
             if (value != .error_literal or !labels.ty.errors.accepts(value.error_literal)) return error.TypeMismatch;
+            try s.discardComptimeArgument(start);
             return labels.errorValue(value.error_literal.name);
         }
         return @intCast(try labels.enumTag(ref));
@@ -40113,8 +40183,8 @@ const WideDispatch = struct {
     fn resolve(d: *WideDispatch, s: *Sema, owner: Inst.Index, ty: Int, bounds: []const switch_cases.WideCase.Bounds, depth: u32) ![]const Range {
         const start = d.used;
         for (bounds) |pair| {
-            const first = try s.switchNumber(owner, pair.first, depth + 1);
-            const last = if (pair.last == pair.first) first else try s.switchNumber(owner, pair.last, depth + 1);
+            const first = try s.switchNumber(owner, ty, pair.first, depth + 1);
+            const last = if (pair.last == pair.first) first else try s.switchNumber(owner, ty, pair.last, depth + 1);
             if (!first.fits(ty) or !last.fits(ty)) return error.OutOfRange;
             if (first.order(last) == .gt) return error.UnsupportedExpression;
             for (d.seen[0..d.used]) |prev| {

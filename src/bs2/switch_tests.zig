@@ -133,6 +133,71 @@ test "wide switch items match native integers around carries and signed limits" 
     }
 }
 
+test "case items on a file constant union use its tag namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const U = union(enum) { a: u8, b: u8 }; const value = U{ .";
+    const tail =
+        \\ = 13 };
+        \\export fn start() u8 { return switch (value) { U.a => |x| x, U.b => |x| x + 5 }; }
+    ;
+    try tests.checkSource(&s, head ++ "b" ++ tail, "start", 18);
+    try tests.checkSource(&s, head ++ "a" ++ tail, "start", 13);
+}
+
+test "case items resolve declaration literals in the operand enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const base = ";
+    const tail =
+        \\;
+        \\const E = enum(u8) {
+        \\    bar = 3, _,
+        \\    const code = base + 1;
+        \\    const foo: @This() = @fromBackingInt(@intCast(code));
+        \\};
+        \\fn pick(e: E) u8 { return switch (e) { .bar => 1, .foo => 2, else => 4 }; }
+        \\export fn start() u8 { return pick(@fromBackingInt(10)) + 8 * pick(.foo); }
+    ;
+    try tests.checkSource(&s, head ++ "9" ++ tail, "start", 18);
+    try tests.checkSource(&s, head ++ "11" ++ tail, "start", 20);
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ "2" ++ tail, "start"));
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "255" ++ tail, "start"));
+}
+
+test "case items evaluate sibling calls with comptime arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const S = struct { fn num(n: u32) u32 { return n * ";
+    const tail =
+        \\; }
+        \\    fn typed(comptime T: type, n: T) T { return n * 5; }
+        \\    fn pick(x: u32, comptime factor: u32) u8 {
+        \\        return switch (x) { num(factor) => 1, typed(u32, factor) => 2, else => 4 };
+        \\    }
+        \\};
+        \\export fn start() u8 { return S.pick(12, 4) + 8 * S.pick(15, 3); }
+    ;
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 17);
+    try tests.checkSource(&s, head ++ "6" ++ tail, "start", 20);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn id(n: u8) u8 { return n; }
+        \\fn pick(x: u8) u8 { return switch (x) { id(x) => 1, else => 2 }; }
+        \\export fn start() u8 { return pick(7); }
+    , "start"));
+}
+
+test "case items evaluate labeled blocks in comptime scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(x: u32, comptime factor: u32) u8 {
+        \\    return switch (x) { blk: { var n = 7; n *= factor; break :blk n; } => 9, else => 2 };
+        \\}
+        \\export fn start() u8 { return pick(21, 3) + 4 * pick(21, 4); }
+    , "start", 17);
+}
+
 test "selected enum arm evaluates locals before breaking to the enclosing type switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
