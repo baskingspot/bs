@@ -30,28 +30,29 @@ const Field = union(enum) {
     abi: std.Target.Abi,
     os: std.Target.Os.Tag,
     endian: std.lang.Endian,
-    boolean: bool,
 };
 
 pub const Comparison = struct {
     namespace: @FieldType(names.Path, "start"),
-    field: Field,
-    member: []const u8,
-    unequal: bool,
+    kind: union(enum) {
+        boolean: bool,
+        member: struct { field: Field, name: []const u8, unequal: bool },
+    },
 
-    fn boolean(path: names.Path, value: bool) Comparison {
-        return .{ .namespace = path.start, .field = .{ .boolean = value }, .member = "", .unequal = false };
+    fn boolean(namespace: @FieldType(names.Path, "start"), value: bool) Comparison {
+        return .{ .namespace = namespace, .kind = .{ .boolean = value } };
     }
 
     /// The caller resolves the namespace and records dependencies. Only a
     /// proven builtin import gives the literal its enum type.
     pub fn resolve(c: Comparison, namespace: enum { builtin, other }) error{InvalidBackendMember}!?bool {
         if (namespace == .other) return null;
-        const result = switch (c.field) {
+        return switch (c.kind) {
             .boolean => |value| value,
-            inline else => |value| try matches(value, c.member),
+            .member => |m| switch (m.field) {
+                inline else => |value| (try matches(value, m.name)) != m.unequal,
+            },
         };
-        return result != c.unequal;
     }
 };
 
@@ -108,12 +109,12 @@ pub const Query = struct {
             const path = names.read(zir, q.subject, null, &scratch) catch return null;
             // Zig enables client requests for unstripped Debug on x86_64-linux
             // except for the ILP32 ABIs, independently of CPU extensions.
-            if (pathIs(path.fields, &.{"valgrind_support"})) return Comparison.boolean(path, switch (abi) {
+            if (pathIs(path.fields, &.{"valgrind_support"})) return Comparison.boolean(path.start, switch (abi) {
                 .gnux32, .muslx32, .x32 => false,
                 else => true,
             });
             if (!pathIs(path.fields, &.{"link_libc"}) and !pathIs(path.fields, &.{"fuzz"})) return null;
-            return Comparison.boolean(path, false);
+            return Comparison.boolean(path.start, false);
         }
         const operand = readEnum(zir, q.subject, abi) orelse return null;
         if (q.kind == .method) {
@@ -122,9 +123,13 @@ pub const Query = struct {
                 .os => predicate(os, q.kind.method),
                 else => null,
             };
-            return .{ .namespace = operand.namespace, .field = .{ .boolean = result orelse return null }, .member = "", .unequal = false };
+            return Comparison.boolean(operand.namespace, result orelse return null);
         }
-        return .{ .namespace = operand.namespace, .field = operand.field, .member = q.kind.member, .unequal = q.unequal };
+        return .{ .namespace = operand.namespace, .kind = .{ .member = .{
+            .field = operand.field,
+            .name = q.kind.member,
+            .unequal = q.unequal,
+        } } };
     }
 };
 
@@ -179,6 +184,23 @@ pub fn readEnum(zir: *const Zir, ref: Inst.Ref, abi: ?std.Target.Abi) ?Operand {
     };
 }
 
+test "cached layouts can select invariant fields but neither spelling of the ABI" {
+    var zir = try lower(
+        \\const a = @import("builtin").abi;
+        \\const b = @import("builtin").target.abi;
+        \\const c = @import("builtin").target.os.tag;
+    );
+    defer zir.deinit(testing.allocator);
+    for (0..2) |i| {
+        const ref = initializer(&zir, i).toRef();
+        try testing.expect(readEnum(&zir, ref, null) == null);
+        for ([_]std.Target.Abi{ .gnu, .musl }) |abi| {
+            try testing.expectEqual(abi, readEnum(&zir, ref, abi).?.field.abi);
+        }
+    }
+    try testing.expectEqual(.linux, readEnum(&zir, initializer(&zir, 2).toRef(), null).?.field.os);
+}
+
 test "every named CompilerBackend member in both comparison directions" {
     var zir = try lower(
         \\const platform = @import("builtin");
@@ -190,13 +212,13 @@ test "every named CompilerBackend member in both comparison directions" {
     const ne = read(&zir, initializer(&zir, 2), .musl).?;
     try testing.expectEqualStrings("platform", eq.namespace.decl);
     try testing.expectEqualStrings("builtin", ne.namespace.import);
-    try testing.expectEqualStrings("stage2_x86_64", eq.member);
-    try testing.expectEqualStrings("stage2_llvm", ne.member);
+    try testing.expectEqualStrings("stage2_x86_64", eq.kind.member.name);
+    try testing.expectEqualStrings("stage2_llvm", ne.kind.member.name);
     for (@typeInfo(std.lang.CompilerBackend).@"enum".field_names) |name| {
         const expected = std.mem.eql(u8, name, "stage2_x86_64");
         for ([_]Comparison{ eq, ne }, [_]bool{ expected, !expected }) |comparison, result| {
             var c = comparison;
-            c.member = name;
+            c.kind.member.name = name;
             try testing.expectEqual(result, (try c.resolve(.builtin)).?);
             try testing.expect(try c.resolve(.other) == null);
         }

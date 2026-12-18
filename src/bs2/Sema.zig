@@ -10767,10 +10767,8 @@ fn platformOperand(s: *Sema, ref: Inst.Ref) !?backend.Operand {
 
 fn platformSwitch(s: *Sema, block: frontend.Zir.UnwrappedSwitchBlock) !?switch_cases.Selection {
     const operand = try s.platformOperand(block.main_operand) orelse return null;
-    return switch (operand.field) {
-        .boolean => unreachable,
-        inline else => |key| try switch_cases.selectEnum(s.file.program.zir, block, key),
-    };
+    const selected = try switch_cases.selectEnumField(s.file.program.zir, block, operand.field);
+    return selected;
 }
 
 fn comptimeReturn(s: *Sema, block: Inst.Index) !Inst.Index {

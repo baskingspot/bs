@@ -2527,11 +2527,7 @@ pub fn platformOperand(p: *const Program, abi: ?std.Target.Abi, subject: Inst.Re
 pub fn targetArm(p: *const Program, abi: ?std.Target.Abi, i: Inst.Index) ![]const Inst.Index {
     const block = p.zir.getSwitchBlock(i);
     const operand = try p.platformOperand(abi, block.main_operand, null) orelse return error.UnsupportedExpression;
-    const selected = switch (operand.field) {
-        .boolean => unreachable,
-        inline else => |key| try switch_cases.selectEnum(p.zir, block, key),
-    };
-    return selected.body;
+    return (try switch_cases.selectEnumField(p.zir, block, operand.field)).body;
 }
 
 pub fn checkSelector(p: *const Program, body: []const Inst.Index, selected: Inst.Index) !void {

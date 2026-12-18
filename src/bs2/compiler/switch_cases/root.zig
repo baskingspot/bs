@@ -69,6 +69,13 @@ pub fn selectFallback(block: Zir.UnwrappedSwitchBlock) !Selection {
     return .{ .body = arm.body, .index = arm.index, .captures_payload = arm.capture == .by_val };
 }
 
+/// Validate against the enum carried by the field, not the field tag.
+pub fn selectEnumField(zir: Zir, block: Zir.UnwrappedSwitchBlock, field: anytype) !Selection {
+    return switch (field) {
+        inline else => |value| selectEnum(zir, block, value),
+    };
+}
+
 /// Validate the entire label set, but borrow only the selected body. Enum
 /// literals are packed into ItemInfo and have no trailing instruction body.
 pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Selection {
