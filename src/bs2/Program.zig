@@ -876,6 +876,22 @@ fn alignedSelf(p: *const Program, ref: Inst.Ref) ?Record.FieldType {
     } };
 }
 
+fn capturedPointerField(p: *const Program, owner: Inst.Index, f: aggregate.Field) ?Record.FieldType {
+    if (f.type_body.len != 3 or f.default_body != null or f.ty != f.type_body[1].toRef() or p.tag(f.type_body[1]) != .ptr_type) return null;
+    const ptr = p.data(f.type_body[1]).ptr_type;
+    if (ptr.size != .one or ptr.flags.is_allowzero) return null;
+    const elem = pointer.plainChild(&p.zir, ptr) catch return null;
+    if (elem != f.type_body[0].toRef()) return null;
+    const slot = generic.captureSlot(p.zir, f.type_body[0]) orelse return null;
+    const capture = p.zir.getStructDecl(owner).captures[slot].unwrap();
+    if (capture != .instruction or p.tag(capture.instruction) != .extended) return null;
+    switch (p.data(capture.instruction).extended.opcode) {
+        .struct_decl, .union_decl => {},
+        else => return null,
+    }
+    return .{ .record_pointer = .{ .target = null, .local_child = capture.instruction, .writable = ptr.flags.is_mutable, .is_volatile = ptr.flags.is_volatile } };
+}
+
 pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
     const container = p.zir.getStructDecl(value);
     const count = container.field_names.len;
@@ -923,6 +939,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         }
         const ty: Record.FieldType = if (@TypeOf(resolver) != @TypeOf(null) and container.layout == .@"packed")
             try resolver.factoryPacked(context.?, f)
+        else if (p.capturedPointerField(value, f)) |ptr|
+            ptr
         else if (p.alignedSelf(f.ty)) |ptr| blk: {
             if (f.default_body != null) return null;
             break :blk ptr;
@@ -1017,6 +1035,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (container.layout != .@"extern") return null;
             switch (ty) {
                 .void_value, .many_z, .layout_only => {},
+                .record_pointer => |ptr| if (ptr.local_child == null) return null,
                 .record => |r| if (r.kind != .@"extern") return null,
                 .tagged => |t| if (!std.mem.eql(u8, t.file, p.file_path) or p.zir.getUnionDecl(t.inst).kind != .@"extern") return null,
                 else => return null,
@@ -1350,6 +1369,7 @@ pub const Record = struct {
         record_pointer: struct {
             target: ?names.Path,
             writable: bool,
+            is_volatile: bool = false,
             optional: bool = false,
             alignment: ?std.mem.Alignment = null,
             // *?T points at the optional slot, unlike ?*T.
@@ -1408,6 +1428,7 @@ pub const Record = struct {
             if (a == .optional_error) return b == .optional_error and sameCodes(a.optional_error, b.optional_error);
             if (a == .record_pointer) {
                 if (b != .record_pointer or a.record_pointer.writable != b.record_pointer.writable or a.record_pointer.optional != b.record_pointer.optional) return false;
+                if (a.record_pointer.is_volatile != b.record_pointer.is_volatile) return false;
                 if (a.record_pointer.alignment != b.record_pointer.alignment) return false;
                 if (a.record_pointer.optional_child != b.record_pointer.optional_child) return false;
                 if (a.record_pointer.local_child != b.record_pointer.local_child) return false;

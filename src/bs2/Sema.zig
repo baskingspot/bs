@@ -967,6 +967,7 @@ const Local = union(enum) {
     optional_record_address: struct { ptr: ir.Ref, ty: *const Program.Record },
     optional_record_storage: RecordValue,
     record_pointer_slot: RecordValue,
+    container_pointer: struct { child: Inst.Index, ptr: ir.Ref, writable: bool, is_volatile: bool, local: bool },
     float_literal: f128,
     extended_float: Program.ExtendedFloat,
     // Unsigned payload. For f80 the padding above bit 79 is always zero.
@@ -13131,6 +13132,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             };
             const value = try s.localMemberValue(i, field) orelse {
                 const obj = try s.localAt(field.lhs, depth + 1) orelse return error.UnsupportedExpression;
+                if (obj == .container_pointer) return .{ .pointer = try s.containerField(obj.container_pointer, p.zir.nullTerminatedString(field.field_name_start)) };
                 if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(p.zir.nullTerminatedString(field.field_name_start)) };
                 if (obj == .packed_ptr) return .{ .packed_ptr = try obj.packed_ptr.member(p.zir.nullTerminatedString(field.field_name_start)) };
                 if (obj == .incomplete_pointer) {
@@ -21202,12 +21204,17 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             local = true;
             break :blk obj.optional_record_slot.ptr;
         }
-        const child = try s.pointee(record, field);
-        if (field.local_child != null) {
-            const addr = try s.recordAddress(operand, .{ .record = child }, field.writable, false, field.alignment, depth);
+        if (field.local_child) |child| {
+            if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedSignature;
+            const elem: Program.Element = if (s.file.program.data(child).extended.opcode == .union_decl)
+                .{ .incomplete = (try s.localUnionDecl(child)).identity() }
+            else
+                .{ .record = try s.pointee(record, field) };
+            const addr = try s.recordAddress(operand, elem, field.writable, false, field.alignment, depth);
             local = addr.local;
             break :blk addr.ptr;
         }
+        const child = try s.pointee(record, field);
         if (!field.optional and field.target == null) if (s.locals.get(operand)) |obj| if (obj == .record and obj.record.borrow == .none) {
             const r = obj.record;
             if (!r.ty.sameType(child) or r.writer != operand) return error.TypeMismatch;
@@ -24642,6 +24649,8 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .field_ptr) return null;
+    // A saved pointer already names its storage and carries the access qualifiers.
+    if (s.locals.get(ref)) |bound| if (bound == .pointer) return null;
     const outer = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     const parent = outer.lhs.toIndex() orelse return error.UnsupportedBody;
     const name = p.zir.nullTerminatedString(outer.field_name_start);
@@ -24675,6 +24684,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         }
         if (target.ty == .record_pointer) {
             const pointer_field = target.ty.record_pointer;
+            if (pointer_field.is_volatile) return error.UnsupportedBody;
             if (!pointer_field.writable or pointer_field.optional or pointer_field.optional_child != null) return error.TypeMismatch;
             const ty = try s.pointee(target.record orelse return error.UnsupportedBody, pointer_field);
             const f = ty.fields[try ty.fieldIndex(name)];
@@ -37813,6 +37823,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const values = record.values orelse return error.UndefinedValue;
         return .{ .integer = .{ .literal = values[try record.fieldIndex(name)] } };
     }
+    if (obj == .container_pointer) return s.loadPointer(try s.containerField(obj.container_pointer, name));
     if (obj == .tagged_field or obj == .union_value or obj == .union_slot) return s.loadVariant(obj, name);
     if (obj == .incomplete_pointer) {
         const ptr = obj.incomplete_pointer;
@@ -37852,6 +37863,27 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (obj != .record) return error.UnsupportedExpression;
     return s.recordMember(obj.record, name, field.lhs, i.toRef());
+}
+
+fn containerField(s: *Sema, base: @FieldType(Local, "container_pointer"), name: []const u8) !Pointer {
+    var ptr = base.ptr;
+    var alignment: ?std.mem.Alignment = null;
+    const int = if (s.file.program.data(base.child).extended.opcode == .union_decl) blk: {
+        const u = try s.localUnionDecl(base.child);
+        if (u.kind != .@"extern") return error.UnsupportedUnionType;
+        const ty = try s.unionMemberType(u, name);
+        if (ty != .scalar or ty.scalar != .integer) return error.UnsupportedBody;
+        alignment = (try s.unionStorage(u)).layout.fieldPointer(.@"extern", null, 0, ty.scalar.layout().alignment, null);
+        break :blk ty.scalar.integer;
+    } else blk: {
+        const r = try s.bodyRecord(base.child) orelse return error.UnsupportedSignature;
+        const f = r.fields[try r.fieldIndex(name)];
+        if (f.fixed or f.ty != .scalar or f.ty.scalar != .integer) return error.UnsupportedBody;
+        ptr = try s.fieldPtr(ptr, f.offset);
+        alignment = r.fieldPointer(null, f);
+        break :blk f.ty.scalar.integer;
+    };
+    return .{ .ptr = ptr, .ty = int, .writable = base.writable, .is_volatile = base.is_volatile, .local_storage = base.local, .field_alignment = alignment };
 }
 
 fn recordMember(s: *Sema, record: RecordValue, name: []const u8, base: Inst.Ref, owner: Inst.Ref) !Local {
@@ -38051,21 +38083,38 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         } },
         .optional_many => error.UnsupportedBody,
         .many_z => .terminatedString(try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } })),
-        .record_pointer => |pointer_field| if (pointer_field.optional_child) |child| .{ .optional_record_address = .{
-            .ty = try s.bodyRecord(child) orelse return error.UnsupportedSignature,
-            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
-        } } else if (pointer_field.optional) try s.loadOptionalRecordPointer(.{
-            .file = s.files.by_path.getIndex(record.ty.file).?,
-            .container = record.ty.inst,
-            .name = record.ty.name,
-        }, pointer_field, record.ptr, f.offset, record.borrows_local) else .{ .record = .{
-            .ty = try s.pointee(record.ty, pointer_field),
-            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
-            .borrow = if (pointer_field.writable) .writable else if (record.borrows_local) .read_only else .immutable_data,
-            .field_alignment = pointer_field.alignment,
-            .local_projection = record.borrows_local,
-            .borrows_local = record.borrows_local,
-        } },
+        .record_pointer => |field| blk: {
+            if (field.optional) return s.loadOptionalRecordPointer(.{
+                .file = s.files.by_path.getIndex(record.ty.file).?,
+                .container = record.ty.inst,
+                .name = record.ty.name,
+            }, field, record.ptr, f.offset, record.borrows_local);
+            const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
+            if (field.optional_child) |child| return .{ .optional_record_address = .{
+                .ty = try s.bodyRecord(child) orelse return error.UnsupportedSignature,
+                .ptr = ptr,
+            } };
+            if (field.local_child) |child| {
+                if (!std.mem.eql(u8, record.ty.file, s.file.program.file_path)) return error.UnsupportedSignature;
+                // RecordValue cannot represent volatile memory. Keep the qualifiers
+                // until projection produces a scalar pointer for loadPointer.
+                if (field.is_volatile or s.file.program.data(child).extended.opcode == .union_decl) return .{ .container_pointer = .{
+                    .child = child,
+                    .ptr = ptr,
+                    .writable = field.writable,
+                    .is_volatile = field.is_volatile,
+                    .local = record.borrows_local,
+                } };
+            }
+            break :blk .{ .record = .{
+                .ty = try s.pointee(record.ty, field),
+                .ptr = ptr,
+                .borrow = if (field.writable) .writable else if (record.borrows_local) .read_only else .immutable_data,
+                .field_alignment = field.alignment,
+                .local_projection = record.borrows_local,
+                .borrows_local = record.borrows_local,
+            } };
+        },
         .callback => |cb| .{ .function_pointer = .{
             .signature = try s.fieldSignature(record.ty, cb),
             .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),

@@ -432,6 +432,52 @@ test "volatile scalar borrows preserve const and reject implicit qualifier loss"
     }
 }
 
+test "field pointers inherit the pointee qualifiers, not those of the containing slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "struct", "union" }) |kind| {
+        try tests.checkSource(&s, "export fn start() u8 { const T = extern " ++ kind ++
+            \\ { a: u32, b: i32 };
+            \\    const Holder = extern struct { rw: *volatile T, ro: *const volatile T, plain: *T };
+            \\    var h: *const Holder = undefined;
+            \\    if (@TypeOf(&h.rw.a) != *volatile u32 or @TypeOf(&h.rw.b) != *volatile i32) return 1;
+            \\    if (@TypeOf(&h.ro.b) != *const volatile i32 or @TypeOf(&h.ro.b) == *volatile i32) return 2;
+            \\    if (@TypeOf(&h.plain.a) != *u32 or @TypeOf(&h.rw.a) == *u32) return 3;
+            \\    return 0;
+            \\}
+        , "start", 0);
+    }
+}
+
+test "volatile aggregate projections emit only the evaluated scalar reads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn start() u32 {
+        \\    const S = extern struct { a: u32, b: u32 };
+        \\    const U = extern union { a: u32, b: i32 };
+        \\    const Holder = extern struct { s: *volatile S, u: *const volatile U };
+        \\    var x = S{ .a = 11, .b = 23 };
+        \\    var y = U{ .a = 42 };
+        \\    const h = Holder{ .s = &x, .u = &y };
+        \\    _ = @TypeOf(&h.s.a);
+        \\    const saved = &h.s.b;
+        \\    _ = saved.*;
+        \\    _ = h.u.a;
+        \\    return h.s.b;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    var reads: usize = 0;
+    for (job.input.values) |v| {
+        if (v.kind == .load and v.kind.load.is_volatile) reads += 1;
+    }
+    try testing.expectEqual(3, reads);
+}
+
 test "volatile field borrows retain their qualifiers and lifetime across calls and rebinding" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
