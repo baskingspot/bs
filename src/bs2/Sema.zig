@@ -613,6 +613,7 @@ pub const Dependency = struct {
     order: u32,
     observed: enum { shape, string_bytes, sentinel },
     sequence_form: enum { pointer, slice, array },
+    global_pointer: ?Program.StaticPointer.Access = null,
     inferred_source: ?[]const u8,
     assigned_from: ?usize,
     // Rebind and demand the same signature as a call, but emit a LEA.
@@ -2419,7 +2420,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                     const decl = s.localMember(old.scope.local, old.target.?.start.decl) catch break;
                     break :local s.bindLocalStorage(old.scope.local, decl, old.order) catch break;
                 } else if (old.kind == .global)
-                    (s.bindGlobal(old.target.?, old.order) catch break) orelse break
+                    (s.bindGlobal(old.target.?, old.order, old.global_pointer) catch break) orelse break
                 else if (old.target) |target|
                     (s.bindData(target, old.order) catch break) orelse break
                 else inline_data: {
@@ -4868,6 +4869,27 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
         const binding = try s.globalData(target, s.next_order, bound, walk.reached);
         return s.loadScalar(try s.dataAddress(binding), .{ .integer = binding.dependency.kind.global.ty });
     }
+    if (bound.field == null and bound.receiver == null) if (try bound.file.program.staticPointer(bound.decl)) |spec| {
+        if (spec.address == .null_value) {
+            // Null has no relocation to rebind when the initializer changes.
+            try s.visit(walk.reached.items);
+            const ty: Program.Result.OptionalSingle = .{
+                .child = .{ .scalar = .{ .integer = spec.child.? } },
+                .writable = spec.access.writable,
+                .is_c = false,
+            };
+            return .{ .optional_single = try s.optionalSingleValue(ty, .null_value, 0) };
+        }
+        const binding = try s.staticPointerBinding(target, s.next_order, bound, spec, &walk);
+        const value: Local = .{ .pointer = .{
+            .ptr = try s.dataAddress(binding),
+            .ty = binding.dependency.kind.global.ty,
+            .writable = spec.access.writable,
+            .local_storage = false,
+        } };
+        if (spec.access.optional) return .{ .optional_single = try OptionalSingle.fromLocal(value) };
+        return value;
+    };
     if (bound.index) |index| {
         const owner = &bound.file.program;
         const name = owner.decls.keys()[index];
@@ -8461,9 +8483,30 @@ fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl,
     return binding;
 }
 
-fn bindGlobal(s: *Sema, target: names.Path, order: u32) !?Binding {
+// Replay starts at the pointer declaration, but the relocation names the
+// storage it selects in this revision, in the initializer's own namespace.
+fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, spec: Program.StaticPointer, walk: *ScalarWalk) !Binding {
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = try names.readLexical(&bound.file.program.zir, spec.address, null, &fields);
+    walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
+    const storage = try s.bindConstant(bound.file, path, walk, null);
+    if (storage.decl.kind != .@"var") return error.TypeMismatch;
+    var binding = try s.globalData(target, order, storage, walk.reached);
+    if (spec.child) |child| if (child != binding.dependency.kind.global.ty) return error.TypeMismatch;
+    binding.dependency.global_pointer = spec.access;
+    return binding;
+}
+
+fn bindGlobal(s: *Sema, target: names.Path, order: u32, pointer_access: ?Program.StaticPointer.Access) !?Binding {
     var walk: ScalarWalk = .lexical(s);
     const bound = try s.bindConstant(s.file, target, &walk, null);
+    if (pointer_access) |access| {
+        if (bound.field != null or bound.receiver != null) return null;
+        const spec = try bound.file.program.staticPointer(bound.decl) orelse return null;
+        if (spec.address == .null_value or !std.meta.eql(spec.access, access)) return null;
+        const binding = try s.staticPointerBinding(target, order, bound, spec, &walk);
+        return binding;
+    }
     if (bound.decl.kind != .@"var") return null;
     const binding = try s.globalData(target, order, bound, walk.reached);
     return binding;
@@ -8474,7 +8517,7 @@ fn globalBinding(s: *Sema, ref: Inst.Ref) !?Binding {
     var target = names.readLexical(&s.file.program.zir, ref, null, &fields) catch return null;
     if (target.start == .import and target.fields.len == 0) return null;
     target.fields = try s.arena.dupe([]const u8, target.fields);
-    return s.bindGlobal(target, s.next_order);
+    return s.bindGlobal(target, s.next_order, null);
 }
 
 fn globalAddress(s: *Sema, ref: Inst.Ref) !?struct { ptr: ir.Ref, ty: Program.Scalar } {
@@ -8510,6 +8553,10 @@ fn referencedInteger(s: *const Sema, ref: Inst.Ref) ?Operand {
 
 fn derefBase(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (ref.toIndex()) |i| {
+        if (s.file.program.tag(i) == .decl_val and !s.locals.contains(ref)) {
+            const value = try s.infer(ref, depth + 1, null);
+            return value;
+        }
         if (s.file.program.tag(i) == .field_ptr_load and !s.locals.contains(ref)) {
             const field = try s.fieldLocal(i, depth);
             return field;
@@ -8610,7 +8657,11 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         },
         .tag_name => try s.tagName(inst, depth),
         .str, .embed_file => try s.stringLocal(inst),
-        .decl_val, .decl_ref => try s.dataLocal(try s.bindData(.decl(try p.declName(base)), s.next_order) orelse return null),
+        .decl_val, .decl_ref => blk: {
+            const binding = try s.bindData(.decl(try p.declName(base)), s.next_order) orelse return null;
+            if (p.tag(inst) == .decl_ref and binding.dependency.kind == .global) return null;
+            break :blk try s.dataLocal(binding);
+        },
         .elem_ptr_node, .elem_ptr_load, .slice_start, .slice_end, .slice_sentinel, .slice_length => try s.lowerSubscript(inst, depth),
         .extended => if (p.data(inst).extended.opcode == .ptr_cast_no_dest) try s.infer(base, depth + 1, null) else try s.overflowPair(inst, depth),
         .array_init, .array_init_ref, .struct_init_empty => try s.aggregateInit(inst, depth, null),
@@ -9176,8 +9227,12 @@ fn cSingle(s: *Sema, ptr: Many) !Pointer {
 
 fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
     if (s.pointerLocal(ref)) |local| if (local.isC()) return s.cSingle(local.slice_ptr);
+    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .decl_ref) {
+        const addr = try s.globalAddress(ref) orelse return error.TypeMismatch;
+        return .{ .ptr = addr.ptr, .ty = addr.ty.integer, .writable = true, .local_storage = false };
+    };
     if (ref.toIndex()) |i| if (switch (s.file.program.tag(i)) {
-        .field_ptr, .load, .as_node, .call, .field_call, .builtin_call => true,
+        .decl_val, .field_ptr_load, .optional_payload_safe, .optional_payload_unsafe, .field_ptr, .load, .as_node, .call, .field_call, .builtin_call => true,
         else => false,
     }) {
         const address = try s.infer(ref, depth + 1, null);
@@ -15786,7 +15841,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         const b = try s.comptimeInteger(right);
         return .{ .known = a.order(b).compare(op) };
     }
-    if ((op == .eq or op == .neq) and (left == .optional_single or right == .optional_single)) {
+    if ((op == .eq or op == .neq) and (left == .optional_single or right == .optional_single or (left == .pointer and right == .pointer))) {
         const a = try OptionalSingle.fromLocal(left);
         const b = try OptionalSingle.fromLocal(right);
         if (!a.ty.child.same(b.ty.child) or a.ty.is_c or b.ty.is_c) return error.TypeMismatch;

@@ -1205,6 +1205,41 @@ pub const Array = struct {
 
 pub const Global = struct { ty: Int, operand: Inst.Ref };
 
+pub const StaticPointer = struct {
+    pub const Access = struct { writable: bool, optional: bool };
+    access: Access,
+    child: ?Int,
+    address: Inst.Ref,
+};
+
+pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    const address = try p.result(body);
+    if (address.toIndex()) |i| {
+        if (p.tag(i) != .decl_ref and p.tag(i) != .field_ptr) return null;
+        for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
+            .validate_ref_ty, .decl_ref, .field_ptr => {},
+            else => return null,
+        };
+    } else if (address != .null_value or body.len != 1) return null;
+    const annotation = decl.type_body orelse return if (address == .null_value) null else .{
+        .access = .{ .writable = true, .optional = false },
+        .child = null,
+        .address = address,
+    };
+    const ty = (try p.result(annotation)).toIndex() orelse return null;
+    const optional = p.tag(ty) == .optional_type;
+    if (annotation.len != @as(usize, 2) + @intFromBool(optional)) return null;
+    const child = if (optional) p.data(ty).un_node.operand else ty.toRef();
+    if (child != annotation[0].toRef()) return null;
+    const ptr = try pointer.decode(&p.zir, child) orelse return null;
+    if (ptr.passing != .writable and ptr.passing != .read_only) return null;
+    const int = intType(ptr.elem) catch return null;
+    if (!optional and address == .null_value) return error.TypeMismatch;
+    return .{ .access = .{ .writable = ptr.passing == .writable, .optional = optional }, .child = int, .address = address };
+}
+
 pub fn global(p: *const Program, decl: Decl) !Global {
     if (decl.is_pub or decl.is_threadlocal or decl.linkage != .normal or decl.align_body != null or
         decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;

@@ -380,6 +380,59 @@ test "qualified and lexical stores share the declaring namespace across alias ed
     try tests.checkSource(&s, prefix ++ " A;" ++ body, "start", 139);
 }
 
+test "static pointers rebind the same global cells across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\var a: u32 = 7;
+        \\var b: u32 = 7;
+        \\const p: *u32 = &a;
+        \\const q: ?*const u32 =
+    ;
+    const body =
+        \\export fn start() u32 {
+        \\    p.* = 13;
+        \\    if (q == null) return 42;
+        \\    if (p == q.?) return q.?.*;
+        \\    return a + q.?.*;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ " &a;" ++ body, "start", 13);
+    try testing.expectEqual(1, s.committed.?.data.count());
+    try tests.checkSource(&s, prefix ++ " &b;" ++ body, "start", 20);
+    try testing.expectEqual(2, s.committed.?.data.count());
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ " null;" ++ body, "start", 42);
+    try tests.checkSource(&s, prefix ++ " &a;" ++ body, "start", 13);
+}
+
+test "an imported pointer names its defining file's storage and retains its access checks on replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\var n: u16 = 9;
+        \\fn bump(p: *u16) void { p.* += 3; }
+        \\export fn start() u16 {
+        \\    if (lib.p == &n) return 0;
+        \\    bump(lib.p);
+        \\    return lib.p.* + n;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = "var n: u16 = 5; pub const p = &n;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[1].bytes = "var n: u16 = 510; pub const p: *u16 = &n;";
+    try tests.checkFiles(&s, &files, "start", 522);
+    try testing.expectEqual(2, s.committed.?.reused);
+    inline for (.{ "*const u16", "?*u16", "*i16" }) |ty| {
+        files[1].bytes = "var n: u16 = 5; pub const p: " ++ ty ++ " = &n;";
+        try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    }
+}
+
 test "signed global stores in a loop and a callee share storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
