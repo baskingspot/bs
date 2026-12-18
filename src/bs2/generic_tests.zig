@@ -3229,6 +3229,48 @@ test "@call consumes saved tuple fields once in order across direct and indirect
     , "start", 42);
 }
 
+test "@call snapshots the current slice descriptor but shares its bytes across tuple stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn read(a: []const u8, b: u8) usize { return a[0] + a.len * 10 + b; }
+        \\export fn start() usize {
+        \\    var fp = &read;
+        \\    _ = &fp;
+        \\    var a = [_]u8{ 1, 3 };
+        \\    const T = @Tuple(&.{ []const u8, u8 });
+        \\    var args: T = .{ &a, 1 };
+        \\    const saved = args;
+        \\    const first = @call(.auto, read, args);
+        \\    a[0] = 2;
+        \\    args[0] =
+    ;
+    const suffix =
+        \\    const second = @call(.auto, fp, args);
+        \\    args = .{ "X", 3 };
+        \\    const third = @call(.auto, read, args);
+        \\    args = saved;
+        \\    if (first != 22 or third != 101) return 0;
+        \\    return second + @call(.auto, fp, args);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "\"abc\";" ++ suffix, "start", 151);
+    try tests.checkSource(&s, prefix ++ "\"Z\";" ++ suffix, "start", 124);
+
+    const escape =
+        \\fn id(a: []const u8) []const u8 { return a; }
+        \\fn bad() []const u8 {
+        \\    const T = @Tuple(&.{[]const u8});
+        \\    var args: T = .{"ab"};
+        \\    const x = [_]u8{1};
+        \\    args[0] = &x;
+        \\    return @call(.auto, id, args);
+        \\}
+        \\export fn start() usize { return bad().len; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+}
+
 test "@call distinguishes evaluating a call from forcing its arguments to comptime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
