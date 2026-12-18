@@ -179,6 +179,7 @@ pub const Decl = struct {
                 .integer => |int| try name.writer.print("vi{d}:{d}", .{ @backingInt(int), v.bits }),
             },
             .inferred => |ty| try writeScalar(&name.writer, ty),
+            .inferred_slice => |slice| try name.writer.print("{c}{d}", .{ @as(u8, if (slice.writable) 'M' else 'C'), @backingInt(slice.elem) }),
         };
         d.symbol = name.written();
         d.instance = args;

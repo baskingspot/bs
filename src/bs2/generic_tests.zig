@@ -6,6 +6,44 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anytype slice results preserve mutability and stride on replay" {
+    const caller =
+        \\fn pass(xs: anytype) @TypeOf(xs) { return part(xs); }
+        \\inline fn id(xs: anytype) @TypeOf(xs) { return xs; }
+        \\export fn start() usize {
+        \\    var a = [_]u16{ 5, 300, 701 };
+        \\    const b = [_]u8{ 7, 17, 39 };
+        \\    const dst: []u16 = &a;
+        \\    const src: []const u16 = dst;
+        \\    const small: []const u8 = &b;
+        \\    const view = id(pass(dst));
+        \\    view[0] = 42;
+        \\    return a[0] + pass(src)[1] + pass(small)[0] + view.len;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, caller ++ "\nfn part(xs: anytype) @TypeOf(xs) { return xs; }", "start", 352);
+    try tests.checkSource(&s, caller ++ "\nfn part(xs: anytype) @TypeOf(xs) { return xs[1..]; }", "start", 725);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "anytype preserves slice borrows and does not coerce array pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const funcs =
+        \\fn id(xs: anytype) @TypeOf(xs) { return xs; }
+        \\inline fn pass(xs: anytype) @TypeOf(xs) { return id(xs); }
+    ;
+    const get = "fn get() []const u8 { const a = [_]u8{1}; const xs: []const u8 = &a; return pass(xs); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(funcs ++ get ++ "export fn start() usize { return get().len; }", "start"));
+    const call = "export fn start() usize { const a = [_]u8{1}; const xs: []const u8 = &a; return ";
+    try testing.expectError(error.TypeMismatch, s.begin(funcs ++ "fn write(x: []u8) usize { return x.len; }" ++ call ++ "write(pass(xs)); }", "start"));
+    inline for (.{ "a[0..]", "\"abc\"" }) |arg| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(funcs ++ "export fn start() usize { const a = [_]u8{1}; return id(" ++ arg ++ ").len + a.len; }", "start"));
+    }
+}
+
 test "generic floats preserve precision and signed zero across specializations" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -29,6 +29,45 @@ test "constant subscripts diagnose impossible bounds, including a known empty ar
     try run(&s, prefix ++ "a[3..].len + a[0..0].len + a[1]; }", .{ .exited = 11 });
 }
 
+test "checked fixed views read bytes before and after an aliased write" {
+    const source =
+        \\fn read(xs: []u8, n: usize, i: usize, x: u8) u64 {
+        \\    const view = xs[n..][0..4];
+        \\    const before: u32 = @bitCast(xs[n..][0..4].*);
+        \\    xs[i] = x;
+        \\    return (@as(u64, before) << 32) | @as(u32, @bitCast(view.*));
+        \\}
+        \\export fn probe(n: usize, i: usize, x: u8) u64 {
+        \\    var a = [_]u8{ 1, 2, 3, 4, 5, 6 };
+        \\    return read(&a, n, i, x);
+        \\}
+        \\export fn main() u64 { return probe(1, 2, 255); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(source, "main");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    const orig = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, std.math.maxInt(usize) }) |n| for (0..orig.len) |i| {
+        mem.reset();
+        const x = 255 - i;
+        const result = graph.execute(&.{ n, i, x }, &frames, &scratch, .{ .blocks = 32 }, &mem);
+        if (n > orig.len - 4) {
+            try testing.expectError(if (n == std.math.maxInt(usize)) error.Overflow else error.OutOfBounds, result);
+            continue;
+        }
+        var changed = orig;
+        changed[i] = @intCast(x);
+        const before: u32 = @bitCast(orig[n..][0..4].*);
+        const after: u32 = @bitCast(changed[n..][0..4].*);
+        try testing.expectEqual((@as(u64, before) << 32) | after, try result);
+    };
+}
+
 test "returned slices keep the selected offset and length across nested calls" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -897,7 +897,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
     while (voids.next()) |index| try s.locals.put(s.arena, params[index].toRef(), .void_value);
     for (s.caller.instance, 0..) |arg, index| {
         const local: Local = switch (arg) {
-            .fixed, .inferred, .void_value => continue,
+            .fixed, .inferred, .inferred_slice, .void_value => continue,
             .function => .{ .function = @intCast(index) },
             .options => |o| .{ .options = o.fields },
             .inline_tuple, .tuple => .{ .tuple = tuples[index] },
@@ -2007,7 +2007,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
             return s.lowerCall(i, depth);
         },
-        .elem_ptr_load, .slice_start, .slice_end => return s.lowerSubscript(i, depth),
+        .elem_ptr_load, .slice_start, .slice_end, .slice_length => return s.lowerSubscript(i, depth),
         .array_init_anon => return s.tupleInit((try aggregate.arrayInit(&p.zir, i)).operands, depth),
         .struct_init, .array_init, .struct_init_empty => return s.aggregateInit(i, depth, null),
         .block => return s.conditionalValue(i, depth, expected),
@@ -2143,7 +2143,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         .optional_payload_safe, .optional_payload_unsafe => try s.infer(base, depth + 1, null),
         .str, .embed_file => try s.stringLocal(inst),
         .decl_val, .decl_ref => try s.dataLocal(try s.bindData(try p.declName(base), s.next_order) orelse return null),
-        .elem_ptr_node, .slice_start, .slice_end => try s.lowerSubscript(inst, depth),
+        .elem_ptr_node, .slice_start, .slice_end, .slice_length => try s.lowerSubscript(inst, depth),
         .extended => try s.overflowPair(inst, depth),
         .array_init, .array_init_ref, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => null,
@@ -2532,10 +2532,10 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
 
 fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
-    const op = subscript.read(&s.file.program.zir, i).?;
+    const op = subscript.read(&s.file.program.zir, i) orelse return error.UnsupportedExpression;
     const lhs, const start_ref = switch (op) {
         .elem_ptr_load, .elem_ptr_node => |bin| .{ bin.lhs, bin.rhs },
-        inline .slice_start, .slice_end => |slice| .{ slice.lhs, slice.start },
+        inline .slice_start, .slice_end, .slice_length => |slice| .{ slice.lhs, slice.start },
     };
     const base = try s.localAt(lhs, depth + 1) orelse return error.UnsupportedExpression;
     if (base == .overflow and op == .elem_ptr_load) {
@@ -2570,9 +2570,20 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         return s.elementValue(seq, start);
     }
-    const end = if (op == .slice_start) seq.len else try s.coerce(try s.expression(op.slice_end.end, depth + 1, usize_type), usize_type);
+    // Keep the fused count: subtracting a runtime start from the checked
+    // end would lose the fixed array length of xs[start..][0..4].
+    var count: ?Operand = null;
+    const end = switch (op) {
+        .slice_start => seq.len,
+        .slice_end => |slice| try s.coerce(try s.expression(slice.end, depth + 1, usize_type), usize_type),
+        .slice_length => |slice| blk: {
+            count = .typed(usize_type, try s.coerce(try s.expression(slice.len, depth + 1, usize_type), usize_type));
+            break :blk (try s.binary(.add, usize_type, .typed(usize_type, start), count.?)).value.ref;
+        },
+        else => unreachable,
+    };
     var sentinel = seq.sentinel;
-    if (op == .slice_end) {
+    if (op != .slice_start) {
         // A slice ending at the logical length inherits the sentinel. A
         // slice including the terminator counts it as an ordinary element.
         const logical: Operand = .typed(usize_type, seq.len);
@@ -2581,13 +2592,15 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const bound = s.knownInt(Operand.typed(usize_type, end));
         sentinel = sentinel and bound != null and bound == s.knownInt(logical);
     }
-    try s.checkBound(start, .lte, end);
-    const len = try s.binary(.sub, usize_type, Operand.typed(usize_type, end), Operand.typed(usize_type, start));
+    const len = count orelse blk: {
+        try s.checkBound(start, .lte, end);
+        break :blk try s.binary(.sub, usize_type, .typed(usize_type, end), .typed(usize_type, start));
+    };
     var view = seq;
     view.ptr = try s.elementPtr(seq, start);
     view.len = len.value.ref;
     view.array = false;
-    view.array_ptr = (op == .slice_end or seq.array or seq.array_ptr) and s.knownInt(len) != null;
+    view.array_ptr = (op != .slice_start or seq.array or seq.array_ptr) and s.knownInt(len) != null;
     view.sentinel = sentinel;
     return .{ .sequence = view };
 }
@@ -2695,7 +2708,7 @@ fn assignSlice(s: *Sema, store: Inst.Bin) !bool {
     if (p.tag(lhs) != .ref_deref) return false;
     const slice = p.data(lhs).un_node.operand.toIndex() orelse return false;
     const op = subscript.read(&p.zir, slice) orelse return false;
-    if (op != .slice_start and op != .slice_end) return false;
+    if (op != .slice_start and op != .slice_end and op != .slice_length) return false;
     const dst = (try s.lowerSubscript(slice, 0)).sequence;
     if (dst.writer == .none) return error.UnsupportedBody;
     const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
@@ -4606,6 +4619,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
     }
     for (args, skip..) |arg, index| {
         var inferred: ?ir.Ref = null;
+        var inferred_slice: ?Sequence = null;
         if (spec) |g| {
             const param = g.params[index];
             if (expansion != null and !param.is_comptime and param.ty == .ref) {
@@ -4644,6 +4658,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
                 if (param.ty != .any_type) return error.TypeMismatch;
                 if (value == .void_value) break :blk .void_value;
                 if (param.is_comptime) return error.UnsupportedSignature;
+                if (value == .sequence) {
+                    const seq = value.sequence;
+                    if (seq.array or seq.array_ptr or seq.sentinel or seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedSignature;
+                    inferred_slice = seq;
+                    break :blk .{ .inferred_slice = .{ .elem = seq.elem.scalar.integer, .writable = seq.writer != .none } };
+                }
                 if (value == .tuple) {
                     tuples[index] = value.tuple;
                     if (expansion != null) {
@@ -4681,7 +4701,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
             const ptr = try s.pointerValue(arg, depth);
             inputs[slots] = (try ptr.coerceTo(ty.elem.scalar.integer, ty.passing == .writable)).ptr;
         } else if (ty.passing.isSlice() or ty.passing == .const_array) {
-            const seq = try s.sequenceArgument(arg, ty.elem, ty.passing, depth + 1);
+            const seq = inferred_slice orelse try s.sequenceArgument(arg, ty.elem, ty.passing, depth + 1);
             // A call may return a view of any sequence argument. This keeps
             // caller validity independent of which arm the callee takes.
             borrows_local = borrows_local or seq.local_storage;

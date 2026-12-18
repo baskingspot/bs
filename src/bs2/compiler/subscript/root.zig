@@ -1,5 +1,5 @@
 //! Plain Zig 0.17.1 subscripts. Sema resolves the base type, result type
-//! and bounds. AstGen requests a reference to the base in all four cases.
+//! and bounds. AstGen requests a reference to the base in all cases.
 
 const testing = @import("std").testing;
 
@@ -9,17 +9,18 @@ const Inst = Zir.Inst;
 
 /// Borrow AstGen's operand layout: `lhs` is the base, `rhs` the index.
 /// `elem_ptr_load` reads a value; `elem_ptr_node` produces an address.
-/// Both slice forms produce values. `slice_start` has no explicit end.
+/// `slice_length` fuses `a[start..][0..len]` into one instruction.
 pub const Operands = union(enum) {
     elem_ptr_load: Inst.Bin,
     elem_ptr_node: Inst.Bin,
     slice_start: Inst.SliceStart,
     slice_end: Inst.SliceEnd,
+    slice_length: Inst.SliceLength,
 };
 
 /// Read one valid ZIR instruction without following refs or coercions.
-/// Returns null for other instructions, including sentinel slices, fused
-/// `a[start..][0..len]` and the element operations used by `for`.
+/// Returns null for other instructions, including explicit sentinel slices
+/// and the element operations used by `for`.
 pub fn read(zir: *const Zir, inst: Inst.Index) ?Operands {
     const i = @backingInt(inst);
     const data = zir.instructions.items(.data);
@@ -28,6 +29,11 @@ pub fn read(zir: *const Zir, inst: Inst.Index) ?Operands {
         .elem_ptr_node => .{ .elem_ptr_node = zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data },
         .slice_start => .{ .slice_start = zir.extraData(Inst.SliceStart, data[i].pl_node.payload_index).data },
         .slice_end => .{ .slice_end = zir.extraData(Inst.SliceEnd, data[i].pl_node.payload_index).data },
+        .slice_length => blk: {
+            const slice = zir.extraData(Inst.SliceLength, data[i].pl_node.payload_index).data;
+            if (slice.sentinel != .none) return null;
+            break :blk .{ .slice_length = slice };
+        },
         else => null,
     };
 }
@@ -76,11 +82,11 @@ test "Zig 0.17.1 AstGen preserves base, index and slice bounds" {
     try expectName(&zir, prefix.end, .decl_val, "n");
 }
 
-test "sentinels, fused length slices and unrelated expressions are not plain subscripts" {
+test "explicit sentinels and unrelated expressions are not plain subscripts" {
     var zir = try lower(
         \\var a: [8]u8 = undefined;
         \\const sentinel = a[1..4 :0];
-        \\const fused = a[2..][0..3];
+        \\const fused = a[2..][0..3 :0];
         \\const len = a.len;
         \\const address = &a[1..4];
     );

@@ -644,6 +644,7 @@ pub const Argument = union(enum) {
     tuple: []const Field,
     literal: i128,
     inferred: Scalar,
+    inferred_slice: struct { elem: Int, writable: bool },
 
     pub const Field = union(enum) { literal: i128, runtime: Scalar };
     pub const Callback = struct { file: []const u8, name: []const u8 };
@@ -916,6 +917,12 @@ pub const Signature = struct {
         }
         sig.aggregate_info[index] = .{ .record = null };
         sig.passing[index] = .value;
+        if (arg == .inferred_slice) {
+            if (param.ty != .any_type or param.is_comptime or slots + 2 > ir.max_arguments) return error.UnsupportedSignature;
+            sig.passing[index] = if (arg.inferred_slice.writable) .mutable_slice else .slice;
+            sig.scalars[index] = .{ .integer = arg.inferred_slice.elem };
+            return;
+        }
         if (param.ty == .slice) {
             if (param.is_comptime or arg != .fixed or slots + 2 > ir.max_arguments) return error.UnsupportedSignature;
             sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
@@ -955,6 +962,12 @@ pub const Signature = struct {
 
     pub fn specializeResult(sig: *Signature, p: *const Program, spec: generic.Signature) !void {
         const set = try p.errorSet(spec.error_set);
+        if (spec.result == .type_of and sig.instance[spec.result.type_of] == .inferred_slice) {
+            if (spec.wrapper != .plain) return error.UnsupportedSignature;
+            const slice = sig.instance[spec.result.type_of].inferred_slice;
+            sig.result = .{ .slice = .{ .elem = .{ .scalar = .{ .integer = slice.elem } }, .writable = slice.writable } };
+            return;
+        }
         if (spec.result == .slice) {
             if (spec.wrapper != .plain) return error.UnsupportedSignature;
             sig.result = .{ .slice = .{
@@ -986,7 +999,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .fixed, .inferred => true,
+            .fixed, .inferred, .inferred_slice => true,
             .type_arg, .literal, .value_arg, .string, .options, .inline_tuple, .inline_enum, .tuple, .void_value, .function => false,
         };
     }
