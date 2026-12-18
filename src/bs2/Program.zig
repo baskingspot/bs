@@ -422,19 +422,87 @@ pub const Parameter = struct {
     passing: pointer.Passing,
 };
 
+// Borrow the declaring file's ZIR. Indices are local to one revision, so
+// compare names when checking calls and replaying cached signatures.
+pub const ErrorSet = struct {
+    zir: *const Zir,
+    index: Inst.Index,
+    owner: ?u32,
+
+    fn fields(set: ErrorSet) []const u32 {
+        const inst = set.zir.instructions.items(.data)[@backingInt(set.index)];
+        const decl = set.zir.extraData(Inst.ErrorSetDecl, inst.pl_node.payload_index);
+        return set.zir.extra[decl.end..][0..decl.data.fields_len];
+    }
+
+    pub fn contains(set: ErrorSet, name: []const u8) bool {
+        for (set.fields()) |field| {
+            if (std.mem.eql(u8, name, set.zir.nullTerminatedString(@fromBackingInt(field)))) return true;
+        }
+        return false;
+    }
+
+    pub fn missing(dest: ErrorSet, src: ErrorSet) ?[]const u8 {
+        if (dest.zir == src.zir and dest.index == src.index) return null;
+        const members = dest.fields();
+        for (src.fields(), 0..) |field, i| {
+            const name = src.zir.nullTerminatedString(@fromBackingInt(field));
+            // Replaying an unchanged declaration in new ZIR stays linear.
+            if (i < members.len and std.mem.eql(u8, name, dest.zir.nullTerminatedString(@fromBackingInt(members[i])))) continue;
+            if (!dest.contains(name)) return name;
+        }
+        return null;
+    }
+};
+
+fn errorSet(p: *const Program, ref: Inst.Ref) !?ErrorSet {
+    if (ref == .none or ref == .anyerror_type) return null;
+    var index = ref.toIndex() orelse return error.UnsupportedSignature;
+    var owner: ?u32 = null;
+    if (p.tag(index) == .decl_val) {
+        const slot = p.decls.getIndex(try p.declName(ref)) orelse return error.UnsupportedSignature;
+        const decl = p.decls.values()[slot];
+        try p.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
+        const body = decl.value_body orelse return error.UnsupportedSignature;
+        if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.UnsupportedSignature;
+        owner = @intCast(slot);
+        index = body[0];
+    }
+    if (p.tag(index) != .error_set_decl) return error.UnsupportedSignature;
+    return .{ .zir = &p.zir, .index = index, .owner = owner };
+}
+
 pub const Result = union(enum) {
     scalar: Scalar,
     plain_void,
-    error_void,
-    error_scalar: Scalar,
+    error_void: ?ErrorSet,
+    error_scalar: struct { payload: Scalar, errors: ?ErrorSet },
 
     pub fn fallible(r: Result) bool {
         return r == .error_void or r == .error_scalar;
     }
 
-    fn errorScalar(payload: Scalar) !Result {
+    pub fn errors(r: Result) ?ErrorSet {
+        return switch (r) {
+            .error_scalar => |ty| ty.errors,
+            .error_void => |set| set,
+            else => null,
+        };
+    }
+
+    fn same(a: Result, b: Result) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
+        if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
+        const x = a.errors() orelse return b.errors() == null;
+        const y = b.errors() orelse return false;
+        return x.fields().len == y.fields().len and x.missing(y) == null;
+    }
+
+    fn errorScalar(payload: Scalar, set: ?ErrorSet) !Result {
         if (payload.storage() == .qword) return error.UnsupportedSignature;
-        return .{ .error_scalar = payload };
+        return .{ .error_scalar = .{ .payload = payload, .errors = set } };
     }
 
     pub fn storage(r: Result) ir.Width {
@@ -567,13 +635,14 @@ pub const Signature = struct {
         };
     }
 
-    pub fn specializeResult(sig: *Signature, spec: generic.Signature) !void {
+    pub fn specializeResult(sig: *Signature, p: *const Program, spec: generic.Signature) !void {
+        const set = try p.errorSet(spec.error_set);
         if (spec.result == .ref and spec.result.ref == .void_type) {
-            sig.result = if (spec.fallible) .error_void else .plain_void;
+            sig.result = if (spec.fallible) .{ .error_void = set } else .plain_void;
             return;
         }
         const ty = try resolveType(spec.result, sig.instance, sig);
-        sig.result = if (spec.fallible) try Result.errorScalar(ty) else .{ .scalar = ty };
+        sig.result = if (spec.fallible) try Result.errorScalar(ty, set) else .{ .scalar = ty };
     }
 
     pub fn runtime(sig: *const Signature, index: usize) bool {
@@ -592,7 +661,7 @@ pub const Signature = struct {
     }
 
     pub fn eql(a: *const Signature, b: *const Signature) bool {
-        if (a.count != b.count or a.instance.len != b.instance.len or !std.meta.eql(a.result, b.result)) return false;
+        if (a.count != b.count or a.instance.len != b.instance.len or !a.result.same(b.result)) return false;
         for (0..a.count) |index| {
             if (!a.runtime(index) or !b.runtime(index)) {
                 if (a.instance[index] == .string) {
@@ -683,7 +752,7 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
             // A changed parameter type requires coercing the original expression again.
             if (arg == .value_arg and !std.meta.eql(arg.value_arg.ty, sig.scalars[index])) return error.UnsupportedSignature;
         }
-        try sig.specializeResult(spec);
+        try sig.specializeResult(p, spec);
         return .{ .body = info.body, .params = params, .signature = sig };
     }
     // AstGen emits a type instruction and a break for ?T and u2 through u7.
@@ -693,9 +762,10 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .scalar = scalar };
     } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
-        if (decl.linkage != .normal or (ty.error_set != .none and ty.error_set != .anyerror_type)) return error.UnsupportedSignature;
-        if (ty.payload == .void_type) break :blk .error_void;
-        break :blk try Result.errorScalar(try Scalar.fromRef(ty.payload));
+        if (decl.linkage != .normal) return error.UnsupportedSignature;
+        const set = try p.errorSet(ty.error_set);
+        if (ty.payload == .void_type) break :blk .{ .error_void = set };
+        break :blk try Result.errorScalar(try Scalar.fromRef(ty.payload), set);
     } else switch (info.ret_ty_ref) {
         .void_type => .plain_void,
         else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
@@ -829,22 +899,22 @@ pub fn isBuiltin(p: *const Program, name: []const u8) bool {
 pub const Read = struct {
     owner: []const u8,
     name: []const u8,
-    fact: union(enum) { record: *const Record, builtin, enum_source },
+    fact: union(enum) { record: *const Record, builtin, decl_source },
 
     pub fn layout(record: *const Record) Read {
         return .{ .owner = record.name, .name = "", .fact = .{ .record = record } };
     }
 
     // Borrow the whole definition: even an unreferenced field can change
-    // implicit numbering, tag width or the runtime membership check.
-    pub fn enumSource(p: *const Program, index: usize) Read {
+    // implicit numbering, tag width or set membership.
+    pub fn declSource(p: *const Program, index: usize) Read {
         const source = p.tree.getNodeSource(p.decls.values()[index].src_node);
-        return .{ .owner = p.decls.keys()[index], .name = source, .fact = .enum_source };
+        return .{ .owner = p.decls.keys()[index], .name = source, .fact = .decl_source };
     }
 
     pub fn valid(r: Read, p: *const Program) bool {
         if (r.fact == .builtin) return p.isBuiltin(r.name);
-        if (r.fact == .enum_source) {
+        if (r.fact == .decl_source) {
             const decl = p.decls.get(r.owner) orelse return false;
             return std.mem.eql(u8, r.name, p.tree.getNodeSource(decl.src_node));
         }

@@ -9,6 +9,26 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "type equality selects generic arithmetic before checking the other branch" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn add(comptime T: type, a: T, b: T) error{Overflow}!T {
+        \\    if (T == comptime_int) return a + b;
+        \\    const pair = @addWithOverflow(a, b);
+        \\    if (pair[1] != 0) return error.Overflow;
+        \\    return pair[0];
+        \\}
+        \\export fn start() u8 {
+        \\    if (comptime_int != @TypeOf(1)) return 1;
+        \\    if (c_uint == u32 or usize == u64) return 2;
+        \\    if (@TypeOf(@as(u8, 0)) != u8) return 3;
+        \\    const x = add(u8, 255, 1) catch 20;
+        \\    return x + (add(u8, 19, 3) catch 0);
+        \\}
+    , "start", 42);
+}
+
 test "C integer type refs round trip independently of LP64 storage" {
     inline for (.{
         .{ .c_char_type, i8, .u8_type },

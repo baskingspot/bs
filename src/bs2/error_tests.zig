@@ -32,6 +32,64 @@ test "catch calls the fallback exactly once and only on an error" {
     }, scratch, 3));
 }
 
+test "catch return keeps the payload type separate from the caller result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn parse(x: u8) !u8 { if (x > 15) return error.Bad; return 15 - x; }
+        \\fn decode(a: u8, b: u8) u16 {
+        \\    const hi = parse(a) catch return 256;
+        \\    const lo = parse(b) catch return 256;
+        \\    return hi * 16 + lo;
+        \\}
+        \\fn fits(x: u8) bool {
+        \\    const n = parse(x) catch return false;
+        \\    return n <= 10;
+        \\}
+        \\fn wider(x: u8) i32 { return parse(x) catch return 65536; }
+        \\fn check() bool {
+        \\    if (decode(0, 5) != 250 or decode(16, 0) != 256 or decode(0, 16) != 256) return false;
+        \\    if (wider(0) != 15 or wider(16) != 65536) return false;
+        \\    return fits(15) and fits(5) and !fits(4) and !fits(16);
+        \\}
+        \\export fn start() u8 { return if (comptime check()) 1 else 0; }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const input = (try s.next(arena.allocator())).?.input;
+    var slots: [8]u64 = undefined;
+    try testing.expectEqual(1, try input.execute(&.{}, &.{}, &slots, 1));
+}
+
+test "catch return evaluates the argument and call once, then only the selected result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn choose(x: u8) u16 {
+        \\    const n = parse(read(x)) catch return record(256);
+        \\    return record(n + 1);
+        \\}
+        \\fn read(x: u8) u8 { return x - 1; }
+        \\fn parse(x: u8) !u8 { if (x == 0) return error.Bad; return x * 2; }
+        \\fn record(n: u16) u16 { return n + 3; }
+        \\export fn start() u16 { return choose(1); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const input = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, input.values.len);
+    try testing.expectEqual(258, try input.execute(&.{128}, &.{
+        .{ .arguments = &.{128}, .result = 127 },
+        .{ .arguments = &.{127}, .result = 254 << 8 },
+        .{ .arguments = &.{255}, .result = 258 },
+    }, scratch, 2));
+    try testing.expectEqual(259, try input.execute(&.{1}, &.{
+        .{ .arguments = &.{1}, .result = 0 },
+        .{ .arguments = &.{0}, .result = 1 },
+        .{ .arguments = &.{256}, .result = 259 },
+    }, scratch, 2));
+}
+
 test "comptime calls take only the selected catch arm" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -391,14 +449,86 @@ test "try reuses a caller only while the payload signature holds" {
     try testing.expectError(error.TypeMismatch, compile(&s, "fn get() !void {}" ++ callers));
 }
 
+test "named generic errors replay both sides of try and recheck unchanged leaf bodies" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn charToDigit(c: u8, base: u8) (DigitError!u8) {
+        \\    if (c >= base) return error.InvalidCharacter;
+        \\    return c;
+        \\}
+        \\fn parseInt(comptime T: type, buf: []const u8, base: u8) ParseIntError!T {
+        \\    const digit = try charToDigit(buf[0], base);
+        \\    if (digit == 9) return error.Overflow;
+        \\    return digit;
+        \\}
+        \\test { const n = try parseInt(u16, "\x07", 10); if (n != 7) return error.Wrong; }
+        \\test "bad digit" { const n = parseInt(u16, "\x0a", 10) catch 513; if (n != 513) return error.Wrong; }
+        \\test "overflow" { try parseOrFail(); }
+        \\fn parseOrFail() ParseIntError!void { _ = try parseInt(u16, "\x09", 10); }
+    ;
+    const parse = "pub const ParseIntError = error{ Overflow, InvalidCharacter };\n";
+    const digit = "const DigitError = error{InvalidCharacter};\n";
+    const source = parse ++ digit ++ body;
+    const image = try compile(&s, source);
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x00\x01");
+    for ([_]struct { [:0]const u8, []const u8, u32 }{
+        .{ "const ParseIntError = error{InvalidCharacter};\n" ++ digit ++ body, "Overflow", 9 },
+        .{ "const ParseIntError = error{Overflow};\n" ++ digit ++ body, "InvalidCharacter", 8 },
+        .{ parse ++ "const DigitError = error{};\n" ++ body, "InvalidCharacter", 4 },
+        .{ parse ++ "const DigitError = error{Other};\n" ++ body, "Other", 8 },
+        .{ parse ++ "const DigitError = error{InvalidCharacter, Other};\n" ++ body, "Other", 8 },
+    }) |edit| {
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        try testing.expectError(error.TypeMismatch, compile(&fresh, edit[0]));
+        try testing.expectError(error.TypeMismatch, compile(&s, edit[0]));
+        try testing.expectEqual(edit[2], s.diagnostic.?.location.line);
+        try testing.expectFmt(s.diagnostic.?.reason.lowering, "'error.{s}' not a member of destination error set", .{edit[1]});
+        try testing.expectEqualStrings(fresh.diagnostic.?.reason.lowering, s.diagnostic.?.reason.lowering);
+    }
+    // Rebind into the new ZIR, then remove an unused member. Only the
+    // declaring leaf and its immediate caller depend on that change.
+    for ([_]struct { [:0]const u8, usize }{
+        .{ "const unrelated = 1;\n" ++ source, 6 },
+        .{ parse ++ "const DigitError = error{InvalidCharacter, Overflow};\n" ++ body, 4 },
+        .{ source, 4 },
+    }) |edit| {
+        const replayed = try compile(&s, edit[0]);
+        defer gpa.free(replayed);
+        try testing.expectEqual(edit[1], s.committed.?.reused);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        const clean = try compile(&fresh, edit[0]);
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, replayed);
+    }
+}
+
+test "anonymous error sets check direct returns and forwarding before packing status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "test { _ = try get(); }";
+    const leaf = "fn leaf() (error{InvalidCharacter}!u8) { return error.InvalidCharacter; }";
+    const image = try compile(&s, leaf ++ "fn get() error{Overflow, InvalidCharacter}!u8 { return leaf(); }" ++ caller);
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x01");
+    try testing.expectError(error.TypeMismatch, compile(&s, leaf ++ "fn get() error{Overflow}!u8 { return leaf(); }" ++ caller));
+    try testing.expectError(error.TypeMismatch, compile(&s, "fn leaf() anyerror!u8 { return 1; } fn get() error{A}!u8 { return try leaf(); }" ++ caller));
+    try testing.expectError(error.TypeMismatch, compile(&s, "fn get() error{}!u8 { return error.Bad; }" ++ caller));
+    try testing.expectError(error.TypeMismatch, compile(&s, "fn get(x: u8) error{A}!u8 { return if (x == 0) error.B else x; } test { _ = try get(1); }"));
+    try testing.expectError(error.TypeMismatch, compile(&s, "fn leaf() error{A}!void {} fn get() error{B}!void { return leaf(); } test { try get(); }"));
+}
+
 test "private payloads reject unsupported signatures and dropped results" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "test { const n = try get(); _ = n; }";
-    inline for (.{ "!u64", "!i64", "!usize", "anyerror!u64", "error{Bad}!u8" }) |ty| {
+    inline for (.{ "!u64", "!i64", "!usize", "anyerror!u64", "error{Bad}!u64" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, compile(&s, "fn get() " ++ ty ++ " { return 1; }" ++ caller));
     }
-    try testing.expectError(error.UnsupportedSignature, compile(&s, "const E = error{Bad}; fn get() E!u8 { return 1; }" ++ caller));
+    try testing.expectError(error.UnsupportedSignature, compile(&s, "const E = u8; fn get() E!u8 { return 1; }" ++ caller));
     try testing.expectError(error.UnsupportedSignature, s.compile("export fn start() !u8 { return 1; }", "start"));
     const helper = "fn get() !u8 { return 1; }";
     inline for (.{ "_ = get();", "try get();", "return get();" }) |stmt| {

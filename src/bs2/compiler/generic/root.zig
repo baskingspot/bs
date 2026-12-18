@@ -35,6 +35,7 @@ pub const Signature = struct {
     params: []const Parameter,
     result: Type,
     fallible: bool,
+    error_set: Inst.Ref,
 };
 
 pub const Error = error{UnsupportedSignature};
@@ -84,22 +85,32 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
         };
     }
     const body = info.ret_ty_body;
-    // The payload must account for all work before the union, including @TypeOf's block.
+    // Consume the explicit set first. The payload must account for all
+    // remaining work before the union, including @TypeOf's block.
     if (!info.inferred_error_set and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .error_union_type) {
         const index = body[body.len - 2];
         const inst = zir.instructions.get(@backingInt(index));
         const bin = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
-        if (try operand(zir, func, body[body.len - 1]) != index.toRef() or bin.lhs != .anyerror_type) return error.UnsupportedSignature;
+        if (try operand(zir, func, body[body.len - 1]) != index.toRef()) return error.UnsupportedSignature;
+        var payload = body[0 .. body.len - 2];
+        if (bin.lhs != .anyerror_type) {
+            if (payload.len == 0 or bin.lhs != payload[0].toRef()) return error.UnsupportedSignature;
+            const tag = tags[@backingInt(payload[0])];
+            if (tag != .decl_val and tag != .error_set_decl) return error.UnsupportedSignature;
+            payload = payload[1..];
+        }
         return .{
             .params = buf[0..params.len],
-            .result = try typeExpr(zir, body[0 .. body.len - 2], bin.rhs, params),
+            .result = try typeExpr(zir, payload, bin.rhs, params),
             .fallible = true,
+            .error_set = bin.lhs,
         };
     }
     return .{
         .params = buf[0..params.len],
         .result = if (body.len == 0) try direct(info.ret_ty_ref, params) else try typeBody(zir, func, body, params),
         .fallible = info.inferred_error_set,
+        .error_set = .none,
     };
 }
 
@@ -223,6 +234,18 @@ test "explicit anyerror preserves the payload's type query" {
     try testing.expectEqual(0, sig.result.type_of);
 }
 
+test "explicit sets keep a generic payload bound to the type parameter" {
+    inline for (.{ "E", "error{Bad}" }, .{ Inst.Tag.decl_val, Inst.Tag.error_set_decl }) |set, tag| {
+        var zir = try lower("const E = error{Bad}; fn f(comptime T: type) " ++ set ++ "!T { unreachable; }");
+        defer zir.deinit(testing.allocator);
+        var buf: [1]Parameter = undefined;
+        const sig = try decode(zir, function(zir), &buf);
+        try testing.expect(sig.fallible);
+        try testing.expectEqual(tag, zir.instructions.items(.tag)[@backingInt(sig.error_set.toIndex().?)]);
+        try testing.expectEqual(0, sig.result.parameter);
+    }
+}
+
 test "concrete references survive alongside comptime values" {
     var zir = try lower("const A = u7; fn f(comptime _: u8, _: A, _: u7) A { return 1; }");
     defer zir.deinit(testing.allocator);
@@ -243,7 +266,7 @@ test "do not erase work in type bodies or calling conventions" {
         "fn f(x: anytype) @TypeOf(x, x) { return x; }",
         "fn f(x: anytype) @TypeOf(1) { return x; }",
         "fn f(x: anytype) anyerror!@TypeOf(x + 1) { return x; }",
-        "const E = error{Bad}; fn f(comptime T: type) E!T { unreachable; }",
+        "fn f(comptime T: type) makeSet()!T { unreachable; } fn makeSet() type { return error{Bad}; }",
         "fn f(comptime T: type) *T { unreachable; }",
         "fn f(_: anytype) callconv(.c) void {}",
     }) |source| {

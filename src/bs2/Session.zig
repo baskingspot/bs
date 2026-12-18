@@ -237,7 +237,8 @@ const Snapshot = struct {
         switch (signature.result) {
             .plain_void => {}, // Sema returns zero for void.
             .error_void => s.startup = .error_void,
-            .scalar, .error_scalar => |ty| {
+            .scalar, .error_scalar => {
+                const ty = if (signature.result == .scalar) signature.result.scalar else signature.result.error_scalar.payload;
                 if (ty != .integer or ty.integer != ir.Width.byte.integer()) return error.UnsupportedEntry;
                 if (signature.result == .error_scalar) s.startup = .error_status;
             },
@@ -383,8 +384,8 @@ const Snapshot = struct {
                     read.* = .layout(p.records.get(read.owner).?);
                     continue;
                 }
-                if (read.fact == .enum_source) {
-                    if (reuse) read.* = .enumSource(p, p.decls.getIndex(read.owner).?);
+                if (read.fact == .decl_source) {
+                    if (reuse) read.* = .declSource(p, p.decls.getIndex(read.owner).?);
                     continue;
                 }
                 read.owner = try a.dupe(u8, read.owner);
