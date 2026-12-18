@@ -28707,7 +28707,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (ty == .record and op != .eq and op != .neq) return error.TypeMismatch;
         if (ty == .integer and (left != .packed_words or right != .packed_words)) {
             const n = try s.comptimeInteger(if (left == .packed_words) right else left);
-            if (!n.fits(ty.integer)) return .{ .known = n.order(.{ .small = 0 }).compare(if (left == .packed_words) op.reverse() else op) };
+            if (n.orderOutside(ty.integer)) |order| return .{ .known = order.compare(if (left == .packed_words) op.reverse() else op) };
         }
         const a = try s.wordPointer(ty, left);
         const b = try s.wordPointer(ty, right);
@@ -28728,9 +28728,8 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     }
     if (left == .wide or right == .wide) {
         const ty = widePeer(left, right);
-        // A literal outside the peer's range orders against every value as it does against zero.
         if (literalNumber(if (left == .wide) right else left)) |n| {
-            if (!n.fits(ty)) return .{ .known = n.order(.{ .small = 0 }).compare(if (left == .wide) op.reverse() else op) };
+            if (n.orderOutside(ty)) |order| return .{ .known = order.compare(if (left == .wide) op.reverse() else op) };
         }
         const a = try s.wideOperand(left, ty);
         const b = try s.wideOperand(right, ty);

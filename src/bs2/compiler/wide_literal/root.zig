@@ -133,6 +133,12 @@ pub const Number = union(enum) {
         return a.view(&left).order(b.view(&right));
     }
 
+    /// Outside the type's range every possible operand orders like zero.
+    pub fn orderOutside(n: Number, ty: Int) ?std.math.Order {
+        if (n.fits(ty)) return null;
+        return n.order(.{ .small = 0 });
+    }
+
     pub fn fromSlot(arena: Allocator, bytes: []const u8, ty: Int) !Number {
         if (ty.bits() < @bitSizeOf(Small)) return .{
             .small = std.mem.readVarPackedInt(Small, bytes, 0, ty.bits(), .little, ty.signedness()),
@@ -285,6 +291,23 @@ pub const Number = union(enum) {
         return .{ .spill = .{ .value = result.toConst() } };
     }
 };
+
+test "literal order is fixed only beyond either endpoint of a wide integer" {
+    inline for (.{ u65, i65, u128, i128, u129, i130, u130, i131, u256, i257 }) |T| {
+        const ty = try Int.init(@typeInfo(T).int.signedness, @bitSizeOf(T));
+        const lo: i259 = std.math.minInt(T);
+        const hi: i259 = std.math.maxInt(T);
+        for ([_]i259{ lo - 1, lo, lo + 1, -1, 0, hi - 1, hi, hi + 1 }) |x| {
+            var limbs: [big.calcTwosCompLimbCount(259)]Limb = undefined;
+            const n: Number = if (std.math.cast(Small, x)) |v|
+                .{ .small = v }
+            else
+                .{ .spill = .{ .value = big.Mutable.init(&limbs, x).toConst() } };
+            const want: ?std.math.Order = if (x < lo) .lt else if (x > hi) .gt else null;
+            try testing.expectEqual(want, n.orderOutside(ty));
+        }
+    }
+}
 
 test "freezing a vector slot ignores padding and owns its signed value" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
