@@ -9,6 +9,145 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "projected optional error fields rebind imported members across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("state.zig");
+        \\const Ops = struct { probe: *const fn (*R, u8) u8 };
+        \\fn ops() Ops { return .{ .probe = probe }; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        \\fn probe(r: *R, op: u8) u8 {
+        \\    if (op == 1) r.saved = error.Busy;
+        \\    if (op == 2) r.saved = null;
+        \\    const n = read(r) catch |err| return if (err == error.Busy) 17 else 1;
+        \\    return @intCast(n);
+        \\}
+        \\fn read(r: *R) R.Failure!u64 {
+        \\    if (r.saved) |err| return err;
+        \\    return 42;
+        \\}
+        },
+        .{ .path = "state.zig", .bytes =
+        \\const File = @import("file.zig");
+        \\pub const Failure = File.Failure || error{Closed};
+        \\ctx: ?*anyopaque,
+        \\saved: ?Failure = null,
+        },
+        .{ .path = "file.zig", .bytes = "" },
+    };
+    const R = struct { ctx: ?*anyopaque, saved: ?error{ Busy, Closed } };
+    for ([_][:0]const u8{ "pub const Failure = error{Busy};", "pub const Failure = error{Closed, Busy};" }) |source| {
+        files[2].bytes = source;
+        try s.beginFiles(&files, "start");
+        const unit = s.state.building.units.get("root.zig:probe").?;
+        try testing.expect(unit.state == .ready);
+        var cells: [@sizeOf(R) + @sizeOf(u64)]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const ptr = try mem.alloc(@sizeOf(R), @alignOf(R));
+        const address = ptr + @offsetOf(R, "saved");
+        try mem.store(address, 2, 0);
+        var scratch: [64]u64 = undefined;
+        const replay = try unit.state.ready.prepareReplay();
+        for ([_]u8{ 0, 1, 0, 2, 0 }, [_]u8{ 42, 17, 17, 42, 42 }) |op, expected| {
+            // Share the record cells, reset the out slot for each call.
+            var frame = mem;
+            try testing.expectEqual(expected, try replay.executeMemory(&.{ ptr, op }, &.{}, &scratch, 16, &frame, &.{}));
+            try testing.expectEqual(expected == 42, try mem.load(address, 2) == 0);
+        }
+        try s.generate();
+        heap.allocator().free(try s.finish());
+    }
+    files[2].bytes = "pub const Failure = error{Lost};";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "optional error fields retain names through edits and wider returns" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\const R = struct { tag: u8, saved: ?E = null, other: ?error{Busy, Lost} };
+        \\fn read(r: *R) error{Absent, Busy, Lost, Other}!u64 {
+        \\    if (r.saved) |err| return err;
+        \\    return 17;
+        \\}
+        \\export fn start() u8 {
+        \\    var r = R{ .tag = 42, .other = error.Lost };
+        \\    if (r.saved != null or r.other == null) return 1;
+        \\    const n = read(&r) catch return 2;
+        \\    if (n != 17) return 3;
+        \\    if (r.other) |err| r.saved = err;
+        \\    r.other = null;
+        \\    if (r.other != null or r.saved.? != error.Lost) return 4;
+        \\    r.saved = error.Busy;
+        \\    _ = read(&r) catch |err| {
+        \\        if (err != error.Busy) return 5;
+        \\        return r.tag;
+        \\    };
+        \\    return 6;
+        \\}
+    ;
+    const first = "const E = error{Lost, Busy};\n" ++ body;
+    try tests.checkSource(&s, first, "start", 42);
+    try tests.checkSource(&s, "const E = error{Lost} || error{Busy};\n" ++ body, "start", 42);
+    try testing.expect(s.committed.?.reused > 0);
+    try tests.checkSource(&s, "const E = error{Busy, Lost};\n" ++ body, "start", 42);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try tests.checkSource(&s, "const E = error{Other, Busy, Lost};\n" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{Lost};\n" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{Lost, Busy, Extra};\n" ++ body, "start"));
+    try tests.checkSource(&s, first, "start", 42);
+}
+
+test "optional error fields use Zig layout and preserve a caught error through a pointer" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const types =
+        \\const E = error{Busy} || error{Lost};
+        \\const R = struct { tag: u8, saved: ?E = null, other: ?error{Busy} = null };
+    ;
+    const R = struct { tag: u8, saved: ?error{ Busy, Lost }, other: ?error{Busy} };
+    try tests.checkSource(&s, types ++
+        \\export fn start() usize {
+        \\    return @sizeOf(R)*10000 + @alignOf(R)*1000 + @offsetOf(R,"tag")*100 + @offsetOf(R,"saved")*10 + @offsetOf(R,"other");
+        \\}
+    , "start", @sizeOf(R) * 10000 + @alignOf(R) * 1000 + @offsetOf(R, "tag") * 100 + @offsetOf(R, "saved") * 10 + @offsetOf(R, "other"));
+    const source = types ++
+        \\fn fail() error{Lost}!u8 { return error.Lost; }
+        \\fn save(r: *R) E!u8 {
+        \\    _ = fail() catch |err| {
+        \\        r.saved = err;
+        \\        return err;
+        \\    };
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var r = R{ .tag = 42 };
+        \\    _ = save(&r) catch |err| {
+        \\        if (err != error.Lost or r.saved.? != error.Lost) return 1;
+        \\        return r.tag;
+        \\    };
+        \\    return 2;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, types ++
+        \\export fn start() u8 {
+        \\    var r = R{ .tag = 42, .saved = error.Lost };
+        \\    r.saved = null;
+        \\    if (r.saved.? == error.Lost) return 1;
+        \\    return 2;
+        \\}
+    , "start", error.ReachedUnreachable);
+}
+
 test "short reads replace the slice descriptor and accumulate only successful calls" {
     var s = Session.init(gpa);
     defer s.deinit();

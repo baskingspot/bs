@@ -441,22 +441,31 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
                     else => return error.ExpectedNamespace,
                 }
             }
-            if (kind != .alias and rest + 1 == fields.len) {
+            if (kind == .scalar or kind == .projection or (kind == .call and rest + 1 == fields.len)) {
                 const factory = if (kind == .call and decl.linkage == .normal) try p.factory(scratch, body, files.abi) else null;
                 const owner = if (factory) |f| f.owner else if (body.len == 2 and ref == body[0].toRef()) blk: {
                     if (kind == .call and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
+                    if (kind != .call and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl) break :blk body[0];
                     break :blk namespace.structIndex(&p.zir, ref);
                 } else null;
-                if (owner) |i| {
+                var container = owner;
+                var prefix = p.decls.keys()[index];
+                while (container) |i| {
                     origin.* = origins[rest];
                     const member = try p.findMember(if (factory != null) .local else .file, p.zir.typeDecls(i), fields[rest]) orelse
                         return if (kind == .call) error.UnknownFunction else error.MissingMember;
                     const found = p.zir.getDeclaration(member);
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
-                    try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] });
+                    try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = prefix });
                     if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member, .factory = factory } };
-                    return .{ .file = file, .decl = found, .index = null };
+                    if (rest + 1 == fields.len) return .{ .file = file, .decl = found, .index = null };
+                    if (found.kind != .@"const" or found.type_body != null or found.linkage != .normal) return error.ExpectedNamespace;
+                    const nested = found.value_body orelse return error.ExpectedNamespace;
+                    if (nested.len != 2 or try p.result(nested) != nested[0].toRef()) return error.ExpectedNamespace;
+                    container = namespace.structIndex(&p.zir, nested[0].toRef()) orelse return error.ExpectedNamespace;
+                    prefix = try scratch.print("{s}.{s}", .{ prefix, fields[rest] });
+                    rest += 1;
                 }
             }
             const alias = names.read(&p.zir, ref, null, fields[0..rest]) catch return error.ExpectedNamespace;

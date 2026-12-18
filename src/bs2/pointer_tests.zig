@@ -288,9 +288,158 @@ test "dispatch pointers bind imported records independently of layout availabili
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
     files[3].bytes = incomplete;
     files[1].bytes = "pub fn send(x: *@import(\"Reader.zig\")) u8 { return x.n; }";
-    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 37);
     files[3].bytes = "n: u8,";
     try tests.checkFiles(&s, &files, "start", 37);
+}
+
+test "imported pointer loads and stores follow edits to embedded storage" {
+    const root =
+        \\const R = @import("state.zig");
+        \\const Ops = struct { advance: *const fn (*R, u64) u64 };
+        \\fn ops() Ops { return .{ .advance = advance }; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+    ;
+    const advance = "fn advance(r: *R, by: u64) u64 { const old = r.pos; r.pos += by; return old; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ advance },
+        .{ .path = "state.zig", .bytes =
+        \\header: @import("header.zig"),
+        \\err: ?Failure,
+        \\callback: *const fn () void,
+        \\pos: u64,
+        \\const Failure = Op.Read.Error || error{Closed};
+        \\const Op = union(enum) { read: Read, pub const Read = struct { pub const Error = error{Busy}; }; };
+        },
+        .{ .path = "header.zig", .bytes = "" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ struct { ctx: ?*anyopaque }, struct { ctx: ?*anyopaque, len: usize } }, .{ "ctx: ?*anyopaque,", "ctx: ?*anyopaque, len: usize," }) |Header, source| {
+        const R = struct { header: Header, err: ?error{ Busy, Closed }, callback: *const fn () void, pos: u64 };
+        files[2].bytes = source;
+        try s.beginFiles(&files, "start");
+        const unit = s.state.building.units.get("root.zig:advance").?;
+        try testing.expect(unit.state == .ready);
+        var cells: [@sizeOf(R)]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const ptr = try mem.alloc(@sizeOf(R), @alignOf(R));
+        const address = ptr + @offsetOf(R, "pos");
+        try mem.store(address, 8, 0x12345678ffffffff);
+        var scratch: [32]u64 = undefined;
+        try testing.expectEqual(0x12345678ffffffff, try unit.state.ready.executeMemory(&.{ ptr, 17 }, &.{}, &scratch, 4, &mem, &.{}));
+        try testing.expectEqual(0x1234567900000010, try mem.load(address, 8));
+        try s.generate();
+        testing.allocator.free(try s.finish());
+    }
+    files[0].bytes = root ++ "fn advance(r: *const R, by: u64) u64 { r.pos += by; return r.pos; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "default callback borrows an imported embedded receiver across layout edits" {
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("state.zig");
+        \\const Ops = struct { read: *const fn (*R) u64 = read };
+        \\fn ops() Ops { return .{}; }
+        \\fn read(r: *R) u64 { return r.position(); }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        },
+        .{ .path = "state.zig", .bytes =
+        \\const R = @This();
+        \\pos: u64, ctx: ?*anyopaque, inner: @import("inner.zig"),
+        \\pub fn position(r: *const R) u64 { return r.pos - r.inner.count(); }
+        },
+        .{ .path = "inner.zig", .bytes = "" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const method = "pub fn count(i: *const @This()) usize { return i.end - i.seek; }";
+    inline for (.{ struct { ctx: ?*anyopaque, end: usize, seek: usize }, struct { seek: usize, end: usize } }, .{ "ctx: ?*anyopaque, end: usize, seek: usize,", "seek: usize, end: usize," }) |Inner, fields| {
+        const R = struct { pos: u64, ctx: ?*anyopaque, inner: Inner };
+        files[2].bytes = fields ++ method;
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try fresh.beginFiles(&files, "start");
+        var cells: [128]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&fresh, "root.zig:read", &mem);
+        const ptr = try mem.alloc(@sizeOf(R), @alignOf(R));
+        const inner = ptr + @offsetOf(R, "inner");
+        try mem.store(ptr + @offsetOf(R, "pos"), 8, 100);
+        try mem.store(inner + @offsetOf(Inner, "end"), 8, 23);
+        try mem.store(inner + @offsetOf(Inner, "seek"), 8, 7);
+        var frames: [4]ir.Frame = undefined;
+        var scratch: [64]u64 = undefined;
+        try testing.expectEqual(84, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+        try fresh.generate();
+        const image = try fresh.finish();
+        defer testing.allocator.free(image);
+        const edited = try s.compileFiles(&files, "start");
+        defer testing.allocator.free(edited);
+        try testing.expectEqualSlices(u8, image, edited);
+    }
+    files[2].bytes = "ctx: ?*anyopaque, pub fn count(_: *@This()) usize { return 0; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = "ctx: ?*anyopaque, pub fn count(_: *const @This()) usize { @compileError(\"demanded\"); }";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+}
+
+test "borrowed optional integers follow Zig storage across a header edit" {
+    inline for (.{ u16, u64 }) |T| {
+        const int = @typeName(T);
+        const root = "const R = @import(\"state.zig\");" ++
+            "const Ops = struct { replace: *const fn (*R, " ++ int ++ ") " ++ int ++ " };" ++
+            "fn ops() Ops { return .{ .replace = replace }; }" ++
+            "export fn start() u8 { const o = ops(); _ = o; return 37; }" ++
+            "fn replace(r: *R, n: " ++ int ++ ") " ++ int ++ " {" ++
+            \\    const old = r.cached orelse 73;
+            \\    if (n == 17) { r.cached = null; } else { r.cached = n; }
+            \\    return old;
+            \\}
+        ;
+        var files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "state.zig", .bytes = "header: @import(\"header.zig\"), cached: ?" ++ int ++ "," },
+            .{ .path = "header.zig", .bytes = "" },
+        };
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        inline for (.{ struct { ctx: ?*anyopaque }, struct { ctx: ?*anyopaque, len: usize } }, .{ "ctx: ?*anyopaque,", "ctx: ?*anyopaque, len: usize," }, 0..) |Header, source, revision| {
+            const R = struct { header: Header, cached: ?T };
+            files[2].bytes = source;
+            try s.beginFiles(&files, "start");
+            const attempt = &s.state.building;
+            if (revision != 0) try testing.expect(attempt.reused > 0);
+            const unit = attempt.units.get("root.zig:replace").?;
+            var cells: [@sizeOf(R)]memory.Cell = undefined;
+            var mem = memory.Memory.init(&cells);
+            const ptr = try mem.alloc(@sizeOf(R), @alignOf(R));
+            const address = ptr + @offsetOf(R, "cached");
+            const tag = address + @sizeOf(T);
+            try mem.store(tag, 1, 0);
+            var scratch: [64]u64 = undefined;
+            var old: ?T = null;
+            for ([_]T{ std.math.maxInt(T), 0, 17, 42 }) |n| {
+                try testing.expectEqual(old orelse 73, try unit.state.ready.executeMemory(&.{ ptr, n }, &.{}, &scratch, 12, &mem, &.{}));
+                old = if (n == 17) null else n;
+                try testing.expectEqual(@intFromBool(old != null), try mem.load(tag, 1));
+                if (old) |v| try testing.expectEqual(v, try mem.load(address, @sizeOf(T)));
+            }
+            try s.generate();
+            const image = try s.finish();
+            defer testing.allocator.free(image);
+            if (revision != 0) {
+                var fresh = Session.init(testing.allocator);
+                defer fresh.deinit();
+                try fresh.beginFiles(&files, "start");
+                try fresh.generate();
+                const expected = try fresh.finish();
+                defer testing.allocator.free(expected);
+                try testing.expectEqualSlices(u8, expected, image);
+            }
+        }
+    }
 }
 
 test "callback enum arguments rebind the prototype, target and value independently" {

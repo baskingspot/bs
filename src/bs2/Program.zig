@@ -313,9 +313,14 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
     if (f.type_body.len == 3 and f.type_body[1].toRef() == f.ty and p.tag(f.type_body[1]) == .optional_type and
         p.data(f.type_body[1]).un_node.operand == f.type_body[0].toRef())
     {
+        if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
+        const child = f.type_body[0];
+        if (p.tag(child) == .error_set_decl or p.tag(child) == .decl_val) {
+            const set = try p.errorSet(child.toRef(), null) orelse return error.UnsupportedSignature;
+            return .{ .optional_error = try set.fieldCodes(p.local_records.arena) };
+        }
         const slice = try p.optionalSlice(f.ty) orelse return error.UnsupportedSignature;
         if (slice.passing.terminated()) return error.UnsupportedSignature;
-        if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
         return .{ .slice = .{ .elem = slice.elem.scalar.integer, .writable = slice.passing.isMutableSlice(), .optional = true } };
     }
     if (f.type_body.len != 2 or f.type_body[0].toRef() != f.ty) return error.UnsupportedSignature;
@@ -440,6 +445,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.elem.layout().array(a.len),
             .optional => |int| try (Scalar{ .integer = int }).layout().array(2),
+            .optional_error => .{ .size = 2, .alignment = 2 },
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
             .slice, .slice_string => .{ .size = 16, .alignment = 8 },
             .void_value => .{ .size = 0, .alignment = 1 },
@@ -641,6 +647,7 @@ pub const Record = struct {
         scalar: Scalar,
         array: FixedArray,
         optional: Int,
+        optional_error: *error_flow.Capture,
         tag: struct { name: []const u8, ty: Int, inst: Inst.Index },
         slice: struct { elem: Int, writable: bool, optional: bool = false },
         slice_string,
@@ -653,6 +660,12 @@ pub const Record = struct {
                 return true;
             }
             if (a == .record) return b == .record and a.record.same(b.record);
+            if (a == .optional_error) {
+                // Member order determines the stored code even when layout is unchanged.
+                if (b != .optional_error or a.optional_error.count() != b.optional_error.count()) return false;
+                for (a.optional_error.names.keys(), b.optional_error.names.keys()) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+                return true;
+            }
             if (a == .record_pointer) {
                 if (b != .record_pointer or a.record_pointer.writable != b.record_pointer.writable) return false;
                 const x = a.record_pointer.target orelse return b.record_pointer.target == null;
@@ -676,6 +689,7 @@ pub const Record = struct {
                 .scalar => |scalar| scalar.storage(),
                 .record_pointer, .context => .qword,
                 .optional => |int| ir.Width.forBits(int.bits() * 2) orelse .qword,
+                .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .tagged, .record, .array, .slice, .slice_string, .void_value => error.UnsupportedBody,
             };
@@ -950,6 +964,15 @@ pub const Parameter = struct {
 pub const ErrorSet = struct {
     members: []const []const u8,
     owners: []const u32,
+
+    // Closed dense codes fit in Zig's two-byte slot, with zero for null.
+    pub fn fieldCodes(set: ErrorSet, arena: Allocator) !*error_flow.Capture {
+        if (set.members.len > 255) return error.UnsupportedSignature;
+        const codes = try arena.create(error_flow.Capture);
+        codes.* = .empty;
+        for (set.members) |name| _ = try codes.code(arena, name);
+        return codes;
+    }
 
     fn literal(p: *const Program, index: Inst.Index) !ErrorSet {
         const cache = p.local_records;
