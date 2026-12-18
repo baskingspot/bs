@@ -843,6 +843,7 @@ const Local = union(enum) {
     optional_enum_type: *const Enum,
     union_type: *const UnionType,
     union_slot: UnionSlot,
+    optional_union_slot: UnionSlot,
     union_array: struct { first: UnionSlot, len: u64 },
     tagged_field: struct { ptr: ir.Ref, ty: *const Program.Record.Tagged, offset: u32 = 0, frozen: ?*const Comptime.RecordOutput = null, borrows_local: bool },
     union_value: UnionValue,
@@ -4052,7 +4053,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (named.enums[index]) |e|
             .enumParameter(e, ty.passing, try s.parameter(slot, if (ty.passing == .value) ty.elem.scalar.storage() else .qword))
         else if (named.unions[index]) |u|
-            .{ .union_slot = try s.unionSlot(u.fields, try s.parameter(slot, .qword)) }
+            u.local(try s.unionSlot(u.fields, try s.parameter(slot, .qword)))
         else if (named.records[index]) |ty_info|
             ty_info.parameter(ty.passing, try s.parameter(slot, if (ty.passing.isSingle()) .qword else Program.storageWidth(ty_info.carrier())))
         else if (ty.passing.isSingle() or ty.passing.isMany() or ty.passing == .many_string)
@@ -9111,11 +9112,16 @@ const NamedParams = struct {
     vector_result: ?Program.Vector = null,
     union_result: ?Inst.Ref = null,
 
-    // Direct calls keep the known tag in the expansion. Callbacks receive
-    // a pointer to a private snapshot including the runtime tag.
+    // Direct calls can keep the known tag in the expansion. Callbacks and
+    // optionals use a pointer to a private snapshot including the runtime tag.
     const UnionArg = struct {
         fields: *const UnionType,
+        optional: bool,
         value: Local = undefined,
+
+        fn local(arg: *const UnionArg, slot: UnionSlot) Local {
+            return if (arg.optional) .{ .optional_union_slot = slot } else .{ .union_slot = slot };
+        }
     };
 
     fn unsupportedCallback(params: *const NamedParams) bool {
@@ -9849,6 +9855,24 @@ const NamedParams = struct {
         return .fromSlice(result.type_value.pointer);
     }
 
+    fn unionParameter(params: *NamedParams, index: usize, fields: *const UnionType, optional: bool) !Program.Element {
+        const arg = try params.sema.arena.create(UnionArg);
+        arg.* = .{ .fields = fields, .optional = optional };
+        params.unions[index] = arg;
+        return .{ .scalar = .{ .integer = usize_type } };
+    }
+
+    pub fn optionalParameter(params: *NamedParams, index: usize, child: Inst.Ref) !Program.Element {
+        switch (try params.signatureType(child)) {
+            .integer => |int| {
+                if (int.bits() > 64) return error.UnsupportedSignature;
+                return .{ .scalar = .{ .optional = .{ .integer = int } } };
+            },
+            .union_type => |fields| return params.unionParameter(index, fields, true),
+            else => return error.UnsupportedSignature,
+        }
+    }
+
     pub fn resolve(params: *NamedParams, sig: *Program.Signature, index: usize, ref: Inst.Ref, passing: *pointer.Passing) !Program.Element {
         if (params.inline_namespace) |ordinal| {
             const s = params.sema;
@@ -9897,12 +9921,9 @@ const NamedParams = struct {
                 params.records[index] = .{ .record = ty };
                 break :blk params.records[index].?.carrier();
             },
-            .union_type => |fields| blk: {
+            .union_type => |fields| {
                 if (passing.* != .value or sig.c_abi) return error.UnsupportedSignature;
-                const arg = try params.sema.arena.create(UnionArg);
-                arg.* = .{ .fields = fields };
-                params.unions[index] = arg;
-                break :blk usize_type;
+                return params.unionParameter(index, fields, false);
             },
             .enum_type => |ty| blk: {
                 params.enums[index] = ty;
@@ -13214,7 +13235,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (slot == .optional_array_slot) break :blk try slot.optional_array_slot.load(s, i.toRef());
                 if (slot == .optional_array) break :blk slot;
                 if (slot == .optional_record_slot) break :blk try slot.optional_record_slot.load(s);
-                if (slot == .optional_record or slot == .optional_union or slot == .error_names or slot == .reflected_type) break :blk slot;
+                if (slot == .optional_record or slot == .optional_union_slot or slot == .optional_union or slot == .error_names or slot == .reflected_type) break :blk slot;
                 if (slot != .optional_string and slot != .optional_slice and slot != .optional_single and !slot.isC()) return error.TypeMismatch;
                 break :blk slot;
             } else try s.infer(d.un_node.operand, depth + 1, null);
@@ -13285,6 +13306,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return ptr.payload();
             }
             if (value == .optional_record) return .{ .record = value.optional_record };
+            if (value == .optional_union_slot) return .{ .union_slot = value.optional_union_slot };
             if (value == .optional_array) return .{ .sequence = value.optional_array.payload };
             if (value == .optional_enum) {
                 const e = value.optional_enum;
@@ -15269,7 +15291,7 @@ const CallbackParams = struct {
         }
         for (expected.unions, actual.unions) |a, b| {
             if (a == null and b == null) continue;
-            if (a == null or b == null or a.?.fields != b.?.fields) return false;
+            if (a == null or b == null or a.?.fields != b.?.fields or a.?.optional != b.?.optional) return false;
         }
         const a = expected.signature;
         const b = actual.signature;
@@ -15336,6 +15358,8 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
         // Indexing a slice needs the record layout, not just pointer identity.
         const elem: Program.Element = if (sig.passing[index].isSlice())
             .{ .record = try params.fileRecord(named.ref, .value) orelse return error.UnsupportedSignature }
+        else if (try file.program.optionalName(named.ref)) |child|
+            try params.optionalParameter(index, child)
         else
             try params.resolve(sig, index, named.ref, &sig.passing[index]);
         if ((!proto.passing[index].isSlice() and sig.passing[index] != .value) or sig.vector_lens[index] != 0) return error.UnsupportedSignature;
@@ -30096,6 +30120,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
         .optional_single => |ptr| .{ .ref = ptr.present orelse ptr.ptr },
         .optional_callback => |fp| .{ .ref = fp.ptr },
         .optional_record => |record| .{ .ref = record.ptr },
+        .optional_union_slot => |slot| .{ .ref = slot.ptr },
         .optional_array => |array| .{ .ref = array.present, .ty = byte },
         .optional_error => |err| .{ .ref = err.ref, .ty = byte },
         .optional_enum => |e| .{ .ref = e.ref, .absent = 1 },
@@ -33825,6 +33850,26 @@ const CallArguments = struct {
     }
 };
 
+fn unionInput(s: *Sema, call: Inst.Index, ref: Inst.Ref, u: *const NamedParams.UnionArg, depth: u32) !UnionSlot {
+    // A null address distinguishes absence from every possible union tag.
+    if (u.optional) {
+        if (ref == .null_value) return s.unionSlot(u.fields, try s.coerce(.{ .literal = 0 }, usize_type));
+        if (try s.findLocal(ref)) |v| if (v == .optional_union_slot) {
+            if (v.optional_union_slot.ty != u.fields) return error.TypeMismatch;
+            return v.optional_union_slot;
+        };
+    }
+    const value = try s.unionArgument(call, ref, u.fields, depth, false);
+    if (value == .union_slot) return value.union_slot;
+    const slot = try s.unionSlot(u.fields, null);
+    if (value == .tagged_field) {
+        const src = value.tagged_field;
+        if (src.ty.has_slice or !std.meta.eql(src.ty.layout, slot.storage.layout)) return error.UnsupportedUnionLayout;
+        try s.copyVariant(slot.ptr, try s.fieldPtr(src.ptr, src.offset), src.ty.layout);
+    } else try s.storeUnion(slot, value);
+    return slot;
+}
+
 fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *CallOperands, depth: u32, ctx: CallContext) !CallResult {
     const params = try s.callbackParams(callee.signature);
     const sig = params.signature;
@@ -33842,16 +33887,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         }
         if (params.unions[index]) |u| {
             if (op.value != null) return error.UnsupportedSignature;
-            const value = try s.unionArgument(call, op.ref, u.fields, depth + 1, false);
-            frame.inputs[span.start] = if (value == .union_slot) value.union_slot.ptr else blk: {
-                const slot = try s.unionSlot(u.fields, null);
-                if (value == .tagged_field) {
-                    const src = value.tagged_field;
-                    if (src.ty.has_slice or !std.meta.eql(src.ty.layout, slot.storage.layout)) return error.UnsupportedUnionLayout;
-                    try s.copyVariant(slot.ptr, try s.fieldPtr(src.ptr, src.offset), src.ty.layout);
-                } else try s.storeUnion(slot, value);
-                break :blk slot.ptr;
-            };
+            frame.inputs[span.start] = (try s.unionInput(call, op.ref, u, depth + 1)).ptr;
             continue;
         }
         op.enum_type = params.enums[index];
@@ -34850,7 +34886,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         };
         if (op.value != null and (named.unions[index] != null or named.records[index] != null or named.vectors[index] != null or named.widened.isSet(index))) return error.UnsupportedSignature;
         if (named.unions[index]) |u| {
-            u.value = try s.unionArgument(i, arg, u.fields, depth + 1, ordinary);
+            u.value = if (u.optional) u.local(try s.unionInput(i, arg, u, depth + 1)) else try s.unionArgument(i, arg, u.fields, depth + 1, ordinary);
             if (u.value == .tagged_field and u.value.tagged_field.borrows_local) frame.local.data = true;
             inline_only = true;
             continue;

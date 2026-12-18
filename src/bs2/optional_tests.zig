@@ -9,6 +9,73 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional qualified integer parameters through callbacks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ids = struct { const User = u32; const Group = User; };
+        \\const Table = struct { call: *const fn (?Ids.User, ?Ids.Group) u8 };
+        \\fn read(a: ?Ids.Group, b: ?Ids.User) u8 {
+        \\    if (a == null) return if (b.? == 0) 17 else 1;
+        \\    return if (a.? == 4294967295 and b == null) 42 else 2;
+        \\}
+        \\export fn start() u8 {
+        \\    const table = Table{ .call = read };
+        \\    return table.call(null, 0) + table.call(4294967295, null);
+        \\}
+    , "start", 59);
+    try tests.checkSource(&s,
+        \\const Ids = struct { const Wide = u64; };
+        \\const Table = struct { call: *const fn (?u64, u8) u8 };
+        \\fn read(n: ?Ids.Wide, tail: u8) u8 {
+        \\    if (n == null) return tail;
+        \\    return if (n.? == 18446744073709551615) tail else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const table = Table{ .call = read };
+        \\    return table.call(null, 9) + table.call(18446744073709551615, 76);
+        \\}
+    , "start", 85);
+}
+
+test "optional qualified union parameters through callbacks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ui = struct { const Mode = union(enum) { off, on, count: u32 }; };
+        \\const Table = struct { call: *const fn (?Ui.Mode) u8 };
+        \\fn read(m: ?Ui.Mode) u8 {
+        \\    if (m == null) return 17;
+        \\    if (m.? == .off) return 4;
+        \\    return @intCast(m.?.count);
+        \\}
+        \\fn forward(m: ?Ui.Mode) u8 { return read(m); }
+        \\export fn start() u8 {
+        \\    const table = Table{ .call = forward };
+        \\    return table.call(null) + table.call(.off) + table.call(.{ .count = 42 });
+        \\}
+    , "start", 63);
+}
+
+test "optional qualified callback parameters retain nominal and optional identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Ui = struct {
+        \\    const Mode = union(enum) { off, on };
+        \\    const Other = union(enum) { off, on };
+        \\};
+        \\const Table = struct { call: *const fn (?Ui.Mode) u8 };
+        \\export fn start() u8 {
+        \\    const table = Table{ .call = read };
+        \\    return table.call(null);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn read(m: ?Ui.Mode) u8 { _ = m; return 1; }", "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn read(m: ?Ui.Other) u8 { _ = m; return 1; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn read(m: Ui.Mode) u8 { _ = m; return 1; }", "start"));
+}
+
 test "nested optional record field owns its payload" {
     var s = Session.init(gpa);
     defer s.deinit();

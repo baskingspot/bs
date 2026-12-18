@@ -6249,10 +6249,17 @@ fn parameterScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
     return p.privateScalar(ref);
 }
 
+pub fn optionalName(p: *const Program, ref: Inst.Ref) !?Inst.Ref {
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .optional_type) return null;
+    const child = try p.typeOperand(p.data(i).un_node.operand);
+    return if (p.namedSignatureType(child.toIndex() orelse return null)) child else null;
+}
+
 pub fn callbackScalar(p: *const Program, ref: Inst.Ref, comptime position: enum { parameter, result }) !Scalar {
     const private = if (position == .parameter) try p.parameterScalar(ref) else try p.privateScalar(ref);
     const scalar = private orelse try Scalar.fromRef(ref);
-    if (scalar == .optional) return error.UnsupportedSignature;
+    if (position == .result and scalar == .optional) return error.UnsupportedSignature;
     return scalar;
 }
 
@@ -6403,7 +6410,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
                 null
             else
                 .{ .scalar = .{ .integer = try intType(operand) } },
-            .value => if (is_named) null else .{ .scalar = try p.callbackScalar(ref, .parameter) },
+            .value => if (is_named or try p.optionalName(ref) != null) null else .{ .scalar = try p.callbackScalar(ref, .parameter) },
             else => return error.UnsupportedSignature,
         };
         sig.setElement(i, elem orelse {
@@ -6560,6 +6567,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 if (record.hasBorrow(.any)) return error.UnsupportedSignature;
                 sig.optional_records.set(index);
                 nested = .{ .record = record };
+            } else if (@TypeOf(resolver) != @TypeOf(null) and try p.optionalName(ref) != null) {
+                nested = try resolver.optionalParameter(index, child);
             }
         };
         if (decl.linkage == .normal) if (try p.decodeOptionalPointer(ref, resolver, index, &.{})) |opt| {
