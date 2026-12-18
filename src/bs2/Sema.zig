@@ -817,7 +817,7 @@ fn replayNamespaces(s: *Sema, body: []const Inst.Index, depth: u32) !void {
     }
 }
 
-pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRead, imports: []const ImportRead, reads: []const Program.Read) !bool {
+pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependency, scalars: []const ScalarRead, imports: []const ImportRead, reads: []const Program.Read) !bool {
     try s.reads.appendSlice(s.arena, reads);
     for (s.reads.items) |*read| if (!try read.rebind(&s.file.program, s.caller.decl)) return false;
     for (imports) |old| {
@@ -844,7 +844,11 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
         if (used and !std.meta.eql(old.value, current.read.value)) return false;
         s.scalars.appendAssumeCapacity(current);
     }
-    try s.bindings.ensureTotalCapacityPrecise(s.arena, previous.len);
+    return try s.replayBindings(bindings, &s.bindings) and try s.replayBindings(queries, &s.queries);
+}
+
+fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(Binding)) !bool {
+    try dest.ensureTotalCapacityPrecise(s.arena, previous.len);
     for (previous) |old| {
         if (old.local != null and s.namespaces.items.len == 0) {
             const p = &s.file.program;
@@ -904,7 +908,7 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
                 break :blk current;
             },
         };
-        s.bindings.appendAssumeCapacity(binding);
+        dest.appendAssumeCapacity(binding);
     } else return true;
     return false;
 }

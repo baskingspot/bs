@@ -58,6 +58,7 @@ pub const File = struct {
     imports: std.array_hash_map.String([]const u8),
     named: import_path.Deps,
     symbols: []const []const u8,
+    export_count: usize,
 
     pub fn declaration(file: *const File, index: usize) Decl {
         return .init(file, file.program.decls.values()[index], file.symbols[index]);
@@ -109,7 +110,9 @@ pub const File = struct {
         }
         const decls = &file.program.decls;
         const symbols = try a.alloc([]const u8, decls.count());
+        file.export_count = 0;
         for (symbols, decls.keys(), decls.values()) |*symbol, name, decl| {
+            file.export_count += @intFromBool(decl.linkage == .@"export");
             symbol.* = if (decl.linkage == .normal) try a.print("{s}:{s}", .{ path, name }) else name;
         }
         file.symbols = symbols;

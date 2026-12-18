@@ -9,6 +9,48 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a redirected type query demands its body without taking the runtime call slot" {
+    const body = "export fn main() usize { return @sizeOf(@TypeOf(lib.probe())) + lib.run(); }";
+    const left = "const lib = @import(\"a.zig\");\n";
+    const right = "const lib = @import(\"b.zig\");\n";
+    const narrow = "pub fn probe() u8 { unreachable; }";
+    const wide = "pub fn probe() u16 { unreachable; }";
+    const broken = "pub fn probe() u16 { return 65536; }";
+    const run = "\npub fn run() usize { return 40; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Redirect both bindings, reject replay after the runtime binding matched,
+    // then move the caller and finally change the queried width successfully.
+    for ([_]struct { root: [:0]const u8, path: []const u8, lib: [:0]const u8, line: u32, hits: usize, result: ?u64 }{
+        .{ .root = left ++ body, .path = "a.zig", .lib = narrow ++ run, .line = 2, .hits = 0, .result = 41 },
+        .{ .root = right ++ body, .path = "b.zig", .lib = narrow ++ run, .line = 2, .hits = 1, .result = 41 },
+        .{ .root = right ++ body, .path = "b.zig", .lib = broken ++ run, .line = 2, .hits = 0, .result = null },
+        .{ .root = right ++ "\n" ++ body, .path = "b.zig", .lib = narrow ++ run, .line = 3, .hits = 3, .result = 41 },
+        .{ .root = right ++ "\n" ++ body, .path = "b.zig", .lib = wide ++ run, .line = 3, .hits = 1, .result = 42 },
+    }) |edit| {
+        const files = [_]Session.Source{ .{ .path = "root.zig", .bytes = edit.root }, .{ .path = edit.path, .bytes = edit.lib } };
+        const expected = edit.result orelse {
+            try testing.expectError(error.OutOfRange, s.compileFiles(&files, "main"));
+            try testing.expectEqualStrings(edit.path, s.diagnostic.?.file);
+            continue;
+        };
+        try helpers.checkFiles(&s, &files, "main", expected);
+        const snapshot = &s.committed.?;
+        try testing.expectEqual(edit.hits, snapshot.reused);
+        try testing.expectEqual(3, snapshot.units.count());
+        var buf: [32]u8 = undefined;
+        try testing.expect(snapshot.units.contains(try std.mem.print(&buf, "{s}:probe", .{edit.path})));
+        const main = snapshot.units.get("main").?;
+        try testing.expectEqual(edit.line, main.line);
+        try testing.expectEqual(1, main.bindings().len);
+        try testing.expectEqual(1, main.queries().len);
+        try testing.expectEqualStrings("run", main.bindings()[0].target.?.fields[0]);
+        try testing.expectEqualStrings("probe", main.queries()[0].target.?.fields[0]);
+        try testing.expectEqual(1, main.relocations.len);
+        try testing.expectEqualStrings(try std.mem.print(&buf, "{s}:run", .{edit.path}), main.relocations[0].target);
+    }
+}
+
 test "failed conversions belong to the innermost operand in the current imported source" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");

@@ -83,10 +83,19 @@ const Unit = struct {
     imports: []const Sema.ImportRead,
     line: u32,
     rows: []const Atom.Row,
-    bindings: []const Sema.Dependency,
+    // One runtime binding per relocation, followed by query-only dependencies.
+    dependencies: []const Sema.Dependency,
     relocations: []TextReloc,
     evaluated: bool,
     state: Scheduler.State,
+
+    pub fn bindings(u: *const Unit) []const Sema.Dependency {
+        return u.dependencies[0..u.relocations.len];
+    }
+
+    pub fn queries(u: *const Unit) []const Sema.Dependency {
+        return u.dependencies[u.relocations.len..];
+    }
 
     fn valid(u: Unit, source: []const u8) bool {
         // Runtime bindings record signatures, not the bodies read by comptime.
@@ -131,11 +140,14 @@ const Snapshot = struct {
         checked: usize = 0,
 
         fn exports(q: *Queue, file: *const Files.File) !void {
+            if (file.export_count == 0) return;
+            if (q.selection != null) try q.work.ensureUnusedCapacity(q.scratch, file.export_count);
             for (file.program.decls.keys(), file.program.decls.values(), 0..) |name, decl, index| {
                 if (decl.linkage != .@"export") continue;
-                if (q.work.contains(name)) return error.DuplicateSymbol;
-                if (q.selection != null) try q.roots.append(q.scratch, q.work.count());
-                try q.work.put(q.scratch, name, .{ .function = file.declaration(index) });
+                const slot = q.work.getOrPutAssumeCapacity(name);
+                if (slot.found_existing) return error.DuplicateSymbol;
+                if (q.selection != null) try q.roots.append(q.scratch, slot.index);
+                slot.value_ptr.* = .{ .function = file.declaration(index) };
             }
         }
 
@@ -196,6 +208,9 @@ const Snapshot = struct {
 
         fn demand(q: *Queue, decl: Files.Decl) !void {
             if (decl.decl.linkage == .@"extern") return;
+            // Consecutive callers often demand the same callee.
+            const keys = q.work.keys();
+            if (keys.len != 0 and std.mem.eql(u8, keys[keys.len - 1], decl.symbol)) return;
             const slot = try q.work.getOrPut(q.scratch, decl.symbol);
             if (slot.found_existing) return;
             slot.value_ptr.* = .{ .function = decl };
@@ -222,6 +237,11 @@ const Snapshot = struct {
         var queue: Queue = .{ .scratch = scratch, .selection = selection };
         try queue.reach(s, 0, .main_struct_inst, null);
         if (selection == null) {
+            // Reserve all known roots together. Test discovery instead adds
+            // exports one namespace at a time as it reaches files.
+            var count: usize = 0;
+            for (s.files.by_path.values()) |file| count += file.export_count;
+            try queue.work.ensureTotalCapacity(scratch, count);
             for (s.files.by_path.values()) |file| try queue.exports(file);
             const exported = if (s.entry) |name| queue.work.get(name) else null;
             if (exported) |entry| {
@@ -302,10 +322,14 @@ const Snapshot = struct {
             const decl = caller.decl;
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.source();
-            const old = if (session.committed) |*prev| prev.units.getPtr(key) else null;
+            const old = if (session.committed) |*prev| blk: {
+                const index = s.units.count();
+                if (index < prev.units.count() and std.mem.eql(u8, prev.units.keys()[index], key)) break :blk &prev.units.values()[index];
+                break :blk prev.units.getPtr(key);
+            } else null;
             const valid = old != null and session.committed.?.files.abi == s.files.abi and
                 std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source);
-            if (valid and old.?.bindings.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
+            if (valid and old.?.dependencies.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
                 // A leaf has no demands to replay. Its code and line rows
                 // must outlive the previous snapshot, even after a move.
                 var unit = old.?.*;
@@ -320,7 +344,7 @@ const Snapshot = struct {
             }
             var evaluation = Comptime.init(session.gpa, scratch, a);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
-            const reuse = valid and try sema.replay(old.?.bindings, old.?.scalars, old.?.imports, old.?.reads);
+            const reuse = valid and try sema.replay(old.?.bindings(), old.?.queries(), old.?.scalars, old.?.imports, old.?.reads);
             var state: Scheduler.State = undefined;
             if (reuse) {
                 state = .{ .done = try a.dupe(u8, old.?.state.done) };
@@ -346,9 +370,6 @@ const Snapshot = struct {
                 state = .{ .ready = input };
             }
             try queue.follow(s, &sema, &targets);
-            // Replay keeps the query-only dependencies after the relocations.
-            const runtime_count = if (reuse) old.?.relocations.len else sema.bindings.items.len;
-            try sema.bindings.appendSlice(scratch, sema.queries.items);
             const imports = try a.alloc(Sema.ImportRead, sema.imports.items.len);
             for (sema.imports.items, imports) |imp, *read| {
                 read.* = imp.read;
@@ -364,20 +385,15 @@ const Snapshot = struct {
                 read.* = scalar.read;
                 read.target = try scalar.read.target.clone(a);
             }
-            const bindings = try a.alloc(Sema.Dependency, sema.bindings.items.len);
-            const relocations = try a.alloc(TextReloc, runtime_count);
+            const deps = try a.alloc(Sema.Dependency, sema.bindings.items.len + sema.queries.items.len);
+            const bindings = deps[0..sema.bindings.items.len];
+            const queries = deps[bindings.len..];
+            const relocations = try a.alloc(TextReloc, bindings.len);
             for (sema.bindings.items, 0..) |binding, index| {
                 bindings[index] = binding.dependency;
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
-                if (index >= runtime_count and binding.dependency.kind != .call) {
-                    if (bindings[index].kind == .string and bindings[index].kind.string == .literal) {
-                        const bytes = &bindings[index].kind.string.literal;
-                        bytes.* = try a.dupe(u8, bytes.*);
-                    }
-                    continue;
-                }
                 const symbol = if (binding.dependency.target != null) binding.decl.symbol else try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
-                if (index < runtime_count) relocations[index] = .{
+                relocations[index] = .{
                     .target = symbol,
                     .kind = if (binding.dependency.kind == .call) .call else .data,
                     .offset = if (reuse) old.?.relocations[index].offset else undefined,
@@ -410,6 +426,17 @@ const Snapshot = struct {
                     },
                 }
             }
+            // Type queries demand callees but contribute neither code references
+            // nor data. Literal bytes therefore have no data slot to own them.
+            for (sema.queries.items, queries) |binding, *query| {
+                query.* = binding.dependency;
+                if (query.target) |target| query.target = try target.clone(a);
+                if (query.kind == .call) try queue.demand(binding.decl);
+                if (query.kind == .string and query.kind.string == .literal) {
+                    const bytes = &query.kind.string.literal;
+                    bytes.* = try a.dupe(u8, bytes.*);
+                }
+            }
             const reads = try a.dupe(Program.Read, sema.reads.items);
             for (reads) |*read| {
                 if (read.fact != .builtin) continue;
@@ -424,7 +451,7 @@ const Snapshot = struct {
                 .reads = reads,
                 .scalars = scalars,
                 .imports = imports,
-                .bindings = bindings,
+                .dependencies = deps,
                 .relocations = relocations,
                 .evaluated = sema.evaluations.items.len != 0,
                 .state = state,
