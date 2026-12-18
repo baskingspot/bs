@@ -97,6 +97,55 @@ fn checkFloatProgram(source: [:0]const u8) !void {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "binary80 rounds at each operation and preserves type and bits across specialization" {
+    try checkFloatProgram(from_bits ++
+        \\fn sign(comptime T: type, comptime x: T) u8 {
+        \\    if (@TypeOf(x) != T or @sizeOf(T) != 16) return 99;
+        \\    return @intFromBool(1 / x < 0);
+        \\}
+        \\fn widthOf(comptime x: anytype) u8 { return @bitSizeOf(@TypeOf(x)); }
+        \\fn payload(comptime x: f80) u8 { return @truncate(@as(u80, @bitCast(x))); }
+        \\fn lanes(comptime T: type, comptime v: T) bool {
+        \\    return 1 / v[0] < 0 and v[1] > 1 and @TypeOf(v[0]) == f80;
+        \\}
+        \\export fn main() u8 {
+        \\    const exact: f80 = 0x1_0000_0000_0000_0000;
+        \\    const rounded: f80 = @floatFromInt(0x1_0000_0000_0000_0001);
+        \\    if (@TypeOf(rounded) != f80 or rounded != exact) return 1;
+        \\    if (exact + 1 != exact or (exact + 3) - exact != 4) return 2;
+        \\    const zero: f80 = 0;
+        \\    const nan = zero / zero;
+        \\    if (nan == nan) return 3;
+        \\    const small: f80 = 7.5;
+        \\    if (@as(i32, @intFromFloat(-small)) != -7 or @abs(-small) != small) return 4;
+        \\    if (sign(f80, -0.0) != 1 or sign(f80, 0.0) != 0 or sign(f128, -0.0) != 1) return 5;
+        \\    if (widthOf(small) != 80 or widthOf(@as(f128, small)) != 128) return 6;
+        \\    const midpoint: f128 = 0x1.0000000000000001000000000001p0;
+        \\    const above: f80 = @floatCast(midpoint);
+        \\    if (above != 0x1.0000000000000002p0 or @as(f64, @floatCast(above)) != 1) return 7;
+        \\    const tiny: f80 = 0x1p-16445;
+        \\    if (tiny == 0 or tiny / 2 != 0) return 8;
+        \\    if (payload(fromBits(f80, 0x7fff_c000000000000001)) != 1) return 9;
+        \\    if (payload(fromBits(f80, 0x7fff_c000000000000002)) != 2) return 10;
+        \\    const decimal: f80 = 0.1;
+        \\    if (decimal != 0.1 or decimal == @as(f128, 0.1)) return 11;
+        \\    const n: u128 = 0x1_0000_0000_0000_0001;
+        \\    if (rounded == n or @as(f80, @floatFromInt(n)) != exact) return 12;
+        \\    if (payload(@floatFromInt(0x80000000000000008000000000000001)) != 0) return 13;
+        \\    if (!lanes(@Vector(2, f80), .{ -0.0, 0x1.0000000000000002p0 })) return 14;
+        \\    return 42;
+        \\}
+    );
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() u8 {
+        \\    const x: f80 = 0x1_0000_0000_0000_0001;
+        \\    return @intFromBool(x != 0);
+        \\}
+    , "main"));
+}
+
 test "binary128 constants round explicit conversions but reject lossy coercion" {
     try checkFloatProgram(
         \\export fn main() u8 {
@@ -558,13 +607,13 @@ test "inline comptime integer helpers check the float tag before selecting a wid
         \\pub inline fn exponent(comptime T: type) comptime_int {
         \\    comptime check(@typeInfo(T) == .float);
         \\    return switch (@typeInfo(T).float.bits) {
-        \\        16 => 5, 32 => 8, 64 => 11, else => @compileError("bad width"),
+        \\        16 => 5, 32 => 8, 64 => 11, 80, 128 => 15, else => @compileError("bad width"),
         \\    };
         \\}
         \\pub inline fn mantissa(comptime T: type) comptime_int {
         \\    const fields = @typeInfo(T).float;
         \\    return switch (fields.bits) {
-        \\        16 => 10, 32 => 23, 64 => 52, else => @compileError("bad width"),
+        \\        16 => 10, 32 => 23, 64 => 52, 80 => 64, 128 => 112, else => @compileError("bad width"),
         \\    };
         \\}
     };
@@ -574,10 +623,10 @@ test "inline comptime integer helpers check the float tag before selecting a wid
             \\export fn answer() u16 {{ return lib.exponent({s}) * 100 + lib.mantissa({s}); }}
         , .{ @typeName(T), @typeName(T) }) };
         const files = [_]Session.Source{ root, lib };
-        if (T == f16 or T == f32 or T == f64) {
+        if (T != u32) {
             try tests.checkFiles(&s, &files, "answer", std.math.floatExponentBits(T) * 100 + std.math.floatMantissaBits(T));
         } else {
-            try testing.expectError(if (T == u32) error.ReachedUnreachable else error.UnsupportedSignature, s.beginFiles(&files, "answer"));
+            try testing.expectError(error.ReachedUnreachable, s.beginFiles(&files, "answer"));
         }
     }
 }

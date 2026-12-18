@@ -4620,7 +4620,7 @@ test "forwarded type arguments and unsupported generic work" {
     , "start", 198);
     inline for (.{ "f80", "f128" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, session.compile(
-            "fn ignore(comptime _: type) u8 { return 1; } export fn start() u8 { return ignore(" ++ ty ++ "); }",
+            "fn ignore(comptime T: type, _: T) u8 { return 1; } export fn start() u8 { return ignore(" ++ ty ++ ", 1.0); }",
             "start",
         ));
     }

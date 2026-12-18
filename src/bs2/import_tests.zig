@@ -266,7 +266,7 @@ test "unsupported generic types distinguish a caller argument from a returned ty
         \\    return [2]T;
         \\}
     };
-    inline for (.{ "f128", "u128" }, .{ "root.zig", "lib.zig" }, .{ "f128", "[2]T" }) |arg, path, ty| {
+    inline for (.{ "c_longdouble", "u128" }, .{ "root.zig", "lib.zig" }, .{ "c_longdouble", "[2]T" }) |arg, path, ty| {
         const root: Session.Source = .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\");\nexport fn main() u8 { const R = lib.make(" ++ arg ++ "); _ = R; return 0; }" };
         try testing.expectError(error.UnsupportedSignature, s.compileFiles(&.{ root, lib }, "main"));
         const d = s.diagnostic orelse return error.ExpectedDiagnostic;

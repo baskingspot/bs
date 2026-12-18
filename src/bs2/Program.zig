@@ -1841,6 +1841,10 @@ pub const TypeValue = union(enum) {
         return ty == .ref and ty.ref == ref;
     }
 
+    pub fn extendedFloat(ty: TypeValue) bool {
+        return ty.is(.f80_type) or ty.is(.f128_type);
+    }
+
     pub fn wordPair(ty: TypeValue) ?Int {
         return if (ty == .layout_int and ty.layout_int.isWordPair()) ty.layout_int else null;
     }
@@ -1848,7 +1852,7 @@ pub const TypeValue = union(enum) {
     // Interpreter words preserve the union tag and identity, including
     // distinct C types with identical storage. Never encode file-local refs.
     pub fn identity(ty: TypeValue) !u64 {
-        if (!ty.is(.comptime_int_type) and !ty.is(.type_type) and !ty.is(.void_type)) _ = try ty.scalar();
+        if (!ty.is(.comptime_int_type) and !ty.is(.type_type) and !ty.is(.void_type) and !ty.extendedFloat()) _ = try ty.scalar();
         return switch (ty) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
@@ -1989,6 +1993,37 @@ pub const IntVector = struct { lane: Int, refs: []const ir.Ref };
 // A typed undefined argument has specialization identity but no readable bits.
 pub const ScalarArgument = struct { ty: Scalar, bits: ?u64 };
 
+// These constants never occupy a runtime scalar slot.
+pub const ExtendedFloat = union(enum) {
+    binary80: f80,
+    binary128: f128,
+
+    pub fn ref(x: ExtendedFloat) Inst.Ref {
+        return if (x == .binary80) .f80_type else .f128_type;
+    }
+
+    pub fn bits(x: ExtendedFloat) u128 {
+        return switch (x) {
+            .binary80 => |v| @as(u80, @bitCast(v)),
+            .binary128 => |v| @bitCast(v),
+        };
+    }
+
+    pub fn fromBits(ty: Inst.Ref, n: Int.Literal) ExtendedFloat {
+        return switch (ty) {
+            .f80_type => .{ .binary80 = @bitCast(@as(i80, @truncate(n))) },
+            .f128_type => .{ .binary128 = @bitCast(@as(i128, @truncate(n))) },
+            else => unreachable,
+        };
+    }
+
+    pub fn widen(x: ExtendedFloat) f128 {
+        return switch (x) {
+            inline else => |v| v,
+        };
+    }
+};
+
 // One entry per source parameter.
 pub const Argument = union(enum) {
     fixed,
@@ -1998,6 +2033,7 @@ pub const Argument = union(enum) {
     type_arg: TypeValue,
     record_type: RecordType,
     value_arg: ScalarArgument,
+    extended_float: ExtendedFloat,
     vector_arg: VectorArg,
     wide_int: WideInt,
     spill: Spill,
@@ -2782,7 +2818,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
         },
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.valueScalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -3035,17 +3071,27 @@ pub const Signature = struct {
         const arg = sig.instance[param.ty.parameter];
         if (arg != .type_arg or arg.type_arg != .vector) return null;
         const child = arg.type_arg.vector.lane.child();
-        if (child != .layout_int) _ = child.scalar() catch return null;
+        if (child != .layout_int and !child.extendedFloat()) _ = child.scalar() catch return null;
         return arg.type_arg.vector;
     }
 
-    pub fn wideInt(sig: *const Signature, p: *const Program, param: generic.Parameter) ?Int {
-        if (!param.is_comptime) return null;
-        const ty = switch (param.ty) {
+    fn boundType(sig: *const Signature, p: *const Program, ty: generic.Type) ?TypeValue {
+        return switch (ty) {
             .ref => |ref| p.typeValue(ref),
             .parameter => |i| if (sig.instance[i] == .type_arg) sig.instance[i].type_arg else return null,
             else => return null,
         };
+    }
+
+    pub fn extendedType(sig: *const Signature, p: *const Program, spec: generic.Type) ?Inst.Ref {
+        if (spec == .type_of and sig.instance[spec.type_of] == .extended_float) return sig.instance[spec.type_of].extended_float.ref();
+        const ty = sig.boundType(p, spec) orelse return null;
+        return if (ty.extendedFloat()) ty.ref else null;
+    }
+
+    pub fn wideInt(sig: *const Signature, p: *const Program, param: generic.Parameter) ?Int {
+        if (!param.is_comptime) return null;
+        const ty = sig.boundType(p, param.ty) orelse return null;
         return if (ty == .layout_int) ty.layout_int else null;
     }
 
@@ -3053,6 +3099,11 @@ pub const Signature = struct {
     // replaying their saved type choices against a new declaration.
     pub fn specialize(sig: *Signature, p: *const Program, decl: Decl, param: generic.Parameter, index: usize, resolver: anytype) !void {
         const arg = sig.instance[index];
+        if (arg == .extended_float) {
+            if (!param.is_comptime) return error.UnsupportedSignature;
+            if (param.ty != .any_type and sig.extendedType(p, param.ty) != arg.extended_float.ref()) return error.UnsupportedSignature;
+            return;
+        }
         if (arg == .vector_arg) {
             const ty = sig.comptimeVector(param) orelse return error.UnsupportedSignature;
             if (!std.meta.eql(ty, arg.vector_arg.ty)) return error.UnsupportedSignature;
@@ -3374,7 +3425,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .value_arg, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }
 
