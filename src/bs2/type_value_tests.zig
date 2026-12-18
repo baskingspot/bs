@@ -11,6 +11,52 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "function reflection reads prototypes without analyzing bodies" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn a(_: bool, _: u16) i32 { @compileError("unused"); }
+        \\fn b(_: bool, _: u16) i32 { unreachable; }
+        \\fn c(_: u16, _: bool) i32 { unreachable; }
+        \\fn g(comptime T: type, _: T, _: u8) T { @compileError("unused"); }
+        \\fn h(comptime U: type, _: U, _: u8) U { unreachable; }
+        \\fn fallible(comptime U: type, _: U, _: u8) !U { unreachable; }
+        \\export fn probe() u32 {
+        \\    if (@TypeOf(a) != @TypeOf(b) or @TypeOf(a) == @TypeOf(c)) return 1;
+        \\    if (@TypeOf(a) != fn (bool, u16) i32) return 5;
+        \\    if (@TypeOf(g) != @TypeOf(h) or @TypeOf(g) == @TypeOf(fallible)) return 6;
+        \\    const f = @typeInfo(@TypeOf(a)).@"fn";
+        \\    if (f.param_types[0].? != bool or f.return_type.? != i32) return 2;
+        \\    const info = @typeInfo(@TypeOf(g)).@"fn";
+        \\    if (info.param_types[1] != null or info.param_types[2] != u8) return 7;
+        \\    if (!info.is_generic or f.is_generic or f.attrs.varargs) return 8;
+        \\    if (info.return_type != null) return 4;
+        \\    const v = @typeInfo(fn (u32, noalias *u8, ...) callconv(.c) void).@"fn";
+        \\    if (!v.attrs.varargs or v.param_types.len != 2) return 9;
+        \\    if (!v.param_attrs[1].@"noalias" or v.param_types[1].? != *u8) return 10;
+        \\    return info.param_attrs.len;
+        \\}
+    , "probe", 3);
+}
+
+test "function type queries follow prototype edits and defer inferred error sets" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn probe() usize {
+        \\    const S = struct { fn empty() !void {} };
+        \\    const R = @typeInfo(@TypeOf(S.empty)).@"fn".return_type.?;
+        \\    if (@typeInfo(@typeInfo(R).error_union.error_set).error_set.error_names.?.len != 0) return 1;
+        \\    if (@alignOf(@TypeOf(f)) != 1) return 2;
+        \\    const info = @typeInfo(@TypeOf(f)).@"fn";
+        \\    if (info.return_type == u8) return 8;
+        \\    return 16;
+        \\}
+    ;
+    try tests.checkSource(&s, "fn f() callconv(.c) u8 { unreachable; }" ++ body, "probe", 8);
+    try tests.checkSource(&s, "fn f() callconv(.c) u16 { unreachable; }" ++ body, "probe", 16);
+}
+
 test "reflected fields distinguish records with identical layouts" {
     var s = Session.init(gpa);
     defer s.deinit();

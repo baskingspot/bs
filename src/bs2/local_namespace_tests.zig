@@ -5,6 +5,51 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "indexed local functions retain their owner in direct and indirect calls across edits" {
+    const source =
+        \\fn invoke(f: *const fn (u8) u8) u8 { return f(3); }
+        \\export fn start() u8 {
+        \\    const a = base + 1;
+        \\    const b = base + 7;
+        \\    const A = struct { const alias = run; fn run(x: u8) u8 { return a + x; } };
+        \\    const B = struct { const alias = run; fn run(x: u8) u8 { return b + x; } };
+        \\    const table = [_]fn (u8) u8{ A.alias, B.alias };
+        \\    const pointers = [_]*const fn (u8) u8{ A.alias, B.alias };
+        \\    const selected = table[index];
+        \\    return table[index](1) + invoke(selected) + pointers[index](3);
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const first = "const base = 10; const index = 0;" ++ source;
+    const second = "const base = 10; const index = 1;" ++ source;
+    const edited = "const base = 20; const index = 1;" ++ source;
+    try tests.checkSource(&s, first, "start", 40);
+    try tests.checkSource(&s, second, "start", 58);
+    try tests.checkSource(&s, edited, "start", 88);
+    try tests.checkSource(&s, "const unused = 0;" ++ edited, "start", 88);
+    // The caller freezes the computed captures again; invoke and both methods replay.
+    try testing.expectEqual(3, s.committed.?.reused);
+    try tests.checkSource(&s, first, "start", 40);
+}
+
+test "indexed generic local methods specialize with their own captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const a = 10;
+        \\    const b = 20;
+        \\    const A = struct { fn run(x: anytype) u8 { return a + x; } };
+        \\    const B = struct { fn run(x: anytype) u8 { return b + x; } };
+        \\    const table = [_]fn (anytype) u8{ A.run, B.run };
+        \\    if (@TypeOf(table[1]) != fn (anytype) u8) return 0;
+        \\    const selected = &table[1];
+        \\    return table[0](@as(u8, 1)) + selected(@as(u8, 3));
+        \\}
+    , "start", 34);
+}
+
 test "undefined local extern record receives nested fields and defaults across padding" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -117,6 +162,41 @@ test "local methods capture folded constants but not runtime values" {
         \\}
         \\export fn start() u8 { return read(3); }
     , "start"));
+}
+
+test "local function pointer aliases keep the selected owner's captures across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const n = 13;
+        \\    const A = struct { inline fn run(x: u8) u8 { return n + x; } };
+        \\    const B = struct { inline fn run(x: u8) u8 { return n - x; } };
+        \\    const f = if (first) &A.run else &B.run;
+        \\    const alias = f;
+        \\    return alias(5);
+        \\}
+    ;
+    try tests.checkSource(&s, "const first = true;\n" ++ source, "start", 18);
+    try tests.checkSource(&s, "const first = false;\n" ++ source, "start", 8);
+}
+
+test "local function aliases distinguish known calls from runtime pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn get() u8 { return 7; }
+        \\        const alias = get;
+        \\        inline fn add(x: u8) u8 { return x + 3; }
+        \\    };
+    ;
+    try tests.checkSource(&s, prefix ++ "var p = &S.alias; _ = &p; return (&S.add)(p()); }", "start", 10);
+    try tests.checkSource(&s, prefix ++ "const p: *const fn () u8 = &S.alias; return p(); }", "start", 7);
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "const p = &S.add; return @call(.never_inline, p, .{1}); }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "var p = &S.add; _ = &p; return p(1); }", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ "var p = &S.alias; _ = &p; return @call(.always_inline, p, .{}); }", "start"));
 }
 
 test "nested method captures a runtime parameter's type" {

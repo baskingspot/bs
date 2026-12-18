@@ -51,6 +51,83 @@ test "dependent field calls pass inferred wide types to the type function" {
     , "start", 255);
 }
 
+test "indexed functions follow index and initializer edits before specialization" {
+    const functions =
+        \\fn first(x: anytype) u8 { return x + 1; }
+        \\fn second(x: anytype) u8 { return x + 7; }
+    ;
+    const table = functions ++ "const table = [_]fn (anytype) u8{ first, second };";
+    const call = "export fn start() u8 { return table[index](@as(u8, 10)); }";
+    const zero = "const index = 0;" ++ call;
+    const one = "const index = 1;" ++ call;
+    try checkRevisions(&.{
+        .{ table ++ zero, 11, 2, 0 },
+        .{ table ++ one, 17, 2, 0 },
+        .{ "const unrelated = 42;" ++ table ++ one, 17, 2, 2 },
+        .{ functions ++ "const table = [_]fn (anytype) u8{ second, first };" ++ one, 11, 2, 0 },
+    });
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.IndexOutOfBounds, s.compile(table ++ "const index = 2;" ++ call, "start"));
+    try testing.expectError(error.RuntimeArgument, s.compile(table ++
+        \\fn pick(i: usize) u8 { return table[i](@as(u8, 10)); }
+        \\export fn start() u8 { return pick(1); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(functions ++
+        \\fn wrong(x: u8) u8 { return x; }
+        \\const table = [_]fn (anytype) u8{ wrong, second };
+    ++ one, "start"));
+}
+
+test "indexed reflection sees the unspecialized prototype across edits" {
+    const body =
+        \\export fn start() u32 {
+        \\    const info = @typeInfo(@TypeOf(table[1])).@"fn";
+        \\    if (!info.is_generic or info.param_types[0] != null) return 0;
+        \\    const x = table[1](@as(u8, 10));
+        \\    if (info.return_type == u8) return x + 8;
+        \\    return x + 16;
+        \\}
+    ;
+    const narrow =
+        \\fn unused(_: anytype) u8 { @compileError("unused"); }
+        \\fn add(x: anytype) u8 { return x + 7; }
+        \\const table = [_]fn (anytype) u8{ unused, add };
+    ;
+    const wide =
+        \\fn add(x: anytype) u16 { return x + 7; }
+        \\const table = [_]fn (anytype) u16{ unused, add };
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, narrow ++ body, "start", 25);
+    try tests.checkSource(&s, "fn unused(_: anytype) u16 { unreachable; }" ++ wide ++ body, "start", 33);
+    try testing.expectError(error.TypeMismatch, s.begin("fn unused(_: anytype) u8 { unreachable; }" ++ wide ++ body, "start"));
+}
+
+test "indexed calls distinguish bare functions from runtime pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const functions =
+        \\fn inc(x: u8) u8 { return x + 3; }
+        \\fn dec(x: u8) u8 { return x - 2; }
+    ;
+    try tests.checkSource(&s, functions ++
+        \\export fn start() u8 {
+        \\    const table = [_]fn (u8) u8{ inc, dec };
+        \\    const f = table[1];
+        \\    return f(9);
+        \\}
+    , "start", 7);
+    try tests.checkSource(&s, functions ++
+        \\fn pick(i: usize) u8 {
+        \\    const table = [_]*const fn (u8) u8{ inc, dec };
+        \\    return table[i](9);
+        \\}
+        \\export fn start() u8 { return pick(0) + pick(1); }
+    , "start", 19);
+}
+
 test "implicit type arguments specialize fallible calls without a runtime slot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

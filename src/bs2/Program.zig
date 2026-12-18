@@ -1547,6 +1547,10 @@ pub const ErrorSet = struct {
 
     pub fn missingInferred(dest: ErrorSet, p: *const Program, decl: Decl) !?[]const u8 {
         const func = (try p.result(decl.value_body.?)).toIndex().?;
+        return dest.missingInferredFunction(p, func);
+    }
+
+    pub fn missingInferredFunction(dest: ErrorSet, p: *const Program, func: Inst.Index) !?[]const u8 {
         const info = p.zir.getFnInfo(func);
         if (!info.inferred_error_set or info.body.len == 0) return error.TypeMismatch;
         return dest.checkBody(p, info.body, 0);
