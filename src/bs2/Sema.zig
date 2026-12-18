@@ -13854,9 +13854,29 @@ const CallbackParams = struct {
     signature: *const Program.Signature,
     enums: [Program.max_parameters]?*const Enum = @splat(null),
 
-    fn accepts(expected: CallbackParams, actual: CallbackParams) !bool {
+    fn matches(expected: CallbackParams, s: *Sema, actual: CallbackParams, nested: bool) anyerror!bool {
         for (expected.enums, actual.enums) |a, b| if (a != b) return false;
-        return expected.signature.acceptsCallback(actual.signature);
+        const a = expected.signature;
+        const b = actual.signature;
+        if (!a.callbacks.eql(b.callbacks)) return false;
+        // Nested prototypes require exact equality. Substitute only pairs
+        // proven equal here, leaving the unresolved replay signatures intact.
+        var adjusted: ?*Program.Signature = null;
+        var it = a.callbacks.iterator(.{});
+        while (it.next()) |index| {
+            const x = a.aggregate_info[index].callback;
+            const y = b.aggregate_info[index].callback;
+            if (x.eql(y)) continue;
+            const lhs = try s.callbackParams(x);
+            if (!try lhs.matches(s, try s.callbackParams(y), true)) return false;
+            if (adjusted == null) {
+                adjusted = try s.arena.create(Program.Signature);
+                adjusted.?.* = b.*;
+            }
+            adjusted.?.aggregate_info[index].callback = x;
+        }
+        const resolved = adjusted orelse b;
+        return if (nested) a.eql(resolved) else a.acceptsCallback(resolved);
     }
 };
 
@@ -14082,7 +14102,7 @@ fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature,
         else => return error.TypeMismatch,
     };
     const params = try s.callbackParams(expected);
-    if (!try params.accepts(try s.callbackParams(fp.signature))) return error.TypeMismatch;
+    if (!try params.matches(s, try s.callbackParams(fp.signature), false)) return error.TypeMismatch;
     if (expected.codeAlignmentBytes() > fp.signature.codeAlignmentBytes()) {
         if (cast == null) return error.TypeMismatch;
         try s.requireCastAlignment(fp.ptr, null, expected.codeAlignmentBytes());
@@ -14137,7 +14157,7 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
         const params = try s.callbackParams(use.check);
         if (use.check.codeAlignmentBytes() > info.signature.codeAlignmentBytes()) return error.TypeMismatch;
         if (bound.decl.linkage != .normal or named.unsupportedCallback()) return error.TypeMismatch;
-        if (!try params.accepts(.{ .signature = &info.signature, .enums = named.enums })) return error.TypeMismatch;
+        if (!try params.matches(s, .{ .signature = &info.signature, .enums = named.enums }, false)) return error.TypeMismatch;
     }
     return .{
         .decl = bound,

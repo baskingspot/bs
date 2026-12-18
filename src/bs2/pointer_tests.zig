@@ -1801,6 +1801,48 @@ test "indirect calls pass nullable contexts and nested records by value" {
     }) |bad| try testing.expectError(error.TypeMismatch, s.begin(head ++ bad, "start"));
 }
 
+test "imported async table checks qualified alignment aliases across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const mem = "pub const Alignment = enum(u6) { one, two, four, _ };";
+    const impl =
+        \\const lib = @import("lib.zig");
+        \\const Alignment = lib.mem.Alignment;
+        \\pub fn submit(a: Alignment, b: Alignment, read: *const fn (Input) u8) u8 {
+        \\    return if (a == .four and b == .two) read(.four) else 0;
+        \\}
+    ;
+    const valid = impl ++ "const Input = Alignment;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn read(a: lib.mem.Alignment) u8 { return if (a == .four) 42 else 1; }
+        \\export fn run() u8 {
+        \\    const t = @import("table.zig").Table{ .async = @import("impl.zig").submit };
+        \\    return t.async(.four, .two, read);
+        \\}
+        },
+        .{ .path = "table.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\pub const Table = struct {
+        \\    async: *const fn (lib.mem.Alignment, lib.mem.Alignment, *const fn (lib.mem.Alignment) u8) u8,
+        \\};
+        },
+        .{ .path = "impl.zig", .bytes = valid },
+        .{ .path = "lib.zig", .bytes = "pub const mem = @import(\"mem.zig\");" },
+        .{ .path = "mem.zig", .bytes = mem },
+        .{ .path = "other.zig", .bytes = mem },
+    };
+    try tests.checkFiles(&s, &files, "run", 42);
+    files[2].bytes = impl ++ "const Input = @import(\"other.zig\").Alignment;";
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.TypeMismatch, fresh.beginFiles(&files, "run"));
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "run"));
+    files[2].bytes = valid;
+    try tests.checkFiles(&s, &files, "run", 42);
+}
+
 test "runtime table passes a nested callback after two slices and returns an optional opaque pointer" {
     const source =
         \\const Alignment = enum(u6) { one, two, four, _ };
