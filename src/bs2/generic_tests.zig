@@ -409,6 +409,59 @@ test "indexed reflection sees the unspecialized prototype across edits" {
     try testing.expectError(error.TypeMismatch, s.begin("fn unused(_: anytype) u8 { unreachable; }" ++ wide ++ body, "start"));
 }
 
+test "comptime table reads track the field type, initializer and unselected prototypes" {
+    const functions =
+        \\fn inc(x: u8) u8 { return x + 2; }
+        \\fn dec(x: u8) u8 { return x - 3; }
+    ;
+    const schema = "const Op = struct { name: []const u8, apply: fn (u8) u8 };";
+    const table = "const ops = [_]Op{ .{ .apply = inc, .name = \"i\" }, .{ .name = \"d\", .apply = dec } };";
+    const call = "export fn start() u8 { return ops[0].apply(10); }";
+    const source = functions ++ schema ++ table ++ call;
+    try checkRevisions(&.{
+        .{ source, 12, 2, 0 },
+        .{ "const unrelated = 9;" ++ source, 12, 2, 2 },
+        .{ functions ++ schema ++ "const ops = [_]Op{ .{ .name = \"d\", .apply = dec } };" ++ call, 7, 2, 0 },
+    });
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 12);
+    try testing.expectError(error.TypeMismatch, s.begin(functions ++ "const Op = struct { name: []const u8, apply: fn (u16) u8 };" ++ table ++ call, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn inc(x: u8) u8 { return x + 2; } fn dec(_: u16) u8 { unreachable; }" ++ schema ++ table ++ call, "start"));
+    try testing.expectError(error.ArgumentCount, s.begin(functions ++ schema ++ table ++ "export fn start() u8 { return ops[0].apply(); }", "start"));
+}
+
+test "an address returned through anytype keeps its local namespace identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const A = struct {
+        \\        fn addr(f: anytype) *const @TypeOf(f) { return &f; }
+        \\        fn value() u8 { return 19; }
+        \\        const list = &[_]*const fn () u8{addr(value)};
+        \\    };
+        \\    const B = struct { fn value() u8 { return 23; } };
+        \\    if (A.list[0] != &A.value or A.list[0] == &B.value) return 0;
+        \\    return A.list[0]();
+        \\}
+    , "start", 19);
+}
+
+test "inline tuple dispatch propagates the selected namespace's error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const A = struct { fn value() error{}!u8 { return 17; } };
+        \\    const B = struct { fn value() error{Stop}!u8 { return error.Stop; } };
+        \\    var sum: u8 = 0;
+        \\    inline for (.{ A, B }) |T| { sum += T.value() catch return sum; }
+        \\    return 0;
+        \\}
+    , "start", 17);
+}
+
 test "indexed calls distinguish bare functions from runtime pointers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -849,6 +849,8 @@ const Local = union(enum) {
     function: Callback,
     function_ref: Inst.Ref,
     function_array: []const Callback,
+    function_records: []const FunctionRecord,
+    function_record: FunctionRecord,
     factory: *const Files.Decl.Enclosing,
     enum_type: *const Enum,
     optional_enum_type: *const Enum,
@@ -3437,7 +3439,18 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     }
     if (decl.kind == .@"const") {
         if (p.tag(i) == .field_ptr_load) if (try s.selfRecordConstant(owner, decl)) |value| return value;
-        if (try p.constantArray(decl) != null) {
+        if (try p.constantArray(decl)) |array| {
+            if (array.pointer) if (try functionPointerArray(p, array.init.ty)) |proto| {
+                // Initializers resolve unqualified functions in the table's namespace.
+                if (s.inline_depth >= 16) return error.DepthExceeded;
+                const scope = try s.localScope(ordinal);
+                var child = init(s.arena, s.symbols, s.files, .{ .file = s.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, s.evaluation);
+                child.inline_depth = s.inline_depth + 1;
+                child.resumeOutput(s);
+                defer s.resumeOutput(&child);
+                const elements = try child.functionElements(array.init, proto);
+                return elements;
+            };
             const value = try s.dataLocal((try s.bindLocalStorage(ordinal, decl, s.next_order)).binding);
             return value;
         }
@@ -16179,6 +16192,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };
             if (p.tag(inst) == .field_ptr) if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(name) };
             if (obj == .anonymous) return obj.anonymous.values[try obj.anonymous.ty.index(name)];
+            if (obj == .function_record) return try obj.function_record.field(s, name);
             if (obj == .source_location) return try s.sourceField(obj.source_location, name);
             if (obj == .packed_ptr) {
                 const ptr = try obj.packed_ptr.member(name);
@@ -19651,43 +19665,135 @@ fn declaredFunctions(s: *Sema, index: usize) !?Local {
     const decl = p.decls.values()[index];
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const array = try p.constantArray(decl) orelse return null;
-    if (array.pointer) return null;
-    const functions = try s.functionArray(array.init) orelse return null;
+    const functions = if (array.pointer)
+        try s.functionElements(array.init, try functionPointerArray(p, array.init.ty) orelse return null)
+    else
+        try s.functionArray(array.init) orelse return null;
     if (decl.type_body) |body| if (try p.result(body) != array.init.ty) return error.UnsupportedSignature;
     try p.checkDecl(decl);
     try s.reads.append(s.arena, .declSource(p, index));
     return functions;
 }
 
-// Bare functions have no runtime storage. Preserve their owners here and
-// let the ordinary call path specialize only the selected function.
+fn functionPrototype(p: *const Program, ref: Inst.Ref) !?Inst.Index {
+    const block = ref.toIndex() orelse return null;
+    if (p.tag(block) != .block_inline) return null;
+    const proto = (try p.result(p.blockBody(block))).toIndex() orelse return null;
+    return if (p.tag(proto) == .func) proto else null;
+}
+
+fn functionPointerArray(p: *const Program, ty: Inst.Ref) !?Inst.Index {
+    if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
+    const elem = (try p.arrayType(ty)).elem_type.toIndex() orelse return null;
+    if (p.tag(elem) != .ptr_type) return null;
+    const ptr = p.data(elem).ptr_type;
+    if (ptr.size != .one or @as(u8, @bitCast(ptr.flags)) != 0) return null;
+    return functionPrototype(p, try pointer.plainChild(&p.zir, ptr));
+}
+
 fn functionArray(s: *Sema, literal: aggregate.ArrayInit) anyerror!?Local {
     const p = &s.file.program;
     const ty = try p.typeOperand(literal.ty);
     if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
     const array = try p.arrayType(ty);
-    const block = array.elem_type.toIndex() orelse return null;
-    if (p.tag(block) != .block_inline) return null;
-    const proto = (try p.result(p.blockBody(block))).toIndex() orelse return null;
-    if (p.tag(proto) != .func) return null;
+    if (p.tag(array.elem_type.toIndex() orelse return null) == .decl_val) return s.functionRecords(array, literal.operands);
+    const elements = try s.functionElements(literal, try functionPrototype(p, array.elem_type) orelse return null);
+    return elements;
+}
+
+// Bare functions have no runtime storage. Preserve their owners here and
+// let the ordinary call path specialize only the selected function.
+fn functionElements(s: *Sema, literal: aggregate.ArrayInit, proto: Inst.Index) anyerror!Local {
+    const p = &s.file.program;
+    const array = try p.arrayType(try p.typeOperand(literal.ty));
     if (try p.integer(array.len) != literal.operands.len) return error.ArrayLengthMismatch;
     const expected = try s.prototype(proto);
     const functions = try s.arena.alloc(Callback, literal.operands.len);
     for (literal.operands, functions) |operand, *value| {
-        // A direct declaration only needs functionType's source read. A
-        // namespace visit would force reevaluation on unrelated edits.
-        const key = if (p.tag(operand.toIndex() orelse return error.ExpectedFunction) == .decl_val) blk: {
-            const found = try s.caller.lookup(try p.declName(operand));
-            if (found != .file) return error.ExpectedFunction;
-            const bound = s.file.declaration(found.file);
-            if (p.tree.nodeTag(bound.decl.src_node) != .fn_decl) return error.ExpectedFunction;
-            break :blk try s.fileCallback(bound);
-        } else try s.functionArgument(operand, 0);
-        value.* = .{ .returned = key };
-        const actual = try s.functionType(value.*);
-        if (!try expected.same(actual.*, s, proto)) return error.TypeMismatch;
+        value.* = try s.functionElement(operand, expected, proto);
     }
     return .{ .function_array = functions };
+}
+
+fn functionElement(s: *Sema, operand: Inst.Ref, expected: *const FunctionType, proto: Inst.Index) !Callback {
+    const p = &s.file.program;
+    // A direct declaration only needs functionType's source read. A
+    // namespace visit would force reevaluation on unrelated edits.
+    const key = if (p.tag(operand.toIndex() orelse return error.ExpectedFunction) == .decl_val and s.caller.enclosing == null) blk: {
+        const found = try s.caller.lookup(try p.declName(operand));
+        if (found != .file) return error.ExpectedFunction;
+        const bound = s.file.declaration(found.file);
+        if (p.tree.nodeTag(bound.decl.src_node) != .fn_decl) return error.ExpectedFunction;
+        break :blk try s.fileCallback(bound);
+    } else try s.functionArgument(operand, 0);
+    return .{ .returned = try s.coerceFunction(key, expected, proto) };
+}
+
+// Keep only source bytes and checked identities. Projecting a string emits
+// data for that field, not for every row each time the table is indexed.
+const FunctionRecord = struct {
+    const Field = union(enum) { function: Callback, bytes: []const u8 };
+
+    names: Program.Anonymous,
+    values: []const Field,
+
+    fn field(row: FunctionRecord, s: *Sema, name: []const u8) !Local {
+        return switch (row.values[try row.names.index(name)]) {
+            .function => |value| .{ .function = value },
+            .bytes => |bytes| s.comptimeBytes(bytes),
+        };
+    }
+};
+
+// A record with a bare function field is itself comptime-only. Check every
+// row against the declared fields before allowing a projection by name.
+fn functionRecords(s: *Sema, array: Inst.ArrayTypeSentinel, operands: []const Inst.Ref) !?Local {
+    const p = &s.file.program;
+    const name = try p.declName(array.elem_type);
+    const index = p.decls.getIndex(name) orelse return null;
+    const owner = namespace.container(&p.zir, p.decls.values()[index]) orelse return null;
+    if (p.data(owner).extended.opcode != .struct_decl) return null;
+    const schema = p.zir.getStructDecl(owner);
+    var it = schema.iterateFields();
+    while (it.next()) |f| {
+        if (f.type_body.len == 2 and try functionPrototype(p, f.type_body[0].toRef()) != null) break;
+    } else return null;
+    if (try p.integer(array.len) != operands.len) return error.ArrayLengthMismatch;
+    try p.checkDecl(p.decls.values()[index]);
+    try s.reads.append(s.arena, .declSource(p, index));
+    const fields = try aggregate.fields(&p.zir, owner, try s.arena.alloc(aggregate.Field, schema.field_names.len));
+    const labels = try s.arena.alloc([]const u8, fields.len);
+    const types = try s.arena.alloc(?*const FunctionType, fields.len);
+    for (fields, labels, types) |f, *label, *ty| {
+        label.* = f.name;
+        if (f.align_body != null or f.default_body != null) return error.UnsupportedSignature;
+        if (try p.sliceField(f.type_body, f.ty)) |slice| {
+            if (slice != .slice or slice.slice.writable) return error.UnsupportedSignature;
+            ty.* = null;
+            continue;
+        }
+        ty.* = try s.prototype(try functionPrototype(p, f.ty) orelse return error.UnsupportedSignature);
+    }
+    const rows = try s.arena.alloc(FunctionRecord, operands.len);
+    for (rows, operands) |*row, operand| {
+        const literal = try s.readStruct(p, operand.toIndex() orelse return error.TypeMismatch);
+        const ty = literal.ty.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(ty) != .array_init_elem_type and !std.mem.eql(u8, try p.declName(literal.ty), name)) return error.TypeMismatch;
+        if (literal.fields.len != fields.len) return error.MissingMember;
+        const values = try s.arena.alloc(FunctionRecord.Field, fields.len);
+        row.* = .{ .names = .{ .labels = labels }, .values = values };
+        for (literal.fields) |field| {
+            const slot = try row.names.index(field.name);
+            if (types[slot]) |expected| {
+                values[slot] = .{ .function = try s.functionElement(field.operand, expected, fields[slot].ty.toIndex().?) };
+            } else {
+                const str = field.operand.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(str) != .str) return error.TypeMismatch;
+                values[slot] = .{ .bytes = p.data(str).str.get(p.zir) };
+            }
+        }
+    }
+    return .{ .function_records = rows };
 }
 
 fn readStruct(s: *Sema, p: *const Program, i: Inst.Index) !aggregate.StructInit {
@@ -22486,6 +22592,10 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (base == .function_array and op == .elem_ptr_load) {
         const index = try s.tupleIndex(start_ref, depth, base.function_array.len);
         return .{ .function = base.function_array[index] };
+    }
+    if (base == .function_records and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+        const index = try s.tupleIndex(start_ref, depth, base.function_records.len);
+        return .{ .function_record = base.function_records[index] };
     }
     if (base == .array_snapshot and op == .slice_end) {
         const cell = base.array_snapshot.cell;
@@ -29727,7 +29837,9 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         const a = &s.queries.items[lhs].dependency.kind.call;
         const b = &s.queries.items[rhs].dependency.kind.call;
         if (!try a.acceptsCallback(b) and !try b.acceptsCallback(a)) return error.TypeMismatch;
-        const same = (try s.callbackKey(left.function)).same(try s.callbackKey(right.function));
+        // Repeated projections can allocate distinct scopes for one method.
+        // Compare the resolved symbols, independent of the coercion view.
+        const same = std.mem.eql(u8, s.queries.items[lhs].decl.symbol, s.queries.items[rhs].decl.symbol);
         return .{ .scalar = .{ .known = same == (op == .eq) } };
     }
     if (left == .vector_arg and right == .vector_arg and left.vector_arg.ty.lane == .layout_int) {
@@ -32388,7 +32500,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         switch (element.*) {
             .union_value => |v| element.* = try v.snapshot(s),
             .union_slot => {},
-            .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
+            .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .nominal_type, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
@@ -34144,6 +34256,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     var builtin_buf: [2]Ast.Node.Index = undefined;
     var tuple_buf: [2]Ast.Node.Index = undefined;
     var args: CallOperands = .{};
+    var selected: ?Callback = null;
     args.refs = if (builtin_call) builtin: {
         const call = p.zir.extraData(Inst.BuiltinCall, d.pl_node.payload_index).data;
         const mode = std.meta.stringToEnum(std.lang.CallModifier, try literalName(p, call.modifier)) orelse return error.MissingMember;
@@ -34227,6 +34340,17 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             target = .decl(member);
         } else if (try s.localAt(call.data.obj_ptr, depth + 1) orelse try s.namedTable(call.data.obj_ptr, member)) |local| {
             const obj = if (local == .process and local.process.field == .args) try s.processReceiver(local) else local;
+            if (obj == .function_record) {
+                const value = try obj.function_record.field(s, member);
+                if (value != .function) return error.ExpectedFunction;
+                selected = value.function;
+                break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
+            }
+            if (obj == .nominal_type and obj.nominal_type.file == s.file and obj.nominal_type.pointer_mutable == null) {
+                scope = .{ .local = try s.localOrdinal(obj.nominal_type.index) };
+                target = .decl(member);
+                break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
+            }
             if (obj == .record_type) {
                 const record = obj.record_type.record;
                 if (record.fileOwned()) {
@@ -34359,7 +34483,6 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
     };
     const forced = action == .expand;
-    var view: ?*const Program.Argument.Callback.View = null;
     if (direct_callee) |ref| {
         if (try s.localCallee(ref, depth)) |value| {
             switch (value) {
@@ -34368,12 +34491,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     return s.indirectCall(fp, i, &args, depth, call_context);
                 },
                 .function_ref => |name| target = try names.read(&p.zir, name, null, &fields),
-                .function => |callback_value| {
-                    scope = s.callbackScope(callback_value);
-                    const key = try s.callbackKey(callback_value);
-                    view = key.view;
-                    target = .decl(key.name);
-                },
+                .function => |value_fn| selected = value_fn,
                 else => return error.ExpectedFunction,
             }
         } else if (namespace.projection(&p.zir, ref)) |method| {
@@ -34407,6 +34525,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 scope = .{ .factory = owner.factory };
             }
         } else target = try names.read(&p.zir, ref, null, &fields);
+    }
+    var view: ?*const Program.Argument.Callback.View = null;
+    if (selected) |value| {
+        scope = s.callbackScope(value);
+        const key = try s.callbackKey(value);
+        view = key.view;
+        target = .decl(key.name);
     }
     target.fields = try s.arena.dupe([]const u8, target.fields);
     // The callee's namespace is reached before its arguments, even though
@@ -35201,6 +35326,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         if (returns_names) break :result .field_names;
         if (g.result == .prototype) break :result .function;
+        if (g.result == .pointer) {
+            if (instance[g.result.pointer.child.type_of] != .function) return error.UnsupportedSignature;
+            break :result .function;
+        }
         if (inlineFloatPeer(g.result, instance)) |v| {
             named.vector_result = v;
             break :result .vector;
@@ -35365,7 +35494,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (s.inline_depth >= 16) return error.DepthExceeded;
         if (s.evaluations.items.len >= 1024) return error.BudgetExceeded;
         try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
-        if (kind == .function) {
+        if (kind == .function and spec.?.result == .prototype) {
             if (decl.enclosing != null or instance.len == 0 or instance[0] != .type_arg) return error.UnsupportedSignature;
             for (instance[1..]) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
             const key = try s.symbols.create(Program.Argument.Callback);
@@ -35378,7 +35507,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (runtime_call) {
             for (frame.words()) |*input| input.* = try s.runtimeValue(input.*);
         }
-        const payload = if (kind == .optional_int or kind == .extended_float or kind == .float_literal or kind == .vector or kind == .inline_optional or kind == .packed_value) &spec.? else computed;
+        const payload = if (kind == .function or kind == .optional_int or kind == .extended_float or kind == .float_literal or kind == .vector or kind == .inline_optional or kind == .packed_value) &spec.? else computed;
         // Expanded calls have no binding for checkPropagation to inspect.
         // Check inferred exits against the destination during expansion.
         if (expansion.?.inferred_error_set) switch (sig.result) {
@@ -35754,6 +35883,12 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         if (!try child.lowerStatements(statements, info.body, .plain_void, 0)) return error.UnsupportedBody;
         const last = (returned orelse return error.UnsupportedBody).toIndex().?;
         var operand = p.data(last).un_node.operand;
+        if (kind == .function) {
+            const arg = decl.instance[payload.?.result.pointer.child.type_of].function;
+            const value = try child.functionAddress(operand) orelse return error.TypeMismatch;
+            const expected = try child.functionType(.{ .returned = arg });
+            return .{ .function = try child.coerceFunction(try child.callbackKey(value), expected, last) };
+        }
         if (kind == .packed_value) {
             const expected = decl.instance[payload.?.result.parameter].inline_struct.declared;
             const value = try child.infer(operand, 0, null);
@@ -37774,10 +37909,13 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return error.UnsupportedExpression;
     }
     if (obj == .process) return processField(obj, name);
+    if (obj == .function_record) return obj.function_record.field(s, name);
     if (obj == .anonymous) return obj.anonymous.values[try obj.anonymous.ty.index(name)];
     if (obj == .anonymous_storage) return obj.anonymous_storage.slots.read(s, try obj.anonymous_storage.ty.index(name));
     if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
     if (std.mem.eql(u8, name, "len")) {
+        if (obj == .function_array) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_array.len, usize_type)));
+        if (obj == .function_records) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_records.len, usize_type)));
         if (ReflectedList.from(obj)) |list| return .typed(.{ .integer = usize_type }, try s.add(try s.constant(list.len(), usize_type)));
     }
     if ((obj == .union_attrs or obj == .tuple_attrs) and std.mem.eql(u8, name, "align")) return .{ .pointer_alignment = null };
