@@ -3306,6 +3306,40 @@ test "fallible record results resolve integer field aliases in their defining fi
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
+test "declared union results preserve imported enum payloads across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const signals =
+        \\pub const Signal = enum(u32) { term = 513, _ };
+        \\pub const Other = enum(u32) { term = 513, _ };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const child = @import("child.zig");
+        \\fn wait() error{Denied}!child.Term { return child.get(); }
+        \\export fn start() u32 {
+        \\    const t = wait() catch return 1;
+        \\    return @intFromEnum(t.stopped);
+        \\}
+        },
+        .{ .path = "child.zig", .bytes =
+        \\const os = @import("os.zig");
+        \\pub const Term = union(enum) { exited: u8, signal: os.Signal, stopped: os.Alias };
+        \\pub fn get() error{Denied}!Term {
+        \\    const t = first() catch return error.Denied;
+        \\    return .{ .stopped = t.signal };
+        \\}
+        \\fn first() error{Denied}!Term { return .{ .signal = .term }; }
+        },
+        .{ .path = "os.zig", .bytes = signals ++ "pub const Alias = Signal;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 513);
+    files[2].bytes = signals ++ "pub const Alias = Other;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = "pub const Signal = enum(u8) { term = 15, _ }; pub const Alias = Signal;";
+    try tests.checkFiles(&s, &files, "start", 15);
+}
+
 test "result storage follows every imported tagged union payload across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

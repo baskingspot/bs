@@ -61,7 +61,7 @@ const LocalRecords = struct {
     // A failed revision can retry a lookup against the same file arena.
     // Cache unsupported layouts too, so each literal allocates only once.
     types: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record) = .empty,
-    tagged: std.AutoHashMapUnmanaged(Inst.Index, *const Record.Tagged) = .empty,
+    tagged: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record.Tagged) = .empty,
     nested: std.StringHashMapUnmanaged(Argument.RecordType) = .empty,
     sets: std.AutoHashMapUnmanaged(Inst.Index, ErrorSet) = .empty,
     error_params: std.AutoHashMapUnmanaged(Inst.Index, *const Result) = .empty,
@@ -704,12 +704,21 @@ pub fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*cons
 }
 
 fn unionField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Record.Tagged {
-    if (p.local_records.tagged.get(inst)) |cached| return cached;
+    if (p.local_records.tagged.get(inst)) |cached| return cached orelse error.UnsupportedSignature;
+    const tagged = p.declaredVariants(p.local_records.arena, name, inst, null) catch |err| switch (err) {
+        error.UnsupportedSignature => null,
+        else => return err,
+    };
+    try p.local_records.tagged.put(p.local_records.arena, inst, tagged);
+    return tagged orelse error.UnsupportedSignature;
+}
+
+// Imported payload declarations can change while the union's ZIR survives.
+pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, inst: Inst.Index, resolver: anytype) !*const Record.Tagged {
     var decl = try union_decl.read(&p.zir, inst);
     const count = p.zir.getUnionDecl(inst).field_names.len;
-    const external = decl.tag == .@"extern";
+    const external = @TypeOf(resolver) == @TypeOf(null) and decl.tag == .@"extern";
     if ((!external and (decl.tag != .inferred or count < 2)) or count > 256) return error.UnsupportedSignature;
-    const arena = p.local_records.arena;
     const variants = try arena.alloc(Record.Tagged.Variant, count);
     for (variants, 0..) |*variant, i| {
         const field = (try decl.next()).?;
@@ -717,10 +726,13 @@ fn unionField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Rec
         for (variants[0..i]) |prev| if (std.mem.eql(u8, prev.name, field.name)) return error.DuplicateName;
         if (external) _ = try intType(field.payload);
         variant.* = .{ .name = field.name, .ty = field.payload };
+        if (@TypeOf(resolver) != @TypeOf(null) and field.payload.toIndex() != null and try pointer.decode(&p.zir, field.payload) == null) {
+            const resolved = try arena.create(Record.FieldType);
+            resolved.* = try resolver.variantEnum(arena, field.payload);
+            variant.resolved = resolved;
+        }
     }
-    const tagged = try p.unionVariants(arena, name, inst, variants, if (external) null else byte_tag);
-    try p.local_records.tagged.put(arena, inst, tagged);
-    return tagged;
+    return p.unionVariants(arena, name, inst, variants, if (external) null else byte_tag);
 }
 
 pub const byte_tag: Layout = .{ .size = 1, .alignment = 1 };
@@ -736,7 +748,7 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
             variant.ty = .slice_const_u8_type;
             has_slice = true;
             break :blk .{ .size = 16, .alignment = 8 };
-        } else (try Scalar.fromElementRef(variant.ty)).layout();
+        } else if (variant.resolved) |ty| (Scalar{ .integer = ty.tag.ty }).layout() else (try Scalar.fromElementRef(variant.ty)).layout();
         payload.size = @max(payload.size, layout.size);
         payload.alignment = @max(payload.alignment, layout.alignment);
     }
@@ -1345,6 +1357,7 @@ pub const Record = struct {
         pub const Variant = struct {
             name: []const u8,
             ty: Inst.Ref,
+            resolved: ?*const FieldType = null,
             // Sema resolved the storage in the payload's lexical scope.
             // The calling convention can forward it, but has no value codec.
             layout_only: ?Layout = null,
@@ -1379,6 +1392,7 @@ pub const Record = struct {
 
         pub fn payload(t: *const Tagged, i: usize) !FieldType {
             if (t.variants[i].layout_only != null) return error.UnsupportedBody;
+            if (t.variants[i].resolved) |ty| return ty.*;
             return switch (t.variants[i].ty) {
                 .void_type => .void_value,
                 .slice_const_u8_type => .{ .slice = .{ .elem = .byte, .writable = false } },
@@ -1463,7 +1477,12 @@ pub const Record = struct {
             if (a == .tagged) {
                 if (b != .tagged or !std.mem.eql(u8, a.tagged.file, b.tagged.file) or !std.mem.eql(u8, a.tagged.name, b.tagged.name) or a.tagged.variants.len != b.tagged.variants.len) return false;
                 if (a.tagged.tag_offset != b.tagged.tag_offset or !std.meta.eql(a.tagged.layout, b.tagged.layout)) return false;
-                for (a.tagged.variants, b.tagged.variants) |x, y| if (x.ty != y.ty or !std.mem.eql(u8, x.name, y.name) or !std.meta.eql(x.layout_only, y.layout_only)) return false;
+                for (a.tagged.variants, b.tagged.variants) |x, y| {
+                    if (!std.mem.eql(u8, x.name, y.name) or !std.meta.eql(x.layout_only, y.layout_only)) return false;
+                    if (x.resolved) |ty| {
+                        if (!ty.same((y.resolved orelse return false).*)) return false;
+                    } else if (y.resolved != null or x.ty != y.ty) return false;
+                }
                 return true;
             }
             if (a == .record) return b == .record and a.record.same(b.record);
@@ -6093,7 +6112,7 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Re
             _ = try p.fieldBody(decl);
             // The producer embeds tag ordinals even when the layout stays the same.
             if (@TypeOf(resolver) != @TypeOf(null)) try resolver.observeHelper(index);
-            const tagged = try p.taggedField(name, i);
+            const tagged = if (@TypeOf(resolver) == @TypeOf(null)) try p.taggedField(name, i) else try resolver.declaredTagged(resolver.file, name, i);
             return tagged;
         }
     }

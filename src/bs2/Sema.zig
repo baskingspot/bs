@@ -9936,6 +9936,30 @@ const NamedParams = struct {
         return .{ .tagged = tagged };
     }
 
+    const Variants = struct {
+        sema: *Sema,
+        file: *const Files.File,
+
+        pub fn variantEnum(v: Variants, arena: Allocator, ref: Inst.Ref) anyerror!Program.Record.FieldType {
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try names.read(&v.file.program.zir, ref, null, &fields);
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const def = try v.sema.typeDefinition(v.file, path, &reached);
+            const name = def.enum_name orelse return error.UnsupportedSignature;
+            const inst = def.extended().?;
+            const e = try v.sema.fileEnum(def.file, inst, name);
+            try v.sema.visit(reached.items);
+            return .{ .tag = .{ .file = def.file.path, .inst = inst, .name = try arena.dupe(u8, name), .ty = try e.runtimeTag() } };
+        }
+    };
+
+    pub fn declaredTagged(params: *NamedParams, file: *const Files.File, name: []const u8, inst: Inst.Index) !*const Program.Record.Tagged {
+        return file.program.taggedField(name, inst) catch |err| switch (err) {
+            error.UnsupportedSignature => file.program.declaredVariants(params.sema.evaluation.symbols, name, inst, Variants{ .sema = params.sema, .file = file }),
+            else => return err,
+        };
+    }
+
     pub fn taggedResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record.Tagged {
         const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -9959,7 +9983,7 @@ const NamedParams = struct {
             return u.file.program.unionVariants(s.symbols, owner.symbol[def.file.path.len + 1 ..], u.owner, variants, Program.byte_tag);
         }
         const name = def.union_name orelse return null;
-        const tagged = try def.file.program.taggedField(name, def.extended().?);
+        const tagged = try params.declaredTagged(def.file, name, def.extended().?);
         try s.visit(reached.items);
         return tagged;
     }
@@ -21837,6 +21861,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     const ty = try tagged.payload(index);
     switch (ty) {
         .void_value => try s.checkVoidPayload(item.operand, depth),
+        .tag => |tag| try s.storeTag(ptr, base, try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name), item.operand, depth + 1),
         .scalar => |scalar| try s.storeScalar(ptr, base, scalar, item.operand, depth + 1),
         .slice => return s.storeSliceField(ptr, base, ty, item.operand, depth + 1),
         else => unreachable,
@@ -38779,6 +38804,15 @@ fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
     const tagged = field.ty;
     const pos = field.offset + tagged.payloadOffset();
     const payload = try tagged.payload(index);
+    if (payload == .tag) {
+        const tag = payload.tag;
+        const e = try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name);
+        if (field.frozen) |output| {
+            const word = output.wordAt(pos);
+            return .{ .enum_value = .{ .ty = e, .ref = try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } }) } };
+        }
+        return s.loadTag(field.ptr, pos, e);
+    }
     if (field.frozen) |output| if (payload != .void_value) {
         const word = output.wordAt(pos);
         if (word.bytes) |bytes| return s.comptimeBytes(bytes);
