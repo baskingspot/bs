@@ -663,7 +663,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.leaf.layout().array(a.rows orelse 1),
             .optional => |int| try (Scalar{ .integer = int }).layout().array(2),
-            .optional_error => .{ .size = 2, .alignment = 2 },
+            .optional_error => ErrorSet.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
             .slice, .slice_string, .record_slice => .{ .size = 16, .alignment = 8 },
             .void_value => .{ .size = 0, .alignment = 1 },
@@ -1423,6 +1423,8 @@ pub const ErrorSet = struct {
     members: []const []const u8,
     owners: []const u32,
 
+    pub const layout: Layout = .{ .size = 2, .alignment = 2 };
+
     // Closed dense codes fit in Zig's two-byte slot, with zero for null.
     pub fn fieldCodes(set: ErrorSet, arena: Allocator) !*error_flow.Capture {
         if (set.members.len > 255) return error.UnsupportedSignature;
@@ -1674,6 +1676,7 @@ pub const Result = union(enum) {
     descriptor_ptr: Element.Slice,
     error_single: struct { payload: Single, errors: ?ErrorSet },
     optional_many: pointer.Passing,
+    optional_error: ?ErrorSet,
     plain_void,
     never,
     error_void: ?ErrorSet,
@@ -1754,7 +1757,7 @@ pub const Result = union(enum) {
             .error_slice => |ty| ty.errors,
             .error_record => |ty| ty.errors,
             .error_tagged => |ty| ty.errors,
-            .error_void => |set| set,
+            .error_void, .optional_error => |set| set,
             else => null,
         };
     }
@@ -1817,7 +1820,7 @@ pub const Result = union(enum) {
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .wide, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many => .qword,
+            .wide, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many, .optional_error => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
@@ -3978,6 +3981,24 @@ pub fn optionalSlice(p: *const Program, ref: Inst.Ref) !?Result.Slice {
     return ty.optional_slice;
 }
 
+fn optionalError(p: *const Program, i: Inst.Index, resolver: anytype) !?Result {
+    var child = p.data(i).un_node.operand;
+    if (child == .anyerror_type) return .{ .optional_error = null };
+    const idx = child.toIndex() orelse return null;
+    if (@TypeOf(resolver) != @TypeOf(null)) if (generic.captureSlot(p.zir, idx)) |slot| {
+        const scope = resolver.enclosing orelse return null;
+        if (scope.factory != null) return null;
+        const cap = namespace.captures(&p.zir, scope.owner)[slot].unwrap();
+        if (cap != .instruction) return null;
+        child = cap.instruction.toRef();
+    };
+    const set = p.errorSet(child, null) catch |err| switch (err) {
+        error.UnsupportedSignature => return null,
+        else => return err,
+    };
+    return .{ .optional_error = set };
+}
+
 fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context) !Result {
     var info = original;
     if (context) |c| if (try c.factory.capturedType(p, info.ret_ty_body)) |ref| {
@@ -4017,6 +4038,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             return .fromSlice(ptr);
         }
         if (p.tag(last) == .optional_type and try p.result(body) == last.toRef()) {
+            if (decl.linkage == .normal and !info.ret_ty_is_generic) if (try p.optionalError(last, resolver)) |ty| return ty;
             if (try p.optionalPointer(last.toRef())) |result_type| {
                 if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
                 if (body.len == 3 and p.data(last).un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
@@ -4233,10 +4255,11 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
 
 // Only file-local types can live in the source arena. Replaying a call
 // must not allocate another descriptor in an unchanged producer's file.
-fn closedErrorType(p: *const Program, i: Inst.Index) !?*const Result {
+fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*const Result {
     const cache = p.local_records;
     if (cache.error_params.get(i)) |saved| return saved;
     const ty: Result = switch (p.tag(i)) {
+        .optional_type => try p.optionalError(i, resolver) orelse return null,
         .error_set_decl => .{ .error_void = try ErrorSet.literal(p, i) },
         .decl_val => .{ .error_void = (p.errorSet(i.toRef(), null) catch |err| switch (err) {
             error.UnsupportedSignature => return null,
@@ -4313,7 +4336,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             continue;
         }
         // Closed errors use the same spelling-ranked codes as returns.
-        if (decl.linkage == .normal) if (ref.toIndex()) |i| if (try p.closedErrorType(i)) |saved| {
+        if (decl.linkage == .normal) if (ref.toIndex()) |i| if (try p.errorParameterType(i, resolver)) |saved| {
             sig.passing[index] = .value;
             sig.scalars[index] = sig.errorParameter(index);
             sig.aggregate_info[index] = .{ .error_type = saved };

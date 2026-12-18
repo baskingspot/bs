@@ -9,6 +9,65 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional errors preserve null and names across private calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{ Z, A };
+        \\fn choose(n: bool) ?E { return if (n) null else E.Z; }
+        \\fn widen(x: ?E) ?error{ A, B, Z } { return x; }
+        \\fn identity(x: ?anyerror) ?anyerror { return x; }
+        \\fn empty(x: ?error{}) ?E { return x; }
+        \\fn check() u8 {
+        \\    if (widen(choose(true)) != null or empty(null) != null) return 1;
+        \\    if (widen(choose(false)).? != error.Z) return 2;
+        \\    if (identity(null) != null or identity(error.A).? == error.Z) return 3;
+        \\    if (identity(choose(false)).? != error.Z) return 4;
+        \\    if (@sizeOf(?error{}) != 2 or @alignOf(?E) != 2 or @sizeOf(?anyerror) != 2) return 5;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { if (check() != 42) return 6; return comptime check(); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    if (tests.native) {
+        const image = try s.compile(source, "start");
+        defer gpa.free(image);
+        try tests.execute(image, .{ .exited = 42 });
+    }
+}
+
+test "optional error slots compare names rather than declaration order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{ Z, A };
+        \\fn check(x: ?E, y: ?error{A,Z}, z: ?anyerror) u8 {
+        \\    var saved: ?E = x;
+        \\    if (saved != null) return 1;
+        \\    saved = error.Z;
+        \\    if (saved != y or saved == z) return 2;
+        \\    if (@TypeOf(saved) != ?error{A,Z} or ?error{} == ?anyerror) return 3;
+        \\    var open: ?anyerror = null;
+        \\    open = saved;
+        \\    if (open.? != y.? or @sizeOf(@TypeOf(open)) != 2) return 4;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(null, error.Z, error.A); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "optional errors reject implicit narrowing and nonmembers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const entry = "export fn start() u8 { return @intFromBool(f(null) == null); }";
+    inline for (.{ "return x;", "_ = x; return error.B;", "_ = x; return 0;" }) |body| {
+        try testing.expectError(error.TypeMismatch, s.begin("fn f(x: ?error{A,B}) ?error{A} {" ++ body ++ "}" ++ entry, "start"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(x: ?anyerror) ?error{} { return x; }" ++ entry, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(x: ?error{}) ?error{} { return x; } export fn start() u8 { return @intFromBool(f(error.A) == null); }", "start"));
+}
+
 test "errorCast preserves packed payloads and remaps only active errors" {
     var s = Session.init(gpa);
     defer s.deinit();
