@@ -1277,6 +1277,58 @@ test "by-value file records forward inline calls through the imported table" {
     }, "start", 18);
 }
 
+test "named constant tables keep one symbol and rebind slots across failed edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const T = struct { f: *const fn(u8) u8, g: *const fn(u8) u8, n: u8 };
+        \\const R = struct { ops: *const T };
+        \\fn make() R { return .{ .ops = &ops }; }
+        \\export fn start() u8 {
+        \\    const a = make();
+        \\    const b = R{ .ops = &ops };
+        \\    return a.ops.g(b.ops.f(a.ops.n));
+        \\}
+    ;
+    const first = "const ops: T = .{ .g = mul, .n = 5, .f = add };";
+    const swapped = "const ops: T = .{ .g = add, .n = 5, .f = mul };";
+    const add = "fn add(x: u8) u8 { return x + 2; }";
+    const mul = "fn mul(x: u8) u8 { return x * 3; }";
+    const changed = "fn mul(x: u8) u8 { return x * 4; }";
+    const edits = [_]struct { [:0]const u8, u8, usize, []const u8, []const u8 }{
+        .{ caller ++ first ++ add ++ mul, 21, 0, "root.zig:add", "root.zig:mul" },
+        .{ mul ++ add ++ first ++ caller, 21, 4, "root.zig:add", "root.zig:mul" },
+        .{ caller ++ swapped ++ add ++ mul, 17, 2, "root.zig:mul", "root.zig:add" },
+        .{ caller ++ swapped ++ add ++ changed, 22, 3, "root.zig:mul", "root.zig:add" },
+    };
+    for (edits, 0..) |edit, i| {
+        const image = try s.compile(edit[0], "start");
+        defer testing.allocator.free(image);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = edit[0] }}, "start", edit[1], image);
+        if (tests.native) try tests.execute(image, .{ .exited = edit[1] });
+        const snapshot = s.committed.?;
+        try testing.expectEqual(edit[2], snapshot.reused);
+        try testing.expectEqual(1, snapshot.data.count());
+        const slots = snapshot.data.get("root.zig:ops").?.pointers;
+        try testing.expectEqual(2, slots.len);
+        try testing.expectEqualStrings(edit[3], slots[0].target);
+        try testing.expectEqualStrings(edit[4], slots[1].target);
+        if (i != 2) continue;
+        try testing.expectError(error.MissingMember, s.begin(caller ++ "const ops: T = .{ .g = add, .n = 5 };" ++ add ++ mul, "start"));
+        try testing.expectError(error.TypeMismatch, s.begin(caller ++ swapped ++ add ++ "fn mul(_: i8) u8 { return 1; }", "start"));
+        try testing.expectError(error.ComptimeError, s.begin(caller ++ swapped ++ add ++ "fn mul(_: u8) u8 { @compileError(\"broken\"); }", "start"));
+        try testing.expectEqual(snapshot.data.values().ptr, s.committed.?.data.values().ptr);
+    }
+    const direct =
+        \\const T = struct { f: *const fn(u8) u8 = add, g: *const fn(u8) u8 };
+        \\const ops = T{ .g = mul };
+        \\export fn start() u8 { return ops.g(ops.f(5)); }
+    ;
+    try tests.checkSource(&s, direct ++ add ++ mul, "start", 21);
+    try tests.checkSource(&s, mul ++ add ++ direct, "start", 21);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
 test "constant record pointers relocate projected callbacks on fresh and replay" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

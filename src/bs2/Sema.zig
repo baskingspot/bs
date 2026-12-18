@@ -2504,7 +2504,13 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
         const binding = switch (old.kind) {
-            .math, .error_name, .literal_aggregate => Binding{ .dependency = old, .decl = s.caller },
+            .math, .error_name => Binding{ .dependency = old, .decl = s.caller },
+            .literal_aggregate => Binding{
+                .dependency = old,
+                // The declaration source read checked the initializer. Rebind
+                // its symbol just as the slot queries rebind their functions.
+                .decl = if (old.target) |target| s.file.declaration(s.file.program.decls.getIndex(target.start.decl) orelse return false) else s.caller,
+            },
             .call => |sig| blk: {
                 var origin: Files.Origin = .empty;
                 var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -11797,9 +11803,46 @@ fn functionQuery(s: *Sema, binding: Binding) !usize {
     return index;
 }
 
+// Named tables share one data symbol across uses. Leave methods and other
+// declarations to ordinary namespace resolution. Resolve initializer names
+// only when the caller shares the declaration's file scope.
+fn namedTable(s: *Sema, operand: Inst.Ref, member: ?[]const u8) !?Local {
+    const p = &s.file.program;
+    if (s.caller.enclosing != null or p.tag(operand.toIndex() orelse return null) != .decl_ref) return null;
+    const name = try p.declName(operand);
+    const index = p.decls.getIndex(name) orelse return null;
+    const decl = p.decls.values()[index];
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    const value = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(value) != .struct_init and p.tag(value) != .struct_init_empty and p.tag(value) != .struct_init_empty_result) return null;
+    const literal = try s.readStruct(p, value);
+    const ty = if (decl.type_body) |annotation| blk: {
+        if (annotation.len != 2 or p.tag(literal.ty.toIndex() orelse return null) != .declaration) return null;
+        break :blk try p.result(annotation);
+    } else literal.ty;
+    if (p.tag(ty.toIndex() orelse return null) != .decl_val) return null;
+    const record = p.records.get(try p.declName(ty)) orelse return null;
+    if (member) |field| {
+        const slot = record.fieldIndex(field) catch return null;
+        if (record.fields[slot].ty != .callback) return null;
+    }
+    try p.checkDecl(decl);
+    _ = try p.scalarResult(body, value.toRef());
+    try s.reads.append(s.arena, .declSource(p, index));
+    var binding = try s.recordTable(record, literal);
+    binding.decl = s.file.declaration(index);
+    binding.dependency.target = .decl(name);
+    return .{ .record = .{ .ty = record, .ptr = try s.dataAddress(binding), .borrow = .immutable_data } };
+}
+
 fn constantRecordAddress(s: *Sema, child: *const Program.Record, operand: Inst.Ref, depth: u32) !ir.Ref {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.TypeMismatch;
+    if (try s.namedTable(operand, null)) |value| {
+        if (value.record.ty != child) return error.TypeMismatch;
+        return value.record.ptr;
+    }
     if (s.locals.contains(operand) or p.tag(i) == .field_ptr_load) {
         const value = try s.infer(operand, depth + 1, null);
         if (value != .record or value.record.borrow != .immutable_data or value.record.ty != child) return error.TypeMismatch;
@@ -11825,6 +11868,11 @@ fn constantRecordAddress(s: *Sema, child: *const Program.Record, operand: Inst.R
         const elem = try s.recordElement(literal.ty);
         if (elem != .record or elem.record != child) return error.TypeMismatch;
     } else if (p.tag(index) == .struct_init_ref and p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
+    return s.dataAddress(try s.recordTable(child, literal));
+}
+
+fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.StructInit) !Binding {
+    const p = &s.file.program;
     // Only literal fields can outlive this frame. Never publish a stack
     // address or keep initializer references across edits.
     for (child.fields) |field| if (field.ty != .scalar and field.ty != .callback) return error.UnsupportedSignature;
@@ -11854,7 +11902,7 @@ fn constantRecordAddress(s: *Sema, child: *const Program.Record, operand: Inst.R
         }
     }
     if (initialized != child.fields.len) return error.MissingMember;
-    return s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = child.layout.alignment, .slots = slots.items } }));
+    return s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = child.layout.alignment, .slots = slots.items } });
 }
 
 // Runtime copies read whole words, including the unused part of a short variant.
@@ -19559,7 +19607,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (s.namespaceOwner(call.data.obj_ptr)) |owner| {
             scope = .{ .local = try s.localOrdinal(owner) };
             target = .decl(member);
-        } else if (try s.localAt(call.data.obj_ptr, depth + 1)) |local| {
+        } else if (try s.localAt(call.data.obj_ptr, depth + 1) orelse try s.namedTable(call.data.obj_ptr, member)) |local| {
             const obj = if (local == .process and local.process.field == .args) try s.processReceiver(local) else local;
             if (obj == .factory) {
                 scope = .{ .factory = obj.factory };
