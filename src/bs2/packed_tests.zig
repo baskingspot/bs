@@ -5,6 +5,45 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed projections use bit widths even when child storage rounds up" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Trio = packed struct { a: u8, b: u8, c: u8 };
+        \\    const Pair = packed struct { x: Trio, y: Trio };
+        \\    const Word = packed struct(u64) { pad: u16, pair: Pair };
+        \\    const Large = packed struct { x: Pair, y: Trio, z: u8 };
+        \\    if (@bitSizeOf(Pair) != 48 or @sizeOf(Pair) != @sizeOf(u48)) return 1;
+        \\    if (@bitSizeOf(Large) != 80 or @sizeOf(Large) != @sizeOf(u80)) return 2;
+        \\    if (@offsetOf(Large, "z") != 9 or @bitOffsetOf(Large, "z") != 72) return 3;
+        \\    const pair = @as(Word, @fromBackingInt(0x123456789abcdef0)).pair;
+        \\    if (pair.x.a != 0xbc or pair.y.c != 0x12) return 4;
+        \\    return pair.y.a;
+        \\}
+    , "start", 0x56);
+}
+
+test "writes through a named packed default preserve both neighbors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Packet = packed struct(u32) {
+        \\        lo: u3 = 5, part: Part = Part{}, hi: u5 = 21,
+        \\        pub const Part = packed struct { a: u16 = 65535, b: u8 = 170 };
+        \\    };
+        \\    var v = Packet{};
+        \\    if (@backingInt(v) != 0xad57fffd) return 1;
+        \\    v.part.a = 235;
+        \\    if (v.part.b != 170) return 2;
+        \\    v.part.b = 42;
+        \\    if (@backingInt(v) != 0xa950075d) return 3;
+        \\    return v.part.b;
+        \\}
+    , "start", 42);
+}
+
 test "captured packed types keep their declaration through bitcasts and replay" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

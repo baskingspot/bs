@@ -8814,9 +8814,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (dest != .pointer) return error.UnsupportedExpression;
                 return s.pointerCast(ref, dest.pointer, source, ptr.flags);
             }
-            if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast) {
-                if (try s.localPackedType(cast.dest_type)) |record|
+            if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast or p.tag(op) == .from_backing_int) {
+                if (try s.localPackedType(cast.dest_type)) |record| {
+                    if (p.tag(op) == .from_backing_int and p.storeOperands(op).lhs == cast.dest_type)
+                        return s.infer(cast.operand, depth + 1, null);
                     return .{ .packed_value = .{ .ty = record, .ref = try s.packedRecordOperand(record, cast.operand) } };
+                }
             };
             if (try s.enumTarget(cast.dest_type)) |ty| return s.enumValue(i, ty, try s.infer(cast.operand, depth + 1, null));
             if (try s.localUnion(cast.dest_type)) |u| {
@@ -11527,7 +11530,10 @@ fn packedNumber(s: *Sema, ty: PackedField, file: *const Files.File, ref: Inst.Re
     if (ty == .void_value) return if (ref == .void_value) 0 else error.TypeMismatch;
     if (ty == .record) {
         const literal = try s.readStruct(&file.program, ref.toIndex() orelse return error.TypeMismatch);
-        if (literal.ty != default_owner) try s.checkPackedLiteral(ty.record, file, literal.ty, walk);
+        if (literal.ty != default_owner) {
+            const target = if (default_owner) |owner| try s.packedMemberType(&file.program, file.program.zir.typeDecls(owner.toIndex().?), literal.ty) else literal.ty;
+            try s.checkPackedLiteral(ty.record, file, target, walk);
+        }
         const v = try s.packedRecord(ty.record, .{ .file = file, .fields = literal.fields, .baseline = baseline }, walk, depth + 1);
         return v.raw;
     }
@@ -11861,6 +11867,19 @@ fn packedLayout(s: *Sema, def: TypeDefinition, walk: *ScalarWalk, depth: u32) !P
     };
 }
 
+fn packedTypeBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
+    if (body.len == 2 and p.tag(body[0]) == .extended and try p.result(body) == body[0].toRef()) return body[0].toRef();
+    return p.scalarBody(body);
+}
+
+fn packedMemberType(s: *Sema, p: *const Program, decls: []const Inst.Index, ref: Inst.Ref) !Inst.Ref {
+    const idx = ref.toIndex() orelse return ref;
+    if (p.tag(idx) != .decl_val) return ref;
+    const member = try names.findMember(&p.zir, .local, decls, try p.declName(ref)) orelse return ref;
+    const alias = try p.nestedAlias(.local, decls, p.zir.getDeclaration(member), s.files.abi);
+    return packedTypeBody(p, alias.value_body.?);
+}
+
 fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk, depth: u32) !PackedType {
     const overlay = @TypeOf(decl) == frontend.Zir.UnwrappedUnionDecl;
     const p = &def.file.program;
@@ -11872,18 +11891,13 @@ fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk,
     var fields = decl.iterateFields();
     while (fields.next()) |field| {
         const body = if (overlay) field.type_body orelse return error.UnsupportedUnionType else field.type_body;
-        var ref = if (body.len == 2 and p.tag(body[0]) == .extended and try p.result(body) == body[0].toRef()) body[0].toRef() else try p.scalarBody(body);
+        var ref = try packedTypeBody(p, body);
         if (ref.toIndex()) |idx| if (p.tag(idx) == .extended and p.data(idx).extended.opcode == .closure_get and walk.factory(def.file) == null) {
             const capture = decl.captures[p.data(idx).extended.small].unwrap();
             if (capture != .instruction) return error.UnsupportedCapture;
             ref = capture.instruction.toRef();
         };
-        if (ref.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
-            if (try names.findMember(&p.zir, .local, decl.decls, try p.declName(ref))) |member| {
-                const alias = try p.nestedAlias(.local, decl.decls, p.zir.getDeclaration(member), s.files.abi);
-                ref = try p.scalarBody(alias.value_body.?);
-            }
-        };
+        ref = try s.packedMemberType(p, decl.decls, ref);
         const ty = try s.packedField(def.file, ref, walk, depth);
         members[field.idx] = .{
             .name = p.zir.nullTerminatedString(field.name),
