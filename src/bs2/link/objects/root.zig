@@ -284,6 +284,7 @@ const Resolver = struct {
         try r.data.append(r.out, .{
             .name = try r.out.print(":{t}:{d}", .{ kind, r.data.items.len }),
             .kind = kind,
+            .is_tls = false,
             .bytes = if (kind == .bss) &.{} else reader.bytes[s.offset..][0..s.size],
             .bss_size = if (kind == .bss) s.size else 0,
             .alignment = @max(1, s.addralign),

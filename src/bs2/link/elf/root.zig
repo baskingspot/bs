@@ -15,6 +15,8 @@ const Data = @import("atom").Data;
 const TextReloc = @import("atom").TextReloc;
 const Dwarf = @import("dwarf").Dwarf;
 
+const tls_start = @import("tls_start.zig");
+
 pub const Startup = struct {
     result: enum { status, error_void, error_status },
     /// Pass Args.Vector (RDI, RSI) and Environ.PosixBlock.slice (RDX, RCX).
@@ -47,11 +49,41 @@ pub const Startup = struct {
         return if (mode.args) code else code[vectors.len..];
     }
 };
-const base = 0x400000;
 const names = "\x00_start\x00.text\x00.symtab\x00.strtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00";
-const all_names = names ++ ".rodata\x00.data\x00.bss\x00";
-const kinds = [_]Data.Kind{ .rodata, .data, .bss };
+const data_names = names ++ ".rodata\x00.data\x00.bss\x00";
+const all_names = data_names ++ ".tdata\x00.tbss\x00";
+const Kind = enum {
+    rodata,
+    data,
+    tdata,
+    tbss,
+    bss,
+
+    fn of(d: Data) Kind {
+        return switch (d.kind) {
+            .rodata => .rodata,
+            .data => if (d.is_tls) .tdata else .data,
+            .bss => if (d.is_tls) .tbss else .bss,
+        };
+    }
+};
+const kinds = std.enums.values(Kind);
 const Part = struct { alignment: usize = 0, index: u16 = 0, start: usize = 0, end: usize = 0 };
+
+// All offsets are relative to the load base. Keep padding and bytes inside
+// the same rel32 window, including NOBITS and the main thread's self word.
+fn reserve(cursor: *usize, base: usize, alignment: usize, size: usize) !usize {
+    const padding = (0 -% (base +% cursor.*)) & (alignment - 1);
+    const limit = std.math.maxInt(i32);
+    if (cursor.* > limit or padding > limit - cursor.* or size > limit - cursor.* - padding) return error.ImageTooLarge;
+    const at = cursor.* + padding;
+    cursor.* = at + size;
+    return at;
+}
+
+fn tpoff(symbol: usize, addend: u32, span: usize) !i32 {
+    return std.math.cast(i32, @as(i128, symbol) + addend - span) orelse error.ImageTooLarge;
+}
 
 pub fn link(gpa: Allocator, atoms: []const Atom, entry: []const u8) ![]u8 {
     return linkWithData(gpa, atoms, &.{}, entry);
@@ -64,25 +96,33 @@ pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, ent
 
 pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, entry: []const u8, startup: Startup) ![]u8 {
     const start = startup.bytes();
-    var parts: std.enums.EnumArray(Data.Kind, Part) = .initFill(.{});
+    var parts: std.enums.EnumArray(Kind, Part) = .initFill(.{});
     for (data) |d| {
         try d.validate();
         if (d.alignment > std.math.maxInt(i32)) return error.ImageTooLarge;
-        const part = parts.getPtr(d.kind);
+        const part = parts.getPtr(Kind.of(d));
         part.alignment = @max(part.alignment, d.alignment);
     }
     const ro = parts.getPtr(.rodata);
     const rw = parts.getPtr(.data);
     const bss = parts.getPtr(.bss);
-    const writable = rw.alignment != 0 or bss.alignment != 0;
+    const tdata = parts.getPtr(.tdata);
+    const tbss = parts.getPtr(.tbss);
+    const tls = tdata.alignment != 0 or tbss.alignment != 0;
+    const tls_align = @max(8, tdata.alignment, tbss.alignment);
+    // PT_TLS needs congruent file and virtual addresses even above 4 MiB.
+    const base: u32 = @intCast(@max(0x400000, tls_align));
+    const writable = rw.alignment != 0 or bss.alignment != 0 or tls;
     var phnum: u16 = 2;
     if (ro.alignment != 0) phnum += 1;
     if (writable) phnum += 1;
+    if (tls) phnum += 1;
     const text = @sizeOf(Elf.Ehdr) + @as(usize, phnum) * @sizeOf(Elf.Phdr);
-    const first = text + start.len;
-    const table_names: []const u8 = if (data.len == 0) names else all_names;
+    const prefix: usize = if (tls) tls_start.len else 0;
+    const first = text + prefix + start.len;
+    const table_names: []const u8 = if (tls) all_names else if (data.len == 0) names else data_names;
     // Bound the whole loaded range so every difference fits a signed rel32.
-    const Location = struct { start: i32, size: u32 };
+    const Location = struct { start: i32, size: u32, is_tls: bool = false };
     var offsets: std.StringHashMapUnmanaged(Location) = .empty;
     defer offsets.deinit(gpa);
     var dwarf: Dwarf = .empty;
@@ -111,29 +151,34 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     var sections: u16 = 7;
     var loaded = end;
     var file_end = end;
+    var writable_at: usize = 0;
+    var template: usize = 0;
     for (kinds) |kind| {
         const part = parts.getPtr(kind);
         if (part.alignment == 0) continue;
         part.index = sections;
         sections += 1;
-        const new_page = kind != .bss or rw.alignment == 0;
-        const alignment = if (new_page) @max(4096, part.alignment) else part.alignment;
-        loaded = std.mem.alignForward(usize, base + loaded, alignment) - base;
-        part.start = loaded;
+        const first_tls = kind == .tdata or (kind == .tbss and tdata.index == 0);
+        const alignment = if (first_tls) tls_align else part.alignment;
+        part.start = try reserve(&loaded, base, if (writable_at == 0) @max(4096, alignment) else alignment, 0);
+        if (kind != .rodata and writable_at == 0) writable_at = part.start;
+        if (first_tls) template = part.start;
         for (data) |d| {
-            if (d.kind != kind) continue;
-            loaded = std.mem.alignForward(usize, base + loaded, d.alignment) - base;
-            if (loaded > std.math.maxInt(i32) or d.size() > std.math.maxInt(i32) - loaded or
-                d.symbol().len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
+            if (Kind.of(d) != kind) continue;
+            const at = try reserve(&loaded, base, d.alignment, d.size());
+            if (d.symbol().len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
             const slot = try offsets.getOrPut(gpa, d.name);
             if (slot.found_existing or std.mem.eql(u8, d.name, "_start")) return error.DuplicateSymbol;
-            slot.value_ptr.* = .{ .start = @intCast(loaded), .size = @intCast(d.size()) };
-            loaded += d.size();
+            slot.value_ptr.* = .{ .start = @intCast(at), .size = @intCast(d.size()), .is_tls = d.is_tls };
             strings += d.symbol().len + 1;
         }
         part.end = loaded;
-        if (kind != .bss) file_end = loaded;
+        if (kind != .bss and kind != .tbss) file_end = loaded;
     }
+    const filesz = tdata.end - tdata.start;
+    const memsz = @max(tdata.end, tbss.end) - template;
+    const span = std.mem.alignForward(usize, memsz, tls_align);
+    const block = if (tls) try reserve(&loaded, base, tls_align, span + 8) else 0;
     const entry_offset = (offsets.get(entry) orelse return error.MissingSymbol).start;
     const cu_name = entry_file orelse return error.WrongSymbolKind;
     const low = base + @as(usize, @intCast(offsets.get(atoms[0].name).?.start));
@@ -185,50 +230,63 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         .@"align" = 4096,
     }, .little);
     if (writable) {
-        const at = if (rw.index != 0) rw.start else bss.start;
+        const at = writable_at;
         try w.writeStruct(Elf.Phdr{
             .type = .LOAD,
             .flags = .{ .R = true, .W = true },
             .offset = at,
             .vaddr = base + at,
             .paddr = base + at,
-            .filesz = rw.end - rw.start,
+            .filesz = file_end -| at,
             .memsz = loaded - at,
             .@"align" = 4096,
         }, .little);
     }
+    if (tls) try w.writeStruct(Elf.Phdr{
+        .type = .TLS,
+        .flags = .{ .R = true },
+        .offset = template,
+        .vaddr = base + template,
+        .paddr = base + template,
+        .filesz = filesz,
+        .memsz = memsz,
+        .@"align" = tls_align,
+    }, .little);
     try w.writeStruct(std.mem.zeroInit(Elf.Phdr, .{
         .type = std.elf.PT.GNU_STACK,
         .flags = std.elf.PF{ .R = true, .W = true },
         .@"align" = 16,
     }), .little);
 
+    if (tls) tls_start.write(try w.writableSlice(prefix), base + template, filesz, base + block, base + block + span);
     try w.writeAll(start);
-    const displacement = text + startup.callOffset();
+    const displacement = text + prefix + startup.callOffset();
     std.mem.writeInt(i32, image[displacement..][0..4], entry_offset - @as(i32, @intCast(displacement + 4)), .little);
     for (atoms) |atom| {
         const at: usize = @intCast(offsets.get(atom.name).?.start);
         try w.splatByteAll(0xcc, at - w.end);
         try w.writeAll(atom.code);
         for (atom.calls) |ref| {
+            const field = image[at + ref.offset ..];
             const address: i64 = if (offsets.get(ref.target)) |dest| addr: {
-                if (!ref.absolute() and (dest.start >= end) != (ref.kind == .data)) return error.WrongSymbolKind;
+                if (dest.is_tls != (ref.kind == .tpoff32)) return error.WrongSymbolKind;
+                if (!ref.absolute() and (dest.start < end) != ref.targetsCode()) return error.WrongSymbolKind;
                 if (ref.target_offset >= dest.size) return error.InvalidCall;
+                if (dest.is_tls) break :addr try tpoff(@as(usize, @intCast(dest.start)) - template, ref.target_offset, span);
                 break :addr base + @as(i64, dest.start) + ref.target_offset;
             } else ref.weak_addend orelse return error.MissingSymbol;
-            const field = image[at + ref.offset ..];
             switch (ref.kind) {
                 .call, .code_address, .data => {
                     const next: i64 = @intCast(base + at + ref.offset + 4 + ref.trailing);
                     std.mem.writeInt(i32, field[0..4], std.math.cast(i32, @as(i128, address) - next) orelse return error.ImageTooLarge, .little);
                 },
-                .abs32s => std.mem.writeInt(i32, field[0..4], std.math.cast(i32, address) orelse return error.ImageTooLarge, .little),
+                .abs32s, .tpoff32 => std.mem.writeInt(i32, field[0..4], std.math.cast(i32, address) orelse return error.ImageTooLarge, .little),
                 .abs64 => std.mem.writeInt(i64, field[0..8], address, .little),
             }
         }
     }
-    for ([_]Data.Kind{ .rodata, .data }) |kind| for (data) |d| {
-        if (d.kind != kind) continue;
+    for ([_]Kind{ .rodata, .data, .tdata }) |kind| for (data) |d| {
+        if (Kind.of(d) != kind) continue;
         const at: usize = @intCast(offsets.get(d.name).?.start);
         try w.splatByteAll(0, at - w.end);
         try w.writeAll(d.bytes);
@@ -238,6 +296,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
                 std.mem.writeInt(i64, image[at + p.offset ..][0..8], p.weak_addend orelse return error.MissingSymbol, .little);
                 continue;
             };
+            if (dest.is_tls) return error.WrongSymbolKind;
             if (p.encoding == .pc32) {
                 if (dest.start >= end) return error.WrongSymbolKind;
                 const place: i64 = @intCast(at + p.offset);
@@ -274,8 +333,8 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         const part = parts.get(kind);
         if (part.index != 0) {
             var sh = section("." ++ @tagName(kind), part.start, part.end);
-            sh.flags.shf = .{ .ALLOC = true, .WRITE = kind != .rodata };
-            if (kind == .bss) sh.type = .NOBITS;
+            sh.flags.shf = .{ .ALLOC = true, .WRITE = kind != .rodata, .TLS = kind == .tdata or kind == .tbss };
+            if (kind == .bss or kind == .tbss) sh.type = .NOBITS;
             sh.addr = base + part.start;
             sh.addralign = part.alignment;
             try w.writeStruct(sh, .little);
@@ -283,17 +342,17 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     }
 
     try w.splatByteAll(0, @sizeOf(Elf.Sym));
-    try w.writeStruct(function(1, text, start.len), .little);
+    try w.writeStruct(function(1, base + text, prefix + start.len), .little);
     var name: usize = table_names.len;
     for (atoms) |atom| {
         if (atom.weak == .shadowed) continue;
         const pc: usize = @intCast(offsets.get(atom.name).?.start);
-        var symbol = function(name, pc, atom.code.len);
+        var symbol = function(name, base + pc, atom.code.len);
         if (atom.weak == .selected) symbol.info.bind = .WEAK;
         try w.writeStruct(symbol, .little);
         name += atom.name.len + 1;
         for (atom.aliases orelse &.{}) |alias| {
-            try w.writeStruct(function(name, pc, atom.code.len), .little);
+            try w.writeStruct(function(name, base + pc, atom.code.len), .little);
             name += alias.len + 1;
         }
     }
@@ -301,10 +360,10 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         const at: usize = @intCast(offsets.get(d.name).?.start);
         try w.writeStruct(Elf.Sym{
             .name = @intCast(name),
-            .info = .{ .bind = if (d.public != null and d.public.?.weak) .WEAK else .GLOBAL, .type = .OBJECT },
+            .info = .{ .bind = if (d.public != null and d.public.?.weak) .WEAK else .GLOBAL, .type = if (d.is_tls) .TLS else .OBJECT },
             .other = .{ .visibility = .DEFAULT },
-            .shndx = parts.get(d.kind).index,
-            .value = base + at,
+            .shndx = parts.get(Kind.of(d)).index,
+            .value = if (d.is_tls) at - template else base + at,
             .size = d.size(),
         }, .little);
         name += d.symbol().len + 1;
@@ -338,13 +397,13 @@ fn section(comptime name: []const u8, offset: usize, end: usize) Elf.Shdr {
     });
 }
 
-fn function(name: usize, offset: usize, size: usize) Elf.Sym {
+fn function(name: usize, address: usize, size: usize) Elf.Sym {
     return .{
         .name = @intCast(name),
         .info = .{ .bind = .GLOBAL, .type = .FUNC },
         .other = .{ .visibility = .DEFAULT },
         .shndx = 1,
-        .value = base + offset,
+        .value = address,
         .size = size,
     };
 }
@@ -672,6 +731,158 @@ test "absolute slots use final virtual addresses across RX, R, RW and zero fill"
     try testing.expectEqual(0x402028, std.mem.readInt(u64, image[0x1008..0x1010], .little));
     try testing.expectEqual('!', image[0x2000]);
     try testing.expectEqual('.', image[0x1010]);
+}
+
+test "TLS placement charges final padding and self word; TPOFF32 checks the signed result" {
+    const limit = std.math.maxInt(i32);
+    for ([_]usize{ 1, 8, 64, 4096 }) |alignment| {
+        for (0..129) |n| {
+            var cursor: usize = limit - 8192 + n;
+            var expected = cursor;
+            while ((expected + 17) % alignment != 0) expected += 1;
+            const before = cursor;
+            try testing.expectError(error.ImageTooLarge, reserve(&cursor, 17, alignment, limit - expected + 1));
+            try testing.expectEqual(before, cursor);
+            try testing.expectEqual(expected, try reserve(&cursor, 17, alignment, limit - expected));
+            try testing.expectEqual(limit, cursor);
+        }
+    }
+    try testing.expectEqual(-2147483648, try tpoff(1, 2, 2147483651));
+    try testing.expectError(error.ImageTooLarge, tpoff(1, 2, 2147483652));
+    try testing.expectEqual(2147483647, try tpoff(2147483647, 3, 3));
+    try testing.expectError(error.ImageTooLarge, tpoff(2147483647, 4, 3));
+
+    // 4096 + two rounded spans + ordinary BSS + self word must fit below 2 GiB.
+    var large = Data.bss("tls", (1 << 30) - 2048 - 16, 8);
+    large.is_tls = true;
+    const ordinary = Data.bss("answer", 8, 8);
+    const image = try linkWithData(testing.allocator, &.{load_atom}, &.{ large, ordinary }, "main");
+    defer testing.allocator.free(image);
+    try testing.expect(image.len < 4096);
+    large.bss_size += 1;
+    try testing.expectError(error.ImageTooLarge, linkWithData(testing.allocator, &.{load_atom}, &.{ large, ordinary }, "main"));
+}
+
+test "TLS rejects ordinary references, weak fallbacks and addends outside the symbol" {
+    const a = testing.allocator;
+    var d = Data.rodata("answer", "x", 1);
+    d.is_tls = true;
+    try testing.expectError(error.InvalidAtom, d.validate());
+    d.kind = .data;
+    var f = load_atom;
+    f.code = "........";
+    var ref = TextReloc.data("answer", 0, 0, 0);
+    f.calls = (&ref)[0..1];
+    inline for (.{ .call, .code_address, .data, .abs32s, .abs64 }) |kind| {
+        ref.kind = kind;
+        try testing.expectError(error.WrongSymbolKind, linkWithData(a, &.{f}, &.{d}, "main"));
+    }
+    const slot = Data.initialized("p", .data, "........", 8, &.{.{ .offset = 0, .target = "answer", .target_offset = 0, .encoding = .abs64 }});
+    ref.kind = .tpoff32;
+    try testing.expectError(error.WrongSymbolKind, linkWithData(a, &.{f}, &.{ d, slot }, "main"));
+    try testing.expectError(error.WrongSymbolKind, linkWithData(a, &.{f}, &.{.bss("answer", 1, 1)}, "main"));
+    try testing.expectError(error.MissingSymbol, link(a, &.{f}, "main"));
+    ref.target_offset = 1;
+    try testing.expectError(error.InvalidCall, linkWithData(a, &.{f}, &.{d}, "main"));
+    ref.target_offset = 0;
+    ref.weak_addend = 0;
+    try testing.expectError(error.InvalidCall, f.validate());
+    ref.weak_addend = null;
+    ref.trailing = 1;
+    try testing.expectError(error.InvalidCall, f.validate());
+}
+
+test "mixed TLS has block-relative symbols, file padding and a separate zero-filled allocation" {
+    var data = [_]Data{
+        .bss("zero", 3, 64),
+        .initialized("x", .data, "abc", 1, &.{}),
+        .bss("ordinary", 9, 16),
+        .rodata("constant", "z", 1),
+        .initialized("global", .data, "!", 1, &.{}),
+        .initialized("ptr", .data, "........", 8, &.{.{ .offset = 0, .target = "global", .target_offset = 0, .encoding = .abs64 }}),
+        .bss("tail", 5, 8),
+    };
+    for ([_]usize{ 0, 1, 5, 6 }) |i| data[i].is_tls = true;
+    var f = load_atom;
+    f.code = "............";
+    f.calls = &.{
+        .{ .kind = .tpoff32, .target = "ptr", .target_offset = 2, .offset = 0, .trailing = 0 },
+        .{ .kind = .tpoff32, .target = "tail", .target_offset = 4, .offset = 4, .trailing = 0 },
+        .data("ordinary", 8, 0, 0),
+    };
+    const image = try linkWithData(testing.allocator, &.{f}, &data, "main");
+    defer testing.allocator.free(image);
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..64]);
+    try testing.expectEqual(5, h.phnum);
+    const ph = std.mem.bytesAsSlice(Elf.Phdr, image[64..344]);
+    const rw = ph[2];
+    const tls = ph[3];
+    try testing.expect(tls.type == .TLS and rw.type == .LOAD and rw.flags.W and !rw.flags.X);
+    try testing.expectEqual(64, tls.@"align");
+    try testing.expectEqual(0x402040, tls.vaddr);
+    try testing.expectEqual(0x2040, tls.offset);
+    try testing.expectEqual(16, tls.filesz);
+    try testing.expectEqual(77, tls.memsz);
+    try testing.expectEqualStrings("abc\x00\x00\x00\x00\x00", image[0x2040..0x2048]);
+    try testing.expectEqual(0x402000, std.mem.readInt(u64, image[0x2048..0x2050], .little));
+    try testing.expectEqual(0x402050, rw.vaddr + rw.filesz);
+    // Ordinary BSS at 0x402090, block at 0x4020c0, TP at 0x402140.
+    try testing.expectEqual(0x402148, rw.vaddr + rw.memsz);
+    const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. h.shnum * h.shentsize]);
+    const strings = image[sh[3].offset..][0..sh[3].size];
+    try testing.expect(sh[9].type == .PROGBITS and sh[10].type == .NOBITS);
+    for (sh[9..11], [_][]const u8{ ".tdata", ".tbss" }, [_]usize{ 16, 13 }, [_]usize{ 8, 64 }) |s, name, size, alignment| {
+        try testing.expectEqualStrings(name, std.mem.sliceTo(strings[s.name..], 0));
+        try testing.expectEqual(0x403, @as(u64, @bitCast(s.flags)));
+        try testing.expectEqual(size, s.size);
+        try testing.expectEqual(alignment, s.addralign);
+    }
+    const syms = std.mem.bytesAsSlice(Elf.Sym, image[sh[2].offset..][0..sh[2].size]);
+    for (syms[3..], [_]u16{ 10, 9, 11, 7, 8, 9, 10 }, [_]usize{ 64, 0, 0x402090, 0x401000, 0x402000, 8, 72 }) |s, index, value| {
+        try testing.expectEqual(index, s.shndx);
+        try testing.expectEqual(value, s.value);
+        try testing.expectEqual(index == 9 or index == 10, s.info.type == .TLS);
+    }
+    const pc: usize = @intCast(try callDestination(image, 344 + tls_start.len));
+    try testing.expectEqual(syms[1].size, pc - 344);
+    try testing.expectEqual(-118, std.mem.readInt(i32, image[pc..][0..4], .little));
+    try testing.expectEqual(-52, std.mem.readInt(i32, image[pc + 4 ..][0..4], .little));
+    try testing.expectEqual(0x2090, @as(i64, @intCast(pc + 12)) + std.mem.readInt(i32, image[pc + 8 ..][0..4], .little));
+}
+
+test "Linux reads and writes TLS after argument setup with and without a template payload" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Data{ .bss("x", 3, 1 << 23), .initialized("x", .data, "abc", 1, &.{}) }) |input| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var d = input;
+        d.is_tls = true;
+        var f = load_atom;
+        f.code = "\x64\x48\x8b\x04\x25\x00\x00\x00\x00" ++ // mov rax, fs:[0]
+            "\x48\x8d\x90...." ++ // lea rdx, [rax + x + 1 - TP]
+            "\x40\x00\x32\x52" ++ // add [rdx], sil (argc); push rdx
+            "\x48\x89\xc6\xba\x08\x00\x00\x00" ++ // mov rsi, rax; mov edx, 8
+            "\xbf\x01\x00\x00\x00\x89\xf8\x0f\x05" ++ // write(1, TP, 8)
+            "\x5a\x8a\x02\xc3"; // pop rdx; mov al, [rdx]; ret
+        f.calls = &.{.{ .kind = .tpoff32, .target = "x", .target_offset = 1, .offset = 12, .trailing = 0 }};
+        const image = try linkExecutable(a, &.{f}, &.{d}, "main", .with_args);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+        const result = try std.process.run(a, testing.io, .{ .argv = &.{ "./app", "arg" }, .cwd = .{ .dir = tmp.dir } });
+        try testing.expectEqual(std.process.Child.Term{ .exited = if (d.kind == .bss) 2 else 'b' + 2 }, result.term);
+        const ph = std.mem.bytesAsSlice(Elf.Phdr, image[64..288]);
+        const alignment: usize = if (d.kind == .bss) 1 << 23 else 8;
+        try testing.expectEqual(alignment, ph[2].@"align");
+        try testing.expectEqual(0, ph[2].offset % alignment);
+        try testing.expectEqual(0, ph[2].vaddr % alignment);
+        try testing.expectEqual(d.bytes.len, ph[2].filesz);
+        try testing.expectEqual(8, result.stdout.len);
+        const tp = std.mem.readInt(u64, result.stdout[0..8], .little);
+        try testing.expectEqual(ph[2].vaddr + 2 * alignment, tp);
+        try testing.expectEqual(ph[1].vaddr + ph[1].memsz, tp + 8);
+    }
 }
 
 test "Linux zeroes and permits stores in BSS with and without initialized data" {

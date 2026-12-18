@@ -15,7 +15,8 @@ pub const TextReloc = struct {
     /// Calls and RIP-relative addresses count from the next instruction.
     /// A code address needs the function itself, never its PLT entry.
     /// Only imported text uses absolute addresses.
-    kind: enum { call, code_address, data, abs32s, abs64 },
+    /// Local-exec tpoff32 counts from the thread pointer, with no RIP bias.
+    kind: enum { call, code_address, data, abs32s, abs64, tpoff32 },
     /// For an undefined weak symbol S = 0. Keep its signed addend for S + A.
     weak_addend: ?i64 = null,
 
@@ -59,12 +60,13 @@ pub const Data = struct {
     public: ?Export = null,
     bytes: []const u8,
     kind: Kind,
+    is_tls: bool,
     bss_size: usize,
     alignment: usize,
     pointers: []const Pointer,
 
     pub fn initialized(name: []const u8, kind: Kind, bytes: []const u8, alignment: usize, pointers: []const Pointer) Data {
-        return .{ .name = name, .kind = kind, .bytes = bytes, .alignment = alignment, .pointers = pointers, .bss_size = 0 };
+        return .{ .name = name, .kind = kind, .is_tls = false, .bytes = bytes, .alignment = alignment, .pointers = pointers, .bss_size = 0 };
     }
 
     pub fn rodata(name: []const u8, bytes: []const u8, alignment: usize) Data {
@@ -72,7 +74,7 @@ pub const Data = struct {
     }
 
     pub fn bss(name: []const u8, bss_size: usize, alignment: usize) Data {
-        return .{ .name = name, .kind = .bss, .bytes = &.{}, .alignment = alignment, .pointers = &.{}, .bss_size = bss_size };
+        return .{ .name = name, .kind = .bss, .is_tls = false, .bytes = &.{}, .alignment = alignment, .pointers = &.{}, .bss_size = bss_size };
     }
 
     pub fn size(d: Data) usize {
@@ -84,6 +86,7 @@ pub const Data = struct {
     }
 
     pub fn validate(d: Data) !void {
+        if (d.is_tls and d.kind == .rodata) return error.InvalidAtom;
         if (d.public) |def| {
             if (!validName(def.name) or std.mem.findScalar(u8, def.name, ':') != null or
                 std.mem.findScalar(u8, d.name, ':') == null) return error.InvalidAtom;
@@ -154,6 +157,7 @@ pub const Atom = struct {
         }
         var end: usize = 0;
         for (a.calls) |call| {
+            if (call.kind == .tpoff32 and call.weak_addend != null) return error.InvalidCall;
             if (call.targetsCode() and call.target_offset != 0) return error.InvalidCall;
             if (call.kind != .data and call.trailing != 0) return error.InvalidCall;
             const width: usize = if (call.kind == .abs64) 8 else 4 + @as(usize, call.trailing);
