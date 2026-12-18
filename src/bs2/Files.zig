@@ -238,6 +238,18 @@ pub const Decl = struct {
             .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
+                if (key.view) |view| {
+                    try name.writer.writeByte('[');
+                    for (view.params) |param| if (param) |ty| try writeType(&name.writer, ty) else try name.writer.writeByte('_');
+                    try name.writer.writeByte(']');
+                    if (view.errors) |set| {
+                        try name.writer.writeByte('!');
+                        if (set.members) |members| {
+                            for (members) |member| try name.writer.print("{d}:{s}", .{ member.len, member });
+                        } else try name.writer.writeByte('*');
+                    }
+                    try writeType(&name.writer, view.result);
+                }
                 if (key.local) |e| try name.writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });
                 if (key.factory_args.len == 0) try name.writer.writeByte('F') else try name.writer.print("G{d}:", .{key.factory_args.len});
                 try name.writer.print("{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name });

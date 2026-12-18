@@ -190,9 +190,11 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                     if (try operand(zir, param, body[body.len - 1]) != wrapper.toRef()) return error.UnsupportedSignature;
                     const child = zir.instructions.items(.data)[@backingInt(wrapper)].un_node.operand;
                     const ty = try typeExpr(zir, body[0 .. body.len - 2], child, params[0..i]);
-                    if (ty != .ref) return error.UnsupportedSignature;
-                    const tag = tags[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)];
-                    if (tag != .decl_val and tag != .field_ptr_load) return error.UnsupportedSignature;
+                    if (ty != .prototype) {
+                        if (ty != .ref) return error.UnsupportedSignature;
+                        const tag = tags[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)];
+                        if (tag != .decl_val and tag != .field_ptr_load) return error.UnsupportedSignature;
+                    }
                     optional = true;
                     break :blk ty;
                 }

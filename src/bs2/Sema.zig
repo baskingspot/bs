@@ -2233,7 +2233,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
             .null_enum => try s.parameterEnum(binding.param, null),
             .value_arg => |v| try s.scalarBinding(v),
             .options => |o| .{ .options = o.fields },
-            .function => .{ .function = .{ .capture = slot } },
+            .function => try s.callbackLocal(binding.param, .{ .capture = slot }),
             else => error.UnsupportedCapture,
         };
     }
@@ -2925,6 +2925,23 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
         if (s.opaqueType(s.namespaces.items[ordinal].owner)) |ty| return ty;
     }
     if (ref.toIndex()) |idx| switch (p.tag(idx)) {
+        .call => factory: {
+            // A namespace is an analysis value, not a scalar the comptime
+            // interpreter can return. Expand the sibling in its own scope.
+            if (decl.type_body != null or lane != null) break :factory;
+            const callee = p.zir.extraData(Inst.Call, p.data(idx).pl_node.payload_index).data.callee;
+            if (p.tag(callee.toIndex() orelse break :factory) != .decl_val) break :factory;
+            const member = try names.findMember(&p.zir, .checked, s.namespaces.items[ordinal].decls, try p.declName(callee)) orelse break :factory;
+            const method = namespace.method(&p.zir, member) orelse break :factory;
+            if (p.zir.getFnInfo(method.function).ret_ty_ref != .type_type) break :factory;
+            if (s.inline_depth >= 16) return error.DepthExceeded;
+            const scope = try s.localScope(ordinal);
+            var child = init(s.arena, s.symbols, s.files, .{ .file = s.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, s.evaluation);
+            child.inline_depth = s.inline_depth + 1;
+            child.resumeOutput(s);
+            defer s.resumeOutput(&child);
+            return child.lowerCall(idx, depth + 1);
+        },
         .func, .func_inferred, .func_fancy => {
             const scope = try s.symbols.create(Program.Enclosing);
             scope.* = try s.localScope(ordinal);
@@ -3048,8 +3065,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         }
         if (decl.type_body == null or (p.tag(i) == .field_ptr_load and try pointer.decode(&p.zir, try p.result(decl.type_body.?)) == null)) {
             const value = try s.localConstant(ordinal, decl, 0);
-            // Only a known function address can alias the value itself.
-            if (p.tag(i) == .field_ptr and value != .function) return error.UnsupportedDeclaration;
+            if (p.tag(i) == .field_ptr and value != .function and value != .factory) return error.UnsupportedDeclaration;
             return value;
         }
     }
@@ -3475,7 +3491,6 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 if (decl.file != s.file) {
                     for (sig.instance) |arg| if (arg == .options) return false;
                 }
-                for (sig.instance) |arg| if (arg == .function and arg.function.local != null) return false;
                 const instance = Program.Argument.clone(s.symbols, sig.instance) catch |err| switch (err) {
                     error.UnsupportedSignature => return false,
                     else => return err,
@@ -3792,13 +3807,24 @@ fn checkSingleton(kind: Program.Argument.Singleton, value: Local) !void {
     if (kind != .null or value != .null_value) return error.TypeMismatch;
 }
 
+fn callbackLocal(s: *Sema, param: Inst.Index, value: Callback) !Local {
+    const p = &s.file.program;
+    const local: Local = .{ .function = value };
+    if (p.tag(param) != .param_comptime) return local;
+    const ty = (try p.enumParameterType(param)).toIndex() orelse return local;
+    if (p.tag(ty) != .optional_type) return local;
+    const payload = try s.arena.create(Local);
+    payload.* = local;
+    return .{ .optional_present = payload };
+}
+
 fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signature) !void {
     var voids = sig.void_params.iterator(.{});
     while (voids.next()) |index| try s.locals.put(s.arena, params[index].toRef(), .void_value);
     for (s.caller.instance, 0..) |arg, index| {
         const local: Local = switch (arg) {
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .void_value => continue,
-            .function => .{ .function = .{ .parameter = @intCast(index) } },
+            .function => try s.callbackLocal(params[index], .{ .parameter = @intCast(index) }),
             .target_cpu => .target_cpu,
             .options => |o| .{ .options = o.fields },
             .inline_tuple => |addr| if (addr) |ptr| .{ .empty_tuple_ptr = ptr } else continue,
@@ -11705,6 +11731,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (slot != .optional_string and slot != .optional_slice and slot != .optional_single and !slot.isC()) return error.TypeMismatch;
                 break :blk slot;
             } else try s.infer(d.un_node.operand, depth + 1, null);
+            if (value == .optional_present) return value.optional_present.*;
             if (value == .reflected_type) return (value.reflected_type orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline))).*;
             if (value == .error_names) return .{ .field_names = .{ .anonymous = .{ .labels = value.error_names orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)) } } };
             if (value == .optional_literal) return numberLocal(value.optional_literal orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)));
@@ -12108,11 +12135,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const binding = try s.typeBinding(outer);
             if (binding == .enum_type) return s.enumValue(i, binding.enum_type, try s.infer(cast.operand, depth + 1, null));
             if (binding == .function_type) {
-                const value = try s.infer(cast.operand, depth + 1, null);
-                if (value != .function) return error.TypeMismatch;
-                const actual = try s.functionType(value.function);
-                if (!try binding.function_type.same(actual.*, s, i)) return error.TypeMismatch;
-                return value;
+                const key = try s.functionArgument(cast.operand, depth + 1);
+                return .{ .function = .{ .returned = try s.coerceFunction(key, binding.function_type, i) } };
             }
             if (binding == .optional_error_type) {
                 const ty: Program.Result = .{ .optional_error = closedSet(binding.optional_error_type) };
@@ -13499,7 +13523,7 @@ fn localCallee(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     const extern_symbol = p.tag(i) == .extended and p.data(i).extended.opcode == .builtin_extern;
-    if (extern_symbol or p.tag(i) == .load or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
+    if (extern_symbol or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
         const value = try s.infer(ref, depth + 1, null);
         return value;
     }
@@ -28657,14 +28681,19 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
 
 // A generic callback has no runtime signature until the body calls it.
 // Resolve each source prototype with its own namespace and ZIR indices.
-fn declaredPrototype(s: *Sema, decl: Files.Decl, func: Inst.Index) !*const FunctionType {
+fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototype, args: []const Program.Argument) !*const FunctionType {
     if (s.inline_depth >= 16) return error.DepthExceeded;
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
     child.beginFunction();
     child.inline_depth = s.inline_depth + 1;
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
-    return child.prototype(func);
+    for (proto.outer, args) |param, arg| switch (arg) {
+        .type_arg => |ty| try child.locals.put(s.arena, param.toRef(), .{ .type_value = ty }),
+        .literal => |n| try child.locals.put(s.arena, param.toRef(), .{ .integer = .{ .literal = n } }),
+        else => {},
+    };
+    return child.prototype(proto.func);
 }
 
 fn callbackSignature(s: *Sema, key: *const Program.Argument.Callback) !Program.Signature {
@@ -28677,9 +28706,14 @@ fn callbackSignature(s: *Sema, key: *const Program.Argument.Callback) !Program.S
 }
 
 fn fileCallback(s: *Sema, decl: Files.Decl) !*const Program.Argument.Callback {
-    if (decl.enclosing != null or decl.decl.linkage != .normal) return error.UnsupportedSignature;
+    if (decl.decl.linkage != .normal) return error.UnsupportedSignature;
     const key = try s.symbols.create(Program.Argument.Callback);
     key.* = .{ .file = decl.file.path, .name = decl.file.program.zir.nullTerminatedString(decl.decl.name), .factory_args = &.{}, .local = null };
+    if (decl.enclosing) |scope| {
+        const local = try s.symbols.create(Program.Enclosing);
+        local.* = scope;
+        key.local = local;
+    }
     return key;
 }
 
@@ -29428,6 +29462,7 @@ const CallOperand = struct {
     skip: u8 = 0,
     tuple_nodes: []const Ast.Node.Index = &.{},
     enum_type: ?*const Enum = null,
+    require_writable: bool = false,
     // Inferring an anytype can already have executed the expression.
     inferred: union(enum) { none, word: ir.Ref, wide: Wide, record: RecordValue, sequence: Sequence, many: Many, single: Pointer } = .none,
 
@@ -29684,6 +29719,7 @@ const CallArguments = struct {
                         return null;
                     };
                     var dest = Program.Result.Single.scalar(child, ty.passing);
+                    if (op.require_writable) dest.writable = true;
                     dest.alignment = ty.alignment;
                     const value: Local = if (op.inferred == .single) .{ .pointer = try op.inferred.single.coerceTo(dest) } else try s.coerceSingle(arg, depth, dest);
                     switch (value) {
@@ -30041,6 +30077,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
     };
     const forced = action == .expand;
+    var view: ?*const Program.Argument.Callback.View = null;
     if (direct_callee) |ref| {
         if (try s.localCallee(ref, depth)) |value| {
             switch (value) {
@@ -30051,7 +30088,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 .function_ref => |name| target = try names.read(&p.zir, name, null, &fields),
                 .function => |callback_value| {
                     scope = s.callbackScope(callback_value);
-                    target = .decl((try s.callbackKey(callback_value)).name);
+                    const key = try s.callbackKey(callback_value);
+                    view = key.view;
+                    target = .decl(key.name);
                 },
                 else => return error.ExpectedFunction,
             }
@@ -30278,13 +30317,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (param.ty == .prototype) blk: {
                 const key = try s.functionArgument(arg, depth + 1);
                 const proto = param.ty.prototype;
-                if (Program.generic.hasGenericParameters(callee.zir, proto.func)) {
-                    const source = try s.callback(key);
-                    const func = (try source.file.program.result(source.decl.value_body orelse return error.ExpectedFunction)).toIndex() orelse return error.ExpectedFunction;
-                    const expected = try s.declaredPrototype(decl, proto.func);
-                    const actual = try s.declaredPrototype(source, func);
-                    if (!try expected.same(actual.*, s, proto.func)) return error.TypeMismatch;
-                } else try sig.checkCallback(callee, proto, &try s.callbackSignature(key));
+                if (param.optional or key.view != null or !param.is_comptime or Program.generic.hasGenericParameters(callee.zir, proto.func)) {
+                    const expected = try s.declaredPrototype(decl, proto, instance[0..index]);
+                    break :blk .{ .function = try s.coerceFunction(key, expected, i) };
+                }
+                try sig.checkCallback(callee, proto, &try s.callbackSignature(key));
                 break :blk .{ .function = key };
             } else if (try s.reflectionArgument(decl.file, param, arg, depth + 1)) |info| blk: {
                 named.infos[index] = info;
@@ -30374,6 +30411,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     return err;
                 };
             } else if (param.ty == .any_type) blk: {
+                if (view) |v| if (v.params[index]) |ty| {
+                    if (param.is_comptime or op.value != null) return error.UnsupportedSignature;
+                    if (ty.is(.comptime_int_type)) break :blk try s.integerArgument(arg, depth + 1, null);
+                    if (ty.is(.void_type)) {
+                        if (try s.inferArgument(i, arg, depth + 1) != .void_value) return error.TypeMismatch;
+                        break :blk .void_value;
+                    }
+                    break :blk .{ .inferred = try ty.scalar() };
+                };
                 if (op.value == null and arg == .undef) break :blk .{ .singleton = .undefined };
                 if (!param.is_comptime and op.value == null) if (arg.toIndex()) |idx| {
                     if (p.tag(idx) == .array_init and !s.locals.contains(arg)) {
@@ -30631,6 +30677,19 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 continue;
             }
         }
+        // Check dependent slots once their earlier type arguments are known.
+        // The call must satisfy the exposed parameter even if the body only reads it.
+        if (view) |v| if (v.params[index]) |ty| {
+            if (ty == .single_pointer) {
+                const ptr = ty.single_pointer;
+                const actual = sig.parameter(index);
+                if (ptr.child != .scalar or !actual.passing.isSingle() or !actual.elem.same(.{ .scalar = ptr.child.scalar }) or
+                    (!ptr.writable and actual.passing == .writable)) return error.TypeMismatch;
+                op.require_writable = ptr.writable;
+            } else if (ty.is(.void_type)) {
+                if (!sig.void_params.isSet(index)) return error.TypeMismatch;
+            } else if (!std.meta.eql(try ty.scalar(), try sig.callbackScalarParameter(index))) return error.TypeMismatch;
+        };
         if (op.value != null and (named.unions[index] != null or named.records[index] != null or named.vectors[index] != null or named.widened.isSet(index))) return error.UnsupportedSignature;
         if (named.unions[index]) |u| {
             u.value = try s.unionArgument(i, arg, u.fields, depth + 1, ordinary);
@@ -30757,6 +30816,22 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else sig.result = named.runtimeResult(ty) catch |err| return s.signatureFailure(decl, .result, err);
         } else sig.specializeResult(callee, decl.decl, g, &named, context) catch |err| return s.signatureFailure(decl, .result, err);
     };
+    if (view) |v| {
+        if (kind != .emitted or computed != null) return error.UnsupportedSignature;
+        if ((v.errors != null) != sig.result.fallible()) return error.TypeMismatch;
+        if (v.errors) |set| if (set.members != null) {
+            const actual = sig.result.errors() orelse return error.TypeMismatch;
+            if (!actual.explicit().subsetOf(set)) return error.TypeMismatch;
+        };
+        switch (sig.result) {
+            .plain_void, .error_void => if (!v.result.is(.void_type)) return error.TypeMismatch,
+            .scalar, .error_scalar => {
+                const scalar = if (sig.result == .scalar) sig.result.scalar else sig.result.error_scalar.payload;
+                if (!std.meta.eql(try v.result.scalar(), scalar)) return error.TypeMismatch;
+            },
+            else => return error.UnsupportedSignature,
+        }
+    }
     if (inline_only and expansion == null) {
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         if (Program.generic.isNoInline(callee.zir, func)) return error.UnsupportedSignature;
@@ -31881,16 +31956,88 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
     return slot;
 }
 
+fn coerceFunction(s: *Sema, key: *const Program.Argument.Callback, expected: *const FunctionType, i: Inst.Index) !*const Program.Argument.Callback {
+    const actual = try s.functionType(.{ .returned = key });
+    if (try expected.same(actual.*, s, i)) return key;
+    if (actual.generic() != expected.generic() or actual.convention != expected.convention or actual.varargs != expected.varargs or actual.params.len != expected.params.len) return error.TypeMismatch;
+    const params = try s.symbols.alloc(?Program.TypeValue, expected.params.len);
+    for (expected.params, actual.params, params) |dst, src, *param| {
+        if (dst.is_comptime != src.is_comptime or dst.is_noalias != src.is_noalias) return error.TypeMismatch;
+        param.* = if (dst.ty) |ty| if (ty.* == .type_value) ty.type_value else return error.UnsupportedSignature else null;
+        if (src.ty == null or dst.ty == null or try FunctionType.sameSlot(s, i, src.ty, dst.ty)) continue;
+        if (src.ty.?.* != .type_value or src.ty.?.type_value != .single_pointer or param.*.? != .single_pointer) return error.TypeMismatch;
+        var ptr = param.*.?.single_pointer;
+        if (!ptr.writable) return error.TypeMismatch;
+        ptr.writable = false;
+        if (!std.meta.eql(ptr, src.ty.?.type_value.single_pointer)) return error.TypeMismatch;
+    }
+    var result = expected.result orelse return error.TypeMismatch;
+    var errors: ?error_flow.Set = null;
+    if (result.* == .error_union_type) {
+        const union_ty = result.error_union_type;
+        if (union_ty.set != .explicit) return error.TypeMismatch;
+        // A merged set can borrow scratch space. Keep a canonical order
+        // so equivalent sets also produce the same specialization name.
+        errors = if (union_ty.set.explicit.members) |names_in_set| blk: {
+            const members = try s.symbols.dupe([]const u8, names_in_set);
+            std.mem.sort([]const u8, members, {}, struct {
+                fn less(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.less);
+            break :blk .{ .members = members };
+        } else .all;
+        result = union_ty.payload;
+    }
+    if (actual.result) |slot| {
+        var payload = slot;
+        if (slot.* == .error_union_type) {
+            const set = errors orelse return error.TypeMismatch;
+            const union_ty = slot.error_union_type;
+            if (union_ty.set == .inferred) {
+                if (set.members != null) return error.TypeMismatch;
+            } else if (!union_ty.set.explicit.subsetOf(set)) return error.TypeMismatch;
+            payload = union_ty.payload;
+        } else if (errors != null) return error.TypeMismatch;
+        if (!try FunctionType.sameSlot(s, i, payload, result)) return error.TypeMismatch;
+    }
+    if (result.* != .type_value) return error.UnsupportedSignature;
+    const view = try s.symbols.create(Program.Argument.Callback.View);
+    view.* = .{ .params = params, .result = result.type_value, .errors = errors };
+    const coerced = try s.symbols.create(Program.Argument.Callback);
+    coerced.* = key.*;
+    coerced.view = view;
+    return coerced;
+}
+
 fn functionType(s: *Sema, value: Callback) anyerror!*const FunctionType {
-    const decl = try s.callback(try s.callbackKey(value));
-    if (decl.file != s.file) return error.UnsupportedSignature;
+    const key = try s.callbackKey(value);
+    const decl = try s.callback(key);
     const p = &decl.file.program;
-    if (decl.enclosing == null) {
+    if (decl.enclosing == null and decl.file == s.file) {
         const index = p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)) orelse return error.UnknownFunction;
         try s.reads.append(s.arena, .declSource(p, index));
     }
     const func = (try p.result(decl.decl.value_body orelse return error.ExpectedFunction)).toIndex() orelse return error.ExpectedFunction;
-    return s.prototype(func);
+    const source = try s.declaredPrototype(decl, .{ .func = func, .outer = &.{} }, &.{});
+    const view = key.view orelse return source;
+    const params = try s.arena.dupe(FunctionType.Param, source.params);
+    for (params, view.params) |*param, ty| param.ty = if (ty) |t| try s.typeSlot(t) else null;
+    var result = try s.typeSlot(view.result);
+    if (view.errors) |set| {
+        const wrapped = try s.arena.create(Local);
+        wrapped.* = .{ .error_union_type = .{ .set = .{ .explicit = set }, .payload = result } };
+        result = wrapped;
+    }
+    const f = try s.arena.create(FunctionType);
+    f.* = .{ .params = params, .result = result, .convention = source.convention, .varargs = source.varargs };
+    return f;
+}
+
+fn typeSlot(s: *Sema, ty: Program.TypeValue) !*const Local {
+    const slot = try s.arena.create(Local);
+    slot.* = .{ .type_value = ty };
+    return slot;
 }
 
 fn convention(p: *const Program, ref: Inst.Ref) !FunctionType.Convention {

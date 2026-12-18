@@ -3118,8 +3118,27 @@ pub const Argument = union(enum) {
         name: []const u8,
         factory_args: []const Argument,
         local: ?*const Enclosing,
+        view: ?*const View = null,
+
+        // The source still owns the body and comptime flags. Only the
+        // exposed slots change when a generic function is coerced.
+        pub const View = struct {
+            params: []const ?TypeValue,
+            result: TypeValue,
+            errors: ?error_flow.Set,
+
+            fn same(a: View, b: View) bool {
+                if (a.params.len != b.params.len or !std.meta.eql(a.result, b.result)) return false;
+                for (a.params, b.params) |x, y| if (!std.meta.eql(x, y)) return false;
+                if (a.errors) |set| return set.eql(b.errors orelse return false);
+                return b.errors == null;
+            }
+        };
 
         pub fn same(x: *const Callback, y: *const Callback) bool {
+            if (x.view) |view| {
+                if (!view.same((y.view orelse return false).*)) return false;
+            } else if (y.view != null) return false;
             if (x.local != y.local or !std.mem.eql(u8, x.file, y.file) or !std.mem.eql(u8, x.name, y.name) or x.factory_args.len != y.factory_args.len) return false;
             for (x.factory_args, y.factory_args) |left, right| if (!std.meta.eql(left, right)) return false;
             return true;
@@ -3170,7 +3189,9 @@ pub const Argument = union(enum) {
                 arg.vector_arg.lanes = lanes;
             }
             if (arg.* == .function) {
-                assert(arg.function.local == null);
+                // Local scopes and coerced slots belong to the original
+                // analysis. Rebind them rather than replaying stale types.
+                if (arg.function.local != null or arg.function.view != null) return error.UnsupportedSignature;
                 const key = try arena.create(Callback);
                 key.* = .{
                     .file = try arena.dupe(u8, arg.function.file),
@@ -4458,7 +4479,7 @@ pub const Signature = struct {
             return;
         }
         if (arg == .function) {
-            if (param.ty != .any_type and !(param.is_comptime and param.ty == .prototype)) return error.UnsupportedSignature;
+            if (param.ty != .any_type and param.ty != .prototype) return error.UnsupportedSignature;
             return;
         }
         if (arg == .singleton) {

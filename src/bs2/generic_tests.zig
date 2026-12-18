@@ -2544,6 +2544,27 @@ test "comptime anytype delays generic callback specialization until the call" {
     , "start", 42);
 }
 
+test "generic callback views specialize independently of the original and each other" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn val(_: anytype, x: anytype) u8 { return if (@TypeOf(x) == u16) 1 else if (@TypeOf(x) == u32) 2 else 3; }
+        \\fn invoke(comptime f: anytype) u8 { return f({}, 42); }
+        \\export fn start() u8 {
+        \\    const a: fn(anytype, u16) u8 = val;
+        \\    const b: fn(anytype, u32) u8 = val;
+        \\    if (@TypeOf(a) == @TypeOf(val)) return 0;
+        \\    return 100 * invoke(a) + 10 * invoke(b) + invoke(val);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 123);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn val(_: anytype, _: u32) u8 { return 1; }
+        \\export fn start() u8 { const a: fn(anytype, u16) u8 = val; return a({}, 42); }
+    , "start"));
+    try tests.checkSource(&s, source, "start", 123);
+}
+
 test "comptime anytype keeps named integers distinct from callbacks" {
     const body =
         \\const n = 40;
