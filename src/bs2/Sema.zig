@@ -12,6 +12,7 @@ const Diagnostic = @import("diagnostic").Diagnostic;
 const LookupError = @import("diagnostic").LookupError;
 const Reason = @import("diagnostic").Reason;
 const enum_decl = @import("enum_decl");
+const enum_tags = @import("enum_tags");
 const error_flow = @import("error_flow");
 const expression_site = @import("expression_site");
 const frontend = @import("frontend");
@@ -120,11 +121,8 @@ const Sequence = struct {
     }
 
     fn slicePassing(seq: Sequence) !pointer.Passing {
-        return switch (seq.sentinel) {
-            .none => if (seq.writer == .none) .slice else .mutable_slice,
-            .zero => if (seq.writer == .none) .slice_z else .mutable_slice_z,
-            .other => error.UnsupportedSignature,
-        };
+        if (seq.sentinel == .other) return error.UnsupportedSignature;
+        return .forSlice(seq.writer == .none, seq.sentinel == .zero);
     }
 };
 const Many = struct {
@@ -273,7 +271,7 @@ const Local = union(enum) {
 
     fn borrowed(ty: Program.Parameter, ptr: ir.Ref) Local {
         if (ty.passing == .many_string) return .{ .many_string = ptr };
-        if (ty.passing.isMany()) return .{ .slice_ptr = .{ .elem = ty.elem, .ptr = ptr, .writable = ty.passing == .mutable_many, .terminated = ty.passing == .many_z } };
+        if (ty.passing.isMany()) return .{ .slice_ptr = .{ .elem = ty.elem, .ptr = ptr, .writable = ty.passing.isMutableMany(), .terminated = ty.passing.terminated() } };
         return .{ .pointer = .{ .ty = ty.elem.scalar.integer, .ptr = ptr, .writable = ty.passing == .writable } };
     }
 
@@ -3204,7 +3202,7 @@ fn readEnum(s: *Sema, file: *const Files.File, i: Inst.Index) !*const Enum {
     const p = &file.program;
     var decl = try enum_decl.read(&p.zir, i);
     const count: u32 = @intCast(decl.fields.names.len);
-    const tag = if (decl.tag) |ref| tag: {
+    const backing: ?Int = if (decl.tag) |ref| tag: {
         if (ref.toIndex()) |index| {
             if (p.tag(index) != .int_type) return error.UnsupportedEnum;
             const t = p.data(index).int_type;
@@ -3212,42 +3210,37 @@ fn readEnum(s: *Sema, file: *const Files.File, i: Inst.Index) !*const Enum {
             break :tag try Int.init(t.signedness, t.bit_count);
         }
         break :tag s.castType(p.typeValue(ref), null) catch return error.UnsupportedEnum;
-    } else try Int.init(.unsigned, std.math.log2_int_ceil(u32, count));
+    } else null;
+    var tags = enum_tags.Assignment.init(backing, count);
     const ty = try s.arena.create(Enum);
-    ty.* = .{ .tag = tag, .nonexhaustive = decl.nonexhaustive, .fields = .empty };
+    ty.* = .{ .tag = tags.tag, .nonexhaustive = decl.nonexhaustive, .fields = .empty };
     try ty.fields.ensureTotalCapacity(s.arena, count);
-    // Zig coerces every explicit tag before checking successors and collisions.
-    // Keep successors wide until then, including one past maxInt(u64).
-    var next: i128 = 0;
     while (decl.fields.next()) |field| {
-        const n = if (field.value_body) |body| try p.integer(try enum_decl.result(&p.zir, body)) else next;
-        if (field.value_body != null and !tag.fits(n)) {
-            s.report(file, decl.fieldSpan(&p.tree, field.idx), .{ .out_of_range = .{ .value = n, .bits = @intCast(tag.bits()), .signed = tag.signedness() == .signed } });
-            return error.OutOfRange;
-        }
+        const explicit = if (field.value_body) |body| try p.integer(try enum_decl.result(&p.zir, body)) else null;
+        const n = tags.assign(explicit) catch |err| {
+            s.report(file, decl.fieldSpan(&p.tree, field.idx), .{ .out_of_range = .{ .value = explicit.?, .bits = @intCast(ty.tag.bits()), .signed = ty.tag.signedness() == .signed } });
+            return err;
+        };
         // AstGen rejects duplicate decoded member names, including quoted ones.
         ty.fields.putAssumeCapacityNoClobber(p.zir.nullTerminatedString(field.name), n);
-        next = n + 1;
     }
-    if (decl.tag == null) return ty;
-    var used: std.AutoHashMapUnmanaged(i128, void) = .empty;
-    try used.ensureTotalCapacity(s.arena, count);
-    for (ty.fields.values(), ty.fields.keys(), 0..) |n, name, index| {
-        if (!tag.fits(n)) {
+    const values = ty.fields.values();
+    if (try tags.finish(s.arena, values, ty.nonexhaustive)) |problem| switch (problem) {
+        .overflow => |index| {
             var buf: [2]Ast.Node.Index = undefined;
             const arg = p.tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
-            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' too large for type '{s}'", .{ n, p.tree.getNodeSource(arg) }) });
+            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' too large for type '{s}'", .{ values[index], p.tree.getNodeSource(arg) }) });
             return error.OutOfRange;
-        }
-        if (used.getOrPutAssumeCapacity(n).found_existing) {
-            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' for field '{s}' already taken", .{ n, name }) });
+        },
+        .duplicate => |index| {
+            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' for field '{s}' already taken", .{ values[index], ty.fields.keys()[index] }) });
             return error.DuplicateEnumTag;
-        }
-    }
-    if (ty.nonexhaustive and count == @as(u128, 1) << @intCast(tag.bits())) {
-        s.report(file, p.tree.nodeToSpan(decl.node), .{ .lowering = "non-exhaustive enum specifies every value" });
-        return error.InvalidEnumTag;
-    }
+        },
+        .no_holes => {
+            s.report(file, p.tree.nodeToSpan(decl.node), .{ .lowering = "non-exhaustive enum specifies every value" });
+            return error.InvalidEnumTag;
+        },
+    };
     return ty;
 }
 
@@ -3395,23 +3388,22 @@ fn fromBackingInt(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const ty = try s.enumTarget(cast.lhs) orelse return error.UnsupportedEnum;
     const tag = try ty.runtimeTag();
     const ref = try s.coerce(try s.expression(cast.rhs, depth + 1, tag), tag);
-    if (ty.nonexhaustive) return .{ .enum_value = .{ .ty = ty, .ref = ref } };
-    const tags = ty.fields.values();
-    if (s.knownInt(Operand.typed(tag, ref))) |n| {
-        if (std.mem.findScalar(i128, tags, @intCast(n)) == null) {
-            try s.enumDiagnostic(i, "enum has no tag with value '{d}'", .{n});
+    const known = s.knownInt(Operand.typed(tag, ref));
+    const ranges: []const switch_cases.Range = switch (enum_tags.validity(tag, ty.fields.values(), ty.nonexhaustive, known)) {
+        .accept => &.{},
+        .reject => {
+            try s.enumDiagnostic(i, "enum has no tag with value '{d}'", .{known.?});
             return error.InvalidEnumTag;
-        }
-    } else if (tags.len != @as(u128, 1) << @intCast(tag.bits())) {
-        // Distinct tags fill their interval exactly when its length matches.
-        const lo = std.mem.min(i128, tags);
-        const hi = std.mem.max(i128, tags);
-        const ranges: []const switch_cases.Range = if (hi - lo + 1 == tags.len) &.{.{ .first = lo, .last = hi }} else blk: {
+        },
+        .interval => |r| &.{.{ .first = r.first, .last = r.last }},
+        .sparse => |tags| blk: {
             if (tags.len > 63 - depth) return error.ExpressionTooDeep;
             const sparse = try s.arena.alloc(switch_cases.Range, tags.len);
             for (tags, sparse) |n, *range| range.* = .{ .first = n, .last = n };
             break :blk sparse;
-        };
+        },
+    };
+    if (ranges.len != 0) {
         const width = Program.storageWidth(tag);
         const carrier = if (tag.signedness() == .signed) width.signedInteger() else width.integer();
         const split = try s.switchBranch(.{ .ty = carrier, .ref = ref }, ranges);
@@ -6219,7 +6211,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 if (field.ty == .slice and field.ty.slice.writable) return error.UnsupportedBody;
             };
             const passing = param.passing;
-            if (passing == .writable or passing.isWritableSequence() or passing == .mutable_many) return error.UnsupportedBody;
+            if (passing == .writable or passing.isWritableSequence() or passing.isMutableMany()) return error.UnsupportedBody;
         }
     };
     for (carried[0..len], end..) |current, param| {
@@ -9125,8 +9117,8 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, elem: Program.Element, depth: u32) !Loc
 
 fn manyArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.Passing, depth: u32) !Local {
     const value = try s.borrowSource(arg, elem, depth);
-    const writable = passing == .mutable_many;
-    const terminated = passing == .many_z;
+    const writable = passing.isMutableMany();
+    const terminated = passing.terminated();
     var ptr = switch (value) {
         .slice_ptr => |p| p,
         .sequence => |seq| blk: {

@@ -1,0 +1,139 @@
+const std = @import("std");
+const testing = std.testing;
+
+const Int = @import("types").Int;
+
+pub const Passing = enum {
+    value,
+    minimal,
+    many_string,
+    slice_string,
+    slice,
+    slice_z,
+    mutable_slice,
+    mutable_slice_z,
+    many,
+    many_z,
+    mutable_many,
+    mutable_many_z,
+    const_array,
+    mutable_array,
+    array_value,
+    read_only,
+    writable,
+
+    pub fn words(self: Passing) usize {
+        return if (self == .minimal) 4 else if (self.isSlice()) 2 else 1;
+    }
+
+    pub fn isArray(self: Passing) bool {
+        return self == .const_array or self == .mutable_array or self == .array_value;
+    }
+
+    pub fn isWritableSequence(self: Passing) bool {
+        return self.isMutableSlice() or self == .mutable_array;
+    }
+
+    pub fn isSlice(self: Passing) bool {
+        return self == .slice or self == .slice_z or self == .slice_string or self.isMutableSlice();
+    }
+
+    pub fn isMutableSlice(self: Passing) bool {
+        return self == .mutable_slice or self == .mutable_slice_z;
+    }
+
+    pub fn terminated(self: Passing) bool {
+        return self == .slice_z or self == .mutable_slice_z or self == .many_z or self == .mutable_many_z;
+    }
+
+    pub fn isMany(self: Passing) bool {
+        return self == .many or self == .many_z or self.isMutableMany();
+    }
+
+    pub fn isMutableMany(self: Passing) bool {
+        return self == .mutable_many or self == .mutable_many_z;
+    }
+
+    pub fn forSlice(is_const: bool, zero: bool) Passing {
+        if (zero) return if (is_const) .slice_z else .mutable_slice_z;
+        return if (is_const) .slice else .mutable_slice;
+    }
+
+    pub fn forMany(is_const: bool, zero: bool) Passing {
+        if (zero) return if (is_const) .many_z else .mutable_many_z;
+        return if (is_const) .many else .mutable_many;
+    }
+};
+
+pub const Size = std.lang.Type.Pointer.Size;
+pub const Attributes = struct { is_const: bool, alignment: ?std.mem.Alignment = null };
+
+/// File-independent type of an ordinary integer slice or many pointer.
+pub const Info = struct {
+    child: Int,
+    size: Size,
+    attrs: Attributes,
+    terminated: bool,
+
+    pub fn init(child: Int, size: Size, attrs: Attributes) !Info {
+        if (size != .slice and size != .many) return error.UnsupportedSignature;
+        if (child.bits() != 8 and child.bits() != 16 and child.bits() != 32 and child.bits() != 64) return error.UnsupportedSignature;
+        return .{ .child = child, .size = size, .attrs = attrs, .terminated = false };
+    }
+
+    pub fn fromPassing(child: Int, mode: Passing, explicit: ?std.mem.Alignment) !Info {
+        if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedSignature;
+        var info = try init(child, if (mode.isSlice()) .slice else .many, .{ .is_const = !mode.isMutableSlice() and !mode.isMutableMany(), .alignment = explicit });
+        info.terminated = mode.terminated();
+        return info;
+    }
+
+    pub fn passing(info: Info) Passing {
+        if (info.size == .slice) return .forSlice(info.attrs.is_const, info.terminated);
+        return .forMany(info.attrs.is_const, info.terminated);
+    }
+
+    pub fn alignment(info: Info) usize {
+        return if (info.attrs.alignment) |a| a.toByteUnits() else info.child.bits() / 8;
+    }
+};
+
+test "integer pointer passing preserves Zig type information and word count" {
+    inline for (.{
+        .{ []u32, .mutable_slice },     .{ []const u32, .slice },
+        .{ [:0]u32, .mutable_slice_z }, .{ [:0]const u32, .slice_z },
+        .{ [*]u32, .mutable_many },     .{ [*]const u32, .many },
+        .{ [*:0]u32, .mutable_many_z }, .{ [*:0]const u32, .many_z },
+    }) |case| {
+        const T, const expected = case;
+        const base = @typeInfo(T).pointer;
+        inline for (.{ null, 1, 4, 16 }) |explicit| {
+            const P = @Pointer(base.size, .{ .@"const" = base.attrs.@"const", .@"align" = explicit }, base.child, base.sentinel());
+            const ptr = @typeInfo(P).pointer;
+            const child = try Int.init(.unsigned, 32);
+            const align_attr: ?std.mem.Alignment = if (ptr.attrs.@"align") |a| .fromByteUnits(a) else null;
+            var info = try Info.init(child, ptr.size, .{ .is_const = ptr.attrs.@"const", .alignment = align_attr });
+            info.terminated = ptr.sentinel() != null;
+            const mode = info.passing();
+            try testing.expectEqual(expected, mode);
+            try testing.expectEqual(@sizeOf(P) / @sizeOf(usize), mode.words());
+            try testing.expectEqual(ptr.size == .many, mode.isMany());
+            try testing.expectEqual(ptr.size == .slice, mode.isSlice());
+            try testing.expectEqual(ptr.size == .many and !ptr.attrs.@"const", mode.isMutableMany());
+            try testing.expectEqual(ptr.size == .slice and !ptr.attrs.@"const", mode.isMutableSlice());
+            try testing.expectEqual(ptr.sentinel() != null, mode.terminated());
+            try testing.expectEqual(align_attr, info.attrs.alignment);
+            try testing.expectEqual(ptr.attrs.@"align" orelse @alignOf(ptr.child), info.alignment());
+            try testing.expectEqualDeep(info, try Info.fromPassing(child, mode, align_attr));
+        }
+    }
+}
+
+test "ordinary pointers exclude other passing modes, sizes and padded integers" {
+    const child = try Int.init(.signed, 16);
+    for ([_]Passing{ .value, .minimal, .many_string, .slice_string, .const_array, .mutable_array, .array_value, .read_only, .writable }) |mode| {
+        try testing.expectError(error.UnsupportedSignature, Info.fromPassing(child, mode, null));
+    }
+    for ([_]Size{ .one, .c }) |size| try testing.expectError(error.UnsupportedSignature, Info.init(child, size, .{ .is_const = true }));
+    try testing.expectError(error.UnsupportedSignature, Info.init(try Int.init(.unsigned, 24), .slice, .{ .is_const = false }));
+}

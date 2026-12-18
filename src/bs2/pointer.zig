@@ -6,56 +6,15 @@ const Allocator = std.mem.Allocator;
 const Zir = @import("frontend").Zir;
 const Inst = Zir.Inst;
 const ir = @import("ir");
+const metadata = @import("pointer_type");
 const Int = @import("types").Int;
 
 const Program = @import("Program.zig");
 
-pub const Passing = enum {
-    value,
-    minimal,
-    many_string,
-    slice_string,
-    slice,
-    slice_z,
-    mutable_slice,
-    mutable_slice_z,
-    many,
-    many_z,
-    mutable_many,
-    const_array,
-    mutable_array,
-    array_value,
-    read_only,
-    writable,
-
-    pub fn words(self: Passing) usize {
-        return if (self == .minimal) 4 else if (self.isSlice()) 2 else 1;
-    }
-
-    pub fn isArray(self: Passing) bool {
-        return self == .const_array or self == .mutable_array or self == .array_value;
-    }
-
-    pub fn isWritableSequence(self: Passing) bool {
-        return self.isMutableSlice() or self == .mutable_array;
-    }
-
-    pub fn isSlice(self: Passing) bool {
-        return self == .slice or self == .slice_z or self == .slice_string or self.isMutableSlice();
-    }
-
-    pub fn isMutableSlice(self: Passing) bool {
-        return self == .mutable_slice or self == .mutable_slice_z;
-    }
-
-    pub fn terminated(self: Passing) bool {
-        return self == .slice_z or self == .mutable_slice_z or self == .many_z;
-    }
-
-    pub fn isMany(self: Passing) bool {
-        return self == .many or self == .many_z or self == .mutable_many;
-    }
-};
+pub const Attributes = metadata.Attributes;
+pub const Info = metadata.Info;
+pub const Passing = metadata.Passing;
+pub const Size = metadata.Size;
 
 /// Only the address crosses a call. Zig cannot store or return it. Foreign
 /// callees must respect the borrow and cannot retain it after returning.
@@ -71,39 +30,6 @@ pub const Pointer = struct {
 };
 
 pub const Type = struct { passing: Passing, elem: Inst.Ref };
-
-pub const Size = std.lang.Type.Pointer.Size;
-pub const Attributes = struct { is_const: bool, alignment: ?std.mem.Alignment = null };
-
-/// File-independent type of an ordinary integer slice or many pointer.
-pub const Info = struct {
-    child: Int,
-    size: Size,
-    attrs: Attributes,
-    terminated: bool,
-
-    pub fn init(child: Int, size: Size, attrs: Attributes) !Info {
-        if (size != .slice and size != .many) return error.UnsupportedSignature;
-        if (child.bits() != 8 and child.bits() != 16 and child.bits() != 32 and child.bits() != 64) return error.UnsupportedSignature;
-        return .{ .child = child, .size = size, .attrs = attrs, .terminated = false };
-    }
-
-    pub fn fromPassing(child: Int, mode: Passing, explicit: ?std.mem.Alignment) !Info {
-        var info = try init(child, if (mode.isSlice()) .slice else .many, .{ .is_const = !mode.isMutableSlice() and mode != .mutable_many, .alignment = explicit });
-        info.terminated = mode.terminated();
-        return info;
-    }
-
-    pub fn passing(info: Info) Passing {
-        if (info.terminated) return if (info.size == .many) .many_z else if (info.attrs.is_const) .slice_z else .mutable_slice_z;
-        if (info.size == .slice) return if (info.attrs.is_const) .slice else .mutable_slice;
-        return if (info.attrs.is_const) .many else .mutable_many;
-    }
-
-    pub fn alignment(info: Info) usize {
-        return if (info.attrs.alignment) |a| a.toByteUnits() else info.child.bits() / 8;
-    }
-};
 
 pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     return decodeParameter(zir, ref, false);
@@ -139,7 +65,7 @@ pub fn decodeParameter(zir: *const Zir, ref: Inst.Ref, external: bool) !?Type {
                 const cast = zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
                 if (cast.dest_type != elem or cast.operand != .zero) return error.UnsupportedSignature;
             } else if (!(elem == .u8_type and sentinel == .zero_u8) and !(elem == .usize_type and sentinel == .zero_usize)) return error.UnsupportedSignature;
-            return .{ .passing = if (ptr.flags.is_mutable) .mutable_slice_z else .slice_z, .elem = elem };
+            return .{ .passing = .forSlice(!ptr.flags.is_mutable, true), .elem = elem };
         }
         if (info.data.elem_type != .u8_type or sentinel != .zero_u8) return error.UnsupportedSignature;
         if (ptr.size != .many or ptr.flags.is_mutable) return error.UnsupportedSignature;
@@ -147,8 +73,8 @@ pub fn decodeParameter(zir: *const Zir, ref: Inst.Ref, external: bool) !?Type {
     }
     const passing: Passing = switch (ptr.size) {
         .one, .c => if (ptr.flags.is_mutable) .writable else .read_only,
-        .many => if (ptr.flags.is_mutable) .mutable_many else .many,
-        .slice => if (ptr.flags.is_mutable) .mutable_slice else .slice,
+        .many => .forMany(!ptr.flags.is_mutable, false),
+        .slice => .forSlice(!ptr.flags.is_mutable, false),
     };
     return .{ .passing = passing, .elem = info.data.elem_type };
 }

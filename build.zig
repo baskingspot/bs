@@ -170,12 +170,11 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("elf_relocatable", relocatable);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
-    const packed_value = domains.add("compiler/packed_value");
-    packed_value.addImport("types", types);
-    bs2.addImport("packed_value", packed_value);
-    const vector_scan = domains.add("compiler/vector_scan");
-    vector_scan.addImport("types", types);
-    bs2.addImport("vector_scan", vector_scan);
+    inline for (.{ "enum_tags", "packed_value", "pointer_type", "vector_scan" }) |name| {
+        const module = domains.add("compiler/" ++ name);
+        module.addImport("types", types);
+        bs2.addImport(name, module);
+    }
     const names = domains.add("compiler/names");
     names.addImport(frontend.name, frontend.module);
     bs2.addImport("names", names);

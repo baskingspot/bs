@@ -3,8 +3,10 @@ const testing = @import("std").testing;
 const atom = @import("atom");
 
 pub const diagnostic = @import("common/diagnostic/root.zig");
+pub const enum_tags = @import("compiler/enum_tags/root.zig");
 pub const ir = @import("compiler/ir/root.zig");
 pub const packed_value = @import("compiler/packed_value/root.zig");
+pub const pointer_type = @import("compiler/pointer_type/root.zig");
 pub const vector_scan = @import("compiler/vector_scan/root.zig");
 pub const cli = @import("driver/cli/root.zig");
 pub const elf = @import("link/elf/root.zig");
