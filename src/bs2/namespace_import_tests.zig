@@ -368,6 +368,32 @@ test "@hasDecl on a direct import reaches only the selected namespace" {
     try tests.checkScalarRevision(&fresh, image, 19, null);
 }
 
+test "file @This aliases resolve members in the declaring file with the lookup site's visibility" {
+    const lib =
+        \\pub const Self = @This();
+        \\const alias = Self;
+        \\pub const exposed = alias.hidden;
+        \\fn hidden() u8 { return 9; }
+        \\pub fn read() u8 { return alias.hidden(); }
+    ;
+    const caller =
+        \\const api = @import("lib.zig").Self;
+        \\export fn answer() u8 {
+        \\    if (@hasDecl(api, "hidden")) return 1;
+        \\    return api.read() + api.exposed();
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "lib.zig", .bytes = lib },
+    };
+    try tests.checkFiles(&s, &files, "answer", 18);
+    files[0].bytes = "export fn answer() u8 { return @import(\"lib.zig\").Self.hidden(); }";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "answer"));
+}
+
 test "@hasDecl rebinds the namespace and reuses only unchanged answers" {
     const caller =
         \\const chosen = @import("router.zig").target;

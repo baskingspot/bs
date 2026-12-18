@@ -441,6 +441,20 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                     };
                 };
             }
+            if (decl.linkage == .normal and body.len == 2 and ref == body[0].toRef() and
+                p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .this)
+            {
+                // A file-level @This() denotes the declaring file, even through a re-export.
+                if (rest == fields.len) {
+                    if (kind == .alias) return .{ .file = files.by_path.getIndex(file.path).?, .container = .main_struct_inst, .name = null };
+                    return error.ExpectedFunction;
+                }
+                start = .{ .decl = fields[rest] };
+                origin.* = origins[rest];
+                public = file != if (origin.alias) |a| a.file else caller;
+                rest += 1;
+                continue;
+            }
             if (kind == .alias) {
                 // Only follow plain aliases. A final name alone cannot prove
                 // that discarding the initializer preserves its effects.
