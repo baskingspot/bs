@@ -12,6 +12,19 @@ fn build(s: *Session, source: [:0]const u8, filters: []const []const u8) ![]u8 {
     return s.finish();
 }
 
+test "discarding a namespace in a test reaches its unnamed tests" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{"gate"});
+    try testing.expectEqual(null, try s.supply(
+        \\const Box = struct { test {} test "other" {} };
+        \\test "gate" { _ = Box; }
+    ));
+    const selected = s.state.building.tests.?;
+    try testing.expectEqual(2, selected.len);
+    try testing.expectEqualStrings("root.Box.test_0", selected[1].name);
+}
+
 test "file comptime reaches named tests once and replay follows edits and filters" {
     const prefix =
         \\fn same() void {}

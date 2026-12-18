@@ -779,6 +779,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (p.tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(lhs)), "_")) return unsupported;
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(rhs))).?;
             var ref = p.data(inst).un_node.operand;
+            if (try s.discardNamespace(ref)) continue;
             if (isTry(p.tree, rhs)) {
                 if (try s.lowerTry(rhs, ref.toIndex() orelse return unsupported, result, .discard)) return true;
                 continue;
