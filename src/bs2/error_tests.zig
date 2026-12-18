@@ -9,6 +9,74 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returned error set call compares by name in both operand orders" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fail(n: u8) anyerror {
+        \\    if (n == 1) return error.Other;
+        \\    return error.Failure;
+        \\}
+        \\fn get(n: u8) anyerror!i32 {
+        \\    if (n == 0) return 0;
+        \\    return fail(n);
+        \\}
+        \\fn matches(want: anyerror, n: u8) bool { return want == get(n); }
+        \\export fn start() u8 {
+        \\    if (comptime error.Failure != get(2)) return 2;
+        \\    if (get(0) == error.Missing) return 3;
+        \\    if (get(1) == error.Failure) return 4;
+        \\    return @intFromBool(matches(error.Other, 1));
+        \\}
+    , "start", 1);
+}
+
+test "nested catch maps the last failure without reading a record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { n: i32 };
+        \\fn read(ok: bool) anyerror!R { if (!ok) return error.Wrong; return .{ .n = 3 }; }
+        \\fn get(ok: bool) anyerror!R {
+        \\    _ = read(false) catch read(ok) catch return error.Bad;
+        \\    unreachable;
+        \\}
+        \\fn check(expected: anyerror, result: anytype) u8 {
+        \\    if (result) |_| return 2 else |err| return if (err == expected) 7 else 1;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(error.Bad, get(false)) * 10 + comptime check(error.Bad, get(false)); }", "start", 77);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(error.Bad, get(true)); }", "start", error.ReachedUnreachable);
+}
+
+test "discarded nested catch only runs the next call on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u8 = 0;
+        \\fn next() u8 { trace = trace * 10 + 2; return 3; }
+        \\fn read(n: u8, ok: bool) anyerror!u8 {
+        \\    trace = trace * 10 + n;
+        \\    if (!ok) return error.Wrong;
+        \\    return 7;
+        \\}
+        \\fn choose(a: bool, b: bool) anyerror!u8 {
+        \\    _ = read(1, a) catch read(next(), b) catch return error.Bad;
+        \\    return 9;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = choose(true, false) catch return 1;
+        \\    if (a != 9 or trace != 1) return 2;
+        \\    trace = 0;
+        \\    const b = choose(false, true) catch return 3;
+        \\    if (b != 9 or trace != 123) return 4;
+        \\    trace = 0;
+        \\    _ = choose(false, false) catch |err| return if (err == error.Bad) trace else 5;
+        \\    return 6;
+        \\}
+    , "start", 123);
+}
+
 test "optional error union order distinguishes absent, failed and present zero" {
     var s = Session.init(gpa);
     defer s.deinit();

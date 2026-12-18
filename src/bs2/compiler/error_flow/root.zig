@@ -531,8 +531,16 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
     return .{ .operand = call, .source = source, .defers = defers };
 }
 
+pub const Catch = struct {
+    operand: Inst.Index,
+    source: enum { call, stored, chain },
+    payload: Inst.Ref,
+    traps: bool,
+    capture: bool,
+};
+
 /// A stored operand retains its initializer's ZIR tag. Never repeat it.
-pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?struct { operand: Inst.Index, stored: bool, payload: Inst.Ref, traps: bool, capture: bool } {
+pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?Catch {
     const i = condition.toIndex() orelse return null;
     const test_inst = zir.instructions.get(@backingInt(i));
     const by_ref = test_inst.tag == .is_non_err_ptr;
@@ -542,15 +550,17 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
     if (tree.nodeTag(node) != .@"catch") return error.UnsupportedExpression;
     const operand = unionOperand(zir, test_data.operand, by_ref) orelse return error.UnsupportedExpression;
     const tag = zir.instructions.items(.tag)[@backingInt(operand)];
-    const lhs = tree.nodeData(node).node_and_node[0];
+    var lhs = tree.nodeData(node).node_and_node[0];
+    while (tree.nodeTag(lhs) == .grouped_expression) lhs = tree.nodeData(lhs).node_and_token[0];
     const stored = tree.nodeTag(lhs) == .identifier or (tree.nodeTag(lhs) == .field_access and tag == .field_ptr);
-    if (!stored and (!isCall(tag) or !callSyntax(tree, lhs))) return error.UnsupportedExpression;
+    const chain = tree.nodeTag(lhs) == .@"catch" and tag == .block;
+    if (!stored and !chain and (!isCall(tag) or !callSyntax(tree, lhs))) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));
     const payload_tag: Inst.Tag = if (by_ref) .err_union_payload_unsafe_ptr else .err_union_payload_unsafe;
     if (payload.tag != payload_tag or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
     return .{
         .operand = operand,
-        .stored = stored,
+        .source = if (stored) .stored else if (chain) .chain else .call,
         .payload = yes[0].toRef(),
         .traps = tree.nodeTag(tree.nodeData(node).node_and_node[1]) == .unreachable_literal,
         .capture = tree.tokenTag(tree.nodeMainToken(node) + 1) == .pipe,
