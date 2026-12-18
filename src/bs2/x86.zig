@@ -46,6 +46,22 @@ const Frame = struct {
         try f.reserve(ref);
     }
 
+    // Store a backedge result directly over its old loop parameter when
+    // neither the remaining arithmetic nor another copy needs the old value.
+    fn reuseLoopSlots(f: *Frame, first: ir.Ref, refs: []const ir.Ref, start: usize, end: usize) void {
+        next: for (refs, first..) |ref, dst| {
+            if (ref < start or f.slots[ref] != 0) continue;
+            if (f.values[ref].kind != .binary and f.values[ref].kind != .call) continue;
+            if (std.mem.findScalar(ir.Ref, refs, @intCast(dst)) != null) continue;
+            for (f.values[ref + 1 .. end]) |v| switch (v.kind) {
+                .constant => {},
+                .binary => |b| if (b.lhs == dst or b.rhs == dst) continue :next,
+                else => continue :next,
+            };
+            f.slots[ref] = f.slots[dst];
+        }
+    }
+
     fn plan(f: *Frame, input: ir.Function) !void {
         @memset(f.slots, 0);
         var outgoing: u32 = 0;
@@ -123,21 +139,23 @@ const Frame = struct {
                 }
                 f.rax = @intCast(i);
             }
-            start = block.end;
             switch (block.exit) {
                 .trap => {},
                 .ret => |ref| try f.use(ref, false),
                 .jump => |j| try f.use(j.value, false),
                 .enter, .repeat => |t| {
                     // Parallel copies can load their sources in any order.
+                    const refs = input.arguments[t.start..][0..t.len];
+                    if (block.exit == .repeat and t.len > 1) f.reuseLoopSlots(input.blocks[t.target - 1].end, refs, start, block.end);
                     if (t.len > 1) f.rax = null;
-                    for (input.arguments[t.start..][0..t.len]) |ref| try f.use(ref, false);
+                    for (refs) |ref| try f.use(ref, false);
                 },
                 .branch => |b| {
                     try f.use(b.lhs, false);
                     try f.reserve(b.rhs);
                 },
             }
+            start = block.end;
         }
         // All calls share the bottom of the frame. Padding goes above the arguments.
         f.size += outgoing * 8;
@@ -283,6 +301,7 @@ const Emitter = struct {
             var dst = i;
             while (readers[dst] == 0) {
                 readers[dst] = done;
+                if (e.frame.slots[refs[dst]] == e.frame.slots[first + dst]) break;
                 try e.load(refs[dst]);
                 try e.store(first + dst);
                 dst = refs[dst] -% first;
@@ -775,6 +794,49 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         if (block.line) |line| try e.record(exit_offset, line);
     }
     return .{ .bytes = e.bytes.items, .rows = e.rows.items, .rel32 = rel32 };
+}
+
+test "loop updates reuse dead parameter slots but preserve later reads and parallel copies" {
+    const testing = std.testing;
+    const param: ir.Value = .{ .width = .dword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } };
+    // After one trip from (0, 1), return old i + 1, 1 + old i, j + 1, or old i.
+    for ([_]ir.Ref{ 2, 1, 3, 4 }, [_]u32{ 1, 1, 2, 0 }) |later, expected| {
+        const values = [_]ir.Value{
+            .{ .width = .dword, .kind = .{ .constant = 0 } },
+            .{ .width = .dword, .kind = .{ .constant = 1 } },
+            param,
+            param,
+            .{ .width = .dword, .kind = .{ .binary = .{ .op = .add, .lhs = 2, .rhs = 1 } } },
+            .{ .width = .dword, .kind = .{ .binary = .{ .op = .add, .lhs = later, .rhs = if (later == 1) 2 else 1 } } },
+        };
+        const input: ir.Function = .{
+            .values = &values,
+            .arguments = &.{ 0, 1, 4, if (later == 4) 2 else 5 },
+            .blocks = &.{
+                .{ .end = 2, .exit = .{ .enter = .carry(1, 0, 2) } },
+                .{ .end = 4, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 2, .rhs = 1, .yes = 2, .no = 3 } } },
+                .{ .end = 6, .exit = .{ .repeat = .carry(1, 2, 2) } },
+                .{ .end = 6, .exit = .{ .ret = 3 } },
+            },
+            .result = .dword,
+        };
+        try input.validate();
+        var slots: [values.len]i32 = undefined;
+        var frame: Frame = .{ .values = &values, .slots = &slots };
+        try frame.plan(input);
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const code = try emit(arena.allocator(), input);
+            const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            defer std.posix.munmap(page);
+            @memcpy(page, code.bytes);
+            try std.process.protectMemory(page, .{ .read = true, .execute = true });
+            const run: *const fn () callconv(.c) u32 = @ptrCast(page.ptr);
+            try testing.expectEqual(expected, run());
+        }
+        try testing.expectEqual(later == 3, slots[2] == slots[4]);
+    }
 }
 
 test "Debug Zig calls through a SysV wrapper into Debug Zig with three stack arguments" {
