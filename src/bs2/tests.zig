@@ -1640,6 +1640,95 @@ test "test selection changes the roots even with unchanged files" {
     try testing.expectEqual(0, s.committed.?.units.count());
 }
 
+test "while without mutable locals selects a scalar exit and types earlier literals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn pick(n: u8) i32 {
+        \\    const x = while (n != 0) {
+        \\        if (n == 1) break -300;
+        \\        break 500;
+        \\    } else @as(i32, 1000);
+        \\    return x;
+        \\}
+        \\export fn main() u8 {
+        \\    if (pick(0) != 1000) return 1;
+        \\    if (pick(1) != -300) return 2;
+        \\    if (pick(2) != 500) return 3;
+        \\    return while (true) { break 69; };
+        \\}
+    , "main");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 69 });
+}
+
+test "while results evaluate only the chosen exit and preserve the last writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\var calls: u8 = 0;
+        \\fn check(i: u8, n: u8) bool { calls += 1; return i < n; }
+        \\fn hit(sum: u8) u8 { calls += 10; return sum + 7; }
+        \\fn miss(sum: u8, bonus: u8) u8 { calls += 30; return sum + bonus; }
+        \\export fn pick(n: u8, stop: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    var sum: u8 = 0;
+        \\    const result = while (check(i, n)) : (i += 1) {
+        \\        if (i == 1) continue;
+        \\        sum += i + 1;
+        \\        if (i == stop) break hit(sum);
+        \\    } else miss(sum, 17);
+        \\    return result + i * 10 + sum;
+        \\}
+        \\export fn main() u8 { return pick(4, 2) + pick(3, 1) + calls; }
+    , "main");
+    const replay = try s.state.building.units.get("pick").?.state.ready.prepareReplay();
+    var scratch: [64]u64 = undefined;
+    for (0..5) |n| for (0..5) |stop| {
+        const hit = stop < n and stop != 1;
+        const i = if (hit) stop else n;
+        const visits = i + @intFromBool(hit);
+        const sum = visits * (visits + 1) / 2 - @as(usize, if (visits >= 2) 2 else 0);
+        // Exactly i + 1 guard calls, then one exit call. The exit arms
+        // have different arities so a swapped call cannot pass replay.
+        var guards: [5][2]u64 = undefined;
+        var calls: [6]ir.Call = undefined;
+        for (0..i + 1) |j| {
+            guards[j] = .{ j, n };
+            calls[j] = .{ .arguments = &guards[j], .result = @intFromBool(j < n) };
+        }
+        const exit = [_]u64{ sum, 17 };
+        const result = sum + @as(usize, if (hit) 7 else 17);
+        calls[i + 1] = .{ .arguments = exit[0..if (hit) @as(usize, 1) else 2], .result = result };
+        errdefer print("n={d} stop={d}\n", .{ n, stop });
+        try testing.expectEqual(result + i * 10 + sum, try replay.execute(&.{ n, stop }, calls[0 .. i + 2], &scratch, 64));
+    };
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 137 });
+}
+
+test "while true carries the break value without charging a repeat for break" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn count(n: u16) u16 {
+        \\    var i: u16 = 0;
+        \\    const x = while (true) : (i += 1) {
+        \\        if (i < n) continue;
+        \\        break i;
+        \\    };
+        \\    return x;
+        \\}
+    ;
+    // One call and 999 continues exactly consume the default quota.
+    const image = try s.compile(source ++ "export fn main() u16 { const x = comptime count(999); return x - 900; }", "main");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 99 });
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(source ++ "export fn main() u16 { const x = comptime count(1000); return x; }", "main"));
+}
+
 test "loop guards see the updated value and retain parameters across calls" {
     var s = Session.init(gpa);
     defer s.deinit();

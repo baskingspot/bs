@@ -131,7 +131,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
 pub fn loopControl(tree: Ast, node: Node) bool {
     if (tree.nodeTag(node) != .@"break" and tree.nodeTag(node) != .@"continue") return false;
     const label, const operand = tree.nodeData(node).opt_token_and_opt_node;
-    return label == .none and operand == .none;
+    return label == .none and (operand == .none or tree.nodeTag(node) == .@"break");
 }
 
 pub fn assignment(tree: Ast, node: Node) bool {

@@ -366,7 +366,7 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
             .ensure_result_used => {
                 if (tree.fullFor(stmt) != null) {
                     const loop = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-                    try s.lowerLoop(stmt, loop, .plain_void);
+                    try s.lowerLoop(stmt, loop, .plain_void, null);
                     continue;
                 }
                 if (tree.nodeTag(stmt) == .@"try") {
@@ -832,7 +832,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     store = null;
                 }
                 const pending = s.early_returns.items.len;
-                try s.lowerLoop(stmt, block, result);
+                try s.lowerLoop(stmt, block, result, null);
                 if (pending != s.early_returns.items.len) return error.UnsupportedBody;
                 continue;
             }
@@ -1210,6 +1210,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
         .elem_ptr_load, .slice_start, .slice_end => return s.lowerSubscript(i, depth),
         .struct_init, .array_init, .struct_init_empty => return s.aggregateInit(i, depth, null),
         .block => return s.conditionalValue(i, depth, arg_type),
+        .loop => return s.loopValue(i, depth, arg_type),
         .switch_block => {
             if (try s.typeSwitch(i)) |sel| return s.infer(try sel.expression(p.zir, i), depth + 1, arg_type);
             return .{ .integer = try s.switchValue(i, depth, arg_type) };
@@ -1735,7 +1736,57 @@ fn checkCounter(s: *Sema, counter: Inst.Bin) !void {
     if (counter.rhs != .zero_usize or p.tag(alloc) != .alloc or p.data(alloc).un_node.operand != .usize_type) return error.UnsupportedBody;
 }
 
-fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result) !void {
+const LoopValue = struct {
+    depth: u32,
+    arg_type: ?Int,
+    ty: ?Program.Scalar = null,
+    ref: ir.Ref = undefined,
+    literals: std.ArrayList(struct { ref: ir.Ref, n: i128 }) = .empty,
+
+    fn arm(v: *LoopValue, s: *Sema, operand: Inst.Ref) !ir.Ref {
+        const local = try s.infer(operand, v.depth + 1, v.arg_type);
+        // A later break or the else arm can supply a literal's type.
+        if (local == .integer and local.integer == .literal) {
+            const ref = try s.add(undefined);
+            try v.literals.append(s.arena, .{ .ref = ref, .n = local.integer.literal });
+            return ref;
+        }
+        const ty, const ref = try local.scalarArgument();
+        if (v.ty) |prior| {
+            if (!std.meta.eql(prior, ty)) return error.TypeMismatch;
+        } else v.ty = ty;
+        return ref;
+    }
+
+    fn finish(v: *LoopValue, s: *Sema, seed: ir.Ref, active: ir.Ref, fallback: ?Inst.Ref) !void {
+        const param = v.ref;
+        if (fallback) |operand| {
+            const zero = try s.coerce(.{ .literal = 0 }, byte);
+            const split = (try s.compare(.neq, active, zero, byte)).runtime;
+            const yes = try s.endArm(try v.arm(s, operand));
+            try s.beginElse(split);
+            const no = try s.endArm(param);
+            const ty = v.ty orelse return error.UnsupportedExpression;
+            v.ref = try s.merge(split, yes, no, ty.storage());
+        }
+        const ty = v.ty orelse return error.UnsupportedExpression;
+        for (v.literals.items) |literal| {
+            if (ty != .integer) return error.TypeMismatch;
+            s.values.items[literal.ref] = try s.constant(literal.n, ty.integer);
+        }
+        s.values.items[seed].width = ty.storage();
+        s.values.items[param].width = ty.storage();
+    }
+};
+
+fn loopValue(s: *Sema, block: Inst.Index, depth: u32, arg_type: ?Int) !Local {
+    const node = s.file.program.data(block).pl_node.src_node.toAbsolute(s.baseline);
+    var value: LoopValue = .{ .depth = depth, .arg_type = arg_type };
+    try s.lowerLoop(node, block, .plain_void, &value);
+    return Local.typed(value.ty.?, value.ref);
+}
+
+fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, value: ?*LoopValue) !void {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     const each = if (p.tree.fullFor(stmt) != null) try iteration.decode(p.tree, p.zir, stmt, block, &buf) else null;
@@ -1747,12 +1798,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var parts: [2][]const Inst.Index = undefined;
     var continue_block: ?Inst.Index = null;
     var ends_break = false;
+    var fallback: ?Inst.Ref = null;
     // Only assignments can change the environment in this body. No new
     // variables can invalidate pointers into the table during lowering.
     var carried: [ir.max_loop_values]*ir.Ref = undefined;
     var len: u8 = 0;
     var snapshot: Inst.Ref = .none;
     if (each) |e| {
+        if (value != null) return error.UnsupportedExpression;
         if (e.range_end) |stop| {
             // Snapshot both bounds before the header. A descending range
             // overflows usize even if its body would immediately break.
@@ -1777,7 +1830,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         len = 1;
         parts = .{ e.body, &.{} };
     } else {
-        const loop = try p.loopUpdates(block, stmt);
+        const loop = try p.loopUpdates(block, stmt, value != null);
+        fallback = loop.fallback;
         condition_ref = loop.condition_ref;
         parts = loop.parts;
         continue_block = loop.continue_block;
@@ -1787,7 +1841,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     for (parts) |part| for (part) |inst| {
         const action = if (p.tag(inst) == .ensure_result_used) (try p.ifStatement(inst)).action else inst;
         if (p.tag(inst) == .ensure_result_used and p.tag(action) == .@"break") {
-            const target = try p.voidTarget(action);
+            const target = if (value != null) try p.breakTarget(action) else try p.voidTarget(action);
             if (target == block) has_break = true else if (target != continue_block) return error.UnsupportedBody;
         }
         if (p.tag(action) != .store_node) continue;
@@ -1812,6 +1866,20 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         carried[len] = current;
         len += 1;
     };
+    var seed: ir.Ref = undefined;
+    if (value) |v| {
+        if (!has_break) return error.UnsupportedBody;
+        if (len + 2 > carried.len) {
+            s.reason = .{ .loop_limit = carried.len - 2 };
+            return error.TooManyLoopValues;
+        }
+        // The payload is observable only after a break clears active.
+        // Its width is known once all exit expressions have been lowered.
+        seed = try s.coerce(.{ .literal = 0 }, byte);
+        v.ref = seed;
+        carried[len] = &v.ref;
+        len += 1;
+    }
     if (len == 0) return error.UnsupportedBody;
     // Route breaks through the same parallel copies as every other back
     // edge. A cleared flag skips the entire condition, including calls.
@@ -1852,6 +1920,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (e.index) |capture| try s.bindConst(capture, .{ .integer = Operand.typed(usize_type, index) });
     };
     const first_binding = s.bindings.items.len;
+    var terminal: ?Inst.Index = null;
     for (parts[0]) |inst| {
         switch (p.tag(inst)) {
             .dbg_var_val => try s.bindLocal(p.data(inst).str_op.operand),
@@ -1863,17 +1932,21 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     if (try s.lowerIf(cond, result)) return error.UnsupportedBody;
                     continue;
                 }
-                const exits = try p.voidTarget(cond.action) == block;
+                const exits = try p.breakTarget(cond.action) == block;
                 const test_edge = try s.branch(cond.condition, 0);
                 if (test_edge == .known) {
                     if (!test_edge.known) continue;
                     ends_break = exits;
+                    terminal = cond.action;
                     break;
                 }
                 // The step runs with the values at this continue, not the
                 // later writes on the guard's false edge.
                 var saved: [ir.max_loop_values]ir.Ref = undefined;
                 for (carried[0..len], 0..) |current, j| saved[j] = current.*;
+                if (exits) if (value) |v| {
+                    v.ref = try v.arm(s, p.data(cond.action).@"break".operand);
+                };
                 _ = try s.repeatLoop(header, carried[0..len], parts[1], limit, exits, result);
                 for (carried[0..len], 0..) |current, j| current.* = saved[j];
                 try s.beginElse(test_edge.runtime);
@@ -1881,6 +1954,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             else => {},
         }
     }
+    if (ends_break) if (value) |v| {
+        const exit = terminal orelse parts[0][parts[0].len - 1];
+        v.ref = try v.arm(s, p.data(exit).@"break".operand);
+    };
     const back = try s.repeatLoop(header, carried[0..len], parts[1], limit, ends_break, result);
     // A call can write through an alias of the by-value iterable.
     if (snapshot != .none) for (s.bindings.items[first_binding..]) |binding| {
@@ -1895,6 +1972,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         s.values.items[param].kind.loop_param = .{ .entry = header - 1, .guard = edge.runtime, .back = back };
     }
     try s.beginElse(edge.runtime);
+    if (value) |v| try v.finish(s, seed, active, fallback);
 }
 
 fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const Inst.Index, limit: ?ir.Ref, exits: bool, result: Program.Result) !ir.Ref {
@@ -2194,7 +2272,7 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
-        .call, .field_call, .elem_ptr_load, .block, .block_comptime, .load => {
+        .call, .field_call, .elem_ptr_load, .block, .loop, .block_comptime, .load => {
             const local = try s.infer(condition, depth, null);
             if (local == .boolean) return local.boolean;
             s.rejected = .{ .ref = condition, .value = local };
@@ -2266,7 +2344,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             return .{ .known = s.values.items[local.boolean].kind.constant != 0 };
         },
-        .call, .field_call, .elem_ptr_load, .block, .block_comptime, .load => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
+        .call, .field_call, .elem_ptr_load, .block, .loop, .block_comptime, .load => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             // AstGen wraps arms of a generic boolean return in @as(ret_type, ...).
@@ -3250,8 +3328,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             if (try s.typeSwitch(i)) |sel| return s.expression(try sel.expression(p.zir, i), depth + 1, arg_type);
             return s.switchValue(i, depth, arg_type);
         },
-        .block => {
-            const local = try s.conditionalValue(i, depth, arg_type);
+        .block, .loop => {
+            const local = try s.infer(ref, depth, arg_type);
             return if (local == .integer) local.integer else error.TypeMismatch;
         },
         else => return error.UnsupportedExpression,
