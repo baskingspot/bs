@@ -899,6 +899,7 @@ pub const Dependency = struct {
 
     const Kind = union(enum) {
         call: Program.Signature,
+        extern_address: []const u8,
         math: []const u8,
         data: Program.Array,
         string: String,
@@ -3130,7 +3131,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
         const binding = switch (old.kind) {
-            .math, .error_name, .error_base, .error_strings => Binding{ .dependency = old, .decl = s.caller, .reached = &.{} },
+            .extern_address, .math, .error_name, .error_base, .error_strings => Binding{ .dependency = old, .decl = s.caller, .reached = &.{} },
             .literal_aggregate => Binding{
                 .dependency = old,
                 .reached = &.{},
@@ -3216,7 +3217,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                     },
                     .global => |global| if (next != .global or global.indirect != next.global.indirect or global.read_only != next.global.read_only or
                         global.alignment != next.global.alignment or !global.ty.same(next.global.ty)) break,
-                    .call, .math, .error_name, .error_base, .error_strings, .literal_aggregate => unreachable,
+                    .call, .extern_address, .math, .error_name, .error_base, .error_strings, .literal_aggregate => unreachable,
                 }
                 current.dependency.observed = old.observed;
                 break :blk current;
@@ -11177,6 +11178,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .bool_br_and, .bool_br_or, .has_decl, .has_field => true,
         .extended => blk: {
             const opcode = p.data(i).extended.opcode;
+            if (opcode == .builtin_extern) return s.externAddress(i, depth);
             if (opcode == .c_va_arg) return s.vaArg(i);
             if (opcode == .cmpxchg) return s.lowerCmpxchg(i, depth);
             if (opcode == .struct_decl and p.zir.getStructDecl(i).captures.len == 0)
@@ -12378,6 +12380,96 @@ fn callbackBinding(s: *Sema, value: Callback, use: FunctionUse) !Binding {
     return s.bindFunctionAddress(.decl(key.name), s.callbackScope(value), use);
 }
 
+fn externType(slot: ?*const Local) !Program.TypeValue {
+    const ty = slot orelse return error.UnsupportedSignature;
+    if (ty.* != .type_value or ty.type_value != .ref) return error.UnsupportedSignature;
+    return ty.type_value;
+}
+
+fn externString(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?[]const u8 {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    if (ref == .null_value) return null;
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return error.TypeMismatch;
+    switch (p.tag(i)) {
+        .as_node => {
+            const cast = p.storeOperands(i);
+            if (p.tag(cast.lhs.toIndex() orelse return error.TypeMismatch) != .struct_init_field_type) return error.TypeMismatch;
+            return s.externString(cast.rhs, depth + 1);
+        },
+        .switch_block => {
+            const operand = p.zir.getSwitchBlock(i).main_operand;
+            if (operand.toIndex()) |op| if (error_flow.isCall(p.tag(op))) try s.bindLocal(operand);
+            const sel = try s.typeSwitch(i) orelse return error.RuntimeArgument;
+            defer s.endSelection(i, sel);
+            return s.externString(try sel.expression(p.zir, i), depth + 1);
+        },
+        .array_cat => {
+            const bin = p.storeOperands(i);
+            const lhs = try s.externString(bin.lhs, depth + 1) orelse return error.TypeMismatch;
+            const rhs = try s.externString(bin.rhs, depth + 1) orelse return error.TypeMismatch;
+            return try std.mem.concat(s.arena, u8, &.{ lhs, rhs });
+        },
+        else => return try s.stringArgument(ref, depth + 1),
+    }
+}
+
+fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
+    if (s.evaluation.depth != 0) return error.ComptimeExtern;
+    const p = &s.file.program;
+    const bin = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
+    const ptr = (try p.typeOperand(bin.lhs)).toIndex() orelse return error.UnsupportedSignature;
+    if (p.tag(ptr) != .ptr_type) return error.UnsupportedSignature;
+    const ty = p.data(ptr).ptr_type;
+    if (ty.size != .one or @as(u8, @bitCast(ty.flags)) != 0) return error.UnsupportedSignature;
+    const child = p.zir.extraData(Inst.PtrType, ty.payload_index).data.elem_type;
+    const value = try s.infer(child, depth + 1, null);
+    if (value != .function_type) return error.UnsupportedSignature;
+    const proto = value.function_type;
+    if (proto.convention != .c) return error.UnsupportedCallConv;
+    if (proto.varargs) return error.UnsupportedVarArgs;
+    const result = try externType(proto.result);
+    const sig = try s.arena.create(Program.Signature);
+    const ret: Program.Result = if (result.is(.void_type))
+        .plain_void
+    else if (result.extendedFloat())
+        .{ .extended = result.ref }
+    else
+        .{ .scalar = try result.scalar() };
+    sig.* = .init(proto.params.len, ret, &.{});
+    sig.c_abi = true;
+    sig.floats.result = sig.result == .scalar and sig.result.scalar == .float;
+    for (proto.params, 0..) |param, index| {
+        if (param.is_comptime or param.is_noalias) return error.UnsupportedSignature;
+        const arg = try externType(param.ty);
+        const scalar = if (arg.extendedFloat()) sig.extendedParameter(index, arg.ref) else try arg.scalar();
+        sig.passing[index] = .value;
+        sig.setElement(index, .{ .scalar = scalar });
+    }
+
+    const options = (try p.typeOperand(bin.rhs)).toIndex() orelse return error.UnsupportedExpression;
+    var fields: [@typeInfo(std.lang.ExternOptions).@"struct".field_names.len]aggregate.InitField = undefined;
+    const literal = try aggregate.structInit(&p.zir, options, &fields);
+    var name: ?[]const u8 = null;
+    for (literal.fields, 0..) |field, index| {
+        for (literal.fields[0..index]) |prev| if (std.mem.eql(u8, prev.name, field.name)) return error.DuplicateField;
+        if (std.mem.eql(u8, field.name, "name")) {
+            name = try s.externString(field.operand, depth + 1) orelse return error.TypeMismatch;
+        } else if (std.mem.eql(u8, field.name, "library_name")) {
+            if (try s.externString(field.operand, depth + 1) != null) return error.UnsupportedLibrary;
+        } else if (std.mem.eql(u8, field.name, "linkage")) {
+            if (!std.mem.eql(u8, try literalName(p, field.operand), "strong")) return error.UnsupportedLinkage;
+        } else return error.UnsupportedExpression;
+    }
+    const symbol = name orelse return error.MissingMember;
+    if (symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidSymbol;
+    // The linker reserves colon-qualified names for file-local definitions.
+    if (std.mem.findScalar(u8, symbol, ':') != null) return error.UnsupportedLinkage;
+    var binding = s.inlineData(.{ .extern_address = symbol });
+    binding.dependency.function_address = true;
+    return .{ .function_pointer = .{ .signature = sig, .ptr = try s.dataAddress(binding) } };
+}
+
 fn runtimeCallback(s: *Sema, value: Callback) !FunctionPointer {
     if (s.evaluation.depth != 0) return error.RuntimeArgument;
     const binding = try s.callbackBinding(value, .infer);
@@ -12391,7 +12483,8 @@ fn localCallee(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     if (try s.findLocal(ref)) |value| return value;
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
-    if (p.tag(i) == .load or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
+    const extern_symbol = p.tag(i) == .extended and p.data(i).extended.opcode == .builtin_extern;
+    if (extern_symbol or p.tag(i) == .load or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
         const value = try s.infer(ref, depth + 1, null);
         return value;
     }
@@ -26077,6 +26170,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     try s.arguments.appendSlice(s.arena, inputs);
     return s.add(.{ .width = sig.result.storage(), .kind = .{ .call = .{
         .target = target,
+        .quad_result = frame.quad_result,
         .variadic = sig.variadic,
         .start = start,
         .len = @intCast(inputs.len),
@@ -26565,6 +26659,7 @@ const CallOperand = struct {
 // has run. A nested call can change the contents of earlier pointer arguments.
 const CallArguments = struct {
     layout: Program.CallLayout = .empty,
+    quad_result: ?ir.Ref = null,
     inputs: [ir.max_arguments]ir.Ref = undefined,
     signed: std.bit_set.Static(ir.max_arguments) = .empty,
     placeholders: std.bit_set.Static(Program.max_parameters) = .empty,
@@ -26667,7 +26762,11 @@ const CallArguments = struct {
                 s.extended_argument = .{ .call = op.call.toRef(), .ty = target };
                 break :blk try s.extendedOperand(target, if (op.value) |v| v.* else try s.inferArgument(op.call, arg, depth + 1));
             } else if (op.value) |v| try s.wideOperand(v.*, int) else try s.wideValue(arg, depth + 1, int);
-            a.inputs[slot..][0..2].* = .{ value.lo, value.hi };
+            if (a.layout.vectors.isSet(slot)) {
+                const ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 });
+                try s.storePair(ptr, 0, value.lo, value.hi);
+                a.inputs[slot] = ptr;
+            } else a.inputs[slot..][0..2].* = .{ value.lo, value.hi };
         } else if (sig.error_params.isSet(index)) {
             a.inputs[slot] = if (sig.aggregate_info[index].error_type) |dest| blk: {
                 if (dest.* == .optional_error) break :blk try s.optionalErrorWord(dest.optional_error, try s.infer(arg, depth + 1, null));
@@ -26848,7 +26947,12 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         op.enum_type = params.enums[index];
         _ = try frame.lower(s, sig, &op, span, depth);
     }
-    const output = try frame.finish(s, sig.result, ctx.payload);
+    if (sig.c_abi and sig.result == .extended) {
+        if (sig.result.extended != .f128_type) return error.UnsupportedCallConv;
+        frame.quad_result = try s.stackSpace(.{ .size = 16, .alignment = 16 });
+    }
+    var output = try frame.finish(s, if (frame.quad_result == null) sig.result else null, ctx.payload);
+    if (frame.quad_result) |ptr| output.result_ptr = try s.fieldPtr(ptr, 8);
     if (s.query_depth == 0) s.retention.calls_indirect = true;
     if (s.retention.check_indirect == null) s.retention.check_indirect = output.borrow.check;
     const raw = try s.callValue(callee.ptr, sig, &frame);
@@ -28700,7 +28804,8 @@ fn scalarMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Reas
 fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
     const slot = try s.arena.create(Local);
     const p = &s.file.program;
-    slot.* = if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .ptr_type) try s.infer(ref, 0, null) else try s.reflectionBinding(ref);
+    const tag = if (ref.toIndex()) |i| p.tag(i) else null;
+    slot.* = if (tag == .ptr_type or tag == .call or tag == .field_call) try s.infer(ref, 0, null) else try s.reflectionBinding(ref);
     _ = try typeId(slot.*);
     return slot;
 }

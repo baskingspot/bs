@@ -517,7 +517,7 @@ pub const FloatAbi = struct {
         if (abi.args.findLastSet()) |last| if (last >= len) return error.InvalidRef;
         if (abi.vectors.findLastSet()) |last| if (last >= len) return error.InvalidRef;
         if (abi.vectors.intersectWith(abi.args).count() != 0) return error.InvalidRef;
-        if (abi.result and result != .dword and result != .qword) return error.WidthMismatch;
+        if (abi.result and result == .byte) return error.WidthMismatch;
     }
 };
 pub const max_join_values = 16;
@@ -562,6 +562,8 @@ pub const Value = struct {
         call: struct {
             /// Qword callee address, or null for a direct binding by site.
             target: ?Ref = null,
+            /// External binary128: save XMM0 here and yield its low word.
+            quad_result: ?Ref = null,
             variadic: bool = false,
             start: Ref,
             len: u8,
@@ -927,7 +929,7 @@ pub const Function = struct {
             switch (v.kind) {
                 .parameter => |slot| {
                     if (index != 0 or slot != i or slot != parameters or slot >= max_arguments) return error.InvalidRef;
-                    if (floats.args.isSet(slot) and v.width != .dword and v.width != .qword) return error.WidthMismatch;
+                    if (floats.args.isSet(slot) and v.width == .byte) return error.WidthMismatch;
                     if (floats.vectors.isSet(slot) and v.width != .qword) return error.WidthMismatch;
                     parameters += 1;
                 },
@@ -1047,6 +1049,11 @@ pub const Function = struct {
                     if (call.target) |ref| {
                         if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
                     }
+                    if (call.quad_result) |ptr| {
+                        if (call.target == null or call.floats.result or v.width != .qword) return error.InvalidRef;
+                        try f.vectorAddress(chain, index, i, ptr, .word);
+                        if (f.values[ptr].kind != .alloc) return error.InvalidRef;
+                    }
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
                     try call.floats.validate(call.len, v.width);
                     if (call.signed.findLastSet()) |last| if (last >= call.len) return error.InvalidRef;
@@ -1057,7 +1064,7 @@ pub const Function = struct {
                             continue;
                         }
                         const width = try f.widthOf(chain, index, i, ref);
-                        if (call.floats.args.isSet(slot) and width != .dword and width != .qword) return error.WidthMismatch;
+                        if (call.floats.args.isSet(slot) and width == .byte) return error.WidthMismatch;
                     }
                 },
                 .client_request => |request| {
@@ -1381,7 +1388,8 @@ pub const Function = struct {
                         raiseQuota(quota, budget.branches_left orelse return error.UnsupportedExecution, requested);
                         break :blk 0;
                     },
-                    .call => {
+                    .call => |call| {
+                        if (call.quad_result != null) return error.UnsupportedExecution;
                         try budget.chargeBranch();
                         frame.block = index;
                         frame.next = @intCast(i + 1);

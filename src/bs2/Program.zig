@@ -3834,6 +3834,7 @@ pub const Signature = struct {
     indirect_vectors: [max_parameters]?u8,
     count: u8,
     variadic: bool,
+    c_abi: bool,
     result: Result,
     instance: []const Argument,
     // Explicit align(1) and the x86 default are distinct pointer types
@@ -3870,6 +3871,7 @@ pub const Signature = struct {
             .indirect_vectors = @splat(null),
             .count = @intCast(count),
             .variadic = false,
+            .c_abi = false,
             .result = result_type,
             .instance = instance,
         };
@@ -4557,6 +4559,11 @@ pub const Signature = struct {
             return .{ .start = start, .len = next.count - start };
         }
         if (!sig.runtime(index)) return layout.place(.erased);
+        // SysV binary128 occupies one full XMM slot, unlike bs's private pair.
+        if (sig.c_abi and sig.extended[index] != .none) {
+            if (sig.extended[index] != .f128_type) return error.UnsupportedCallConv;
+            return layout.place(.vector);
+        }
         // Only full-width SIMD values cross the call in an SSE slot. Other
         // private vectors pass one address to a snapshot of the logical lanes.
         const len = sig.vector_lens[index];
@@ -4587,6 +4594,7 @@ pub const Signature = struct {
     }
 
     pub fn setElement(sig: *Signature, index: usize, elem: Element) void {
+        if (sig.c_abi and sig.passing[index] == .value and elem == .scalar and elem.scalar == .float) sig.floats.args.set(index);
         if (elem == .incomplete) {
             sig.incomplete.set(index);
             sig.aggregate_info[index] = .{ .incomplete = elem.incomplete };
@@ -4635,7 +4643,7 @@ pub const Signature = struct {
         return sig.scalars[index];
     }
 
-    fn extendedParameter(sig: *Signature, index: usize, ref: Inst.Ref) Scalar {
+    pub fn extendedParameter(sig: *Signature, index: usize, ref: Inst.Ref) Scalar {
         sig.extended[index] = ref;
         return .{ .integer = ExtendedFloat.carrier(ref) };
     }
@@ -4706,6 +4714,9 @@ pub const Signature = struct {
 
     fn sameParameters(a: *const Signature, b: *const Signature, comptime mode: enum { replay, callback }) bool {
         if (a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
+        // Relinking can reuse equal register layouts. A callback must also
+        // match the declared calling convention, even for integer-only calls.
+        if (mode == .callback and a.c_abi != b.c_abi) return false;
         if (a.variadic != b.variadic or a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
@@ -5438,10 +5449,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         if (info.ret_ty_ref != .void_type) _ = try varArgInt(try intType(info.ret_ty_ref));
         sig.variadic = true;
     }
-    sig.floats.result = decl.linkage != .normal and sig.result == .scalar and sig.result.scalar == .float;
-    // Private functions pass binary16 in integer slots. SysV XMM slots
-    // still support only single and double precision.
-    if (sig.floats.result and sig.result.scalar.float == .word) return error.UnsupportedSignature;
+    sig.c_abi = decl.linkage != .normal;
+    sig.floats.result = sig.c_abi and sig.result == .scalar and sig.result.scalar == .float;
     var layout: CallLayout = .empty;
     for (params, 0..) |param, index| {
         errdefer site.* = .{ .parameter = index };
@@ -5611,10 +5620,6 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             break :blk try resolver.resolve(&sig, index, ref, &passing);
         };
         if (decl.linkage == .@"export" and elem == .record and !passing.isC()) return error.UnsupportedSignature;
-        if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) {
-            if (elem.scalar.float == .word) return error.UnsupportedSignature;
-            sig.floats.args.set(index);
-        }
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
         sig.setElement(index, elem);

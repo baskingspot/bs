@@ -1431,14 +1431,60 @@ test "C float arguments follow their declared slots across a reordered call" {
     return error.MissingCall;
 }
 
+test "@extern resolves a computed name and calls the exported C signature" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn adjust(n: u32, x: f64, y: f32) f64 { return x - y + @as(f64, @floatFromInt(n)); }
+        \\fn Id(comptime T: type) type { return T; }
+        \\fn invoke(comptime T: type) u8 {
+        \\    const f = @extern(*const fn (u32, Id(T), f32) callconv(.c) Id(T), .{
+        \\        .name = switch (Id(T)) { f64 => "ad" ++ "just", else => "wrong" },
+        \\        .library_name = switch (@import("builtin").object_format) { .coff => "other", else => null },
+        \\    });
+        \\    return @intFromFloat(f(7, 39.5, 4.5));
+        \\}
+        \\export fn start() u8 { return invoke(f64); }
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "@extern passes binary16 in an XMM slot and preserves the returned bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn flip(x: f16) f16 { return -x; }
+        \\export fn start() u8 {
+        \\    const f = @extern(*const fn (f16) callconv(.c) f16, .{ .name = "flip", .linkage = .strong });
+        \\    return @intFromBool(@as(u16, @bitCast(f(1.5))) == 0xbe00);
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 1 });
+}
+
+test "@extern keeps undefined symbols, libraries and linkage distinct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const f = @extern(*const fn () callconv(.c) u8, .{ .name = ";
+    const suffix = " }); return f(); }";
+    try testing.expectError(error.MissingSymbol, s.compile(prefix ++ "\"absent\"" ++ suffix, "start"));
+    try testing.expectError(error.ArgumentCount, s.begin(prefix ++ "\"absent\" }); return f(1); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn use(f: *const fn () u8) u8 { return f(); }" ++ prefix ++ "\"start\" }); return use(f); }", "start"));
+    try testing.expectError(error.InvalidSymbol, s.begin(prefix ++ "\"a\\x00b\"" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedLibrary, s.begin(prefix ++ "\"start\", .library_name = \"other\"" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedLinkage, s.begin(prefix ++ "\"start\", .linkage = .weak" ++ suffix, "start"));
+}
+
 test "unsupported float signatures and implicit reinterpretation stay rejected" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const start = "export fn start() u8 { return 0; }";
     try testing.expectError(error.UnsupportedEntry, s.begin("export fn start() f64 { return 1.0; }", "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() callconv(.naked) f64 { return 1.0; }" ++ start, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: f16) u16 { return @bitCast(x); }" ++ start, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() f16 { return 1.0; }" ++ start, "start"));
     inline for (.{ "2049", "65536", "@as(f32, 0x1.002p0)" }) |value| {
         try testing.expectError(error.TypeMismatch, s.begin("export fn start() u16 { const x: f16 = " ++ value ++ "; return @bitCast(x); }", "start"));
     }

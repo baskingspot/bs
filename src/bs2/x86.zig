@@ -182,6 +182,7 @@ const Frame = struct {
                     },
                     inline .call, .syscall => |args, tag| {
                         if (tag == .call) {
+                            if (args.quad_result) |ptr| try f.use(ptr, true);
                             if (args.floats.vectors.count() == 0) {
                                 outgoing = @max(outgoing, sysv.stackSlots(args.len, @intCast(args.floats.args.count())));
                             } else {
@@ -1583,7 +1584,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         rel32[relocation] = e.bytes.items.len - 4;
                         relocation += 1;
                     }
-                    if (args.floats.result) try e.fromXmm(v.width, .xmm0);
+                    if (args.quad_result) |ptr| {
+                        try e.load(ptr);
+                        try e.put(.{ .movdqu_m128_rax_xmm = .xmm0 });
+                        try e.fromXmm(.qword, .xmm0);
+                    } else if (args.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
                 .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand, rel32, &relocation),
                 .mul_add => |args| {

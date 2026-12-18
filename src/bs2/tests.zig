@@ -1293,6 +1293,33 @@ test "signed stack arguments and extern results use only their declared bits" {
     }
 }
 
+test "@extern binary128 takes both halves from the C register bank" {
+    if (!native) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn start() u8 {
+        \\    const f = @extern(*const fn (f128, f128) callconv(.c) f128, .{ .name = "mix" });
+        \\    const bits: u128 = @bitCast(f(0x1.000000000000000000000000002ap0, 2.5));
+        \\    return @intFromBool(bits == 0x4000400000000000000000000000002a);
+        \\}
+    , "start");
+    try s.generate();
+    // shufpd xmm0, xmm1, 2; ret. Keep the first low word and the second high word.
+    const obj = try elf_relocatable.link(gpa, &.{.{
+        .name = "mix",
+        .code = "\x66\x0f\xc6\xc1\x02\xc3",
+        .calls = &.{},
+        .file = "mix.s",
+        .line = 1,
+    }}, &.{});
+    defer gpa.free(obj);
+    const image = try s.finishWithInputs(&.{.{ .name = "mix.o", .bytes = obj }}, &.{});
+    defer gpa.free(image);
+    try execute(image, .{ .exited = 1 });
+}
+
 test "extern calls zero-extend narrow arguments in C registers" {
     if (!native) return error.SkipZigTest;
     var heap = simulationHeap();

@@ -385,7 +385,7 @@ const Graph = struct {
                 assert(v.kind.data == cursor);
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
-                    .call, .math => unreachable,
+                    .call, .extern_address, .math => unreachable,
                     .global => blk: {
                         const slot = try g.globals.getOrPut(a, decl.symbol);
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];

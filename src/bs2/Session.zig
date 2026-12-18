@@ -491,6 +491,7 @@ const Snapshot = struct {
                 bindings[index] = binding.dependency;
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
                 const symbol = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
+                    .extern_address => |name| try a.dupe(u8, name),
                     .math => |name| name,
                     .error_name, .error_base => error_flow.Codes.symbol,
                     .error_strings => error_flow.Codes.names_symbol,
@@ -505,6 +506,7 @@ const Snapshot = struct {
                 };
                 switch (binding.dependency.kind) {
                     .call => try queue.demand(binding.decl, binding.dependency.instance_quota),
+                    .extern_address => bindings[index].kind.extern_address = symbol,
                     .math => |name| {
                         if (std.mem.startsWith(u8, name, ir.FloatUnary.prefix)) {
                             s.math = .unary;
