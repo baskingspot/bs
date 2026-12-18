@@ -1,18 +1,20 @@
 const std = @import("std");
 
-const rt = @import("compiler_rt");
-
 const extended = @import("compiler/ir/extended.zig");
 const fused = @import("compiler/ir/fused.zig");
 const Plan = @import("compiler/word_math/root.zig").Plan;
+
+fn symbol(comptime func: *const anyopaque, comptime name: []const u8) void {
+    @export(func, .{ .name = name, .linkage = .weak, .visibility = .hidden });
+}
 
 fn fma16(a: u64, b: u64, c: u64) callconv(.c) u64 {
     return @intCast(fused.bits(f16, a, b, c));
 }
 
 comptime {
-    rt.symbol(&wordMath, "__bs_word_math");
-    rt.symbol(&fma16, "__bs2_fma16");
+    symbol(&wordMath, "__bs_word_math");
+    symbol(&fma16, "__bs2_fma16");
     // Keep the x87 and compiler_rt binary128 ABIs behind a two-word call.
     for (.{ f80, f128 }) |F| {
         const Math = struct {
@@ -23,15 +25,15 @@ comptime {
                 return fused.widen(F, a);
             }
         };
-        rt.symbol(&Math.mulAdd, fused.symbol(F == f128));
-        rt.symbol(&Math.widen, fused.widenSymbol(F == f128));
+        symbol(&Math.mulAdd, fused.symbol(F == f128));
+        symbol(&Math.widen, fused.widenSymbol(F == f128));
         for (std.enums.values(extended.Unary)) |op| {
             const Entry = struct {
                 fn apply(a: u128) callconv(.c) u128 {
                     return op.bits(F, a);
                 }
             };
-            rt.symbol(&Entry.apply, op.symbol(F == f128));
+            symbol(&Entry.apply, op.symbol(F == f128));
         }
         for (std.enums.values(extended.Op)) |op| {
             const Entry = struct {
@@ -39,12 +41,12 @@ comptime {
                     return op.bits(F, a, b);
                 }
             };
-            rt.symbol(&Entry.apply, op.symbol(F == f128));
+            symbol(&Entry.apply, op.symbol(F == f128));
         }
     }
 }
 
-pub const panic = rt.panic;
+pub const panic = std.debug.no_panic;
 
 fn wordMath(dst: [*]u8, lhs: [*]const u8, rhs: [*]const u8, plan: u32) callconv(.c) u64 {
     const p: Plan = @bitCast(plan);

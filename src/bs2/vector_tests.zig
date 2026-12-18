@@ -1536,6 +1536,43 @@ test "rounding a generated extended float vector reads each initialized lane" {
     , "start", 0);
 }
 
+test "extended vector signs and splats compare each magnitude with a runtime bound" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Scalar(comptime T: type) type { return @typeInfo(T).vector.child; }
+        \\fn fill(comptime T: type, x: Scalar(T)) T { return @splat(x); }
+        \\fn check(comptime T: type, x: T, y: f80) u8 {
+        \\    const v = -@max(@abs(x), fill(T, y));
+        \\    const bits: u80 = @bitCast(v[0]);
+        \\    return if (bits == @as(u80, @bitCast(@as(f80, -3)))) 42 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const V = @Vector(1, f80);
+        \\    if (check(V, V{-3}, 2) != 42) return 1;
+        \\    return check(V, V{1}, 3);
+        \\}
+    , "start", 42);
+}
+
+test "vector floor division rounds signed dwords and multiword lanes independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn divide(comptime T: type, a: T, b: T) T { return @divFloor(a, b); }
+        \\fn check(comptime T: type, comptime a: T, comptime b: T) bool {
+        \\    const q = comptime divide(T, a, b);
+        \\    const r = divide(T, a, b);
+        \\    return q[0] == -3 and q[1] == 2 and r[0] == -3 and r[1] == 2;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!check(@Vector(2, i32), .{ -7, 7 }, .{ 3, 3 })) return 1;
+        \\    if (!check(@Vector(2, i160), .{ -7 << 140, 7 }, .{ 3 << 140, 3 })) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "folded extended float vector arguments keep their lanes through a computed result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

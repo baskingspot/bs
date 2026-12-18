@@ -150,7 +150,7 @@ pub fn build(b: *std.Build) void {
     startup.root_module.addAssemblyFile(b.path("src/bs2/test_start.s"));
     const text = b.addObjCopy(startup.getEmittedBin(), .{ .format = .binary, .only_section = ".text" });
     bs2.addAnonymousImport("test_start.bin", .{ .root_source_file = text.getOutput() });
-    mathRuntime(b, bs2, zig_lib_dir);
+    mathRuntime(b, bs2);
     const atom = domains.add("link/atom");
     const objects = domains.add("link/objects");
     const archive = domains.add("link/archive");
@@ -2959,7 +2959,7 @@ fn defaultZigLibDir(b: *std.Build) []const u8 {
 
 /// Use the pinned compiler_rt's range reduction and rounding without a system
 /// libm. Keep the big integer routines out of scalar-only executables.
-fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) void {
+fn mathRuntime(b: *std.Build, bs2: *std.Build.Module) void {
     const rt = b.addObject(.{ .name = "compiler_rt", .use_llvm = true, .root_module = b.createModule(.{
         .root_source_file = b.path("src/bs2/math_runtime.zig"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 } }),
@@ -2971,14 +2971,22 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) v
         .valgrind = false,
         .error_tracing = false,
     }) });
-    rt.root_module.addImport("compiler_rt", b.createModule(.{
-        .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "compiler_rt.zig" }) },
-    }));
     // Otherwise LLVM re-emits the unchanged runtime on each live Debug edit.
     rt.incremental = false;
     rt.link_function_sections = true;
     rt.link_data_sections = true;
     rt.bundle_compiler_rt = false;
+    // Link Zig's normal Debug compiler-rt separately. Importing its sources
+    // into the wrapper adds a checked u7 cast that traps on f128 underflow.
+    const bundled = b.addObject(.{ .name = "math", .use_llvm = true, .root_module = b.createModule(.{
+        .target = rt.root_module.resolved_target.?,
+        .optimize = .debug,
+        .pic = true,
+    }) });
+    bundled.root_module.addObject(rt);
+    bundled.bundle_compiler_rt = true;
+    bundled.link_function_sections = true;
+    bundled.link_data_sections = true;
     const script = b.addWriteFiles().add("runtime.ld", "SECTIONS { /DISCARD/ : { *(.debug*) } }");
     const tool = b.addExecutable(.{ .name = "math_object", .root_module = b.createModule(.{
         .root_source_file = b.path("tools/math_object.zig"),
@@ -3007,7 +3015,7 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) v
             inline for (std.enums.values(extended.Unary)) |op|
                 math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
         }
-        math.addFileArg(rt.getEmittedBin());
+        math.addFileArg(bundled.getEmittedBin());
         math.addArg("-o");
         const trim = b.addRunArtifact(tool);
         trim.addFileArg(math.addOutputFileArg("exports.o"));

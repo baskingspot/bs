@@ -1987,6 +1987,8 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             try s.endReturn((try s.stackWide(pair.wide)).ptr);
             return s.finish(.qword);
         }
+    } else if (emitted.ty == .extended) {
+        result.* = .{ .extended = .{ .ty = emitted.ty.extended, .hi = try s.wordAt(emitted.result_ptr.?, 0) } };
     } else if (emitted.ty.wideOptional()) {
         if (emitted.ty.scalar.optional != .integer) return error.UnsupportedSignature;
         result.* = .{ .wide = .{ .ty = emitted.ty.scalar.optional.integer, .status = emitted.result_ptr orelse return error.UnsupportedSignature } };
@@ -13828,10 +13830,15 @@ fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) ![]const ?i32 {
 
 fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
     if (v.lane.child().extendedFloat()) {
+        const scalar = try s.extendedOperand(v.lane.ref, try s.infer(s.splatOperand(rhs), depth + 1, null));
+        if (s.knownWide(scalar)) |bits| {
+            if (v.len == 0 or v.len > max_vector_lanes) return error.UnsupportedVectorValue;
+            const lanes = try s.arena.alloc(Number, v.len);
+            @memset(lanes, .{ .small = bits });
+            return .{ .vector_arg = .{ .ty = v, .lanes = lanes } };
+        }
         const out = try IndirectVector.init(s, v);
-        const scalar = try s.infer(s.splatOperand(rhs), depth + 1, null);
-        const bits = try s.extendedOperand(v.lane.ref, scalar);
-        for (0..v.len) |j| try s.storePair(out.ptr, @intCast(j * indirectStride(v.lane.child())), bits.lo, bits.hi);
+        for (0..v.len) |j| try s.storePair(out.ptr, @intCast(j * indirectStride(v.lane.child())), scalar.lo, scalar.hi);
         return .{ .indirect_vector = out };
     }
     if (v.lane.child().wordPair()) |ty| {
@@ -13840,7 +13847,7 @@ fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
         lanes[0] = try s.wideValue(rhs, depth + 1, ty);
         return .{ .wide_vector = .{ .len = v.len, .lanes = lanes } };
     }
-    if (v.lane == .layout_int or v.lane.child().extendedFloat()) {
+    if (v.lane == .layout_int) {
         const out = try IndirectVector.init(s, v);
         const value = try s.infer(s.splatOperand(rhs), depth + 1, null);
         try out.write(s, 0, value);
@@ -13895,6 +13902,7 @@ fn foldVectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.Argument.VectorArg, 
             .add, .addwrap, .add_sat => try x.arithmetic(s.arena, .add, y),
             .sub, .subwrap, .sub_sat => try x.arithmetic(s.arena, .sub, y),
             .mul, .mulwrap, .mul_sat => try x.arithmetic(s.arena, .mul, y),
+            .div, .div_trunc, .div_ceil, .div_floor, .div_exact, .mod_rem, .mod, .rem => literalNumber(try s.multiwordMath(tag, null, numberLocal(x), numberLocal(y))).?,
             else => return error.UnsupportedVectorValue,
         };
         lane.* = if (n.fits(ty)) n else switch (tag) {
@@ -13915,11 +13923,6 @@ fn foldVectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.Argument.VectorArg, 
 
 fn vectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.IntVector, b: Program.IntVector) !Local {
     if (a.lane != b.lane or a.refs.len != b.refs.len) return error.TypeMismatch;
-    if (tag == .add_sat or tag == .sub_sat or tag == .mul_sat) {
-        const refs = try s.arena.alloc(ir.Ref, a.refs.len);
-        for (a.refs, b.refs, refs) |l, r, *out| out.* = (try s.arithmetic(null, tag, .typed(a.lane, l), .typed(b.lane, r))).value.ref;
-        return .{ .int_vector = .{ .lane = a.lane, .refs = refs } };
-    }
     if (a.lane.bits() != 32) return error.UnsupportedVectorValue;
     const signed = a.lane.signedness() == .signed;
     const op: ir.Op = switch (tag) {
@@ -13929,7 +13932,11 @@ fn vectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.IntVector, b: Program.In
         .addwrap => .add_wrap,
         .subwrap => .sub_wrap,
         .mulwrap => .mul_wrap,
-        else => return error.UnsupportedVectorValue,
+        else => {
+            const refs = try s.arena.alloc(ir.Ref, a.refs.len);
+            for (a.refs, b.refs, refs) |l, r, *out| out.* = (try s.arithmetic(null, tag, .typed(a.lane, l), .typed(b.lane, r))).value.ref;
+            return .{ .int_vector = .{ .lane = a.lane, .refs = refs } };
+        },
     };
     for (a.refs, b.refs) |l, r| {
         if (s.values.items[l].kind != .constant or s.values.items[r].kind != .constant)

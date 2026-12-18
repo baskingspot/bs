@@ -196,6 +196,7 @@ pub const Outputs = struct {
         direct: Result,
         words: Int,
         vector: Program.Vector,
+        extended: struct { ty: Inst.Ref, hi: ir.Ref },
         wide: struct { ty: Int, status: ir.Ref },
         optional_bytes: ir.Ref,
         record: *const Program.Record,
@@ -308,6 +309,10 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             const lanes = try parent.arena.alloc(Number, v.len);
             for (lanes, 0..) |*lane, j| lane.* = try Number.fromSlot(parent.arena, bytes[j * stride ..][0..stride], ty);
             break :blk .{ .result = .{ .vector = .{ .numbers = .{ .ty = v, .lanes = lanes } } }, .bits = 0 };
+        },
+        .extended => |x| blk: {
+            const raw = @as(u128, machine.scratch[x.hi]) << 64 | bits;
+            break :blk .{ .result = .{ .extended_float = .fromBits(x.ty, raw) }, .bits = 0 };
         },
         .wide => |w| blk: {
             const absent = try graph.mem.load(machine.scratch[w.status], 1) != 0;

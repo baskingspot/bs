@@ -27,6 +27,25 @@ test "computed extended result preserves bits beyond f64 in folded and runtime c
     , "start", 42);
 }
 
+test "generic division preserves both result words and computed float parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Scalar(comptime T: type) type { return T; }
+        \\fn identity(comptime T: type, x: Scalar(T)) T { return x; }
+        \\inline fn quotient(comptime T: type, a: T, b: T) T { return @divFloor(a, b); }
+        \\fn check(comptime T: type, comptime a: T, comptime b: T, want: T) bool {
+        \\    const expected = comptime quotient(T, a, b);
+        \\    return @TypeOf(expected) == T and expected == identity(T, want);
+        \\}
+        \\export fn start() u8 {
+        \\    if (!check(f80, -5, 2, -3)) return 1;
+        \\    if (!check(f128, 0x1.0000000000000000000000000001p113, 2, 0x1.0000000000000000000000000001p112)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "quarter units model signed float division without floating point division" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -128,6 +147,21 @@ test "extended division distinguishes folded modulo from runtime signs and signe
     var scratch: [2048]u64 = undefined;
     const graph = try tests.prepareGraph(&s, "main", &mem);
     try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
+}
+
+test "linked binary128 division truncates an underflowing quotient without trapping" {
+    if (!tests.native) return error.SkipZigTest;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\noinline fn divide(a: f128, b: f128) f128 { return @divTrunc(a, b); }
+        \\export fn start() u8 {
+        \\    const q = divide(-0x1p-16382, 0x1p200);
+        \\    return if (@as(u128, @bitCast(q)) == 1 << 127) 42 else 0;
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    try tests.execute(image, .{ .exited = 42 });
 }
 
 test "float division rejects ambiguous percent and inexact constant quotients" {
