@@ -20,8 +20,7 @@ pub const Operands = union(enum) {
 };
 
 /// Read one valid ZIR instruction without following refs or coercions.
-/// Returns null for other instructions, including fused sentinel slices
-/// and the element operations used by `for`.
+/// Returns null for other instructions, including the element operations used by `for`.
 pub fn read(zir: *const Zir, inst: Inst.Index) ?Operands {
     const i = @backingInt(inst);
     const data = zir.instructions.items(.data);
@@ -31,11 +30,7 @@ pub fn read(zir: *const Zir, inst: Inst.Index) ?Operands {
         .slice_start => .{ .slice_start = zir.extraData(Inst.SliceStart, data[i].pl_node.payload_index).data },
         .slice_end => .{ .slice_end = zir.extraData(Inst.SliceEnd, data[i].pl_node.payload_index).data },
         .slice_sentinel => .{ .slice_sentinel = zir.extraData(Inst.SliceSentinel, data[i].pl_node.payload_index).data },
-        .slice_length => blk: {
-            const slice = zir.extraData(Inst.SliceLength, data[i].pl_node.payload_index).data;
-            if (slice.sentinel != .none) return null;
-            break :blk .{ .slice_length = slice };
-        },
+        .slice_length => .{ .slice_length = zir.extraData(Inst.SliceLength, data[i].pl_node.payload_index).data },
         else => null,
     };
 }
@@ -84,7 +79,7 @@ test "Zig 0.17.1 AstGen preserves base, index and slice bounds" {
     try expectName(&zir, prefix.end, .decl_val, "n");
 }
 
-test "explicit sentinel operands survive decoding; fused sentinel slices remain unsupported" {
+test "explicit sentinel operands survive ordinary and fused slicing" {
     var zir = try lower(
         \\var a: [8]u8 = undefined;
         \\const sentinel = a[1..4 :0];
@@ -97,7 +92,9 @@ test "explicit sentinel operands survive decoding; fused sentinel slices remain 
     const range = read(&zir, initializer(&zir, decls[1])).?.slice_sentinel;
     try testing.expectEqual(Inst.Ref.one, range.start);
     try testing.expectEqual(Inst.Ref.zero, range.sentinel);
-    for (decls[2..], [_]Inst.Tag{ .slice_length, .field_ptr_load, .ref }) |decl, tag| {
+    const fused = read(&zir, initializer(&zir, decls[2])).?.slice_length;
+    try testing.expectEqual(Inst.Ref.zero, fused.sentinel);
+    for (decls[3..], [_]Inst.Tag{ .field_ptr_load, .ref }) |decl, tag| {
         const inst = initializer(&zir, decl);
         try testing.expectEqual(tag, zir.instructions.items(.tag)[@backingInt(inst)]);
         try testing.expect(read(&zir, inst) == null);

@@ -349,6 +349,22 @@ pub fn arrayInit(zir: *const Zir, i: Inst.Index) !ArrayInit {
     return .{ .ty = refs[0], .operands = refs[1..] };
 }
 
+/// Only a contextual &.{ ... } gets its array type from the destination.
+/// An explicit &[N]T{ ... } must keep its own type for coercion. AstGen
+/// uses the empty struct instruction for &.{} regardless of its context.
+pub fn referenceOperands(zir: *const Zir, i: Inst.Index) !?[]const Inst.Ref {
+    switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+        .struct_init_empty_ref_result => return &.{},
+        .array_init_ref => {
+            const array = try arrayInit(zir, i);
+            const ty = array.ty.toIndex() orelse return null;
+            if (zir.instructions.items(.tag)[@backingInt(ty)] == .validate_array_init_ref_ty) return array.operands;
+        },
+        else => {},
+    }
+    return null;
+}
+
 fn lower(source: [:0]const u8) !Zir {
     const gpa = testing.allocator;
     var tree = try frontend.Ast.parse(gpa, source, .{ .language = .zig_0_17 });
@@ -432,6 +448,20 @@ test "field lookup agrees with Zig, including implicit void and namespace-only n
             }
         }
     }
+}
+
+test "only contextual references borrow the destination's array shape" {
+    var zir = try lower(
+        \\const a: [:7]const u8 = &.{ 1, 0 };
+        \\const b: [*:7]const u8 = &.{};
+        \\const c: *const [2:7]u8 = &[_:7]u8{ 1, 0 };
+        \\const d = &.{ 1, 0 };
+    );
+    defer zir.deinit(testing.allocator);
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    try testing.expectEqualSlices(Inst.Ref, &.{ .one, .zero }, (try referenceOperands(&zir, value(&zir, decls[0]))).?);
+    try testing.expectEqual(0, (try referenceOperands(&zir, value(&zir, decls[1]))).?.len);
+    for (decls[2..]) |decl| try testing.expectEqual(null, try referenceOperands(&zir, value(&zir, decl)));
 }
 
 test "inferred array length, contextual and explicit structs preserve source order" {

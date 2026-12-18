@@ -62,6 +62,31 @@ pub fn aligned(zir: *const Zir, ty: @FieldType(Inst.Data, "ptr_type")) !Aligned 
     };
 }
 
+/// A local result location can evaluate the sentinel expression. The
+/// signature decoder below only admits sentinels it can prove are zero.
+pub const Terminated = struct { elem: Inst.Ref, sentinel: Inst.Ref, passing: Passing };
+
+pub fn terminated(zir: *const Zir, ref: Inst.Ref) !?Terminated {
+    const i = @backingInt(ref.toIndexAllowNone() orelse return null);
+    if (zir.instructions.items(.tag)[i] != .ptr_type) return null;
+    const ptr = zir.instructions.items(.data)[i].ptr_type;
+    if (!ptr.flags.has_sentinel) return null;
+    var flags = ptr.flags;
+    flags.is_mutable = false;
+    flags.has_sentinel = false;
+    if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+    const info = zir.extraData(Inst.PtrType, ptr.payload_index);
+    return .{
+        .elem = info.data.elem_type,
+        .sentinel = @fromBackingInt(zir.extra[info.end]),
+        .passing = switch (ptr.size) {
+            .slice => .forSlice(!ptr.flags.is_mutable, true),
+            .many => .forMany(!ptr.flags.is_mutable, true),
+            else => return error.UnsupportedSignature,
+        },
+    };
+}
+
 pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     if (ref == .slice_const_u8_type) return .{ .passing = .slice, .elem = .u8_type };
     if (ref == .slice_const_u8_sentinel_0_type) return .{ .passing = .slice_z, .elem = .u8_type };
@@ -71,30 +96,22 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     const i = @backingInt(ref.toIndexAllowNone() orelse return null);
     if (zir.instructions.items(.tag)[i] != .ptr_type) return null;
     const ptr = zir.instructions.items(.data)[i].ptr_type;
+    if (try terminated(zir, ref)) |ty| {
+        _ = try Program.intType(ty.elem);
+        // AstGen folds byte and usize coercions, but leaves @as(T, 0)
+        // for the other integer widths.
+        if (ty.sentinel.toIndex()) |index| {
+            const inst = zir.instructions.get(@backingInt(index));
+            if (inst.tag != .as_node) return error.UnsupportedSignature;
+            const cast = zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
+            if (cast.dest_type != ty.elem or cast.operand != .zero) return error.UnsupportedSignature;
+        } else if (!(ty.elem == .u8_type and ty.sentinel == .zero_u8) and !(ty.elem == .usize_type and ty.sentinel == .zero_usize)) return error.UnsupportedSignature;
+        return .{ .passing = ty.passing, .elem = ty.elem };
+    }
     var flags = ptr.flags;
     flags.is_mutable = false;
-    flags.has_sentinel = false;
     if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
     const info = zir.extraData(Inst.PtrType, ptr.payload_index);
-    if (ptr.flags.has_sentinel) {
-        const sentinel: Inst.Ref = @fromBackingInt(zir.extra[info.end]);
-        if (ptr.size == .slice) {
-            const elem = info.data.elem_type;
-            _ = try Program.intType(elem);
-            // AstGen folds byte and usize coercions, but leaves @as(T, 0)
-            // for the other integer widths.
-            if (sentinel.toIndex()) |index| {
-                const inst = zir.instructions.get(@backingInt(index));
-                if (inst.tag != .as_node) return error.UnsupportedSignature;
-                const cast = zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
-                if (cast.dest_type != elem or cast.operand != .zero) return error.UnsupportedSignature;
-            } else if (!(elem == .u8_type and sentinel == .zero_u8) and !(elem == .usize_type and sentinel == .zero_usize)) return error.UnsupportedSignature;
-            return .{ .passing = .forSlice(!ptr.flags.is_mutable, true), .elem = elem };
-        }
-        if (info.data.elem_type != .u8_type or sentinel != .zero_u8) return error.UnsupportedSignature;
-        if (ptr.size != .many or ptr.flags.is_mutable) return error.UnsupportedSignature;
-        return .{ .passing = .many_z, .elem = .u8_type };
-    }
     const passing: Passing = switch (ptr.size) {
         .one => if (ptr.flags.is_mutable) .writable else .read_only,
         .c => if (ptr.flags.is_mutable) .mutable_c else .c,

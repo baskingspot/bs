@@ -97,7 +97,7 @@ pub fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !v
     writeBits(dest[0..ty.layout().size], @intCast(n & std.math.maxInt(u64)));
 }
 
-fn writeBits(dest: []u8, bits: u64) void {
+pub fn writeBits(dest: []u8, bits: u64) void {
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &buf, bits, .little);
     @memcpy(dest, buf[0..dest.len]);

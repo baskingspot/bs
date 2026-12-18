@@ -6,9 +6,9 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const Ast = @import("frontend").Ast;
 const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
+const Ast = @import("frontend").Ast;
 const Inst = @import("frontend").Zir.Inst;
 const Zoir = @import("frontend").Zoir;
 const import_path = @import("import_path");
@@ -264,7 +264,10 @@ pub const Decl = struct {
             .array_pointer => |array| try writeArray(writer, array),
             .single_pointer => |ptr| {
                 try writer.print("S{d}{d}:{d}:", .{ @intFromBool(ptr.optional), @intFromBool(ptr.writable), if (ptr.alignment) |a| a.toByteUnits() else 0 });
-                try writeScalar(writer, ptr.child);
+                switch (ptr.child) {
+                    .scalar => |child| try writeScalar(writer, child),
+                    .empty_tuple => try writer.writeAll("()"),
+                }
             },
             .pointer => |ptr| try writer.print("P{d}:{d}:{d}", .{ @backingInt(ptr.passing()), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0, @backingInt(ptr.child) }),
             .optional => |payload| try writeScalar(writer, .{ .optional = payload }),

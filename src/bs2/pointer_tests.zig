@@ -2592,9 +2592,10 @@ test "both branches define the borrowed integer and later writes keep its addres
     var scratch: [128]u64 = undefined;
     var cells: [8]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
-    const program = try tests.prepareGraph(&s, "probe", &mem);
     for ([_]u64{ 16, 6 }, 0..) |expected, b| {
         mem.reset();
+        // Reset also invalidates the address of the constant pair.
+        const program = try tests.prepareGraph(&s, "probe", &mem);
         try testing.expectEqual(expected, try program.execute(&.{b}, &stack, &scratch, .{ .blocks = 16 }, &mem));
     }
     try s.generate();

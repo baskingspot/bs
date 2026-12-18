@@ -1505,7 +1505,16 @@ pub const Result = union(enum) {
 
     pub const Single = struct { child: Int, writable: bool, array_len: ?u32 = null };
     pub const OptionalSingle = struct { child: Element, writable: bool, is_c: bool };
-    pub const Slice = struct { elem: Element, passing: pointer.Passing, alignment: ?std.mem.Alignment = null };
+    pub const Slice = struct {
+        elem: Element,
+        passing: pointer.Passing,
+        alignment: ?std.mem.Alignment = null,
+        sentinel_bits: ?u64 = null,
+
+        pub fn sentinel(ty: Slice) ?u64 {
+            return ty.sentinel_bits orelse if (ty.passing.terminated()) 0 else null;
+        }
+    };
 
     fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode) Single {
         assert(mode != .value);
@@ -1674,7 +1683,12 @@ pub const TypeValue = union(enum) {
     layout_int: Int,
     vector: Vector,
     pointer: pointer.Info,
-    single_pointer: struct { child: Scalar, writable: bool, optional: bool, alignment: ?std.mem.Alignment },
+    single_pointer: struct {
+        child: union(enum) { scalar: Scalar, empty_tuple },
+        writable: bool,
+        optional: bool,
+        alignment: ?std.mem.Alignment,
+    },
     array: ArrayType,
     array_pointer: ArrayInfo,
 
@@ -1852,7 +1866,9 @@ pub const Argument = union(enum) {
     function: *const Callback,
     string: []const u8,
     options: struct { schema: []const u8, fields: []const Option },
-    inline_tuple,
+    // Expanded tuple arguments borrow the caller's fields. A reference
+    // additionally retains the address, even for a zero-bit tuple.
+    inline_tuple: ?ir.Ref,
     inline_struct: StructFields,
     inline_mask: ir.Ref,
     inline_vector: IntVector,
@@ -3691,7 +3707,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         break :blk .{ .scalar = scalar };
     } else if (if (info.inferred_error_set) null else try pointer.decode(&p.zir, result_ref)) |ptr| blk: {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
-        if (ptr.passing.isC()) break :blk .{ .slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing } };
+        if (ptr.passing.isMany()) break :blk .{ .slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing } };
         if (ptr.passing == .writable or ptr.passing == .read_only)
             break :blk .{ .single = .{ .child = try intType(ptr.elem), .writable = ptr.passing == .writable } };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;

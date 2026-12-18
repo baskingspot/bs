@@ -16,6 +16,124 @@ fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !voi
     if (tests.native) try tests.execute(image, expected);
 }
 
+test "anonymous array references take the element and sentinel from the result location" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "[:999]const u16", "[*:999]const u16", "*const [2:999]u16" }) |ty| {
+        try tests.checkSource(&s, "fn read(n: u32) u16 { const a: " ++ ty ++
+            \\ = &.{ @intCast(n), @truncate(n + 65537) };
+            \\    if (a[2] != 999) return 1;
+            \\    return a[0] * 10 + a[1];
+            \\}
+            \\export fn main() u16 { return read(3); }
+        , "main", 34);
+    }
+}
+
+test "empty references without an array result location point to an empty tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn T(x: anytype) type { return @TypeOf(x); }
+        \\export fn main() u8 {
+        \\    const ptr: *const anyopaque = &.{};
+        \\    const casted: *const @TypeOf(.{}) = @ptrCast(@alignCast(ptr));
+        \\    const loaded = casted.*;
+        \\    if (@TypeOf(loaded) != @TypeOf(.{})) return 1;
+        \\    if (T(&.{}) != @TypeOf(&.{})) return 2;
+        \\    const empty = &.{};
+        \\    if (@TypeOf(empty) != *const @TypeOf(.{})) return 3;
+        \\    const view: [:true]const bool = empty;
+        \\    comptime { if (!view[0]) unreachable; }
+        \\    return @intCast(view.len);
+        \\}
+    , "main", 0);
+}
+
+test "empty arrays keep a readable sentinel at zero in both address spaces" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "const end = 17;", "const end = 23;", "const end = 23;" }, .{ 17, 23, 23 }, .{ 0, 1, 2 }) |decl, expected, reused| {
+        const source = decl ++
+            \\fn read() u8 {
+            \\    const a: [:end]const u8 = &.{};
+            \\    const b: [*:end]const u8 = a;
+            \\    comptime { if (a.len != 0 or a.ptr != b or a[0] != b[0]) unreachable; }
+            \\    return b[0];
+            \\}
+            \\export fn main() u8 { return read(); }
+        ;
+        try tests.checkSource(&s, source, "main", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+        try run(&s, source, .{ .exited = expected });
+    }
+}
+
+test "type queries discard their addresses before comptime reads through offset views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const a: [:7]const u8 = &.{5, 6};
+        \\    const b = a[1..];
+        \\    comptime {
+        \\        if (@TypeOf(a[1]) != u8 or a[2] != 7) unreachable;
+        \\        if (b[0] != 6 or b[1] != 7) unreachable;
+        \\    }
+        \\    const p: [*:7]const u8 = a;
+        \\    return p[2.. :7][0];
+        \\}
+    , "main", 7);
+}
+
+test "only literal array storage survives the return, and views keep the same address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn get() [:0]const u8 { return &.{ 4, 5 }; }
+        \\export fn main() u8 {
+        \\    const a = get();
+        \\    const b: [*:0]const u8 = a;
+        \\    if (a.len != 2 or @intFromPtr(a.ptr) != @intFromPtr(b)) return 1;
+        \\    return a[0] + b[1] + b[a.len];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 9);
+    try run(&s, source, .{ .exited = 9 });
+    try tests.checkSource(&s,
+        \\fn get() [*:0]const u8 { return &.{3}; }
+        \\fn empty() *const [0]u8 { return &.{}; }
+        \\export fn main() u8 {
+        \\    const b: [*:0]const u8 = get();
+        \\    if (empty().len != 0) return 1;
+        \\    return b[0] + b[1];
+        \\}
+    , "main", 3);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn get(n: u8) [:0]const u8 { return &.{ n }; }
+        \\export fn main() u8 { return get(4)[0]; }
+    , "main"));
+}
+
+test "array reference coercions check length, mutability and the exact sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{
+        "*const [2:4]u8 = &.{3}",
+        "*const [1:4]u8 = &.{}",
+        "*[0]u8 = &.{}",
+        "[:0]u8 = &.{}",
+        "[*:4]u8 = &.{1}",
+        "[:7]const u8 = &[_:8]u8{3}",
+        "[*:7]const u8 = &[_]u8{3}",
+        "[*:7]const u8 = @as([*:8]const u8, &.{3})",
+        "[*c]const u8 = &.{}",
+        "[*:0]const u8 = @as([*:7]const u8, &.{3})[1.. :0]",
+    }) |init| {
+        try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { const a: " ++ init ++ "; _ = a; return 0; }", "main"));
+    }
+}
+
 test "local records take nested array rows by value" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2085,6 +2203,26 @@ test "slice parameters cannot regain write access after a read-only borrow" {
     try testing.expectError(error.UnsupportedBody, s.begin("fn relay(xs: []const u8) void { xs[0] = 42; } " ++ call, "main"));
     try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn main() u8 { const a = [_]u8{7}; set(&a); return a[0]; }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn main() u8 { var a = [_]i8{7}; set(&a); return 0; }", "main"));
+}
+
+test "fused sentinel slices check the endpoint before reading it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source = "fn f(a: []u8, i: usize) u8 { const x = a[i..][0..1 :19]; return x[0]+x[1]; } " ++
+        "export fn main() u8 { var a = [_]u8{7,11,19}; return f(&a, ";
+    try tests.checkSource(&s, source ++ "1); }", "main", 30);
+    try tests.checkSource(&s, source ++ "0); }", "main", error.ReachedUnreachable);
+    try tests.checkSource(&s, source ++ "2); }", "main", error.OutOfBounds);
+}
+
+test "empty sentinel views require an accessible matching endpoint" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { return 1; } comptime { const a = [_:0]u8{7,11,19}; _ = a";
+    try tests.checkSource(&s, prefix ++ "[3..3 :0]; }", "main", 1);
+    try tests.checkSource(&s, prefix ++ "[1..2][1.. :19]; }", "main", 1);
+    try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ "[2..2 :11]; }", "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "[4..4 :0]; }", "main"));
 }
 
 test "array pointer coercion borrows exactly the known slice range" {

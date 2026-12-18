@@ -458,14 +458,14 @@ const Snapshot = struct {
                         const slot = try s.data.getOrPut(a, symbol);
                         if (!slot.found_existing) slot.value_ptr.* = .rodata(symbol, &.{0}, 1);
                     },
-                    .literal_record => |literal| {
+                    .literal_aggregate => |literal| {
                         const functions = try scratch.alloc(constant_data.Table.Function, literal.slots.len);
                         for (literal.slots, functions) |slot, *function| {
                             function.* = .{ .offset = slot.offset, .decl = sema.queries.items[slot.query].decl };
                         }
                         try queue.table(s, symbol, .{ .bytes = literal.bytes, .alignment = literal.alignment, .functions = functions });
-                        bindings[index].kind.literal_record.bytes = s.data.get(symbol).?.bytes;
-                        bindings[index].kind.literal_record.slots = try a.dupe(Sema.Dependency.TableSlot, literal.slots);
+                        bindings[index].kind.literal_aggregate.bytes = s.data.get(symbol).?.bytes;
+                        bindings[index].kind.literal_aggregate.slots = try a.dupe(Sema.Dependency.TableSlot, literal.slots);
                     },
                     .string => |str| {
                         // Inline replay borrows the previous snapshot only until
@@ -498,9 +498,9 @@ const Snapshot = struct {
                 if (query.target) |target| query.target = try target.clone(a);
                 if (query.kind == .call) try queue.demand(binding.decl);
                 if (query.kind == .error_name) query.kind.error_name = try a.dupe(u8, query.kind.error_name);
-                if (query.kind == .literal_record) {
-                    query.kind.literal_record.bytes = try a.dupe(u8, query.kind.literal_record.bytes);
-                    query.kind.literal_record.slots = &.{};
+                if (query.kind == .literal_aggregate) {
+                    query.kind.literal_aggregate.bytes = try a.dupe(u8, query.kind.literal_aggregate.bytes);
+                    query.kind.literal_aggregate.slots = &.{};
                 }
                 if (query.kind == .string and query.kind.string == .literal) {
                     const bytes = &query.kind.string.literal;

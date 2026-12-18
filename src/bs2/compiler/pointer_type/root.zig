@@ -60,6 +60,14 @@ pub const Passing = enum {
         return self == .c or self == .mutable_c;
     }
 
+    /// Only array-to-view coercions may drop const and strengthen alignment
+    /// at length zero. A plain slice hides a stored sentinel; an unbounded
+    /// pointer would still expose it.
+    pub fn emptyView(self: Passing, array_ptr: bool, len: ?Int.Literal, sentinel: ?u64) bool {
+        if (!array_ptr or len != 0 or self.terminated()) return false;
+        return self.isSlice() or (self.isMany() and sentinel == null);
+    }
+
     pub fn forSlice(is_const: bool, zero: bool) Passing {
         if (zero) return if (is_const) .slice_z else .mutable_slice_z;
         return if (is_const) .slice else .mutable_slice;
@@ -108,6 +116,17 @@ pub const Info = struct {
         return if (info.attrs.alignment) |a| a.toByteUnits() else info.child.bits() / 8;
     }
 };
+
+test "only empty array views hide all writable storage" {
+    try testing.expect(Passing.mutable_slice.emptyView(true, 0, 7));
+    try testing.expect(Passing.mutable_many.emptyView(true, 0, null));
+    try testing.expect(!Passing.mutable_many.emptyView(true, 0, 7));
+    try testing.expect(!Passing.mutable_array.emptyView(true, 0, null));
+    try testing.expect(!Passing.mutable_slice_z.emptyView(true, 0, 0));
+    try testing.expect(!Passing.mutable_slice.emptyView(false, 0, null));
+    try testing.expect(!Passing.mutable_slice.emptyView(true, null, null));
+    try testing.expect(!Passing.mutable_slice.emptyView(true, 1, null));
+}
 
 test "integer pointer passing preserves Zig type information and word count" {
     const MutableC = @Pointer(.c, .{}, u32, null);
