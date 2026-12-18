@@ -6279,6 +6279,39 @@ fn loopInput(s: *Sema, ref: Inst.Ref) !Local {
     return try s.localAt(ref, 0) orelse error.UnsupportedExpression;
 }
 
+// A break or expanded return skips the poll. Join the entire optional with
+// null so every word used by the payload dominates the body.
+fn guardedOptional(s: *Sema, split: ir.Ref, source: Inst.Ref) !Edge {
+    var value = try s.infer(source, 1, null);
+    const first = switch (value) {
+        .optional => &value.optional.ref,
+        .optional_slice => &value.optional_slice.ptr,
+        .optional_record => &value.optional_record.ptr,
+        .optional_string => &value.optional_string,
+        else => return error.TypeMismatch,
+    };
+    const second: ?*ir.Ref = switch (value) {
+        .optional => if (value.optional.status) |*status| status else null,
+        .optional_slice => &value.optional_slice.len,
+        else => null,
+    };
+    const yes = try s.endArm(first.*);
+    try s.beginElse(split);
+    const scalar = value == .optional;
+    const absent = try s.coerce(.{ .literal = @intFromBool(scalar and second == null) }, usize_type);
+    if (second) |extra| {
+        const other = if (scalar) try s.coerce(.{ .literal = 1 }, byte) else absent;
+        const no = try s.endArm(absent);
+        const joined = try s.mergePair(split, yes, no, .{ first.*, extra.* }, .{ absent, other });
+        first.* = joined[0];
+        extra.* = joined[1];
+    } else first.* = try s.merge(split, yes, try s.endArm(absent), .qword);
+    // Cache fresh polls for the projection, but don't replace an existing
+    // parameter or constant with the synthetic null after a break.
+    if (!s.locals.contains(source)) try s.locals.put(s.arena, source, value);
+    return s.optionalCompare(.neq, value);
+}
+
 fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, candidate: ?*LoopValue) anyerror!bool {
     const p = &s.file.program;
     const outer_block = if (candidate) |v| v.outer else null;
@@ -6396,8 +6429,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const breaks = local_break or writes.outer_break;
     const returns = s.inline_depth != 0 and writes.has_return;
     const has_break = breaks or returns;
-    // A guarded header cannot expose a payload from the skipped condition.
-    if (each == null and has_break and p.tree.fullWhile(stmt).?.payload_token != null) return error.UnsupportedBody;
     // Reserve even nested declarations before taking pointers into the
     // variable table. Only definitions live on entry cross this header.
     const outer = s.variables.count();
@@ -6473,6 +6504,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const zero = try s.coerce(.{ .literal = 0 }, byte);
         const live = try s.compare(.neq, active, zero, byte);
         if (always) break :guard live;
+        if (condition_ref.toIndex()) |i| {
+            if (p.tag(i) == .is_non_null) break :guard try s.guardedOptional(live.runtime, p.data(i).un_node.operand);
+        }
         const yes = try s.endArm(try s.conditionValue(block, condition_ref, 0));
         try s.beginElse(live.runtime);
         const no = try s.endArm(zero);
@@ -7008,9 +7042,16 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
     }
 }
 
+fn statementArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, tail: ?Inst.Index) !?Variables {
+    const pending = s.early_returns.items.len;
+    const vars = try s.lowerArm(block, node, body, result, depth, tail);
+    if (pending != s.early_returns.items.len) return error.UnsupportedBody;
+    return vars;
+}
+
 // Lower in source order: each store is visible to the rest of this arm,
 // but the other arm starts with the original bindings and definitions.
-fn statementArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, tail: ?Inst.Index) !?Variables {
+fn lowerArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, tail: ?Inst.Index) !?Variables {
     const incoming = s.variables;
     s.variables = try incoming.clone(s.arena);
     defer s.variables = incoming;
@@ -7026,8 +7067,34 @@ fn statementArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const
         try s.joinReturns(pending);
         return null;
     }
-    if (pending != s.early_returns.items.len) return error.UnsupportedBody;
     return s.variables;
+}
+
+fn mergePair(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, lhs: [2]ir.Ref, rhs: [2]ir.Ref) ![2]ir.Ref {
+    try s.joinOperands(yes, no, &lhs, &rhs);
+    return .{
+        try s.merge(split, yes, no, s.values.items[lhs[0]].width),
+        try s.merge(split, yes, no, s.values.items[lhs[1]].width),
+    };
+}
+
+// A return inside a conditional arm must bypass the rest of the expanded
+// function even when the arm also falls through. Carry a separate flag:
+// zero can itself be a successful return.
+fn joinGuardedReturns(s: *Sema, split: ir.Ref, pending: usize, taken: ir.Ref, width: ir.Width) !void {
+    var pair = [2]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) };
+    while (s.early_returns.items.len > pending) {
+        const arm = s.early_returns.pop().?;
+        const result = s.blocks.items[arm.yes].exit.jump.value;
+        pair = try s.mergePair(arm.split, arm.yes, try s.endArm(pair[0]), .{ taken, result }, pair);
+    }
+    const yes = try s.endArm(pair[0]);
+    try s.beginElse(split);
+    const skip = [2]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) };
+    pair = try s.mergePair(split, yes, try s.endArm(skip[0]), pair, skip);
+    const returned = try s.compare(.neq, pair[0], try s.coerce(.{ .literal = 0 }, byte), byte);
+    try s.finishExit(pair[1]);
+    try s.afterGuard(returned.runtime);
 }
 
 fn joinAssignments(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, left: Variables, right: Variables) !void {
@@ -7052,10 +7119,14 @@ fn joinAssignments(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, left: Varia
         _ = try s.merge(split, yes, no, s.values.items[operand].width);
         return;
     }
-    for ([_]ir.Ref{ yes, no }, [_][]const ir.Ref{ lhs[0..count], rhs[0..count] }) |arm, refs| {
+    try s.joinOperands(yes, no, lhs[0..count], rhs[0..count]);
+}
+
+fn joinOperands(s: *Sema, yes: ir.Ref, no: ir.Ref, lhs: []const ir.Ref, rhs: []const ir.Ref) !void {
+    for ([_]ir.Ref{ yes, no }, [_][]const ir.Ref{ lhs, rhs }) |arm, refs| {
         const jump = &s.blocks.items[arm].exit.jump;
-        jump.len = count;
-        if (count == 1) {
+        jump.len = @intCast(refs.len);
+        if (refs.len == 1) {
             jump.value = refs[0];
         } else {
             jump.value = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
@@ -7131,7 +7202,16 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
                 std.mem.swap([]const Inst.Index, &taken, &other);
             }
         };
-        if (try s.statementArm(block, first, taken, ty, depth, null)) |left| {
+        const before = s.early_returns.items.len;
+        const flag = if (s.inline_depth != 0 and second == null) try s.coerce(.{ .literal = 1 }, byte) else null;
+        if (try s.lowerArm(block, first, taken, ty, depth, null)) |left| {
+            if (before != s.early_returns.items.len) {
+                for (s.variables.keys(), s.variables.values()) |key, current| {
+                    if (left.get(key).?.ref != current.ref) return unsupported;
+                }
+                try s.joinGuardedReturns(edge.runtime, before, flag orelse return unsupported, ty.storage());
+                return false;
+            }
             const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
             const yes = try s.endArm(operand);
             try s.beginElse(edge.runtime);

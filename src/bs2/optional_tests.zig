@@ -191,6 +191,171 @@ test "optional slices preserve sentinel requirements and reject escaping borrows
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn get() ?[]const u8 { return null; }" ++ main, "start"));
 }
 
+test "expanded returns and breaks stop polling an optional slice" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(
+        \\var polls: u8 = 0;
+        \\fn next(xs: []const u8) ?[]const u8 {
+        \\    const i = polls;
+        \\    polls += 1;
+        \\    if (i == xs.len) return null;
+        \\    return xs[i..];
+        \\}
+        \\fn scan(xs: []const u8, enabled: bool) !u8 {
+        \\    if (enabled) {
+        \\        while (next(xs)) |part| {
+        \\            if (part[0] == 'x') return error.Invalid;
+        \\            if (part[0] == 'y') return error.Other;
+        \\            if (part[0] == '0') return 0;
+        \\            if (part.len == 2) break;
+        \\        }
+        \\    }
+        \\    return 7;
+        \\}
+        \\fn check(xs: []const u8, enabled: bool) u8 {
+        \\    polls = 0;
+        \\    const v = scan(xs, enabled) catch |e| {
+        \\        if (e == error.Invalid) return 20 + polls;
+        \\        return 40 + polls;
+        \\    };
+        \\    return v * 10 + polls;
+        \\}
+        \\export fn start() u8 {
+        \\    if (check("axbc", true) != 22) return 1;
+        \\    if (check("yabc", true) != 41) return 2;
+        \\    if (check("a0bc", true) != 2) return 3;
+        \\    if (check("abcd", true) != 73) return 4;
+        \\    if (check("a", true) != 72) return 5;
+        \\    if (check("", true) != 71) return 6;
+        \\    if (check("x", false) != 70) return 7;
+        \\    return 0;
+        \\}
+    , "start");
+    var frames: [3]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [256]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    try testing.expectEqual(0, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 512 }, &mem));
+}
+
+test "breaking an optional while preserves the original parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: ?u8) u8 {
+        \\    while (x) |v| {
+        \\        if (v != 42) return 8;
+        \\        break;
+        \\    }
+        \\    return x orelse 9;
+        \\}
+        \\export fn start() u8 { return read(42); }
+    , "start", 42);
+}
+
+test "nested optional while steps on continue and stops polling on break" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(
+        \\var calls: u8 = 0;
+        \\fn next(limit: u8) ?u8 {
+        \\    const i = calls;
+        \\    calls += 1;
+        \\    if (i == limit) return null;
+        \\    return i;
+        \\}
+        \\export fn probe(limit: u8, stop: u8) u16 {
+        \\    var sum: u16 = 0;
+        \\    var row: u8 = 0;
+        \\    while (row < 3) : (row += 1) {
+        \\        calls = 0;
+        \\        while (next(limit)) |v| : (sum += 10) {
+        \\            if (v == stop) break;
+        \\            if (v == row) continue;
+        \\            sum += v;
+        \\        }
+        \\        sum += calls;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return @truncate(probe(4, 2)); }
+    , "start");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..7) |limit| for (0..8) |stop| {
+        const steps = @min(limit, stop);
+        var expected = 3 * (steps * 10 + steps + 1);
+        for (0..steps) |i| expected += i * @as(usize, if (i < 3) 2 else 3);
+        try testing.expectEqual(expected, try graph.execute(&.{ limit, stop }, &frames, &scratch, .{ .blocks = 512 }, &mem));
+    };
+}
+
+test "optional while joins wide break values with the exhaustion result" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(
+        \\var calls: usize = 0;
+        \\fn next(limit: usize, base: usize) ?usize {
+        \\    const i = calls;
+        \\    calls += 1;
+        \\    if (i == limit) return null;
+        \\    return base + i;
+        \\}
+        \\export fn probe(limit: usize, stop: usize, base: usize) usize {
+        \\    calls = 0;
+        \\    const found = while (next(limit, base)) |v| {
+        \\        if (v < stop) continue;
+        \\        break v;
+        \\    } else @as(usize, 99);
+        \\    return found +% calls * 100;
+        \\}
+        \\export fn start() u8 { return @truncate(probe(4, 2, 0)); }
+    , "start");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for ([_]u64{ 0, 1 << 63, std.math.maxInt(u64) - 4 }) |base| {
+        for (0..5) |limit| for (0..5) |offset| {
+            // Reuse the wide return slot's storage after each invocation.
+            var invocation = mem;
+            const found = if (offset < limit) base + offset else 99;
+            const expected = found +% (100 * (@min(limit, offset) + 1));
+            try testing.expectEqual(expected, try graph.execute(&.{ limit, base + offset, base }, &frames, &scratch, .{ .blocks = 128 }, &invocation));
+        };
+    }
+}
+
+test "optional while copies the payload before the body clears its source" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var tmp: ?u8 = 42;
+        \\    var sum: u8 = 0;
+        \\    while (tmp) |v| {
+        \\        tmp = null;
+        \\        sum += v;
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 42);
+}
+
 test "conditional stores carry both the winning value and its index across iterations" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
