@@ -1389,6 +1389,34 @@ test "returned switches trap only on selected unreachable prongs" {
     }
 }
 
+test "returned switches forward record slots and fallible status from the selected call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const os = @import("builtin").os.tag;
+        \\const R = struct { n: u8 };
+        \\fn make(n: u8) R { return .{ .n = n }; }
+        \\fn pick(b: bool) R {
+        \\    return switch (b) { true => make(7), false => make(13) };
+        \\}
+        \\fn plain(b: bool) R {
+        \\    return switch (os) { .linux => pick(b), else => @compileError("unused") };
+        \\}
+        \\fn checked(b: bool) error{Bad}!R {
+        \\    if (!b) return error.Bad;
+        \\    return make(19);
+        \\}
+        \\fn platform(b: bool) error{Bad}!R {
+        \\    return switch (os) { .windows => make(3), else => return checked(b) };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = platform(true) catch return 1;
+        \\    _ = platform(false) catch return plain(true).n + 2 * plain(false).n + a.n;
+        \\    return 2;
+        \\}
+    , "start", 52);
+}
+
 test "comptime returned switch demands only the selected prong" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
