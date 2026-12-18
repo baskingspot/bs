@@ -3,6 +3,7 @@ const Io = std.Io;
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const ir = @import("ir");
 const memory = @import("memory");
 
 const Session = @import("Session.zig");
@@ -55,6 +56,46 @@ test "slice replay checks both full-width bounds, the offset and the length pass
         return;
     }
     return error.MissingSliceFunction;
+}
+
+test "slice pointer comparisons use full addresses without reading storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn mark(i: usize) usize { return i; }
+        \\fn same(a: []const u16, b: []const u16) u8 {
+        \\    if (a[mark(1)..].ptr == b[mark(2)..].ptr) return 1;
+        \\    const p = a.ptr;
+        \\    return if (p != b.ptr) 2 else 3;
+        \\}
+        \\export fn main() u8 { const x = [_]u16{7, 7, 7}; return same(&x, &x); }
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:same")) continue;
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const calls = &[_]ir.Call{
+            .{ .arguments = &.{1}, .result = 1 },
+            .{ .arguments = &.{2}, .result = 2 },
+        };
+        const replay = try job.input.prepareReplay();
+        try testing.expectEqual(3, try replay.execute(&.{ 16, 3, 16, 3 }, calls, scratch, 8));
+        try testing.expectEqual(1, try replay.execute(&.{ 18, 1, 16, 3 }, calls, scratch, 8));
+        try testing.expectEqual(2, try replay.execute(&.{ 18 + (1 << 32), 1, 16, 3 }, calls, scratch, 8));
+        return;
+    }
+    return error.MissingSliceFunction;
+}
+
+test "slice pointers reject ordering, integers and incompatible elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn f(a: []const u16, b: []const u8) u8 { if (b.len == 0) return 0; return if (";
+    const suffix = ") 1 else 0; } export fn main() u8 { return f(&[_]u16{1}, \"a\"); }";
+    inline for (.{ "a.ptr < a.ptr", "0 != a.ptr", "a.ptr == b.ptr" }) |expr| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ expr ++ suffix, "main"));
+    }
 }
 
 test "half-open slice arguments preserve offsets, lengths and empty endpoints" {

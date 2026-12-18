@@ -88,6 +88,7 @@ const Local = union(enum) {
     float_literal: f128,
     float: ir.Ref,
     pointer: Pointer,
+    slice_ptr: struct { elem: Program.Element, ptr: ir.Ref },
     boolean: ir.Ref,
     overflow: struct { wrapped: Typed, flag: ir.Ref },
     record: RecordValue,
@@ -3827,6 +3828,11 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     }
     const left = try s.infer(bin.lhs, depth + 1, null);
     const right = try s.infer(bin.rhs, depth + 1, null);
+    if (left == .slice_ptr or right == .slice_ptr) {
+        if (op != .eq and op != .neq) return error.TypeMismatch;
+        if (left != .slice_ptr or right != .slice_ptr or !left.slice_ptr.elem.same(right.slice_ptr.elem)) return error.TypeMismatch;
+        return s.compare(op, left.slice_ptr.ptr, right.slice_ptr.ptr, usize_type);
+    }
     if (op == .eq or op == .neq) {
         if (left == .type_value and right == .type_value) return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
@@ -4732,7 +4738,11 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const obj = try s.localAt(field.lhs, depth + 1) orelse return s.rootLocal(i);
     if (obj == .tuple and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.tuple.len, usize_type)));
     if (obj == .enum_type) return s.enumValue(i, obj.enum_type, .{ .enum_literal = name });
-    if (obj == .sequence and std.mem.eql(u8, name, "len")) return .{ .integer = Operand.typed(usize_type, obj.sequence.len) };
+    if (obj == .sequence) {
+        const seq = obj.sequence;
+        if (std.mem.eql(u8, name, "len")) return .{ .integer = Operand.typed(usize_type, seq.len) };
+        if (!seq.array and std.mem.eql(u8, name, "ptr")) return .{ .slice_ptr = .{ .elem = seq.elem, .ptr = seq.ptr } };
+    }
     if (obj == .comptime_record) {
         const record = obj.comptime_record;
         const values = record.values orelse return error.UndefinedValue;
