@@ -733,6 +733,11 @@ const Local = union(enum) {
         return .{ .slice_ptr = .{ .ptr = ptr, .elem = .{ .scalar = .{ .integer = byte } }, .writable = false, .sentinel = 0 } };
     }
 
+    fn typeCell(local: Local) ?TypeCell {
+        if (local != .comptime_address or local.comptime_address != .type_cell) return null;
+        return local.comptime_address.type_cell;
+    }
+
     fn isC(local: Local) bool {
         return local == .slice_ptr and local.slice_ptr.is_c;
     }
@@ -1765,6 +1770,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 };
                 if (s.folded_return != null) {
                     const value = try s.infer(store.rhs, 0, null);
+                    if (value == .type_value) {
+                        try s.bindComptimeType(resolved.toRef(), value.type_value);
+                        continue;
+                    }
                     try s.bindComptimeInteger(resolved.toRef(), literalNumber(value) orelse return error.UnsupportedBody);
                     continue;
                 }
@@ -1779,6 +1788,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 const ptr = store.lhs.toIndex() orelse return error.UnsupportedBody;
                 if (p.tag(ptr) != .alloc_comptime_mut) return error.UnsupportedBody;
                 const target = p.data(ptr).un_node.operand;
+                if (target == .type_type) {
+                    try s.bindComptimeType(store.lhs, try s.typeInitializer(store.rhs));
+                    continue;
+                }
                 if (try s.bindComptimeOptional(target, store)) continue;
                 if (store.rhs == .undef and try s.bindUndefinedPacked(store.lhs, target)) continue;
                 if (!isPacked(p, target)) if (namespace.structIndex(&p.zir, target)) |owner| if (try p.recordType(owner) == null) {
@@ -1848,6 +1861,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 // A straight-line comptime block may update an enclosing
                 // comptime integer. Its cell carries a literal, not an IR ref.
                 if (s.outer) |outer| if (outer.locals.get(store.lhs)) |local| {
+                    if (local.typeCell() != null) {
+                        try s.assign(store, null);
+                        continue;
+                    }
                     if (local != .comptime_integer or outer.query_depth != 0 or outer.runtime_depth != local.comptime_integer.runtime_depth or depth != 0) return error.UnsupportedBody;
                     for (statements) |node| if (!iteration.assignment(tree, node)) return error.UnsupportedBody;
                     try s.locals.put(s.arena, store.lhs, .{ .comptime_integer = .{ .value = local.comptime_integer.value, .runtime_depth = s.runtime_depth } });
@@ -1857,7 +1874,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.assignComptimeRecord(record, store.rhs);
                         continue;
                     },
-                    .comptime_integer, .comptime_optional, .union_slot, .pointer, .cursor => {},
+                    .comptime_integer, .comptime_optional, .comptime_address, .union_slot, .pointer, .cursor => {},
                     else => return error.TypeMismatch,
                 };
                 try s.assign(store, null);
@@ -4107,6 +4124,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 .alloc_comptime_mut => blk: {
                     if (init_store.lhs != ref) return unsupported;
                     const target = p.data(ptr).un_node.operand;
+                    if (target == .type_type) {
+                        try s.bindComptimeType(ref, try s.typeInitializer(init_store.rhs));
+                        continue;
+                    }
                     if (try s.bindComptimeRecord(ref, init_node, target, init_store.rhs)) continue;
                     if (try pointer.decode(&p.zir, target)) |ty| {
                         if (ty.passing != .slice) return error.UnsupportedSignature;
@@ -4122,6 +4143,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 .alloc_mut => blk: {
                     if (init_store.lhs != ref) return unsupported;
                     const type_ref = p.data(ptr).un_node.operand;
+                    if (s.type_result and type_ref == .type_type) {
+                        try s.bindComptimeType(ref, try s.typeInitializer(init_store.rhs));
+                        continue;
+                    }
                     const bound = (s.bindTypedLocal(type_ref, init_store) catch |err| return s.localTypeFailure(local, err)) orelse continue;
                     if (bound.wordPair()) |int| {
                         try s.bindWide(ref, int, init_store.rhs);
@@ -4138,8 +4163,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (init_store.lhs != p.data(ptr).un_node.operand) return unsupported;
                     const alloc = init_store.lhs.toIndex() orelse return unsupported;
                     if (addressed_comptime) {
-                        if (p.tag(alloc) != .alloc_inferred_comptime_mut or !try s.bindComptimeRecord(ref, init_node, null, init_store.rhs)) return unsupported;
-                        continue;
+                        if (p.tag(alloc) != .alloc_inferred_comptime_mut) return unsupported;
+                        if (try s.bindComptimeRecord(ref, init_node, null, init_store.rhs)) continue;
                     }
                     if (extendedAlloc(p, alloc)) {
                         const a = try s.alignedLocal(alloc);
@@ -4154,12 +4179,17 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         continue;
                     }
                     if (p.tag(alloc) == .alloc_inferred_comptime_mut) {
-                        if (init_store.rhs == .bool_true or init_store.rhs == .bool_false) break :blk .{
+                        if (!addressed_comptime and (init_store.rhs == .bool_true or init_store.rhs == .bool_false)) break :blk .{
                             .ty = .boolean,
                             .ref = try s.scalarValue(.boolean, init_store.rhs, 0),
                             .comptime_depth = s.runtime_depth,
                         };
                         const value = try s.infer(init_store.rhs, 0, null);
+                        if (value == .type_value) {
+                            try s.bindComptimeType(ref, value.type_value);
+                            continue;
+                        }
+                        if (addressed_comptime) return unsupported;
                         try s.bindComptimeInteger(ref, literalNumber(value) orelse return unsupported);
                         continue;
                     }
@@ -6892,6 +6922,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
             // Snapshot a comptime variable in its owning frame before the next store.
             if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .load) {
                 const ptr = p.data(body[0]).un_node.operand;
+                if (s.typeCellAt(ptr)) |cell| return cell.load();
                 if (s.locals.get(ptr)) |local| if (local == .comptime_integer or local == .comptime_optional) return s.loadVariable(ptr);
                 if (s.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
             }
@@ -11174,6 +11205,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (try s.optionalAggregateValue(binding, cast.operand, null)) |value| return value;
             if (binding != .type_value) return error.TypeMismatch;
             const target = binding.type_value;
+            if (target.is(.null_type)) {
+                if (try s.infer(cast.operand, depth + 1, null) != .null_value) return error.TypeMismatch;
+                return .null_value;
+            }
             if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(try s.infer(cast.operand, depth + 1, null), f128, false) };
             if (target.extendedFloat()) {
                 const value = try s.infer(cast.operand, depth + 1, null);
@@ -12539,6 +12574,21 @@ fn bindComptimeInteger(s: *Sema, ref: Inst.Ref, literal: Number) !void {
     try s.locals.put(s.arena, ref, .{ .comptime_integer = .{ .value = cell, .runtime_depth = s.runtime_depth } });
 }
 
+fn typeInitializer(s: *Sema, rhs: Inst.Ref) !?Program.TypeValue {
+    if (rhs == .undef) return null;
+    const value = try s.infer(rhs, 0, null);
+    if (value != .type_value) return error.TypeMismatch;
+    return value.type_value;
+}
+
+// Each declaration execution owns a fresh cell. Copied bindings share it,
+// but a load copies only the type, so subsequent stores cannot change it.
+fn bindComptimeType(s: *Sema, ref: Inst.Ref, initial: ?Program.TypeValue) !void {
+    const cell = try s.arena.create(?Program.TypeValue);
+    cell.* = initial;
+    try s.locals.put(s.arena, ref, .{ .comptime_address = .{ .type_cell = .{ .value = cell, .runtime_depth = s.runtime_depth } } });
+}
+
 fn bindComptimeOptional(s: *Sema, target: Inst.Ref, store: Inst.Bin) !bool {
     if (s.file.program.typeValue(target) != .optional_comptime_int) return false;
     const cell = try s.arena.create(?Number);
@@ -12728,6 +12778,12 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
     }
     if (s.type_result and value == .pointer_attrs) {
         try s.locals.put(s.arena, dest, value);
+        return null;
+    }
+    if (value == .type_value) {
+        const alloc = p.data(dest.toIndex().?).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+        if (p.tag(alloc) != .alloc_inferred_comptime_mut and !s.type_result) return error.RuntimeArgument;
+        try s.bindComptimeType(dest, value.type_value);
         return null;
     }
     if (literalNumber(value)) |n| {
@@ -19293,9 +19349,31 @@ const RecordState = struct {
     }
 };
 
+const TypeCell = struct {
+    value: *?Program.TypeValue,
+    runtime_depth: ?u32,
+    writable: bool = true,
+
+    fn load(cell: TypeCell) !Local {
+        return .{ .type_value = cell.value.* orelse return error.Uninitialized };
+    }
+};
+
+fn typeCellAt(s: *Sema, ref: Inst.Ref) ?TypeCell {
+    if (s.locals.get(ref)) |local| return local.typeCell();
+    // Nested evaluations start at depth zero. An outer runtime edge or
+    // unevaluated query permits reads but never a write back.
+    const outer = s.outer orelse return null;
+    const local = outer.locals.get(ref) orelse return null;
+    var cell = local.typeCell() orelse return null;
+    cell.runtime_depth = if (outer.query_depth == 0 and outer.runtime_depth == cell.runtime_depth) 0 else null;
+    return cell;
+}
+
 // An alias names the owner's storage, never a runtime address or a cached load.
 const ComptimeAddress = union(enum) {
     variable: Inst.Ref,
+    type_cell: TypeCell,
     field: struct { word: *Comptime.RecordOutput.Word, ty: Program.Scalar, runtime_depth: u32, writable: bool },
     view: struct { state: RecordState, ty: *const Program.Record, writable: bool },
 
@@ -19310,6 +19388,7 @@ const ComptimeAddress = union(enum) {
     fn load(addr: ComptimeAddress, s: *Sema) !Local {
         return switch (addr) {
             .variable => |ref| s.loadVariable(ref),
+            .type_cell => |cell| cell.load(),
             .field => |f| .typed(f.ty, try s.add(.{ .width = f.word.width, .kind = .{ .constant = f.word.bits } })),
             .view => error.UnsupportedExpression,
         };
@@ -19320,7 +19399,9 @@ fn comptimeAddress(s: *Sema, ref: Inst.Ref) !?ComptimeAddress {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     switch (p.tag(i)) {
-        .alloc_comptime_mut => {
+        .alloc_comptime_mut, .alloc_mut, .resolve_inferred_alloc => {
+            if (s.typeCellAt(ref)) |cell| return .{ .type_cell = cell };
+            if (p.tag(i) != .alloc_comptime_mut) return null;
             const v = s.variables.get(ref) orelse return null;
             if (v.comptime_depth != null and v.ty == .integer) return .{ .variable = ref };
             return null;
@@ -19343,6 +19424,14 @@ fn comptimeAddress(s: *Sema, ref: Inst.Ref) !?ComptimeAddress {
         return member;
     }
     const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+    if (s.typeCellAt(cast.operand)) |source| {
+        var cell = source;
+        const target = try pointer.decode(&p.zir, cast.dest_type) orelse return error.TypeMismatch;
+        if (target.elem != .type_type or !target.passing.isSingle() or target.passing.isVolatile() or target.passing.allowZero()) return error.TypeMismatch;
+        if (!cell.writable and target.passing.writableSingle()) return error.TypeMismatch;
+        cell.writable = target.passing.writableSingle();
+        return .{ .type_cell = cell };
+    }
     const ptr = PointerCast.read(p, cast.operand) orelse return null;
     const obj = s.locals.get(ptr.source) orelse return null;
     if (obj != .record_state) return null;
@@ -19372,6 +19461,13 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
     const lhs = if (try s.comptimeAddress(base_ref)) |addr| blk: {
         if (s.query_depth != 0) return error.RuntimeArgument;
         if (addr == .view) return error.UnsupportedBody;
+        if (addr == .type_cell) {
+            const cell = addr.type_cell;
+            if (!cell.writable) return error.TypeMismatch;
+            if (conditional != null or cell.runtime_depth != s.runtime_depth) return error.RuntimeArgument;
+            cell.value.* = try s.typeInitializer(store.rhs);
+            return;
+        }
         if (addr == .field) {
             const f = addr.field;
             if (!f.writable) return error.TypeMismatch;
@@ -20771,6 +20867,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         continue;
                     }
                     if (debug_binding and p.tag(alloc) == .alloc_comptime_mut) {
+                        if (target == .type_type) {
+                            try s.bindComptimeType(store.lhs, try s.typeInitializer(store.rhs));
+                            continue;
+                        }
                         if (try s.bindComptimeOptional(target, store)) continue;
                         if (p.addresses.contains(store.lhs)) return error.UnsupportedBody;
                         s.variables.putAssumeCapacityNoClobber(store.lhs, try s.inlineVariable(alloc, store.rhs));
@@ -23182,6 +23282,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             if (left != .reflected_pointer or right != .reflected_pointer) return error.TypeMismatch;
             return .{ .known = std.meta.eql(left.reflected_pointer, right.reflected_pointer) == (op == .eq) };
         }
+        if (left.typeCell()) |a| if (right.typeCell()) |b| return .{ .known = (a.value == b.value) == (op == .eq) };
         if (left == .type_value and right == .type_value) return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
         if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
@@ -23937,7 +24038,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     var has_null = false;
     var type_peer = false;
     for (args, 0..) |arg, index| {
-        if (arg == .null_value) {
+        if (args.len > 1 and arg == .null_value) {
             if (type_peer) return error.UnsupportedSignature;
             has_null = true;
             continue;
@@ -23956,6 +24057,9 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             return .{ .struct_type = .{ .anonymous = value.anonymous.ty } };
         };
         var loaded_error: ?Local = null;
+        if (args.len == 1) if (arg.toIndex()) |load| if (p.tag(load) == .load or p.tag(load) == .deref) {
+            if (s.typeCellAt(s.pointerBase(p.data(load).un_node.operand)) != null) return .{ .type_value = .{ .ref = .type_type } };
+        };
         if (arg.toIndex()) |load| if (p.tag(load) == .load) {
             const ptr_ref = p.data(load).un_node.operand;
             if (args.len == 1) {
@@ -24228,6 +24332,8 @@ fn localShape(s: *Sema, local: Local) !?Local {
         const shape = try local.slice_address.shape(s);
         return shape;
     }
+    if (local == .null_value) return .{ .type_value = .{ .ref = .null_type } };
+    if (local.typeCell()) |cell| return .{ .type_value = .{ .single_pointer = .{ .child = .type_value, .writable = cell.writable, .is_volatile = false, .optional = false, .alignment = null } } };
     if (local == .optional_error) return .{ .optional_error_type = .{ .members = local.optional_error.names.names.keys() } };
     if (local == .optional_identity) return .{ .optional_error_type = .all };
     if (local == .pointer) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = .{ .integer = local.pointer.ty } }, .writable = local.pointer.writable, .is_volatile = local.pointer.is_volatile, .allow_zero = local.pointer.allow_zero, .optional = false, .alignment = local.pointer.field_alignment } } };
@@ -24441,6 +24547,9 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
             else => if (inline_union or isTypeQuery(p, i) or isTupleDecl(p, i) or (p.tag(i) == .extended and p.data(i).extended.opcode == .reify_pointer)) try s.bindLocal(ref),
         }
         if (try s.findLocal(ref)) |local| return local;
+        if (p.tag(i) == .load or p.tag(i) == .deref) {
+            if (s.typeCellAt(s.pointerBase(p.data(i).un_node.operand))) |cell| return cell.load();
+        }
         if (p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .one and p.data(i).ptr_type.flags.has_align) {
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
             return .{ .type_value = (try query.pointerOrOptionalType(ref, 0)).? };
@@ -24517,7 +24626,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Int) !Program.Sca
     if (try s.comptimeAddress(s.pointerBase(ptr))) |addr| return switch (addr) {
         .variable => |ref| s.variables.get(ref).?.ty,
         .field => |field| field.ty,
-        .view => error.UnsupportedExpression,
+        .view, .type_cell => error.UnsupportedExpression,
     };
     if (p.tag(dest) == .extended) if (s.cursorAt(ptr)) |cursor| {
         if (cursor.passing.isMany()) return .{ .integer = usize_type };
@@ -28324,6 +28433,7 @@ fn infoPayload(binding: Local) !Local {
                     .pointer => |child| .{ .pointer = child },
                     .empty_tuple => .{ .ref = .empty_tuple_type },
                     .incomplete => return error.UnsupportedExpression,
+                    .type_value => .{ .ref = .type_type },
                 },
                 .size = .one,
                 .attrs = .{ .is_const = !ptr.writable, .is_volatile = ptr.is_volatile, .allow_zero = ptr.allow_zero, .alignment = ptr.alignment },
@@ -29597,7 +29707,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         .load, .deref => |tag| {
             const base_ref = if (tag == .load) s.pointerBase(d.un_node.operand) else d.un_node.operand;
             if (s.sliceDestination(d.un_node.operand) orelse s.sliceAliasAddress(base_ref)) |addr| return s.integerOperand(ref, try addr.load(s));
-            if (try s.comptimeAddress(base_ref)) |addr| return (try addr.load(s)).integer;
+            if (try s.comptimeAddress(base_ref)) |addr| return s.integerOperand(ref, try addr.load(s));
             if (tag == .load) if (s.locals.get(d.un_node.operand)) |local| if (local == .integer) return local.integer;
             if (try s.packedTarget(d.un_node.operand, 0)) |ptr| return s.integerOperand(ref, try ptr.load(s));
             if (tag == .load) if (try s.packedVariable(d.un_node.operand)) |target| return s.integerOperand(ref, try target.load(s));

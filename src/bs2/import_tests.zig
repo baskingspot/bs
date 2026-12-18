@@ -9,6 +9,40 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "ZON null has its own type distinct from an absent optional" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    if (v != null) return 3;
+        \\    const n: @TypeOf(v) = null;
+        \\    if (n != null) return 2;
+        \\    return @intFromBool(@TypeOf(v) == @TypeOf(null));
+        \\}
+        \\export fn main() u8 { return read(); }
+    ;
+    const optional = "fn read() u8 { const v: ?u32 = @import(\"data.zon\");\n" ++ body;
+    const singleton = "fn read() u8 { const v: @TypeOf(null) = @import(\"data.zon\");\n" ++ body;
+    const none: Session.Source = .{ .path = "data.zon", .bytes = "null" };
+    const root: Session.Source = .{ .path = "root.zig", .bytes = singleton };
+    const opt: Session.Source = .{ .path = "root.zig", .bytes = optional };
+    try helpers.checkFiles(&s, &.{ opt, .{ .path = "data.zon", .bytes = "0" } }, "main", 3);
+    try helpers.checkFiles(&s, &.{ opt, none }, "main", 0);
+    try helpers.checkFiles(&s, &.{ root, none }, "main", 1);
+    try testing.expectEqual(1, s.committed.?.reused);
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ "0", error.TypeMismatch },
+        .{ "false", error.TypeMismatch },
+        .{ "", error.Syntax },
+        .{ "1 + 2", error.Lowering },
+    }) |bad| {
+        try testing.expectError(bad[1], s.compileFiles(&.{ root, .{ .path = "data.zon", .bytes = bad[0] } }, "main"));
+        try testing.expect(s.state == .idle);
+    }
+    try helpers.checkFiles(&s, &.{ root, none }, "main", 1);
+    try testing.expect(s.diagnostic == null);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "ZON local records take their declared type through @as" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -45,7 +45,14 @@ pub const Reflection = struct {
                 } };
             }
             return .{ .single_pointer = .{
-                .child = if (ptr.child.is(.empty_tuple_type)) .empty_tuple else if (ptr.child == .pointer) .{ .pointer = ptr.child.pointer } else .{ .scalar = ptr.child.scalar() catch return null },
+                .child = if (ptr.child.is(.empty_tuple_type))
+                    .empty_tuple
+                else if (ptr.child.is(.type_type))
+                    .type_value
+                else if (ptr.child == .pointer)
+                    .{ .pointer = ptr.child.pointer }
+                else
+                    .{ .scalar = ptr.child.scalar() catch return null },
                 .writable = !ptr.attrs.is_const,
                 .is_volatile = ptr.attrs.is_volatile,
                 .allow_zero = ptr.attrs.allow_zero,

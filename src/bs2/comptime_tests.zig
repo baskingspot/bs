@@ -94,6 +94,63 @@ test "labeled comptime array survives the interpreter frame" {
     , "start", 513);
 }
 
+test "comptime type aliases share one cell but loaded types survive writes and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    comptime var T: type = undefined;
+        \\    const p = &T;
+        \\    comptime {
+        \\        var U: type = i32;
+        \\        const alias = &U;
+        \\        if (@TypeOf(alias) != *type or @TypeOf(p.*) != type) @compileError("shape");
+        \\        alias.* = f32;
+        \\        if (U != f32 or *U != *f32) @compileError("store");
+        \\        p.* = U;
+        \\    }
+        \\    return @sizeOf(T);
+        \\}
+    , "start", 4);
+    const head =
+        \\export fn start() usize {
+        \\    comptime var T: type = u8;
+        \\    comptime var U = u8;
+        \\    const p = &T;
+        \\    const q: *type = p;
+        \\    const view: *const type = p;
+        \\    if (@TypeOf(p) != *type or q == &U) return 1;
+        \\    const Old = T;
+        \\    q.* = u16;
+        \\    const Middle = view.*;
+        \\    T =
+    ;
+    const tail =
+        \\;
+        \\    if (*Old != *u8 or U != u8 or Middle != u16) return 2;
+        \\    return @sizeOf(p.*);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " u32" ++ tail, "start", 4);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " 42" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " u64" ++ tail, "start", 8);
+}
+
+test "comptime type cells reject conditional and read-only writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() usize { return change(true); }
+        \\fn change(b: bool) usize {
+        \\    comptime var T: type = u8;
+    ;
+    const tail = " return @sizeOf(T); }";
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "if (b) { T = u16; }" ++ tail, "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "const p = &T; if (b) { p.* = u16; }" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "_ = b; const p: *const type = &T; p.* = u16;" ++ tail, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "_ = b; T = undefined;" ++ tail, "start"));
+}
+
 test "comptime field and cast aliases share storage while loads snapshot it" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -2410,7 +2410,7 @@ pub const TypeValue = union(enum) {
     single_pointer: struct {
         // The caller's container instruction is an identity only. The
         // factory cannot interpret it in its own ZIR or persist it in a symbol.
-        child: union(enum) { scalar: Scalar, empty_tuple, pointer: pointer.Info, incomplete: *const anyopaque },
+        child: union(enum) { scalar: Scalar, empty_tuple, type_value, pointer: pointer.Info, incomplete: *const anyopaque },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
