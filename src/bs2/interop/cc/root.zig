@@ -5,6 +5,17 @@ const testing = std.testing;
 
 const target = @import("target");
 
+pub const shadows = @import("shadows.zig").candidates;
+
+test "explicit roots in search order, including every nested spelling but no siblings" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const argv = &.{ "-idirafter", "inc/sub", "-Iinc", "-isystem", "inc/", "-I", "first", "-I./first", "-Inext" };
+    const headers = &.{ "first/a.h", "incident/b.h", "./inc/sub/c d.h", "next/e.h", "next/e.h" };
+    const want: []const []const u8 = &.{ "first/sub/c d.h", "next/sub/c d.h", "first/c d.h", "next/c d.h", "inc/c d.h", "first/e.h" };
+    try testing.expectEqualDeep(want, try shadows(pool.allocator(), argv, headers));
+}
+
 pub const Language = enum { c, cpp };
 
 pub fn language(path: []const u8) ?Language {

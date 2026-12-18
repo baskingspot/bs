@@ -107,10 +107,16 @@ pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, so
         const failed = result.term != .exited or result.term.exited != 0;
         const rule = cwd.readFileAlloc(io, deps, arena, .limited(1 << 24)) catch |err|
             if (failed and err == error.FileNotFound) null else return err;
+        const start = headers.items.len;
         History.collect(history, i, rule, arena, headers) catch |err| {
             if (!failed or err != error.InvalidDepFile) return err;
             try History.collect(history, i, null, arena, headers);
         };
+        // Replay the rule, never stale observations of missing directories.
+        if (history != null) {
+            const candidates = try cc.shadows(arena, argv, headers.items[start..]);
+            for (candidates) |candidate| try headers.append(arena, try watchable(io, candidate));
+        }
         if (failed and history == null) return error.CCompilationFailed;
         batch_failed = batch_failed or failed;
         if (batch_failed) continue;
@@ -118,6 +124,20 @@ pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, so
     }
     if (batch_failed) return error.CCompilationFailed;
     return objects;
+}
+
+// Maker skips nonexistent parent directories. Watch the first missing
+// component until the directory appears.
+fn watchable(io: Io, path: []const u8) ![]const u8 {
+    var candidate = path;
+    while (Dir.path.dirname(candidate)) |parent| : (candidate = parent) {
+        const stat = Dir.cwd().statFile(io, parent, .{}) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => continue,
+        };
+        if (stat.kind == .directory) break;
+    }
+    return candidate;
 }
 
 test "zig cc and c++ observe header edits and clean a failed batch before retry" {
@@ -137,10 +157,13 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
     const include = try Dir.path.join(arena, &.{ root, "include" });
     const c_header = try Dir.path.join(arena, &.{ include, "base.h" });
     const cpp_header = try Dir.path.join(arena, &.{ include, "local value.hpp" });
-    const options = [_]cc.Option{ .{ .include = include }, .{ .define = "FIRST=first" }, .{ .define = "EXTRA=7" } };
+    const early = try Dir.path.join(arena, &.{ root, "early" });
+    const shadow = try Dir.path.join(arena, &.{ early, "base.h" });
+    const cpp_shadow = try Dir.path.join(arena, &.{ root, "local value.hpp" });
+    const options = [_]cc.Option{ .{ .system = include }, .{ .define = "FIRST=first" }, .{ .define = "EXTRA=7" } };
     const sources = [_]cc.Source{
-        .{ .path = try Dir.path.join(arena, &.{ root, "first.c" }), .flags = &.{} },
-        .{ .path = try Dir.path.join(arena, &.{ root, "second.cpp" }), .flags = &.{} },
+        .{ .path = try Dir.path.join(arena, &.{ root, "first.c" }), .flags = &.{ "-I", early } },
+        .{ .path = try Dir.path.join(arena, &.{ root, "second.cpp" }), .flags = &.{try arena.print("-I{s}", .{root})} },
     };
     try tmp.dir.writeFile(io, .{ .sub_path = "first.c", .data = "#include <base.h>\nint FIRST(void) { return BASE; }\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "second.cpp", .data =
@@ -153,11 +176,17 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
     defer history.deinit();
     for ([_][]const u8{ "#define NAME before\n#define VALUE 3\n", "#error broken_header\n", "#define NAME after\n#define VALUE 42\n" }, 0..) |contents, i| {
         var diagnostics: Io.Writer.Allocating = .init(arena);
+        if (i == 1) try tmp.dir.createDirPath(io, "early");
         try tmp.dir.writeFile(io, .{ .sub_path = "include/base.h", .data = if (i == 1) "#include \"missing.h\"\n" else "#define BASE 1\n" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "include/local value.hpp", .data = contents });
+        try tmp.dir.writeFile(io, .{ .sub_path = if (i == 2) "local value.hpp" else "include/local value.hpp", .data = contents });
         var headers: std.ArrayList([]const u8) = .empty;
         const result = compile(arena, io, zig, "x86_64-linux", &sources, &options, cache, &diagnostics.writer, &headers, &history);
-        try testing.expectEqualDeep(@as([]const []const u8, &.{ c_header, cpp_header }), headers.items);
+        const expected: []const []const u8 = switch (i) {
+            0 => &.{ c_header, early, cpp_header, cpp_shadow },
+            1 => &.{ c_header, shadow, cpp_header, cpp_shadow },
+            else => &.{ c_header, shadow, cpp_shadow },
+        };
+        try testing.expectEqualDeep(expected, headers.items);
         if (i == 1) {
             try testing.expectError(error.CCompilationFailed, result);
             try testing.expect(std.mem.find(u8, diagnostics.written(), "missing.h") != null);
