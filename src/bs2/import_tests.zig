@@ -153,11 +153,11 @@ test "ZON records observe nested arrays, enum tags and omitted defaults across e
     defer s.deinit();
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const Tag = enum { red, blue };
-        \\const Row = struct { a: [2]u8, scale: f32 = 1.5 };
+        \\const Row = struct { a: [2:73]u8, scale: f32 = 1.5 };
         \\const Config = struct { tag: Tag, row: Row };
         \\fn read() u8 {
         \\    const c: Config = @import("data.zon");
-        \\    if (c.tag != .blue or c.row.scale != 1.5) return 0;
+        \\    if (c.tag != .blue or c.row.scale != 1.5 or c.row.a[2] != 73) return 0;
         \\    return c.row.a[1];
         \\}
         \\export fn main() u8 { return read() + 1; }

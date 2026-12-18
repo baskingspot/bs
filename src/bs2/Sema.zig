@@ -6899,6 +6899,7 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
             .array => |a| {
                 if (a.elem != .scalar) return error.UnsupportedZonValue;
                 try s.zonArray(z, child, ptr, pos, a.elem, a.len);
+                if (a.sentinel) |bits| try s.storeSentinel(try s.fieldPtr(ptr, pos), a.elem.scalar, a.len, bits);
             },
             .record => |r| try s.zonRecord(z, child, ptr, pos, r),
             .tag => |tag| {
