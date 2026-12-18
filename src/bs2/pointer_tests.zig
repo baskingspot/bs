@@ -2134,6 +2134,36 @@ test "imported file record literals project defaults and rebind private callback
     try tests.checkFiles(&s, &files, "start", 38);
 }
 
+test "indirect calls snapshot tagged defaults across same-size payload edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn check(o: api.Options) u8 {
+        \\    if (!o.enabled) return 1;
+        \\    if (o.first != .keep) return 2;
+        \\    if (o.second != .reset) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    const table = api.Table{ .check = check };
+        \\    return table.check(.{ .second = .reset });
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\const Change = union(enum) { reset, keep, word: u64, set: data.Value };
+        \\pub const Options = struct { enabled: bool = true, first: Change = .keep, second: Change = .keep };
+        \\pub const Table = struct { check: *const fn (Options) u8 };
+        },
+        .{ .path = "data.zig", .bytes = "pub const Value = struct { bytes: [21]u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const Value = struct { bytes: [19]u8 };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "indirect calls snapshot imported tagged unions and check nominal parameter identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

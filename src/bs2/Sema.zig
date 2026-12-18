@@ -7505,7 +7505,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
         }
     };
     const default = field.default_body.?;
-    const initializer = try p.scalarBody(if (field.ty == .tag) try p.invariantBody(default) else default);
+    const initializer = try p.scalarBody(if (field.ty == .tag or field.ty == .tagged) try p.invariantBody(default) else default);
     var walk: ScalarWalk = .{ .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file }, .default_record = record };
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
@@ -7537,7 +7537,12 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const n = try s.tagInitializer(file, ty, initializer, &walk, null);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
-        .wide, .vector, .record, .optional_record, .packed_record, .tagged, .error_union, .optional_single, .optional_many, .many => return error.UnsupportedBody,
+        .tagged => |tagged| blk: {
+            const index = try tagged.index(try literalName(p, initializer));
+            if (tagged.variants[index].ty != .void_type) return error.TypeMismatch;
+            break :blk .{ .integer = .{ .number = index, .ty = byte } };
+        },
+        .wide, .vector, .record, .optional_record, .packed_record, .error_union, .optional_single, .optional_many, .many => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -9553,7 +9558,7 @@ const NamedParams = struct {
         if (def.union_name) |name| {
             if (field.default_body != null) return error.UnsupportedSignature;
             var storage: PointerLayout.Field = .{ .raw = &field };
-            _ = try PointerLayout.taggedStorage(s, def.file, def.extended().?, name, &storage, &reached);
+            _ = try PointerLayout.taggedStorage(s, def.file, def.extended().?, name, &storage, 0, &reached);
             if (storage.value != .tagged) return error.UnsupportedSignature;
             try s.visit(reached.items);
             return storage.value;
@@ -22108,13 +22113,19 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         }
         if (field.ty == .scalar and field.ty.scalar.zeroBit()) continue;
         if (field.ty == .tag and field.ty.tag.ty.bits() == 0) continue;
+        var dest = offset + field.offset;
+        if (field.ty == .tagged) {
+            const tagged = field.ty.tagged;
+            try s.clearVariant(ptr, dest, tagged.layout);
+            dest += tagged.tag_offset.?;
+        }
         const value = switch (default) {
             .float => |x| try s.add(.{ .width = x.width, .kind = .{ .constant = x.bits } }),
             .boolean => |b| try s.coerce(.{ .literal = @intFromBool(b) }, byte),
             .integer => |n| try s.coerce(.{ .literal = n.number }, n.ty.?),
             else => unreachable,
         };
-        _ = try s.add(.{ .width = s.values.items[value].width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
+        _ = try s.add(.{ .width = s.values.items[value].width, .kind = .{ .store = .{ .ptr = ptr, .offset = dest, .value = value } } });
     }
     if (initialized != record.fields.len) return error.MissingMember;
     return borrows_local;
@@ -24296,7 +24307,7 @@ const PointerLayout = struct {
         const layout = try PointerLayout.resolve(s, ns, 0);
         for (layout.fields) |field| {
             if (field.raw.default_body) |body| {
-                if (field.value == .tag) continue;
+                if (field.value == .tag or field.value == .tagged or field.value == .scalar) continue;
                 if (field.value != .optional_error or body.len != 1 or try p.result(body) != .null_value) return null;
             }
         }
@@ -24502,25 +24513,7 @@ const PointerLayout = struct {
             },
             else => return err,
         };
-        if (ns) |n| {
-            const owner = s.files.by_path.values()[n.file];
-            if (isPacked(&owner.program, n.container.toRef())) {
-                var walk: ScalarWalk = .{};
-                const record = try s.packedLayout(.{ .file = owner, .ref = n.container.toRef() }, &walk, depth + 1);
-                try reached.appendSlice(s.arena, walk.reached.items);
-                return payloadLayout(integerLayout(s, record.carrier), child != ref);
-            }
-            if (try owner.program.recordType(n.container)) |r| {
-                if (field != null and child == ref) field.?.value = .{ .record = r };
-                return payloadLayout(r.layout, child != ref);
-            }
-            const nested = try PointerLayout.resolve(s, n, depth + 1);
-            if (field != null and child == ref) field.?.nested = n;
-            // Do not flatten a shared tree of layout-only children into
-            // every parent path. Their storage needs fresh analysis.
-            try s.visit(nested.reached);
-            return payloadLayout(nested.layout, child != ref);
-        }
+        if (ns) |n| return payloadLayout(try recordStorage(s, n, if (child == ref) field else null, depth, reached), child != ref);
         if (child != ref) {
             // Only proven error sets use the reserved zero error code for null.
             const set = try fieldErrors(s, p, scope, path, reached);
@@ -24544,7 +24537,7 @@ const PointerLayout = struct {
             return info.layout;
         };
         if (def.extended()) |i| {
-            if (def.union_name) |name| return taggedStorage(s, def.file, i, name, field, reached);
+            if (def.union_name) |name| return taggedStorage(s, def.file, i, name, field, depth, reached);
             // A nested record such as net.Stream.ReadResult resolves through
             // its parent namespace, not as a file-level record alias.
             if (field == null and def.file.program.data(i).extended.opcode == .struct_decl) {
@@ -24567,9 +24560,29 @@ const PointerLayout = struct {
         return scalar.layout();
     }
 
+    fn recordStorage(s: *Sema, ns: Files.Namespace, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
+        const owner = s.files.by_path.values()[ns.file];
+        if (isPacked(&owner.program, ns.container.toRef())) {
+            var walk: ScalarWalk = .{};
+            const record = try s.packedLayout(.{ .file = owner, .ref = ns.container.toRef() }, &walk, depth + 1);
+            try reached.appendSlice(s.arena, walk.reached.items);
+            return integerLayout(s, record.carrier);
+        }
+        if (try owner.program.recordType(ns.container)) |r| {
+            if (field) |f| f.value = .{ .record = r };
+            return r.layout;
+        }
+        const nested = try PointerLayout.resolve(s, ns, depth + 1);
+        if (field) |f| f.nested = ns;
+        // Do not flatten a shared tree of layout-only children into
+        // every parent path. Their storage needs fresh analysis.
+        try s.visit(nested.reached);
+        return nested.layout;
+    }
+
     // A result slot needs every variant's storage, even when no code reads
     // the union. A noreturn payload still contributes a tag, but no bytes.
-    fn taggedStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, name: []const u8, field: ?*Field, reached: *std.ArrayList(Files.Namespace)) !Layout {
+    fn taggedStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, name: []const u8, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
         const p = &file.program;
         var decl = try union_decl.read(&p.zir, owner);
         if (decl.tag != .inferred) return error.UnsupportedSignature;
@@ -24589,12 +24602,18 @@ const PointerLayout = struct {
                 const alias = p.zir.getDeclaration(member);
                 try p.checkDecl(alias);
                 if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return error.UnsupportedSignature;
-                var depth: u32 = 0;
-                ref = try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = owner }, &walk, &depth);
+                var alias_depth: u32 = 0;
+                ref = try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = owner }, &walk, &alias_depth);
             };
             if (variants) |items| items[seen.count() - 1] = .{ .name = variant.name, .ty = ref };
             if (ref == .void_type or ref == .noreturn_type) continue;
-            const layout = (try Program.Scalar.fromRef(ref)).layout();
+            const layout = if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) blk: {
+                var fields: [names.max_fields][]const u8 = undefined;
+                const path = try names.read(&p.zir, ref, null, &fields);
+                var origin: Files.Origin = .empty;
+                const ns = try s.files.bind(.alias, s.arena, file, path, reached, &origin) orelse return error.UnsupportedUnionType;
+                break :blk try recordStorage(s, ns, null, depth, reached);
+            } else (try Program.Scalar.fromRef(ref)).layout();
             payload.size = @max(payload.size, layout.size);
             payload.alignment = @max(payload.alignment, layout.alignment);
         }

@@ -484,6 +484,35 @@ test "mutable global optional field reads follow stores and captures snapshot th
     , "start", 42);
 }
 
+test "inactive qualified record payload edits move the global tag and following field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Choice = union(enum) { word: u64, empty, value: api.Value };
+        \\const State = struct { choice: Choice = .empty, marker: u8 = 42 };
+        \\var state: State = .{};
+        \\export fn start() u8 { return state.marker; }
+        },
+        .{ .path = "api.zig", .bytes = undefined },
+    };
+    inline for (.{ struct { bytes: [21]u8 }, struct { ticks: i96 } }, .{
+        "pub const Value = struct { bytes: [21]u8 };",
+        "pub const Value = struct { ticks: i96 };",
+    }) |Value, source| {
+        const Choice = union(enum) { word: u64, empty, value: Value };
+        const State = struct { choice: Choice, marker: u8 };
+        files[1].bytes = source;
+        try tests.checkFiles(&s, &files, "start", 42);
+        const atom = s.committed.?.data.get("root.zig:state").?;
+        try testing.expectEqual(@sizeOf(State), atom.bytes.len);
+        try testing.expectEqual(@alignOf(State), atom.alignment);
+        try testing.expectEqual(1, atom.bytes[@sizeOf(Value)]);
+        try testing.expectEqual(42, atom.bytes[@offsetOf(State, "marker")]);
+    }
+}
+
 test "global error union defaults and overrides keep the error slot and member identity" {
     const E = error{ Busy, Missing, Invalid };
     const File = struct { handle: i32, flag: bool };

@@ -1462,6 +1462,7 @@ pub const Record = struct {
         fn same(a: FieldType, b: FieldType) bool {
             if (a == .tagged) {
                 if (b != .tagged or !std.mem.eql(u8, a.tagged.file, b.tagged.file) or !std.mem.eql(u8, a.tagged.name, b.tagged.name) or a.tagged.variants.len != b.tagged.variants.len) return false;
+                if (a.tagged.tag_offset != b.tagged.tag_offset or !std.meta.eql(a.tagged.layout, b.tagged.layout)) return false;
                 for (a.tagged.variants, b.tagged.variants) |x, y| if (x.ty != y.ty or !std.mem.eql(u8, x.name, y.name) or !std.meta.eql(x.layout_only, y.layout_only)) return false;
                 return true;
             }
