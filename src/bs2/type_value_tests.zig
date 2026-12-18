@@ -1181,6 +1181,35 @@ test "an imported result helper removes the sentinel without copying the slice" 
     try tests.checkFiles(&session, &files, "start", 42);
 }
 
+test "computed array pointer results preserve the scalar borrow and alignment" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const files = reflectionFiles(
+        \\fn View(comptime P: type) type {
+        \\    const p = @typeInfo(P).pointer;
+        \\    var attrs = p.attrs;
+        \\    if (attrs.@"align" == null) attrs.@"align" = @alignOf(p.child);
+        \\    return @Pointer(.one, attrs, [@sizeOf(p.child)]u8, null);
+        \\}
+        \\fn view(x: anytype) View(@TypeOf(x)) { return @ptrCast(@alignCast(x)); }
+        \\export fn start() u8 {
+        \\    var x: u64 = 1;
+        \\    const b = view(&x);
+        \\    if (@TypeOf(b) != *align(8) [8]u8) return 1;
+        \\    b[1] = 42;
+        \\    if (x != 0x2a01) return 2;
+        \\    var z: u64 align(16) = 0;
+        \\    const a = view(&z);
+        \\    if (@TypeOf(a) != *align(16) [8]u8) return 4;
+        \\    const y: u64 = 0x2a00;
+        \\    const c = view(&y);
+        \\    if (@TypeOf(c) != *align(8) const [8]u8) return 3;
+        \\    return c[1];
+        \\}
+    );
+    try tests.checkFiles(&session, &files, "start", 42);
+}
+
 test "forwarded slice attributes follow helper edits without extending local borrows" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

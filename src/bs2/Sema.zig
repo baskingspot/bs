@@ -9224,6 +9224,7 @@ const NamedParams = struct {
     fn inferredType(arg: Program.Argument) !Local {
         return switch (arg) {
             .inferred_pointer => |ptr| .{ .type_value = .{ .pointer = ptr } },
+            .inferred_single => |ptr| .{ .type_value = ptr.typeValue() },
             .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
             .inferred_extended => |ref| .{ .type_value = .{ .ref = ref } },
             .inferred_vector => |v| .{ .type_value = .{ .vector = v } },
@@ -9323,6 +9324,13 @@ const NamedParams = struct {
     fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result != .type_value) return error.UnsupportedSignature;
+        if (result.type_value == .array_pointer) {
+            const a = result.type_value.array_pointer;
+            if (a.allow_zero or a.sentinel != null) return error.UnsupportedSignature;
+            var ptr = Program.Result.arrayPointer(a.ty, a.mode);
+            ptr.alignment = a.alignment;
+            return .{ .single = ptr };
+        }
         if (result.type_value != .pointer) return valueResult(result.type_value);
         if (result.type_value.pointer.size != .slice) return error.UnsupportedSignature;
         return .fromSlice(result.type_value.pointer);
@@ -16367,14 +16375,7 @@ const CastRecord = struct {
 
 fn singleOperand(s: *Sema, ref: Inst.Ref, dest: Program.Result.Single, depth: u32) !Local {
     if (PointerCast.read(&s.file.program, ref)) |cast| {
-        return cast.single(s, ref, try cast.operand(s, depth), .{ .single_pointer = .{
-            .child = .{ .scalar = dest.child.scalar },
-            .writable = dest.writable,
-            .is_volatile = dest.is_volatile,
-            .allow_zero = dest.allow_zero,
-            .optional = false,
-            .alignment = dest.alignment,
-        } });
+        return cast.single(s, ref, try cast.operand(s, depth), dest.typeValue());
     }
     return s.infer(ref, depth + 1, null);
 }
@@ -16544,12 +16545,15 @@ const PointerCast = struct {
         // A fixed byte array proves the runtime load fits without relying on
         // the layout of an enclosing record. Comptime checks the allocation.
         const byte_array = target == .single_pointer and source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.byte);
+        const scalar_view = target == .array_pointer and source == .pointer;
         const interpreted = s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or !source.pointer.is_volatile);
-        if (byte_array or interpreted) {
+        if (byte_array or scalar_view or interpreted) {
             // A byte slice can report a size without reading an auto-layout
             // record. Reinterpreting the record itself needs a defined layout.
             if (source == .record and source.record.ty.kind == .auto) return error.TypeMismatch;
-            if (!interpreted) {
+            if (!interpreted and scalar_view) {
+                if (target.array_pointer.ty.len * @as(u64, child.layout().size) > source.pointer.element().layout().size) return error.TypeMismatch;
+            } else if (!interpreted) {
                 const seq = source.sequence;
                 if (child.layout().size > try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel)) return error.TypeMismatch;
             }
@@ -26979,7 +26983,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.singlePayload()) |single| {
         const address = if (single.array_len) |len| blk: {
-            const seq = try s.sequenceArgument(ref, single.child, if (single.writable) .mutable_array else .const_array, depth + 1);
+            const seq = if (PointerCast.read(p, ref)) |cast|
+                (try cast.single(s, ref, try cast.operand(s, depth), single.typeValue())).sequence
+            else
+                try s.sequenceAs(ref, .{ .elem = single.child, .passing = if (single.writable) .mutable_array else .const_array, .alignment = single.alignment }, depth + 1);
             if (s.knownInt(.typed(usize_type, seq.len)) != len) return error.TypeMismatch;
             if (seq.local_storage) return error.UnsupportedBody;
             break :blk seq.ptr;
@@ -29507,6 +29514,7 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         .ptr = ptr,
         .len = try s.coerce(.{ .literal = len }, usize_type),
         .writer = if (ty.writable) ref else .none,
+        .alignment = ty.alignment,
         .local_storage = call.borrows_local,
     } };
     if (ty.child.scalar != .integer) return .{ .scalar_ptr = .{ .ty = ty.child.scalar, .ptr = ptr, .writable = ty.writable, .alignment = ty.alignment, .local_storage = call.borrows_local } };
@@ -32303,9 +32311,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (value == .pointer) {
                     const ptr = value.pointer;
-                    if (ptr.field_alignment != null or ptr.record_writer != null) return error.UnsupportedSignature;
+                    if (ptr.record_writer != null) return error.UnsupportedSignature;
                     op.inferred = .{ .single = ptr };
-                    break :blk .{ .inferred_single = try ptr.address() };
+                    break :blk .{ .inferred_single = .{
+                        .child = ptr.element(),
+                        .writable = ptr.writable,
+                        .is_volatile = ptr.is_volatile,
+                        .allow_zero = ptr.allow_zero,
+                        .alignment = ptr.field_alignment,
+                        .array_len = null,
+                    } };
                 }
                 if (value == .packed_ptr) {
                     const ptr = value.packed_ptr;

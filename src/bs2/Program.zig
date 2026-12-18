@@ -2516,6 +2516,24 @@ pub const Result = union(enum) {
             assert(passing.isSingle());
             return .{ .child = child, .writable = passing.writableSingle(), .is_volatile = passing.isVolatile(), .allow_zero = passing.allowZero(), .array_len = null };
         }
+
+        pub fn typeValue(ptr: Single) TypeValue {
+            if (ptr.array_len) |len| return .{ .array_pointer = .{
+                .ty = .{ .elem = ptr.child.scalar, .len = len },
+                .mode = if (ptr.writable) .writable else .read_only,
+                .alignment = ptr.alignment,
+                .allow_zero = ptr.allow_zero,
+                .sentinel = null,
+            } };
+            return .{ .single_pointer = .{
+                .child = .{ .scalar = ptr.child.scalar },
+                .writable = ptr.writable,
+                .is_volatile = ptr.is_volatile,
+                .allow_zero = ptr.allow_zero,
+                .optional = false,
+                .alignment = ptr.alignment,
+            } };
+        }
     };
     pub const OptionalSingle = struct {
         child: Element,
@@ -2549,7 +2567,7 @@ pub const Result = union(enum) {
         }
     };
 
-    fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode) Single {
+    pub fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode) Single {
         assert(mode != .value);
         return .{ .child = .{ .scalar = ty.elem }, .writable = mode == .writable, .is_volatile = false, .allow_zero = false, .array_len = ty.len };
     }
@@ -3256,7 +3274,7 @@ pub const Argument = union(enum) {
     inferred_record: RecordType,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
-    inferred_single: Element.Address,
+    inferred_single: Result.Single,
     inferred_packed_pointer: PackedPointer,
 
     pub const Singleton = enum { null, undefined };
@@ -4700,8 +4718,10 @@ pub const Signature = struct {
         sig.passing[index] = .value;
         if (arg == .inferred_single) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            sig.passing[index] = arg.inferred_single.passing;
-            sig.scalars[index] = .{ .integer = arg.inferred_single.child };
+            const ptr = arg.inferred_single;
+            sig.passing[index] = try pointer.Passing.forSingle(ptr.writable, ptr.is_volatile).qualified(ptr.allow_zero);
+            sig.scalars[index] = ptr.child.scalar;
+            sig.alignments[index] = ptr.alignment;
             return;
         }
         if (arg == .inferred_packed_pointer) {
