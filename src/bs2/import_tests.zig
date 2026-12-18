@@ -9,6 +9,48 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "ZON floating fields and lanes round integers beyond the literal carrier" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const t: struct { f128, f32 } = @import("nums.zon");
+        \\    const v: @Vector(2, f64) = @import("nums.zon");
+        \\    if (t[0] != -0x1.0000000000000001p160 or t[1] != 0x1p65) return 1;
+        \\    if (v[0] != -0x1p160 or v[1] != 0x1p65) return 2;
+        \\    return 42;
+        \\}
+    };
+    const nums: Session.Source = .{ .path = "nums.zon", .bytes = ".{ -0x1_00000000_00000001_00000000_00000000_00000001, 36893488147419103231 }" };
+    try helpers.checkFiles(&s, &.{ root, nums }, "main", 42);
+}
+
+test "ZON boolean vectors preserve shape and lanes across generic calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn check(v: anytype) u8 {
+        \\    return inner(@TypeOf(v), v);
+        \\}
+        \\fn inner(comptime T: type, v: T) u8 {
+        \\    const info = @typeInfo(T).vector;
+        \\    const a: [info.len]info.child = v;
+        \\    if (info.child != bool) return 1;
+        \\    if (a.len == 0) return 12;
+        \\    if (!a[0] or a[1] or a[2]) return 2;
+        \\    return 30;
+        \\}
+        \\export fn main() u8 {
+        \\    const empty: @Vector(0, bool) = @import("empty.zon");
+        \\    const mask: @Vector(3, bool) = @import("mask.zon");
+        \\    return check(empty) + check(mask);
+        \\}
+    };
+    const empty: Session.Source = .{ .path = "empty.zon", .bytes = ".{}" };
+    const mask: Session.Source = .{ .path = "mask.zon", .bytes = ".{ true, false, false }" };
+    try helpers.checkFiles(&s, &.{ root, empty, mask }, "main", 42);
+}
+
 test "ZON tuple fields retain both words and extended float precision" {
     var s = Session.init(gpa);
     defer s.deinit();

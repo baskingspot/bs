@@ -3361,6 +3361,7 @@ pub const Argument = union(enum) {
     inline_mask: ir.Ref,
     inline_optional: struct { child: TypeValue, value: ?union(enum) { integer: wide_literal.Number, float: ExtendedFloat } },
     inline_vector: union(enum) {
+        empty: Vector,
         small: IntVector,
         boolean: []const ir.Ref,
         wide: WideVector,
@@ -4738,13 +4739,23 @@ pub const Signature = struct {
         return sig.vectorLane(index, v);
     }
 
-    pub fn comptimeVector(sig: *const Signature, param: generic.Parameter) ?Vector {
-        if (!param.is_comptime or param.ty != .parameter) return null;
+    fn parameterVector(sig: *const Signature, param: generic.Parameter) ?Vector {
+        if (param.ty != .parameter) return null;
         const arg = sig.instance[param.ty.parameter];
-        if (arg != .type_arg or arg.type_arg != .vector) return null;
-        const child = arg.type_arg.vector.lane.child();
+        return if (arg == .type_arg and arg.type_arg == .vector) arg.type_arg.vector else null;
+    }
+
+    pub fn emptyVector(sig: *const Signature, param: generic.Parameter) ?Vector {
+        const v = sig.parameterVector(param) orelse return null;
+        return if (!param.optional and v.len == 0) v else null;
+    }
+
+    pub fn comptimeVector(sig: *const Signature, param: generic.Parameter) ?Vector {
+        if (!param.is_comptime) return null;
+        const v = sig.parameterVector(param) orelse return null;
+        const child = v.lane.child();
         if (child != .layout_int and !child.extendedFloat()) _ = child.scalar() catch return null;
-        return arg.type_arg.vector;
+        return v;
     }
 
     fn boundType(sig: *const Signature, p: *const Program, ty: generic.Type) ?TypeValue {

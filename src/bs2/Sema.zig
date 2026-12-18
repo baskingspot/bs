@@ -4119,6 +4119,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
                 .float => |f| .{ .extended_float = f },
             } else null),
             .inline_vector => |v| switch (v) {
+                .empty => |ty| .{ .empty_vector = ty },
                 .small => |lanes| .{ .int_vector = lanes },
                 .boolean => |lanes| .{ .bool_lanes = lanes },
                 .float => |lanes| .{ .float_vector = lanes.refs },
@@ -6832,6 +6833,19 @@ fn zonLeaf(node: Zoir.Node) !ScalarValue {
     };
 }
 
+// LowerZon rounds integers through f128, even when the magnitude is too
+// large for the integer literal carrier.
+fn zonFloatLeaf(node: Zoir.Node) !ScalarValue {
+    return switch (node) {
+        .int_literal => |n| .literal(switch (n) {
+            .small => |v| @floatFromInt(v),
+            .big => |v| v.toFloat(f128, .nearest_even)[0],
+        }),
+        .char_literal => |v| .literal(@floatFromInt(v)),
+        else => zonLeaf(node),
+    };
+}
+
 // With a known result type ZON accepts integral floats for integers and
 // rounds integers to floats. Leave range checks to the enclosing coercion.
 fn zonNumber(s: *Sema, p: *const Program, result: Inst.Ref, value: ScalarValue) !ScalarValue {
@@ -6943,8 +6957,7 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
             if (field.ty == .pointer) {
                 value.* = try s.zonSlice(z, node, field.ty.pointer);
             } else if (field.ty.wordPair() != null or field.ty.extendedFloat()) {
-                const leaf = try zonLeaf(node);
-                const input: ScalarValue = if (field.ty.extendedFloat() and leaf == .integer) .literal(@floatFromInt(leaf.integer.number)) else leaf;
+                const input = if (field.ty.extendedFloat()) try zonFloatLeaf(node) else try zonLeaf(node);
                 value.* = try s.tupleCoercion(field.ty, try s.scalarLocal(input));
             } else {
                 const scalar = try field.ty.scalar();
@@ -7034,8 +7047,8 @@ fn zonItems(node: Zoir.Node, len: u64) !Zoir.Node.Index.Range {
 }
 
 fn zonBits(s: *Sema, node: Zoir.Node, ty: Program.Scalar) !ir.Ref {
+    if (ty == .float) return s.coerceFloat(try s.scalarLocal(try zonFloatLeaf(node)), ty.float);
     const value = try s.scalarLocal(try zonConvert(ty, try zonLeaf(node)));
-    if (ty == .float) return s.coerceFloat(value, ty.float);
     return s.payloadBits(try .fromScalar(ty), value);
 }
 
@@ -9503,6 +9516,7 @@ const NamedParams = struct {
             .inferred_extended => |ref| .{ .type_value = .{ .ref = ref } },
             .inferred_vector => |v| .{ .type_value = .{ .vector = v } },
             .inline_vector => |v| switch (v) {
+                .empty => |ty| .{ .type_value = .{ .vector = ty } },
                 .small => |x| integerVectorType(@intCast(x.refs.len), x.lane),
                 .boolean => |x| .{ .type_value = try vectorTypeValue(@intCast(x.len), .boolean) },
                 .float => |x| .{ .type_value = try vectorTypeValue(@intCast(x.refs.len), .{ .float = x.width }) },
@@ -11368,6 +11382,10 @@ fn unaryInput(s: *Sema, arg: Inst.Ref, depth: u32) !Local {
     const value = try s.infer(arg, depth, null);
     if (value == .wide_int and value.wide_int.ty.isWordPair()) return .{ .wide = try s.wideOperand(value, value.wide_int.ty) };
     if (value == .vector_arg and !value.vector_arg.ty.indirect()) return s.argumentLanes(value.vector_arg);
+    return s.loadBooleanLanes(value);
+}
+
+fn loadBooleanLanes(s: *Sema, value: Local) !Local {
     if (value == .indirect_vector and value.indirect_vector.ty.lane.child().is(.bool_type)) {
         const v = value.indirect_vector;
         if (v.ty.len > max_vector_lanes) return error.UnsupportedVectorValue;
@@ -17830,9 +17848,10 @@ fn arrayInitializer(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref) !Local {
     return s.arrayCopy(array.sequence);
 }
 
-fn checkArrayValue(s: *Sema, ty: Inst.Ref, value: Local) !Local {
+fn checkArrayValue(s: *Sema, ty: Inst.Ref, input: Local) !Local {
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const spec = try query.arraySpec(ty);
+    const value = try s.loadBooleanLanes(input);
     if (value == .tuple or value == .tuple_storage) {
         const len = tupleLen(value);
         if (spec.len != len) return error.ArrayLengthMismatch;
@@ -17846,6 +17865,11 @@ fn checkArrayValue(s: *Sema, ty: Inst.Ref, value: Local) !Local {
         }
         if (spec.sentinel) |bits| try s.storeSentinel(seq.ptr, elem, @intCast(len), bits);
         return .{ .sequence = seq };
+    }
+    if (value == .empty_vector) {
+        if (spec.len != 0) return error.ArrayLengthMismatch;
+        if (spec.sentinel != null or !spec.elem.same(.{ .scalar = try value.empty_vector.lane.child().scalar() })) return error.TypeMismatch;
+        return .{ .sequence = try s.arrayStorage(spec.elem, 0, null) };
     }
     if (value.hasLanes() or value == .bool_vector) {
         const len = if (value == .bool_vector) @backingInt(s.values.items[value.bool_vector].width) else vectorLen(value);
@@ -32974,6 +32998,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             instance[index] = if (sig.singleton(param.ty)) |kind| blk: {
                 try checkSingleton(kind, if (op.value) |v| v.* else try s.bindingValue(arg, depth + 1));
                 break :blk .{ .singleton = kind };
+            } else if (sig.emptyVector(param)) |ty| blk: {
+                const value = try op.vectorInput(s, ty, depth);
+                if (value != .empty_vector or !std.meta.eql(value.empty_vector, ty)) return error.TypeMismatch;
+                inline_only = true;
+                break :blk .{ .inline_vector = .{ .empty = ty } };
             } else if (op.value != null and param.ty != .any_type) blk: {
                 const value = op.value.?.*;
                 if (sig.typeArgument(param)) {
@@ -33180,6 +33209,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .null_value) break :blk .{ .singleton = .null };
                 if (value == .undefined_value) break :blk .{ .singleton = .undefined };
                 if (value == .type_value) break :blk .{ .type_arg = value.type_value };
+                if (value == .empty_vector) {
+                    inline_only = true;
+                    break :blk .{ .inline_vector = .{ .empty = value.empty_vector } };
+                }
                 if (param.is_comptime and value != .tuple) return error.UnsupportedSignature;
                 if (value == .function_pointer) {
                     sig.callbacks.set(index);
@@ -33241,7 +33274,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     op.inferred = .{ .word = (try s.vectorArray(value)).ptr };
                     break :blk .{ .inferred_vector = .{ .len = vectorLen(value), .lane = try child.vectorLane() } };
                 }
-                if (value.integerVector() or value == .wide_vector) {
+                if (value.integerVector() or value == .wide_vector or value == .bool_lanes) {
                     inline_only = true;
                     break :blk try s.inlineVector(value, ordinary);
                 }
