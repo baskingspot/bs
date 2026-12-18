@@ -3416,13 +3416,17 @@ const LayoutQuery = struct {
         const ref = try p.typeOperand(operand);
         if (q.selfRecord(ref)) |record| return .{ .layout = record.layout, .bits = null };
         if (q.scalar == null) if (ref.toIndex()) |i| {
+            if (q.sema.caller.decl.kind == .@"comptime" and p.tag(i) == .extended and p.data(i).extended.opcode == .this) {
+                if (q.sema.caller.enclosing) |e| if (e.factory == null) return q.shape(e.owner.toRef(), depth + 1, shapes);
+            }
             if (q.sema.caller.decl.kind == .@"comptime") if (q.sema.caller.context(q.sema.symbols)) |c| {
                 if (try c.factory.isSelf(p, ref)) return q.recordLayout(try q.sema.factoryLayout(&q.sema.caller.enclosing.?));
                 if (p.tag(i) == .decl_val) {
                     const name = try p.declName(ref);
+                    // Packed layouts need the shape path. A child with checks
+                    // must instead pass through siblingType below.
                     if (try c.factory.memberStruct(p, name)) |inst| {
-                        if (try q.containerShape(inst, depth, shapes)) |shape_info| return shape_info;
-                        return q.recordLayout(try c.factory.memberRecord(c.arena, p, name) orelse return error.UnsupportedDeclaration);
+                        if (try q.containerShape(inst, depth, shapes)) |info| return info;
                     }
                 }
             };
@@ -3431,9 +3435,9 @@ const LayoutQuery = struct {
             if (try q.sema.findLocal(ref)) |local| {
                 if (local == .record_type) {
                     const record = local.record_type.record;
-                    // A supplied factory belongs to the caller, not the
-                    // enclosing factory that a method can replay against.
-                    if (record.factory != null) try q.sema.visit(&.{});
+                    // Local offsets and factories belong to the caller. Neither
+                    // can be replayed relative to this generic's declaration.
+                    if (!record.fileOwned()) try q.sema.visit(&.{});
                     return q.recordLayout(record);
                 }
                 if (local == .factory) return q.recordLayout(try q.sema.factoryLayout(local.factory));
@@ -4102,7 +4106,22 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
 }
 
 fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Index) !?Local {
-    if (try e.siblingRecord(s.symbols, p, index)) |ty| return .{ .record_type = ty };
+    if (try e.siblingRecord(s.symbols, p, index)) |ty| {
+        const r = ty.record;
+        for (p.zir.typeDecls(r.inst)) |member| {
+            if (p.zir.getDeclaration(member).kind != .@"comptime") continue;
+            if (e.source != null) {
+                const file = e.factory_file orelse s.file;
+                try s.checkNamespace(file, .{ .source = e.source, .prefix = ty.symbol, .owner = r.inst, .factory = r.factory, .factory_file = file });
+            } else {
+                const reached = try s.arena.alloc(Files.Namespace, 1);
+                reached[0] = .{ .file = s.files.by_path.getIndex(r.file).?, .container = r.inst, .name = r.name };
+                try s.visit(reached);
+            }
+            break;
+        }
+        return .{ .record_type = ty };
+    }
     if (e.factory) |f| if (try f.boundType(p, index)) |ty| return .{ .type_value = p.typeValue(ty) };
     return null;
 }
@@ -5963,6 +5982,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (obj != .record) return error.TypeMismatch;
                 const ty = obj.record.ty;
                 const member = ty.fields[try ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start))];
+                if (member.ty == .scalar and member.ty.scalar == .integer) return .{ .pointer = .{
+                    .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
+                    .ty = member.ty.scalar.integer,
+                    .writable = obj.record.writable(field.lhs),
+                    .local_storage = obj.record.borrow == .none or obj.record.local_projection,
+                } };
                 if (member.ty != .record) return error.TypeMismatch;
                 var address = try s.recordField(obj.record, member, field.lhs, ref);
                 // Recovering the parent can expose slices outside this child.
@@ -7325,6 +7350,11 @@ fn cSingle(s: *Sema, ptr: Many) !Pointer {
 
 fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
     if (s.pointerLocal(ref)) |local| if (local.isC()) return s.cSingle(local.slice_ptr);
+    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr) {
+        const address = try s.infer(ref, depth + 1, null);
+        if (address != .pointer) return error.TypeMismatch;
+        return address.pointer;
+    };
     return try s.scalarBorrow(ref, depth) orelse error.TypeMismatch;
 }
 
@@ -13608,6 +13638,15 @@ fn factoryLayout(s: *Sema, scope: *const Program.Enclosing) !*const Program.Reco
 fn typeArgument(s: *Sema, arg: Inst.Ref, returns_names: bool) !Program.Argument {
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, arg);
+    if (namespace.structIndex(&p.zir, ref)) |owner| {
+        const ordinal = s.localOrdinal(owner) catch return error.UnsupportedSignature;
+        const scope = try s.localScope(ordinal);
+        const record = if (scope.factory != null)
+            try s.factoryLayout(&scope)
+        else
+            try p.recordType(owner) orelse return error.UnsupportedSignature;
+        return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
+    }
     if (ref.toIndex()) |i| {
         // Unlike a result location, a type argument can demand a bare call.
         if (ref == arg and (p.tag(i) == .call or p.tag(i) == .field_call)) try s.bindLocal(ref);
@@ -14493,6 +14532,7 @@ fn includeSequence(s: *const Sema, local: *LocalArguments, arg: Inst.Ref, seq: S
 }
 
 fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, result: ?*const Program.Record) !CallBorrow {
+    var sources = local;
     // A later argument may call a setter on an earlier pointer's target,
     // even when the callee reads it through a const pointer.
     for (records) |*arg| {
@@ -14506,8 +14546,11 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
             arg.owns_table = r.owns_table and !s.in_loop;
             if (arg.writable) r.owns_table = false;
         }
+        // A callee can return or publish a view of the record's own bytes
+        // even when none of its descriptors point into this frame.
+        if (arg.local_address and arg.ty != null and arg.ty.?.hasInlineArray()) sources.data = true;
     }
-    const plan = try call_borrow.plan(records, local, result);
+    const plan = try call_borrow.plan(records, sources, result);
     var check: ?Location = null;
     if (plan.check_table and s.query_depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
     var marks = plan.mark.iterator(.{});
@@ -16360,7 +16403,7 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
             .ptr = try s.fieldPtr(record.ptr, f.offset),
             .len = try s.coerce(.{ .literal = a.rows orelse a.leaf.len }, usize_type),
             .writer = if (record.writable(base)) owner else .none,
-            .local_storage = true,
+            .local_storage = record.borrow == .none or record.local_projection,
         } },
         .tag => |tag| .{ .enum_value = .{
             .ty = try s.fieldEnum(record.ty, f.ty),

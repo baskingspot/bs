@@ -845,6 +845,15 @@ pub const Record = struct {
         return false;
     }
 
+    pub fn hasInlineArray(r: *const Record) bool {
+        for (r.fields) |field| switch (field.ty) {
+            .array => return true,
+            .record => |child| if (child.hasInlineArray()) return true,
+            else => {},
+        };
+        return false;
+    }
+
     // A receiver with a single table and no other borrow cannot supply
     // unrelated local bytes to that table. Count nested borrows conservatively.
     pub fn onlyTable(r: *const Record) bool {
@@ -1689,10 +1698,10 @@ pub const Enclosing = struct {
     pub fn siblingRecord(e: Enclosing, arena: Allocator, p: *const Program, idx: Inst.Index) !?Argument.RecordType {
         const name = p.zir.nullTerminatedString(p.zir.getDeclaration(idx).name);
         if (e.factory) |f| {
-            const record = try f.memberRecordAt(arena, p, idx) orelse return null;
+            const record = try f.memberRecordAt(arena, p, idx, .demand) orelse return null;
             return .{ .record = record, .symbol = try arena.print(":member:{d}:{s}:{s}", .{ e.prefix.len, e.prefix, name }) };
         }
-        const child = try Factory.structDecl(p, idx) orelse return null;
+        const child = try Factory.structDecl(p, idx, .demand) orelse return null;
         if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
         const cache = p.local_records;
         if (cache.types.get(child)) |r| return cache.nested.get((r orelse return error.UnsupportedSignature).name);
@@ -1773,11 +1782,11 @@ pub const Argument = union(enum) {
     }
 
     // Named records borrow their file; replay rebinds them in the new
-    // snapshot. A generated layout cannot escape its evaluation arena.
+    // snapshot. Local symbols and generated layouts borrow the evaluation arena.
     pub fn clone(arena: Allocator, args: []const Argument) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
-            if (arg.* == .record_type and arg.record_type.record.factory != null) return error.UnsupportedSignature;
+            if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .inferred_record and arg.inferred_record.record.factory != null) return error.UnsupportedSignature;
             if (arg.* == .spill) arg.spill.number = try arg.spill.number.clone(arena);
             if (arg.* == .vector_arg) {
@@ -1955,10 +1964,13 @@ pub const Factory = struct {
 
     pub fn memberStruct(f: *const Factory, p: *const Program, name: []const u8) !?Inst.Index {
         const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
-        return structDecl(p, idx);
+        return structDecl(p, idx, .probe);
     }
 
-    fn structDecl(p: *const Program, idx: Inst.Index) !?Inst.Index {
+    // Only Sema's sibling lookup can demand checks in the child's scope.
+    const Use = enum { demand, probe, layout_only };
+
+    fn structDecl(p: *const Program, idx: Inst.Index, use: Use) !?Inst.Index {
         const decl = p.zir.getDeclaration(idx);
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
@@ -1966,21 +1978,26 @@ pub const Factory = struct {
         if (body.len != 2 or try p.result(body) != body[0].toRef() or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .struct_decl) return null;
         for (p.zir.getStructDecl(body[0]).decls) |i| {
             const member = p.zir.getDeclaration(i);
-            if (member.kind == .@"comptime" or member.linkage == .@"export") return error.UnsupportedDeclaration;
+            if (member.linkage == .@"export") return error.UnsupportedDeclaration;
+            if (member.kind == .@"comptime") switch (use) {
+                .demand => {},
+                .probe => return null,
+                .layout_only => return error.UnsupportedDeclaration,
+            };
         }
         return body[0];
     }
 
     pub fn memberRecord(f: *Factory, arena: Allocator, p: *const Program, name: []const u8) !?*const Record {
         const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
-        return f.memberRecordAt(arena, p, idx);
+        return f.memberRecordAt(arena, p, idx, .layout_only);
     }
 
-    fn memberRecordAt(f: *Factory, arena: Allocator, p: *const Program, idx: Inst.Index) !?*const Record {
+    fn memberRecordAt(f: *Factory, arena: Allocator, p: *const Program, idx: Inst.Index, use: Use) !?*const Record {
         // During replay the lookup key belongs to the previous file.
         const name = p.zir.nullTerminatedString(p.zir.getDeclaration(idx).name);
+        const inst = try structDecl(p, idx, use) orelse return null;
         if (f.members.get(name)) |r| return r;
-        const inst = try structDecl(p, idx) orelse return null;
         // The child has its own capture indices, but nested slots refer to this specialization.
         const child = try arena.create(Factory);
         child.* = .init(f.index, inst, &.{}, &.{});
@@ -3864,6 +3881,61 @@ fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
 
 fn isThisBody(p: *const Program, body: []const Inst.Index) !bool {
     return body.len == 2 and try p.result(body) == body[0].toRef() and names.isThis(&p.zir, body[0].toRef());
+}
+
+test "only a bare member falls back to the file inside a container" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var failure: ?Diagnostic = null;
+    const a = arena.allocator();
+    var p = try parse(a, a, "scope.zig",
+        \\const value = 1;
+        \\const lib = @import("lib.zig");
+        \\const Self = lib;
+        \\const Other = struct { const Self = @This(); };
+        \\const Box = struct { const value = 3; const Self = @This(); };
+        \\const Shadow align(4) = struct { const lib = 4; const Self align(4) = @This(); };
+        \\const bare = value;
+        \\const direct = @This().value;
+        \\const alias = Self.value;
+        \\const named = Box.value;
+        \\const empty = Other.value;
+        \\const restricted = Shadow.value;
+        \\const imported = lib.value;
+        \\const literal = @import("lib.zig").value;
+        \\const deep = lib.inner.value;
+    , &failure);
+    defer p.deinit(a);
+    const box = (try p.result(p.decls.get("Box").?.value_body.?)).toIndex().?;
+    const other = (try p.result(p.decls.get("Other").?.value_body.?)).toIndex().?;
+    const shadow = (try p.result(p.decls.get("Shadow").?.value_body.?)).toIndex().?;
+    // Replay the same spellings in scopes with and without a local value.
+    // Source order gives the expected identities without using name lookup.
+    const file: names.Binding = .{ .file = 0 };
+    const local: names.Binding = .{ .sibling = p.zir.typeDecls(box)[0] };
+    const cases = [_]struct { []const u8, ?names.Binding, ?names.Binding, ?names.Binding, anyerror!?names.Binding }{
+        // spelling, file, Box, Other, Shadow. Null hands the path to Files.bind.
+        .{ "bare", file, local, file, file },
+        .{ "direct", file, local, .missing, .missing },
+        .{ "alias", null, local, .missing, error.UnsupportedDeclaration },
+        .{ "named", null, local, null, null },
+        .{ "empty", null, null, .missing, null },
+        .{ "restricted", null, null, null, error.UnsupportedDeclaration },
+        .{ "imported", null, null, null, error.ExpectedNamespace },
+        .{ "literal", null, null, null, null },
+        .{ "deep", null, null, null, null },
+    };
+    for (cases) |case| {
+        var fields: [2][]const u8 = undefined;
+        const ref = try p.result(p.decls.get(case[0]).?.value_body.?);
+        const path = try names.readLexical(&p.zir, ref, null, &fields);
+        try testing.expectEqualDeep(case[1], try p.lexicalBinding(null, path));
+        try testing.expectEqualDeep(case[2], try p.lexicalBinding(.{ .owner = box, .scope = .file }, path));
+        try testing.expectEqualDeep(case[3], try p.lexicalBinding(.{ .owner = other, .scope = .file }, path));
+        try testing.expectEqualDeep(case[4], p.lexicalBinding(.{ .owner = shadow, .scope = .file }, path));
+    }
 }
 
 pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {

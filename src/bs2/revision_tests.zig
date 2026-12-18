@@ -8,6 +8,69 @@ const relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a suspended namespace check retains its owner across edits and cancellation" {
+    const local = "const Local = struct { const Word = ";
+    const body =
+        \\; fn read() u8 { return @sizeOf(Word) * 10; } };
+        \\export fn start() u8 { return Local.read() + @import("lib.zig").Remote.read(); }
+    ;
+    const remote = "pub const Remote = struct { ";
+    const check =
+        \\comptime { if (@import("std").limit < @sizeOf(Word)) @compileError("too wide"); }
+        \\pub fn read() u8 { return @sizeOf(Word); }
+    ;
+    const narrow = remote ++ "const Word = u16;" ++ check ++ "};";
+    const wide = remote ++ check ++ "const Word = u32; };";
+    const limit = "pub const limit: u8 = 2;";
+    const first = local ++ "u8" ++ body;
+    const second = local ++ "u16" ++ body;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const original = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = first },
+        .{ .path = "lib.zig", .bytes = narrow },
+        .{ .path = "std:std.zig", .bytes = limit },
+    };
+    try tests.checkFiles(&s, &original, "start", 12);
+    try testing.expectEqual(0, s.committed.?.reused);
+    const old = s.committed.?;
+    var files = original;
+    files[0].bytes = second;
+    files[1].bytes = wide;
+    for ([_]error{ MissingFile, Canceled, ComptimeError }{ error.MissingFile, error.Canceled, error.ComptimeError }) |err| {
+        if (err == error.Canceled) {
+            _ = try s.request("root.zig", "start");
+            try testing.expectEqualStrings("lib.zig", (try s.supply(second)).?);
+            try testing.expectEqualStrings("std:std.zig", (try s.supply(wide)).?);
+            s.cancel();
+        } else {
+            const inputs = if (err == error.MissingFile) files[0..2] else &files;
+            var fresh = Session.init(s.gpa);
+            defer fresh.deinit();
+            try testing.expectError(err, fresh.beginFiles(inputs, "start"));
+            try testing.expectError(err, s.beginFiles(inputs, "start"));
+            try testing.expectEqualDeep(fresh.diagnostic, s.diagnostic);
+        }
+        try testing.expect(s.state == .idle);
+        try testing.expectEqual(old.units.values().ptr, s.committed.?.units.values().ptr);
+        try testing.expectEqual(old.reused, s.committed.?.reused);
+        for (original) |src| try testing.expectEqualStrings(src.bytes, s.committed.?.files.by_path.get(src.path).?.program.tree.source);
+    }
+    try testing.expectEqualStrings("too wide", s.diagnostic.?.reason.lowering);
+    try tests.checkFiles(&s, &original, "start", 12);
+    try testing.expectEqual(null, s.diagnostic);
+    try testing.expectEqual(3, s.committed.?.reused);
+    files[1].bytes = narrow;
+    try tests.checkFiles(&s, &files, "start", 22);
+    try testing.expectEqual(2, s.committed.?.reused);
+    files[1].bytes = wide;
+    files[2].bytes = "pub const limit: u8 = 4;";
+    try tests.checkFiles(&s, &files, "start", 24);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "lazy replay stops at the changed importer and keeps only eager exports" {
     // The unused eager import supplies the entry. The lazy export would collide.
     const prefix = [_]Session.Source{

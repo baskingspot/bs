@@ -30,6 +30,65 @@ test "integer array pointers retain address and length on slice return" {
     }) |case| try tests.checkSource(&s, source ++ "const x = view([]u16, " ++ case[0] ++ ") catch return 3; return @intCast(@intFromPtr(x.ptr) + x.len); }", "start", case[1]);
 }
 
+test "a many pointer into an inline array follows the record's storage through calls" {
+    const head =
+        \\const Store = struct { data: [2]u8 };
+        \\const Dispatch = struct { call: *const fn (*Store) ?[*]u8 = op };
+        \\fn op(s: *Store) ?[*]u8 {
+        \\    const v: []u8 = &s.data;
+        \\    return v.ptr;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "", "op", "" },
+        .{ "cb: *const fn (*Store) ?[*]u8, ", "cb", "op, " },
+        .{ "d: Dispatch, ", "d.call", "Dispatch{}, " },
+    }) |mode| {
+        const prefix = head ++ "fn run(" ++ mode[0] ++ "x: *Store) ?[*]u8 { ";
+        const tail =
+            \\}
+            \\export fn start() u8 {
+            \\    var a = Store{ .data = .{ 4, 9 } };
+            \\    const p = run(
+        ++ mode[2] ++
+            \\&a) orelse return 1;
+            \\    p[1] += 7;
+            \\    return a.data[1] + p[1];
+            \\}
+        ;
+        try tests.checkSource(&s, prefix ++ "return " ++ mode[1] ++ "(x);" ++ tail, "start", 32);
+        const local = prefix ++ "var tmp = Store{ .data = .{ x.data[0], 7 } }; return " ++ mode[1] ++ "(&tmp);";
+        try testing.expectError(error.UnsupportedBody, s.begin(local ++ tail, "start"));
+    }
+}
+
+test "a setter cannot publish a nested inline array from a temporary record" {
+    const head =
+        \\const Inner = struct { data: [2]u8 };
+        \\const Outer = struct { inner: Inner };
+        \\const Box = struct { view: []u8 };
+        \\fn publish(b: *Box, s: *Outer) void { b.view = &s.inner.data; }
+        \\fn run(b: *Box, x: *Outer) void {
+    ;
+    const tail =
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Outer{ .inner = .{ .data = .{ 4, 9 } } };
+        \\    var other = [_]u8{ 1, 2 };
+        \\    var b = Box{ .view = &other };
+        \\    run(&b, &a);
+        \\    return b.view[1];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "publish(b, x);" ++ tail, "start", 9);
+    const local = "var tmp = Outer{ .inner = .{ .data = .{ x.inner.data[0], 7 } } }; publish(b, &tmp);";
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ tail, "start"));
+}
+
 test "method calls through a bound address preserve receiver access and borrow ownership" {
     const prefix =
         \\const View = struct {
@@ -2765,6 +2824,44 @@ test "a forwarded pointer writes only its target and const locals keep their sna
     , "start");
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 39 });
+}
+
+test "integer field addresses preserve storage, access and lifetime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const S = struct { guard: u8, n: u8 };
+        \\fn put(p: *u8) void { p.* = 7; }
+        \\fn read(p: *const u8) u8 { return p.*; }
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u8 {
+        \\    var s = S{ .guard = 11, .n = 3 };
+        \\    const old = s;
+        \\    put(&s.n);
+        \\    const p = &s.n;
+        \\    return s.guard + 2 * read(p) + read(&old.n);
+        \\}
+    , "start", 28);
+    const immutable = "export fn start() u8 { const s = S{ .guard = 11, .n = 3 }; ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ immutable ++ "put(&s.n); return s.n; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "fn wrong(p: *const i8) void { _ = p; }" ++ immutable ++ "wrong(&s.n); return s.n; }", "start"));
+    const nested = prefix ++
+        \\const Box = struct { s: S };
+        \\fn pass(p: *u8) ?*u8 { return p; }
+    ;
+    try tests.checkSource(&s, nested ++
+        \\fn view(b: *Box) ?*u8 { return pass(&b.s.n); }
+        \\export fn start() u8 {
+        \\    var b = Box{ .s = .{ .guard = 11, .n = 3 } };
+        \\    view(&b).?.* = 19;
+        \\    return b.s.n;
+        \\}
+    , "start", 19);
+    try testing.expectError(error.UnsupportedBody, s.begin(nested ++
+        \\fn leak() ?*u8 { var b = Box{ .s = .{ .guard = 11, .n = 3 } }; return pass(&b.s.n); }
+        \\export fn start() u8 { return @intFromBool(leak() != null); }
+    , "start"));
 }
 
 test "pointer signature replay distinguishes access, signedness, width and value passing" {

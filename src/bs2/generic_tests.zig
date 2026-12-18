@@ -27,6 +27,49 @@ test "implicit type arguments specialize fallible calls without a runtime slot" 
     , "start"));
 }
 
+test "local record type arguments specialize by owner and follow layout edits" {
+    const prefix =
+        \\fn pass(comptime T: type) u8 { _ = T; return 7; }
+        \\fn width(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 {
+        \\    const R = struct {
+    ;
+    const suffix =
+        \\        comptime { if (false) @compileError("check"); }
+        \\    };
+        \\    const Alias = R;
+        \\    const Other = struct { x: u16 };
+        \\    return pass(R) + pass(Alias) + pass(Other) + width(R) * 10 + width(Other);
+        \\}
+    ;
+    const first = prefix ++ "x: u16," ++ suffix;
+    const empty = prefix ++ suffix;
+    try checkRevisions(&.{
+        .{ first, 43, 5, 0 },
+        .{ empty, 23, 5, 2 },
+        .{ "const unrelated = 42;\n" ++ empty, 23, 5, 2 },
+        .{ first, 43, 5, 2 },
+    });
+}
+
+test "local record type arguments retain the enclosing specialization across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\fn outer(comptime T: type) u8 {
+        \\    const R = struct { x: T };
+        \\    return lib.width(R);
+        \\}
+        \\export fn start() u8 { return outer(u8) * 10 + outer(u32); }
+    ;
+    const lib = "pub fn width(comptime T: type) u8 { return @sizeOf(T); }";
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+    }, "start", 14);
+}
+
 test "record type arguments retain nominal specializations across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -43,6 +86,55 @@ test "record type arguments retain nominal specializations across layout edits" 
     try testing.expectEqual(2, s.committed.?.reused);
     try tests.checkSource(&s, prefix ++ "u32" ++ suffix, "start", 63);
     try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "a local record checks its namespace at declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const R = struct { x: u16, comptime { if (";
+    const suffix = ") @compileError(\"check\"); } }; return @sizeOf(R); }";
+    try tests.checkSource(&s, prefix ++ "false" ++ suffix, "start", 2);
+    try testing.expectError(error.ComptimeError, s.compile(prefix ++ "true" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "false" ++ suffix, "start", 2);
+}
+
+test "only a referenced nested record runs checks even when the generic ignores the type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn pass(comptime T: type) u8 { _ = T; return 7; }
+        \\export fn start() u8 { return A.read(); }
+        \\const A = struct {
+        \\    const R = struct { x: u16, comptime { if (
+    ;
+    const body = ") @compileError(\"check\"); } }; fn read() u8 { return ";
+    try tests.checkSource(&s, prefix ++ "true" ++ body ++ "1; } };", "start", 1);
+    inline for (.{ "pass(R)", "@sizeOf(R)" }, .{ 7, 2 }) |expr, expected| {
+        const suffix = body ++ expr ++ "; } };";
+        try tests.checkSource(&s, prefix ++ "false" ++ suffix, "start", expected);
+        try testing.expectError(error.ComptimeError, s.compile(prefix ++ "true" ++ suffix, "start"));
+        try tests.checkSource(&s, prefix ++ "false" ++ suffix, "start", expected);
+    }
+}
+
+test "a factory check demands the nested record in its specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        const R = struct {
+        \\            x: T,
+        \\            comptime { if (@sizeOf(T) == 2) @compileError("check"); }
+        \\        };
+        \\        comptime { if (@sizeOf(R) > 4) @compileError("outer"); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return @sizeOf(Make(u8)) + @sizeOf(Make(
+    ;
+    try tests.checkSource(&s, prefix ++ "u32)); }", "start", 0);
+    try testing.expectError(error.ComptimeError, s.compile(prefix ++ "u16)); }", "start"));
+    try tests.checkSource(&s, prefix ++ "u32)); }", "start", 0);
 }
 
 test "bare nested records specialize by namespace and captures across layout edits" {
