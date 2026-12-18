@@ -4504,7 +4504,18 @@ test "generic slices require matching elements and runtime storage" {
     const call = "export fn start() usize { return size(u8, \"abc\"); }";
     const image = try session.compile(size ++ call, "start");
     defer gpa.free(image);
-    try testing.expectError(error.UnsupportedSignature, session.compile(size ++ "export fn start() usize { return size(u5, \"abc\"); }", "start"));
+    try tests.checkSource(&session,
+        \\fn view(comptime T: type, xs: []const T) []const T { return xs; }
+        \\export fn start() u8 {
+        \\    const flags = [_]u1{ 0, 1, 0 };
+        \\    const values = [_]i17{ 7, -65536, 9 };
+        \\    const zeros = [_]u0{ 0, 0 };
+        \\    if (view(u0, &zeros).len != 2) return 98;
+        \\    if (view(i17, &values)[1] != -65536) return 99;
+        \\    return view(u1, &flags)[1];
+        \\}
+    , "start", 1);
+    try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(u5, \"abc\"); }", "start"));
     try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(i8, \"abc\"); }", "start"));
     try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(bool, \"abc\"); }", "start"));
     try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(f32, &[_]u32{1}); }", "start"));

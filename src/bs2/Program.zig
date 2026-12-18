@@ -3830,7 +3830,7 @@ pub const Signature = struct {
 
     fn sliceElement(sig: *const Signature, slice: generic.Slice) !Scalar {
         const elem = if (slice.parameter) |i| sig.instance[i] else return Scalar.fromElementRef(slice.elem);
-        if (elem != .type_arg or elem.type_arg != .ref) return error.UnsupportedSignature;
+        if (elem != .type_arg or (elem.type_arg != .ref and elem.type_arg != .small)) return error.UnsupportedSignature;
         return elem.type_arg.scalar();
     }
 
