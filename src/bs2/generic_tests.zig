@@ -3188,6 +3188,79 @@ test "inline calls rejoin the caller and follow body and convention edits" {
     });
 }
 
+test "@call consumes saved tuple fields once in order across direct and indirect calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn next() u8 { n += 1; return n; }
+        \\fn pack(a: u16, _: void, b: u8) u16 { return a * 10 + b; }
+        \\export fn start() u16 {
+        \\    const T = @Tuple(&.{ u8, void, u8 });
+        \\    var args: T = .{ next(), {}, next() };
+        \\    const saved = args;
+        \\    args[0] = next();
+        \\    const a = @call(.always_inline, pack, saved);
+        \\    const b = @call(.never_inline, pack, args);
+        \\    const c = @call(.no_suspend, pack, .{ next(), {}, next() });
+        \\    if (a != 12 or b != 32 or c != 45) return 0;
+        \\    return n;
+        \\}
+    , "start", 5);
+    try tests.checkSource(&s,
+        \\fn pack(a: u8, b: u8) u8 { return a * 10 + b; }
+        \\fn swap(a: u8, b: u8) u8 { return b * 10 + a; }
+        \\export fn start() u8 {
+        \\    var fp = &pack;
+        \\    const args = .{ 4, 2 };
+        \\    const a = @call(.never_tail, fp, args);
+        \\    fp = &swap;
+        \\    return a - @call(.never_inline, fp, .{ 4, 2 });
+        \\}
+    , "start", 18);
+    try tests.checkSource(&s,
+        \\fn add(comptime T: type, a: T, b: anytype) T { return a + b; }
+        \\fn read(a: i16, b: []const u8) i16 { return a + b[1]; }
+        \\export fn start() i16 {
+        \\    const generic = .{ i16, @as(i8, -60), @as(u8, 4) };
+        \\    const args = .{ @call(.auto, add, generic), "ab" };
+        \\    return @call(.auto, read, args);
+        \\}
+    , "start", 42);
+}
+
+test "@call distinguishes evaluating a call from forcing its arguments to comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn f(x: u8) u8 { return if (@inComptime()) x else 0; }
+        \\fn next() u8 { return 1; }
+        \\export fn start() u8 {
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    const args = .{@as(u8, 40)};
+        \\    const a = @call(.compile_time, f, args);
+        \\    const b = comptime @call(.always_tail, f, .{2});
+        \\    return a + b;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "return @call(.compile_time, f, .{next()}); }", "start"));
+    const generic = "fn g(comptime x: u8) u8 { return x; } " ++ prefix;
+    try tests.checkSource(&s, generic ++ "const args = .{42}; return @call(.auto, g, args); }", "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(generic ++ "return @call(.auto, g, .{next()}); }", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ "return @call(.always_tail, f, .{1}); }", "start"));
+    inline for (.{ "never_tail", "never_inline" }) |mode| {
+        try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ "return comptime @call(." ++ mode ++ ", f, .{1}); }", "start"));
+    }
+    try testing.expectError(error.ArgumentCount, s.begin(prefix ++ "const args = .{1, 2}; return @call(.auto, f, args); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const args = .{true}; return @call(.auto, f, args); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return @call(.auto, f, [1]u8{1}); }", "start"));
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ "return @call(.sometimes, f, .{1}); }", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ "var fp = &f; _ = &fp; return @call(.always_inline, fp, .{1}); }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("inline " ++ prefix ++ "return @call(.never_inline, f, .{1}); }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("noinline " ++ prefix ++ "return @call(.always_inline, f, .{1}); }", "start"));
+}
+
 test "always_inline through a container alias evaluates arguments once in order and follows method edits" {
     const prefix =
         \\fn next() u8 { n += 1; return n; }

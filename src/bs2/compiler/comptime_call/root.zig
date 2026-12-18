@@ -10,6 +10,20 @@ const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
+pub const Action = enum { ordinary, expand, evaluate, keep_frame };
+
+/// bs2 emits non-suspending, non-tail calls. A comptime call has no
+/// machine frame, so only the positive guarantees become vacuous there.
+pub fn action(mode: std.lang.CallModifier, evaluating: bool) error{UnsupportedExpression}!Action {
+    return switch (mode) {
+        .auto, .no_suspend => .ordinary,
+        .always_inline => if (evaluating) .ordinary else .expand,
+        .compile_time => if (evaluating) .ordinary else .evaluate,
+        .always_tail => if (evaluating) .ordinary else error.UnsupportedExpression,
+        .never_tail, .never_inline => if (evaluating) error.UnsupportedExpression else .keep_frame,
+    };
+}
+
 pub const Declaration = struct {
     baseline: Ast.Node.Index,
     statements: []const Ast.Node.Index,
@@ -116,7 +130,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
             if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
-        .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+        .builtin_call, .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .shl, .shr, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {
             .round_op, .ret_addr, .min_multi, .max_multi => {},
@@ -133,17 +147,24 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
         .typeof, .elem_type => {},
         .vector_type, .validate_array_init_ty, .array_init_elem_type, .array_init, .splat_op_result_ty, .splat, .int_cast => if (!mask) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
-        .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+        .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},
         .int_type, .as_node, .bitcast, .float_cast, .float_from_int, .shl, .shr, .typeof_log2_int_type, .as_shift_operand => {},
         .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
+            .std_lang_value => if (zir.instructions.items(.data)[@backingInt(i)].extended.small != @backingInt(Inst.StdLangValue.call_modifier)) return error.UnsupportedBody,
             .float_op_result_ty, .round_op_ty, .round_op, .ret_addr, .min_multi, .max_multi => {},
             else => return error.UnsupportedBody,
         },
-        inline .call, .field_call => |tag| {
+        inline .call, .field_call, .builtin_call => |tag| {
             const payload = zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
-            if (zir.extraData(if (tag == .call) Inst.Call else Inst.FieldCall, payload).data.flags.ensure_result_used) return error.UnsupportedBody;
+            const Extra = switch (tag) {
+                .call => Inst.Call,
+                .field_call => Inst.FieldCall,
+                .builtin_call => Inst.BuiltinCall,
+                else => unreachable,
+            };
+            if (zir.extraData(Extra, payload).data.flags.ensure_result_used) return error.UnsupportedBody;
         },
         else => return error.UnsupportedBody,
     };
