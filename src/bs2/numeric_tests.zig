@@ -1362,6 +1362,29 @@ test "indirect arithmetic widens either operand before reading the words" {
     , "start", 42);
 }
 
+test "widening products cross the pair and indirect integer boundaries" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Double(comptime T: type) type { return @Int(@typeInfo(T).int.signedness, 2 * @bitSizeOf(T)); }
+        \\noinline fn product(comptime T: type, x: T, y: T) Double(T) { return @as(Double(T), x) * y; }
+        \\export fn start() u8 {
+        \\    if (product(u65, (1 << 65) - 1, (1 << 65) - 1) != (1 << 130) - (1 << 66) + 1) return 1;
+        \\    if (product(i128, -(1 << 127), -1) != 1 << 127) return 2;
+        \\    if (product(i129, -(1 << 128), 3) != -(3 << 128)) return 3;
+        \\    if (product(u1025, (1 << 1024) + 7, (1 << 1024) - 7) != (1 << 2048) - 49) return 4;
+        \\    return 42;
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+
+    const prefix = "noinline fn f(x: u129, y: u129) u8 { return @intFromBool(x * y == 1 << 128); } export fn start() u8 { return f(1 << 64,";
+    try tests.checkSource(&s, prefix ++ "1 << 64); }", "start", 1);
+    try tests.checkSource(&s, prefix ++ "1 << 65); }", "start", error.Overflow);
+}
+
 test "indirect division checks exactness before returning a fresh result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

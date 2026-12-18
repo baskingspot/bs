@@ -9,7 +9,9 @@ const memory = @import("memory");
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
-pub const division = @import("division");
+pub const word_math = @import("word_math");
+
+pub const ExtendedOp = @import("extended.zig").Op;
 
 pub const Width = enum(u8) {
     byte = 8,
@@ -149,8 +151,6 @@ fn floatMod(a: anytype, b: @TypeOf(a), folded: bool) @TypeOf(a) {
     if (folded) return if (a < 0) @rem(r + b, b) else r;
     return if (r != 0 and std.math.signbit(r) != std.math.signbit(b)) r + b else r;
 }
-
-pub const ExtendedOp = @import("extended.zig").Op;
 
 /// A rounded division first produces a quotient at the operand width.
 /// Folding and runtime lowering must apply the same second operation.
@@ -643,8 +643,8 @@ pub const Value = struct {
         divmod: [5]Ref,
         extended_binary: ExtendedBinary,
         pair_high,
-        /// Fresh destination, dividend and divisor, all by address. Returns dst.
-        divide_words: struct { args: [3]Ref, plan: division.Plan },
+        /// Fresh destination and two operands, all by address. Returns dst.
+        word_math: struct { args: [3]Ref, plan: word_math.Plan },
         check_exact: Ref,
         float_unary: struct { op: FloatUnary, operand: Ref },
         mul_add: [3]Ref,
@@ -1102,7 +1102,7 @@ pub const Function = struct {
                 },
                 .nonnegative => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
                 .check_overflow, .check_exact => |ref| if (v.width != .qword or try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch,
-                .divide_words => |d| {
+                .word_math => |d| {
                     if (v.width != .qword or d.plan.bits <= 128) return error.WidthMismatch;
                     for (d.args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
                     const dst = f.values[d.args[0]].kind;
@@ -1255,7 +1255,7 @@ pub const Function = struct {
         }
     }
 
-    fn divideWords(plan: division.Plan, mem: *memory.Memory, dst: u64, lhs: u64, rhs: u64) !void {
+    fn runWordMath(plan: word_math.Plan, mem: *memory.Memory, dst: u64, lhs: u64, rhs: u64) !void {
         var buffers: [3][8192]u8 = undefined;
         const n = plan.bytes();
         for ([_]u64{ lhs, rhs }, buffers[0..2]) |ptr, *buf| {
@@ -1430,8 +1430,8 @@ pub const Function = struct {
                         break :blk @intFromBool(b.op.overflowed(sign, prev.width, scratch[b.lhs], scratch[b.rhs]));
                     },
                     .copy, .widen => |ref| scratch[ref],
-                    .divide_words => |d| blk: {
-                        try divideWords(d.plan, mem, scratch[d.args[0]], scratch[d.args[1]], scratch[d.args[2]]);
+                    .word_math => |d| blk: {
+                        try runWordMath(d.plan, mem, scratch[d.args[0]], scratch[d.args[1]], scratch[d.args[2]]);
                         break :blk scratch[d.args[0]];
                     },
                     .divmod => |args| blk: {

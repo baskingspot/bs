@@ -1,5 +1,5 @@
-//! The literal evaluator, IR replay and linked Debug helper share one
-//! division. Callers own the result limbs and all temporary storage.
+//! IR replay and the linked Debug helper share checked products and
+//! division. The literal evaluator also uses the division kernel.
 
 const std = @import("std");
 const big = std.math.big.int;
@@ -8,11 +8,12 @@ const builtin = @import("builtin");
 
 const big_endian = builtin.cpu.arch.endian() == .big;
 
-pub const Op = enum(u8) { trunc, floor, ceil, exact, rem, mod };
+pub const Op = enum(u8) { trunc, floor, ceil, exact, rem, mod, mul };
 
 pub fn divide(op: Op, a: big.Const, b: big.Const, q: *big.Mutable, r: *big.Mutable, scratch: []Limb) !big.Const {
     if (b.eqlZero()) return error.DivisionByZero;
     switch (op) {
+        .mul => unreachable,
         .floor, .mod => q.divFloor(r, a, b, scratch),
         .ceil => q.divCeil(r, a, b, scratch),
         .trunc, .rem, .exact => q.divTrunc(r, a, b, scratch),
@@ -44,14 +45,22 @@ pub const Plan = packed struct(u32) {
     fn runSized(p: Plan, comptime bits: u16, dst: []u8, lhs: []const u8, rhs: []const u8) !void {
         const max = comptime big.calcNonZeroTwosCompLimbCount(bits);
         var inputs: [2][max]Limb = undefined;
-        var outputs: [2][max + 1]Limb = undefined;
-        var scratch: [big.calcDivLimbsBufferLen(max, max)]Limb = undefined;
+        // Two rounded division outputs also hold the full product, so
+        // even overflow entirely above the destination is observable.
+        var outputs: [2 * (max + 1)]Limb = undefined;
         const a = p.read(&inputs[0], lhs);
         const b = p.read(&inputs[1], rhs);
-        var q = big.Mutable.init(&outputs[0], 0);
-        var r = big.Mutable.init(&outputs[1], 0);
-        const result = try divide(p.op, a, b, &q, &r, &scratch);
-        if (p.signed and !result.fitsInTwosComp(.signed, p.bits)) return error.Overflow;
+        const result = if (p.op == .mul) blk: {
+            var product = big.Mutable.init(&outputs, 0);
+            product.mulNoAlias(a, b, null);
+            break :blk product.toConst();
+        } else blk: {
+            var scratch: [big.calcDivLimbsBufferLen(max, max)]Limb = undefined;
+            var q = big.Mutable.init(outputs[0 .. max + 1], 0);
+            var r = big.Mutable.init(outputs[max + 1 ..], 0);
+            break :blk try divide(p.op, a, b, &q, &r, &scratch);
+        };
+        if (!result.fitsInTwosComp(if (p.signed) .signed else .unsigned, p.bits)) return error.Overflow;
         const words = inputs[0][0 .. dst.len / @sizeOf(Limb)];
         @memcpy(words[0..result.limbs.len], result.limbs);
         @memset(words[result.limbs.len..], 0);
@@ -81,7 +90,7 @@ pub const Plan = packed struct(u32) {
     }
 };
 
-test "indirect division agrees with wider Zig integers including padding and faults" {
+test "indirect products and division agree with wider Zig integers including padding and faults" {
     const testing = std.testing;
     inline for (.{ i129, u129, i140, u140, i192, u192, i200, u200, i257, u257, i513, u513 }) |T| {
         const signed = @typeInfo(T).int.signedness == .signed;
@@ -92,8 +101,8 @@ test "indirect division agrees with wider Zig integers including padding and fau
             min,                          min + 1,                      max,                             max - 1,                             0, 1, 2, 3, word - 1, word, word + 1,
             if (signed) -1 else 1 << 128, if (signed) -3 else 1 << 127, if (signed) -word else 3 * word, if (signed) -word - 1 else word + 7,
         };
-        // Use Zig's runtime compiler-rt division, not the big integer
-        // implementation under test. Widen before dividing min by -1.
+        // Use Zig's runtime integers independently of std.math.big.
+        // Leave room for min / -1 and for all 1026 product bits.
         const U = @Int(.unsigned, @bitSizeOf(T));
         const n = @divCeil(@bitSizeOf(T), 64) * 8;
         for (inputs) |x| for (inputs) |y| {
@@ -107,7 +116,7 @@ test "indirect division agrees with wider Zig integers including padding and fau
                 const plan: Plan = .{ .bits = @bitSizeOf(T), .signed = signed, .op = op };
                 var out: [n]u8 = undefined;
                 const result = plan.run(&out, &lhs, &rhs);
-                if (b == 0) {
+                if (op != .mul and b == 0) {
                     try testing.expectError(error.DivisionByZero, result);
                     continue;
                 }
@@ -116,6 +125,7 @@ test "indirect division agrees with wider Zig integers including padding and fau
                     continue;
                 }
                 const answer = switch (op) {
+                    .mul => @as(i1088, a) * b,
                     .trunc, .exact => @divTrunc(a, b),
                     .floor => @divFloor(a, b),
                     .ceil => @divCeil(a, b),

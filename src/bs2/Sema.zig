@@ -9268,8 +9268,9 @@ fn wideMagnitude(s: *Sema, x: Wide) !struct { Wide, ir.Ref } {
     return .{ try s.applySign(x, sign), sign };
 }
 
-fn multiwordDivision(s: *Sema, tag: Inst.Tag, ty: ?Int, lhs: Local, rhs: Local) !Local {
-    const op: ir.division.Op = switch (tag) {
+fn multiwordMath(s: *Sema, tag: Inst.Tag, ty: ?Int, lhs: Local, rhs: Local) !Local {
+    const op: ir.word_math.Op = switch (tag) {
+        .mul => .mul,
         .div, .div_trunc => .trunc,
         .div_floor => .floor,
         .div_ceil => .ceil,
@@ -9280,14 +9281,14 @@ fn multiwordDivision(s: *Sema, tag: Inst.Tag, ty: ?Int, lhs: Local, rhs: Local) 
     };
     if (s.runtimeInteger(rhs) == null) {
         const b = try s.comptimeInteger(rhs);
-        if (b == .small and b.small == 0) {
+        if (op != .mul and b == .small and b.small == 0) {
             s.reason = .division_by_zero;
             return error.DivisionByZero;
         }
         if (s.runtimeInteger(lhs) == null) {
             const a = try s.comptimeInteger(lhs);
             if (ty) |t| if (!a.fits(t) or !b.fits(t)) return error.OutOfRange;
-            const n = a.divide(s.arena, op, b) catch |err| {
+            const n = if (op == .mul) try a.arithmetic(s.arena, .mul, b) else a.divide(s.arena, op, b) catch |err| {
                 if (err == error.UnexpectedRemainder) s.reason = .unexpected_remainder;
                 return err;
             };
@@ -9302,13 +9303,13 @@ fn multiwordDivision(s: *Sema, tag: Inst.Tag, ty: ?Int, lhs: Local, rhs: Local) 
         }
     }
     const t = ty.?;
-    const plan: ir.division.Plan = .{ .bits = t.bits(), .signed = t.signedness() == .signed, .op = op };
+    const plan: ir.word_math.Plan = .{ .bits = t.bits(), .signed = t.signedness() == .signed, .op = op };
     if (plan.signed and (tag == .div or tag == .mod_rem)) return error.UnsupportedSignedDivision;
     const a = try s.wordPointer(.{ .integer = t }, lhs);
     const b = try s.wordPointer(.{ .integer = t }, rhs);
     const dst = try s.stackSpace(.{ .size = @intCast(plan.bytes()), .alignment = 8 });
-    try s.bindMath("__bs_divide");
-    const result = try s.add(.{ .width = .qword, .kind = .{ .divide_words = .{ .args = .{ dst, a, b }, .plan = plan } } });
+    try s.bindMath("__bs_word_math");
+    const result = try s.add(.{ .width = .qword, .kind = .{ .word_math = .{ .args = .{ dst, a, b }, .plan = plan } } });
     return indirectLocal(.{ .layout_int = t }, result);
 }
 
@@ -9904,12 +9905,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 .add, .addwrap, .add_sat => return numberLocal(try a.arithmetic(s.arena, .add, b)),
                 .sub, .subwrap, .sub_sat => return numberLocal(try a.arithmetic(s.arena, .sub, b)),
                 .mul, .mulwrap, .mul_sat => return numberLocal(try a.arithmetic(s.arena, .mul, b)),
-                .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (a == .spill or b == .spill) return s.multiwordDivision(tag, null, lhs, rhs),
+                .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (a == .spill or b == .spill) return s.multiwordMath(tag, null, lhs, rhs),
                 else => {},
             };
             if (lhs == .integer and rhs == .integer) return .{ .integer = try s.arithmetic(i, tag, lhs.integer, rhs.integer) };
             switch (tag) {
-                .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (try multiwordPeer(lhs, rhs)) |ty| return s.multiwordDivision(tag, ty, lhs, rhs),
+                .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (try multiwordPeer(lhs, rhs)) |ty| return s.multiwordMath(tag, ty, lhs, rhs),
                 .add, .sub, .add_sat, .sub_sat, .addwrap, .subwrap => if (try multiwordPeer(lhs, rhs)) |ty| {
                     const mode: AddSubMode = switch (tag) {
                         .add, .sub => .checked,

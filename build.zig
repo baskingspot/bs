@@ -3,6 +3,7 @@ const std = @import("std");
 const zon = @import("build.zig.zon");
 
 const codegen_tests = @import("src/bs2/codegen_tests.zig");
+const ExtendedOp = @import("src/bs2/compiler/ir/extended.zig").Op;
 const component_tests = @import("src/bs2/component_tests.zig");
 const host_tests = @import("src/bs2/host_tests.zig");
 const leaf_tests = @import("src/bs2/leaf_tests.zig");
@@ -178,8 +179,8 @@ pub fn build(b: *std.Build) void {
         module.addImport("types", types);
         bs2.addImport(name, module);
     }
-    const division = domains.add("compiler/division");
-    bs2.import_table.get("wide_literal").?.addImport("division", division);
+    const word_math = domains.add("compiler/word_math");
+    bs2.import_table.get("wide_literal").?.addImport("word_math", word_math);
     const names = domains.add("compiler/names");
     names.addImport(frontend.name, frontend.module);
     bs2.addImport("names", names);
@@ -190,7 +191,7 @@ pub fn build(b: *std.Build) void {
         bs2.addImport(name, module);
     }
     const ir = domains.add("compiler/ir");
-    ir.addImport("division", division);
+    ir.addImport("word_math", word_math);
     ir.addImport("half", domains.add("compiler/half"));
     ir.addImport("types", types);
     const memory = domains.add("compiler/memory");
@@ -2990,8 +2991,8 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) v
         inline for (ops) |op| math.addArgs(&.{ "-u", op, "-u", op ++ "f" });
         math.addArgs(&.{ "-u", "__udivmodti4" });
         if (i == 1) {
-            math.addArgs(&.{ "-u", "__bs_divide" });
-            inline for (std.enums.values(@import("src/bs2/compiler/ir/extended.zig").Op)) |op|
+            math.addArgs(&.{ "-u", "__bs_word_math" });
+            inline for (std.enums.values(ExtendedOp)) |op|
                 math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
         }
         math.addFileArg(rt.getEmittedBin());

@@ -121,7 +121,7 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
                 .mul_add => if (v.width == .dword) "fmaf" else "fma",
                 .extended_binary => |op| op.libcall(),
                 .divmod => "__udivmodti4",
-                .divide_words => "__bs_divide",
+                .word_math => "__bs_word_math",
                 else => null,
             };
             if (runtime) |name| {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const print = std.debug.print;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
@@ -117,7 +118,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .divide_words or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
+                            if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .word_math or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null) or
                                 (body.kind == .float_binary and body.kind.float_binary.op.libcall(body.width) != null))
                             {
@@ -194,8 +195,8 @@ const Frame = struct {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.args_intact = false;
                     },
-                    inline .divmod, .mul_add, .divide_words, .extended_binary => |payload, tag| {
-                        const args = if (tag == .divide_words or tag == .extended_binary) payload.args else payload;
+                    inline .divmod, .mul_add, .word_math, .extended_binary => |payload, tag| {
+                        const args = if (tag == .word_math or tag == .extended_binary) payload.args else payload;
                         for (args) |ref| try f.use(ref, true);
                         f.relocations += 1;
                         f.args_intact = false;
@@ -922,7 +923,7 @@ const Emitter = struct {
         if (e.frame.values[lhs].width == .word) {
             // Only extrema reach here for halves. Widening uses both XMMs,
             // so save lhs until rhs is ready and leave rhs in RAX as well.
-            std.debug.assert(swap);
+            assert(swap);
             try e.load(lhs);
             try e.widenHalf(.dword);
             try e.put(.mov_r10_rax);
@@ -1456,13 +1457,13 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(operands[0]);
                     try e.put(.syscall);
                 },
-                inline .divmod, .divide_words, .extended_binary => |payload, tag| {
-                    const args = if (tag == .divide_words or tag == .extended_binary) payload.args else payload;
+                inline .divmod, .word_math, .extended_binary => |payload, tag| {
+                    const args = if (tag == .word_math or tag == .extended_binary) payload.args else payload;
                     for (args, 0..) |ref, reg| {
                         try e.load(ref);
                         try e.put(.{ .mov_arg_rax = @intCast(reg) });
                     }
-                    if (tag == .divide_words) {
+                    if (tag == .word_math) {
                         try e.put(.{ .mov_eax = @bitCast(payload.plan) });
                         try e.put(.{ .mov_arg_rax = 3 });
                     } else if (tag == .divmod) {

@@ -8,9 +8,9 @@ const Limb = std.math.big.Limb;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const division = @import("division");
 const Int = @import("types").Int;
 const Small = Int.Literal;
+const word_math = @import("word_math");
 
 // One guard bit beyond the widest Zig integer. At most 8 KiB per spill.
 const max_bits = 1 << 16;
@@ -179,7 +179,7 @@ pub const Number = union(enum) {
         return .{ .spill = .{ .value = n } };
     }
 
-    pub fn divide(a: Number, arena: Allocator, op: division.Op, b: Number) !Number {
+    pub fn divide(a: Number, arena: Allocator, op: word_math.Op, b: Number) !Number {
         var left: Buffer = undefined;
         var right: Buffer = undefined;
         const x = a.view(&left);
@@ -187,7 +187,7 @@ pub const Number = union(enum) {
         var q = big.Mutable.init(try arena.alloc(Limb, x.limbs.len + 1), 0);
         var r = big.Mutable.init(try arena.alloc(Limb, y.limbs.len + 1), 0);
         const scratch = try arena.alloc(Limb, big.calcDivLimbsBufferLen(x.limbs.len, y.limbs.len));
-        const n = try division.divide(op, x, y, &q, &r, scratch);
+        const n = try word_math.divide(op, x, y, &q, &r, scratch);
         if (n.fits(Small)) return .{ .small = try n.toInt(Small) };
         return .{ .spill = .{ .value = n } };
     }
