@@ -149,6 +149,37 @@ test "a nullable TLS pointer follows a qualified cell across alias edits" {
     }
 }
 
+test "an orelse payload from an incoming TLS pointer can escape in a record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Node = struct {
+        \\    value: u8,
+        \\    threadlocal var current: ?*Node = null;
+        \\};
+        \\const Slot = struct { node: ?*Node };
+        \\fn get() error{Missing}!Slot {
+    ;
+    const body =
+        \\    const n = Node.current orelse return .{ .node = null };
+        \\    return .{ .node = n };
+        \\}
+        \\var node = Node{ .value = 42 };
+        \\export fn start() u8 {
+        \\    if ((get() catch return 1).node != null) return 2;
+        \\    Node.current = &node;
+        \\    const slot = get() catch return 3;
+        \\    const n = slot.node orelse return 4;
+        \\    return n.value;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ body, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\    var local = Node{ .value = 9 };
+        \\    Node.current = &local;
+    ++ body, "start"));
+}
+
 test "TLS container cells and arrays use the same slots as ordinary data" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

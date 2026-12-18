@@ -16441,7 +16441,18 @@ fn globalValue(s: *Sema, binding: Binding, ref: Inst.Ref) !Local {
     const g = binding.dependency.kind.global;
     const ty = g.ty;
     const ptr = try s.dataAddress(binding);
-    if (g.storage == .pointer) return s.loadCursor(ref, &.global(ptr, g));
+    if (g.storage == .pointer) {
+        var cursor: Cursor = .global(ptr, g);
+        // Before any effects, a global can point into an older frame but
+        // cannot yet contain a borrow of this frame.
+        if (ty == .incomplete and s.blocks.items.len == 0 and !s.in_loop) {
+            for (s.values.items) |v| switch (v.kind) {
+                .parameter, .constant, .data, .tls_address, .load => {},
+                else => break,
+            } else cursor.local_storage = false;
+        }
+        return s.loadCursor(ref, &cursor);
+    }
     if (g.storage == .optional_record) return s.loadOptionalRecord(ptr, ty.record);
     if (ty == .union_storage) return s.unionCopy(try s.staticUnionSlot(ty, ptr));
     if (ty == .record) return s.recordCopy(.{ .ty = ty.record, .ptr = ptr });
@@ -34634,6 +34645,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         .alloc_mut, .resolve_inferred_alloc, .param, .as_node, .field_ptr, .field_ptr_load, .optional_payload_safe_ptr => arg,
         .make_ptr_const => if (!writable) arg else return error.TypeMismatch,
         .ref => if (!writable) p.data(address).un_tok.operand else return error.TypeMismatch,
+        .block => if ((s.locals.get(arg) orelse return error.TypeMismatch) == .incomplete_pointer) arg else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
     const obj = s.locals.get(base) orelse switch (p.tag(address)) {
