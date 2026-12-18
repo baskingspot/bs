@@ -197,6 +197,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
     for (tags, 0..) |tag, i| {
+        var stride: usize = 1;
         const refs: []const Inst.Ref = switch (tag) {
             .try_ptr => &.{zir.extraData(Inst.Try, data[i].pl_node.payload_index).data.operand},
             .field_call => &.{zir.extraData(Inst.FieldCall, data[i].pl_node.payload_index).data.obj_ptr},
@@ -239,6 +240,12 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 const header = zir.extraData(Inst.MultiOp, data[i].pl_node.payload_index);
                 break :blk zir.refSlice(header.end, header.data.operands_len);
             },
+            .struct_init, .struct_init_ref, .struct_init_anon => blk: {
+                // Both named and anonymous items put the initializer after the field ID.
+                const header = zir.extraData(Inst.StructInit, data[i].pl_node.payload_index);
+                stride = 2;
+                break :blk zir.refSlice(header.end, stride * header.data.fields_len);
+            },
             .break_inline, .@"break", .switch_continue => &.{data[i].@"break".operand},
             .cmp_eq, .cmp_neq => blk: {
                 const bin = zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data;
@@ -250,7 +257,9 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             .ptr_cast, .store_node, .store_to_inferred_ptr => &.{zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data.rhs},
             else => continue,
         };
-        for (refs) |ref| {
+        var pos = stride - 1;
+        while (pos < refs.len) : (pos += stride) {
+            const ref = refs[pos];
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
                 .ref => try result.put(arena, data[@backingInt(alloc)].un_tok.operand, .explicit),

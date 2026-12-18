@@ -564,7 +564,13 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             if (ptr.elem == .anyopaque_type and (ptr.passing == .read_only or ptr.passing == .writable))
                 return .{ .optional_context = ptr.passing == .writable };
         };
-        const slice = try p.optionalSlice(f.ty) orelse return error.UnsupportedSignature;
+        const opt = try p.optionalPointer(f.ty) orelse return error.UnsupportedSignature;
+        if (opt == .optional_single) {
+            const one = opt.optional_single;
+            if (!one.passing.isSingle() or one.tagged() or one.child != .scalar) return error.UnsupportedSignature;
+            return .{ .optional_single = one };
+        }
+        const slice = opt.optional_slice;
         if (slice.passing.terminated() or slice.alignment != null) return error.UnsupportedSignature;
         return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing.isMutableSlice(), .optional = true } };
     }
@@ -1054,7 +1060,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record => |r| r.layout,
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
-            .record_pointer, .context, .optional_context, .callback, .optional_many, .many_z, .layout_only => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .context, .optional_context, .callback, .optional_single, .optional_many, .many_z, .layout_only => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .wide => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
@@ -1385,6 +1391,7 @@ pub const Record = struct {
         array: FieldArray,
         optional: Payload,
         optional_record: *const Record,
+        optional_single: Result.OptionalSingle,
         optional_many,
         many_z, // [*:0]const u8
         optional_error: *error_flow.Capture,
@@ -1465,7 +1472,7 @@ pub const Record = struct {
                 .callback => .qword,
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer, .context, .optional_context, .optional_many, .many_z => .qword,
+                .record_pointer, .context, .optional_context, .optional_single, .optional_many, .many_z => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .wide, .optional, .optional_record, .tagged, .record, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
@@ -1474,10 +1481,11 @@ pub const Record = struct {
     };
     pub const Field = struct { name: []const u8, ty: FieldType, offset: u32, alignment: ?std.mem.Alignment = null, default_body: ?[]const Inst.Index, fixed: bool };
 
-    pub fn hasBorrow(r: *const Record, access: enum { any, writable, descriptor, slice, context, writable_context, writable_table }) bool {
+    pub fn hasBorrow(r: *const Record, access: enum { any, writable, scalar_pointer, descriptor, slice, context, writable_context, writable_table }) bool {
         for (r.fields) |field| switch (field.ty) {
             .tagged => |t| if ((access == .any or access == .slice) and t.has_slice) return true,
             .record => |child| if (child.hasBorrow(access)) return true,
+            .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
             .record_pointer => |ptr| if (ptr.target == null and !ptr.optional and (access == .any or (access == .writable and ptr.writable))) return true,
             .array => |a| {
                 if (a.elem == .record and a.elem.record.hasBorrow(access)) return true;
@@ -1486,13 +1494,13 @@ pub const Record = struct {
             .context, .optional_context => |writable| if (switch (access) {
                 .any, .context => true,
                 .writable, .writable_context => writable,
-                .descriptor, .slice, .writable_table => false,
+                .scalar_pointer, .descriptor, .slice, .writable_table => false,
             }) return true,
             .slice => |slice| if (switch (access) {
                 .any, .slice, .descriptor => true,
                 .writable => slice.writable or (slice.elem == .slice and slice.elem.slice.writable),
                 .writable_table => slice.writable and slice.elem == .slice,
-                .context, .writable_context => false,
+                .scalar_pointer, .context, .writable_context => false,
             }) return true,
             .slice_string, .sentinel_slice => if (access == .any or access == .slice) return true,
             .record_slice => |slice| if (access == .any or access == .slice or access == .descriptor or (access == .writable and slice.writable)) return true,
@@ -2825,6 +2833,7 @@ pub const Result = union(enum) {
 
     pub fn borrowsScalar(r: Result) bool {
         if (r.slicePayload()) |slice| return slice.passing.isC();
+        if (r.recordPayload()) |record| return record.hasBorrow(.scalar_pointer);
         return r == .single or r == .error_single or r == .optional_single or r == .error_optional_single;
     }
 

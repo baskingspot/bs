@@ -145,9 +145,9 @@ pub const RecordOutput = struct {
                 base += tagged.payloadOffset();
             }
             if (ty == .callback) return error.UnsupportedBody;
-            if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .optional_many or ty == .many_z) {
+            if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .optional_single or ty == .optional_many or ty == .many_z) {
                 const ptr = try mem.load(address + base, 8);
-                const nullable = ty == .optional_context or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional);
+                const nullable = ty == .optional_context or ty == .optional_single or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional);
                 const global = if (ptr == 0 and nullable)
                     null
                 else if (ty == .record_pointer and !ty.record_pointer.writable and ptr >= Graph.table_base)
@@ -382,6 +382,7 @@ const Graph = struct {
     error_strings: ?u64 = null,
     inputs: std.array_hash_map.String(u64) = .empty,
     globals: std.array_hash_map.String(*const Sema.Binding) = .empty,
+    constants: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
     tables: std.ArrayList(struct { binding: *const Sema.Binding, queries: []const Sema.Binding }) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(Files.Namespace) = .empty,
@@ -422,10 +423,13 @@ const Graph = struct {
     }
 
     fn freezeGlobal(g: *const Graph, parent: *Sema, ptr: u64) !*const Sema.Binding {
-        const index = (ptr -% global_base) >> 32;
-        if (@as(u32, @truncate(ptr)) != 0 or index >= g.globals.count()) return error.UnsupportedBody;
+        const source = g.constants.get(ptr) orelse blk: {
+            const index = (ptr -% global_base) >> 32;
+            if (@as(u32, @truncate(ptr)) != 0 or index >= g.globals.count()) return error.UnsupportedBody;
+            break :blk g.globals.values()[index];
+        };
         const binding = try parent.arena.create(Sema.Binding);
-        binding.* = g.globals.values()[index].*;
+        binding.* = source.*;
         binding.decl.symbol = try parent.symbols.dupe(u8, binding.decl.symbol);
         binding.dependency.target = try binding.dependency.target.?.clone(parent.arena);
         // evaluate already recorded the graph's ordered namespace visits.
@@ -497,7 +501,17 @@ const Graph = struct {
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
                     .call, .extern_address, .math => unreachable,
-                    .global => blk: {
+                    .global => |global| blk: {
+                        if (global.read_only and global.storage == .direct and global.ty == .scalar and global.ty.scalar == .integer and global.operand != .undef) {
+                            const input = try g.inputs.getOrPut(a, decl.symbol);
+                            if (input.found_existing) break :blk input.value_ptr.*;
+                            const layout = global.ty.layout();
+                            var bytes: [8]u8 = undefined;
+                            try constant_data.write(&decl.file.program, &bytes, global.ty.scalar, global.operand);
+                            input.value_ptr.* = try g.mem.input(bytes[0..layout.size], if (global.alignment) |alignment| alignment.toByteUnits() else layout.alignment);
+                            try g.constants.put(a, input.value_ptr.*, &sema.bindings.items[cursor]);
+                            break :blk input.value_ptr.*;
+                        }
                         const slot = try g.globals.getOrPut(a, decl.symbol);
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
                         break :blk global_base + (@as(u64, slot.index) << 32);

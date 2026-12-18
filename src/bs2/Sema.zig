@@ -7479,7 +7479,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const n = try s.tagInitializer(file, ty, initializer, &walk, null);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
-        .wide, .vector, .record, .optional_record, .packed_record, .tagged, .error_union, .optional_many, .many_z => return error.UnsupportedBody,
+        .wide, .vector, .record, .optional_record, .packed_record, .tagged, .error_union, .optional_single, .optional_many, .many_z => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -15942,9 +15942,12 @@ fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl,
             // A sibling write and an outer field read share the namespace's
             // storage, even when the writing method has several instances.
             if (e.source != null) {
-                if (bound.decl.kind != .@"var" or bound.decl.linkage != .normal) return error.UnsupportedDeclaration;
+                if (bound.decl.linkage != .normal) return error.UnsupportedDeclaration;
                 const symbol = try s.symbols.print("{s}:{s}", .{ e.prefix, bound.file.program.zir.nullTerminatedString(bound.decl.name) });
                 var member: Files.Decl = .init(bound.file, bound.decl, symbol);
+                // Scalar literals need no capture state from the evaluating graph.
+                if (bound.decl.kind == .@"const" and !bound.file.program.hasStorage(bound.decl)) break :member member;
+                if (bound.decl.kind != .@"var") return error.UnsupportedDeclaration;
                 member.enclosing = e;
                 break :member member;
             }
@@ -15955,6 +15958,16 @@ fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl,
         const symbol = try s.symbols.print(":global:{d}:{s}:{d}:{s}", .{ file.path.len, file.path, @backingInt(owner), file.program.zir.nullTerminatedString(bound.decl.name) });
         break :member Files.Decl.init(file, bound.decl, symbol);
     };
+    // An ordinary typed constant needs storage only when its address is taken.
+    if (!bound.file.program.hasStorage(bound.decl)) {
+        const global = try bound.file.program.global(bound.decl, bound.owner, null);
+        var binding = s.inlineData(.{ .global = global });
+        binding.decl = decl;
+        binding.reached = reached.items;
+        binding.dependency.target = target;
+        binding.dependency.order = order;
+        return binding;
+    }
     const binding = try s.dataBinding(target, .lexical, order, decl, reached, bound.owner) orelse unreachable;
     if (binding.dependency.kind != .global) return error.TypeMismatch;
     return binding;
@@ -15993,7 +16006,12 @@ fn bindGlobal(s: *Sema, target: names.Path, order: u32, pointer_access: ?Program
         const binding = try s.staticPointerBinding(target, order, bound, spec, &walk);
         return binding;
     }
-    if (!bound.file.program.hasStorage(bound.decl)) return null;
+    if (!bound.file.program.hasStorage(bound.decl)) {
+        if (bound.field != null or bound.receiver != null or bound.decl.kind != .@"const") return null;
+        const annotation = bound.decl.type_body orelse return null;
+        if (annotation.len != 1) return null;
+        _ = Program.intType(try bound.file.program.result(annotation)) catch return null;
+    }
     const binding = try s.globalData(target, order, bound, walk.reached);
     return binding;
 }
@@ -16292,7 +16310,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (member.ty == .vector and p.tag(inst) == .field_ptr) {
                     return .{ .vector_storage = try s.vectorField(obj.record, member, field.lhs, base) };
                 }
-                if (member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .context and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .many_z and member.ty != .array and member.ty != .vector) return null;
+                if (member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .optional_single and member.ty != .context and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .many_z and member.ty != .array and member.ty != .vector) return null;
                 return try s.recordField(obj.record, member, field.lhs, base);
             }
             if (obj != .process) return null;
@@ -21250,7 +21268,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             if (address.local_storage) return error.UnsupportedBody;
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = address.ptr } } });
         },
-        .record_pointer, .optional_many => {
+        .record_pointer, .optional_single, .optional_many => {
             if (operand != .null_value) return error.UnsupportedBody;
             if (ty == .record_pointer and !ty.record_pointer.optional) return error.TypeMismatch;
             const value = try s.coerce(.{ .literal = 0 }, usize_type);
@@ -21385,6 +21403,15 @@ fn loadRecordSlot(s: *Sema, slot: RecordValue) !Local {
     var value = slot;
     value.ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = 0 } } });
     return .{ .record = value };
+}
+
+fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
+    if (ty == .optional_single) {
+        const value = try s.optionalSingleValue(ty.optional_single, operand, depth);
+        try s.storeOptionalSingle(try s.fieldPtr(ptr, offset), value);
+        return value.local_storage;
+    }
+    return s.storeRecordPointer(ptr, offset, record, ty.record_pointer, operand, depth);
 }
 
 fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer"), operand: Inst.Ref, depth: u32) !bool {
@@ -21629,8 +21656,8 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             .context, .optional_context => |writable| {
                 if (try s.storeContext(ptr, offset + field.offset, writable, field.ty == .optional_context, init_field.operand, depth)) borrows_local = true;
             },
-            .record_pointer => |pointer_field| {
-                if (try s.storeRecordPointer(ptr, offset + field.offset, record, pointer_field, init_field.operand, depth)) borrows_local = true;
+            .record_pointer, .optional_single => {
+                if (try s.storePointerField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth)) borrows_local = true;
             },
             .record => |child| {
                 const p = &s.file.program;
@@ -21949,7 +21976,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             continue;
         }
         // Field decoding checks that these defaults are null.
-        if (field.ty == .slice or field.ty == .optional_error or field.ty == .optional_many or field.ty == .record_pointer) {
+        if (field.ty == .slice or field.ty == .optional_error or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single) {
             if (!overridden) {
                 if (field.ty == .slice) {
                     _ = try s.storeSliceField(ptr, offset + field.offset, field.ty, .null_value, depth);
@@ -25124,12 +25151,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (try s.fieldTarget(store.lhs, false)) |field| {
         if (element != null and field.ty != .scalar and field.ty != .optional and field.ty != .optional_record and field.ty != .optional_error and field.ty != .slice) return error.UnsupportedBody;
         if (field.enumeration) |e| return s.storeTag(field.ptr, field.offset, e, store.rhs, 0);
-        if (field.ty == .record_pointer and store.rhs != .null_value) {
+        if ((field.ty == .record_pointer or field.ty == .optional_single) and store.rhs != .null_value) {
             // A store through another pointer cannot attach the borrow to its owner.
             const owner = field.record orelse return error.UnsupportedBody;
             const dest = s.locals.get(field.base) orelse return error.UnsupportedBody;
             if (dest != .record or dest.record.ptr != field.ptr) return error.UnsupportedBody;
-            if (try s.storeRecordPointer(field.ptr, field.offset, owner, field.ty.record_pointer, store.rhs, 0)) {
+            if (field.ty == .optional_single and dest.record.borrow != .none) return error.UnsupportedBody;
+            if (try s.storePointerField(field.ptr, field.offset, owner, field.ty, store.rhs, 0)) {
                 try s.locals.getPtr(field.base).?.record.borrowLocal(s.in_loop);
             }
             return;
@@ -38316,6 +38344,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .base = if (writable) record.contextOwner() else null,
         } },
         .optional_many => error.UnsupportedBody,
+        .optional_single => |ty| s.loadOptionalSingle(.{ .ty = ty, .ptr = try s.fieldPtr(record.ptr, f.offset), .local_storage = record.borrows_local }),
         .many_z => .terminatedString(try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } })),
         .record_pointer => |field| blk: {
             if (field.optional) return s.loadOptionalRecordPointer(.{

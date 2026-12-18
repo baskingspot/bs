@@ -76,6 +76,82 @@ test "optional qualified callback parameters retain nominal and optional identit
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn read(m: Ui.Mode) u8 { _ = m; return 1; }", "start"));
 }
 
+test "optional pointer fields coerce call results and snapshot addresses" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Foo = struct { field: ?*const i32 };
+        \\        const glob: i32 = 999;
+        \\        fn optionalPtr() *const i32 { return &glob; }
+        \\        fn entry() u8 {
+        \\            const x = Foo{ .field = optionalPtr() };
+        \\            return @intFromBool(x.field.?.* == 999);
+        \\        }
+        \\    };
+        \\    if (comptime S.entry() != 1) unreachable;
+        \\    return S.entry();
+        \\}
+    , "start", 1);
+    try tests.checkSource(&s,
+        \\const R = struct { p: ?*i32 = null };
+        \\export fn start() u8 {
+        \\    var n: i32 = 7;
+        \\    var r = R{ .p = null };
+        \\    if (r.p != null) unreachable;
+        \\    r.p = &n;
+        \\    const old = r;
+        \\    r.p = null;
+        \\    old.p.?.* += 35;
+        \\    if (r.p != null) unreachable;
+        \\    return @intCast(n);
+        \\}
+    , "start", 42);
+    const source =
+        \\const R = struct { empty: ?*const u8 = null, p: ?*const u8 };
+        \\fn pack(p: *const u8) R { return R{ .p = p }; }
+        \\export fn start() u8 {
+        \\    const r = comptime pack(&n);
+        \\    if (r.empty != null or r.p != &n) unreachable;
+        \\    return r.p.?.*;
+        \\}
+    ;
+    try tests.checkSource(&s, "const n: u8 = 11;" ++ source, "start", 11);
+    try tests.checkSource(&s, "const n: u8 = 73;" ++ source, "start", 73);
+}
+
+test "optional pointer fields check null, child type, const and escaping borrows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const R = struct { p: ?*u8 = null }; const n: u8 = 11; ";
+    try tests.checkSource(&s, head ++ "export fn start() u8 { const r = R{}; return r.p.?.*; }", "start", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "export fn start() u8 { const r = R{ .p = &n }; return r.p.?.*; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "export fn start() u8 { var x: i8 = 3; var r = R{}; r.p = &x; return r.p.?.*; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const R = struct { p: ?*const u8 };
+        \\export fn start() u8 {
+        \\    var x: u8 = 11;
+        \\    const r = R{ .p = &x };
+        \\    r.p.?.* = 0;
+        \\    return x;
+        \\}
+    , "start"));
+    inline for (.{ "const r = R{ .p = &x };", "var r = R{}; r.p = &x;", "var r = R{}; set(&r, &x);", "const r = pack(&x);" }) |init| {
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++
+            \\fn set(r: *R, p: ?*u8) void { r.p = p; }
+            \\fn pack(p: *u8) R { return R{ .p = p }; }
+            \\fn leak() ?*u8 {
+            \\    var x: u8 = 7;
+        ++ init ++
+            \\    const copy = r;
+            \\    return copy.p;
+            \\}
+            \\export fn start() u8 { return leak().?.*; }
+        , "start"));
+    }
+}
+
 test "nested optional record field owns its payload" {
     var s = Session.init(gpa);
     defer s.deinit();
