@@ -2922,11 +2922,6 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     store = null;
                     continue;
                 };
-                if (mutable and rhs == .undef) if (aligned) |a| if (a.alignment.toByteUnits() > 16) {
-                    try s.bindMutableAggregate(ref, try s.undefinedArray(ty, a.alignment));
-                    store = null;
-                    continue;
-                };
                 const initial_value = s.typedAggregate(ty, rhs, &components) catch |err| return s.localTypeFailure(local, err);
                 if (initial_value) |initial| {
                     var value = initial;
@@ -7407,7 +7402,7 @@ fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror
 fn stackSpace(s: *Sema, layout: Layout) !ir.Ref {
     // Zero-bit values can be borrowed but need no storage. Match Zig Debug's address.
     if (layout.size == 0) return s.coerce(.{ .literal = std.mem.alignForward(u64, 0xaaaa_aaaa_aaaa_aaaa, layout.alignment) }, usize_type);
-    return s.add(.{ .width = .qword, .kind = .{ .alloc = .{ .size = layout.size, .alignment = @intCast(layout.alignment) } } });
+    return s.add(.{ .width = .qword, .kind = .{ .alloc = layout } });
 }
 
 fn borrowVariable(s: *Sema, ref: Inst.Ref, value: Variable) !void {
@@ -7743,7 +7738,7 @@ fn alignArray(s: *Sema, value: *Local, alignment: std.mem.Alignment) !void {
     if (storage.* == .constant) {
         value.sequence.ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(boundary) });
     } else {
-        if (storage.* != .alloc or boundary > 16) return error.UnsupportedBody;
+        if (storage.* != .alloc) return error.UnsupportedBody;
         storage.alloc.alignment = @intCast(boundary);
     }
     value.sequence.alignment = alignment;
@@ -7770,36 +7765,18 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
         if (local != null) _ = try s.observeRecord(record);
         return .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } };
     }
-    const array = try s.undefinedArray(i.toRef(), null);
-    return array;
-}
-
-fn undefinedArray(s: *Sema, ty: Inst.Ref, alignment: ?std.mem.Alignment) !Local {
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
-    const spec = try query.arraySpec(ty);
-    const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel, alignment);
+    const spec = try query.arraySpec(i.toRef());
+    const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel);
     if (spec.elem == .slice) try s.scratch_tables.put(s.arena, seq.descriptorTable().?, .fresh);
     return .{ .sequence = seq };
 }
 
-fn arrayStorage(s: *Sema, elem: Program.Element, len: u64, sentinel: ?u64, alignment: ?std.mem.Alignment) !Sequence {
+fn arrayStorage(s: *Sema, elem: Program.Element, len: u64, sentinel: ?u64) !Sequence {
     try s.observeElement(elem);
-    var layout = try elem.layout().array(try Program.Array.storageCount(len, sentinel));
-    const boundary = if (alignment) |a| a.toByteUnits() else layout.alignment;
-    if (boundary < layout.alignment or boundary > 1 << 29) return error.UnsupportedBody;
-    // The frame itself is only 16-byte aligned. Reserve enough slack to
-    // round the address up inside the slot on both native and replay paths.
-    layout.alignment = @intCast(@min(boundary, 16));
-    const slack: u32 = @intCast(boundary - layout.alignment);
-    layout.size = try std.math.add(u32, @max(layout.size, 1), slack);
-    var ptr = try s.stackSpace(layout);
-    if (slack != 0) {
-        const end = try s.binary(.add, usize_type, .typed(usize_type, ptr), .{ .literal = slack });
-        ptr = (try s.binary(.bit_and, usize_type, end, .{ .literal = 0 -% boundary })).value.ref;
-    }
+    const layout = try elem.layout().array(try Program.Array.storageCount(len, sentinel));
     return .{
-        .ptr = ptr,
-        .alignment = alignment,
+        .ptr = try s.stackSpace(layout),
         .len = try s.coerce(.{ .literal = len }, usize_type),
         .elem = elem,
         .array = true,
@@ -7948,7 +7925,7 @@ fn loadVector(s: *Sema, seq: Sequence) !Local {
 
 fn vectorArray(s: *Sema, value: Local) !Sequence {
     const elem: Program.Element = .{ .scalar = .{ .integer = vectorInt(value) } };
-    const seq = try s.arrayStorage(elem, vectorLen(value), null, null);
+    const seq = try s.arrayStorage(elem, vectorLen(value), null);
     try s.storeVector(seq, value);
     return seq;
 }
@@ -16127,7 +16104,7 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
         },
         .field_ptr_load, .as_node, .array_cat => try s.infer(arg, depth, null),
         .splat => {
-            const seq = try s.arrayStorage(elem, len, null, null);
+            const seq = try s.arrayStorage(elem, len, null);
             try s.fillSplat(seq, i, depth);
             return seq;
         },

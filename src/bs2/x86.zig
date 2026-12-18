@@ -112,11 +112,12 @@ const Frame = struct {
                         }
                     },
                     .alloc => |a| {
-                        // Grow down from aligned RBP. Keep the pointer slot immediately
-                        // below its object so one displacement locates both.
-                        const end = @as(u64, f.size) + @max(a.size, 1);
-                        if (end > 0x7fff_fff0) return error.FrameTooLarge;
-                        f.size = std.mem.alignForward(u32, @intCast(end), a.alignment);
+                        // RBP is 16-byte aligned. Reserve the largest possible
+                        // downward adjustment before placing the pointer slot.
+                        const end = std.mem.alignForward(u64, @as(u64, f.size) + a.size, @min(a.alignment, 16));
+                        const bottom = end + (a.alignment -| 16);
+                        if (bottom > 0x7fff_fff0) return error.FrameTooLarge;
+                        f.size = @intCast(bottom);
                         try f.reserve(@intCast(i));
                     },
                     .data => f.relocations += 1,
@@ -1004,7 +1005,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .parameter, .constant, .return_address => continue,
                 .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) continue,
                 .loop_param => |loop| if (input.blocks[loop.entry].exit.enter.len > 1) continue,
-                .alloc => try e.memory(.{ .lea_rax_rbp = slot + 8 }),
+                .alloc => |a| {
+                    const slack: i32 = @intCast(a.alignment -| 16);
+                    try e.memory(.{ .lea_rax_rbp = slot + 8 + slack });
+                    if (slack != 0) try e.put(.{ .and_rax = -@as(i32, @intCast(a.alignment)) });
+                },
                 .data => {
                     try e.memory(.{ .lea_rax_rip = 0 });
                     rel32[relocation] = e.bytes.items.len - 4;
@@ -1371,6 +1376,23 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         if (block.line) |line| try e.record(exit_offset, line);
     }
     return .{ .bytes = e.bytes.items, .rows = e.rows.items, .rel32 = rel32 };
+}
+
+test "stack alignment padding must fit the frame displacement" {
+    const testing = std.testing;
+    var values = [_]ir.Value{.{ .width = .qword, .kind = .{ .alloc = .{ .size = 0x7fff_eff0, .alignment = 4096 } } }};
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{},
+        .blocks = &.{.{ .end = 1, .exit = .{ .ret = 0 } }},
+        .result = .qword,
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // Worst case: 4080 bytes of padding and an eight-byte pointer slot.
+    _ = try emit(arena.allocator(), input);
+    values[0].kind.alloc.size += 1;
+    try testing.expectError(error.FrameTooLarge, emit(arena.allocator(), input));
 }
 
 test "loop updates reuse dead parameter slots but preserve later reads and parallel copies" {

@@ -7,6 +7,7 @@ const testing = std.testing;
 const binary16 = @import("half");
 const memory = @import("memory");
 const Int = @import("types").Int;
+const Layout = @import("types").Layout;
 
 pub const Width = enum(u8) {
     byte = 8,
@@ -437,7 +438,7 @@ pub const Value = struct {
         /// Volatile Valgrind client request: RAX points to the request,
         /// RDX carries the default and result. May read and write memory.
         client_request: struct { ptr: Ref, default: Ref },
-        alloc: struct { size: u32, alignment: u8 },
+        alloc: Layout,
         data: u32,
         load: struct { ptr: Ref, offset: u32 },
         store: struct { ptr: Ref, offset: u32, value: Ref },
@@ -771,7 +772,7 @@ pub const Function = struct {
                 .alloc => |a| {
                     if (v.width != .qword) return error.WidthMismatch;
                     if (a.size == 0) return error.InvalidSize;
-                    if (a.alignment > 16 or @popCount(a.alignment) != 1) return error.InvalidAlignment;
+                    if (@popCount(a.alignment) != 1) return error.InvalidAlignment;
                 },
                 .data, .return_address => if (v.width != .qword) return error.WidthMismatch,
                 inline .load, .store => |access, tag| {
@@ -1832,11 +1833,11 @@ test "memory operands require dominating definitions, exact widths and encodable
     };
     const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(6, 2)}, .result = .byte };
     const original = values;
-    for ([_]u8{ 1, 2, 4, 8, 16 }) |alignment| {
+    for ([_]u32{ 1, 2, 4, 8, 16, 32, 4096 }) |alignment| {
         values[0].kind.alloc.alignment = alignment;
         try f.validate();
     }
-    for ([_]u8{ 0, 3, 32 }) |alignment| {
+    for ([_]u32{ 0, 3, 4097 }) |alignment| {
         values[0].kind.alloc.alignment = alignment;
         try testing.expectError(error.InvalidAlignment, f.validate());
     }

@@ -532,6 +532,18 @@ test "overaligned local arrays keep their last byte inside the slot" {
         \\    return a[63];
         \\}
     , "main", 42);
+    const initialized =
+        \\export fn main() u8 {
+        \\    var a align(64) = [_:3]u8{ 5, 7, 11 };
+        \\    var b: [3]u8 align(128) = .{ 13, 17, 19 };
+        \\    b[2] += a[1];
+        \\    a[2] += a[a.len];
+        \\    if (@intFromPtr(&a) % 64 != 0 or @intFromPtr(&b) % 128 != 0) return 1;
+        \\    return a[0] + a[2] + b[0] + b[2];
+        \\}
+    ;
+    try tests.checkSource(&s, initialized, "main", 58);
+    try run(&s, initialized, .{ .exited = 58 });
 }
 
 test "indexed record initializers write fields in source order inside a loop" {
@@ -779,7 +791,7 @@ test "aligned local arrays keep their address, stride and sentinel across edits"
 test "aligned storage charges padding and the sentinel but no trailing padding" {
     var s = Session.init(gpa);
     defer s.deinit();
-    inline for (.{ 4, 16, 2 }) |alignment| {
+    inline for (.{ 4, 16, 2, 128, 4096 }) |alignment| {
         try s.begin("export fn main() usize { var a: [2:0]u8 align(" ++ std.fmt.comptimePrint("{d}", .{alignment}) ++ ") = .{ 1, 2 }; return @intFromPtr(&a) + a[2]; }", "main");
         var worker = std.heap.ArenaAllocator.init(gpa);
         defer worker.deinit();
