@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
+const Diagnostic = @import("diagnostic").Diagnostic;
 const Inst = @import("frontend").Zir.Inst;
 const ir = @import("ir");
 const memory = @import("memory");
@@ -62,7 +63,16 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(65536, @max(64, wrapper.body.values.len + ir.max_arguments)));
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);
-    const bits = while (true) switch (try machine.step()) {
+    const bits = while (true) switch (machine.step() catch |err| {
+        if (err == error.ReachedUnreachable) {
+            const frame = machine.frames[machine.depth - 1];
+            if (graph.failures.get(&frame.body.blocks[frame.block])) |d| {
+                parent.diagnostic = d;
+                return error.ComptimeError;
+            }
+        }
+        return err;
+    }) {
         .done => |value| break value,
         .call => |call| {
             const caller = if (call.caller == 0) wrapper else graph.instances.values()[call.caller - 1];
@@ -101,6 +111,7 @@ const Graph = struct {
     arena: Allocator,
     decls: std.array_hash_map.String(Files.Decl) = .empty,
     instances: std.array_hash_map.Auto(Key, ir.Program.Definition) = .empty,
+    failures: std.AutoHashMapUnmanaged(*const ir.Block, Diagnostic) = .empty,
     mem: memory.Memory = .init(&.{}),
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(usize) = .empty,
@@ -129,6 +140,8 @@ const Graph = struct {
             }
             return err;
         };
+        // Block addresses are stable once lowering finishes, through evaluation.
+        for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure.diagnostic);
         try sema.orderedTargets(&g.targets);
         for (g.targets.items) |target| switch (target) {
             .files => |path| try g.reached.appendSlice(a, path),

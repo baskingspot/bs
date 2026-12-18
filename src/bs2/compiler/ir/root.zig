@@ -644,7 +644,10 @@ pub const Function = struct {
                 scratch[i] = value;
             }
             switch (block.exit) {
-                .trap => return error.ReachedUnreachable,
+                .trap => {
+                    frame.block = index;
+                    return error.ReachedUnreachable;
+                },
                 .ret => |ref| return scratch[ref],
                 .branch => |b| {
                     const width = f.values[b.lhs].width;

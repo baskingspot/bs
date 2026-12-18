@@ -108,6 +108,7 @@ file: *const Files.File,
 values: std.ArrayList(ir.Value),
 arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
+failures: std.ArrayList(struct { block: usize, diagnostic: Diagnostic }),
 bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation),
 imports: std.ArrayList(ImportObservation),
@@ -141,6 +142,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .values = .empty,
         .arguments = .empty,
         .blocks = .empty,
+        .failures = .empty,
         .bindings = .empty,
         .scalars = .empty,
         .imports = .empty,
@@ -183,23 +185,42 @@ pub fn checkDeclaration(s: *Sema, i: Inst.Index) !void {
     const p = &s.file.program;
     s.baseline = s.caller.decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
-    try s.checkBlock(i, s.baseline);
+    _ = try s.checkBlock(i, s.baseline, null);
 }
 
-fn checkBlock(s: *Sema, block: Inst.Index, node: Ast.Node.Index) !void {
-    const status = (try s.evaluate(block, node)).bits;
-    if (status == 0) return;
-    const p = &s.file.program;
-    const ref: Inst.Ref = @fromBackingInt(@intCast(status));
-    const failure = ref.toIndex().?;
-    if (p.tag(failure) == .@"try") {
-        s.report(s.file, p.tree.nodeToSpan(p.data(failure).pl_node.src_node.toAbsolute(s.baseline)), .comptime_error);
-    } else {
-        const data = p.data(failure).un_node;
-        const message = p.data(data.operand.toIndex().?).str.get(p.zir);
-        s.report(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = message });
+fn checkBlock(s: *Sema, block: Inst.Index, node: Ast.Node.Index, result: ?Program.Result) !bool {
+    const bits = (try s.evaluate(block, node)).bits;
+    if (bits == 0) return false;
+    if (s.evaluation.depth != 0 and result != null and result.?.fallible()) {
+        try s.endReturn(try s.coerce(.{ .literal = bits & 255 }, result.?.storage().integer()));
+        return true;
     }
+    const p = &s.file.program;
+    const ref: Inst.Ref = @fromBackingInt(@intCast(bits >> 8));
+    const failure = ref.toIndex().?;
+    s.report(s.file, p.tree.nodeToSpan(p.data(failure).pl_node.src_node.toAbsolute(s.baseline)), .comptime_error);
     return error.ComptimeError;
+}
+
+fn compileErrorDiagnostic(s: *Sema, i: Inst.Index) !Diagnostic {
+    const p = &s.file.program;
+    const data = p.data(i).un_node;
+    const message = data.operand.toIndex() orelse return error.UnsupportedBody;
+    if (p.tag(message) != .str) return error.UnsupportedBody;
+    return sourceDiagnostic(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = p.data(message).str.get(p.zir) });
+}
+
+fn compileError(s: *Sema, i: Inst.Index) error{ UnsupportedBody, ComptimeError } {
+    s.diagnostic = try s.compileErrorDiagnostic(i);
+    return error.ComptimeError;
+}
+
+// A nested call can decide the branch after this function has been lowered.
+// Only interpreted bodies may defer an error until execution reaches its block.
+fn endCompileError(s: *Sema, i: Inst.Index) !void {
+    if (s.evaluation.depth == 0 or s.query_depth != 0 or s.inline_depth != 0) return s.compileError(i);
+    try s.failures.append(s.arena, .{ .block = s.blocks.items.len, .diagnostic = try s.compileErrorDiagnostic(i) });
+    try s.endTrap();
 }
 
 /// Lower a call or statement block without emitting its calls, storage or
@@ -232,8 +253,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Program.
     return s.finish(s.values.items[emitted.value].width);
 }
 
-// Return zero on success or the ZIR reference of the failed try or
-// @compileError. Only the interpreter knows which edge was taken.
+// A failed try carries its ZIR reference above the low status byte.
 fn wrapBlock(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index) !ir.Function {
     if (!try s.wrapStatements(statements, body, 0)) {
         try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
@@ -268,7 +288,10 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
             if (tree.tokenTag(local.ast.mut_token) == .keyword_const) {
                 if (p.tag(i) != .validate_const) return error.UnsupportedBody;
                 const ref = p.data(i).un_node.operand;
-                if (namespace.structIndex(&p.zir, ref)) |owner| {
+                const init_node = local.ast.init_node.unwrap().?;
+                if (tree.nodeTag(init_node) == .@"try") {
+                    if (try s.lowerTry(init_node, ref.toIndex() orelse return error.UnsupportedBody, null, .payload)) return true;
+                } else if (namespace.structIndex(&p.zir, ref)) |owner| {
                     if (p.zir.getStructDecl(owner).decls.len != 0) return error.UnsupportedDeclaration;
                     try s.locals.put(s.arena, ref, .{ .type_value = ref });
                 } else try s.bindLocal(ref);
@@ -331,7 +354,10 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                 if (tree.nodeTag(stmt) != .assign) return error.UnsupportedBody;
                 const ref = p.data(i).un_node.operand;
                 if (try s.discardNamespace(ref)) continue;
-                try s.bindLocal(ref);
+                const rhs = tree.nodeData(stmt).node_and_node[1];
+                if (tree.nodeTag(rhs) == .@"try") {
+                    if (try s.lowerTry(rhs, ref.toIndex() orelse return error.UnsupportedBody, null, .discard)) return true;
+                } else try s.bindLocal(ref);
             },
             .ensure_result_used => {
                 if (tree.fullFor(stmt) != null) {
@@ -341,11 +367,7 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                 }
                 if (tree.nodeTag(stmt) == .@"try") {
                     const unwrap = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-                    const status = try s.emitCall(try comptime_call.tryCall(tree, p.zir, stmt, unwrap), 0);
-                    if (status.ty != .error_void) return error.TypeMismatch;
-                    const edge = try s.compare(.neq, status.value, try s.coerce(.{ .literal = 0 }, byte), byte);
-                    try s.endReturn(try s.coerce(.{ .literal = @backingInt(unwrap.toRef()) }, usize_type));
-                    try s.beginElse(edge.runtime);
+                    if (try s.lowerTry(stmt, unwrap, null, .statement)) return true;
                     continue;
                 }
                 if (try s.statementIf(i, stmt, null, depth)) return true;
@@ -397,9 +419,7 @@ fn blockFailure(s: *Sema, i: Inst.Index) !void {
     const p = &s.file.program;
     if (p.tag(i) == .@"unreachable") return s.endTrap();
     if (p.tag(i) != .compile_error) return error.UnsupportedBody;
-    const message = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-    if (p.tag(message) != .str) return error.UnsupportedBody;
-    try s.endReturn(try s.coerce(.{ .literal = @backingInt(i.toRef()) }, usize_type));
+    try s.endCompileError(i);
 }
 
 // Decode only immutable scalar initializers. A method has its own IR and
@@ -596,7 +616,8 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
 pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     const p = &s.file.program;
     const decl = s.caller.decl;
-    const info = try p.function(decl, s.caller.instance);
+    const inline_body = if (known != null) p.inlineBody(decl) else null;
+    const info = if (inline_body) |body| try p.functionInfo(decl, s.caller.instance, body) else try p.function(decl, s.caller.instance);
     const node = decl.src_node;
     s.baseline = p.tree.nodeData(node).node_and_node[0];
     var buf: [2]Ast.Node.Index = undefined;
@@ -686,6 +707,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 count += 1;
                 continue;
             },
+            .compile_error => {
+                try s.endCompileError(inst);
+                return true;
+            },
             .block => {
                 // AstGen also uses blocks for conditionals. Only a standalone
                 // brace statement owns a body we may execute here.
@@ -748,6 +773,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (p.tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(lhs)), "_")) return unsupported;
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(rhs))).?;
             var ref = p.data(inst).un_node.operand;
+            if (isTry(p.tree, rhs)) {
+                if (try s.lowerTry(rhs, ref.toIndex() orelse return unsupported, result, .discard)) return true;
+                continue;
+            }
             // &var names the binding directly. A temporary address needs
             // no storage, but computing its operand can still call or trap.
             if (s.variables.contains(ref)) continue;
@@ -757,7 +786,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (s.locals.contains(ref)) continue;
             if (ref.toIndex()) |i| {
                 if (p.tag(i) == .call or p.tag(i) == .field_call) {
-                    if ((try s.emitCall(i, 0)).ty == .error_void) return error.TypeMismatch;
+                    if ((try s.emitCall(i, 0)).ty.fallible()) return error.TypeMismatch;
                     continue;
                 }
             }
@@ -767,40 +796,20 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         if (p.tag(inst) == .ensure_result_used) {
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
-            const node = if (p.tree.nodeTag(stmt) == .@"try") p.tree.nodeData(stmt).node else stmt;
-            if (p.tree.nodeTag(node) == .@"comptime") {
-                var buf: [2]Ast.Node.Index = undefined;
-                if (stmt == node and p.tree.blockStatements(&buf, p.tree.nodeData(node).node) != null) {
-                    if (p.tag(block) != .block_comptime or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != node) return unsupported;
-                    try s.checkBlock(block, node);
-                    continue;
-                }
-                const call = try comptime_call.decode(p.tree, p.zir, stmt, block);
-                const value = try s.evaluate(call.call, node);
-                if (call.propagation == .none) {
-                    if (value.ty != .plain_void) return error.TypeMismatch;
-                } else {
-                    if (value.ty != .error_void or result != .error_void) return error.TypeMismatch;
-                    if (value.bits != 0) {
-                        if (call.propagation == .inside) {
-                            s.report(s.file, p.tree.nodeToSpan(node), .comptime_error);
-                            return error.ComptimeError;
-                        }
-                        try s.endReturn(try s.coerce(.{ .literal = value.bits }, byte));
-                        return true;
-                    }
-                }
+            if (isTry(p.tree, stmt)) {
+                if (try s.lowerTry(stmt, block, result, .statement)) return true;
                 continue;
             }
-            if (result == .error_void and p.tag(block) == .@"try") {
-                const call = try error_flow.tryCall(p.tree, p.zir, stmt, block);
-                const status = try s.emitCall(call, 0);
-                if (status.ty != .error_void) return error.TypeMismatch;
-                const edge = try s.compare(.neq, status.value, try s.coerce(.{ .literal = 0 }, byte), byte);
-                if (edge == .known and !edge.known) continue;
-                try s.endReturn(status.value);
-                if (edge == .known) return true;
-                try s.afterGuard(edge.runtime);
+            if (p.tree.nodeTag(stmt) == .@"comptime") {
+                var buf: [2]Ast.Node.Index = undefined;
+                if (p.tree.blockStatements(&buf, p.tree.nodeData(stmt).node) != null) {
+                    if (p.tag(block) != .block_comptime or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != stmt) return unsupported;
+                    if (try s.checkBlock(block, stmt, result)) return true;
+                    continue;
+                }
+                const call = try s.comptimeCall(stmt, block);
+                const value = try s.evaluate(call.call, stmt);
+                if (value.ty != .plain_void) return error.TypeMismatch;
                 continue;
             }
             if (p.tag(block) == .switch_block) {
@@ -885,6 +894,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             continue;
         }
         if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const) return unsupported;
+        const initializer = local.ast.init_node.unwrap().?;
+        if (isTry(p.tree, initializer)) {
+            if (try s.lowerTry(initializer, ref.toIndex() orelse return unsupported, result, .payload)) return true;
+            continue;
+        }
         if (namespace.binding(&p.zir, inst)) |ns| {
             try s.namespaces.append(s.arena, ns);
             continue;
@@ -1134,10 +1148,21 @@ fn evaluate(s: *Sema, call: Inst.Index, node: Ast.Node.Index) !Comptime.Value {
     };
 }
 
+fn comptimeCall(s: *Sema, node: Ast.Node.Index, i: Inst.Index) !comptime_call.Call {
+    const p = &s.file.program;
+    if (p.tag(i) == .block_comptime) {
+        const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
+        const body = p.zir.bodySlice(block.end, block.data.body_len);
+        const last = body[body.len - 1];
+        if (p.tag(last) == .compile_error) return s.compileError(last);
+    }
+    return comptime_call.decode(p.tree, p.zir, node, i);
+}
+
 fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
-    const call = try comptime_call.decode(p.tree, p.zir, node, i);
+    const call = try s.comptimeCall(node, i);
     if (call.propagation != .none) return error.UnsupportedExpression;
     const value = try s.evaluate(call.call, node);
     if (value.ty != .scalar) return error.TypeMismatch;
@@ -1532,6 +1557,66 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
     }
 }
 
+fn isTry(tree: Ast, node: Ast.Node.Index) bool {
+    return tree.nodeTag(node) == .@"try" or (tree.nodeTag(node) == .@"comptime" and tree.nodeTag(tree.nodeData(node).node) == .@"try");
+}
+
+// A null result denotes an isolated comptime block: report the failing
+// instruction instead of propagating its status out of the surrounding fn.
+// True means a known failure closed this path; no payload exists there.
+fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.Result, use: enum { statement, payload, discard }) !bool {
+    const p = &s.file.program;
+    const inside = p.tree.nodeTag(node) == .@"comptime";
+    const call: CallResult = if (result == null)
+        try s.emitCall(try comptime_call.tryCall(p.tree, p.zir, node, inst), 0)
+    else if (inside or p.tree.nodeTag(p.tree.nodeData(node).node) == .@"comptime") blk: {
+        const decoded = try comptime_call.decode(p.tree, p.zir, node, inst);
+        const value = try s.evaluate(decoded.call, node);
+        break :blk .{ .ty = value.ty, .value = try s.add(.{ .width = value.ty.storage(), .kind = .{ .constant = value.bits } }) };
+    } else try s.emitCall(try error_flow.tryCall(p.tree, p.zir, node, inst), 0);
+    switch (use) {
+        .statement => if (call.ty != .error_void) return error.TypeMismatch,
+        .payload => if (call.ty != .error_scalar) return error.TypeMismatch,
+        .discard => if (!call.ty.fallible()) return error.TypeMismatch,
+    }
+    const wide = ir.Width.qword.integer();
+    const status = if (call.ty == .error_void) call.value else try s.intCast(Operand.typed(wide, call.value), byte, false);
+    const edge = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+    if (edge == .runtime or edge.known) {
+        if (inside and s.evaluation.depth == 0) {
+            s.report(s.file, p.tree.nodeToSpan(node), .comptime_error);
+            return error.ComptimeError;
+        }
+        if (result) |r| {
+            if (!r.fallible()) return error.TypeMismatch;
+            try s.endReturn(try s.coerce(Operand.typed(byte, status), r.storage().integer()));
+        } else {
+            const site = @as(i128, @backingInt(inst.toRef())) << 8;
+            const failure = try s.binary(.bit_or, usize_type, .{ .literal = site }, Operand.typed(byte, status));
+            try s.endReturn(failure.value.ref);
+        }
+        if (edge == .known) return true;
+        try s.afterGuard(edge.runtime);
+    }
+    if (use == .payload) {
+        const ty = call.ty.error_scalar;
+        const bits = try s.payloadShift(.right, call.value);
+        const value = try s.intCast(Operand.typed(wide, bits), ty.storage().integer(), false);
+        try s.locals.put(s.arena, inst.toRef(), .typed(ty, value));
+    }
+    return false;
+}
+
+fn payloadShift(s: *Sema, op: ir.Shift, value: ir.Ref) !ir.Ref {
+    const kind = s.values.items[value].kind;
+    if (kind == .constant) {
+        const bits = if (op == .left) kind.constant << 8 else kind.constant >> 8;
+        return s.add(.{ .width = .qword, .kind = .{ .constant = bits } });
+    }
+    const count = try s.coerce(.{ .literal = 8 }, byte);
+    return s.add(.{ .width = .qword, .kind = .{ .shift = .{ .op = op, .operand = value, .count = count } } });
+}
+
 fn lowerIf(s: *Sema, cond: Program.IfStatement, result: Program.Result) !bool {
     const p = &s.file.program;
     const last = cond.action;
@@ -1541,17 +1626,14 @@ fn lowerIf(s: *Sema, cond: Program.IfStatement, result: Program.Result) !bool {
         try s.assign(p.storeOperands(last), if (edge == .runtime) .{ .split = edge.runtime } else null);
         return false;
     }
+    const pending = s.early_returns.items.len;
     if (p.tag(last) == .@"unreachable") {
         try s.endTrap();
-    } else if (result == .scalar) {
-        if (p.tag(last) != .ret_node) return error.UnsupportedBody;
-        const ret = p.data(last).un_node;
-        const node = ret.src_node.toAbsolute(s.baseline);
-        try s.returnExpr(ret.operand, result.scalar, p.tree.nodeData(node).opt_node.unwrap() orelse node, 0);
     } else {
-        try s.voidReturn(last, result);
+        try s.lowerReturn(last, result);
     }
     if (edge == .known) return true;
+    try s.joinReturns(pending);
     try s.afterGuard(edge.runtime);
     return false;
 }
@@ -1835,8 +1917,7 @@ pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped) !ir.Function {
 
 fn lowerBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Index, result: Program.Result) !ir.Function {
     try s.emitBody(statements, all, result);
-    const width = if (result == .scalar) result.scalar.storage() else .byte;
-    return s.finish(width);
+    return s.finish(result.storage());
 }
 
 fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Index, result: Program.Result) !void {
@@ -1845,7 +1926,7 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
     const implicit = all.len >= 2 and p.tag(all[all.len - 1]) == .ret_implicit and p.tag(all[all.len - 2]) == .restore_err_ret_index_unconditional;
     const body = if (implicit) all[0 .. all.len - 2] else all;
     if (!try s.lowerStatements(statements, body, result, 0)) {
-        if (!implicit or result == .scalar) return error.UnsupportedTest;
+        if (!implicit or result == .scalar or result == .error_scalar) return error.UnsupportedTest;
         try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
     }
 }
@@ -1885,7 +1966,7 @@ fn statementIf(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index, result: ?Progra
         s.locals = try locals.clone(s.arena);
         defer s.locals = locals;
         const pending = s.early_returns.items.len;
-        if (!try s.lowerStatements(taken orelse return unsupported, cond.yes, ty, depth + 1)) return unsupported;
+        if (!try s.lowerStatements(taken orelse &.{branch_ast.ast.then_expr}, cond.yes, ty, depth + 1)) return unsupported;
         try s.joinReturns(pending);
         try s.afterGuard(edge.runtime);
     } else {
@@ -1936,41 +2017,48 @@ fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
         if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
             if (p.tag(last) != .@"unreachable") return error.UnsupportedTest;
             try s.endTrap();
-        } else if (result == .scalar) {
-            const operand = p.tree.nodeData(tail.?).opt_node.unwrap() orelse return error.UnsupportedBody;
-            if (p.tag(last) != .ret_node) return error.UnsupportedBody;
-            s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(operand))).?;
-            try s.returnExpr(p.data(last).un_node.operand, result.scalar, operand, 0);
-        } else try s.voidReturn(last, result);
+        } else try s.lowerReturn(last, result);
     }
     return explicit;
 }
 
-fn voidReturn(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
+fn lowerReturn(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
     const p = &s.file.program;
     // The IR requires a return register. Plain void callers ignore it.
     var status: u8 = 0;
     switch (p.tag(inst)) {
         .ret_err_value => {
-            if (result != .error_void) return error.TypeMismatch;
+            if (!result.fallible()) return error.TypeMismatch;
             status = if (std.mem.eql(u8, p.data(inst).str_tok.get(p.zir), "SkipZigTest")) 2 else 1;
         },
         .ret_node => {
-            const operand = p.data(inst).un_node.operand;
+            const ret = p.data(inst).un_node;
+            const operand = ret.operand;
+            const node = ret.src_node.toAbsolute(s.baseline);
+            const expr = p.tree.nodeData(node).opt_node.unwrap();
+            if (result == .scalar or result == .error_scalar) {
+                const value = expr orelse return error.UnsupportedBody;
+                s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(value))).?;
+                return s.returnExpr(operand, result, value, 0);
+            }
             if (operand != .void_value) {
                 const call = operand.toIndex() orelse return error.TypeMismatch;
+                if (isTry(p.tree, expr orelse return error.UnsupportedBody)) {
+                    if (try s.lowerTry(expr.?, call, result, .statement)) return;
+                    return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
+                }
                 if (p.tag(call) != .call and p.tag(call) != .field_call) return error.TypeMismatch;
                 const returned = try s.emitCall(call, 0);
                 switch (returned.ty) {
                     .plain_void => {},
                     .error_void => if (result == .error_void) return s.endReturn(returned.value) else return error.TypeMismatch,
-                    .scalar => return error.TypeMismatch,
+                    .scalar, .error_scalar => return error.TypeMismatch,
                 }
             }
         },
         else => return error.UnsupportedTest,
     }
-    try s.endReturn(try s.coerce(.{ .literal = status }, byte));
+    try s.endReturn(try s.coerce(.{ .literal = status }, result.storage().integer()));
 }
 
 fn commonType(lhs: Operand, rhs: Operand) !?Int {
@@ -1982,16 +2070,53 @@ fn commonType(lhs: Operand, rhs: Operand) !?Int {
     return error.UnsupportedMixedSign;
 }
 
-fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Scalar, node: Ast.Node.Index, depth: u32) !void {
-    const p = &s.file.program;
-    if (p.tree.nodeTag(node) == .unreachable_literal and p.tag(body[body.len - 1]) == .@"unreachable") return s.endTrap();
-    return s.returnExpr(try p.result(body), result, node, depth);
+// Lay out a failing arm first so the other arm can continue without a join.
+fn errorArm(s: *Sema, edge: Edge, body: []const Inst.Index, on_true: bool) !bool {
+    if (edge == .known and edge.known != on_true) return false;
+    const last = body[body.len - 1];
+    if (s.file.program.tag(last) != .compile_error) return false;
+    if (edge == .known) return s.compileError(last);
+    if (!on_true) s.invertBranch(edge.runtime);
+    try s.endCompileError(last);
+    try s.beginElse(edge.runtime);
+    return true;
 }
 
-fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Scalar, node: Ast.Node.Index, depth: u32) anyerror!void {
+fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: Ast.Node.Index, depth: u32) !void {
+    const p = &s.file.program;
+    const last = body[body.len - 1];
+    if (p.tag(last) == .compile_error) return s.endCompileError(last);
+    if (p.tree.nodeTag(node) == .unreachable_literal and p.tag(last) == .@"unreachable") return s.endTrap();
+    // AstGen materializes the function return coercion on each branch.
+    // returnExpr needs the unwrapped operand before it packs the result.
+    var ref = try p.result(body);
+    if (result == .error_scalar) {
+        if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            if (cast.dest_type.toIndex()) |dest| {
+                if (p.tag(dest) == .ret_type) ref = cast.operand;
+            }
+        };
+    }
+    const pending = s.early_returns.items.len;
+    try s.returnExpr(ref, result, node, depth);
+    try s.joinReturns(pending);
+}
+
+fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, node: Ast.Node.Index, depth: u32) anyerror!void {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     if (ref.toIndex()) |i| {
+        if (!s.locals.contains(ref)) {
+            if (isTry(p.tree, node)) {
+                if (try s.lowerTry(node, i, result, .payload)) return;
+            } else if (result == .error_scalar and (p.tag(i) == .call or p.tag(i) == .field_call)) {
+                const call = try s.emitCall(i, depth);
+                if (std.meta.eql(call.ty, result)) return s.endReturn(call.value);
+                if (call.ty != .scalar) return error.TypeMismatch;
+                try s.locals.put(s.arena, ref, .typed(call.ty.scalar, call.value));
+            }
+        }
         if (p.tag(i) == .block and !s.locals.contains(ref)) {
             const cond = try p.conditional(i);
             const arms = p.tree.fullIf(node);
@@ -2015,7 +2140,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Scalar, node: Ast.Node.In
         }
     }
     errdefer s.conversionFailure(s.file, node);
-    try s.endReturn(try s.scalarValue(result, ref, depth));
+    if (result == .scalar) return s.endReturn(try s.scalarValue(result.scalar, ref, depth));
+    const value = try s.scalarValue(result.error_scalar, ref, depth);
+    const bits = try s.coerce(Operand.typed(result.error_scalar.storage().integer(), value), ir.Width.qword.integer());
+    try s.endReturn(try s.payloadShift(.left, bits));
 }
 
 fn beginElse(s: *Sema, index: ir.Ref) !void {
@@ -2057,6 +2185,18 @@ fn platformCondition(s: *Sema, i: Inst.Index) !?bool {
     return comparison.resolve(.builtin);
 }
 
+fn invertBranch(s: *Sema, split: ir.Ref) void {
+    const op = &s.blocks.items[split].exit.branch.op;
+    op.* = switch (op.*) {
+        .lt => .gte,
+        .lte => .gt,
+        .eq => .neq,
+        .neq => .eq,
+        .gt => .lte,
+        .gte => .lt,
+    };
+}
+
 // Seal the current block. The false edge follows the entire true subtree.
 fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -2068,6 +2208,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const p = &s.file.program;
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
+        .compile_error => return s.compileError(cmp),
         .switch_block => {
             const sel = try s.typeSwitch(cmp) orelse return error.UnsupportedCondition;
             return s.branch(try sel.expression(p.zir, cmp), depth + 1);
@@ -2098,15 +2239,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
         .bool_not => {
             const edge = try s.branch(p.data(cmp).un_node.operand, depth + 1);
             if (edge == .known) return .{ .known = !edge.known };
-            const comparison = &s.blocks.items[edge.runtime].exit.branch.op;
-            comparison.* = switch (comparison.*) {
-                .lt => .gte,
-                .lte => .gt,
-                .eq => .neq,
-                .neq => .eq,
-                .gt => .lte,
-                .gte => .lt,
-            };
+            s.invertBranch(edge.runtime);
             return edge;
         },
         .bool_br_and, .bool_br_or => |tag| {
@@ -2114,7 +2247,9 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             const lhs = try s.branch(b.data.lhs, depth + 1);
             const is_and = tag == .bool_br_and;
             if (lhs == .known and lhs.known != is_and) return lhs;
-            const rhs = try p.result(p.zir.bodySlice(b.end, b.data.body_len));
+            const body = p.zir.bodySlice(b.end, b.data.body_len);
+            if (try s.errorArm(lhs, body, is_and)) return .{ .known = !is_and };
+            const rhs = try p.result(body);
             if (lhs == .known) return s.branch(rhs, depth + 1);
             // Only one arm evaluates the right operand, including its calls.
             const yes = try s.endArm(if (is_and) try s.boolValue(rhs, depth + 1) else try s.coerce(.{ .literal = 1 }, byte));
@@ -2401,7 +2536,11 @@ fn conversionFailure(s: *Sema, file: *const Files.File, node: Ast.Node.Index) vo
 }
 
 fn report(s: *Sema, file: *const Files.File, span: Ast.Span, reason: Reason) void {
-    s.diagnostic = .{
+    s.diagnostic = sourceDiagnostic(file, span, reason);
+}
+
+fn sourceDiagnostic(file: *const Files.File, span: Ast.Span, reason: Reason) Diagnostic {
+    return .{
         .file = file.path,
         .location = file.program.lines.location(span.main).?,
         .span = .{ .start = span.start, .main = span.main, .end = span.end },
@@ -2439,7 +2578,9 @@ fn lookupFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: Ast.
     return err;
 }
 
-fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.Result, value: ir.Ref } {
+const CallResult = struct { ty: Program.Result, value: ir.Ref };
+
+fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
     const p = &s.file.program;
     const d = p.data(i);
     var target: names.Path = undefined;
@@ -2575,13 +2716,15 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
         try sig.specializeResult(g);
         decl.instantiate(s.symbols, instance) catch return error.OutOfMemory;
     }
-    if (expansion) |info| {
+    // The interpreter gives inline calls their own frame. A nested call
+    // can still decide whether a try returns before a compile error.
+    if (expansion != null and (s.evaluation.depth == 0 or s.query_depth != 0)) {
         // As for comptime, a signature alone cannot validate the caller's
         // machine code. Preserve namespace reachability without a relocation.
         if (s.inline_depth >= 16) return error.DepthExceeded;
         if (s.evaluations.items.len >= 1024) return error.BudgetExceeded;
         try s.evaluations.append(s.arena, .{ .order = order, .reached = .{ .files = reached.items } });
-        return .{ .ty = sig.result, .value = try s.expand(decl, info, &sig, inputs[0..slots]) };
+        return .{ .ty = sig.result, .value = try s.expand(decl, expansion.?, &sig, inputs[0..slots]) };
     }
     try s.bindings.append(s.arena, .{
         .dependency = .{ .target = target, .local = local, .order = order, .kind = .{ .call = sig } },
@@ -2590,7 +2733,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!struct { ty: Program.R
     });
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs[0..slots]);
-    const width = if (sig.result == .scalar) sig.result.scalar.storage() else .byte;
+    const width = sig.result.storage();
     const value = try s.add(.{ .width = width, .kind = .{ .call = .{ .start = start, .len = slots, .signed = signed } } });
     return .{ .ty = sig.result, .value = value };
 }
@@ -2801,6 +2944,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     const d = p.data(i);
     switch (p.tag(i)) {
+        .compile_error => return s.compileError(i),
         .int => return .{ .literal = d.int },
         .size_of, .align_of, .bit_size_of, .offset_of => {
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -3132,10 +3276,11 @@ fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
 fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int) anyerror!Local {
     const p = &s.file.program;
     const cond = try p.conditional(i);
-    const split = switch (try s.branch(cond.condition, depth)) {
-        .known => |yes| return s.infer(try p.result(if (yes) cond.yes else cond.no), depth + 1, arg_type),
-        .runtime => |index| index,
-    };
+    const edge = try s.branch(cond.condition, depth);
+    if (try s.errorArm(edge, cond.yes, true)) return s.infer(try p.result(cond.no), depth + 1, arg_type);
+    if (try s.errorArm(edge, cond.no, false)) return s.infer(try p.result(cond.yes), depth + 1, arg_type);
+    if (edge == .known) return s.infer(try p.result(if (edge.known) cond.yes else cond.no), depth + 1, arg_type);
+    const split = edge.runtime;
     const arm_value = try s.infer(try p.result(cond.yes), depth + 1, arg_type);
     if (arm_value == .boolean) {
         const yes = try s.endArm(arm_value.boolean);

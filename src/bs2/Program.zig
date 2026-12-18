@@ -414,6 +414,25 @@ pub const Result = union(enum) {
     scalar: Scalar,
     plain_void,
     error_void,
+    error_scalar: Scalar,
+
+    pub fn fallible(r: Result) bool {
+        return r == .error_void or r == .error_scalar;
+    }
+
+    fn errorScalar(payload: Scalar) !Result {
+        if (payload.storage() == .qword) return error.UnsupportedSignature;
+        return .{ .error_scalar = payload };
+    }
+
+    pub fn storage(r: Result) ir.Width {
+        return switch (r) {
+            .plain_void, .error_void => .byte,
+            .scalar => |ty| ty.storage(),
+            // Private convention: low status byte, then the raw payload bits.
+            .error_scalar => .qword,
+        };
+    }
 };
 
 // One entry per source parameter. Only builtin refs survive a revision;
@@ -508,8 +527,8 @@ pub const Signature = struct {
             sig.result = if (spec.inferred_error_set) .error_void else .plain_void;
             return;
         }
-        if (spec.inferred_error_set) return error.UnsupportedSignature;
-        sig.result = .{ .scalar = try resolveType(spec.result, sig.instance, sig) };
+        const ty = try resolveType(spec.result, sig.instance, sig);
+        sig.result = if (spec.inferred_error_set) try Result.errorScalar(ty) else .{ .scalar = ty };
     }
 
     pub fn runtime(sig: *const Signature, index: usize) bool {
@@ -599,8 +618,9 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .scalar = .{ .integer = count } };
     } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
-        if (ty.error_set != .none or ty.payload != .void_type or decl.linkage != .normal) return error.UnsupportedSignature;
-        break :blk .error_void;
+        if (ty.error_set != .none or decl.linkage != .normal) return error.UnsupportedSignature;
+        if (ty.payload == .void_type) break :blk .error_void;
+        break :blk try Result.errorScalar(try Scalar.fromRef(ty.payload));
     } else switch (info.ret_ty_ref) {
         .void_type => if (decl.linkage == .normal) .plain_void else return error.UnsupportedSignature,
         .u0_type => if (decl.linkage == .normal) .{ .scalar = .{ .integer = zero_bit } } else return error.UnsupportedSignature,

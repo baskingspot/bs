@@ -420,7 +420,7 @@ test "individual retries keep file totals separate and isolate overlapping and u
     try testing.expectEqual(3, individual.linked);
     try testing.expectEqual(0, individual.unisolated);
     try testing.expectEqual(2, individual.blocked);
-    try testing.expectEqualStrings("mixed.zig: mixed.test.bad", individual.blockers.get("UnsupportedTest").?.example);
+    try testing.expectEqualStrings("mixed.zig: mixed.test.bad", individual.blockers.get("ComptimeError").?.example);
 }
 
 test "std syntax owns exact bytes across failed sessions and stops admitting at capacity" {

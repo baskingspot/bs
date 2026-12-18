@@ -157,3 +157,220 @@ test "nested try propagates the first error and reuses callers after a body edit
     }
     try testing.expectError(error.TypeMismatch, compile(&s, "fn expect(ok: bool) u8 { return if (ok) 0 else 1; }" ++ callers));
 }
+
+test "try separates successful scalar bits from failure and skip across calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try compile(&s,
+        \\fn get(x: u8) !u8 {
+        \\    if (x == 3) return error.Bad;
+        \\    if (x == 4) return error.SkipZigTest;
+        \\    return x;
+        \\}
+        \\fn forward(x: u8) !u8 { return get(x); }
+        \\fn widen(x: u8) !u16 { return try forward(x); }
+        \\fn more(x: u8) !u16 { const n = try widen(x); return n + 1; }
+        \\fn finish(ok: bool) !void { if (!ok) return error.SkipZigTest; }
+        \\fn wide(ok: bool) !u32 { try finish(ok); return 4294967295; }
+        \\fn negative(x: i32) !i32 { if (x < 0) return x; return 1; }
+        \\fn equal(x: u16) !bool { return x == 256; }
+        \\test "success" {
+        \\    const a = try get(1);
+        \\    const b = try get(2);
+        \\    const c = try more(255);
+        \\    const ok = try equal(c);
+        \\    if (!ok) return error.Wrong;
+        \\    const wrong = try equal(0);
+        \\    if (wrong) return error.Wrong;
+        \\    const max = try wide(true);
+        \\    if (max != 4294967295) return error.Wrong;
+        \\    const d = try negative(-2147483648);
+        \\    if (d != -2147483648) return error.Wrong;
+        \\    if (a + b == 3) return try finish(true);
+        \\    return error.Wrong;
+        \\}
+        \\test "failure" { const n = try more(3); _ = n; return error.SkipZigTest; }
+        \\test "void skip" { const n = try wide(false); _ = n; return error.Wrong; }
+        \\test "skip" { const n = try more(4); _ = n; return error.Wrong; }
+    );
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x02\x02");
+}
+
+test "interpreter checks both sides of the private error result convention" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\fn get(x: u8) !u8 { if (x == 0) return error.SkipZigTest; if (x == 7) return error.Bad; return x; }
+        \\inline fn twice() !u8 { const n = try get(2); return try get(n); }
+        \\test { const n = try twice(); if (n != 2) return error.Bad; }
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const caller = (try s.next(a)).?.input;
+    const scratch = try a.alloc(u64, caller.values.len);
+    // The call script is exact: a first error must bypass the second call.
+    for ([_]u64{ 1, 2 }) |status| {
+        try testing.expectEqual(status, try caller.execute(&.{}, &.{.{ .arguments = &.{2}, .result = status }}, scratch, 12));
+    }
+    for ([_]u64{ 0x200, 0x100, 1, 2 }, [_]u64{ 0, 1, 1, 2 }) |bits, status| {
+        try testing.expectEqual(status, try caller.execute(&.{}, &.{
+            .{ .arguments = &.{2}, .result = 0xff00 },
+            .{ .arguments = &.{255}, .result = bits },
+        }, scratch, 12));
+    }
+    const helper = (try s.next(a)).?.input;
+    const values = try a.alloc(u64, helper.values.len);
+    for (0..256) |x| {
+        const expected: u64 = switch (x) {
+            0 => 2,
+            7 => 1,
+            else => x * 256,
+        };
+        try testing.expectEqual(expected, try helper.execute(&.{x}, &.{}, values, 8));
+    }
+}
+
+test "try reuses a caller only while the payload signature holds" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const callers =
+        \\test { const n = try get(); if (n < 0) return error.SkipZigTest; }
+        \\test "unrelated" {}
+    ;
+    const edits = [_]struct { [:0]const u8, usize, []const u8 }{
+        .{ "fn get() !u8 { return 1; }", 0, "\x00\x00" },
+        .{ "fn get() !u8 { return 255; }", 2, "\x00\x00" },
+        .{ "fn get() !i8 { return -1; }", 1, "\x02\x00" },
+        .{ "fn get() !u32 { return 4294967295; }", 1, "\x00\x00" },
+    };
+    for (edits) |edit| {
+        const source = try gpa.printSentinel("{s}\n{s}", .{ edit[0], callers }, 0);
+        defer gpa.free(source);
+        const image = try compile(&s, source);
+        defer gpa.free(image);
+        try testing.expectEqual(edit[1], s.committed.?.reused);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        const clean = try compile(&fresh, source);
+        defer gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, edit[2]);
+    }
+    try testing.expectError(error.TypeMismatch, compile(&s, "fn get() u32 { return 1; }" ++ callers));
+    try testing.expectError(error.TypeMismatch, compile(&s, "fn get() !void {}" ++ callers));
+}
+
+test "private payloads reject unsupported signatures and dropped results" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "test { const n = try get(); _ = n; }";
+    inline for (.{ "!u64", "!i64", "!usize", "anyerror!u8" }) |ty| {
+        try testing.expectError(error.UnsupportedSignature, compile(&s, "fn get() " ++ ty ++ " { return 1; }" ++ caller));
+    }
+    try testing.expectError(error.UnsupportedSignature, s.compile("export fn start() !u8 { return 1; }", "start"));
+    const helper = "fn get() !u8 { return 1; }";
+    inline for (.{ "_ = get();", "try get();", "return get();" }) |stmt| {
+        try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "test { " ++ stmt ++ " }"));
+    }
+    try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() !i8 { return get(); } test { _ = try bad(); }"));
+    try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() u8 { return try get(); } test { _ = bad(); }"));
+    try testing.expectError(error.UnsupportedSignature, compile(&s, "inline fn wide(comptime T: type) !T { return 3; } test { _ = try wide(u64); }"));
+    try testing.expectError(error.UnsupportedBody, compile(&s, helper ++ "test { const x: u16 = try get(); _ = x; }"));
+}
+
+test "inline try joins inside the taken arm and returns to the calling expression" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try compile(&s,
+        \\fn leaf(x: u8) !u8 {
+        \\    if (x == 0) return error.SkipZigTest;
+        \\    if (x == 1) return error.Bad;
+        \\    return x;
+        \\}
+        \\inline fn pick(comptime T: type, x: u8) !T {
+        \\    if (x < 3) return try leaf(x);
+        \\    const y = try leaf(x);
+        \\    return if (y == 3) try leaf(9) else 1000;
+        \\}
+        \\fn run(x: u8) !u16 {
+        \\    const n = try pick(u16, x);
+        \\    return n + 7;
+        \\}
+        \\inline fn skip() !u8 { return error.SkipZigTest; }
+        \\test "arms" {
+        \\    const a = try run(2);
+        \\    const b = try run(3);
+        \\    const c = try run(4);
+        \\    if (a != 9) return error.Wrong;
+        \\    if (b != 16) return error.Wrong;
+        \\    if (c != 1007) return error.Wrong;
+        \\}
+        \\test "skip" { const n = try run(0); _ = n; unreachable; }
+        \\test "fail" { const n = try run(1); _ = n; unreachable; }
+        \\test "known" { const n = try skip(); _ = n; unreachable; }
+    );
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x02\x01\x02");
+}
+
+test "nested comptime try bypasses compileError on failure and selects it on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const helpers =
+        \\fn leaf(x: u8) !u8 { if (x == 0) return error.SkipZigTest; return x; }
+        \\inline fn pick(x: u8) !u16 {
+        \\    const n = try leaf(x);
+        \\    return if (n == 1) 256 else @compileError("selected");
+        \\}
+        \\fn outer(x: u8) !u16 { return try pick(x); }
+        \\
+    ;
+    const image = try compile(&s, helpers ++
+        \\test "skip" { _ = try comptime outer(0); unreachable; }
+        \\test "success" { const n = comptime try outer(1); if (n != 256) return error.Bad; }
+    );
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x02\x00");
+    try testing.expectError(error.ComptimeError, compile(&s, helpers ++ "test { _ = try comptime outer(2); }"));
+    try testing.expectEqualStrings("selected", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(4, s.diagnostic.?.location.line);
+}
+
+test "comptime payloads separate successful data, propagated errors and failed unwraps" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const helpers =
+        \\fn get(x: i16) !i16 {
+        \\    if (x == 1) return error.Bad;
+        \\    if (x == 2) return error.SkipZigTest;
+        \\    return x;
+        \\}
+        \\inline fn more(x: i16) !i32 { const y = try get(x); return y; }
+        \\fn forward() !i32 { return try comptime more(2); }
+        \\fn nested() !i32 { comptime { _ = try get(2); } return 3; }
+        \\fn inner() !i16 { return comptime try get(1); }
+        \\fn plain() i16 { return comptime try get(5); }
+        \\
+    ;
+    const image = try compile(&s, helpers ++
+        \\test "values" {
+        \\    const x = comptime try more(-32768);
+        \\    const y = try comptime more(32767);
+        \\    if (x != -32768) return error.Wrong;
+        \\    if (y != 32767) return error.Wrong;
+        \\    if (plain() != 5) return error.Wrong;
+        \\    comptime { const z = try get(0); if (z != 0) @compileError("wrong"); }
+        \\}
+        \\test "skip" { const n = try forward(); _ = n; unreachable; }
+        \\test "fail" { const n = try comptime more(1); _ = n; unreachable; }
+        \\test "nested block" { _ = try comptime nested(); unreachable; }
+        \\test "nested inside" { _ = try comptime inner(); unreachable; }
+    );
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x02\x01\x02\x01");
+    try testing.expectError(error.ComptimeError, compile(&s, helpers ++ "test { const x = comptime try more(2); _ = x; }"));
+    try testing.expectError(error.ComptimeError, compile(&s, helpers ++ "test { comptime { const x = try get(1); _ = x; } }"));
+}

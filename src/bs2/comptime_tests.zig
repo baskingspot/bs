@@ -1,9 +1,88 @@
 const std = @import("std");
+const Io = std.Io;
 const testing = std.testing;
 const gpa = testing.allocator;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "compileError in an imported guard depends on whether the argument is comptime" {
+    const lib =
+        \\pub fn pick(x: u8) u8 {
+        \\    if (x == 1) @compileError("bad\x21");
+        \\    return 7;
+        \\}
+    ;
+    const skipped = "export fn start() u8 { return comptime @import(\"lib.zig\").pick(0); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = skipped },
+        .{ .path = "lib.zig", .bytes = lib },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    gpa.free(try s.compileFiles(&files, "start"));
+    for ([_][:0]const u8{
+        "export fn start() u8 { return comptime @import(\"lib.zig\").pick(1); }",
+        "export fn start() u8 { return @import(\"lib.zig\").pick(0); }",
+    }) |source| {
+        files[0].bytes = source;
+        try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+        const d = s.diagnostic.?;
+        var buf: [100]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try d.write(&w);
+        try testing.expectEqualStrings("lib.zig:2:17: error: bad!\n", w.buffered());
+        try testing.expectEqualStrings("@compileError(\"bad\\x21\")", lib[d.span.start..d.span.end]);
+    }
+    files[0].bytes = skipped;
+    gpa.free(try s.compileFiles(&files, "start"));
+    try testing.expectEqual(null, s.diagnostic);
+}
+
+test "only the interpreter knows which compileError follows a nested call" {
+    const source =
+        \\fn flag() u8 { return 1; }
+        \\fn pick() u8 {
+        \\    if (flag() == 0) @compileError("first");
+        \\    const n = if (flag() < 4) 7 else @compileError("local");
+        \\    if (flag() == 2 and @compileError("rhs")) unreachable;
+        \\    return if (flag() == 1) n else @compileError("second");
+        \\}
+        \\export fn start() u8 { return comptime pick(); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    gpa.free(try s.compile(source, "start"));
+    var edited = source.*;
+    for ("0423", [_][]const u8{ "first", "local", "rhs", "second" }, 3..) |value, message, line| {
+        edited[std.mem.findScalar(u8, source, '1').?] = value;
+        try testing.expectError(error.ComptimeError, s.compile(&edited, "start"));
+        try testing.expectEqualStrings(message, s.diagnostic.?.reason.lowering);
+        try testing.expectEqual(line, s.diagnostic.?.location.line);
+    }
+}
+
+test "compileError is demanded in function bodies and selected expression arms" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const cold = "fn cold() u8 { @compileError(\"unused\"); }\n";
+    gpa.free(try s.compile(cold ++ "export fn start() u8 { return if (true) 7 else @compileError(\"dead\"); }", "start"));
+    gpa.free(try s.compile("export fn start() u8 { return switch (@as(u8, 0)) { 1 => @compileError(\"dead\"), else => 7 }; }", "start"));
+    inline for (.{
+        "@compileError(\"stop\");",
+        "comptime @compileError(\"stop\");",
+        "return comptime @compileError(\"stop\");",
+        "return switch (@as(u8, 1)) { 1 => @compileError(\"stop\"), else => 7 };",
+        "return switch (@typeInfo(u8)) { .int => @compileError(\"stop\"), else => 7 };",
+        "return if (false) 7 else @compileError(\"stop\");",
+        "const x = if (true) @compileError(\"stop\") else 7; return x;",
+        "if (true and @compileError(\"stop\")) return 1; return 2;",
+    }) |body| {
+        const source = cold ++ "export fn start() u8 { " ++ body ++ " }";
+        try testing.expectError(error.ComptimeError, s.compile(source, "start"));
+        try testing.expectEqualStrings("stop", s.diagnostic.?.reason.lowering);
+    }
+}
 
 test "file comptime follows reached namespaces through cycles and failed edits" {
     const root =

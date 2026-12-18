@@ -24,7 +24,8 @@ pub const Case = struct {
 pub const Range = struct { first: i128, last: i128 };
 
 pub const Arm = struct {
-    /// Includes the final break. Its operand retains any result coercion.
+    /// Includes the final break or compile_error. Only Sema knows which
+    /// arms are demanded, so keep the failing instruction as their result.
     body: []const Inst.Index,
     result: Inst.Ref,
 };
@@ -151,6 +152,11 @@ const Reader = struct {
     }
 
     fn arm(r: Reader, body: []const Inst.Index) !Arm {
+        if (body.len != 0) {
+            const last = body[body.len - 1];
+            if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error)
+                return .{ .body = body, .result = last.toRef() };
+        }
         const value = try r.result(body, .@"break");
         if (value == .void_value) return error.UnsupportedExpression;
         // Sema follows the result ref. Never let it skip an independent

@@ -61,6 +61,7 @@ test "only a public root main with a supported signature is an implicit Zig entr
     defer gpa.free(good);
     try testing.expectError(error.MissingEntry, executable(&s, "fn main() u8 { return 4; }"));
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() u32 { return 4; }"));
+    try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() !u8 { return 4; }"));
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() i8 { return 4; }"));
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() bool { return true; }"));
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main(x: u8) u8 { return x; }"));

@@ -1570,7 +1570,8 @@ test "test selection changes the roots even with unchanged files" {
         try testing.expectEqualSlices(u8, clean, image);
     }
     _ = try s.requestTests("root.zig", &.{});
-    try testing.expectError(error.UnsupportedTest, s.supply(source));
+    try testing.expectError(error.ComptimeError, s.supply(source));
+    try testing.expectEqualStrings("not selected", s.diagnostic.?.reason.lowering);
     try testing.expectEqual(4, s.diagnostic.?.location.line);
     try testing.expectEqual(0, s.committed.?.units.count());
 }
