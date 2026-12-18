@@ -13,6 +13,8 @@ pub const Error = mem.Allocator.Error || error{ OutsidePackage, NamedModule, For
 // A package-relative name cannot contain ':'. A user file named std.zig
 // therefore cannot shadow a file from the standard library.
 pub const std_prefix = "std:";
+const compiler_prefix = "compiler:";
+pub const test_runner = compiler_prefix ++ "test_runner.zig";
 
 pub fn isMain(name: []const u8) bool {
     return mem.findScalar(u8, name, ':') == null;
@@ -20,6 +22,12 @@ pub fn isMain(name: []const u8) bool {
 
 pub fn stdRelative(name: []const u8) ?[]const u8 {
     return mem.cutPrefix(u8, name, std_prefix);
+}
+
+pub fn library(name: []const u8) ?struct { directory: []const u8, relative: []const u8 } {
+    if (stdRelative(name)) |file| return .{ .directory = "std", .relative = file };
+    if (mem.cutPrefix(u8, name, compiler_prefix)) |file| return .{ .directory = "compiler", .relative = file };
+    return null;
 }
 
 /// Main files have no prefix. Other modules use their -M identity, never
@@ -42,14 +50,20 @@ pub const Modules = std.array_hash_map.String(struct {
 });
 
 pub fn lookup(modules: *const Modules, importer: []const u8, literal: []const u8) ?[]const u8 {
-    if (modules.count() == 0 or stdRelative(importer) != null) return null;
+    if (modules.count() == 0 or library(importer) != null) return null;
     const owner = if (named(importer)) |n| modules.get(n.module).? else modules.values()[0];
     const target = owner.deps.get(literal) orelse return null;
     return modules.get(target).?.root;
 }
 
+fn packageRelative(name: []const u8) []const u8 {
+    if (named(name)) |n| return n.relative;
+    if (library(name)) |lib| return lib.relative;
+    return name;
+}
+
 pub fn canonical(name: []const u8) bool {
-    const relative = if (named(name)) |n| n.relative else stdRelative(name) orelse name;
+    const relative = packageRelative(name);
     if (mem.findAny(u8, relative, "\x00:") != null) return false;
     var components = mem.splitScalar(u8, relative, '/');
     while (components.next()) |part| {
@@ -77,7 +91,7 @@ pub fn embed(arena: mem.Allocator, importer: []const u8, literal: []const u8) Er
 }
 
 fn packageFile(arena: mem.Allocator, importer: []const u8, literal: []const u8) Error![]const u8 {
-    const relative = if (named(importer)) |n| n.relative else stdRelative(importer) orelse importer;
+    const relative = packageRelative(importer);
     const resolved = try relativeFile(arena, relative, literal);
     if (relative.len == importer.len) return resolved;
     return mem.concat(arena, u8, &.{ importer[0 .. importer.len - relative.len], resolved });

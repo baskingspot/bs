@@ -3,6 +3,57 @@ const print = std.debug.print;
 const testing = std.testing;
 
 const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+test "field defaults query the layout of each factory instance" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Box = @import("box.zig").Box;
+        \\export fn start() u8 {
+        \\    const a: Box(u8) = .seed;
+        \\    const b: Box(u32) = .seed;
+        \\    return a.stride * 10 + b.stride + b.alignment;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "box.zig", .bytes =
+        \\pub fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        payload: T,
+        \\        stride: u8 = @sizeOf(@This()),
+        \\        alignment: u8 = @alignOf(@This()),
+        \\        pub const seed: @This() = .{ .payload = 0 };
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "nested defaults replay sibling constants and check overridden layout expressions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Header = extern struct {
+        \\    const start_offset = @offsetOf(@This(), "value");
+        \\    size: u8 = @sizeOf(@This()) + bias,
+        \\    pos: u8 = start_offset + extra,
+        \\    value: u32,
+        \\};
+        \\const Packet = struct { header: Header, tail: u64 };
+        \\export fn start() u8 {
+        \\    const p = Packet{ .header = .{ .value = 0, .pos = 3 }, .tail = 0 };
+        \\    return p.header.size + p.header.pos;
+        \\}
+    ;
+    try tests.checkSource(&s, "const bias = 1; const extra = 0;" ++ body, "start", 12);
+    try tests.checkSource(&s, "const bias = 1; const extra = 251;" ++ body, "start", 12);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.OutOfRange, s.compile("const bias = 1; const extra = 252;" ++ body, "start"));
+    try tests.checkSource(&s, "const bias = 2; const extra = 0;" ++ body, "start", 13);
+}
 
 fn check(s: *Session, source: [:0]const u8, expected: u64) !void {
     errdefer print("{s}\n", .{source});

@@ -162,8 +162,8 @@ const Root = struct {
             if (d.span.end != 0) .{ d.file, d.location } else return null
         else
             return null;
-        // Session paths are relative to the root file, except std: paths.
-        const path = if (Session.stdRelative(file) != null) file else if (Dir.path.dirname(root.path)) |dir|
+        // Session paths are relative to the root file, except Zig library paths.
+        const path = if (Session.library(file) != null) file else if (Dir.path.dirname(root.path)) |dir|
             std.mem.print(buf, "{s}/{s}", .{ dir, file }) catch return null
         else
             file;
@@ -190,10 +190,10 @@ const Root = struct {
     }
 
     fn dependency(root: Root, dep: []const u8) ![:0]u8 {
-        const relative = Session.stdRelative(dep);
-        const dir = if (relative != null) Dir.cwd() else root.dir;
-        const file = try Dir.path.join(root.gpa, if (relative) |name|
-            &.{ "upstream/lib/std", name }
+        const library = Session.library(dep);
+        const dir = if (library != null) Dir.cwd() else root.dir;
+        const file = try Dir.path.join(root.gpa, if (library) |lib|
+            &.{ "upstream/lib", lib.directory, lib.relative }
         else
             &.{ Dir.path.dirname(root.path) orelse ".", dep });
         defer root.gpa.free(file);

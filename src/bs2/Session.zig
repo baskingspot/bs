@@ -33,7 +33,7 @@ pub const Session = @This();
 const Scheduler = scheduler.Scheduler(*const ir.Function, []const u8);
 const Allocator = std.mem.Allocator;
 pub const Source = Files.Source;
-pub const stdRelative = import_path.stdRelative;
+pub const library = import_path.library;
 
 pub const TestSelection = union(enum) {
     filters: []const []const u8,

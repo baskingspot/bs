@@ -3502,7 +3502,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .call, .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (p.data(i).extended.opcode) {
-            .float_op_result_ty, .round_op_ty, .round_op => {},
+            .this, .float_op_result_ty, .round_op_ty, .round_op => {},
             else => return error.UnsupportedExpression,
         },
         .float, .float128, .bitcast, .float_cast, .float_from_int, .abs => {},

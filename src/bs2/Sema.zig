@@ -2941,6 +2941,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
 const ScalarWalk = struct {
     reached: std.ArrayList(Files.Namespace) = .empty,
     owner: ?Inst.Index = null,
+    default_record: ?*const Program.Record = null,
     named_type: bool = false,
     // Depth alone doesn't bound repeated expansion of `next = prev + prev`.
     remaining: usize = 4096,
@@ -3195,10 +3196,24 @@ const LayoutQuery = struct {
         return .{ .layout = record.layout, .bits = null };
     }
 
+    // The layout read for this initializer already includes the factory
+    // arguments. Resolving the declaration again would lose them.
+    fn selfRecord(q: LayoutQuery, ref: Inst.Ref) ?*const Program.Record {
+        const ctx = q.scalar orelse return null;
+        const record = ctx.walk.default_record orelse return null;
+        const i = ref.toIndex() orelse return null;
+        const p = &q.file.program;
+        if (p.tag(i) != .extended or p.data(i).extended.opcode != .this) return null;
+        // A referenced constant can belong to another container or file.
+        if ((ctx.walk.owner orelse .main_struct_inst) != record.inst or !std.mem.eql(u8, p.file_path, record.file)) return null;
+        return record;
+    }
+
     fn shape(q: LayoutQuery, operand: Inst.Ref, depth: u32, shapes: *Shapes) !Shape {
         if (depth >= 64) return error.ExpressionTooDeep;
         const p = &q.file.program;
         const ref = try p.typeOperand(operand);
+        if (q.selfRecord(ref)) |record| return .{ .layout = record.layout, .bits = null };
         if (ref.toIndex()) |i| switch (p.tag(i)) {
             .array_type, .array_type_sentinel => {
                 const ty = try p.arrayType(ref);
@@ -3244,11 +3259,12 @@ const LayoutQuery = struct {
         const p = &q.file.program;
         if (p.tag(i) == .offset_of) {
             const bin = p.storeOperands(i);
-            const elem = if (q.scalar == null) try q.sema.recordElement(bin.lhs) else try p.element(bin.lhs);
+            const self = q.selfRecord(try p.typeOperand(bin.lhs));
+            const elem: Program.Element = if (self) |r| .{ .record = r } else if (q.scalar == null) try q.sema.recordElement(bin.lhs) else try p.element(bin.lhs);
             const field = bin.rhs.toIndex() orelse return error.ExpectedName;
             if (elem != .record or p.tag(field) != .str) return error.UnsupportedExpression;
             const index = try elem.record.fieldIndex(p.data(field).str.get(p.zir));
-            _ = try q.recordLayout(elem.record);
+            if (self == null) _ = try q.recordLayout(elem.record);
             return elem.record.fields[index].offset;
         }
         var shapes: Shapes = .empty;
@@ -3299,6 +3315,7 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
     const record = source.zir.getStructDecl(index);
     var depth = initial_depth;
     while (depth < 64) : (depth += 1) {
+        walk.owner = current.owner;
         const p = &current.file.program;
         const decl = current.decl;
         if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
@@ -3339,6 +3356,8 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
             const ty = try source.scalarCastType(try source.scalarBody(field.type_body));
             // An override replaces the value, not Zig's check of the default.
             if (field.default_body) |body| {
+                walk.owner = index;
+                defer walk.owner = current.owner;
                 const value = try s.scalarExpr(def.file, try source.scalarBody(body), walk, depth + 1, record.fields_baseline_src_node);
                 result = try s.coerceScalar(value, ty);
             }
@@ -3644,7 +3663,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     };
     const default = field.default_body.?;
     const initializer = try p.scalarBody(if (field.ty == .tag) try p.invariantBody(default) else default);
-    var walk: ScalarWalk = .{};
+    var walk: ScalarWalk = .{ .owner = if (record.inst == .main_struct_inst) null else record.inst, .default_record = record };
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
         .scalar => |ty| try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), ty),

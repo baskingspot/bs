@@ -1314,7 +1314,8 @@ test "comptime imports retain discovery order across a failed transitive edit" {
         try testing.expectEqualStrings("two.zig", (try s.supply(one)).?);
         try testing.expectEqualStrings("leaf.zig", (try s.supply(two)).?);
         if (i == 1) {
-            try testing.expectError(error.UnknownFunction, s.supply("pub fn read() u8 { return @import(\"root\").missing(); }"));
+            try testing.expectEqualStrings("compiler:test_runner.zig", (try s.supply("pub fn read() u8 { return @import(\"root\").missing(); }")).?);
+            try testing.expectError(error.UnknownFunction, s.supply(""));
             try testing.expectEqualStrings("leaf.zig", s.diagnostic.?.file);
             try testing.expectEqualStrings("missing", s.diagnostic.?.reason.lookup.name);
             continue;

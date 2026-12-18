@@ -51,6 +51,31 @@ test "a projected constructor rechecks its private splat operand" {
     }
 }
 
+test "a namespace option projects in the selected initializer and field default scopes" {
+    const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { return lib.Options.settings.limit; }";
+    const lib =
+        \\const root = @import("root");
+        \\pub const Settings = struct { limit: u8 = base, const base = 11; };
+        \\pub const Options = struct {
+        \\    const base = 17;
+        \\    pub const settings: Settings = if (@hasDecl(root, "custom")) root.custom else .{ .limit = base };
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .limit = base }; const base = 42;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{};";
+    try tests.checkFiles(&s, &files, "start", 11);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .limit = 256 };";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+}
+
 test "scalar projection replays the selected initializer and declaration default" {
     const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { return lib.settings.limit; }";
     const lib =
@@ -759,6 +784,37 @@ test "imported scalars replay the selected facts after redirects, failures and d
         try fresh.beginFiles(&files, "main");
         try tests.checkScalarRevision(&fresh, image, if (edit.enabled) edit.value else 3, if (edit.enabled) "root.zig:read" else null);
         previous = edit;
+    }
+}
+
+test "test root follows runner edits while discovery stays in the tested module" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\pub const local = true;
+        \\test "probe" {
+        \\    if (@hasDecl(@import("root"), "local")) return error.UserRoot;
+        \\    if (@import("lib.zig").value != 42) return error.Bad;
+        \\}
+    };
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\const root = @import("root");
+        \\pub const value: u8 = if (@hasDecl(root, "setting")) root.setting else 42;
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "test \"ignored\" {} ";
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ prefix ++ "const setting = 9;", 0, 0 },
+        .{ prefix ++ "pub const setting = 9;", 1, 0 },
+        .{ prefix ++ "pub const setting = 42;", 0, 0 },
+        .{ prefix ++ "pub const setting = 42;", 0, 1 },
+    }) |edit| {
+        const source, const status, const reused = edit;
+        const runner: Session.Source = .{ .path = "compiler:test_runner.zig", .bytes = source };
+        const image = try buildTests(&s, &.{ root, lib, runner });
+        defer s.gpa.free(image);
+        try testing.expectEqual(1, s.committed.?.tests.?.len);
+        try testing.expectEqual(reused, s.committed.?.reused);
+        if (tests.native) try tests.executeOutput(image, .{ .exited = status }, &.{status});
     }
 }
 

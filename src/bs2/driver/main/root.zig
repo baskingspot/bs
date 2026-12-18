@@ -278,7 +278,7 @@ const Revision = struct {
     }
 
     fn path(r: *Revision, name: []const u8) ![]const u8 {
-        if (Session.stdRelative(name)) |relative| return Dir.path.join(r.arena, &.{ r.zig_lib_dir.?, "std", relative });
+        if (Session.library(name)) |lib| return Dir.path.join(r.arena, &.{ r.zig_lib_dir.?, lib.directory, lib.relative });
         const root, const relative = r.graph.source(r.root, name);
         const parent = Dir.path.dirname(root) orelse return r.arena.dupe(u8, relative);
         return Dir.path.join(r.arena, &.{ parent, relative });
@@ -327,7 +327,7 @@ const Revision = struct {
         const listen = opts.listen != null;
         if (listen) for (opts.c_sources) |source| try r.watch(source.path);
         while (requested) |name| {
-            if (r.zig_lib_dir == null and Session.stdRelative(name) != null) {
+            if (r.zig_lib_dir == null and Session.library(name) != null) {
                 r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
             }
             const input = try r.path(name);

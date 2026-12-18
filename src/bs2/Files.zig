@@ -366,7 +366,8 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
             const path = if (std.mem.eql(u8, literal, "std"))
                 import_path.std_prefix ++ "std.zig"
             else if (std.mem.eql(u8, literal, "root"))
-                files.by_path.keys()[0]
+                // File zero owns test discovery, but the runner owns the root namespace.
+                (if (files.is_test) import_path.test_runner else files.by_path.keys()[0])
             else
                 file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedImport;
             const index = files.by_path.getIndex(path) orelse {
@@ -472,7 +473,12 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
                     try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = prefix });
                     if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member, .factory = factory } };
                     if (rest + 1 == fields.len) return .{ .file = file, .decl = found, .index = null, .owner = i };
-                    if (found.kind != .@"const" or found.type_body != null or found.linkage != .normal) return error.ExpectedNamespace;
+                    if (found.kind != .@"const" or found.linkage != .normal) return error.ExpectedNamespace;
+                    if (found.type_body != null) {
+                        if (kind == .projection and rest + 2 == fields.len)
+                            return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
+                        return error.ExpectedNamespace;
+                    }
                     const nested = found.value_body orelse return error.ExpectedNamespace;
                     if (nested.len != 2 or try p.result(nested) != nested[0].toRef()) return error.ExpectedNamespace;
                     container = namespace.structIndex(&p.zir, nested[0].toRef()) orelse return error.ExpectedNamespace;
@@ -612,7 +618,7 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, pr
     files.observed += 1;
     // Ownership follows syntactic imports, even unused ones. A new graph can
     // move a module without changing any cached logical import targets.
-    if (modules.count() > 1 and import_path.stdRelative(path) == null) {
+    if (modules.count() > 1 and import_path.library(path) == null) {
         if (files.observed == 1) try files.claim(gpa, arena, modules, path, failure);
         for (file.program.imports) |literal| {
             const target = file.named.get(literal) orelse file.imports.get(literal) orelse continue;
