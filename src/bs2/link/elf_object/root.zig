@@ -49,7 +49,7 @@ pub const Calls = struct {
         if (dataTarget(sym, before)) {
             const kind: elf.R_X86_64 = @fromBackingInt(rel.info.type);
             const trailing = if (absolute(kind)) 0 else immediateSize(before);
-            const section = if (sym.info.type == .FUNC) elf.SHN_UNDEF else sym.shndx;
+            const section = if (sym.info.type == .FUNC or weakData(sym)) elf.SHN_UNDEF else sym.shndx;
             return .{
                 .target = if (section == elf.SHN_UNDEF) mem.sliceTo(c.strings[sym.name..], 0) else "",
                 .offset = rel.offset - c.base,
@@ -85,9 +85,14 @@ fn external(sym: Elf.Sym) bool {
     return sym.info.bind == .GLOBAL or sym.info.bind == .WEAK;
 }
 
+// Even a reference from the defining object must follow the selected label.
+pub fn weakData(sym: Elf.Sym) bool {
+    return sym.info.type == .OBJECT and sym.info.bind == .WEAK and sym.shndx != elf.SHN_UNDEF;
+}
+
 fn definedDataTarget(sym: Elf.Sym) bool {
     return switch (sym.info.type) {
-        .OBJECT => sym.info.bind == .LOCAL or sym.info.bind == .GLOBAL,
+        .OBJECT => sym.info.bind == .LOCAL or external(sym),
         .SECTION, .NOTYPE => sym.info.bind == .LOCAL,
         else => false,
     };
@@ -113,7 +118,7 @@ fn takesAddress(kind: elf.R_X86_64, before: []const u8) bool {
 }
 
 fn dataOffset(sym: Elf.Sym, rel: Elf.Rela, trailing: u3) i128 {
-    const at = @as(i128, if (sym.info.type == .FUNC) 0 else sym.value) + rel.addend;
+    const at = @as(i128, if (sym.info.type == .FUNC or weakData(sym)) 0 else sym.value) + rel.addend;
     return if (absolute(@fromBackingInt(rel.info.type))) at else at + 4 + trailing;
 }
 
@@ -320,11 +325,12 @@ pub const Reader = struct {
                     continue;
                 }
                 if (try reader.textPointer(rel, !sections[s.info].flags.shf.WRITE) != null) continue;
-                if (target.shndx == elf.SHN_UNDEF or target.info.type == .FUNC) {
-                    if (!external(target) or (target.info.bind == .WEAK and target.info.type == .OBJECT)) return error.UnsupportedRelocation;
+                if (target.shndx == elf.SHN_UNDEF or target.info.type == .FUNC or weakData(target)) {
+                    if (!external(target)) return error.UnsupportedRelocation;
                     switch (target.info.type) {
                         .FUNC => if (rel.addend != 0) return error.UnsupportedRelocation,
-                        .OBJECT, .NOTYPE => {},
+                        .OBJECT => if (target.shndx == elf.SHN_UNDEF and target.info.bind == .WEAK) return error.UnsupportedRelocation,
+                        .NOTYPE => {},
                         else => return error.UnsupportedRelocation,
                     }
                     if (target.name >= strings.len or strings[target.name] == 0 or
@@ -503,8 +509,8 @@ pub const Reader = struct {
     pub fn dataSymbol(r: *const Reader, sym: Elf.Sym) Error!?DataSymbol {
         if (sym.info.type != .OBJECT or sym.shndx == elf.SHN_UNDEF) return null;
         // Never turn an unsupported definition into a null optional reference.
-        if (sym.info.bind == .WEAK) return error.UnsupportedObject;
-        if (sym.info.bind != .GLOBAL) return null;
+        if (!external(sym)) return null;
+        if (weakData(sym) and @as(u8, @bitCast(sym.other)) != 0) return error.UnsupportedObject;
         if (sym.shndx >= elf.SHN_LORESERVE) return error.UnsupportedObject;
         if (sym.name >= r.strings.len or r.strings[sym.name] == 0) return error.InvalidObject;
         _ = try r.dataSection(sym);
@@ -576,8 +582,9 @@ pub const Reader = struct {
                 const at = dataOffset(target, rel, trailing);
                 if (at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
                 if (target.info.type == .FUNC and (at != 0 or !takesAddress(kind, before))) return error.UnsupportedRelocation;
-                if (target.shndx == elf.SHN_UNDEF) {
-                    if (target.value != 0 or target.name >= r.strings.len or r.strings[target.name] == 0) return error.InvalidObject;
+                if (target.shndx == elf.SHN_UNDEF or weakData(target)) {
+                    if (target.name >= r.strings.len or r.strings[target.name] == 0 or
+                        (target.shndx == elf.SHN_UNDEF and target.value != 0)) return error.InvalidObject;
                 } else if (target.info.type != .FUNC and (at < 0 or at >= (try r.dataSection(target)).size)) return error.UnsupportedRelocation;
                 continue;
             }

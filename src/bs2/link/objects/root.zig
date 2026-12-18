@@ -63,8 +63,9 @@ pub const Error = elf_object.Error || Allocator.Error || error{
 /// Initial atoms' data references stay for linkWithData.
 /// Reader errors propagate for every inspected member, even a non-match;
 /// unvisited archive tails are not validated. Weak references never extract.
-/// A direct weak definition outranks a lazy strong one. Among lazy providers
-/// prefer strong, then input order. Re-rank the live definitions. Only duplicate
+/// A direct weak definition outranks a lazy strong one. Among lazy functions
+/// prefer strong, then input order. Data demand takes the first provider;
+/// only live data definitions compete by strength and order. Only duplicate
 /// COMDAT groups discard their bytes and references. Failure frees all storage.
 /// Until Result.deinit keep input bytes, names and initial atoms' referenced
 /// slices intact. The three outer input arrays may be discarded on return.
@@ -150,7 +151,7 @@ const Resolver = struct {
         needed,
         code,
         weak,
-        data: struct { index: usize, offset: u64 },
+        data: struct { index: usize, offset: u64, weak_order: ?Order },
     };
     const Sections = std.AutoHashMapUnmanaged(u16, usize);
 
@@ -186,7 +187,14 @@ const Resolver = struct {
             .needed => r.needed -= 1,
             .provider => {},
             .weak => if (symbol != .code) return error.DuplicateSymbol,
-            .code, .data => return error.DuplicateSymbol,
+            .code => return error.DuplicateSymbol,
+            .data => |old| {
+                if (symbol != .data) return error.DuplicateSymbol;
+                if (symbol.data.weak_order) |order| {
+                    const previous = old.weak_order orelse return;
+                    if (!order.before(previous)) return;
+                } else if (old.weak_order == null) return error.DuplicateSymbol;
+            },
         };
         slot.value_ptr.* = symbol;
     }
@@ -222,7 +230,11 @@ const Resolver = struct {
         for (reader.symbols) |sym| {
             const d = try reader.dataSymbol(sym) orelse continue;
             const index = try r.sectionIndex(&reader, &sections, d.section);
-            try r.define(d.name, .{ .data = .{ .index = index, .offset = d.offset } });
+            try r.define(d.name, .{ .data = .{
+                .index = index,
+                .offset = d.offset,
+                .weak_order = if (sym.info.bind == .WEAK) member.order else null,
+            } });
         }
         // Append in reader order without inserting atoms between text spans:
         // assembler-resolved calls can cross their boundaries in either direction.
@@ -305,7 +317,7 @@ const Resolver = struct {
                     const index = try r.sectionIndex(&reader, &sections, section);
                     ref.target = r.data.items[index].name;
                     ref.target_offset = @intCast(call.target_offset);
-                } else if (sym.shndx == std.elf.SHN_UNDEF) {
+                } else if (sym.shndx == std.elf.SHN_UNDEF or elf_object.weakData(sym)) {
                     try r.pending.append(r.gpa, .{
                         .symbol = rel.info.sym,
                         .target = &ref.target,
@@ -363,7 +375,7 @@ const Resolver = struct {
                         const span = weak_spans.get(ref.target) orelse return error.UnsupportedRelocation;
                         try r.local_labels.append(r.gpa, .{ .index = span, .target = &ref.target });
                     }
-                } else if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC) {
+                } else if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC and !elf_object.weakData(sym)) {
                     const dest = try r.sectionIndex(&reader, &sections, sym.shndx);
                     ref.* = .{
                         .encoding = .abs64,
@@ -373,8 +385,8 @@ const Resolver = struct {
                     };
                 } else {
                     ref.* = .{ .offset = rel.offset, .target = std.mem.sliceTo(reader.strings[sym.name..], 0), .encoding = .abs64, .target_offset = 0 };
-                    if (sym.shndx != std.elf.SHN_UNDEF) continue;
-                    if (sym.info.bind == .WEAK) ref.weak_addend = rel.addend;
+                    if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type == .FUNC) continue;
+                    if (sym.shndx == std.elf.SHN_UNDEF and sym.info.bind == .WEAK) ref.weak_addend = rel.addend;
                     try r.pending.append(r.gpa, .{
                         .weak = ref.weak_addend != null,
                         .symbol = rel.info.sym,
@@ -1356,11 +1368,109 @@ test "section and local object pointers can refer back to their own storage" {
     try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
 }
 
+test "data demand extracts the first provider; strength ranks only live definitions" {
+    for (0..72) |mask| {
+        const optional = mask & 1 != 0;
+        const weak_a = mask & 2 != 0;
+        const weak_b = mask & 4 != 0;
+        const placement_a = mask / 8 % 3;
+        const placement_b = mask / 24;
+        const lazy_a = placement_a != 0;
+        const lazy_b = placement_b != 0;
+        var load = externalLoad();
+        if (optional) load[156] = 0x20;
+        var a = constantFixture('c', 'd', 41);
+        var b = constantFixture('e', 'f', 0);
+        for ([_]*[608]u8{ &a, &b }, [_]bool{ weak_a, weak_b }) |obj, weak| {
+            obj[156] = if (weak) 0x21 else 0x11;
+            obj[160] = 4;
+            obj[168] = 4;
+            std.mem.writeInt(i64, obj[192..200], -3, .little); // load x + 1
+        }
+        b[160] = 1;
+        b[601] = 73;
+        var direct: [3]Input = undefined;
+        direct[0] = .{ .name = "load.o", .bytes = &load };
+        var lazy: [2]Input = undefined;
+        var n: usize = 1;
+        var m: usize = 0;
+        for ([_]Input{ .{ .name = "a.o", .bytes = &a }, .{ .name = "b.o", .bytes = &b } }, [_]bool{ lazy_a, lazy_b }) |input, archived| {
+            if (archived) {
+                lazy[m] = input;
+                m += 1;
+            } else {
+                direct[n] = input;
+                n += 1;
+            }
+        }
+        const lib = try writeArchive(testing.allocator, null, lazy[0..m]);
+        defer testing.allocator.free(lib);
+        const pulls = [_]atom.TextReloc{ .call("c", 1), .call("e", 6) };
+        const root: atom.Atom = .{
+            .name = "root",
+            .file = "root.zig",
+            .line = 1,
+            .code = "\xe8....\xe8....",
+            .calls = pulls[@intFromBool(placement_a != 2)..if (placement_b == 2) @as(usize, 2) else 1],
+        };
+        const result = resolve(testing.allocator, &.{root}, direct[0..n], &.{.{ .name = "lib.a", .bytes = lib }}, "a");
+        // A required load pulls the first member only when neither is direct.
+        // Either member can also enter independently through its function.
+        const live_a = placement_a != 1 or (!optional and lazy_b);
+        const live_b = placement_b != 1;
+        if (live_a and live_b and !weak_a and !weak_b) {
+            try testing.expectError(error.DuplicateSymbol, result);
+            continue;
+        }
+        var linked = try result;
+        defer linked.deinit();
+        const ref = linked.atoms[2].calls[0];
+        const count = @as(usize, @intFromBool(live_a)) + @intFromBool(live_b);
+        try testing.expectEqual(count, linked.data.len);
+        try testing.expectEqual(optional, ref.weak_addend != null);
+        if (count == 0) {
+            try testing.expectEqualStrings("x", ref.target);
+            continue;
+        }
+        const b_wins = live_b and (!live_a or (weak_a and !weak_b) or (weak_a == weak_b and lazy_a and !lazy_b));
+        const winner = for (linked.data) |d| {
+            if (std.mem.eql(u8, d.name, ref.target)) break d;
+        } else return error.MissingSymbol;
+        try testing.expectEqual(if (b_wins) @as(u8, 73) else 41, winner.bytes[ref.target_offset]);
+        for (linked.atoms[3..]) |item| for (item.calls) |self| {
+            try testing.expectEqualStrings(ref.target, self.target);
+            try testing.expectEqual(ref.target_offset + 1, self.target_offset);
+        };
+    }
+}
+
+test "a named weak pointer follows the winner but a section pointer stays local" {
+    var p = pointers();
+    p[108] = 3; // local section
+    p[110] = 5;
+    p[132] = 0x21; // weak d at +7
+    p[134] = 5;
+    p[136] = 7;
+    var d = dataOnly();
+    d[589] = 'd';
+    var load = externalLoad();
+    load[77] = 'p';
+    var linked = try resolve(testing.allocator, &.{}, &.{
+        .{ .name = "load.o", .bytes = &load }, .{ .name = "p.o", .bytes = &p }, .{ .name = "d.o", .bytes = &d },
+    }, &.{}, "a");
+    defer linked.deinit();
+    const slots = linked.data[0].pointers;
+    try testing.expectEqualStrings(linked.data[0].name, slots[0].target);
+    try testing.expectEqualStrings(linked.data[1].name, slots[1].target);
+    try testing.expectEqual(1, slots[1].target_offset); // selected d at +4, addend -3
+}
+
 test "an unsupported weak data definition cannot silently resolve to zero" {
     var load = externalLoad();
     load[156] = 0x20;
     var data = dataOnly();
     data[156] = 0x21;
+    data[157] = 2; // hidden visibility
     try testing.expectError(error.UnsupportedObject, resolve(testing.allocator, &.{}, &.{
         .{ .name = "load.o", .bytes = &load }, .{ .name = "data.o", .bytes = &data },
     }, &.{}, "a"));
