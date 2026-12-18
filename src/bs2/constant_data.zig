@@ -180,7 +180,7 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
         @memset(bytes, 0xaa);
         return .initialized(symbol, kind, bytes, layout.alignment, &.{});
     }
-    if (global.ty == .scalar) return encode(arena, scratch, p, symbol, kind, .literal(global.ty, &.{global.operand}, null));
+    if (global.ty == .scalar or global.ty == .union_storage) return encode(arena, scratch, p, symbol, kind, .literal(global.ty, &.{global.operand}, null));
     const bytes = try arena.alloc(u8, layout.size);
     @memset(bytes, 0);
     const record = global.ty.record;
@@ -247,6 +247,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
         switch (elem) {
             .type_value, .slice, .incomplete, .row, .vector, .callback, .address, .record_address, .extended => return error.UnsupportedSignature,
             .scalar => |ty| try write(p, row, ty, operand),
+            .union_storage => |u| try writeTagged(p, row, u.tagged orelse return error.UnsupportedSignature, operand, null),
             .record => |record| {
                 const init = try p.recordFields(elem, operand, fields, null);
                 try writeRecord(scratch, p, p, row, record, init, null);
@@ -510,23 +511,47 @@ fn writeVariant(p: *const Program, row: []u8, field: Program.Record.Field, value
     }
     const tagged = field.ty.tagged;
     const bytes = row[field.offset..][0..tagged.layout.size];
+    try writeTagged(p, bytes, tagged, value, owner);
+}
+
+fn writeTagged(p: *const Program, bytes: []u8, tagged: *const Program.Record.Tagged, value: Ref, owner: ?Inst.Index) !void {
     if (value == .undef) {
         @memset(bytes, 0xaa);
         return;
     }
     const i = value.toIndex() orelse return error.TypeMismatch;
+    var operand: ?Ref = null;
     const name = switch (p.tag(i)) {
+        .struct_init => blk: {
+            var fields: [1]aggregate.InitField = undefined;
+            const init = try aggregate.structInit(&p.zir, i, &fields);
+            if (init.fields.len != 1) return error.TypeMismatch;
+            const ty = init.ty.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(ty) != .struct_init_field_type and p.tag(ty) != .array_init_elem_type and p.tag(ty) != .declaration) return error.UnsupportedSignature;
+            operand = init.fields[0].operand;
+            break :blk init.fields[0].name;
+        },
         .enum_literal => p.data(i).str_tok.get(p.zir),
         .decl_literal => blk: {
             const literal = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
             const lhs = literal.lhs.toIndex() orelse return error.TypeMismatch;
-            if (lhs != owner and p.tag(lhs) != .struct_init_field_type) return error.TypeMismatch;
+            if (lhs != owner and p.tag(lhs) != .struct_init_field_type and p.tag(lhs) != .array_init_elem_type and p.tag(lhs) != .declaration) return error.TypeMismatch;
             break :blk p.zir.nullTerminatedString(literal.field_name_start);
         },
         else => return error.TypeMismatch,
     };
     const index = try tagged.index(name);
-    if (tagged.variants[index].ty != .void_type) return error.TypeMismatch;
+    // An explicit initializer can replace a checked default, including its unused bytes.
+    @memset(bytes, 0);
+    if (operand) |ref| {
+        switch (try tagged.payload(index)) {
+            .scalar => |scalar| try write(p, bytes[tagged.payloadOffset()..], scalar, try p.globalOperand(ref)),
+            .void_value => if (ref != .void_value and ref != .undef) return error.TypeMismatch,
+            else => return error.UnsupportedSignature,
+        }
+    } else if (tagged.variants[index].ty != .void_type) {
+        return error.TypeMismatch;
+    }
     bytes[tagged.tag_offset] = @intCast(index);
 }
 

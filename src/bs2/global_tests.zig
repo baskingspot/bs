@@ -4,6 +4,83 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "static union payload in a sibling record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() i32 {
+        \\    const T = struct {
+        \\        const U = union(enum) { a: i32, b: f64 };
+        \\        const S = struct { u: U };
+        \\        var s: S = .{ .u = .{ .a = 3 } };
+        \\    };
+        \\    T.s.u.a += 1;
+        \\    return T.s.u.a;
+        \\}
+    , "start", 4);
+}
+
+test "static union payload singleton" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Foo1 = union(enum) { f: struct { x: usize } };
+        \\var glbl: Foo1 = undefined;
+        \\export fn start() usize {
+        \\    glbl = Foo1{ .f = @typeInfo(Foo1).@"union".field_types[0]{ .x = 123 } };
+        \\    return glbl.f.x;
+        \\}
+    , "start", 123);
+}
+
+test "static union payload void" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = union(enum) { b: u8, a, var u: @This() = .a; };
+        \\    return @intFromBool(U.u == .a);
+        \\}
+    , "start", 1);
+}
+
+test "static union payload and tag relink independently of the reader" {
+    const U = union(enum) { wide: u64, small: u16, empty };
+    const Model = struct { prefix: u64, u: U, tail: u8 };
+    const prefix =
+        \\const U = union(enum) { wide: u64, small: u16, empty };
+        \\const State = struct { prefix: u64, u: U, tail: u8 };
+        \\var state: State = .{ .prefix = 9, .tail = 7, .u =
+    ;
+    const reader = " }; export fn start() u16 { return state.u.small; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ ".{ .small = 4660 }" ++ reader, "start", 4660);
+    try tests.checkSource(&s, prefix ++ ".{ .small = 43981 }" ++ reader, "start", 43981);
+    try testing.expectEqual(1, s.committed.?.reused);
+    const atom = s.committed.?.data.get("root.zig:state").?;
+    try testing.expectEqual(@sizeOf(Model), atom.bytes.len);
+    try testing.expectEqual(@alignOf(Model), atom.alignment);
+    const offset = @offsetOf(Model, "u");
+    try testing.expectEqualSlices(u8, &.{ 0xcd, 0xab }, atom.bytes[offset..][0..2]);
+    try testing.expectEqual(1, atom.bytes[offset + 8]);
+    try testing.expectEqual(7, atom.bytes[@offsetOf(Model, "tail")]);
+    try tests.checkSource(&s, prefix ++ ".empty" ++ reader, "start", error.ReachedUnreachable);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqual(2, s.committed.?.data.get("root.zig:state").?.bytes[offset + 8]);
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ ".{ .small = 65536 }" ++ reader, "start"));
+}
+
+test "static union payload follows a leading tag at each array stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const U = union(enum) { a: u8, b: u8 }; var cells: [2]U = ";
+    const reader = "return cells[0].b + cells[1].a; }";
+    try tests.checkSource(&s, prefix ++ ".{ .{ .b = 29 }, .{ .a = 13 } }; export fn start() u8 {" ++ reader, "start", 42);
+    try testing.expectEqualSlices(u8, &.{ 1, 29, 0, 13 }, s.committed.?.data.get("root.zig:cells").?.bytes);
+    try tests.checkSource(&s, prefix ++ "undefined; export fn start() u8 { cells[1] = U{ .a = 19 }; cells[0] = U{ .b = 42 };" ++ reader, "start", 61);
+}
+
 test "global error union defaults and overrides keep the error slot and member identity" {
     const E = error{ Busy, Missing, Invalid };
     const File = struct { handle: i32, flag: bool };

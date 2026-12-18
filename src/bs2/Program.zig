@@ -575,7 +575,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     return p.enumField(owner.name, owner.inst);
 }
 
-fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Record.Tagged {
+pub fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Record.Tagged {
     if (p.local_records.tagged.get(inst)) |cached| return cached;
     var decl = try union_decl.read(&p.zir, inst);
     const count = p.zir.getUnionDecl(inst).field_names.len;
@@ -596,7 +596,7 @@ fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Re
             has_slice = true;
             payload = .{ .size = 16, .alignment = 8 };
         } else {
-            const layout = (try Scalar.fromRef(field.payload)).layout();
+            const layout = (try Scalar.fromElementRef(field.payload)).layout();
             payload.size = @max(payload.size, layout.size);
             payload.alignment = @max(payload.alignment, layout.alignment);
         }
@@ -1117,7 +1117,7 @@ pub const Record = struct {
             return switch (t.variants[i].ty) {
                 .void_type => .void_value,
                 .slice_const_u8_type => .{ .slice = .{ .elem = .byte, .writable = false } },
-                else => |ref| .{ .scalar = try Scalar.fromRef(ref) },
+                else => |ref| .{ .scalar = try Scalar.fromElementRef(ref) },
             };
         }
     };
@@ -1347,6 +1347,7 @@ pub const Record = struct {
 
 pub const Element = union(enum) {
     pub const byte: Element = .{ .scalar = .{ .integer = ir.Width.byte.integer() } };
+    pub const UnionStorage = struct { inst: Inst.Index, storage: Layout.Union, tagged: ?*const Record.Tagged };
 
     scalar: Scalar,
     extended: Inst.Ref,
@@ -1354,6 +1355,7 @@ pub const Element = union(enum) {
     vector: Vector,
     record: *const Record,
     record_address: *const Record,
+    union_storage: *const UnionStorage,
     // Only for single-pointer parameters. The container instruction is
     // unique within a live file revision, even without a record layout.
     // anyopaque has no container identity.
@@ -1426,11 +1428,17 @@ pub const Element = union(enum) {
 
     pub fn same(a: Element, b: Element) bool {
         if (a == .record and b == .record) return a.record.same(b.record);
+        if (a == .union_storage and b == .union_storage) {
+            const x = a.union_storage.tagged orelse return false;
+            const y = b.union_storage.tagged orelse return false;
+            return Record.FieldType.same(.{ .tagged = x }, .{ .tagged = y });
+        }
         return std.meta.eql(a, b);
     }
 
     pub fn layout(e: Element) Layout {
         assert(e != .incomplete);
+        if (e == .union_storage) return e.union_storage.storage.layout;
         if (e == .row) return e.row.leaf.layout().array(e.row.rows orelse 1) catch unreachable;
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .vector) return e.vector.layout() catch unreachable;
@@ -1889,7 +1897,16 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (p.tag(body[0]) != .decl_val) return error.UnsupportedDeclaration;
         break :blk body[0].toRef();
     };
-    const record = (if (names.isThis(&p.zir, ty))
+    const resolved: ?Element = if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and decl.type_body != null)
+        try resolver.staticContainer(ty, owner)
+    else
+        null;
+    if (resolved) |elem| if (elem == .union_storage) {
+        return .{ .ty = elem, .indirect = null, .operand = try p.scalarBody(body), .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
+    };
+    const record = (if (resolved) |elem|
+        elem.record
+    else if (names.isThis(&p.zir, ty))
         try p.recordType(owner orelse .main_struct_inst)
     else
         try p.argumentRecord(try p.declName(ty))) orelse blk: {
