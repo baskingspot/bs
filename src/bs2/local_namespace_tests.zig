@@ -5,6 +5,73 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "discarded sibling record returns keep effects at runtime and comptime across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn entry() u8 {
+        \\            var n: u8 = 3;
+        \\            _ = forward(&n);
+        \\            return n;
+        \\        }
+        \\        fn forward(n: *u8) Pair { return make(n); }
+        \\        fn make(n: *u8) Pair {
+        \\            n.* +=
+    ;
+    const suffix =
+        \\;
+        \\            return undefined;
+        \\        }
+        \\        const Pair = struct { a: u64, b: u64 };
+        \\    };
+        \\    const folded = comptime S.entry();
+        \\    return S.entry() + folded;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ " 4" ++ suffix, "start", 14);
+    try tests.checkSource(&s, prefix ++ " 8" ++ suffix, "start", 22);
+}
+
+test "discarding a sibling result neither reads poison nor permits a dangling slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const View = struct { bytes: []const u8 };
+        \\        fn get() View {
+    ;
+    const suffix = " } }; _ = S.get(); return 9; }";
+    try tests.checkSource(&s, prefix ++ "return undefined;" ++ suffix, "start", 9);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]u8{1}; a[0] = 3; return .{ .bytes = &a };" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "return .{ .bytes = \"abc\" };" ++ suffix, "start", 9);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return undefined; } fn read() u8 { return get().bytes[0]; } }; return comptime S.read(); }", "start"));
+}
+
+test "self-returning callback keeps separate caller slots across layout edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const Node = struct {
+        \\        const Self = @This();
+        \\        next: *const fn (u8) Self,
+    ;
+    const suffix =
+        \\        fn make(n: u8) Self { return .{ .next = make, .n = n }; }
+        \\    };
+        \\    const a = Node.make(11);
+        \\    const b = a.next(23);
+        \\    if (b.next != Node.make) return 1;
+        \\    return a.n + b.n;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "n: u8," ++ suffix, "start", 34);
+    try tests.checkSource(&s, prefix ++ "padding: u64 = 17, n: u8," ++ suffix, "start", 34);
+}
+
 test "local checks and methods share record siblings across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

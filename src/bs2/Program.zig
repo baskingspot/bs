@@ -375,7 +375,11 @@ fn optionalSelf(p: *const Program, f: aggregate.Field) !?Record.FieldType {
 
 fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefix: []const u8) !Record.FieldType {
     if (f.default_body == null) if (try p.optionalSelf(f)) |ty| return ty;
-    if (try p.callbackType(f.type_body[0], f.type_body)) |sig| {
+    const callback = p.resolveCallback(f.type_body[0], f.type_body, null, p.local_records.arena, container) catch |err| {
+        if (err == error.IncompleteResult and f.default_body == null) return .{ .callback = .{ .deferred = f.type_body } };
+        return err;
+    };
+    if (callback) |sig| {
         const target = if (f.default_body) |body| blk: {
             const ref = try p.result(body);
             if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return error.UnsupportedSignature;
@@ -3657,6 +3661,7 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
                 if (try c.factory.selfType(c.arena, p, ref, resolver)) |r| return r;
                 if (try c.factory.memberRecord(c.arena, p, try p.declName(ref))) |r| return r;
             } else if (@TypeOf(resolver) != @TypeOf(null)) {
+                if (try resolver.siblingResult(ref)) |r| return r;
                 if (try resolver.selfType(ref, false)) |r| return r;
             }
             if (try p.recordType(i)) |r| return r;
@@ -3896,10 +3901,10 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !Result {
 // Cache the syntax of named arguments, never an imported declaration
 // that can change while this file's ZIR survives.
 pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index) !?*const Signature {
-    return p.resolveCallback(key, body, null, p.local_records.arena);
+    return p.resolveCallback(key, body, null, p.local_records.arena, null);
 }
 
-pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index, resolver: anytype, arena: Allocator) !?*const Signature {
+pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index, resolver: anytype, arena: Allocator, owner: ?Inst.Index) !?*const Signature {
     if (body) |b| if (b.len < 3 or p.tag(b[0]) != .block_inline) return null;
     const cache = p.local_records;
     if (cache.callbacks.get(key)) |sig| return sig;
@@ -3910,7 +3915,18 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
         else => return err,
     } orelse return null;
     if (proto.noalias_bits != 0) return error.UnsupportedSignature;
-    const result_type = try p.callbackResult(proto.result, resolver);
+    // The field occupies one pointer. Only a call or assignment needs the
+    // completed layout of the record returned through that pointer.
+    const result_type: Result = result: {
+        if (owner) |container| if (proto.result.toIndex()) |i| if (p.tag(i) == .decl_val) {
+            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(container), try p.declName(proto.result));
+            if (member != null and try p.isThisAlias(member.?)) {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
+                break :result .{ .record = try p.recordType(container) orelse return error.UnsupportedSignature };
+            }
+        };
+        break :result try p.callbackResult(proto.result, resolver);
+    };
     var sig: Signature = .init(proto.params.len, result_type, &.{});
     var layout: CallLayout = .empty;
     for (proto.params, 0..) |param, i| {
@@ -4193,7 +4209,7 @@ pub fn lexicalBinding(p: *const Program, ns: ?names.Container, path: names.Path)
     return .{ .sibling = try names.findMember(&p.zir, scope.scope, p.zir.typeDecls(scope.owner), member) orelse return .missing };
 }
 
-fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
+pub fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
     const decl = p.zir.getDeclaration(index);
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return false;

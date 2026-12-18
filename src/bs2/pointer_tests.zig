@@ -9,6 +9,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "whole receiver stores preserve the snapshot taken before either write" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct {
+        \\    x: u8, y: u32,
+        \\    fn exchange(self: *Pair, other: *Pair) void {
+        \\        const saved = self.*;
+        \\        self.* = other.*;
+        \\        other.* = saved;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var a = Pair{ .x = 3, .y = 70001 };
+        \\    var b = Pair{ .x = 9, .y = 42 };
+        \\    a.exchange(&b);
+        \\    if (b.x != 3 or b.y != 70001 or a.y != 42) return 0;
+        \\    return a.x;
+        \\}
+    , "start", 9);
+}
+
 test "pointer type equality preserves qualifiers, child identity and array sentinels" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -4797,7 +4797,7 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
         for (p.zir.typeDecls(r.inst)) |member| {
             if (p.zir.getDeclaration(member).kind != .@"comptime") continue;
             if (e.source != null) {
-                const file = e.factory_file orelse s.file;
+                const file = e.factory_file orelse s.files.by_path.get(r.file).?;
                 try s.checkNamespace(file, .{ .source = e.source, .prefix = ty.symbol, .owner = r.inst, .factory = r.factory, .factory_file = file });
             } else {
                 const reached = try s.arena.alloc(Files.Namespace, 1);
@@ -5747,6 +5747,16 @@ const NamedParams = struct {
         _ = try elem.layout().array(len);
         try params.sema.visit(walk.reached.items);
         return .{ .array = .{ .leaf = .{ .elem = elem, .len = len }, .rows = null } };
+    }
+
+    pub fn siblingResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
+        const e = params.enclosing orelse return null;
+        const p = &params.file.program;
+        const index = try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ref)) orelse return null;
+        if (try p.isThisAlias(index)) return p.recordType(e.owner);
+        const ty = try params.sema.memberType(p, e, index) orelse return null;
+        if (ty != .record_type) return null;
+        return ty.record_type.record;
     }
 
     pub fn factoryResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
@@ -8330,7 +8340,7 @@ fn fieldSignature(s: *Sema, record: *const Program.Record, cb: Program.Record.Ca
     const file = s.files.by_path.get(record.file).?;
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = &reached };
-    const sig = try file.program.resolveCallback(body[0], body, &params, s.arena) orelse return error.UnsupportedSignature;
+    const sig = try file.program.resolveCallback(body[0], body, &params, s.arena, record.inst) orelse return error.UnsupportedSignature;
     if (reached.items.len != 0) try s.visit(reached.items);
     return sig;
 }
@@ -8375,6 +8385,11 @@ fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature,
 
 fn functionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature) !?Binding {
     const p = &s.file.program;
+    if (expected != null) if (localMethod(p, ref)) |method| {
+        if (s.evaluation.depth != 0) return error.RuntimeArgument;
+        const binding = try s.bindFunctionAddress(.decl(method.name), .{ .local = try s.localOrdinal(method.owner) }, expected);
+        return binding;
+    };
     // @intFromPtr also accepts data addresses. Leave those to pointerValue.
     if (expected == null) {
         if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
@@ -11834,9 +11849,11 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
             return true;
         }
         const rhs = store.rhs.toIndex() orelse return error.TypeMismatch;
-        if (p.tag(rhs) != .decl_literal) return error.UnsupportedBody;
+        // Copying borrowed fields between callers needs retention tracking.
+        if (p.tag(rhs) != .decl_literal and dest.record.ty.hasBorrow(.any)) return error.UnsupportedBody;
+        if (isAddress(p, rhs)) return error.TypeMismatch;
         const src = try s.infer(store.rhs, 0, null);
-        if (src != .record or !dest.record.ty.sameType(src.record.ty)) return error.TypeMismatch;
+        if (src != .record or src.record.borrow != .none or !dest.record.ty.sameType(src.record.ty)) return error.TypeMismatch;
         if (src.record.borrows_local) return error.UnsupportedBody;
         try s.copyRecordFields(dest.record.ptr, src.record);
         return true;
@@ -15390,6 +15407,17 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.recordPayload()) |ty| {
         if (result == .optional_record and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+        if (result == .record and ref == .undef) {
+            try s.poisonElement(s.return_ptr.?, .{ .record = ty });
+            return s.endReturn(s.return_ptr.?);
+        }
+        // Forward the caller's slot without loading possibly undefined fields.
+        if (result == .record and !s.locals.contains(ref)) if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) {
+            const call = try s.callResult(i, depth + 1, .{ .record = ty, .payload = s.return_ptr });
+            if (call != .emitted or call.emitted.ty != .record or !ty.sameType(call.emitted.ty.record)) return error.TypeMismatch;
+            if (call.emitted.recordValue().borrows_local) return error.UnsupportedBody;
+            return s.endReturn(s.return_ptr.?);
+        };
         const record = try s.recordOperand(ref, ty, depth + 1);
         if (record.borrows_local) return error.UnsupportedBody;
         const dest = s.return_ptr.?;
@@ -15702,6 +15730,10 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         if (try s.tryImport(bin.lhs, bin.rhs)) |equal| return .{ .scalar = .{ .known = equal == (op == .eq) } };
     }
     const left = try s.comparisonOperand(bin.lhs, bin.rhs, depth + 1);
+    if (left == .function_pointer and (op == .eq or op == .neq)) {
+        const rhs = try s.callbackArgument(bin.rhs, left.function_pointer.signature, depth + 1);
+        return .{ .scalar = try s.compare(op, left.function_pointer.ptr, rhs, usize_type) };
+    }
     const right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
     if (left == .float_vector and right == .float_vector) {
         if (left.float_vector.len != right.float_vector.len) return error.TypeMismatch;
@@ -18596,7 +18628,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (inline_only) decl.instance = instance else decl.instantiate(s.symbols, instance) catch return error.OutOfMemory;
     }
     const runtime_result = kind == .emitted and computed == null;
-    const output = frame.finish(s, if (runtime_result) sig.result else null, if (runtime_result and sig.result.fallible()) call_context.payload else null) catch |err| {
+    const forward = runtime_result and (sig.result.fallible() or (sig.result == .record and s.body_result != null and s.body_result.? == .record));
+    const output = frame.finish(s, if (runtime_result) sig.result else null, if (forward) call_context.payload else null) catch |err| {
         if (err == error.UnsupportedSignature) return s.signatureFailure(decl, .result, err);
         return err;
     };
