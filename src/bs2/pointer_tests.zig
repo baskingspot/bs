@@ -1713,6 +1713,47 @@ test "indirect calls pass nullable contexts and nested records by value" {
     }) |bad| try testing.expectError(error.TypeMismatch, s.begin(head ++ bad, "start"));
 }
 
+test "runtime table passes a nested callback after two slices and returns an optional opaque pointer" {
+    const source =
+        \\const Alignment = enum(u6) { one, two, four, _ };
+        \\const Other = enum(u6) { one, two, four, _ };
+        \\const Future = opaque {};
+        \\const Task = opaque {};
+        \\const Box = struct { n: u8 };
+        \\fn submit(user: ?*anyopaque, out: []u8, a: Alignment, in: []const u8, b: Alignment, start: *const fn (*const anyopaque, *anyopaque) void) ?*Future {
+        \\    const src = Box{ .n = in[1] };
+        \\    var dst = Box{ .n = 0 };
+        \\    if (user == null and a == .four and b == .two) start(&src, &dst);
+        \\    out[0] = dst.n;
+        \\    return null;
+        \\}
+        \\fn copy(src: *const anyopaque, dst: *anyopaque) void {
+        \\    const x: *const Box = @ptrCast(@alignCast(src));
+        \\    const y: *Box = @ptrCast(@alignCast(dst));
+        \\    y.n = x.n;
+        \\}
+        \\export fn run() u8 {
+        \\    const table = Table{ .async = submit };
+        \\    var out = [_]u8{0};
+        \\    if (table.async(null, &out, .four, "A*", .two, copy) != null) return 1;
+        \\    return out[0];
+        \\}
+        \\const Table = struct { async: *const fn (?*anyopaque,
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const args = "[]u8, Alignment, []const u8, Alignment, ";
+    const cb = "*const fn (*const anyopaque, *anyopaque) void) ";
+    try tests.checkSource(&s, source ++ args ++ cb ++ "?*Future };", "run", 42);
+    inline for (.{
+        args ++ cb ++ "?*Task",
+        args ++ "*const fn (*anyopaque, *anyopaque) void) ?*Future",
+        args ++ "*const fn (*const anyopaque, *anyopaque) u8) ?*Future",
+        "[]u8, Other, []const u8, Alignment, " ++ cb ++ "?*Future",
+        "[]const u8, Alignment, []const u8, Alignment, " ++ cb ++ "?*Future",
+    }) |bad| try testing.expectError(error.TypeMismatch, s.begin(source ++ bad ++ " };", "run"));
+}
+
 test "projected table entries resolve imported value and error types only on use" {
     const table =
         \\const File = @import("file.zig");

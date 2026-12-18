@@ -434,7 +434,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     const callback = if (f.fixed and f.type_body.len == 2 and f.ty == f.type_body[0].toRef() and p.tag(f.type_body[0]) == .block_inline) blk: {
         var params: [max_parameters]generic.Callback.Parameter = undefined;
         const proto = try generic.Callback.decodeFunction(p.zir, f.type_body[0], &params, &.{}) orelse return error.UnsupportedSignature;
-        break :blk try p.finishCallback(proto, null, p.local_records.arena, container);
+        break :blk try p.finishCallback(proto, null, p.local_records.arena, container, 0);
     } else p.resolveCallback(f.type_body[0], f.type_body, null, p.local_records.arena, container) catch |err| {
         if (err == error.IncompleteResult and f.default_body == null) return .{ .callback = .{ .deferred = f.type_body } };
         return err;
@@ -4620,7 +4620,7 @@ pub const Signature = struct {
             var params: [max_parameters]generic.Callback.Parameter = undefined;
             const proto = (generic.Callback.decodePointer(p.zir, cb.ptr, &params, bindings[0..count]) catch return error.UnsupportedSignature) orelse return error.UnsupportedSignature;
             // The same ZIR can produce a different ABI in each instance.
-            const callback = try p.finishCallback(proto, resolver, resolver.sema.symbols, null);
+            const callback = try p.finishCallback(proto, resolver, resolver.sema.symbols, null, 0);
             sig.callbacks.set(index);
             sig.aggregate_info[index] = .{ .callback = callback };
             sig.passing[index] = .value;
@@ -5423,7 +5423,11 @@ fn optionalChild(p: *const Program, ref: Inst.Ref) !Element {
         try p.result(try p.fieldBody(p.decls.get(try p.declName(ref)) orelse return error.UnsupportedSignature))
     else
         ref;
-    const owner = namespace.structIndex(&p.zir, ty) orelse return error.UnsupportedSignature;
+    const owner = namespace.containerIndex(&p.zir, ty) orelse return error.UnsupportedSignature;
+    switch (p.data(owner).extended.opcode) {
+        .struct_decl, .opaque_decl => {},
+        else => return error.UnsupportedSignature,
+    }
     return .{ .incomplete = &p.zir.instructions.items(.data)[@backingInt(owner)] };
 }
 
@@ -5721,13 +5725,13 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
         error.NoSpaceLeft => return error.UnsupportedSignature,
         else => return err,
     } orelse return null;
-    const saved = try p.finishCallback(proto, resolver, arena, owner);
+    const saved = try p.finishCallback(proto, resolver, arena, owner, 0);
     if (@TypeOf(resolver) == @TypeOf(null)) try cache.callbacks.put(arena, key, saved);
     return saved;
 }
 
-fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype, arena: Allocator, owner: ?Inst.Index) !*const Signature {
-    if (proto.noalias_bits != 0) return error.UnsupportedSignature;
+fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype, arena: Allocator, owner: ?Inst.Index, depth: u32) anyerror!*const Signature {
+    if (depth >= 64 or proto.noalias_bits != 0) return error.UnsupportedSignature;
     // The field occupies one pointer. Only a call or assignment needs the
     // completed layout of the record returned through that pointer.
     const result_type: Result = result: {
@@ -5745,6 +5749,18 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
     if (proto.alignment) |ref| sig.code_alignment = try p.codeAlignment(proto.alignment_body, ref);
     var layout: CallLayout = .empty;
     for (proto.params, 0..) |param, i| {
+        if (param == .callback) {
+            var params: [max_parameters]generic.Callback.Parameter = undefined;
+            const nested = generic.Callback.decode(p.zir, param.callback, &params) catch |err| switch (err) {
+                error.NoSpaceLeft => return error.UnsupportedSignature,
+                else => return err,
+            } orelse return error.UnsupportedSignature;
+            sig.callbacks.set(i);
+            sig.aggregate_info[i] = .{ .callback = try p.finishCallback(nested, resolver, arena, owner, depth + 1) };
+            sig.passing[i] = .value;
+            _ = try sig.place(&layout, i);
+            continue;
+        }
         if (param == .array) {
             if (param.array.mode != .value) return error.UnsupportedSignature;
             try sig.fixedArrayParameter(i, p, param.array);

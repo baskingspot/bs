@@ -18,7 +18,7 @@ c_convention: bool,
 alignment: ?Inst.Ref,
 alignment_body: []const Inst.Index,
 
-pub const Parameter = union(enum) { ref: Inst.Ref, array: generic.Array };
+pub const Parameter = union(enum) { ref: Inst.Ref, array: generic.Array, callback: []const Inst.Index };
 
 /// Pass a parameter or field type body, including its final break. Null
 /// leaves other types to the caller. params borrows buf (unspecified on
@@ -102,6 +102,9 @@ pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []co
         const body = ty[0 .. ty.len - 1];
         if (try generic.fixedArray(zir, body, ref, &.{})) |array| {
             out.* = .{ .array = array };
+        } else if (body.len >= 2 and tags[@backingInt(body[0])] == .block_inline) {
+            // Keep the whole type body for decode, including any alignment.
+            out.* = .{ .callback = ty };
         } else if (body.len == 1 and body[0].toRef() == ref and generic.captureSlot(zir, body[0]) != null) {
             // Only the enclosing record can identify this parameter.
             out.* = .{ .ref = ref };
