@@ -41,8 +41,16 @@ pub const Slice = struct {
     writable: bool,
     aligned: ?Inst.Index = null,
 
+    fn childParameter(child: Type) Error!?usize {
+        return switch (child) {
+            .parameter => |i| i,
+            .ref => null,
+            else => error.UnsupportedSignature,
+        };
+    }
+
     fn isString(slice: Slice) bool {
-        return slice.parameter == null and slice.elem == .u8_type and !slice.writable;
+        return slice.parameter == null and slice.sentinel == null and slice.elem == .u8_type and !slice.writable;
     }
 };
 
@@ -576,13 +584,14 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         const cast = zir.extraData(Inst.As, first.data.pl_node.payload_index).data;
         const child = try direct(info.data.elem_type, params);
         const sentinel = try direct(cast.operand, params);
-        if (cast.dest_type != info.data.elem_type or child != .parameter or sentinel != .parameter) return error.UnsupportedSignature;
+        if (cast.dest_type != info.data.elem_type or sentinel != .parameter) return error.UnsupportedSignature;
         if (ptr.size == .slice) return .{ .slice = .{
-            .parameter = child.parameter,
+            .parameter = try Slice.childParameter(child),
             .sentinel = sentinel.parameter,
             .elem = info.data.elem_type,
             .writable = ptr.flags.is_mutable,
         } };
+        if (child != .parameter) return error.UnsupportedSignature;
         return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = false, .many_sentinel = sentinel.parameter } };
     }
     switch (inst.tag) {
@@ -635,11 +644,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = ptr.flags.is_mutable } };
             }
             if (ptr.size != .slice) return error.UnsupportedSignature;
-            const parameter = switch (try direct(elem, params)) {
-                .parameter => |i| i,
-                .ref => null,
-                else => return error.UnsupportedSignature,
-            };
+            const parameter = try Slice.childParameter(try direct(elem, params));
             return .{ .slice = .{ .parameter = parameter, .elem = elem, .writable = ptr.flags.is_mutable } };
         },
         .typeof_builtin => {

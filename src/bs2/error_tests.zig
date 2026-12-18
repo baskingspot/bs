@@ -3757,6 +3757,29 @@ test "generic fallible slices preserve caller storage and replay private error s
     try testing.expectEqual(6, s.committed.?.reused);
 }
 
+test "fallible slices with a fixed child retain the comptime sentinel and caller storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn view(b: []u8, comptime end: u8) error{Short}![:end]";
+    const body =
+        \\u8 {
+        \\    if (b.len == 0) return error.Short;
+        \\    return b[0 .. b.len - 1 :end];
+        \\}
+    ;
+    const start = "export fn start() usize { var b = [_]u8{ 1, 2, 37 }; const v = view(&b, ";
+    const write = ") catch return 0; v[0] = 9; return b[0] + v.len + v[v.len]; }";
+    try tests.checkSource(&s, head ++ body ++ start ++ "37" ++ write, "start", 48);
+    try tests.checkSource(&s, head ++ body ++ start ++ "0" ++ write, "start", error.ReachedUnreachable);
+    const read_only = head ++ "const " ++ body ++ start ++ "37";
+    try tests.checkSource(&s, read_only ++ ") catch return 0; return v[v.len]; }", "start", 37);
+    try testing.expectError(error.UnsupportedBody, s.begin(read_only ++ write, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ body ++
+        \\fn escape() error{Short}![]u8 { var b = [_]u8{37}; return try view(&b, 37); }
+        \\export fn start() usize { const v = escape() catch return 0; return v.len; }
+    , "start"));
+}
+
 test "fallible optional slices distinguish failure, null, empty and caller storage" {
     var s = Session.init(gpa);
     defer s.deinit();
