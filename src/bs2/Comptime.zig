@@ -17,7 +17,10 @@ const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
 
 const Comptime = @This();
-pub const Value = struct { ty: Program.Result, bits: u64 };
+// Folded literals can exceed a machine word. Only the wrapper's status
+// travels through the interpreter in that case.
+pub const Result = union(enum) { word: Program.Result, literal: i128 };
+pub const Value = struct { result: Result, bits: u64 };
 
 gpa: Allocator,
 scratch: Allocator,
@@ -58,7 +61,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
     defer arena.deinit();
     const a = arena.allocator();
     var graph: Graph = .{ .arena = a };
-    var ty: Program.Result = undefined;
+    var ty: Result = undefined;
     const wrapper = try graph.lower(parent, parent.caller, .{ .wrapper = .{ .root = root, .ty = &ty } });
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(65536, @max(64, wrapper.body.values.len + ir.max_arguments)));
@@ -96,7 +99,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
     };
     // Even an empty evaluation prevents replay without re-evaluating it.
     try graph.flush(parent);
-    return .{ .ty = ty, .bits = bits };
+    return .{ .result = ty, .bits = bits };
 }
 
 const Graph = struct {
@@ -104,7 +107,7 @@ const Graph = struct {
     // Cache only IR. The machine executes every call with fresh locals.
     const Key = struct { target: ir.Ref, words: [ir.max_arguments]u64 };
     const Input = union(enum) {
-        wrapper: struct { root: Inst.Index, ty: *Program.Result },
+        wrapper: struct { root: Inst.Index, ty: *Result },
         arguments: []const u64,
     };
 

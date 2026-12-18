@@ -1,14 +1,15 @@
 const testing = @import("std").testing;
 const gpa = testing.allocator;
 
+const Int = @import("types").Int;
+
+const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
 test "C integer type refs round trip independently of LP64 storage" {
-    const Program = @import("Program.zig");
-    const Int = @import("types").Int;
     inline for (.{
         .{ .c_char_type, i8, .u8_type },
         .{ .c_short_type, i16, .c_ushort_type },
@@ -43,6 +44,56 @@ test "equal-width peers retain the first type and abs selects its unsigned count
     defer gpa.free(image);
     try testing.expectEqual(3, session.committed.?.units.count());
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "integer metadata folds across imports and rechecks a transitive helper edit" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const wide = lib.upper(u64);
+        \\    if (wide != 18446744073709551615 or lib.lower(i64) != -9223372036854775808) return 0;
+        \\    return lib.lower(i8) + lib.upper(u8) + lib.lower(u32) + lib.upper(i8);
+        \\}
+    };
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn lower(comptime T: type) comptime_int {
+        \\    const fields = @typeInfo(T).int;
+        \\    return switch (fields.signedness) {
+        \\        .signed => -(1 << (fields.bits - 1)),
+        \\        .unsigned => adjust(T),
+        \\    };
+        \\}
+        \\fn adjust(comptime T: type) comptime_int { return @import("dep.zig").adjust(T); }
+        \\pub fn upper(comptime T: type) comptime_int {
+        \\    const fields = @typeInfo(T).int;
+        \\    return (1 << (fields.bits - @intFromBool(fields.signedness == .signed))) - 1;
+        \\}
+    };
+    var session: Session = .init(gpa);
+    defer session.deinit();
+    inline for (.{ .{ "0", 254 }, .{ "1", 255 } }) |case| {
+        const dep: Session.Source = .{ .path = "dep.zig", .bytes = "pub fn adjust(comptime _: type) comptime_int { return " ++ case[0] ++ "; }" };
+        const sources = [_]Session.Source{ root, lib, dep };
+        const image = try session.compileFiles(&sources, "start");
+        defer gpa.free(image);
+        var fresh: Session = .init(gpa);
+        defer fresh.deinit();
+        try fresh.beginFiles(&sources, "start");
+        try tests.checkScalarRevision(&fresh, image, case[1], null);
+    }
+}
+
+test "comptime integer results keep their precision and reject runtime work" {
+    var session: Session = .init(gpa);
+    defer session.deinit();
+    const shift = "fn power(comptime n: u8) comptime_int { return 1 << n; }\n";
+    try testing.expectError(error.OutOfRange, session.begin(shift ++ "export fn start() u64 { return comptime power(64); }", "start"));
+    try testing.expectError(error.Overflow, session.begin(shift ++ "export fn start() u8 { return power(127); }", "start"));
+    try testing.expectError(error.RuntimeArgument, session.begin(
+        \\extern fn read() u8;
+        \\fn value(comptime _: type) comptime_int { return read(); }
+        \\export fn start() u8 { return value(u8); }
+    , "start"));
 }
 
 test "comptime type queries still demand the queried generic body after an edit" {

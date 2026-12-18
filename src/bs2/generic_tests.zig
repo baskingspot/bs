@@ -280,7 +280,7 @@ test "forwarded type arguments and unsupported generic work" {
     try testing.expectError(error.UnsupportedSignature, session.compile("fn id(comptime _: type, x: anytype) @TypeOf(x + 1) { return x; }\n" ++ wrap ++ caller, "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile(id ++
         "export fn start() u8 { return id(blk: { @compileLog(\"stop\"); break :blk u8; }, 1); }", "start"));
-    try testing.expectError(error.UnsupportedSignature, session.compile("fn f(x: anytype) @TypeOf(x) { return x; } export fn start() u8 { return f(3); }", "start"));
+    try checkRevisions(&.{.{ "fn f(x: anytype) @TypeOf(x) { return x; } export fn start() u8 { return f(3); }", 3, 1, 0 }});
     try testing.expectError(error.ArgumentOutOfRange, session.compile(id ++
         "export fn start() u8 { return id(u8, 256); }", "start"));
 }

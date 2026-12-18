@@ -59,9 +59,10 @@ pub const Selection = struct {
 
 /// Validate the entire label set, but borrow only the selected body. Enum
 /// literals are packed into ItemInfo and have no trailing instruction body.
-pub fn selectType(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: std.lang.TypeId) !Selection {
+pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Selection {
+    const Enum = @TypeOf(key);
     if (block.has_continue or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
-    var seen: std.EnumSet(std.lang.TypeId) = .empty;
+    var seen: std.EnumSet(Enum) = .empty;
     var selected: ?Selection = null;
     var offset = block.end;
     var it = block.iterateCases();
@@ -70,7 +71,7 @@ pub fn selectType(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: std.lang.TypeI
         for (c.item_infos) |item| {
             if (item.kind != .enum_literal) return error.UnsupportedExpression;
             const name = zir.nullTerminatedString(item.unwrap().enum_literal);
-            const tag = std.meta.stringToEnum(std.lang.TypeId, name) orelse return error.UnsupportedExpression;
+            const tag = std.meta.stringToEnum(Enum, name) orelse return error.UnsupportedExpression;
             if (seen.contains(tag)) return error.UnsupportedExpression;
             seen.insert(tag);
             if (tag != key) continue;
@@ -167,6 +168,7 @@ const Reader = struct {
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
             .dbg_stmt, .int, .decl_val, .load, .as_node, .as_shift_operand, .int_cast, .truncate => {},
+            .typeof_log2_int_type, .field_ptr_load, .ref, .int_from_bool, .enum_literal => {},
             .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bool_not => {},
             .negate, .negate_wrap, .bit_not, .bit_and, .bit_or, .xor, .shl, .shr => {},
             .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => {},
@@ -237,7 +239,7 @@ test "type info checks later labels even when the first case matches" {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const f = try Fixture.init(arena.allocator(), "fn pick(comptime T: type) u16 { return switch (@typeInfo(T)) { " ++ prongs ++ " }; }");
-        try testing.expectError(error.UnsupportedExpression, selectType(f.zir, f.zir.getSwitchBlock(f.index), .int));
+        try testing.expectError(error.UnsupportedExpression, selectEnum(f.zir, f.zir.getSwitchBlock(f.index), std.lang.TypeId.int));
     }
 }
 
