@@ -182,7 +182,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                     optional = true;
                     break :blk ty;
                 }
-                if (inst.tag == .param_comptime and body.len >= 4) {
+                if (body.len >= 4) {
                     const expr = body[0 .. body.len - 1];
                     const last = expr[expr.len - 1];
                     const result = try operand(zir, param, body[body.len - 1]);

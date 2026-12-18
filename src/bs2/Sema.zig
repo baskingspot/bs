@@ -513,7 +513,7 @@ const Local = union(enum) {
     integer_slot: struct { ptr: ir.Ref, ty: Int },
     slice_ptr: Many,
     boolean: ir.Ref,
-    overflow: struct { wrapped: Typed, flag: ir.Ref },
+    overflow: struct { wrapped: union(enum) { scalar: Typed, wide: Wide }, flag: ir.Ref },
     mutable_overflow: [2]Pointer,
     record: RecordValue,
     packed_value: struct { ty: PackedType, ref: ir.Ref },
@@ -7317,7 +7317,7 @@ fn optionalEnum(s: *Sema, site: anytype, ty: *const Enum, value: ?Local) !Local 
 fn shiftCount(s: *Sema, ty: Int, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
     const t = ty.shiftCount();
     const count = try s.coerce(try s.expression(ref, depth, t), t);
-    if (!std.math.isPowerOfTwo(ty.bits())) {
+    if (ty != Program.zero_bit and !std.math.isPowerOfTwo(ty.bits())) {
         if (s.knownInt(.typed(t, count))) |n| {
             if (n >= ty.bits()) return error.OutOfRange;
         } else {
@@ -7329,9 +7329,14 @@ fn shiftCount(s: *Sema, ty: Int, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
 }
 
 fn bindWide(s: *Sema, ref: Inst.Ref, value: Wide) !void {
+    const slot = try s.stackWide(value);
+    try s.locals.put(s.arena, ref, .{ .integer_slot = .{ .ptr = slot.ptr, .ty = slot.ty } });
+}
+
+fn stackWide(s: *Sema, value: Wide) !Pointer {
     const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
     try s.storePair(ptr, 0, value.lo, value.hi);
-    try s.locals.put(s.arena, ref, .{ .integer_slot = .{ .ptr = ptr, .ty = value.ty } });
+    return .{ .ptr = ptr, .ty = value.ty, .writable = true, .local_storage = true };
 }
 
 fn loadWide(s: *Sema, ptr: ir.Ref, ty: Int) !Local {
@@ -7490,11 +7495,11 @@ fn wideCount(s: *Sema, tag: Inst.Tag, x: Wide) !Operand {
     return s.binary(.add_wrap, byte, first, try s.binary(.bit_and, byte, keep, second));
 }
 
-fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide) !Wide {
+fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide, flag: ?*ir.Ref) !Wide {
     const op: ir.Op = switch (tag) {
         .add, .addwrap, .add_sat => .add_wrap,
         .sub, .subwrap, .sub_sat => .sub_wrap,
-        .mul, .mulwrap, .mul_sat => return s.wideProduct(a, b, tag),
+        .mul, .mulwrap, .mul_sat => return s.wideProduct(a, b, tag, flag),
         inline .bit_and, .bit_or, .xor => |bitwise| {
             const op = @field(ir.Op, @tagName(bitwise));
             return .{ .ty = a.ty, .lo = try s.wordOp(op, a.lo, b.lo), .hi = try s.wordOp(op, a.hi, b.hi) };
@@ -7512,7 +7517,7 @@ fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide) !Wide {
     const hi, const second = try s.wordWithFlag(op, sign, upper, carry);
     const overflow = try s.wordOp(if (sign == .signed) .xor else .bit_or, first, second);
     const negative = if (sign == .signed and (tag == .add_sat or tag == .sub_sat)) try s.shiftWord(a.hi, .right_signed, .{ .literal = 63 }) else null;
-    return s.finishPair(.{ .ty = a.ty, .lo = lo, .hi = hi }, overflow, negative, tag);
+    return s.finishPair(.{ .ty = a.ty, .lo = lo, .hi = hi }, overflow, negative, tag, flag);
 }
 
 // Conditional two's complement: (x ^ mask) - mask, where mask is 0 or -1.
@@ -7522,7 +7527,7 @@ fn applySign(s: *Sema, x: Wide, mask: ir.Ref) !Wide {
     return .{ .ty = x.ty, .lo = lo, .hi = try s.wordOp(.sub_wrap, top, borrow) };
 }
 
-fn wideProduct(s: *Sema, lhs: Wide, rhs: Wide, tag: Inst.Tag) !Wide {
+fn wideProduct(s: *Sema, lhs: Wide, rhs: Wide, tag: Inst.Tag, flag: ?*ir.Ref) !Wide {
     var a = lhs;
     var b = rhs;
     var negative: ?ir.Ref = null;
@@ -7558,14 +7563,17 @@ fn wideProduct(s: *Sema, lhs: Wide, rhs: Wide, tag: Inst.Tag) !Wide {
         const excess = try s.wordOp(.xor, hi, try s.wordOp(.bit_and, hi, allowed));
         lost = try s.wordOp(.bit_or, lost, try s.shiftWord(excess, .right, .{ .literal = 63 }));
     }
-    return s.finishPair(product, lost, negative, tag);
+    return s.finishPair(product, lost, negative, tag, flag);
 }
 
-fn finishPair(s: *Sema, x: Wide, lost: ir.Ref, negative: ?ir.Ref, tag: Inst.Tag) !Wide {
-    const overflow = if (x.ty.bits() == 128) lost else blk: {
-        const wrapped = try s.maskPair(x.ty, x.lo, x.hi);
-        break :blk try s.wordOp(.bit_or, lost, try s.wordOp(.xor, x.hi, wrapped.hi));
-    };
+fn finishPair(s: *Sema, x: Wide, lost: ir.Ref, negative: ?ir.Ref, tag: Inst.Tag, flag: ?*ir.Ref) !Wide {
+    const wrapped = try s.maskPair(x.ty, x.lo, x.hi);
+    const overflow = if (x.ty.bits() == 128) lost else try s.wordOp(.bit_or, lost, try s.wordOp(.xor, x.hi, wrapped.hi));
+    if (flag) |out| {
+        // Lost bits can occupy any position, not just bit zero.
+        out.* = try s.intCast(.typed(usize_type, try s.nonzeroMask(overflow)), s.file.program.countType(.u1_type).?, false);
+        return wrapped;
+    }
     if (tag == .add or tag == .sub or tag == .mul) {
         if (s.knownInt(.typed(usize_type, overflow))) |bits| {
             if (bits != 0) {
@@ -7640,10 +7648,13 @@ fn wideShiftSat(s: *Sema, lhs: Wide, rhs: Local) !Wide {
         },
         else => return error.TypeMismatch,
     };
+    return s.checkedShiftLeft(lhs, count, null);
+}
+
+fn checkedShiftLeft(s: *Sema, lhs: Wide, count: ir.Ref, flag: ?*ir.Ref) !Wide {
     const amount = try s.intCast(.typed(usize_type, count), try Int.init(.unsigned, 7), false);
     const result = try s.wideShiftLeft(lhs, amount);
     const signed = lhs.ty.signedness() == .signed;
-    const negative = if (signed) try s.shiftWord(lhs.hi, .right_signed, .{ .literal = 63 }) else null;
 
     // Reverse the high word's shift. Past one word we must also recover
     // the entire original high word from the result's sign extension.
@@ -7653,9 +7664,14 @@ fn wideShiftSat(s: *Sema, lhs: Wide, rhs: Local) !Wide {
     const small = try s.wordOp(.xor, restored, lhs.hi);
     const large = try s.wordOp(.bit_or, try s.wordOp(.xor, restored, lhs.lo), try s.wordOp(.xor, fill, lhs.hi));
     const past_word = try s.nonzeroMask(try s.shiftWord(count, .right, .{ .literal = 6 }));
+    const lost = try s.selectWord(past_word, large, small);
+    if (flag != null) return s.finishPair(result, lost, null, .shl, flag);
+
+    // Only saturation admits counts beyond the pair.
+    const negative = if (signed) try s.shiftWord(lhs.hi, .right_signed, .{ .literal = 63 }) else null;
     const past_pair = try s.nonzeroMask(try s.shiftWord(count, .right, .{ .literal = 7 }));
-    const lost = try s.selectWord(past_pair, try s.wordOp(.bit_or, lhs.lo, lhs.hi), try s.selectWord(past_word, large, small));
-    return s.finishPair(result, lost, negative, .shl_sat);
+    const excess = try s.selectWord(past_pair, try s.wordOp(.bit_or, lhs.lo, lhs.hi), lost);
+    return s.finishPair(result, excess, negative, .shl_sat, null);
 }
 
 fn maskPair(s: *Sema, ty: Int, lo: ir.Ref, hi: ir.Ref) !Wide {
@@ -7842,7 +7858,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (tag != .bit_not) return .{ .integer = .typed(x.ty.bitCount(), (try s.wideCount(tag, x)).value.ref) };
                 const ones = if (x.ty.signedness() == .signed) -1 else x.ty.maximum();
                 const mask = try s.wideOperand(.{ .integer = .{ .literal = ones } }, x.ty);
-                return .{ .wide = try s.wideArithmetic(.xor, x, mask) };
+                return .{ .wide = try s.wideArithmetic(.xor, x, mask, null) };
             }
             const operand = try s.integerOperand(arg, value);
             if (operand == .literal) {
@@ -7869,7 +7885,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 }
                 if (tag == .negate and x.ty.signedness() == .unsigned) return error.UnsupportedExpression;
                 const zero = try s.wideOperand(.{ .integer = .{ .literal = 0 } }, x.ty);
-                return .{ .wide = try s.wideArithmetic(if (tag == .negate_wrap) .subwrap else .sub, zero, x) };
+                return .{ .wide = try s.wideArithmetic(if (tag == .negate_wrap) .subwrap else .sub, zero, x, null) };
             }
             if (tag == .negate) if (literalNumber(value)) |n| return numberLocal(try n.negate(s.arena));
             if (tag == .abs and (value == .int_vector or value == .byte_vector)) return s.vectorAbs(value);
@@ -7911,7 +7927,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (lhs == .wide or rhs == .wide) {
                 const ty = widePeer(lhs, rhs);
-                return .{ .wide = try s.wideArithmetic(tag, try s.wideOperand(lhs, ty), try s.wideOperand(rhs, ty)) };
+                return .{ .wide = try s.wideArithmetic(tag, try s.wideOperand(lhs, ty), try s.wideOperand(rhs, ty), null) };
             }
             if (tag == .bit_and or tag == .bit_or or tag == .xor) {
                 if (!lhs.integerVector() or !rhs.integerVector()) return error.TypeMismatch;
@@ -9431,7 +9447,10 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
     if (value == .overflow) {
         // Both fields are addressable and can change independently across branches.
         try s.locals.put(s.arena, dest, .{ .mutable_overflow = .{
-            try s.stackInteger(value.overflow.wrapped, true),
+            switch (value.overflow.wrapped) {
+                .scalar => |x| try s.stackInteger(x, true),
+                .wide => |x| try s.stackWide(x),
+            },
             try s.stackInteger(.{ .ty = s.file.program.countType(.u1_type).?, .ref = value.overflow.flag }, true),
         } });
         return null;
@@ -9865,7 +9884,11 @@ const ElementUse = enum { store, borrow };
 
 fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !ElementAddress {
     const base = try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch;
-    if (base == .mutable_overflow) return .{ .integer = base.mutable_overflow[try s.tupleIndex(target.rhs, depth, 2)] };
+    if (base == .mutable_overflow) {
+        const ptr = base.mutable_overflow[try s.tupleIndex(target.rhs, depth, 2)];
+        if (ptr.ty.isWordPair() and use == .borrow) return error.UnsupportedExpression;
+        return .{ .integer = ptr };
+    }
     if (base == .tuple_storage) {
         const t = base.tuple_storage;
         const index = try s.tupleIndex(target.rhs, depth, t.fields.len);
@@ -12036,15 +12059,43 @@ fn checkBound(s: *Sema, index: ir.Ref, op: enum { lt, lte }, limit: ir.Ref) !voi
 fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
     const p = &s.file.program;
     const ext = p.data(i).extended;
-    const op: ir.Op = switch (ext.opcode) {
-        .add_with_overflow => .add_wrap,
-        .sub_with_overflow => .sub_wrap,
-        .mul_with_overflow => .mul_wrap,
+    const tag: Inst.Tag = switch (ext.opcode) {
+        .add_with_overflow => .add,
+        .sub_with_overflow => .sub,
+        .mul_with_overflow => .mul,
+        .shl_with_overflow => .shl,
         else => return null,
     };
     const bin = p.zir.extraData(Inst.BinNode, ext.operand).data;
-    const lhs = try s.expression(bin.lhs, depth + 1, null);
-    const rhs = try s.expression(bin.rhs, depth + 1, null);
+    const left = try s.unaryInput(bin.lhs, depth + 1);
+    var flag: ir.Ref = undefined;
+    if (tag == .shl) {
+        const ty = switch (left) {
+            .wide => |x| x.ty,
+            .integer => |n| if (n == .value) n.value.ty else return error.TypeMismatch,
+            else => return error.UnsupportedExpression,
+        };
+        const count = try s.shiftCount(ty, bin.rhs, depth + 1);
+        if (left == .wide) {
+            const amount = try s.coerce(.typed(ty.shiftCount(), count), usize_type);
+            const wrapped = try s.checkedShiftLeft(left.wide, amount, &flag);
+            return .{ .overflow = .{ .wrapped = .{ .wide = wrapped }, .flag = flag } };
+        }
+        const x = left.integer.value;
+        if (ty == Program.zero_bit) return .{ .overflow = .{ .wrapped = .{ .scalar = x }, .flag = x.ref } };
+        const wrapped = (try s.shiftRefs(.shl, x, count)).value;
+        const restored = (try s.shiftRefs(.shr, wrapped, count)).value;
+        flag = try s.edgeValue(try s.compare(.neq, restored.ref, x.ref, x.ty));
+        return .{ .overflow = .{ .wrapped = .{ .scalar = wrapped }, .flag = flag } };
+    }
+    const right = try s.unaryInput(bin.rhs, depth + 1);
+    if (left == .wide or right == .wide) {
+        const ty = widePeer(left, right);
+        const wrapped = try s.wideArithmetic(tag, try s.wideOperand(left, ty), try s.wideOperand(right, ty), &flag);
+        return .{ .overflow = .{ .wrapped = .{ .wide = wrapped }, .flag = flag } };
+    }
+    const lhs = try s.integerOperand(bin.lhs, left);
+    const rhs = try s.integerOperand(bin.rhs, right);
     const ty = try commonType(lhs, rhs) orelse return error.TypeMismatch;
     var args: [2]ir.Ref = undefined;
     for ([_]Operand{ lhs, rhs }, 0..) |operand, index| {
@@ -12055,9 +12106,14 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
             return err;
         };
     }
-    var flag: ir.Ref = undefined;
+    const op: ir.Op = switch (tag) {
+        .add => .add_wrap,
+        .sub => .sub_wrap,
+        .mul => .mul_wrap,
+        else => unreachable,
+    };
     const wrapped = (try s.binaryRefs(op, ty, args[0], args[1], &flag, null)).value;
-    return .{ .overflow = .{ .wrapped = wrapped, .flag = flag } };
+    return .{ .overflow = .{ .wrapped = .{ .scalar = wrapped }, .flag = flag } };
 }
 
 fn stringAt(s: *Sema, table: ir.Ref, index: ir.Ref, nullable: bool) !Local {
@@ -12115,11 +12171,14 @@ fn tupleIndex(s: *Sema, ref: Inst.Ref, depth: u32, len: usize) !usize {
 }
 
 fn overflowField(s: *Sema, base: Local, index: Literal) !Local {
-    return .{ .integer = switch (index) {
-        0 => .{ .value = base.overflow.wrapped },
-        1 => Operand.typed(s.file.program.countType(.u1_type).?, base.overflow.flag),
+    return switch (index) {
+        0 => switch (base.overflow.wrapped) {
+            .scalar => |x| .{ .integer = .{ .value = x } },
+            .wide => |x| .{ .wide = x },
+        },
+        1 => .{ .integer = .typed(s.file.program.countType(.u1_type).?, base.overflow.flag) },
         else => return error.IndexOutOfBounds,
-    } };
+    };
 }
 
 // A tuple literal in a selected prong stores directly to the typed
@@ -12234,7 +12293,7 @@ fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore) !void {
 }
 
 fn destructurable(value: Local) bool {
-    return value == .integer or value == .boolean or value == .float or value == .void_value;
+    return value == .integer or value == .wide or value == .boolean or value == .float or value == .void_value;
 }
 
 const Destructure = aggregate.Destructure;
@@ -12295,7 +12354,9 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
             try s.bindDestructure(field, depth, scope);
         } else if (s.elementTarget(field.lhs) != null) {
             const ptr = s.locals.fetchRemove(field.lhs).?.value.pointer;
-            try s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, field.rhs, depth);
+            if (ptr.ty.isWordPair()) {
+                try s.storeElement(.{ .lhs = field.lhs, .rhs = field.rhs }, .{ .pointer = ptr });
+            } else try s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, field.rhs, depth);
         } else try s.assign(.{ .lhs = field.lhs, .rhs = field.rhs }, null);
     }
     return end + suffix;
@@ -12367,6 +12428,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const base = if (storage == .descriptor) try s.loadDescriptor(storage.descriptor, lhs) else storage;
     if (base == .mutable_overflow and op == .elem_ptr_load) {
         const ptr = base.mutable_overflow[try s.tupleIndex(start_ref, depth, 2)];
+        if (ptr.ty.isWordPair()) return s.loadWide(ptr.ptr, ptr.ty);
         return s.loadScalar(ptr.ptr, .{ .integer = ptr.ty });
     }
     if (base == .vector_storage and op == .elem_ptr_load) {
@@ -13617,7 +13679,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return s.storeElement(store, .{ .scalar_ptr = .{ .ptr = dest.ptr, .ty = dest.ty } });
         }
         if (!addr.integer.writable) return error.UnsupportedBody;
-        if (store.rhs == .undef) return s.poisonElement(addr.integer.ptr, .{ .scalar = .{ .integer = addr.integer.ty } });
+        if (!addr.integer.ty.isWordPair() and store.rhs == .undef) return s.poisonElement(addr.integer.ptr, .{ .scalar = .{ .integer = addr.integer.ty } });
         return s.storeElement(store, .{ .pointer = addr.integer });
     }
     if (s.pointerLocal(store.lhs)) |local| if (local == .descriptor) {
@@ -13632,6 +13694,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
 fn storeElement(s: *Sema, store: Inst.Bin, dest: Local) !void {
     // A compound assignment must not evaluate the call or subscript twice.
     const base = s.pointerBase(store.lhs);
+    if (dest == .pointer and dest.pointer.ty.isWordPair()) {
+        const ptr = dest.pointer;
+        try s.locals.put(s.arena, base, .{ .integer_slot = .{ .ptr = ptr.ptr, .ty = ptr.ty } });
+        defer _ = s.locals.remove(base);
+        const value = try s.wideValue(store.rhs, 0, ptr.ty);
+        return s.storePair(ptr.ptr, 0, value.lo, value.hi);
+    }
     try s.locals.put(s.arena, base, dest);
     defer _ = s.locals.remove(base);
     if (dest == .scalar_ptr) return s.storeScalar(dest.scalar_ptr.ptr, 0, dest.scalar_ptr.ty, store.rhs, 0);
@@ -21717,10 +21786,23 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
 
 fn typedShift(s: *Sema, tag: Inst.Tag, lhs: Typed, count_ref: Inst.Ref, depth: u32) !Operand {
     const ty = lhs.ty;
+    if (ty == Program.zero_bit) return error.UnsupportedExpression;
+    const count = if (tag == .shl_sat) count: {
+        // <<| takes any unsigned runtime count, without a result type for @intCast.
+        const rhs = try s.expression(count_ref, depth + 1, null);
+        if (s.knownInt(rhs)) |n| break :count try s.add(try s.constant(@min(n, ty.bits()), byte));
+        if (rhs.value.ty.signedness() == .signed) return error.TypeMismatch;
+        break :count rhs.value.ref;
+    } else try s.shiftCount(ty, count_ref, depth + 1);
+    return s.shiftRefs(tag, lhs, count);
+}
+
+fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
+    const ty = lhs.ty;
     const width = Program.storageWidth(ty);
     const signed = ty.signedness() == .signed;
     const padded = ty.bits() != @backingInt(width);
-    if (ty == Program.zero_bit or (padded and !signed and tag != .shl and tag != .shr)) return error.UnsupportedExpression;
+    if (padded and !signed and tag != .shl and tag != .shr) return error.UnsupportedExpression;
     const op: ir.Shift = switch (tag) {
         .shl => .left,
         .shr => if (signed) .right_signed else .right,
@@ -21729,13 +21811,6 @@ fn typedShift(s: *Sema, tag: Inst.Tag, lhs: Typed, count_ref: Inst.Ref, depth: u
         .shl_sat => if (signed) .left_sat_signed else .left_sat,
         else => unreachable,
     };
-    const count = if (op.saturating()) count: {
-        // <<| takes any unsigned runtime count, without a result type for @intCast.
-        const rhs = try s.expression(count_ref, depth + 1, null);
-        if (s.knownInt(rhs)) |n| break :count try s.add(try s.constant(@min(n, ty.bits()), byte));
-        if (rhs.value.ty.signedness() == .signed) return error.TypeMismatch;
-        break :count rhs.value.ref;
-    } else try s.shiftCount(ty, count_ref, depth + 1);
     const right = s.values.items[count].kind;
     // Align left shifts with the carrier's sign bit for exactness and
     // saturation. Arithmetic right shifts already see sign extension.

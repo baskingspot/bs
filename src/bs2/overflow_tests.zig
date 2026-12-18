@@ -1,5 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const print = std.debug.print;
 const testing = std.testing;
 
 const mapLeaf = @import("numeric_tests.zig").mapLeaf;
@@ -7,6 +8,112 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
 const Operation = enum { add, sub, mul };
+
+test "overflow pairs match Zig across the word and sign boundaries" {
+    inline for (.{ u4, i9, u64, i64, u65, i65, u97, i97, u128, i128 }) |T| {
+        if (@bitSizeOf(T) > 64) {
+            try checkOverflow(T, .add);
+            try checkOverflow(T, .sub);
+            try checkOverflow(T, .mul);
+        }
+        try checkOverflow(T, .shl);
+    }
+}
+
+fn checkOverflow(comptime T: type, comptime op: enum { add, sub, mul, shl }) !void {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const B = if (op == .shl) std.math.Log2Int(T) else T;
+    try s.begin(comptime std.fmt.comptimePrint(
+        \\fn check(a: {0s}, b: {1s}, expected: {0s}) u8 {{
+        \\    const p = @{2s}WithOverflow(a, b);
+        \\    if (p[0] != expected) return 2;
+        \\    return p[1];
+        \\}}
+        \\export fn start() u8 {{ return check(0, 0, 0); }}
+    , .{ @typeName(T), @typeName(B), @tagName(op) }), "start");
+    var arena = std.heap.ArenaAllocator.init(s.gpa);
+    defer arena.deinit();
+    const job = while (try s.next(arena.allocator())) |job| {
+        if (job.input.values[0].kind == .parameter) break job;
+    } else return error.MissingSpecialization;
+    const replay = try job.input.prepareReplay();
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const page = if (tests.native) try mapLeaf(job) else null;
+    defer if (tests.native) std.posix.munmap(page);
+    const min = std.math.minInt(T);
+    const max = std.math.maxInt(T);
+    const bits = @bitSizeOf(T);
+    const left = [_]T{ min, min + 1, 0, 1, 2, 3, 5, 7, max - 2, max - 1, max } ++ [_]T{
+        if (min < 0) -1 else max / 2,
+        if (min < 0) -3 else max / 2 + 1,
+        if (bits > 64) 1 << 63 else if (min < 0) -65 else 4,
+    };
+    const right = if (op == .shl) [_]B{ 0, 1, 2, bits - 1, @min(bits - 1, 61), @min(bits - 1, 64) } else left;
+    const answers = comptime blk: {
+        var table: [left.len][right.len]struct { T, u1 } = undefined;
+        for (left, &table) |x, *row| for (right, row) |y, *cell| {
+            const a: comptime_int = x;
+            const b: comptime_int = y;
+            const exact = switch (op) {
+                .add => a + b,
+                .sub => a - b,
+                .mul => a * b,
+                .shl => a << b,
+            };
+            cell.* = .{ @mod(exact - min, max - min + 1) + min, @intFromBool(exact < min or exact > max) };
+        };
+        break :blk table;
+    };
+    for (left, &answers) |a, *row| for (right, row) |b, expected| {
+        const X = @Int(@typeInfo(T).int.signedness, @sizeOf(T) * 8);
+        const Raw = @Int(.unsigned, @bitSizeOf(X));
+        const x: Raw = @bitCast(@as(X, a));
+        const z: Raw = @bitCast(@as(X, expected[0]));
+        const args = if (bits <= 64) [_]u64{ x, b, z } else if (op == .shl)
+            [_]u64{ @truncate(x), @truncate(x >> 64), b, @truncate(z), @truncate(z >> 64) }
+        else
+            @as([6]u64, @bitCast([_]X{ a, b, expected[0] }));
+        errdefer print("{s} {s}: {d}, {d}\n", .{ @typeName(T), @tagName(op), a, b });
+        try testing.expectEqual(expected[1], try replay.execute(&args, &.{}, scratch, 16));
+        if (tests.native) {
+            const Run = switch (args.len) {
+                3 => *const fn (u64, u64, u64) callconv(.c) u8,
+                5 => *const fn (u64, u64, u64, u64, u64) callconv(.c) u8,
+                6 => *const fn (u64, u64, u64, u64, u64, u64) callconv(.c) u8,
+                else => unreachable,
+            };
+            const run: Run = @ptrCast(page.ptr);
+            const actual = switch (args.len) {
+                3 => run(args[0], args[1], args[2]),
+                5 => run(args[0], args[1], args[2], args[3], args[4]),
+                6 => run(args[0], args[1], args[2], args[3], args[4], args[5]),
+                else => unreachable,
+            };
+            try testing.expectEqual(expected[1], actual);
+        }
+    };
+}
+
+test "wide overflow fields can be destructured and updated independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(x: u65) u8 {
+        \\    const n, const carry = @addWithOverflow(x, 2);
+        \\    if (n != 1 or carry != 1) return 1;
+        \\    var p = @shlWithOverflow(x, 1);
+        \\    p[0] -%= 1;
+        \\    if (p[1] != 1) return 2;
+        \\    p[1] ^= 1;
+        \\    if (p[0] != 36893488147419103229 or p[1] != 0) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(36893488147419103231); }
+    , "start", 42);
+}
 
 test "both overflow fields agree with wide arithmetic and native Zig Debug" {
     inline for (.{ u1, u2, u3, u4, u5, u6, u7, u8, i1, i3, i8, u9, i12, u16, i16, i21, u24, u32, i32, u33, i33, u63, i63, u64, i64 }) |T| {
@@ -161,6 +268,6 @@ test "direct overflow projections, coercions, folded results and invalid indices
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
     try testing.expectError(error.IndexOutOfBounds, s.compile("export fn start() u8 { return @addWithOverflow(@as(u8, 1), 2)[2]; }", "start"));
     try testing.expectError(error.TypeMismatch, s.compile("export fn start() u8 { return @subWithOverflow(1, 2)[0]; }", "start"));
-    try testing.expectError(error.UnsupportedExpression, s.compile("export fn start() u8 { return @shlWithOverflow(@as(u8, 128), 1)[1]; }", "start"));
+    try tests.checkSource(&s, "export fn start() u8 { return @shlWithOverflow(@as(u8, 128), 1)[1]; }", "start", 1);
     try testing.expectError(error.UnsupportedExpression, s.compile("fn f(i: usize) u8 { return @mulWithOverflow(@as(u8, 2), 3)[i]; } export fn start() u8 { return f(1); }", "start"));
 }

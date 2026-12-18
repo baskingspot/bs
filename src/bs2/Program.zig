@@ -3303,19 +3303,20 @@ pub const Signature = struct {
             if (param.is_comptime) return error.UnsupportedSignature;
             resolver.enums[index] = e;
         };
-        sig.scalars[index] = if (param.is_comptime) blk: {
+        if (param.is_comptime) {
             if (arg != .value_arg) return error.UnsupportedSignature;
-            if (param.ty == .any_type) break :blk arg.value_arg.ty;
-            if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call) {
-                break :blk .{ .integer = try resolver.computedInteger(decl, param.ty.type_call, sig.instance[0..index]) };
-            }
-            break :blk try p.resolveType(param.ty, sig);
-        } else if (param.ty == .any_type) blk: {
+        } else if (param.ty == .any_type) {
             if (arg != .inferred) return error.UnsupportedSignature;
-            break :blk arg.inferred;
-        } else blk: {
+        } else {
             if (arg != .fixed) return error.UnsupportedSignature;
             if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
+        }
+        sig.scalars[index] = if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call)
+            .{ .integer = try resolver.computedInteger(decl, param.ty.type_call, sig.instance[0..index]) }
+        else if (param.is_comptime) blk: {
+            if (param.ty == .any_type) break :blk arg.value_arg.ty;
+            break :blk try p.resolveType(param.ty, sig);
+        } else if (param.ty == .any_type) arg.inferred else blk: {
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
                 if (ty == .type_arg and ty.type_arg == .vector) break :blk try sig.vectorLane(index, ty.type_arg.vector);
