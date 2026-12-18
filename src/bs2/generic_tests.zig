@@ -3477,6 +3477,21 @@ test "nested tuple arguments check unused runtime fields and inner bounds" {
     try testing.expectError(error.IndexOutOfBounds, s.compile("fn read(rows: anytype) u8 { return rows[0][2]; }\n" ++ caller, "start"));
 }
 
+test "private tuples preserve void fields without consuming argument slots" {
+    const source =
+        \\fn read(xs: anytype, tail: u8) u8 {
+        \\    const first: void = xs[0];
+        \\    _ = first;
+        \\    if (xs.len == 1) return tail;
+        \\    return xs[1] - tail;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{{}}, 5) + read(.{ {}, @as(u8, 40) }, 3);
+        \\}
+    ;
+    try checkRevisions(&.{.{ source, 42, 3, 0 }});
+}
+
 test "private tuples forward runtime slots and specialize by shape, type and literal" {
     const body =
         \\fn pick(a: i32, xs: anytype, b: i32) i32 {

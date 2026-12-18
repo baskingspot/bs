@@ -3878,6 +3878,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             for (fields, tuples[index]) |field, *element| {
                 const slot = (try layout.field(field)).start;
                 element.* = switch (field) {
+                    .void_value => .void_value,
                     .literal => |n| .{ .integer = .{ .literal = n } },
                     .runtime => |ty| .typed(ty, try s.parameter(slot, ty.storage())),
                     .indirect => |ty| indirectLocal(ty, try s.parameter(slot, .qword)),
@@ -30905,7 +30906,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
             dep.observed = .string_bytes;
         },
         .type_value => needs_expansion = true,
-        .float_literal, .wide_int, .spill => {},
+        .void_value, .float_literal, .wide_int, .spill => {},
         else => {
             if (!is_comptime or literalNumber(element) != null) continue;
             _, const ref = try s.localWord(element);
@@ -33279,9 +33280,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                                 continue;
                             }
                         }
-                        if (element == .integer and element.integer == .literal) {
-                            field.* = .{ .literal = element.integer.literal };
-                            _ = try frame.layout.field(.literal);
+                        if (element == .void_value or (element == .integer and element.integer == .literal)) {
+                            field.* = if (element == .void_value) .void_value else .{ .literal = element.integer.literal };
+                            _ = try frame.layout.field(field.*);
                             continue;
                         }
                         if (element == .sequence) {
@@ -33851,7 +33852,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             for (decl.instance[index].tuple, elements) |field, *element| {
                 const slot = (try layout.field(field)).start;
                 switch (field) {
-                    .literal => {},
+                    .void_value, .literal => {},
                     .runtime => |ty| element.* = .typed(ty, inputs[slot]),
                     .indirect => |ty| element.* = try child.loadTupleField(ty, inputs[slot]),
                     .array_ptr, .slice => {

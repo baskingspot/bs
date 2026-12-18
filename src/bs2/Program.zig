@@ -3389,7 +3389,7 @@ pub const Argument = union(enum) {
     pub const WideInt = struct { ty: Int, number: Int.Literal };
     pub const Spill = struct { ty: ?Int, number: wide_literal.Spill };
     pub const VectorArg = struct { ty: Vector, lanes: []const wide_literal.Number };
-    pub const Field = union(CallLayout.Field) { literal: Int.Literal, runtime: Scalar, indirect: TypeValue, slice: pointer.Info, array_ptr: ArrayInfo };
+    pub const Field = union(CallLayout.Field) { void_value, literal: Int.Literal, runtime: Scalar, indirect: TypeValue, slice: pointer.Info, array_ptr: ArrayInfo };
     // Only type and scalar arguments, so replay can copy the bindings
     // and re-read the returned member from this revision's ZIR.
     pub const Callback = struct {

@@ -262,6 +262,7 @@ pub const Decl = struct {
             .tuple => |fields| {
                 try name.writer.writeByte('(');
                 for (fields) |field| switch (field) {
+                    .void_value => try name.writer.writeByte('z'),
                     .literal => |n| try name.writer.print("l{d}", .{n}),
                     .runtime => |ty| try writeScalar(&name.writer, ty),
                     .indirect => |ty| try writeType(&name.writer, ty),
