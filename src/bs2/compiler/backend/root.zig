@@ -65,12 +65,12 @@ fn pathIs(fields: []const []const u8, expected: []const []const u8) bool {
     return true;
 }
 
-fn platformField(fields: []const []const u8, abi: std.Target.Abi) ?Field {
+fn platformField(fields: []const []const u8, abi: ?std.Target.Abi) ?Field {
     if (pathIs(fields, &.{"zig_backend"})) return .{ .zig_backend = .stage2_x86_64 };
     if (pathIs(fields, &.{"mode"}) or pathIs(fields, &.{"optimize"})) return .{ .optimize = .debug };
     if (pathIs(fields, &.{"object_format"}) or pathIs(fields, &.{ "target", "ofmt" })) return .{ .object_format = .default(os, arch) };
     const rest = if (fields.len > 0 and std.mem.eql(u8, fields[0], "target")) fields[1..] else fields;
-    if (pathIs(rest, &.{"abi"})) return .{ .abi = abi };
+    if (pathIs(rest, &.{"abi"})) return .{ .abi = abi orelse return null };
     if (pathIs(rest, &.{ "cpu", "arch" })) return .{ .arch = arch };
     if (pathIs(rest, &.{ "os", "tag" })) return .{ .os = os };
     return null;
@@ -159,7 +159,7 @@ fn read(zir: *const Zir, index: Inst.Index, abi: std.Target.Abi) ?Comparison {
 pub const Operand = struct { namespace: @FieldType(names.Path, "start"), field: Field };
 
 /// The caller must establish that the namespace resolves to builtin.
-pub fn readEnum(zir: *const Zir, ref: Inst.Ref, abi: std.Target.Abi) ?Operand {
+pub fn readEnum(zir: *const Zir, ref: Inst.Ref, abi: ?std.Target.Abi) ?Operand {
     const field = zir.instructions.get(@backingInt(ref.toIndex() orelse return null));
     var scratch: [3][]const u8 = undefined;
     const path = switch (field.tag) {

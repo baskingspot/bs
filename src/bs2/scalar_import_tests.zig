@@ -6,6 +6,92 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested constructors and mutable methods follow the selected record across edits" {
+    const lib =
+        \\pub fn open(n: u8) !Box { return .create(n); }
+        \\const Box = struct {
+        \\    mark: usize,
+        \\    state: State,
+        \\    fn create(n: u8) Box { return .{ .mark = 5, .state = .create(n) }; }
+        \\    pub fn read(b: *Box) usize { return b.mark + b.state.step(); }
+        \\    const Counter = struct {
+        \\        n: u8,
+        \\        fn create(n: u8) Counter { return .{ .n = n }; }
+        \\        fn step(c: *Counter) u8 { c.n += 1; return c.n; }
+        \\    };
+        \\    const Other = struct {
+        \\        n: u8,
+        \\        fn create(n: u8) Other { return .{ .n = n }; }
+        \\        fn step(c: *Other) u8 { c.n += 2; return c.n; }
+        \\    };
+        \\    const State = switch (@import("builtin").os.tag) { .windows => void, else =>
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() usize {
+        \\    const initial = @import("lib.zig").open(3) catch return 1;
+        \\    var b = initial;
+        \\    const saved = b;
+        \\    const first = b.read();
+        \\    var copy = saved;
+        \\    return first * 10 + b.read() + copy.read();
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = undefined },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "Counter", "Other", "Other", "Counter" }, .{ 109, 122, 122, 109 }, 0..) |name, expected, i| {
+        const prefix = if (i >= 2) "const unrelated = 9;\n" else "";
+        files[1].bytes = prefix ++ lib ++ " " ++ name ++ " }; };";
+        try tests.checkFiles(&s, &files, "start", expected);
+        if (i == 2) try testing.expectEqual(s.committed.?.units.count(), s.committed.?.reused);
+    }
+}
+
+test "imported views return private iterators with optional padded integers" {
+    const root =
+        \\const V = @import("lib.zig").View;
+        \\export fn start() usize {
+        \\    const view = V.init("\x00\xff");
+        \\    var it = view.iterator();
+        \\    var total: usize = 0;
+        \\    while (it.next()) |n| total += n + 1;
+        \\    return total;
+        \\}
+    ;
+    const lib =
+        \\pub const View = struct {
+        \\    bytes: []const u8,
+        \\    pub fn init(bytes: []const u8) View { return .{ .bytes = bytes }; }
+        \\    pub fn iterator(v: View) Iter { return .{ .bytes = v.bytes, .i = 0 }; }
+        \\};
+        \\const Iter = struct {
+        \\    bytes: []const u8, i: usize,
+    ;
+    const next =
+        \\fn next(it: *Iter) ?u21 {
+        \\        if (it.i >= it.bytes.len) return null;
+        \\        const n: u21 = it.bytes[it.i];
+        \\        it.i += 1;
+        \\        return n << 13;
+        \\    }
+        \\};
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ "pub " ++ next },
+    };
+    try tests.checkFiles(&s, &files, "start", 0x1fe002);
+    files[1].bytes = "const unrelated = 123;" ++ lib ++ "pub " ++ next;
+    try tests.checkFiles(&s, &files, "start", 0x1fe002);
+    try testing.expectEqual(4, s.committed.?.reused);
+    files[1].bytes = lib ++ next;
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+}
+
 test "fallible file record keeps a guarded field and validates each captured slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -31,11 +117,15 @@ test "fallible file record keeps a guarded field and validates each captured sli
         \\        if (!ok) return error.Invalid;
         \\        v.rest = null;
         \\    }
-        \\    v.rest = x[1..];
+        \\    v.set(x);
         \\    return v;
         \\}
+        \\fn set(v: *Self, x: []const u8) void { v.rest =
     ;
-    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "v.zig", .bytes = lib } }, "start", 775);
+    inline for (.{ "x[1..]", "x" }, .{ 775, 776 }) |tail, expected| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "v.zig", .bytes = lib ++ tail ++ "; }" } }, "start", expected);
+    }
+    try testing.expectEqual(5, s.committed.?.reused);
 }
 
 test "file records bind methods to the defining file and replay layout edits" {

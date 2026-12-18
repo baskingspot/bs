@@ -599,6 +599,34 @@ test "fallible record forwarding preserves nominal identity and local borrows" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const S = struct { buf: []const u8 }; fn bad() !S { return wrap(\"abc\"); }", "main"));
 }
 
+test "a nested setter borrows into the fallible result but a field copy owns its descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Box = struct {
+        \\    state: State,
+        \\    const State = struct {
+        \\        path: ?[]const u8 = null,
+        \\        fn create() State { return .{}; }
+        \\        fn set(s: *State, text: []const u8) void { s.path = text; }
+        \\    };
+        \\};
+        \\export fn main() u8 {
+        \\    const b = open() catch return 2;
+        \\    const path = b.state.path orelse return 3;
+        \\    return path[0];
+        \\}
+        \\fn open() !Box {
+        \\    var b = Box{ .state = .create() };
+        \\    b.state.set("K");
+        \\    var a = [_]u8{5}; a[0] = 4;
+    ;
+    const good = prefix ++ "var copy = b.state; copy.set(&a); return b; }";
+    try tests.checkSource(&s, good, "main", 'K');
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "b.state.set(&a); return b; }", "main"));
+    try tests.checkSource(&s, good, "main", 'K');
+}
+
 test "fallible slice calls evaluate once and keep the caller's mutable borrow" {
     var s = Session.init(gpa);
     defer s.deinit();

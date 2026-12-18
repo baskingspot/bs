@@ -12,7 +12,6 @@ const Inst = @import("frontend").Zir.Inst;
 const import_path = @import("import_path");
 const namespace = @import("local_namespace");
 const names = @import("names");
-const switch_cases = @import("switch_cases");
 
 const Program = @import("Program.zig");
 
@@ -275,82 +274,20 @@ pub const Namespace = struct {
     }
 };
 
-fn builtinNamespace(p: *const Program, start: @FieldType(names.Path, "start")) bool {
-    return switch (start) {
-        .import => |path| std.mem.eql(u8, path, "builtin"),
-        .decl => |name| p.isBuiltin(name),
-    };
-}
-
 pub fn platformComparison(files: *const Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
     var query = backend.query(&p.zir, i) orelse return null;
-    query.subject = unalias(p, query.subject, aliases) catch return null;
+    query.subject = p.unalias(query.subject, aliases) catch return null;
     const comparison = query.bind(&p.zir, files.abi) orelse return null;
-    if (!builtinNamespace(p, comparison.namespace)) return null;
+    if (!p.builtinNamespace(comparison.namespace)) return null;
     return comparison;
 }
 
-// Namespace and scalar reads replay from the original path on every edit.
-// In a function body, record the declarations used to fold a target query.
-pub const alias_limit = 64;
-
-pub fn unalias(p: *const Program, operand: Inst.Ref, aliases: ?*std.ArrayList(usize)) !Inst.Ref {
-    var ref = operand;
-    for (0..alias_limit) |_| {
-        const i = ref.toIndex() orelse return ref;
-        if (p.tag(i) != .decl_val and p.tag(i) != .decl_ref) return ref;
-        const index = p.decls.getIndex(p.data(i).str_tok.get(p.zir)) orelse return error.UnknownNamespace;
-        const decl = p.decls.values()[index];
-        try p.checkDecl(decl);
-        if (decl.type_body != null) return error.UnsupportedExpression;
-        ref = (try p.scalarInit(decl, null)).operand;
-        if (aliases) |list| list.appendAssumeCapacity(index);
-    }
-    return error.NameTooDeep;
-}
-
-pub fn cpuNamespace(p: *const Program, operand: Inst.Ref, aliases: *std.ArrayList(usize)) ?@FieldType(names.Path, "start") {
-    const value = unalias(p, operand, aliases) catch return null;
-    var scratch: [2][]const u8 = undefined;
-    const path = names.read(&p.zir, value, null, &scratch) catch return null;
-    if (path.fields.len == 0 or !std.mem.eql(u8, path.fields[path.fields.len - 1], "cpu")) return null;
-    if (path.fields.len == 2 and !std.mem.eql(u8, path.fields[0], "target")) return null;
-    return if (builtinNamespace(p, path.start)) path.start else null;
-}
-
-pub fn platformOperand(files: *const Files, p: *const Program, subject: Inst.Ref, aliases: ?*std.ArrayList(usize)) !?backend.Operand {
-    const ref = try unalias(p, subject, aliases);
-    const operand = backend.readEnum(&p.zir, ref, files.abi) orelse return null;
-    return if (builtinNamespace(p, operand.namespace)) operand else null;
-}
-
-pub fn targetArm(files: *const Files, p: *const Program, i: Inst.Index) ![]const Inst.Index {
-    const block = p.zir.getSwitchBlock(i);
-    const operand = try files.platformOperand(p, block.main_operand, null) orelse return error.UnsupportedExpression;
-    const selected = switch (operand.field) {
-        .boolean => unreachable,
-        inline else => |key| try switch_cases.selectEnum(p.zir, block, key),
-    };
-    return selected.body;
-}
-
 fn condition(files: *const Files, p: *const Program, operand: Inst.Ref) !bool {
-    const ref = try unalias(p, operand, null);
+    const ref = try p.unalias(operand, null);
     if (ref == .bool_true or ref == .bool_false) return ref == .bool_true;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     const cmp = files.platformComparison(p, i, null) orelse return error.UnsupportedExpression;
     return (try cmp.resolve(.builtin)).?;
-}
-
-fn checkSelector(p: *const Program, body: []const Inst.Index, result: Inst.Index) !void {
-    for (body[0 .. body.len - 1]) |inst| {
-        if (inst == result) continue;
-        switch (p.tag(inst)) {
-            .decl_val, .decl_ref, .ref, .import, .field_ptr, .field_ptr_load, .enum_literal, .cmp_eq, .cmp_neq, .dbg_stmt => {},
-            .field_call => if (p.callStatement(inst)) return error.UnsupportedExpression,
-            else => return error.UnsupportedExpression,
-        }
-    }
 }
 
 /// Keep the selected body's instructions so consumers still check effects.
@@ -363,12 +300,12 @@ pub fn selectedBody(files: *const Files, p: *const Program, init_body: []const I
             .block, .block_inline, .switch_block => {},
             else => return body,
         }
-        try checkSelector(p, body, i);
+        try p.checkSelector(body, i);
         if (p.tag(i) == .switch_block) {
-            body = try files.targetArm(p, i);
+            body = try p.targetArm(files.abi, i);
         } else {
             const branch = try p.conditional(i);
-            try checkSelector(p, p.blockBody(i), i);
+            try p.checkSelector(p.blockBody(i), i);
             body = if (try files.condition(p, branch.condition)) branch.yes else branch.no;
         }
     }
@@ -525,14 +462,18 @@ pub fn checkMainParameter(files: *Files, scratch: Allocator, ref: Inst.Ref, reac
     return error.NameTooDeep;
 }
 
-/// Compare the resolved struct instruction with the one Zig startup uses.
-pub fn checkMinimal(files: *Files, scratch: Allocator, file: *const File, value: Inst.Ref, reached: *std.ArrayList(Namespace)) !void {
-    if (import_path.stdRelative(file.path) == null) return error.UnsupportedEntry;
+pub fn minimalDecl(files: *Files, scratch: Allocator, reached: *std.ArrayList(Namespace)) !ScalarDecl {
     var origin: Origin = .empty;
-    const expected = try files.bind(.scalar, scratch, files.by_path.values()[0], .{
+    return files.bind(.scalar, scratch, files.by_path.values()[0], .{
         .start = .{ .import = "std" },
         .fields = &.{ "process", "Init", "Minimal" },
     }, reached, &origin);
+}
+
+/// Compare the resolved struct instruction with the one Zig startup uses.
+pub fn checkMinimal(files: *Files, scratch: Allocator, file: *const File, value: Inst.Ref, reached: *std.ArrayList(Namespace)) !void {
+    if (import_path.stdRelative(file.path) == null) return error.UnsupportedEntry;
+    const expected = try files.minimalDecl(scratch, reached);
     if (file != expected.file or value != try file.program.result(expected.decl.value_body orelse return error.UnsupportedEntry)) return error.UnsupportedEntry;
 }
 

@@ -171,6 +171,79 @@ test "for over the argument tail visits empty and repeated strings in order" {
     try testing.expectEqual(202, try graph.execute(&.{ argv, 4, 0, 0 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
 }
 
+test "startup table methods follow the declared field type and read both words" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestMain("tool.zig");
+    try testing.expectEqualStrings("std:std.zig", (try s.supply(
+        \\pub fn main(ctx: @import("std").process.Init.Minimal) u8 {
+        \\    return ctx.args.second();
+        \\}
+    )).?);
+    try testing.expectEqualStrings("std:platform.zig", (try s.supply("pub const process = @import(\"platform.zig\");")).?);
+    try testing.expectEqualStrings("std:table.zig", (try s.supply(
+        \\const Table = @import("table.zig");
+        \\pub const Init = struct { pub const Minimal = struct { args: Table }; };
+    )).?);
+    try testing.expectEqual(null, try s.supply(
+        \\const Table = @This();
+        \\items: []const [*:0]const u8,
+        \\pub fn second(t: Table) u8 {
+        \\    if (t.items.len < 2) return 42;
+        \\    return t.items[1][0];
+        \\}
+    ));
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const argv = try mem.alloc(16, 8);
+    try mem.store(argv + 8, 8, try mem.input("K\x00", 1));
+    const graph = try tests.prepareGraph(&s, "tool.zig:main", &mem);
+    var stack: [2]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{ argv, 1, 0, 0 }, &stack, &scratch, .{ .blocks = 16 }, &mem));
+    try testing.expectEqual('K', try graph.execute(&.{ argv, 2, 0, 0 }, &stack, &scratch, .{ .blocks = 16 }, &mem));
+}
+
+test "named pointer receivers advance a target-selected string table without mutating copies" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try supplyMain(&s,
+        \\const os = @import("builtin").os.tag;
+        \\const Table = switch (os) {
+        \\    .windows => []const u16,
+        \\    .freestanding, .other => void,
+        \\    else => []const [*:0]const u8,
+        \\};
+        \\const Cursor = struct {
+        \\    rest: Table,
+        \\    fn advance(self: *Cursor) bool {
+        \\        if (self.rest.len == 0) return false;
+        \\        self.rest = self.rest[1..];
+        \\        return true;
+        \\    }
+        \\};
+        \\pub fn main(ctx: @import("std").process.Init.Minimal) u8 {
+        \\    const original = Cursor{ .rest = ctx.args.vector };
+        \\    var it = original;
+        \\    if (!it.advance()) return 1;
+        \\    if (!it.advance()) return 2;
+        \\    if (it.rest.len == 0) return 3;
+        \\    return original.rest[1][0] + it.rest[0][0];
+        \\}
+    , "pub const Init = struct { pub const Minimal = struct {}; };");
+    var cells: [256]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const argv = try mem.alloc(24, 8);
+    try mem.store(argv + 8, 8, try mem.input("\x00", 1));
+    try mem.store(argv + 16, 8, try mem.input("Z\x00", 1));
+    const graph = try tests.prepareGraph(&s, "tool.zig:main", &mem);
+    var stack: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    for ([_]u8{ 1, 2, 3, 'Z' }, 0..) |expected, argc| {
+        try testing.expectEqual(expected, try graph.execute(&.{ argv, argc, 0, 0 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+    }
+}
+
 test "generic calls keep Minimal, borrowed record fields and enum results distinct after failed edits" {
     var s = Session.init(gpa);
     defer s.deinit();
