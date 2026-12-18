@@ -135,6 +135,20 @@ pub fn FloatType(comptime w: Width) type {
     };
 }
 
+pub fn mulAddBits(width: Width, a: u64, b: u64, c: u64) u64 {
+    switch (width) {
+        inline .dword, .qword => |w| {
+            const U = @Int(.unsigned, @backingInt(w));
+            const F = FloatType(w);
+            const x: F = @bitCast(@as(U, @truncate(a)));
+            const y: F = @bitCast(@as(U, @truncate(b)));
+            const z: F = @bitCast(@as(U, @truncate(c)));
+            return @as(U, @bitCast(@mulAdd(F, x, y, z)));
+        },
+        else => unreachable,
+    }
+}
+
 pub const FloatUnary = enum {
     sqrt,
     floor,
@@ -518,6 +532,7 @@ pub const Value = struct {
         quotient_high,
         check_exact: Ref,
         float_unary: struct { op: FloatUnary, operand: Ref },
+        mul_add: [3]Ref,
         float_binary: struct { op: FloatOp, lhs: Ref, rhs: Ref },
         float_compare: struct { op: std.math.CompareOperator, lhs: Ref, rhs: Ref },
         float_cast: Ref,
@@ -1000,6 +1015,10 @@ pub const Function = struct {
                     if (tag == .binary and b.bits != 0 and (Width.forBits(b.bits) != lhs or b.bits >= @backingInt(lhs) or !b.op.supportsPadding())) return error.WidthMismatch;
                     if (lhs != rhs or v.width != (if (tag == .float_compare) .byte else lhs)) return error.WidthMismatch;
                 },
+                .mul_add => |args| {
+                    if (v.width != .dword and v.width != .qword) return error.WidthMismatch;
+                    for (args) |arg| if (try f.widthOf(chain, index, i, arg) != v.width) return error.WidthMismatch;
+                },
                 .float_unary => |u| {
                     const from = try f.widthOf(chain, index, i, u.operand);
                     if (from != v.width or from == .byte) return error.WidthMismatch;
@@ -1239,6 +1258,7 @@ pub const Function = struct {
                         return null;
                     },
                     .float_unary => |u| u.op.bits(v.width, scratch[u.operand], folded),
+                    .mul_add => |a| mulAddBits(v.width, scratch[a[0]], scratch[a[1]], scratch[a[2]]),
                     inline .float_binary, .float_compare => |b| evalFloat(f.values[b.lhs].width, b.op, scratch[b.lhs], scratch[b.rhs], folded),
                     .float_from_int => |c| blk: {
                         const bits = scratch[c.operand];

@@ -692,9 +692,9 @@ test "isolated blockers follow the failing declaration across files and reset be
         \\    @compileError("first");
         \\}
         \\pub fn wide(x: u256) void { _ = x; }
-        \\pub fn run(x: f32) f32 {
+        \\pub fn run(x: f16) f16 {
         \\    return 1.0 +
-        \\        @mulAdd(f32, x, x, x);
+        \\        @mulAdd(f16, x, x, 1);
         \\}
     });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/a.zig", .data =

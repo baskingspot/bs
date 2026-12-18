@@ -117,6 +117,7 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
         for (body.values, 0..) |v, site| {
             const runtime: ?[]const u8 = switch (v.kind) {
                 .float_unary => |u| u.op.libcall(v.width),
+                .mul_add => if (v.width == .dword) "fmaf" else "fma",
                 .divmod => "__udivmodti4",
                 else => null,
             };

@@ -2954,7 +2954,7 @@ fn defaultZigLibDir(b: *std.Build) []const u8 {
 /// Use the pinned compiler_rt's range reduction and rounding without a system
 /// libm. Retain only the scalar entry points bs2 calls and their dependencies.
 fn mathRuntime(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
-    const ops = .{ "sin", "cos", "tan", "exp", "exp2", "log", "log2", "log10" };
+    const ops = .{ "sin", "cos", "tan", "exp", "exp2", "log", "log2", "log10", "fma" };
     const rt = b.addObject(.{ .name = "compiler_rt", .use_llvm = true, .root_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ zig_lib_dir, "compiler_rt.zig" }) },
         .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 } }),

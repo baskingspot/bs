@@ -349,9 +349,9 @@ test "unsupported nested expression follows the imported function across revisio
     };
     const good = "pub fn run(x: f32) f32 { return x; }";
     const bad =
-        \\pub fn run(x: f32) f32 {
+        \\pub fn run(x: f16) f16 {
         \\    return 1.0 +
-        \\        @mulAdd(f32, x, x, x);
+        \\        @mulAdd(f16, x, x, 1);
         \\}
     ;
     var s = Session.init(gpa);
@@ -366,7 +366,7 @@ test "unsupported nested expression follows the imported function across revisio
         try testing.expectError(error.UnsupportedExpression, s.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = source } }, "main"));
         const d = s.diagnostic orelse return error.ExpectedDiagnostic;
         try testing.expect(s.failed_decl == null);
-        try testing.expectEqualStrings("@mulAdd(f32, x, x, x)", source[d.span.start..d.span.end]);
+        try testing.expectEqualStrings("@mulAdd(f16, x, x, 1)", source[d.span.start..d.span.end]);
         try testing.expectEqual(d.span.start, d.span.main);
         var buf: [128]u8 = undefined;
         var w = Io.Writer.fixed(&buf);

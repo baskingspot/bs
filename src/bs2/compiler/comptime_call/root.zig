@@ -131,7 +131,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
         .as_node, .builtin_call, .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
-        .int, .int_big, .shl, .shr, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
+        .int, .int_big, .shl, .shr, .abs, .negate, .add, .sub, .mul, .mul_add, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {
             .round_op, .ret_addr, .min_multi, .max_multi => {},
             else => return null,
@@ -150,7 +150,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
         .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},
         .int_type, .as_node, .bitcast, .float_cast, .float_from_int, .shl, .shr, .typeof_log2_int_type, .as_shift_operand => {},
-        .sqrt, .floor, .ceil, .trunc, .round => {},
+        .sqrt, .floor, .ceil, .trunc, .round, .mul_add => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
             .std_lang_value => if (zir.instructions.items(.data)[@backingInt(i)].extended.small != @backingInt(Inst.StdLangValue.call_modifier)) return error.UnsupportedBody,
             .float_op_result_ty, .round_op_ty, .round_op, .ret_addr, .min_multi, .max_multi => {},

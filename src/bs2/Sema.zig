@@ -4731,6 +4731,15 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         for (op.refs) |arg| try fold.include(try s.scalarExpr(file, arg, walk, depth + 1, baseline), op.minimum);
         return fold.result();
     };
+    if (ref.toIndex()) |i| if (p.tag(i) == .mul_add) {
+        const args = p.zir.extraData(Inst.MulAdd, p.data(i).pl_node.payload_index).data;
+        const a = try s.scalarExpr(file, args.mulend1, walk, depth + 1, baseline);
+        const b = try s.scalarExpr(file, args.mulend2, walk, depth + 1, baseline);
+        const c = try s.scalarExpr(file, args.addend, walk, depth + 1, baseline);
+        if (c != .float or c.float.width == .word) return error.UnsupportedExpression;
+        const w = c.float.width;
+        return .{ .float = .{ .width = w, .bits = ir.mulAddBits(w, try a.floatBits(w, false), try b.floatBits(w, false), c.float.bits) } };
+    };
     if (ref.toIndex()) |i| if (FloatBuiltin.read(p, i)) |b| {
         var value = try s.scalarExpr(file, b.operand, walk, depth + 1, baseline);
         if (!value.isFloat()) return error.TypeMismatch;
@@ -8303,6 +8312,17 @@ fn floatUnary(s: *Sema, op: ir.FloatUnary, operand: ir.Ref) !ir.Ref {
     return s.add(.{ .width = input.width, .kind = .{ .float_unary = .{ .op = op, .operand = operand } } });
 }
 
+fn mulAddLane(s: *Sema, a: ir.Ref, b: ir.Ref, c: ir.Ref) !ir.Ref {
+    const w = s.values.items[c].width;
+    const x = s.values.items[a].kind;
+    const y = s.values.items[b].kind;
+    const z = s.values.items[c].kind;
+    if (x == .constant and y == .constant and z == .constant)
+        return s.add(.{ .width = w, .kind = .{ .constant = ir.mulAddBits(w, x.constant, y.constant, z.constant) } });
+    try s.bindMath(if (w == .dword) "fmaf" else "fma");
+    return s.add(.{ .width = w, .kind = .{ .mul_add = .{ a, b, c } } });
+}
+
 fn floatSign(s: *Sema, operand: ir.Ref, absolute: bool) !ir.Ref {
     const width = s.values.items[operand].width;
     const magnitude = width.mask() >> 1;
@@ -8339,6 +8359,29 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     if (ref.toIndex()) |i| if (Extrema.read(p, i)) |op| {
         const value = try s.minMax(op, depth);
         return if (value == .undef) error.Uninitialized else value;
+    };
+    if (ref.toIndex()) |i| if (p.tag(i) == .mul_add) {
+        // AstGen coerces only the addend. Evaluate in source order before
+        // using its type to coerce both factors.
+        const args = p.zir.extraData(Inst.MulAdd, p.data(i).pl_node.payload_index).data;
+        const a = try s.infer(args.mulend1, depth + 1, null);
+        const b = try s.infer(args.mulend2, depth + 1, null);
+        const c = try s.infer(args.addend, depth + 1, null);
+        if (c == .float_vector) {
+            const len = vectorLen(c);
+            const elem = s.vectorElement(c).scalar;
+            if (elem.float == .word) return error.UnsupportedExpression;
+            const x = try s.coerceLanes(a, len, elem);
+            const y = try s.coerceLanes(b, len, elem);
+            const lanes = try s.arena.alloc(ir.Ref, len);
+            for (x.float_vector, y.float_vector, c.float_vector, lanes) |lhs, rhs, addend, *lane|
+                lane.* = try s.mulAddLane(lhs, rhs, addend);
+            return .{ .float_vector = lanes };
+        }
+        if (c != .float) return error.UnsupportedExpression;
+        const w = s.values.items[c.float].width;
+        if (w == .word) return error.UnsupportedExpression;
+        return .{ .float = try s.mulAddLane(try s.coerceFloat(a, w), try s.coerceFloat(b, w), c.float) };
     };
     if (ref.toIndex()) |i| if (FloatBuiltin.read(p, i)) |b| {
         const dest_width = if (b.dest) |dest| blk: {
@@ -23242,7 +23285,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     if (ref == .zero_usize or ref == .one_usize) return Operand.typed(usize_type, try s.add(.{ .width = .qword, .kind = .{ .constant = @intFromBool(ref == .one_usize) } }));
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
-    if (FloatBuiltin.read(p, i) != null or p.tag(i) == .int_from_float or (arg_type != null and (p.tag(i) == .float or p.tag(i) == .float128))) {
+    if (FloatBuiltin.read(p, i) != null or p.tag(i) == .mul_add or p.tag(i) == .int_from_float or (arg_type != null and (p.tag(i) == .float or p.tag(i) == .float128))) {
         const value = try s.infer(ref, depth, if (arg_type) |ty| .{ .integer = ty } else null);
         return if (arg_type != null) s.coerceIntegerOperand(value) else s.integerOperand(ref, value);
     }

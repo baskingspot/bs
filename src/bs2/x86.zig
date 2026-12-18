@@ -117,7 +117,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .divmod or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
+                            if (body.kind == .call or body.kind == .divmod or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null))
                             {
                                 f.args_intact = false;
@@ -192,7 +192,7 @@ const Frame = struct {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.args_intact = false;
                     },
-                    .divmod => |args| {
+                    inline .divmod, .mul_add => |args| {
                         for (args) |ref| try f.use(ref, true);
                         f.relocations += 1;
                         f.args_intact = false;
@@ -1458,6 +1458,16 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (args.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
                 .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand, rel32, &relocation),
+                .mul_add => |args| {
+                    for (args, 0..) |arg, reg| {
+                        try e.load(arg);
+                        try e.toXmm(v.width, @fromBackingInt(@as(u3, @intCast(reg))));
+                    }
+                    try e.put(.{ .call_rel32 = 0 });
+                    rel32[relocation] = e.bytes.items.len - 4;
+                    relocation += 1;
+                    try e.fromXmm(v.width, .xmm0);
+                },
                 .float_binary => |b| if (v.width == .word) try e.halfBinary(b.op, b.lhs, b.rhs) else {
                     // MIN/MAX choose their source on ties and unordered pairs.
                     // Put lhs there, restoring rhs from RAX only if lhs is NaN.

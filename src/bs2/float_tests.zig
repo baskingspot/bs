@@ -53,6 +53,30 @@ test "unordered float lanes, signed zeros and the smallest half subnormal" {
     try checkFloatProgram(source);
 }
 
+test "mulAdd keeps the product residual at comptime and across runtime lane calls" {
+    // (1 + d)(1 - d) - 1 = -d². Rounding the product first gives 1.
+    try checkFloatProgram(
+        \\const folded = @mulAdd(f32, 0x1.000002p0, 0x1.fffffcp-1, -1);
+        \\fn check(a: f32, b: f32, c: f32, x: f64, y: f64, z: f64) u8 {
+        \\    if (@mulAdd(f32, a, b, c) != -0x1p-46) return 1;
+        \\    if (@mulAdd(f64, x, y, z) != -0x1p-104) return 2;
+        \\    const V = @Vector(2, f32);
+        \\    const pair = @mulAdd(V, V{ a, c }, V{ b, 3 }, V{ c, 7 });
+        \\    if (pair[0] != -0x1p-46 or pair[1] != 4) return 3;
+        \\    const W = @Vector(2, f64);
+        \\    const other = @mulAdd(W, W{ z, x }, W{ 2, y }, W{ 7, z });
+        \\    if (other[0] != 5 or other[1] != -0x1p-104) return 4;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 {
+        \\    if (folded != -0x1p-46) return 5;
+        \\    const f = comptime @mulAdd(f64, 0x1.0000000000001p0, 0x1.ffffffffffffep-1, -1);
+        \\    if (f != -0x1p-104) return 6;
+        \\    return check(0x1.000002p0, 0x1.fffffcp-1, -1, 0x1.0000000000001p0, 0x1.ffffffffffffep-1, -1);
+        \\}
+    );
+}
+
 test "vector math rebinds local storage between calls across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
