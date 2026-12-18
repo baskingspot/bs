@@ -117,7 +117,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
         .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
-        .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
+        .int, .int_big, .shl, .shr, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {
             .round_op, .ret_addr, .min_multi, .max_multi => {},
             else => return null,
@@ -130,11 +130,12 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
     // Scalar roots were checked above. A shuffle mask still needs its root checked.
     const operands = if (mask) body[0 .. body.len - 1] else body[0 .. body.len - 2];
     for (operands) |i| switch (tags[@backingInt(i)]) {
+        .typeof, .elem_type => {},
         .vector_type, .validate_array_init_ty, .array_init_elem_type, .array_init, .splat_op_result_ty, .splat, .int_cast => if (!mask) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},
-        .int_type, .as_node, .bitcast, .float_cast, .float_from_int => {},
+        .int_type, .as_node, .bitcast, .float_cast, .float_from_int, .shl, .shr, .typeof_log2_int_type, .as_shift_operand => {},
         .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
             .float_op_result_ty, .round_op_ty, .round_op, .ret_addr, .min_multi, .max_multi => {},

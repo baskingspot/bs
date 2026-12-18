@@ -704,6 +704,7 @@ pub fn storageWidth(ty: Int) ir.Width {
 }
 
 pub const Payload = union(enum) {
+    void_value,
     boolean,
     integer: Int,
     float: ir.Width,
@@ -719,6 +720,8 @@ pub const Payload = union(enum) {
 
     pub fn scalar(ty: Payload) Scalar {
         return switch (ty) {
+            // Only the presence bit matters. Use the private zero-bit carrier.
+            .void_value => .{ .integer = zero_bit },
             .boolean => .boolean,
             .integer => |int| .{ .integer = int },
             .float => |width| .{ .float = width },
@@ -1665,6 +1668,7 @@ pub const Vector = struct { len: u32, lane: Lane };
 pub const TypeValue = union(enum) {
     ref: Inst.Ref,
     optional_comptime_int,
+    optional: Payload,
     small: Int,
     layout_int: Int,
     vector: Vector,
@@ -1675,7 +1679,7 @@ pub const TypeValue = union(enum) {
 
     pub fn vectorLane(ty: TypeValue) !Lane {
         const lane: Lane = switch (ty) {
-            .pointer, .single_pointer, .array, .array_pointer, .vector, .optional_comptime_int => return error.UnsupportedSignature,
+            .pointer, .single_pointer, .array, .array_pointer, .vector, .optional_comptime_int, .optional => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -1697,10 +1701,11 @@ pub const TypeValue = union(enum) {
     // Interpreter words preserve the union tag and identity, including
     // distinct C types with identical storage. Never encode file-local refs.
     pub fn identity(ty: TypeValue) !u64 {
-        if (!ty.is(.comptime_int_type) and !ty.is(.type_type)) _ = try ty.scalar();
+        if (!ty.is(.comptime_int_type) and !ty.is(.type_type) and !ty.is(.void_type)) _ = try ty.scalar();
         return switch (ty) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
+            .optional => error.UnsupportedSignature,
             .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .array_pointer, .vector => unreachable,
         };
     }
@@ -1714,6 +1719,7 @@ pub const TypeValue = union(enum) {
         return switch (ty) {
             .ref => |ref| if (floatWidth(ref)) |width| .{ .float = width } else Scalar.fromRef(ref),
             .small => |int| .{ .integer = int },
+            .optional => |payload| .{ .optional = payload },
             .pointer, .single_pointer, .array, .array_pointer, .vector, .layout_int, .optional_comptime_int => error.UnsupportedSignature,
         };
     }
@@ -3367,6 +3373,7 @@ pub fn optionalPayload(p: *const Program, ref: Inst.Ref) !?Payload {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
     const child = p.data(i).un_node.operand;
+    if (child == .void_type) return .void_value;
     if (child == .bool_type) return .boolean;
     if (floatWidth(child)) |width| {
         const payload = try Payload.fromScalar(.{ .float = width });
@@ -3609,7 +3616,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
             const elem = try c.factory.capturedArgument(p, body[0]);
             if (elem == .pointer) return .{ .optional_slice = Result.fromSlice(elem.pointer).slice };
-            return .{ .scalar = .{ .optional = if (elem.is(.bool_type)) .boolean else .{ .integer = try elem.integer() } } };
+            return .{ .scalar = .{ .optional = if (elem.is(.void_type)) .void_value else try Payload.fromScalar(try elem.scalar()) } };
         }
         return c.factory.capturedPointer(p, body[0], body[1].toRef());
     };
@@ -4191,7 +4198,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .bit_not, .shr, .typeof_log2_int_type, .as_shift_operand => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {},
-        .size_of, .align_of, .bit_size_of, .offset_of, .bit_offset_of, .str, .array_type, .array_type_sentinel, .vector_type, .int_type, .ptr_type => {},
+        .size_of, .align_of, .bit_size_of, .offset_of, .bit_offset_of, .str, .array_type, .array_type_sentinel, .vector_type, .int_type, .ptr_type, .optional_type => {},
         else => return error.UnsupportedExpression,
     };
     return result_ref;
@@ -4561,10 +4568,11 @@ pub fn conditional(p: *const Program, i: Inst.Index) !iteration.Branch {
     // A capture's debug binding isn't a source statement. Uses still
     // refer directly to the projection, including in comptime scopes
     // where AstGen omits the debug binding.
-    if (yes.len >= 2 and p.tag(yes[0]) == .optional_payload_unsafe) {
+    if (yes.len >= 2 and (p.tag(yes[0]) == .optional_payload_unsafe or p.tag(yes[0]) == .optional_payload_unsafe_ptr)) {
         if (try p.captureBinding(yes)) |binding| {
             const test_inst = cond.condition.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(test_inst) != .is_non_null or p.data(test_inst).un_node.operand != p.data(yes[0]).un_node.operand) return error.UnsupportedExpression;
+            const test_tag: Inst.Tag = if (p.tag(yes[0]) == .optional_payload_unsafe) .is_non_null else .is_non_null_ptr;
+            if (p.tag(test_inst) != test_tag or p.data(test_inst).un_node.operand != p.data(yes[0]).un_node.operand) return error.UnsupportedExpression;
             cond.yes = yes[binding + 1 ..];
             if (cond.yes.len == 0) return error.UnsupportedExpression;
         }

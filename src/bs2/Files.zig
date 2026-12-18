@@ -266,14 +266,17 @@ pub const Decl = struct {
                 try writeScalar(writer, ptr.child);
             },
             .pointer => |ptr| try writer.print("P{d}:{d}:{d}", .{ @backingInt(ptr.passing()), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0, @backingInt(ptr.child) }),
+            .optional => |payload| try writeScalar(writer, .{ .optional = payload }),
             .optional_comptime_int => try writer.writeByte('?'),
             .vector => unreachable,
         }
     }
 
     fn writeScalar(writer: *Io.Writer, ty: Program.Scalar) !void {
-        switch (ty) {
-            .optional => return error.UnsupportedSignature,
+        if (ty == .optional and ty.optional == .void_value) return writer.writeAll("Ov");
+        if (ty == .optional) try writer.writeByte('O');
+        switch (if (ty == .optional) ty.optional.scalar() else ty) {
+            .optional => unreachable,
             .float => |width| try writer.print("r{d}", .{@backingInt(width)}),
             .boolean => try writer.writeByte('b'),
             .integer => |int| try writer.print("i{d}", .{@backingInt(int)}),

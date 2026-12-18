@@ -9,6 +9,154 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional locals keep presence separate from payload writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(take: bool) u8 {
+        \\    var x: ?u8 = null;
+        \\    if (take) x = 12;
+        \\    if (take) x.? += 3;
+        \\    return x orelse 8;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: ?bool = false;
+        \\    const p = &x.?;
+        \\    x = null;
+        \\    p.* = true;
+        \\    if (x != null) unreachable;
+        \\    return pick(true) * 10 + pick(false);
+        \\}
+    , "start", 158);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: ?bool = null;
+        \\    x.? = true;
+        \\    return 0;
+        \\}
+    , "start", error.ReachedUnreachable);
+}
+
+test "inline iterations share the comptime optional but snapshot each load" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime var pos: ?comptime_int = null;
+        \\    inline for ("ab") |b| {
+        \\        pos = b;
+        \\        const saved = pos;
+        \\        pos.? = 9;
+        \\        if (saved == pos or pos != 9) @compileError("bad store");
+        \\    }
+        \\    return pos.?;
+        \\}
+    , "start", 9);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime var pos: ?comptime_int = 1 << 192;
+        \\    inline for ("ab", 0..) |b, i| {
+        \\        const saved = pos;
+        \\        pos.? = (1 << 192) + @as(comptime_int, b);
+        \\        if (saved == pos or pos != (1 << 192) + 97 + @as(comptime_int, i)) @compileError("bad spill");
+        \\    }
+        \\    return pos.? - (1 << 192);
+        \\}
+    , "start", 98);
+}
+
+test "optional type peers resolve in either order without reordering comparisons" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime T: type, n: T, take: bool) u8 {
+        \\    var x: ?T = null;
+        \\    if (take) x = n;
+        \\    if (@TypeOf(x, 2) != ?T or @TypeOf(2, x) != ?T) unreachable;
+        \\    if (@TypeOf(null, n) != ?T) unreachable;
+        \\    const y = if (take) 2 else x;
+        \\    return y orelse 7;
+        \\}
+        \\export fn start() u8 {
+        \\    var state: u8 = 0;
+        \\    _ = left: {
+        \\        state += 1;
+        \\        break :left @as(u8, 0);
+        \\    } != right: {
+        \\        if (state != 1) unreachable;
+        \\        state += 2;
+        \\        break :right @as(?u8, 0);
+        \\    };
+        \\    return state + pick(u8, 9, true) * 10 + pick(u8, 9, false);
+        \\}
+    , "start", 30);
+}
+
+test "typed optional records retain the old value across a guarded replacement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn pick(take: bool) u8 {
+        \\    var x: ?Item = if (take) Item{ .n = 4 } else null;
+        \\    const old = x;
+        \\    if (!take) x = Item{ .n = 8 };
+        \\    if ((old != null) != take) unreachable;
+        \\    return x.?.n;
+        \\}
+        \\export fn start() u8 { return pick(true) * 10 + pick(false); }
+    , "start", 48);
+}
+
+test "an undefined void payload is present in a generic optional result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Factory(comptime T: type) type {
+        \\    return struct {
+        \\        fn empty() ?T { return null; }
+        \\        fn full() ?T { return @as(T, undefined); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (Factory(void).empty() != null) unreachable;
+        \\    return if (Factory(void).full() != null) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "optional record joins keep nested nulls and snapshot mutable payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(a: bool, b: bool) u8 {
+        \\    const Item = struct { n: u8 };
+        \\    var item = Item{ .n = 3 };
+        \\    const x = if (a) item else if (b) Item{ .n = 7 } else null;
+        \\    item.n = 9;
+        \\    if (@TypeOf(x) != ?Item) unreachable;
+        \\    return if (x) |v| v.n else 1;
+        \\}
+        \\export fn start() u8 { return pick(true, false) * 10 + pick(false, true) + pick(false, false); }
+    , "start", 38);
+}
+
+test "wide optional assignments join null and payload without losing high bits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(a: bool, n: u64) u8 {
+        \\    var x: ?u64 = if (a) n else null;
+        \\    const y = if (a) x else n;
+        \\    if (!a) x = if (n == 0) null else n;
+        \\    if (y != n) unreachable;
+        \\    if (x) |v| return if (v == n) 1 else unreachable;
+        \\    return 3;
+        \\}
+        \\export fn start() u8 { return pick(true, 0) + pick(false, 0) + pick(false, 0xffffffffffffffff); }
+    , "start", 5);
+}
+
 test "conditional values exclude loop exits on either side and skip dead peers" {
     var s = Session.init(gpa);
     defer s.deinit();

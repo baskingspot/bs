@@ -43,6 +43,10 @@ pub const Number = union(enum) {
     small: Small,
     spill: Spill,
 
+    pub fn clone(n: Number, arena: Allocator) !Number {
+        return if (n == .spill) .{ .spill = try n.spill.clone(arena) } else n;
+    }
+
     // ZIR holds unaligned native limbs. Never borrow its storage.
     pub fn fromBytes(arena: Allocator, bytes: []const u8) !Number {
         if (bytes.len > max_bits / 8) return error.BudgetExceeded;
