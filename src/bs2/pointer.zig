@@ -31,6 +31,37 @@ pub const Pointer = struct {
 
 pub const Type = struct { passing: Passing, elem: Inst.Ref };
 
+pub fn byteAlignment(n: Int.Literal) !std.mem.Alignment {
+    const bytes = std.math.cast(u29, n) orelse return error.OutOfRange;
+    if (!std.math.isPowerOfTwo(bytes)) return error.OutOfRange;
+    return .fromByteUnits(bytes);
+}
+
+pub const Aligned = struct {
+    child: Int,
+    size: Size,
+    is_const: bool,
+    alignment: Inst.Ref,
+
+    pub fn resolve(ty: Aligned, alignment: std.mem.Alignment) !Info {
+        return Info.init(ty.child, ty.size, .{ .is_const = ty.is_const, .alignment = alignment });
+    }
+};
+
+pub fn aligned(zir: *const Zir, ty: @FieldType(Inst.Data, "ptr_type")) !Aligned {
+    var flags = ty.flags;
+    flags.is_mutable = false;
+    flags.has_align = false;
+    if (!ty.flags.has_align or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedExpression;
+    const extra = zir.extraData(Inst.PtrType, ty.payload_index);
+    return .{
+        .child = try Program.intType(extra.data.elem_type),
+        .size = ty.size,
+        .is_const = !ty.flags.is_mutable,
+        .alignment = zir.refSlice(extra.end, 1)[0],
+    };
+}
+
 pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     return decodeParameter(zir, ref, false);
 }

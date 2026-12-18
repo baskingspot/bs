@@ -35,6 +35,53 @@ fn reflectionFiles(root: [:0]const u8) [3]Session.Source {
     };
 }
 
+test "dependent comptime arguments recheck the helper and the byte at the asserted end" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn window(p: anytype, comptime bias: Width(@TypeOf(p)), n: usize) u8 {
+        \\    const result = p[1..n :0];
+        \\    return result[0] + result[result.len] + bias;
+        \\}
+        \\export fn start() u8 {
+        \\    const bytes: [:0]const u8 = "xR3";
+        \\    return window(bytes.ptr, 7, 3);
+        \\}
+    ;
+    const width = "fn Width(comptime P: type) type { return @typeInfo(P).pointer.child; }";
+    try tests.checkSource(&s, source ++ width, "start", 'R' + 7);
+    try testing.expectError(error.ArgumentOutOfRange, s.compile(source ++ "fn Width(comptime _: type) type { return u1; }", "start"));
+    const before, const after = comptime std.mem.cut(u8, source, "7, 3").?;
+    try tests.checkSource(&s, before ++ "7, 2" ++ after ++ width, "start", error.ReachedUnreachable);
+}
+
+test "a generic sentinel view borrows the many pointer's storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const view =
+        \\fn View(comptime P: type, comptime end: u8) type {
+        \\    return @Pointer(.slice, @typeInfo(P).pointer.attrs, u8, end);
+        \\}
+        \\fn view(p: anytype, comptime end: u8, n: usize) View(@TypeOf(p), end) {
+        \\    return p[0..n :end];
+        \\}
+    ;
+    try tests.checkSource(&s, view ++
+        \\export fn start() u8 {
+        \\    const bytes: []const u8 = "*";
+        \\    return view(bytes.ptr, 0, 1)[0];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(view ++
+        \\fn borrow() [:0]const u8 {
+        \\    const a = [_]u8{42, 0};
+        \\    const bytes: []const u8 = &a;
+        \\    return view(bytes.ptr, 0, 1);
+        \\}
+        \\export fn start() u8 { return borrow()[0]; }
+    , "start"));
+}
+
 test "pointer metadata methods follow edits to the selected return" {
     var session = Session.init(gpa);
     defer session.deinit();

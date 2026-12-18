@@ -879,6 +879,11 @@ pub const Result = union(enum) {
 
     pub const Slice = struct { elem: Element, passing: pointer.Passing, alignment: ?std.mem.Alignment = null };
 
+    pub fn fromSlice(ptr: pointer.Info) Result {
+        assert(ptr.size == .slice);
+        return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment } };
+    }
+
     pub fn recordPayload(r: Result) ?*const Record {
         return switch (r) {
             .record, .optional_record => |ty| ty,
@@ -1110,7 +1115,7 @@ pub const Argument = union(enum) {
     inferred: Scalar,
     inferred_record: *const Record,
     inferred_array: FixedArray,
-    inferred_slice: pointer.Info,
+    inferred_pointer: pointer.Info,
 
     // Keep the declared type and mathematical value without an IR carrier.
     pub const WideInt = struct { ty: Int, number: Int.Literal };
@@ -1203,7 +1208,7 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
             // the original call intact for Sema after argument inference.
             const original = signature.result.type_call;
             if (context == null and depth == 0 and generic.isRegular(p.zir, index) and returnedOwner(p, p.zir.getFnInfo(index)) != null) return signature.result;
-            if (context == null and original.count == 1 and try original.typeArgument(p.zir, 0) == .type_of) return signature.result;
+            if (context == null and original.count > 0 and try original.typeArgument(p.zir, 0) == .type_of) return signature.result;
             return err;
         };
         const current = args[depth % 2][0..call.count];
@@ -1688,7 +1693,7 @@ pub const Signature = struct {
 
     // Resolve from left to right, both while emitting arguments and when
     // replaying their saved type choices against a new declaration.
-    pub fn specialize(sig: *Signature, p: *const Program, param: generic.Parameter, index: usize, resolver: anytype) !void {
+    pub fn specialize(sig: *Signature, p: *const Program, decl: Decl, param: generic.Parameter, index: usize, resolver: anytype) !void {
         const arg = sig.instance[index];
         if (arg == .wide_int) {
             if (sig.wideInt(p, param) != arg.wide_int.ty) return error.UnsupportedSignature;
@@ -1749,10 +1754,10 @@ pub const Signature = struct {
         }
         sig.aggregate_info[index] = .{ .record = null };
         sig.passing[index] = .value;
-        if (arg == .inferred_slice) {
+        if (arg == .inferred_pointer) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            sig.passing[index] = arg.inferred_slice.passing();
-            sig.scalars[index] = .{ .integer = arg.inferred_slice.child };
+            sig.passing[index] = arg.inferred_pointer.passing();
+            sig.scalars[index] = .{ .integer = arg.inferred_pointer.child };
             return;
         }
         if (param.ty == .slice) {
@@ -1786,6 +1791,11 @@ pub const Signature = struct {
             if (param.is_comptime or arg != .fixed or child != .type_arg or child.type_arg != .ref) return error.UnsupportedSignature;
             sig.passing[index] = if (ptr.writable) .writable else .read_only;
             sig.scalars[index] = .{ .integer = try intType(child.type_arg.ref) };
+            if (ptr.many_sentinel) |source| {
+                const end = sig.instance[source];
+                if (end != .value_arg or end.value_arg.bits != 0 or !std.meta.eql(end.value_arg.ty, sig.scalars[index])) return error.UnsupportedSignature;
+                sig.passing[index] = .many_z;
+            }
             return;
         }
         if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(param.ty)) |e| {
@@ -1794,6 +1804,9 @@ pub const Signature = struct {
         };
         sig.scalars[index] = if (param.is_comptime) blk: {
             if (arg != .value_arg) return error.UnsupportedSignature;
+            if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call) {
+                break :blk .{ .integer = try resolver.computedInteger(decl, param.ty.type_call, sig.instance[0..index]) };
+            }
             break :blk try p.resolveType(param.ty, sig);
         } else if (param.ty == .any_type) blk: {
             if (arg != .inferred) return error.UnsupportedSignature;
@@ -1854,10 +1867,11 @@ pub const Signature = struct {
                 return;
             }
         }
-        if (spec.result == .type_of and sig.instance[spec.result.type_of] == .inferred_slice) {
+        if (spec.result == .type_of and sig.instance[spec.result.type_of] == .inferred_pointer) {
             if (spec.wrapper != .plain) return error.UnsupportedSignature;
-            const slice = sig.instance[spec.result.type_of].inferred_slice;
-            sig.result = .{ .slice = .{ .elem = .{ .scalar = .{ .integer = slice.child } }, .passing = slice.passing(), .alignment = slice.attrs.alignment } };
+            const slice = sig.instance[spec.result.type_of].inferred_pointer;
+            if (slice.size != .slice) return error.UnsupportedSignature;
+            sig.result = .fromSlice(slice);
             return;
         }
         if (spec.result == .slice) {
@@ -1902,7 +1916,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .fixed, .inferred, .inferred_slice, .inferred_array, .inferred_record => true,
+            .fixed, .inferred, .inferred_pointer, .inferred_array, .inferred_record => true,
             .target_cpu, .type_arg, .literal, .value_arg, .wide_int, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function => false,
         };
     }
@@ -1919,7 +1933,7 @@ pub const Signature = struct {
         return .{
             .elem = if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
-            .alignment = if (sig.instance.len != 0 and sig.instance[index] == .inferred_slice) sig.instance[index].inferred_slice.attrs.alignment else null,
+            .alignment = if (sig.instance.len != 0 and sig.instance[index] == .inferred_pointer) sig.instance[index].inferred_pointer.attrs.alignment else null,
             .array_len = 0,
         };
     }
@@ -2085,7 +2099,7 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         var slots: u8 = 0;
         for (spec.params, instance, 0..) |param, arg, index| {
             errdefer site.* = .{ .parameter = index };
-            try sig.specialize(p, param, index, resolver);
+            try sig.specialize(p, decl, param, index, resolver);
             if (arg == .tuple) {
                 for (arg.tuple) |field| if (field == .runtime) {
                     slots = try afterWords(slots, 1);
@@ -2172,6 +2186,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     }
     if (body.len == 2 or body.len == 3) {
         const last = body[body.len - 2];
+        if (p.tag(last) == .ptr_type and p.data(last).ptr_type.flags.has_align and try p.result(body) == last.toRef()) {
+            if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
+            const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
+            if (ptr.size != .slice or (body.len == 3 and ptr.alignment != body[0].toRef())) return error.UnsupportedSignature;
+            return .fromSlice(try ptr.resolve(try pointer.byteAlignment(try p.integer(ptr.alignment))));
+        }
         if (p.tag(last) == .optional_type and try p.result(body) == last.toRef()) {
             if (try p.optionalSlice(last.toRef())) |slice| {
                 if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
@@ -2264,7 +2284,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
                 ref = .usize_type;
             }
         }
-        if (decl.linkage != .normal and (passing.isSlice() or passing.isMany())) return error.UnsupportedSignature;
+        if (decl.linkage != .normal and passing.isSlice()) return error.UnsupportedSignature;
+        if (external and passing.isMany()) return error.UnsupportedSignature;
         const self = if (context) |c|
             try c.factory.selfType(c.arena, p, ref)
         else if (@TypeOf(resolver) != @TypeOf(null))
@@ -2278,7 +2299,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         else if (self) |r| blk: {
             if (index != 0 or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
-        } else if (passing == .read_only or passing == .writable or passing.isMutableSlice())
+        } else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.privateScalar(ref)) |scalar| blk: {
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;

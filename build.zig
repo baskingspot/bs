@@ -282,7 +282,20 @@ pub fn build(b: *std.Build) void {
             \\    if (find(bytes, 1, 'y') != 41) return 13;
             \\    if (find(bytes, 41, 'x') != 255) return 14;
             \\    const argv = init.args.vector;
-            \\    if (argv.len != 3) return 3;
+            \\    if (argv.len != 5) return 3;
+            \\    var args = init.args.iterate();
+            \\    if (!args.skip() or !args.skip() or !args.skip()) return 15;
+            \\    var count: usize = 0;
+            \\    while (args.next()) |arg| {
+            \\        if (arg[arg.len] != 0) return 16;
+            \\        if (count == 0 and arg.len != 0) return 17;
+            \\        if (count == 1) {
+            \\            const name = std.fs.path.basename(arg);
+            \\            if (name.len != 3 or name[0] != 'a' or name[1] != 'Z' or name[2] != '7') return 18;
+            \\        }
+            \\        count += 1;
+            \\    }
+            \\    if (count != 2 or args.skip()) return 19;
             \\    const env = init.environ.block.slice;
             \\    if (env[env.len] != null) return 7;
             \\    const needle = argv[1][0];
@@ -309,6 +322,7 @@ pub fn build(b: *std.Build) void {
         smoke.addFileArg(root);
         smoke.addArgs(&.{ "--", "b" });
         smoke.addFileArg(inputs.add("needle", "b"));
+        smoke.addArgs(&.{ "", "dir/aZ7/" });
         smoke.setStdIn(.{ .bytes = "b\x00ab\n" });
         smoke.expectStdOutEqual("B\x00aB\n");
         smoke.expectExitCode(42);

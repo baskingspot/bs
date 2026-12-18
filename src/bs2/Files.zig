@@ -208,7 +208,7 @@ pub const Decl = struct {
                 const prefix = record.local().?.local_prefix.?;
                 try name.writer.print("R{d}:{s}", .{ prefix.len, prefix });
             },
-            .inferred_slice => |slice| try writeType(&name.writer, .{ .pointer = slice }),
+            .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
         };
         d.symbol = name.written();
         d.instance = args;

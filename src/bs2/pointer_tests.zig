@@ -10,7 +10,7 @@ const tests = @import("tests.zig");
 
 test "integer slice byte casts alias the selected words without changing their extent" {
     const source =
-        \\fn bytes(xs: []u16) []u8 { return @ptrCast(xs); }
+        \\fn bytes(xs: []u16) []align(2) u8 { return @ptrCast(xs); }
         \\fn edit(xs: []u16, ys: []const u16) usize {
         \\    const dst: []u8 = @ptrCast(xs);
         \\    const src: []const u8 = @ptrCast(ys);
@@ -53,6 +53,30 @@ test "integer slice byte casts alias the selected words without changing their e
     const image = try s.finish();
     defer heap.allocator().free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 22 });
+}
+
+test "aligned slice result edits update callers without extending a borrow" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head = "fn bytes(xs: []const u16) []align(";
+    const tail = ") const u8 { return @ptrCast(xs); } ";
+    const main =
+        \\export fn main() usize {
+        \\    const a = [_]u16{0x3412};
+        \\    const b = bytes(&a);
+        \\    return @typeInfo(@TypeOf(b)).pointer.attrs.@"align".? + b[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "2" ++ tail ++ main, "main", 54);
+    try tests.checkSource(&s, head ++ "1" ++ tail ++ main, "main", 53);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "4" ++ tail ++ main, "main"));
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "3" ++ tail ++ main, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "2" ++ tail ++
+        \\fn escape() []align(2) const u8 { const a = [_]u16{42}; return bytes(&a); }
+        \\export fn main() u8 { return escape()[0]; }
+    , "main"));
 }
 
 test "aligned slice coercion checks the offset and preserves aliases" {
@@ -131,6 +155,22 @@ test "byte casts preserve const and cannot return views into the current frame" 
         \\}
         \\export fn main() u8 { return bad()[0]; }
     , "main"));
+}
+
+test "exported many pointers carry one address and retain integer element access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn edit(p: [*]u16, n: usize, q: [*]const u16) u16 {
+        \\    const dst = p[0..n];
+        \\    dst[n - 1] += 9;
+        \\    return q[0..n][n - 1];
+        \\}
+        \\export fn start() u16 {
+        \\    var a = [_]u16{7, 500, 3};
+        \\    return edit(&a, 2, &a);
+        \\}
+    , "start", 509);
 }
 
 test "many pointers forward a single full-width address between scalar arguments" {
@@ -660,7 +700,8 @@ test "C signatures reject pointer results, non-ABI borrows and aggregate convent
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
         try testing.expectError(error.UnsupportedSignature, s.begin("const R = struct { x: u8 }; extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }
-    inline for (.{ "[]const u8", "R", "*bool", "**u8", "[*]u8", "[*c]volatile u8", "*volatile u8", "*allowzero u8", "*align(1) u32" }) |ty| {
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f([*]u8) u8; export fn start() u8 { return f(); }", "start"));
+    inline for (.{ "[]const u8", "R", "*bool", "**u8", "[*]bool", "[*c]volatile u8", "*volatile u8", "*allowzero u8", "*align(1) u32" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }

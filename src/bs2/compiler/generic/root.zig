@@ -18,7 +18,7 @@ pub const Type = union(enum) {
     slice: struct { parameter: ?usize, writable: bool }, // null denotes u8
     array: Array,
     reify_int: struct { params: []const Inst.Index, inst: Inst.Index },
-    pointer: struct { parameter: usize, writable: bool },
+    pointer: struct { parameter: usize, writable: bool, many_sentinel: ?usize = null },
     type_of: usize,
     type_call: Call,
     prototype: Prototype,
@@ -153,6 +153,20 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .param, .param_comptime => blk: {
                 const p = zir.extraData(Inst.Param, inst.data.pl_tok.payload_index);
                 const body = zir.bodySlice(p.end, p.data.type.body_len);
+                if (inst.tag == .param_comptime and body.len >= 4) {
+                    const expr = body[0 .. body.len - 1];
+                    const last = expr[expr.len - 1];
+                    const result = try operand(zir, param, body[body.len - 1]);
+                    if (tags[@backingInt(last)] == .call) break :blk .{ .type_call = try directCall(zir, expr, result, params[0..i]) };
+                    if (tags[@backingInt(last)] == .field_call and result == last.toRef() and tags[@backingInt(expr[expr.len - 2])] == .dbg_stmt) {
+                        for (expr[0 .. expr.len - 2]) |step| switch (tags[@backingInt(step)]) {
+                            .decl_ref, .field_ptr => {},
+                            else => return error.UnsupportedSignature,
+                        };
+                        const call = zir.extraData(Inst.FieldCall, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index);
+                        break :blk .{ .type_call = .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params[0..i] } };
+                    }
+                }
                 if (inst.tag == .param_comptime and body.len == 2 and tags[@backingInt(body[0])] == .extended and
                     try operand(zir, param, body[1]) == body[0].toRef()) switch (zir.instructions.items(.data)[@backingInt(body[0])].extended.opcode) {
                     .struct_decl => break :blk .{ .options = body[0] },
@@ -339,6 +353,20 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         try intOperands(zir, body[0 .. body.len - 1]);
         return .{ .reify_int = .{ .params = params, .inst = last } };
     }
+    if (body.len == 2 and result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .ptr_type) {
+        const ptr = zir.instructions.items(.data)[@backingInt(last)].ptr_type;
+        var flags = ptr.flags;
+        flags.has_sentinel = false;
+        if (ptr.size != .many or !ptr.flags.has_sentinel or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+        const info = zir.extraData(Inst.PtrType, ptr.payload_index);
+        const first = zir.instructions.get(@backingInt(body[0]));
+        if (first.tag != .as_node or zir.extra[info.end] != @backingInt(body[0].toRef())) return error.UnsupportedSignature;
+        const cast = zir.extraData(Inst.As, first.data.pl_node.payload_index).data;
+        const child = try direct(info.data.elem_type, params);
+        const sentinel = try direct(cast.operand, params);
+        if (cast.dest_type != info.data.elem_type or child != .parameter or sentinel != .parameter) return error.UnsupportedSignature;
+        return .{ .pointer = .{ .parameter = child.parameter, .writable = false, .many_sentinel = sentinel.parameter } };
+    }
     if (body.len != 1 or result != body[0].toRef()) return error.UnsupportedSignature;
     const inst = zir.instructions.get(@backingInt(body[0]));
     switch (inst.tag) {
@@ -418,7 +446,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     if (inner != last.toRef()) return error.UnsupportedSignature;
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(last)]) {
-        .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type => if (body.len != 2) return error.UnsupportedSignature,
+        .block, .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type => if (body.len != 2) return error.UnsupportedSignature,
         .bit_size_of => if (body.len != 2) {
             const data = zir.instructions.items(.data);
             if (body.len != 3 or captureSlot(zir, body[0]) == null or
