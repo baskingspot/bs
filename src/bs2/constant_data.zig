@@ -37,7 +37,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
                 if (init.len != record.fields.len) return error.MissingMember;
                 for (init, 0..) |item, j| {
                     const field = try record.initField(init, j);
-                    try write(p, row[field.offset..], field.ty, item.operand);
+                    try write(p, row[field.offset..], field.ty.scalar, item.operand);
                 }
             },
         }

@@ -500,6 +500,9 @@ test "a declaration shares the backwards branch quota and can only raise it" {
     try testing.expectEqual(8, s.diagnostic.?.location.line);
     try s.begin(prefix ++ "@setEvalBranchQuota(1001); @setEvalBranchQuota(1);" ++ suffix, "start");
     s.cancel();
+    const entry = "fn count(n: u16) u16 {";
+    try s.begin(entry ++ "@setEvalBranchQuota(1001);" ++ prefix[entry.len..] ++ suffix, "start");
+    s.cancel();
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ suffix, "start"));
 }
 

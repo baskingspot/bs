@@ -1,8 +1,98 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+const from_bits =
+    \\inline fn fromBits(comptime T: type, comptime bits: comptime_int) T {
+    \\    const U = @Int(.unsigned, @bitSizeOf(T));
+    \\    if (@TypeOf(bits) != comptime_int) unreachable;
+    \\    return @bitCast(@as(U, bits));
+    \\}
+;
+
+test "factory methods specialize a captured float result independently of the sign" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn get(comptime sign: enum { pos, neg }) T {
+        \\            const U = @Int(.unsigned, @bitSizeOf(T));
+        \\            const x: T = @bitCast(@as(U, 0x7f800000));
+        \\            if (sign == .neg) return -x;
+        \\            return x;
+        \\        }
+        \\    };
+        \\}
+        \\const A = Make(f32);
+        \\const B = Make(f64);
+        \\export fn start() u8 {
+        \\    if (@as(u32, @bitCast(A.get(.pos))) != 0x7f800000) return 1;
+        \\    if (@as(u32, @bitCast(A.get(.neg))) != 0xff800000) return 2;
+        \\    if (@as(u64, @bitCast(B.get(.neg))) != 0x800000007f800000) return 3;
+        \\    if (@as(u64, @bitCast(B.get(.pos))) != 0x7f800000) return 4;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, "const moved = 0;\n" ++ source, "start", 42);
+    try testing.expectEqual(5, s.committed.?.reused);
+}
+
+test "reified bit widths and typed comptime arguments retain float identity and payload" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, from_bits ++
+        \\fn negative(x: anytype) bool {
+        \\    return switch (@typeInfo(@TypeOf(x))) {
+        \\        .float => |f| @as(@Int(.signed, f.bits), @bitCast(x)),
+        \\        else => unreachable,
+        \\    } < 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = fromBits(f32, @as(u32, 0xffffffff));
+        \\    const b = fromBits(f64, @as(u64, 0xffffffffffffffff));
+        \\    if (@TypeOf(a) != f32 or @TypeOf(b) != f64 or @TypeOf(a, b) != f64) return 1;
+        \\    if (@as(u32, @bitCast(a)) != 0xffffffff or @as(u64, @bitCast(b)) != 0xffffffffffffffff) return 2;
+        \\    if (!negative(a) or negative(-b)) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    const prefix = from_bits ++ "export fn start() u8 { _ = fromBits(";
+    inline for (.{ "f32, -1", "f32, 1 << 32", "f64, 1 << 64" }) |args| {
+        try testing.expectError(error.OutOfRange, s.begin(prefix ++ args ++ "); return 0; }", "start"));
+    }
+    try testing.expectError(error.RuntimeArgument, s.begin(from_bits ++
+        \\fn convert(x: u32) u32 { return @bitCast(fromBits(f32, x)); }
+        \\export fn start() u32 { return convert(0); }
+    , "start"));
+}
+
+test "nonfinite comparisons preserve unordered results and both operand orders" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, from_bits ++
+        \\fn probe(i: u64) u8 {
+        \\    const inf = comptime fromBits(f32, 0x7f800000);
+        \\    const neg = comptime -fromBits(f64, 0x7ff0000000000000);
+        \\    const nan = comptime fromBits(f32, 0x7f800000) * 0;
+        \\    if (!(i < inf) or !(neg <= i) or i == inf) return 1;
+        \\    if (nan >= i or i < nan or !(nan != i)) return 2;
+        \\    if (@TypeOf(nan) != f32 or nan == nan) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return probe(0xffffffffffffffff); }
+    , "start", 42);
+}
 
 test "inline comptime integer helpers check the float tag before selecting a width" {
     var s = Session.init(testing.allocator);

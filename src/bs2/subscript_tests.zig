@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const Io = std.Io;
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -227,6 +228,69 @@ test "cursor rebinding cannot grant writes or return a view into this frame" {
     try testing.expectError(error.UnsupportedBody, s.compile(loop, "main"));
 }
 
+test "fixed array arguments snapshot mutable inputs before later arguments and callee writes" {
+    const source =
+        \\fn change(a: []u8) u8 { a[0] = 31; return 7; }
+        \\fn read(x: [3]u8, n: u8, y: [2]u8, a: []u8) u8 {
+        \\    a[1] = 43;
+        \\    return x[0] + x[1] + n + y[0] + y[1] + a[1];
+        \\}
+        \\export fn main() u8 {
+        \\    var a = [_]u8{ 3, 11, 19 };
+        \\    return read(a, change(&a), a[0..2].*, &a);
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, source, "main", 106);
+    try tests.checkSource(&s,
+        \\fn difference(x: [2]i16) i16 { return x[1] - x[0]; }
+        \\export fn main() i16 {
+        \\    var a = [_]i16{ -37, 52 };
+        \\    const saved = a;
+        \\    a[0] = 29;
+        \\    return difference(saved) - difference(a);
+        \\}
+    , "main", 66);
+}
+
+test "fixed array arguments from checked views, contextual literals and forwarded parameters" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(a: [2]u8) u8 { return a[1]; }
+        \\inline fn triple(a: [3]u8) u8 { return a[0] + pair(a[1..3].*); }
+        \\fn last(comptime N: usize, a: [N]u8) u8 { return a[a.len - 1]; }
+        \\fn forward(a: [4]u8) u8 { return last(4, a); }
+        \\fn read(s: []const u8) u8 {
+        \\    return pair(s[0..2].*) + triple(s[1..4].*) + forward(s[0..4].*) + pair(.{ 5, 7 });
+        \\}
+        \\export fn main() u8 { const a = [_]u8{ 2, 13, 17, 41 }; return read(&a); }
+    , "main", 115);
+}
+
+test "fixed array call replay checks length, element and passing mode" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const tail = ") u16 { return x[1]; } export fn main() u16 { return read([_]u16{ 17, 513 }); }";
+    const prefix = "fn read(x: ";
+    inline for (.{ "[3]u16", "[2]u8", "[2]i16", "*const [2]u16" }) |wrong| {
+        try tests.checkSource(&s, prefix ++ "[2]u16" ++ tail, "main", 513);
+        try testing.expectError(error.TypeMismatch, s.compile(prefix ++ wrong ++ tail, "main"));
+    }
+    const contextual = ") u16 { return x[1]; } export fn main() u16 { return read(.{ 17, 83 }); }";
+    try tests.checkSource(&s, prefix ++ "[2]u8" ++ contextual, "main", 83);
+    try tests.checkSource(&s, prefix ++ "[2]u16" ++ contextual, "main", 83);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn main(a: [2]u8) u8 { return a[1]; }", "main"));
+}
+
 test "checked fixed views read bytes before and after an aliased write" {
     const source =
         \\fn read(xs: []u8, n: usize, i: usize, x: u8) u64 {
@@ -264,6 +328,80 @@ test "checked fixed views read bytes before and after an aliased write" {
         const after: u32 = @bitCast(changed[n..][0..4].*);
         try testing.expectEqual((@as(u64, before) << 32) | after, try result);
     };
+}
+
+test "array results pass straight into calls and retain the pre-write snapshot" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\fn keep(a: [2]u8, alias: []u8) [2]u8 {
+        \\    alias[0] = 41;
+        \\    return a;
+        \\}
+        \\fn flip(a: [2]u8) [2]u8 { return .{ a[1], a[0] }; }
+        \\fn again(a: [2]u8) [2]u8 { return flip(a); }
+        \\export fn main() u8 {
+        \\    var a = [_:7]u8{ 3, 19 };
+        \\    const saved = a;
+        \\    var b = again(keep(a, &a));
+        \\    b[0] += 5;
+        \\    return b[0] + 2 * b[1] + a[0] + saved[0] + saved[2];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 81);
+    try tests.checkSource(&s,
+        \\fn replace(dst: *[2]u8, src: *const [2]u8) void { dst.* = src.*; }
+        \\export fn main() u8 {
+        \\    var a = [_:7]u8{ 1, 21 };
+        \\    const saved = a[0..].*;
+        \\    a[1] = 30;
+        \\    replace(&a, &saved);
+        \\    a[0] = 18;
+        \\    return saved[0] + a[1] + saved[2] + a[2] + a[0];
+        \\}
+    , "main", 54);
+}
+
+test "fixed results own their elements and track the caller's extent" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const main =
+        \\export fn main() usize {
+        \\    const a = get(7);
+        \\    const b = get(9);
+        \\    return a[0] + b[1] + get(3).len;
+        \\}
+    ;
+    try tests.checkSource(&s, "fn get(n: u16) [2]u16 { return .{n, n + 300}; }" ++ main, "main", 318);
+    try tests.checkSource(&s, "fn get(n: u16) [2]u16 { return [_]u16{n, n + 301}; }" ++ main, "main", 319);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, "fn get(n: u16) [3]u16 { var a = [_]u16{n, n, 0}; a[1] += 301; return a; }" ++ main, "main", 320);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin("fn get(n: u16) [2]u16 { return .{n}; }" ++ main, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn get(n: u16) [2]u8 { return [_]u16{n,2}; }" ++ main, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn get(n: u16) [2]u16 { return .{n,2}; }" ++ main, "main"));
+}
+
+test "digit pairs can be copied but a slice of a call result cannot escape" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const pair = "fn pair(n: u8) [2]u8 { return \"000102\"[n * 2 ..][0..2].*; }";
+    try tests.checkSource(&s, pair ++
+        \\fn digits(n: u8) [2]u8 { return .{ @intCast('0' + n / 10), @intCast('0' + n % 10) }; }
+        \\export fn main() u8 {
+        \\    const a: [2]u8 = pair(1);
+        \\    var b = digits(73);
+        \\    b[0..2].* = pair(2);
+        \\    return a[1] + b[1] + digits(73)[0];
+        \\}
+    , "main", '1' + '2' + '7');
+    try testing.expectError(error.UnsupportedBody, s.begin(pair ++ "fn leak() []const u8 { const a = pair(1); return &a; } export fn main() usize { return leak().len; }", "main"));
 }
 
 test "returned slices keep the selected offset and length across nested calls" {
@@ -745,7 +883,7 @@ test "element stores enforce bounds, integer range and ownership" {
     try testing.expectError(error.OutOfRange, s.compile(prefix ++ "a[1] = 256; return 0; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.compile("export fn main() u8 { const a = [_]u8{7}; a[0] = 1; return a[0]; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.compile("export fn main() u8 { const a = [_]u8{7}; const b = a[0..]; b[0] = 1; return a[0]; }", "main"));
-    try testing.expectError(error.UnsupportedExpression, s.compile(prefix ++ "const b = a; a[0] = 2; b[0] = 1; return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "const b = a; a[0] = 2; b[0] = 1; return a[0]; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.compile("export fn main() u8 { var x: u8 = 7; const a = [_]u8{x, 5}; x += 1; var b = a; b[1] = 1; return b[0]; }", "main"));
     try run(&s, prefix ++ "var i: usize = 0; i += 4294967296; a[i] = 1; return 0; }", .{ .signal = .ILL });
 }

@@ -133,7 +133,13 @@ pub const Decl = struct {
         source: ?[]const u8,
         prefix: []const u8,
         owner: Inst.Index,
+        factory: ?*Program.Factory,
     };
+
+    pub fn context(d: Decl, arena: Allocator) ?Program.Context {
+        const e = d.enclosing orelse return null;
+        return .{ .arena = arena, .factory = e.factory orelse return null };
+    }
 
     pub fn source(d: Decl) []const u8 {
         if (d.enclosing) |e| if (e.source) |body| return body;
@@ -149,9 +155,14 @@ pub const Decl = struct {
         try name.writer.print(":generic:{d}:{s}", .{ d.symbol.len, d.symbol });
         for (args) |arg| switch (arg) {
             .fixed => try name.writer.writeByte('f'),
+            .target_cpu => try name.writer.writeByte('P'),
             .void_value => try name.writer.writeByte('z'),
-            .function => |key| try name.writer.print("F{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name }),
-            .inline_tuple, .inline_enum => unreachable,
+            .inline_tuple => unreachable,
+            .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
+            .function => |key| {
+                try name.writer.print("{c}{d}:{s}{d}:{s}", .{ @as(u8, if (key.factory_type != null) 'G' else 'F'), key.file.len, key.file, key.name.len, key.name });
+                if (key.factory_type) |ty| try writeType(&name.writer, ty);
+            },
             .tuple => |fields| {
                 try name.writer.writeByte('(');
                 for (fields) |field| switch (field) {
@@ -160,15 +171,7 @@ pub const Decl = struct {
                 };
                 try name.writer.writeByte(')');
             },
-            .type_arg => |ty| {
-                if (ty == .vector) try name.writer.print("V{d}:", .{ty.vector.len});
-                switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-                    .ref => |ref| try name.writer.print("t{d}", .{@backingInt(ref)}),
-                    .small => |int| try name.writer.print("p{d}", .{@backingInt(int)}),
-                    .layout_int => |int| try name.writer.print("I{d}", .{@backingInt(int)}),
-                    .vector => unreachable,
-                }
-            },
+            .type_arg => |ty| try writeType(&name.writer, ty),
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .string => |bytes| try name.writer.print("s{x}:", .{bytes}),
             .options => |options| {
@@ -191,10 +194,25 @@ pub const Decl = struct {
                 .integer => |int| try name.writer.print("vi{d}:{d}", .{ @backingInt(int), v.bits }),
             },
             .inferred => |ty| try writeScalar(&name.writer, ty),
+            .inferred_record => |record| {
+                const prefix = record.local.?.local_prefix.?;
+                try name.writer.print("R{d}:{s}", .{ prefix.len, prefix });
+            },
             .inferred_slice => |slice| try name.writer.print("{c}{d}", .{ @as(u8, if (slice.writable) 'M' else 'C'), @backingInt(slice.elem) }),
         };
         d.symbol = name.written();
         d.instance = args;
+    }
+
+    fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
+        if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
+        switch (if (ty == .vector) ty.vector.lane.child() else ty) {
+            .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
+            .small => |int| try writer.print("p{d}", .{@backingInt(int)}),
+            .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
+            .optional_comptime_int => try writer.writeByte('?'),
+            .vector => unreachable,
+        }
     }
 
     fn writeScalar(writer: *Io.Writer, ty: Program.Scalar) !void {
@@ -227,7 +245,7 @@ const ScalarDecl = struct { file: *const File, decl: Program.Decl };
 const Function = struct {
     file: *const File,
     index: usize,
-    member: ?struct { owner: Inst.Index, index: Inst.Index },
+    member: ?struct { owner: Inst.Index, index: Inst.Index, factory: ?Program.Factory },
 };
 
 /// One step in evaluation order. Names borrow the current file's ZIR.
@@ -276,6 +294,15 @@ fn unalias(p: *const Program, operand: Inst.Ref, aliases: ?*std.ArrayList(usize)
         if (aliases) |list| list.appendAssumeCapacity(index);
     }
     return error.NameTooDeep;
+}
+
+pub fn cpuNamespace(p: *const Program, operand: Inst.Ref, aliases: *std.ArrayList(usize)) ?@FieldType(names.Path, "start") {
+    const value = unalias(p, operand, aliases) catch return null;
+    var scratch: [2][]const u8 = undefined;
+    const path = names.read(&p.zir, value, null, &scratch) catch return null;
+    if (path.fields.len == 0 or !std.mem.eql(u8, path.fields[path.fields.len - 1], "cpu")) return null;
+    if (path.fields.len == 2 and !std.mem.eql(u8, path.fields[0], "target")) return null;
+    return if (builtinNamespace(p, path.start)) path.start else null;
 }
 
 pub fn platformOperand(files: *const Files, p: *const Program, subject: Inst.Ref, aliases: ?*std.ArrayList(usize)) !?backend.Operand {
@@ -410,16 +437,18 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                     else => return error.ExpectedNamespace,
                 }
             }
-            if (kind != .alias and rest + 1 == fields.len and body.len == 2 and ref == body[0].toRef()) {
-                if (namespace.structIndex(&p.zir, ref)) |i| {
+            if (kind != .alias and rest + 1 == fields.len) {
+                const factory = if (kind == .call and decl.linkage == .normal) try p.factory(scratch, body) else null;
+                const owner = if (factory) |f| f.owner else if (body.len == 2 and ref == body[0].toRef()) namespace.structIndex(&p.zir, ref) else null;
+                if (owner) |i| {
                     origin.* = origins[rest];
-                    const member = try p.findMember(.file, p.zir.getStructDecl(i).decls, fields[rest]) orelse
+                    const member = try p.findMember(if (factory != null) .local else .file, p.zir.getStructDecl(i).decls, fields[rest]) orelse
                         return if (kind == .call) error.UnknownFunction else error.MissingMember;
                     const found = p.zir.getDeclaration(member);
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
                     try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] });
-                    if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member } };
+                    if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member, .factory = factory } };
                     return .{ .file = file, .decl = found };
                 }
             }

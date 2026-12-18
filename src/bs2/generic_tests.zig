@@ -2,8 +2,154 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const ir = @import("ir");
+const memory = @import("memory");
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "local records borrow slices and bind callbacks per specialization across edits" {
+    const source =
+        \\fn put(comptime T: type, dest: *T, x: T) void { dest.* = x; }
+        \\fn apply(view: anytype) void {
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        var j = i;
+        \\        while (j > 0) : (j -= 1) { view.update(j); }
+        \\    }
+        \\}
+        \\fn run(comptime T: type, xs: []T, bias: anytype, comptime op: fn (@TypeOf(bias), T) T) void {
+        \\    const View = struct {
+        \\        values: []T,
+        \\        amount: @TypeOf(bias),
+        \\        fn update(v: @This(), i: usize) void {
+        \\            put(T, &v.values[i], op(v.amount, v.values[i]));
+        \\        }
+        \\    };
+        \\    apply(View{ .values = xs, .amount = bias });
+        \\}
+        \\fn twice(_: void, x: u16) u16 { return x * 2; }
+        \\export fn start() u16 {
+        \\    var a = [_]u16{ 7, 11 };
+        \\    run(u16, &a, {}, twice);
+        \\    run(u16, &a, @as(u16, 3), shift);
+        \\    return a[0] * 10 + a[1];
+        \\}
+    ;
+    const add = "\nfn shift(n: u16, x: u16) u16 { return x + n; }";
+    const sub = "\nfn shift(n: u16, x: u16) u16 { return x - n; }";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ add, "start", 95);
+    try tests.checkSource(&s, "const moved = 1;\n" ++ source ++ sub, "start", 89);
+    try tests.checkSource(&s, source ++ add, "start", 95);
+}
+
+test "factory methods forward captured and inferred result types across helper edits" {
+    const caller =
+        \\const lib = @import("lib.zig");
+        \\export fn start() usize {
+        \\    const a = lib.A.get(@as(u8, 17));
+        \\    const b = lib.B.get(@as(u8, 31));
+        \\    if (a != 17 or b != 31) return 0;
+        \\    return 10 * @sizeOf(@TypeOf(a)) + @sizeOf(@TypeOf(b));
+        \\}
+    ;
+    const lib =
+        \\fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        fn Choose(comptime X: type, comptime Y: type) type { return Pick(Y, X, u32); }
+        \\        pub fn get(x: anytype) Choose(@TypeOf(x), T) { return x; }
+        \\    };
+        \\}
+        \\pub const A = Make(u16);
+        \\pub const B = Make(u64);
+    ;
+    const captured = "\nfn Pick(comptime T: type, comptime _: type, comptime _: type) type { return T; }";
+    const inferred = "\nfn Pick(comptime _: type, comptime T: type, comptime _: type) type { return T; }";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, usize, usize }{
+        .{ lib ++ captured, 28, 0 },
+        .{ "const moved = 0;\n" ++ lib ++ captured, 28, 3 },
+        .{ lib ++ inferred, 11, 0 },
+        .{ lib ++ captured, 28, 0 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "lib.zig", .bytes = edit[0] },
+        }, "start", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+}
+
+test "type functions in generic results preserve slices and follow helper edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\fn Forward(comptime T: type) type { return Result(T); }
+        \\fn tail(n: usize, xs: anytype) Forward(@TypeOf(xs)) { return xs[n..]; }
+        \\export fn start() u16 {
+        \\    var a = [_]u16{ 13, 521, 9 };
+        \\    const xs: []u16 = &a;
+        \\    tail(1, xs)[0] = 713;
+        \\    const view: []const u16 = xs;
+        \\    return tail(1, view)[0];
+        \\}
+    ;
+    try tests.checkSource(&s, caller ++ "\nfn Result(comptime T: type) type { return T; }", "start", 713);
+    const fixed =
+        \\fn Pick(comptime _: type, comptime T: type) type { return T; }
+        \\export fn start() u16 {
+        \\    const a = [_]u16{ 513, 913 };
+        \\    return second(u16, &a);
+        \\}
+        \\fn second(comptime T: type, s: []const T) Pick(
+    ;
+    try tests.checkSource(&s, fixed ++ "@TypeOf(s), T) { return s[1]; }", "start", 913);
+    inline for (.{ "T", "1, T", "@compileError(\"stop\"), T" }) |args| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(fixed ++ args ++ ") { return s[1]; }", "start"));
+    }
+    const scalar =
+        \\fn value(x: anytype) Result(@TypeOf(x)) { return x; }
+        \\export fn start() usize { return @sizeOf(@TypeOf(value(@as(u8, 7)))); }
+    ;
+    try tests.checkSource(&s, scalar ++ "\nfn Result(comptime T: type) type { return T; }", "start", 1);
+    try tests.checkSource(&s, scalar ++ "\nfn Result(comptime _: type) type { return u32; }", "start", 4);
+    inline for (.{ "if (T == u8) @compileError(\"stop\"); return T;", "return Result(T);" }) |body| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(scalar ++ "\nfn Result(comptime T: type) type { " ++ body ++ " }", "start"));
+    }
+}
+
+test "anonymous comptime enum members select distinct instances across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "export fn start() u8 { return adjust(10, .pos) + adjust(8, .neg); }";
+    const body =
+        \\) u8 {
+        \\    if (sign == .neg) return x - 3;
+        \\    return x + 1;
+        \\}
+    ;
+    const prefix = "fn adjust(x: u8, comptime sign: enum ";
+    try tests.checkSource(&s, caller ++ prefix ++ "{ pos, neg }" ++ body, "start", 16);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try tests.checkSource(&s, caller ++ prefix ++ "{ neg, pos }" ++ body, "start", 16);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.MissingMember, s.compile(caller ++ prefix ++ "{ neg, other }" ++ body, "start"));
+    try testing.expect(s.diagnostic != null);
+}
 
 test "noinline calls keep separate bodies across edits" {
     var heap = tests.simulationHeap();
@@ -274,8 +420,6 @@ test "mixed generic arguments leave the seventh slot for the wide optional statu
 }
 
 test "generic slice search returns a full-width optional or takes the fallback" {
-    const ir = @import("ir");
-    const memory = @import("memory");
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
     const gpa = heap.allocator();
@@ -421,6 +565,92 @@ test "private and imported callbacks with the same name keep distinct loop bodie
         try tests.checkFiles(&s, &sources, "start", case[1]);
         try testing.expectEqual(case[2], s.committed.?.reused);
     }
+}
+
+test "a factory captures a returned comparator and replays optional comptime edits" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn Make(comptime less: anytype) type {
+        \\    return struct {
+        \\        fn run() u8 {
+        \\            const n = comptime lib.amount();
+        \\            if (less({}, 1, 2)) return n orelse 42;
+        \\            return 7;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = Make(lib.order(u8));
+        \\    return A.run();
+        \\}
+    };
+    const order = "pub fn order(comptime T: type) fn(void, T, T) bool { return struct { fn cmp(_: void, x: T, y: T) bool { return x ";
+    const amount = " y; } }.cmp; } pub fn amount() ?comptime_int { return ";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ .{ "<", "null", 42 }, .{ "<", "0", 0 }, .{ ">", "0", 7 }, .{ "<", "19", 19 } }, 0..) |edit, index| {
+        const lib: Session.Source = .{ .path = "lib.zig", .bytes = order ++ edit[0] ++ amount ++ edit[1] ++ "; }" };
+        try tests.checkFiles(&s, &.{ root, lib }, "start", edit[2]);
+        if (index == 1) try testing.expectEqual(1, s.committed.?.reused);
+    }
+}
+
+test "returned methods keep factory, file and captured type distinct across replay" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const a = @import("a.zig");
+        \\const b = @import("b.zig");
+        \\fn apply(comptime op: anytype) bool { return op({}, 1, 2); }
+        \\fn check(comptime less: fn(void, u8, u8) bool) bool { return less({}, 1, 2); }
+        \\export fn start() u8 {
+        \\    const smaller = a.order(u8);
+        \\    if (!check(smaller)) return 1;
+        \\    if (!apply(a.order(u16))) return 2;
+        \\    if (!apply(smaller)) return 5;
+        \\    if (check(a.reverse(u8))) return 3;
+        \\    if (check(b.order(u8))) return 4;
+        \\    return 42;
+        \\}
+    };
+    const factory = "(comptime T: type) fn(void, T, T) bool { return struct { fn cmp(_: void, x: T, y: T) bool { return x ";
+    const asc = "pub fn order" ++ factory ++ "< y; } }.cmp; }";
+    const desc = "pub fn order" ++ factory ++ "> y; } }.cmp; }";
+    const a: Session.Source = .{ .path = "a.zig", .bytes = asc ++ "\npub fn reverse" ++ factory ++ "> y; } }.cmp; }" };
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8, usize, usize }{
+        .{ desc, 42, 10, 0 },
+        .{ "const moved = 1;\n" ++ desc, 42, 10, 9 },
+        .{ asc, 4, 10, 8 },
+        .{ "pub const order = @import(\"a.zig\").reverse;", 42, 8, 7 },
+    }) |case| {
+        try tests.checkFiles(&s, &.{ root, a, .{ .path = "b.zig", .bytes = case[0] } }, "start", case[1]);
+        try testing.expectEqual(case[2], s.committed.?.units.count());
+        try testing.expectEqual(case[3], s.committed.?.reused);
+    }
+}
+
+test "returned method must match both prototypes without discarding factory work" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const identity = "fn make(comptime T: type) fn(T) T { return struct { fn copy(x: T) T { return x; } }.copy; }";
+    try tests.checkSource(&s, identity ++ "export fn start() u8 { const copy = make(u8); return copy(77); }", "start", 77);
+    const prefix =
+        \\fn apply(comptime f: fn(u8) bool) u8 { _ = f; return 42; }
+        \\export fn start() u8 { return apply(make(u8)); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ identity, "start"));
+    const factory = prefix ++ "fn make(comptime T: type) fn(T) bool {";
+    try testing.expectError(error.TypeMismatch, s.begin(factory ++ "return struct { fn f(x: T) T { return x; } }.f; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(factory ++ "guard(); return struct { fn f(x: T) bool { return x != 0; } }.f; } fn guard() void { @compileError(\"stop\"); }", "start"));
 }
 
 test "callback parameter and result types are checked even when unused" {
@@ -1150,6 +1380,56 @@ test "dereferencing a borrowed array snapshots it before a write through another
     , "start", 42);
 }
 
+test "generic byte folds take a named runtime order and a computed shift type" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try session.begin(
+        \\const Order = enum { big, little };
+        \\fn shiftType(comptime T: type) type {
+        \\    const bits: u16 = @typeInfo(T).int.bits;
+        \\    const width = 16 - @clz(bits - 1);
+        \\    return @Int(.unsigned, width);
+        \\}
+        \\fn fold(comptime T: type, bytes: []const u8, order: Order) T {
+        \\    const bits = @typeInfo(T).int.bits;
+        \\    const sign = @typeInfo(T).int.signedness;
+        \\    const W = @Int(sign, @max(16, bits));
+        \\    var n: W = 0;
+        \\    switch (order) {
+        \\        .big => { for (bytes) |b| { n = (n << 8) | b; } },
+        \\        .little => {
+        \\            const S = shiftType(W);
+        \\            for (bytes, 0..) |b, i| { n = n | (@as(W, b) << @as(S, @intCast(i * 8))); }
+        \\        },
+        \\    }
+        \\    return @truncate(n);
+        \\}
+        \\fn probe(a: u8, b: u8, c: u8, d: u8, len: usize, little: bool) u32 {
+        \\    const bytes = [_]u8{ a, b, c, d };
+        \\    if (little) return fold(u32, bytes[0..len], .little);
+        \\    return fold(u32, bytes[0..len], .big);
+        \\}
+        \\export fn start() u32 { return probe(1, 2, 3, 4, 4, false); }
+    , "start");
+    var stack: [3]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&session, "root.zig:probe", &mem);
+    for ([_][4]u8{ .{ 0, 0, 0, 0 }, .{ 255, 255, 255, 255 }, .{ 128, 0, 37, 254 } }) |bytes| {
+        for (0..5) |len| for (0..2) |little| {
+            var expected: u64 = 0;
+            for (0..len) |i| expected = expected * 256 + bytes[if (little == 1) len - i - 1 else i];
+            const args = [_]u64{ bytes[0], bytes[1], bytes[2], bytes[3], len, little };
+            mem.reset();
+            try testing.expectEqual(expected, try graph.execute(&args, &stack, &scratch, .{ .blocks = 64 }, &mem));
+        };
+    }
+}
+
 test "checked subslices feed inline integer loads and imported enum literals" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -1603,7 +1883,11 @@ test "forwarded type arguments and unsupported generic work" {
     try testing.expectError(error.UnsupportedSignature, session.compile("fn id(comptime _: type, x: anytype) @TypeOf(x + 1) { return x; }\n" ++ wrap ++ caller, "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile(id ++
         "export fn start() u8 { return id(blk: { @compileLog(\"stop\"); break :blk u8; }, 1); }", "start"));
-    inline for (.{ "i5", "u65", "f16", "f80", "f128" }) |ty| {
+    try tests.checkSource(&session,
+        \\fn bits(comptime T: type) u16 { return @bitSizeOf(T); }
+        \\export fn start() u8 { return @intCast(bits(i5) + bits(u65) + bits(u128)); }
+    , "start", 198);
+    inline for (.{ "f16", "f80", "f128" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, session.compile(
             "fn ignore(comptime _: type) u8 { return 1; } export fn start() u8 { return ignore(" ++ ty ++ "); }",
             "start",
@@ -1612,4 +1896,43 @@ test "forwarded type arguments and unsupported generic work" {
     try checkRevisions(&.{.{ "fn f(x: anytype) @TypeOf(x) { return x; } export fn start() u8 { return f(3); }", 3, 1, 0 }});
     try testing.expectError(error.ArgumentOutOfRange, session.compile(id ++
         "export fn start() u8 { return id(u8, 256); }", "start"));
+}
+
+test "typed comptime CPU forwarding follows baseline feature and import edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const imports = "const std = @import(\"std\"); const b = @import(\"builtin\");\n";
+    const header =
+        \\fn inner(comptime cpu: std.Target.Cpu) u8 {
+        \\    if (!cpu.arch.isX86() or cpu.arch != .x86_64) return 1;
+        \\    if (cpu.has(.x86, .avx2)) return 2;
+        \\    if (cpu.hasAny(.x86, &.{ .prefer_256_bit, .avx2 })) return 3;
+        \\    if (!cpu.hasAll(.x86, &.{ .mmx, .sse2 })) return 4;
+        \\    if (!cpu.hasAny(.x86, &.{ .avx2, .sse2 })) return 6;
+        \\    if (cpu.hasAll(.x86, &.{ .sse2, .avx2 })) return 7;
+    ;
+    const tail =
+        \\}
+        \\fn outer(comptime x: std.Target.Cpu) u8 { return inner(x); }
+        \\export fn answer() u8 { return comptime outer(b.cpu); }
+    ;
+    const yes = header ++ "return if (cpu.has(.x86, .sse)) 42 else 5;" ++ tail;
+    const no = header ++ "return if (cpu.has(.x86, .sse4_2)) 42 else 5;" ++ tail;
+    try tests.checkSource(&s, imports ++ yes, "answer", 42);
+    try tests.checkSource(&s, imports ++ no, "answer", 5);
+    try testing.expectError(error.TypeMismatch, s.begin("const std = @import(\"std\"); const b = struct { const cpu = 1; };" ++ no, "answer"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("const std = struct { const Target = struct { const Cpu = u8; }; }; const b = @import(\"builtin\");" ++ no, "answer"));
+    try testing.expectError(error.InvalidBackendMember, s.begin(imports ++ header ++ "return if (cpu.hasAny(.x86, &.{ .sse, .bogus })) 1 else 2;" ++ tail, "answer"));
+    try tests.checkSource(&s, imports ++ yes, "answer", 42);
+
+    // A runtime caller can replay its specialization, but only while the
+    // argument still resolves through the same CPU alias.
+    const runtime = header ++ "return 42; } export fn answer() u8 { return inner(selected); }";
+    const valid = imports ++ "const selected = b.cpu;" ++ runtime;
+    try tests.checkSource(&s, valid, "answer", 42);
+    try tests.checkSource(&s, valid ++ "\nconst unrelated = 1;", "answer", 42);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.begin(imports ++ "const selected = 1;" ++ runtime, "answer"));
 }

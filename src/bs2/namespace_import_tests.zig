@@ -5,6 +5,199 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local factory aliases specialize by options and rebind captured callbacks" {
+    const caller =
+        \\const chosen = @import("ops.zig").selected;
+        \\fn Make(comptime op: anytype, comptime opts: struct { delta: u8 = 2 }) type {
+        \\    return struct {
+        \\        fn apply(x: u8) u8 { return op(x) + opts.delta; }
+        \\    };
+        \\}
+        \\export fn answer() u8 {
+        \\    const A = Make(chosen, .{});
+        \\    const Alias = A;
+        \\    const B = Make(chosen, .{ .delta = 5 });
+        \\    return Alias.apply(10) + B.apply(7);
+        \\}
+    ;
+    const twice = "pub const selected = twice; fn twice(x: u8) u8 { return x * 2; }";
+    const plus = "pub const selected = plus; fn plus(x: u8) u8 { return x + ";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ twice, 41, 0 },
+        .{ plus ++ "3; }", 30, 0 },
+        .{ plus ++ "5; }", 34, 2 },
+        .{ "const unrelated = 1; " ++ plus ++ "5; }", 34, 3 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "ops.zig", .bytes = edit[0] },
+        }, "answer", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+
+    // The method changes without changing either specialization's key.
+    // Only the callback can keep its code.
+    const pos = comptime std.mem.find(u8, caller, "+ opts.delta").?;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = caller[0..pos] ++ "-" ++ caller[pos + 1 ..] },
+        .{ .path = "ops.zig", .bytes = "const unrelated = 1; " ++ plus ++ "5; }" },
+    }, "answer", 20);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "a generic sibling calls a captured operation at comptime and runtime" {
+    const source =
+        \\fn Make(comptime op: anytype) type {
+        \\    return struct {
+        \\        fn run() u8 { return pair(u8, 9, 4); }
+        \\        fn pair(comptime T: type, comptime x: T, y: T) T {
+        \\            const a = comptime op(T, x, x);
+        \\            return a + op(T, x, y);
+        \\        }
+        \\    };
+        \\}
+        \\inline fn add(comptime T: type, a: T, b: T) T { return a + b; }
+        \\export fn answer() u8 { const A = Make(add); return A.run(); }
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{.{ .path = "root.zig", .bytes = source }}, "answer", 31);
+}
+
+test "factory receivers follow their constructor through re-exports and capture edits" {
+    const caller =
+        \\const api = @import("api.zig");
+        \\export fn answer() u8 {
+        \\    var a = api.A.init();
+        \\    var b = api.B.init();
+        \\    b.update();
+        \\    a.update();
+        \\    b.update();
+        \\    if (b.final() != 25) return 0;
+        \\    return a.final();
+        \\}
+    ;
+    const lib =
+        \\fn Make(comptime T: type, comptime step: T) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        pub fn init() Self { return Self{ .value = 10 }; }
+        \\        pub fn update(self: *Self) void { self.value +%= step; }
+        \\        pub fn final(self: *Self) T { return self.value +% step; }
+        \\    };
+        \\}
+        \\pub const A = Make(u8, 3);
+        \\pub const C = Make(u8, 7);
+        \\pub const B = Make(
+    ;
+    const api = "pub const B = @import(\"lib.zig\").B; pub const A = @import(\"lib.zig\").";
+    const pos = comptime std.mem.find(u8, lib, "pub fn update").?;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, [:0]const u8, error{PrivateFunction}!u8, usize }{
+        .{ api ++ "A;", lib ++ "u8, 5);", 16, 0 },
+        .{ api ++ "C;", lib ++ "u8, 5);", 24, 4 },
+        .{ api ++ "C;", lib ++ "u64, 5);", 24, 3 },
+        .{ api ++ "C;", lib[0..pos] ++ lib[pos + 4 ..] ++ "u64, 5);", error.PrivateFunction, 0 },
+        .{ api ++ "C;", "const extra = 1;\n" ++ lib ++ "u64, 5);", 24, 7 },
+    }) |edit| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "api.zig", .bytes = edit[0] },
+            .{ .path = "lib.zig", .bytes = edit[1] },
+        };
+        const expected = edit[2] catch |err| {
+            try testing.expectError(err, s.beginFiles(&files, "answer"));
+            continue;
+        };
+        try tests.checkFiles(&s, &files, "answer", expected);
+        try testing.expectEqual(edit[3], s.committed.?.reused);
+    }
+}
+
+test "factory methods borrow distinct caller-owned records with specialized field offsets" {
+    const source =
+        \\fn Make(comptime T: type, comptime seed: T) type {
+        \\    return struct {
+        \\        const This = @This();
+        \\        value: T, count: u8,
+        \\        noinline fn init() This { return This{ .value = seed, .count = 0 }; }
+        \\        noinline fn append(self: *This, bytes: []const u8) void { self.add(bytes); }
+        \\        fn add(self: *This, bytes: []const u8) void {
+        \\            for (bytes) |b| {
+        \\                self.value +%= b;
+        \\                self.count += 1;
+        \\            }
+        \\        }
+        \\        noinline fn read(self: *const This) T { return self.value +% self.count; }
+        \\        fn run(bytes: []const u8) T {
+        \\            var a = This.init();
+        \\            var b = This.init();
+        \\            a.append(bytes);
+        \\            b.add("A");
+        \\            return a.read() +% b.read();
+        \\        }
+        \\    };
+        \\}
+        \\const Small = Make(u8, 200);
+        \\const Large = Make(u64, 4294967296);
+        \\export fn answer() u8 {
+        \\    if (Small.run("BC") != 89) return 1;
+        \\    if (Large.run("BC") != 8589934793) return 2;
+        \\    return 42;
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, source, "answer", 42);
+    try tests.checkSource(&s, "const extra = 0;\n" ++ source, "answer", 42);
+    try testing.expectEqual(11, s.committed.?.reused);
+    const pos = comptime std.mem.find(u8, source, "var a").?;
+    try testing.expectError(error.TypeMismatch, s.begin(source[0..pos] ++ "const" ++ source[pos + 3 ..], "answer"));
+}
+
+test "static calls rebind factory captures without demanding layout or unused methods" {
+    const caller = "export fn answer() u8 { return @import(\"lib.zig\").A.get() + @import(\"lib.zig\").B.get(); }";
+    const prefix = "fn Make(comptime T: type, comptime n: T) type { return struct { " ++
+        "value: @compileError(\"unused field\"), pub fn dead() void { @compileError(\"unused method\"); } " ++
+        "pub fn get() T { return n + ";
+    const suffix = "; } }; } pub const B = Make(u8, 4); pub const A = Make(u8, ";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, error{OutOfRange}!u8, usize }{
+        .{ prefix ++ "1" ++ suffix ++ "36);", 42, 0 },
+        .{ prefix ++ "1" ++ suffix ++ "256);", error.OutOfRange, 0 },
+        .{ prefix ++ "1" ++ suffix ++ "36);", 42, 3 },
+        .{ prefix ++ "1" ++ suffix ++ "10);", 16, 2 },
+        .{ prefix ++ "2" ++ suffix ++ "10);", 18, 1 },
+        .{ prefix ++ "2" ++ suffix ++ "10); const unused = Make(u8, 999);", 18, 3 },
+    }) |edit| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "lib.zig", .bytes = edit[0] },
+        };
+        const expected = edit[1] catch |err| {
+            try testing.expectError(err, s.beginFiles(&files, "answer"));
+            continue;
+        };
+        try tests.checkFiles(&s, &files, "answer", expected);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+}
+
 test "target namespace replay follows the selected import across edits and ABI changes" {
     const router =
         \\const b = @import("builtin");

@@ -269,7 +269,7 @@ const Snapshot = struct {
         queue.main = try root.program.mainParameter(main.decl);
         const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
         switch (result) {
-            .record, .slice, .error_slice => return error.UnsupportedEntry,
+            .record, .array, .slice, .error_slice => return error.UnsupportedEntry,
             .plain_void => {}, // Sema returns zero for void.
             .error_void => s.startup.result = .error_void,
             .scalar, .error_scalar => {

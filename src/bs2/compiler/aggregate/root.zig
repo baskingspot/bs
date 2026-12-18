@@ -9,13 +9,17 @@ const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
-pub const Field = struct { name: []const u8, ty: Inst.Ref, default_body: ?[]const Inst.Index };
+pub const Field = struct { name: []const u8, ty: Inst.Ref, type_body: []const Inst.Index, default_body: ?[]const Inst.Index };
 
 pub fn fields(zir: *const Zir, i: Inst.Index, scratch: []Field) ![]const Field {
+    return structFields(zir, i, scratch, false);
+}
+
+pub fn structFields(zir: *const Zir, i: Inst.Index, scratch: []Field, captures: bool) ![]const Field {
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .extended or inst.data.extended.opcode != .struct_decl) return error.UnsupportedDeclaration;
     const decl = zir.getStructDecl(i);
-    if (decl.layout == .@"packed" or decl.captures.len != 0 or
+    if (decl.layout == .@"packed" or (!captures and decl.captures.len != 0) or
         decl.field_align_body_lens != null or
         decl.field_comptime_bits != null) return error.UnsupportedDeclaration;
     if (decl.field_names.len > scratch.len) return error.NoSpaceLeft;
@@ -23,7 +27,7 @@ pub fn fields(zir: *const Zir, i: Inst.Index, scratch: []Field) ![]const Field {
     while (it.next()) |field| {
         const last = zir.instructions.get(@backingInt(field.type_body[field.type_body.len - 1]));
         if (last.tag != .break_inline) return error.UnsupportedDeclaration;
-        scratch[field.idx] = .{ .name = zir.nullTerminatedString(field.name), .ty = last.data.@"break".operand, .default_body = field.default_body };
+        scratch[field.idx] = .{ .name = zir.nullTerminatedString(field.name), .ty = last.data.@"break".operand, .type_body = field.type_body, .default_body = field.default_body };
     }
     return scratch[0..decl.field_names.len];
 }

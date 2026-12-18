@@ -12,17 +12,21 @@ const Inst = Zir.Inst;
 pub const Type = union(enum) {
     ref: Inst.Ref,
     options: Inst.Index,
+    enum_decl: Inst.Index,
     any_type,
     parameter: usize,
     slice: struct { parameter: ?usize, writable: bool }, // null denotes u8
-    const_array: Array,
+    array: Array,
+    reify_int: struct { params: []const Inst.Index, inst: Inst.Index },
     pointer: struct { parameter: usize, writable: bool },
     type_of: usize,
+    type_call: Call,
     prototype: Prototype,
     peers: Peers,
 };
 
 pub const Array = struct {
+    mode: enum { value, read_only, writable },
     params: []const Inst.Index,
     len: Inst.Ref,
     elem: Inst.Ref,
@@ -124,6 +128,12 @@ pub fn isInline(zir: Zir, func: Inst.Index) bool {
 
 pub const Site = union(enum) { declaration, parameter: usize, result };
 
+pub fn captureSlot(zir: Zir, i: Inst.Index) ?u16 {
+    const inst = zir.instructions.get(@backingInt(i));
+    if (inst.tag != .extended or inst.data.extended.opcode != .closure_get) return null;
+    return inst.data.extended.small;
+}
+
 /// Pass a function declaration's value instruction. Parameters borrow buf
 /// (unspecified on failure); instruction references belong to zir.
 pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error!Signature {
@@ -142,15 +152,27 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .param, .param_comptime => blk: {
                 const p = zir.extraData(Inst.Param, inst.data.pl_tok.payload_index);
                 const body = zir.bodySlice(p.end, p.data.type.body_len);
+                // Leave qualified comptime types to the declaring file's name resolver.
+                if (inst.tag == .param_comptime and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .field_ptr_load) {
+                    for (body[0 .. body.len - 2]) |step| switch (tags[@backingInt(step)]) {
+                        .decl_ref, .import, .ref, .field_ptr => {},
+                        else => return error.UnsupportedSignature,
+                    };
+                    break :blk .{ .ref = try operand(zir, param, body[body.len - 1]) };
+                }
                 if (inst.tag == .param_comptime and body.len == 2 and tags[@backingInt(body[0])] == .extended and
-                    zir.instructions.items(.data)[@backingInt(body[0])].extended.opcode == .struct_decl and
-                    try operand(zir, param, body[1]) == body[0].toRef()) break :blk .{ .options = body[0] };
+                    try operand(zir, param, body[1]) == body[0].toRef()) switch (zir.instructions.items(.data)[@backingInt(body[0])].extended.opcode) {
+                    .struct_decl => break :blk .{ .options = body[0] },
+                    .enum_decl => break :blk .{ .enum_decl = body[0] },
+                    else => {},
+                };
                 break :blk try typeBody(zir, param, body, params[0..i]);
             },
             else => return error.UnsupportedSignature,
         };
         if (noalias_bits & 1 != 0) switch (ty) {
-            .pointer, .slice, .const_array => {},
+            .pointer, .slice => {},
+            .array => |array| if (array.mode == .value) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         };
         noalias_bits >>= 1;
@@ -189,14 +211,67 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .error_set = bin.lhs,
         };
     }
-    const result = if (body.len == 0) try direct(info.ret_ty_ref, params) else try typeBody(zir, func, body, params);
-    if (result == .pointer or result == .const_array) return error.UnsupportedSignature;
+    const result: Type = result: {
+        if (body.len == 0) break :result try direct(info.ret_ty_ref, params);
+        if (body.len == 2 and captureSlot(zir, body[0]) != null and
+            try operand(zir, func, body[1]) == body[0].toRef()) break :result .{ .ref = body[0].toRef() };
+        if (body.len == 4 and tags[@backingInt(body[2])] == .call)
+            break :result .{ .type_call = try directCall(zir, body[0..3], try operand(zir, func, body[3]), params) };
+        break :result try typeBody(zir, func, body, params);
+    };
+    if (result == .pointer or result == .array) return error.UnsupportedSignature;
     return .{
         .params = buf[0..params.len],
         .result = result,
         .wrapper = if (info.inferred_error_set) .fallible else .plain,
         .error_set = .none,
     };
+}
+
+pub const Call = struct {
+    name: []const u8,
+    inst: Inst.Index,
+    start: usize,
+    count: usize,
+    params: []const Inst.Index,
+
+    pub fn argument(call: Call, zir: Zir, i: usize) []const Inst.Index {
+        const begin = if (i == 0) call.count else zir.extra[call.start + i - 1];
+        return zir.bodySlice(call.start + begin, zir.extra[call.start + i] - begin);
+    }
+
+    pub fn typeArgument(call: Call, zir: Zir, i: usize) Error!Type {
+        return typeBody(zir, call.inst, call.argument(zir, i), call.params);
+    }
+};
+
+pub fn directCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Call {
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    if (body.len != 3 or tags[@backingInt(body[0])] != .decl_val or tags[@backingInt(body[1])] != .dbg_stmt or
+        tags[@backingInt(body[2])] != .call or result != body[2].toRef()) return error.UnsupportedSignature;
+    const call = zir.extraData(Inst.Call, data[@backingInt(body[2])].pl_node.payload_index);
+    if (call.data.callee != body[0].toRef()) return error.UnsupportedSignature;
+    return .{ .name = data[@backingInt(body[0])].str_tok.get(zir), .inst = body[2], .start = call.end, .count = call.data.flags.args_len, .params = params };
+}
+
+/// Account for the entire body so no comptime work is skipped.
+pub fn typeFunction(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Type {
+    const sig = try decode(zir, func, buf);
+    if (sig.params.len != buf.len or sig.wrapper != .plain or sig.result != .ref or sig.result.ref != .type_type)
+        return error.UnsupportedSignature;
+    for (sig.params) |param| if (!param.isTypeArgument()) return error.UnsupportedSignature;
+    const info = zir.getFnInfo(func);
+    const params = info.param_body[0..info.total_params_len];
+    const body = info.body;
+    const tags = zir.instructions.items(.tag);
+    if (body.len < 3 or tags[@backingInt(body[body.len - 3])] != .dbg_stmt or
+        tags[@backingInt(body[body.len - 2])] != .restore_err_ret_index_fn_entry or tags[@backingInt(body[body.len - 1])] != .ret_node)
+        return error.UnsupportedSignature;
+    const result = zir.instructions.items(.data)[@backingInt(body[body.len - 1])].un_node.operand;
+    if (body.len == 3) return direct(result, params);
+    if (tags[@backingInt(body[0])] != .dbg_stmt) return error.UnsupportedSignature;
+    return .{ .type_call = try directCall(zir, body[1 .. body.len - 3], result, params) };
 }
 
 fn direct(ref: Inst.Ref, params: []const Inst.Index) Error!Type {
@@ -209,27 +284,56 @@ fn typeBody(zir: Zir, owner: Inst.Index, body: []const Inst.Index, params: []con
     return typeExpr(zir, body[0 .. body.len - 1], try operand(zir, owner, body[body.len - 1]), params);
 }
 
-pub fn arrayPointer(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!?Array {
-    if (body.len < 2) return null;
+pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!?Array {
+    if (body.len == 0) return null;
     const last = body[body.len - 1];
+    if (result != last.toRef()) return null;
     const inst = zir.instructions.get(@backingInt(last));
-    if (inst.tag != .ptr_type or result != last.toRef()) return null;
-    const ptr = inst.data.ptr_type;
-    if (ptr.size != .one or @as(u8, @bitCast(ptr.flags)) != 0) return null;
-    const child = body[body.len - 2];
-    const array = zir.instructions.get(@backingInt(child));
-    if (array.tag != .array_type or zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type != child.toRef()) return null;
-    for (body[0 .. body.len - 2]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+    var index = body.len - 1;
+    if (inst.tag == .ptr_type) {
+        const ptr = inst.data.ptr_type;
+        var flags = ptr.flags;
+        flags.is_mutable = false;
+        if (index == 0 or ptr.size != .one or @as(u8, @bitCast(flags)) != 0) return null;
+        index -= 1;
+        if (zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type != body[index].toRef()) return null;
+    }
+    const array = zir.instructions.get(@backingInt(body[index]));
+    if (array.tag != .array_type) return null;
+    for (body[0..index]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .int, .int_type, .type_info, .ref, .field_ptr, .field_ptr_load, .div_exact, .size_of, .bit_size_of => {},
         else => return error.UnsupportedSignature,
     };
     const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
-    return .{ .params = params, .len = bin.lhs, .elem = bin.rhs };
+    return .{
+        .mode = if (inst.tag == .array_type) .value else if (inst.data.ptr_type.flags.is_mutable) .writable else .read_only,
+        .params = params,
+        .len = bin.lhs,
+        .elem = bin.rhs,
+    };
+}
+
+// AstGen emits @Int operands inline in a signature and in separate
+// comptime blocks inside a runtime body. Reject effects in either form.
+fn intOperands(zir: Zir, body: []const Inst.Index) Error!void {
+    for (body) |i| {
+        const item = zir.instructions.get(@backingInt(i));
+        switch (item.tag) {
+            .int, .int_type, .decl_literal, .type_info, .ref, .field_ptr, .field_ptr_load, .add, .bit_size_of => {},
+            .extended => if (item.data.extended.opcode != .std_lang_value) return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        }
+    }
 }
 
 fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Type {
     if (body.len == 0) return direct(result, params);
-    if (try arrayPointer(zir, body, result, params)) |array| return .{ .const_array = array };
+    if (try fixedArray(zir, body, result, params)) |array| return .{ .array = array };
+    const last = body[body.len - 1];
+    if (result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .reify_int) {
+        try intOperands(zir, body[0 .. body.len - 1]);
+        return .{ .reify_int = .{ .params = params, .inst = last } };
+    }
     if (body.len != 1 or result != body[0].toRef()) return error.UnsupportedSignature;
     const inst = zir.instructions.get(@backingInt(body[0]));
     switch (inst.tag) {
@@ -310,7 +414,13 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(last)]) {
         .typeof_builtin, .extended, .decl_val, .int_type => if (body.len != 2) return error.UnsupportedSignature,
-        .vector_type => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
+        .bit_size_of => if (body.len != 2) {
+            const data = zir.instructions.items(.data);
+            if (body.len != 3 or captureSlot(zir, body[0]) == null or
+                data[@backingInt(last)].un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
+        },
+        .field_ptr_load, .add => try intOperands(zir, body[0 .. body.len - 2]),
+        .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .int, .int_type, .decl_val, .add, .sub, .mul => {},
             else => return error.UnsupportedSignature,
         },
@@ -319,6 +429,11 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
                 const arg = zir.instructions.get(@backingInt(item));
                 switch (arg.tag) {
                     .decl_val, .decl_ref, .field_ptr, .dbg_stmt, .decl_literal, .int, .int_type => {},
+                    .field_ptr_load, .bit_size_of => {
+                        if (tags[@backingInt(last)] != .reify_int) return error.UnsupportedSignature;
+                        const ty = zir.instructions.items(.data)[@backingInt(last)].pl_node;
+                        if (zir.extraData(Inst.Bin, ty.payload_index).data.rhs != item.toRef()) return error.UnsupportedSignature;
+                    },
                     .extended => if (arg.data.extended.opcode != .std_lang_value) return error.UnsupportedSignature,
                     else => return error.UnsupportedSignature,
                 }
@@ -358,6 +473,23 @@ fn function(zir: Zir) Inst.Index {
         else => {},
     };
     unreachable;
+}
+
+test "a forwarding helper retains the original argument slots and rejects extra work" {
+    var buf: [2]Parameter = undefined;
+    const proto = "fn forward(comptime A: type, comptime B: type) type { ";
+    const result = "return pick(B, u32, A); } fn pick(comptime _: type, comptime _: type, comptime T: type) type { return T; }";
+    var zir = try lower(proto ++ result);
+    defer zir.deinit(testing.allocator);
+    const call = (try typeFunction(zir, function(zir), &buf)).type_call;
+    try testing.expectEqualStrings("pick", call.name);
+    try testing.expectEqual(3, call.count);
+    try testing.expectEqual(1, (try call.typeArgument(zir, 0)).parameter);
+    try testing.expectEqual(.u32_type, (try call.typeArgument(zir, 1)).ref);
+    try testing.expectEqual(0, (try call.typeArgument(zir, 2)).parameter);
+    var extra = try lower(proto ++ "if (A == B) @compileError(\"stop\"); " ++ result);
+    defer extra.deinit(testing.allocator);
+    try testing.expectError(error.UnsupportedSignature, typeFunction(extra, function(extra), &buf));
 }
 
 test "type argument supplies both parameter and return type" {

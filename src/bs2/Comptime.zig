@@ -21,7 +21,7 @@ pub const max_values = 65536;
 
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
-pub const Result = union(enum) { word: Program.Result, literal: i128 };
+pub const Result = union(enum) { word: Program.Result, literal: i128, optional_literal: ?i128 };
 pub const Value = struct { result: Result, bits: u64 };
 
 gpa: Allocator,

@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const ir = @import("ir");
@@ -232,8 +233,44 @@ test "borrowing an indexed typed local keeps its address and checks mutability" 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const xs:[2]u8=.{2,3}; set(&xs[1]); return xs[1]; }", "start"));
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "var xs:[2]u8=.{2,3}; set(&xs[2]); return xs[1]; }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var xs:[2]i8=.{2,3}; set(&xs[1]); return 0; }", "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("fn set(p:*[2]u8) void { p[1]=4; } export fn start() u8 { var xs:[2]u8=.{2,3}; set(&xs); return xs[1]; }", "start"));
+    try tests.checkSource(&s, "fn set(p:*[2]u8) void { p[1]=4; } export fn start() u8 { var xs:[2]u8=.{2,3}; set(&xs); return xs[1]; }", "start", 4);
     try testing.expectError(error.UnsupportedSignature, s.begin("const R=struct{x:u8}; fn set(p:*R) void { p.x=4; } export fn start() u8 { var r:R=.{.x=2}; set(&r); return r.x; }", "start"));
+}
+
+test "fixed mutable borrows store signed bytes through a checked subslice" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\const Order = enum { little, big };
+        \\inline fn put(comptime T: type, p: *[@divExact(@typeInfo(T).int.bits, 8)]u8, x: T, order: Order) void {
+        \\    p.* = switch (order) { .little => @bitCast(x), .big => @bitCast(@byteSwap(x)) };
+        \\}
+        \\inline fn get(comptime T: type, p: *const [2]u8, order: Order) T {
+        \\    const n: T = @bitCast(p.*);
+        \\    return switch (order) { .little => n, .big => @byteSwap(n) };
+        \\}
+        \\fn roundTrip(p: *[2]u8, x: i16, order: Order) i16 {
+        \\    put(i16, p, x, order);
+        \\    return get(i16, p, order);
+        \\}
+        \\fn write(bytes: []u8, offset: i16) u8 {
+        \\    const view = bytes[1..3];
+        \\    if (roundTrip(bytes[1..3], offset, .little) != -4660) return 3;
+        \\    if (view[0] != 0xcc or view[1] != 0xed) return 1;
+        \\    if (roundTrip(bytes[1..3], offset, .big) != -4660) return 4;
+        \\    if (view[0] != 0xed or view[1] != 0xcc) return 2;
+        \\    return bytes[0] + bytes[3];
+        \\}
+        \\export fn start() u8 { var a = [_]u8{ 7, 8, 9, 35 }; return write(&a, -4660); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    const head = "fn set(p: *[2]u8) void { p.* = @bitCast(@as(i16, -1)); } export fn start() u8 { ";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const a = [_]u8{1,2,3}; set(a[1..3]); return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var a = [_]u8{1,2,3}; set(a[1..2]); return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var a = [_]u8{1,2}; const v: []u8 = &a; set(v); return 0; }", "start"));
+    try testing.expectError(error.InvalidBitCast, s.begin("fn set(p: *[2]u8, x: u32) void { p.* = @bitCast(x); } export fn start() u8 { var a = [_]u8{1,2}; set(&a, 0); return 0; }", "start"));
 }
 
 test "by-value iteration cannot silently observe writes through an element alias" {
@@ -242,6 +279,15 @@ test "by-value iteration cannot silently observe writes through an element alias
     const source = "fn change(p:*u8) u8 { p.*=9; return 1; } export fn start() u8 { var a:[2]u8=.{3,5}; const p=&a[1]; var n:u8=0; ";
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "for(a)|x| { n+=x; p.*=9; } return n; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "for(a)|x| n+=x+change(p); return n; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn change(p: *[2]u8) u8 { p[1] = 9; return 1; }
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 3, 5 };
+        \\    var n: u8 = 0;
+        \\    for (a) |x| n += x + change(&a);
+        \\    return n;
+        \\}
+    , "start"));
 }
 
 test "dynamic element aliases agree in the evaluator and native code" {

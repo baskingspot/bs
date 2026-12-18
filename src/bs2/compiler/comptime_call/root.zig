@@ -1,4 +1,4 @@
-//! File-level comptime declarations and direct explicit comptime calls in
+//! File-level comptime declarations and explicit comptime expressions in
 //! successful Zig 0.17 AstGen output.
 //! Sema owns name resolution, argument bodies, execution and result types.
 
@@ -42,6 +42,7 @@ pub const Call = struct {
     /// the unwrap in the comptime region. Do not interchange them.
     propagation: enum { none, outside, inside },
     defers: []const Inst.Index,
+    unwrap: ?Ast.Node.Index,
 };
 
 /// Pass the statement expression or const initializer and the corresponding
@@ -53,9 +54,11 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
     if (tree.nodeTag(wrapper) != .@"comptime") return error.UnsupportedBody;
     const inner = tree.nodeData(wrapper).node;
     const inside = tree.nodeTag(inner) == .@"try";
-    if (outside and inside) return error.UnsupportedBody;
+    const unwrap = tree.nodeTag(inner) == .unwrap_optional;
+    if (outside and (inside or unwrap)) return error.UnsupportedBody;
     var buf: [1]Ast.Node.Index = undefined;
-    if (tree.fullCall(&buf, if (inside) tree.nodeData(inner).node else inner) == null) return error.UnsupportedBody;
+    const callee = if (inside) tree.nodeData(inner).node else if (unwrap) tree.nodeData(inner).node_and_token[0] else inner;
+    if (tree.fullCall(&buf, callee) == null) return error.UnsupportedBody;
 
     var defers: []const Inst.Index = &.{};
     const block = if (outside) try tryOperand(zir, result, true, &defers) else result;
@@ -63,22 +66,60 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
     if (inst.tag != .block_comptime) return error.UnsupportedBody;
     const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
     const body = zir.bodySlice(extra.end, extra.data.body_len);
-    const tail: usize = if (inside) 3 else 2;
+    const tail: usize = if (inside or unwrap) 3 else 2;
     if (extra.data.reason != .comptime_keyword or body.len < tail) return error.UnsupportedBody;
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
     if (end.tag != .break_inline or end.data.@"break".operand != body[body.len - 2].toRef() or
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     const call = body[body.len - tail];
     if (inside and try tryOperand(zir, body[body.len - 2], false, &defers) != call) return error.UnsupportedBody;
+    if (unwrap) {
+        const payload = zir.instructions.get(@backingInt(body[body.len - 2]));
+        if (payload.tag != .optional_payload_safe or payload.data.un_node.operand != call.toRef()) return error.UnsupportedBody;
+    }
     const tags = zir.instructions.items(.tag);
     if (tags[@backingInt(call)] != .call and tags[@backingInt(call)] != .field_call) return error.UnsupportedBody;
     // A local alias can have no lookup here at all. Only allow name path
     // instructions before the call, never another call, store or branch.
     for (body[0 .. body.len - tail]) |i| switch (tags[@backingInt(i)]) {
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+        .extended => if (zir.instructions.get(@backingInt(i)).data.extended.opcode != .closure_get) return error.UnsupportedBody,
         else => return error.UnsupportedBody,
     };
-    return .{ .call = call, .propagation = if (outside) .outside else if (inside) .inside else .none, .defers = defers };
+    return .{
+        .call = call,
+        .propagation = if (outside) .outside else if (inside) .inside else .none,
+        .defers = defers,
+        .unwrap = if (unwrap) inner else null,
+    };
+}
+
+/// Arithmetic operands form one expression tree. Reject statement effects
+/// that walking the result alone would leave unevaluated.
+pub fn arithmetic(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Inst.Index {
+    const inst = zir.instructions.get(@backingInt(block));
+    const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
+    const body = zir.bodySlice(extra.end, extra.data.body_len);
+    if (extra.data.reason != .comptime_keyword or body.len < 2) return null;
+    const root = body[body.len - 2];
+    const tags = zir.instructions.items(.tag);
+    switch (tags[@backingInt(root)]) {
+        .negate, .add, .sub, .mul, .div => {},
+        else => return null,
+    }
+    const end = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (end.tag != .break_inline or end.data.@"break".operand != root.toRef() or
+        zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
+    for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
+        .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+        .int, .float, .float128, .negate, .add, .sub, .mul, .div => {},
+        inline .call, .field_call => |tag| {
+            const payload = zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
+            if (zir.extraData(if (tag == .call) Inst.Call else Inst.FieldCall, payload).data.flags.ensure_result_used) return error.UnsupportedBody;
+        },
+        else => return error.UnsupportedBody,
+    };
+    return root;
 }
 
 pub fn blockBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) error{UnsupportedBody}![]const Inst.Index {

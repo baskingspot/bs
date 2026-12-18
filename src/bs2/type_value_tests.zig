@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -9,6 +10,47 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
+
+test "computed integer results preserve the extra bit across a call" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn round(comptime T: type, x: T) @Int(@typeInfo(T).int.signedness, @typeInfo(T).int.bits + 1) {
+        \\    const U = @Int(@typeInfo(T).int.signedness, @typeInfo(T).int.bits + 1);
+        \\    return @as(U, 1) << @intCast(@typeInfo(T).int.bits - @clz(x - 1));
+        \\}
+        \\fn fits(comptime T: type, x: T) bool {
+        \\    const info = @typeInfo(T).int;
+        \\    const U = @Int(info.signedness, info.bits + 1);
+        \\    return round(T, x) & (@as(U, 1) << info.bits) == 0;
+        \\}
+        \\fn widen(comptime T: type, x: T) @Int(.signed, @bitSizeOf(T) + 8) { return x; }
+        \\export fn start() u8 {
+        \\    if (round(u8, 1) != 1 or round(u8, 129) != 256) return 1;
+        \\    if (!fits(u16, 32768) or fits(u16, 32769)) return 2;
+        \\    if (round(u32, 0xffffffff) != 0x100000000) return 3;
+        \\    if (widen(i8, -128) != -128) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "padded shifts discard high bits and check counts against the logical width" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const prefix =
+        \\fn shift(x: u9, n: u4) u16 { return x << n; }
+        \\export fn start() u16 { return shift(3,
+    ;
+    try tests.checkSource(&session, prefix ++ "8); }", "start", 256);
+    try tests.checkSource(&session, prefix ++ "9); }", "start", error.OutOfBounds);
+    try tests.checkSource(&session, "export fn start() u16 { return @as(u9, 3) << 8; }", "start", 256);
+    try testing.expectError(error.OutOfRange, session.compile("export fn start() u16 { return @as(u9, 1) << 9; }", "start"));
+}
 
 test "reified integers keep signedness and identity as vector lanes" {
     var session = Session.init(gpa);

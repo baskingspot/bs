@@ -11,6 +11,17 @@ const names = @import("names");
 
 const arch: std.Target.Cpu.Arch = .x86_64;
 const os: std.Target.Os.Tag = .linux;
+
+pub fn baseline(abi: std.Target.Abi) std.Target {
+    const system = os.defaultVersionRange(arch, abi);
+    return .{ .cpu = .baseline(arch, system), .os = system, .abi = abi, .ofmt = .default(os, arch) };
+}
+
+pub fn x86Feature(abi: std.Target.Abi, name: []const u8) !bool {
+    const feature = std.meta.stringToEnum(std.Target.x86.Feature, name) orelse return error.InvalidBackendMember;
+    return baseline(abi).cpu.has(.x86, feature);
+}
+
 const Field = union(enum) {
     zig_backend: std.lang.CompilerBackend,
     optimize: std.lang.Optimize,
@@ -80,6 +91,15 @@ pub const Query = struct {
     subject: Inst.Ref,
     kind: union(enum) { flag, method: []const u8, member: []const u8 },
     unequal: bool,
+
+    /// The caller proved that the subject is the target CPU's arch field.
+    pub fn cpuArch(q: Query) !?bool {
+        return switch (q.kind) {
+            .flag => null,
+            .method => |method| predicate(arch, method),
+            .member => |member| (try matches(arch, member)) != q.unequal,
+        };
+    }
 
     /// The caller can substitute a proven const alias for the subject.
     pub fn bind(q: Query, zir: *const Zir, abi: std.Target.Abi) ?Comparison {

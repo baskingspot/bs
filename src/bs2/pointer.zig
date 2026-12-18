@@ -18,8 +18,18 @@ pub const Passing = enum {
     many_z,
     mutable_many,
     const_array,
+    mutable_array,
+    array_value,
     read_only,
     writable,
+
+    pub fn isArray(self: Passing) bool {
+        return self == .const_array or self == .mutable_array or self == .array_value;
+    }
+
+    pub fn isWritableSequence(self: Passing) bool {
+        return self.isMutableSlice() or self == .mutable_array;
+    }
 
     pub fn isSlice(self: Passing) bool {
         return self == .slice or self == .slice_z or self.isMutableSlice();

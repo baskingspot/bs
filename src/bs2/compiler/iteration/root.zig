@@ -158,14 +158,22 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         const tag = z.tag(inst);
         switch (tag) {
             .call, .field_call, .builtin_call => if (!callStatement(zir, inst)) continue,
-            .store_node, .dbg_var_val, .ensure_result_used, .ensure_result_non_error => {},
-            .store_to_inferred_ptr, .dbg_var_ptr => return error.UnsupportedBody,
+            .store_node, .store_to_inferred_ptr, .dbg_var_val, .ensure_result_used, .ensure_result_non_error => {},
+            .dbg_var_ptr => return error.UnsupportedBody,
             else => continue,
         }
         if (n == statements.len) return error.UnsupportedBody;
         const stmt = statements[n];
         if (scope == .inline_assignments) {
             if (tag != .store_node or !assignment(tree, stmt)) return error.UnsupportedBody;
+        } else if (tag == .store_to_inferred_ptr) {
+            if (scope == .step or tree.nodeTag(stmt) != .simple_var_decl or pos + 2 >= body.len) return error.UnsupportedBody;
+            const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
+            const resolved = body[pos + 1];
+            const binding = body[pos + 2];
+            if (z.tag(ptr) != .alloc_inferred_mut or z.tag(resolved) != .resolve_inferred_alloc or z.data(resolved).un_node.operand != ptr.toRef() or
+                z.tag(binding) != .dbg_var_ptr or z.data(binding).str_op.operand != resolved.toRef()) return error.UnsupportedBody;
+            pos += 2;
         } else if (tag == .store_node and scope != .step and tree.nodeTag(stmt) == .simple_var_decl) {
             const local = tree.simpleVarDecl(stmt);
             if (tree.tokenTag(local.ast.mut_token) != .keyword_var) return error.UnsupportedBody;
@@ -424,6 +432,12 @@ test "a pointer capture and its index use the same counter" {
     try testing.expectEqual(loop.index.?, z.bin(loop.element.toIndex().?).rhs);
 }
 
+test "an inferred variable consumes one statement including its resolved allocation" {
+    var f = try Fixture.init("fn sum(xs: [3]usize) usize { var s: usize = xs[0]; for (xs) |x| { var t = x; t += 1; s += t; } return s; }");
+    defer f.deinit();
+    try testing.expectEqual(3, (try f.read()).statements.len);
+}
+
 test "reject extra inputs, unsupported captures and unaccounted statements" {
     inline for (.{
         "inline for (xs) |x| s += x;",
@@ -433,7 +447,6 @@ test "reject extra inputs, unsupported captures and unaccounted statements" {
         "for (xs, xs) |*x, y| s += x.* + y;",
         "for (xs, 0..3) |x, i| s += x + i;",
         "for (xs) |x| { defer touch(x); s += x; }",
-        "for (xs) |x| { var t = x; t += 1; s += t; }",
     }) |stmt| {
         errdefer print("failed fixture: {s}\n", .{stmt});
         var f = try Fixture.init("fn sum(xs: [3]usize) usize { var s: usize = xs[0]; " ++ stmt ++ " return s; } fn touch(_: usize) void {}");

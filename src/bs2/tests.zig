@@ -555,7 +555,7 @@ test "typed aggregate addresses feed read-only arguments and iteration without g
     try testing.expectError(error.ArrayLengthMismatch, s.compile(prefix ++ "var a:[2]u8=.{1}; _=&a; return a[0]; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "const a:[1]u8=.{1}; a[0]=2; return a[0]; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "const a=[_]u8{1}; var b:[1]u8=a; b[0]=2; return a[0]; }", "main"));
-    try testing.expectError(error.UnsupportedExpression, s.compile(prefix ++ "var a:[1]u8=.{1}; const b=a; a[0]=2; return b[0]; }", "main"));
+    try checkSource(&s, prefix ++ "var a:[1]u8=.{1}; const b=a; a[0]=2; return b[0]; }", "main", 1);
     try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "var a:[2]u8=.{3,5}; var n:u8=0; for(a)|x| { n+=x; a[1]=11; } return n; }", "main"));
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const a:[1]u8=[_]u16{3}; return a[0]; }", "main"));
     const explicit = try s.compile(prefix ++ "const r:R=R{.x=7,.y=3}; var a:[2]u8=[_]u8{1,5}; a[0]=r.x; var n:u8=0; for(a)|x| n+=x; return n; }", "main");

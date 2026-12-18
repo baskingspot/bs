@@ -16,7 +16,7 @@ test "unsupported types follow the imported signature and body across edits" {
     for ([_]struct { path: []const u8, source: [:0]const u8, line: u32, column: u32, ty: []const u8 }{
         .{ .path = "a.zig", .source = "pub fn run(_: u8, _: u128) u8 { return 0; }", .line = 1, .column = 22, .ty = "u128" },
         .{ .path = "b.zig", .source = "\npub fn run(_: u8, _: u8) u128 { return 0; }", .line = 2, .column = 26, .ty = "u128" },
-        .{ .path = "b.zig", .source = "\n\npub fn run(_: anytype, _: [2]u8) u8 { return 0; }", .line = 3, .column = 27, .ty = "[2]u8" },
+        .{ .path = "b.zig", .source = "\n\npub fn run(_: anytype, _: [2]u128) u8 { return 0; }", .line = 3, .column = 27, .ty = "[2]u128" },
         .{ .path = "b.zig", .source = "pub fn run(_: u8, _: u8) u8 {\n    var x: u128 = 1;\n    _ = &x; return 0; }", .line = 2, .column = 12, .ty = "u128" },
     }) |edit| {
         var buf: [128]u8 = undefined;
@@ -41,7 +41,7 @@ test "unsupported generic types distinguish a caller argument from a returned ty
         \\    return [2]T;
         \\}
     };
-    inline for (.{ "u128", "u8" }, .{ "root.zig", "lib.zig" }, .{ "u128", "[2]T" }) |arg, path, ty| {
+    inline for (.{ "f128", "u128", "u8" }, .{ "root.zig", "lib.zig", "lib.zig" }, .{ "f128", "[2]T", "[2]T" }) |arg, path, ty| {
         const root: Session.Source = .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\");\nexport fn main() u8 { const R = lib.make(" ++ arg ++ "); _ = R; return 0; }" };
         try testing.expectError(error.UnsupportedSignature, s.compileFiles(&.{ root, lib }, "main"));
         const d = s.diagnostic orelse return error.ExpectedDiagnostic;

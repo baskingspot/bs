@@ -29,6 +29,7 @@ pub const Arm = struct {
     /// so keep unreachable and compile_error as their own results.
     body: []const Inst.Index,
     result: Inst.Ref,
+    index: Zir.UnwrappedSwitchBlock.Case.Index,
 };
 
 pub const Selection = struct {
@@ -38,26 +39,26 @@ pub const Selection = struct {
 
     pub fn expression(sel: Selection, zir: Zir, target: Inst.Index) !Inst.Ref {
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0 };
-        return (try reader.arm(sel.body)).result;
-    }
-
-    /// AstGen numbers single and grouped cases independently in source order.
-    pub fn statement(sel: Selection, tree: frontend.Ast, node: frontend.Ast.Node.Index) !frontend.Ast.Node.Index {
-        const sw = tree.fullSwitch(node) orelse return error.UnsupportedBody;
-        var ordinal: usize = 0;
-        for (sw.ast.cases) |case| {
-            const c = tree.fullSwitchCase(case).?.ast;
-            if (c.values.len == 0) {
-                if (std.meta.eql(sel.index, .@"else")) return c.target_expr;
-                continue;
-            }
-            if ((c.values.len == 1) != (sel.index.kind == .scalar)) continue;
-            if (ordinal == sel.index.value) return c.target_expr;
-            ordinal += 1;
-        }
-        return error.UnsupportedBody;
+        return (try reader.arm(sel.body, sel.index)).result;
     }
 };
+
+/// AstGen numbers single and grouped cases independently in source order.
+pub fn statement(index: Zir.UnwrappedSwitchBlock.Case.Index, tree: frontend.Ast, node: frontend.Ast.Node.Index) !frontend.Ast.Node.Index {
+    const sw = tree.fullSwitch(node) orelse return error.UnsupportedBody;
+    var ordinal: usize = 0;
+    for (sw.ast.cases) |case| {
+        const c = tree.fullSwitchCase(case).?.ast;
+        if (c.values.len == 0) {
+            if (std.meta.eql(index, .@"else")) return c.target_expr;
+            continue;
+        }
+        if ((c.values.len == 1) != (index.kind == .scalar)) continue;
+        if (ordinal == index.value) return c.target_expr;
+        ordinal += 1;
+    }
+    return error.UnsupportedBody;
+}
 
 /// Validate the entire label set, but borrow only the selected body. Enum
 /// literals are packed into ItemInfo and have no trailing instruction body.
@@ -183,8 +184,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const other: ?Arm = if (block.else_case) |fallback| blk: {
         if (fallback.capture != .none or fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
-        if (!is_enum and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef() };
-        break :blk try reader.arm(fallback.body);
+        if (!is_enum and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef(), .index = .@"else" };
+        break :blk try reader.arm(fallback.body, .@"else");
     } else if (is_enum) null else return error.UnsupportedExpression;
     const cases = try arena.alloc(Case, block.prong_infos.len);
     const ranges = try arena.alloc(Range, count);
@@ -194,7 +195,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         const c = it.next().?;
         const info = c.prong_info;
         if (info.capture != .none or info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
-        const arm = try reader.arm(reader.take(info.body_len));
+        const arm = try reader.arm(reader.take(info.body_len), c.index);
         const items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
@@ -262,35 +263,37 @@ const Reader = struct {
         return br.operand;
     }
 
-    fn arm(r: Reader, body: []const Inst.Index) !Arm {
+    fn arm(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
         // Statement lowering visits the whole body, including its stores.
         if (r.mode == .statement) {
             if (try r.result(body, .@"break") != .void_value) return error.UnsupportedBody;
-            return .{ .body = body, .result = .void_value };
+            return .{ .body = body, .result = .void_value, .index = index };
         }
         if (directExit(r.zir, body, .@"unreachable")) |trap|
-            return .{ .body = body, .result = trap.toRef() };
+            return .{ .body = body, .result = trap.toRef(), .index = index };
         if (body.len != 0) {
             const last = body[body.len - 1];
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error)
-                return .{ .body = body, .result = last.toRef() };
+                return .{ .body = body, .result = last.toRef(), .index = index };
         }
         const value = if (r.mode == .returns) blk: {
             if (body.len == 0) return error.UnsupportedBody;
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
+            if (end.tag == .@"break" and try r.result(body, .@"break") == .void_value)
+                return .{ .body = body, .result = .void_value, .index = index };
             if (end.tag != .ret_node) return error.UnsupportedBody;
             break :blk end.data.un_node.operand;
         } else try r.result(body, .@"break");
         if (value == .void_value) return error.UnsupportedExpression;
         // Sema follows the result ref. Never let it skip an independent
         // statement, a nested block or a store through a result pointer.
-        for (body[0 .. body.len - 1], body[1..]) |i, next| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
+        for (body[0 .. body.len - 1], 1..) |i, next| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
             .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (r.mode != .returns) return error.UnsupportedExpression,
             .call => {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
-            .dbg_stmt, .int, .decl_val, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .error_value => {},
+            .dbg_stmt, .int, .decl_val, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
             .typeof_log2_int_type, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
             .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
@@ -301,18 +304,21 @@ const Reader = struct {
                     .@"asm", .asm_expr => {
                         // Never skip a volatile instruction independent of the arm result.
                         if (value == i.toRef()) continue;
-                        const cast = r.zir.instructions.get(@backingInt(next));
-                        if (cast.tag != .as_node or value != next.toRef() or
+                        const cast = r.zir.instructions.get(@backingInt(body[next]));
+                        if (cast.tag != .as_node or value != body[next].toRef() or
                             r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedAssembly;
                     },
                     else => return error.UnsupportedExpression,
                 }
             },
             .block_comptime => {
-                // Layout builtins wrap their type operand in a comptime block.
-                const query = r.zir.instructions.get(@backingInt(next));
+                // The consuming builtin must evaluate this type operand.
+                var consumer = next;
+                if (r.zir.instructions.items(.tag)[@backingInt(body[next])] == .dbg_stmt) consumer += 1;
+                const query = r.zir.instructions.get(@backingInt(body[consumer]));
                 switch (query.tag) {
                     .size_of, .bit_size_of, .align_of => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
+                    .bitcast => if (r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression,
                     .extended => if (query.data.extended.opcode != .@"asm" or
                         r.zir.extraData(Inst.Asm, query.data.extended.operand).data.clobbers != i.toRef()) return error.UnsupportedExpression,
                     else => return error.UnsupportedExpression,
@@ -324,7 +330,7 @@ const Reader = struct {
             .div, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {},
             else => return error.UnsupportedExpression,
         };
-        return .{ .body = body, .result = value };
+        return .{ .body = body, .result = value, .index = index };
     }
 
     fn literal(r: *Reader, item: Item) !i128 {

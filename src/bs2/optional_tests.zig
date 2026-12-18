@@ -1,9 +1,107 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "optional comptime integers preserve absence, sign and precision across calls" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime T: type, comptime x: T) ?T { return if (x == 1) null else x; }
+        \\fn forward(comptime x: comptime_int) ?comptime_int { return pick(comptime_int, x); }
+        \\fn signed(x: i8) ?comptime_int { const n = x + 1; if (n == 1) return null; return n; }
+        \\fn empty(comptime T: type) T { return null; }
+        \\export fn start() u8 {
+        \\    const zero: ?comptime_int = comptime forward(0);
+        \\    if (zero == null) return 1;
+        \\    if (forward(1) != null) return 2;
+        \\    if (signed(-18).? != -17) return 3;
+        \\    const big = comptime forward(0x100000000 * 0x100000000 + 9);
+        \\    if (big.? - 0xffffffffffffffff != 10) return 4;
+        \\    if (forward(-17) != -17) return 5;
+        \\    if (signed(0) == zero) return 6;
+        \\    if (@TypeOf(big) != ?comptime_int or @TypeOf(big.?) != comptime_int) return 7;
+        \\    if (empty(@TypeOf(big)) != null) return 8;
+        \\    const unwrapped = comptime forward(-5).?;
+        \\    if (unwrapped != -5) return 9;
+        \\    return (if (zero) |n| n else 99) + (forward(1) orelse 42);
+        \\}
+    , "start", 42);
+}
+
+test "replay observes imported optional comptime results without emitting a callee" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn get() ?comptime_int { return @import("lib.zig").value(u8); }
+        \\export fn start() u8 {
+        \\    const explicit = comptime get();
+        \\    return (explicit orelse 19) + (get() orelse 23);
+        \\}
+    };
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ .{ "null", 42 }, .{ "0", 0 }, .{ "37", 74 }, .{ "null", 42 } }) |edit| {
+        const lib: Session.Source = .{ .path = "lib.zig", .bytes = "pub fn value(comptime _: type) ?comptime_int { return " ++ edit[0] ++ "; }" };
+        const files = [_]Session.Source{ root, lib };
+        const image = try s.compileFiles(&files, "start");
+        defer s.gpa.free(image);
+        var fresh = Session.init(s.gpa);
+        defer fresh.deinit();
+        try fresh.beginFiles(&files, "start");
+        try tests.checkScalarRevision(&fresh, image, edit[1], null);
+    }
+}
+
+test "folded block exits observe edits to a nested fallible call" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn pick(comptime T: type) ?comptime_int {
+        \\    const bits = @import("lib.zig").size(@bitSizeOf(T)) catch 0;
+        \\    const width: u16 = chosen: {
+        \\        if (bits > 0) {
+        \\            if (bits == 8) break :chosen 80;
+        \\            break :chosen 96;
+        \\        }
+        \\        return null;
+        \\    };
+        \\    return @divExact(width, bits);
+        \\}
+        \\export fn start() u8 { return pick(u8) orelse 42; }
+    };
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ .{ "n", 10 }, .{ "n * 2", 6 }, .{ "if (n == 8) error.Bad else n", 42 }, .{ "n", 10 } }) |edit| {
+        const lib: Session.Source = .{ .path = "lib.zig", .bytes = "pub fn size(n: u16) error{Bad}!u16 { return " ++ edit[0] ++ "; }" };
+        const files = [_]Session.Source{ root, lib };
+        const image = try s.compileFiles(&files, "start");
+        defer s.gpa.free(image);
+        var fresh = Session.init(s.gpa);
+        defer fresh.deinit();
+        try fresh.beginFiles(&files, "start");
+        try tests.checkScalarRevision(&fresh, image, edit[1], null);
+    }
+    try testing.expectError(error.UnexpectedRemainder, s.begin("export fn start() u8 { return @divExact(9, 2); }", "start"));
+}
+
+test "optional comptime results reject null unwrap, narrowing and runtime inputs" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const get = "fn get(x: u16) ?comptime_int { return if (x == 0) null else x; }";
+    try testing.expectError(error.ComptimeError, s.begin(get ++ "export fn start() u8 { return comptime get(0).?; }", "start"));
+    try testing.expectEqualStrings("unable to unwrap null", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(get ++ "export fn start() u8 { return if (get(1) == @as(u8, 1)) 1 else 0; }", "start"));
+    try testing.expectError(error.OutOfRange, s.begin(get ++ "export fn start() u8 { return get(256).?; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(get ++ "extern fn read() u16; export fn start() u8 { return get(read()) orelse 0; }", "start"));
+}
 
 test "mutable optional booleans and bytes preserve false and zero through a conditional" {
     var s = Session.init(gpa);
