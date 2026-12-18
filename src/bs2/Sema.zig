@@ -13593,7 +13593,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     const ptr = obj.incomplete_pointer;
                     if (ptr.optional) return error.TypeMismatch;
                     const f = try s.pointerField(ptr.identity, p.zir.nullTerminatedString(field.field_name_start));
-                    if (f.value == .scalar and !f.underaligned)
+                    if (f.value == .scalar and !f.field.underaligned)
                         return recordBorrow(.{ .scalar = f.value.scalar }, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
                     return try f.embedded(s, ptr) orelse error.TypeMismatch;
                 }
@@ -16756,10 +16756,13 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     .field_alignment = ty.fieldPointer(obj.record.field_alignment, member),
                 } };
                 if (member.ty == .layout_only) {
-                    const storage = try PointerLayout.recordMember(s, ty, index);
+                    const f = try PointerLayout.recordMember(s, ty, index);
                     const owner = s.files.by_path.get(ty.file).?;
-                    const ptr = try pointer.decode(&owner.program.zir, storage.raw.ty) orelse return null;
-                    return s.loadRecordPointer(owner, ptr, obj.record.ptr, member.offset, obj.record.borrows_local);
+                    if (try pointer.decode(&owner.program.zir, f.raw.ty)) |ptr|
+                        return s.loadRecordPointer(owner, ptr, obj.record.ptr, member.offset, obj.record.borrows_local);
+                    if (obj.record.field_alignment != null) return null;
+                    const elem = try f.embeddedElement(s, owner) orelse return null;
+                    return recordBorrow(elem, try s.fieldPtr(obj.record.ptr, member.offset), obj.record.writable(field.lhs), obj.record.borrow == .none or obj.record.local_projection);
                 }
                 if (member.ty == .tagged) return taggedField(obj.record, member);
                 if (member.ty == .vector and p.tag(inst) == .field_ptr) {
@@ -24739,6 +24742,17 @@ const PointerLayout = struct {
         factory: ?*const Program.Record = null,
         underaligned: bool = false,
         enumeration: ?*const Enum = null,
+
+        fn embeddedElement(f: Field, s: *Sema, file: *const Files.File) !?Program.Element {
+            // Incomplete pointers cannot express a weakened alignment.
+            if (f.underaligned) return null;
+            // Layout resolved the field in its declaring container, not at file scope.
+            if (f.nested) |ns| {
+                var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+                return try params.incompleteType(ns);
+            }
+            return .{ .record = if (f.value == .record) f.value.record else f.factory orelse return null };
+        }
     };
 
     fn recordMember(s: *Sema, ty: *const Program.Record, index: usize) !Field {
@@ -25531,18 +25545,10 @@ const PointerField = struct {
     aligned_bytes: ?PointerLayout.AlignedBytes,
     file: *const Files.File,
     enumeration: ?*const Enum,
-    nested: ?Files.Namespace,
-    embedded_record: ?*const Program.Record,
-    underaligned: bool,
+    field: *const PointerLayout.Field,
 
     fn embedded(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?Local {
-        // Incomplete pointers cannot express a weakened alignment.
-        if (f.underaligned) return null;
-        // Layout resolved the field in its declaring container, not at file scope.
-        const elem: Program.Element = if (f.nested) |ns| blk: {
-            var params: NamedParams = .{ .sema = s, .file = f.file, .enclosing = null };
-            break :blk try params.incompleteType(ns);
-        } else .{ .record = f.embedded_record orelse return null };
+        const elem = try f.field.embeddedElement(s, f.file) orelse return null;
         return recordBorrow(elem, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
     }
 
@@ -25575,9 +25581,7 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
             .aligned_bytes = field.aligned_bytes,
             .file = file,
             .enumeration = field.enumeration,
-            .nested = field.nested,
-            .embedded_record = if (field.value == .record) field.value.record else field.factory,
-            .underaligned = field.underaligned,
+            .field = &layout.fields[index],
         };
     }
     return error.MissingMember;
@@ -25813,7 +25817,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value };
         }
         // Projecting existing storage does not evaluate the parent's defaults.
-        if (intermediate) if (f.nested) |ns| {
+        if (intermediate) if (f.field.nested) |ns| {
             const layout = try PointerLayout.resolve(s, ns, 0);
             const record = try layout.materialize(s, ns, .value);
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = .{ .record = record } };

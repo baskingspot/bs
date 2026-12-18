@@ -2000,6 +2000,45 @@ test "generic qualified pointers follow the declaring alias and borrow the argum
     try tests.checkFiles(&s, &files, "start", 43);
 }
 
+test "a cast record projects a layout-only method receiver and reads the same storage" {
+    const head =
+        \\const Child = struct {
+        \\    stamp: i96,
+        \\    count: u64,
+        \\    fn bump(self: *Child) void { self.count += 3; }
+        \\};
+        \\const Outer = struct { pad: i96, child: Child };
+        \\fn edit(ctx: *anyopaque) u64 {
+        \\    const p: *
+    ;
+    const tail =
+        \\Outer = @ptrCast(@alignCast(ctx));
+        \\    p.child.bump();
+        \\    return p.child.count;
+        \\}
+        \\const Ops = struct { f: *const fn (*anyopaque) u64 };
+        \\export fn start() u8 { const o = Ops{ .f = edit }; _ = o; return 0; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(head ++ tail, "start");
+    const Child = struct { stamp: i96, count: u64 };
+    const Outer = struct { pad: i96, child: Child };
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+    const ptr = try mem.alloc(@sizeOf(Outer), @alignOf(Outer));
+    const slot = ptr + @offsetOf(Outer, "child") + @offsetOf(Child, "count");
+    try mem.store(slot, 8, 19);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(22, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try testing.expectEqual(22, try mem.load(slot, 8));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "an embedded record keeps its enclosing namespace when borrowed" {
     const head =
         \\const native_os = @import("builtin").os.tag;
