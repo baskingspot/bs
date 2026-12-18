@@ -240,12 +240,12 @@ pub const Decl = struct {
         d.instance = args;
     }
 
-    fn writeValue(writer: *Io.Writer, ty: Program.Scalar, bits: u64) !void {
+    fn writeValue(writer: *Io.Writer, ty: Program.Scalar, bits: ?u64) !void {
         switch (ty) {
             .optional => return error.UnsupportedSignature,
-            .float => |width| try writer.print("vr{d}:{d}", .{ @backingInt(width), bits }),
-            .boolean => try writer.print("vb{d}", .{bits}),
-            .integer => |int| try writer.print("vi{d}:{d}", .{ @backingInt(int), bits }),
+            .float => |width| try writer.print("vr{d}:{?d}", .{ @backingInt(width), bits }),
+            .boolean => try writer.print("vb{?d}", .{bits}),
+            .integer => |int| try writer.print("vi{d}:{?d}", .{ @backingInt(int), bits }),
         }
     }
 

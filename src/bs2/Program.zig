@@ -1986,6 +1986,9 @@ pub const Enclosing = struct {
 
 pub const IntVector = struct { lane: Int, refs: []const ir.Ref };
 
+// A typed undefined argument has specialization identity but no readable bits.
+pub const ScalarArgument = struct { ty: Scalar, bits: ?u64 };
+
 // One entry per source parameter.
 pub const Argument = union(enum) {
     fixed,
@@ -1994,7 +1997,7 @@ pub const Argument = union(enum) {
     target_cpu,
     type_arg: TypeValue,
     record_type: RecordType,
-    value_arg: struct { ty: Scalar, bits: u64 },
+    value_arg: ScalarArgument,
     vector_arg: VectorArg,
     wide_int: WideInt,
     spill: Spill,
@@ -2955,7 +2958,7 @@ pub const Signature = struct {
                 const arg = instance[std.mem.findScalar(Inst.Index, params, i) orelse return error.UnsupportedSignature];
                 if (arg == .literal) return std.math.cast(u64, arg.literal) orelse error.OutOfRange;
                 if (arg != .value_arg or arg.value_arg.ty != .integer or arg.value_arg.ty.integer.signedness() != .unsigned) return error.UnsupportedSignature;
-                return arg.value_arg.bits;
+                return arg.value_arg.bits orelse return error.Uninitialized;
             },
             .size_of, .bit_size_of => {
                 const value = try arrayTypeValue(instance, p, params, p.data(i).un_node.operand);
@@ -3191,7 +3194,7 @@ pub const Signature = struct {
         };
         sig.scalars[index] = if (param.is_comptime) blk: {
             if (arg != .value_arg) return error.UnsupportedSignature;
-            if (param.ty == .any_type and arg.value_arg.ty == .float) break :blk arg.value_arg.ty;
+            if (param.ty == .any_type) break :blk arg.value_arg.ty;
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call) {
                 break :blk .{ .integer = try resolver.computedInteger(decl, param.ty.type_call, sig.instance[0..index]) };
             }

@@ -4128,6 +4128,51 @@ fn checkRevisions(cases: []const Revision) !void {
     }
 }
 
+test "erased comptime scalars distinguish undefined from zero through forwarding" {
+    const source =
+        \\fn leaf(comptime T: type, comptime x: T) u8 { _ = x; return @bitSizeOf(T); }
+        \\fn pass(comptime T: type, comptime x: T) u8 { return leaf(T, x); }
+        \\export fn start() u8 { return pass(i1, undefined) + pass(i1, 0) + pass(i1, undefined); }
+    ;
+    try checkRevisions(&.{
+        .{ source, 3, 5, 0 },
+        .{ "const unrelated = 1;\n" ++ source, 3, 5, 5 },
+    });
+}
+
+test "editing an erased parameter type rekeys its forwarded undefined value" {
+    const prefix =
+        \\fn width(comptime x: anytype) u8 { return @bitSizeOf(@TypeOf(x)); }
+        \\fn pass(comptime x:
+    ;
+    const suffix =
+        \\) u8 { return width(x); }
+        \\export fn start() u8 { return width(@as(i1, undefined)) + width(@as(u1, undefined)) + pass(undefined); }
+    ;
+    const first = prefix ++ "u8" ++ suffix;
+    const edited = prefix ++ "u16" ++ suffix;
+    try checkRevisions(&.{
+        .{ first, 10, 5, 0 },
+        .{ edited, 18, 5, 2 },
+        .{ edited, 18, 5, 5 },
+        .{ first, 10, 5, 2 },
+    });
+}
+
+test "reading a forwarded undefined comptime argument fails at the comparison" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn leaf(comptime T: type, comptime x: T) u8 { return if (x == 0) 1 else 2; }
+        \\fn pass(comptime T: type, comptime x: T) u8 { return leaf(T, x); }
+        \\export fn start() u8 { return pass(i1, undefined); }
+    ;
+    try testing.expectError(error.Uninitialized, s.compile(source, "start"));
+    const span = s.diagnostic.?.span;
+    try testing.expectEqualStrings("x == 0", source[span.start..span.end]);
+    try testing.expectEqualStrings("use of undefined value here causes illegal behavior", s.diagnostic.?.reason.lowering);
+}
+
 test "generic peer types preserve runtime checks, literals and mixed widths" {
     const helpers =
         \\fn check(ok: bool) void { @disableInstrumentation(); if (!ok) unreachable; }

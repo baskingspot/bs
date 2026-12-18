@@ -819,7 +819,10 @@ fn expressionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index
 pub fn failureDiagnostic(s: *const Sema, err: anyerror) ?Diagnostic {
     if (s.diagnostic) |d| return d;
     if (err == error.OutOfMemory) return null;
-    if (s.failed_expr) |expr| return sourceDiagnostic(expr.file, expr.file.program.tree.nodeToSpan(expr.node), s.reason orelse .{ .expression_failure = err });
+    if (s.failed_expr) |expr| {
+        const reason: Reason = if (err == error.Uninitialized) .{ .lowering = "use of undefined value here causes illegal behavior" } else .{ .expression_failure = err };
+        return sourceDiagnostic(expr.file, expr.file.program.tree.nodeToSpan(expr.node), s.reason orelse reason);
+    }
     const stmt = s.failed_stmt orelse return null;
     return sourceDiagnostic(stmt.file, stmt.file.program.tree.nodeToSpan(stmt.node), .{ .statement_failure = err });
 }
@@ -1520,7 +1523,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
             .record_type => |ty| .{ .record_type = ty },
             .enum_arg => |name| try s.parameterEnum(binding.param, name),
             .null_enum => try s.parameterEnum(binding.param, null),
-            .value_arg => |v| .typed(v.ty, try s.add(.{ .width = v.ty.storage(), .kind = .{ .constant = v.bits } })),
+            .value_arg => |v| try s.scalarBinding(v),
             .options => |o| .{ .options = o.fields },
             .function => .{ .function = .{ .capture = slot } },
             else => error.UnsupportedCapture,
@@ -2681,10 +2684,15 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
                 try s.inlineString(.{ .literal = bytes })
             else
                 try s.comptimeBytes(bytes),
-            .value_arg => |v| .typed(v.ty, try s.add(.{ .width = v.ty.storage(), .kind = .{ .constant = v.bits } })),
+            .value_arg => |v| try s.scalarBinding(v),
         };
         try s.locals.put(s.arena, params[index].toRef(), local);
     }
+}
+
+fn scalarBinding(s: *Sema, v: Program.ScalarArgument) !Local {
+    const bits = v.bits orelse return .{ .undef = try scalarTypeValue(v.ty) };
+    return .typed(v.ty, try s.add(.{ .width = v.ty.storage(), .kind = .{ .constant = bits } }));
 }
 
 fn parameter(s: *Sema, slot: u8, width: ir.Width) !ir.Ref {
@@ -4430,7 +4438,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             const f = walk.factory(file) orelse return error.UnsupportedCapture;
             return switch (try f.capture(p, slot)) {
                 .type_arg => |ty| .{ .type_value = ty },
-                .value_arg => |v| if (v.ty == .integer) .{ .integer = .{ .number = decode(v.ty.integer, v.bits), .ty = v.ty.integer } } else error.TypeMismatch,
+                .value_arg => |v| if (v.ty == .integer) .{ .integer = .{ .number = decode(v.ty.integer, v.bits orelse return error.Uninitialized), .ty = v.ty.integer } } else error.TypeMismatch,
                 .literal => |n| .{ .integer = .{ .number = n, .ty = null } },
                 else => error.UnsupportedCapture,
             };
@@ -5133,12 +5141,15 @@ fn checkUndefinedCast(from: Program.Scalar, to: Program.Scalar) !void {
     }
 }
 
+fn undefinedScalar(s: *Sema, ty: Program.Scalar, rhs: Inst.Ref, depth: u32) !bool {
+    if (rhs == .undef) return true;
+    const from = try s.undefinedType(rhs, depth) orelse return false;
+    try checkUndefinedCast(try from.scalar(), ty);
+    return true;
+}
+
 fn initialScalar(s: *Sema, ty: Program.Scalar, rhs: Inst.Ref) !?ir.Ref {
-    if (rhs == .undef) return null;
-    if (try s.undefinedType(rhs, 0)) |from| {
-        try checkUndefinedCast(try from.scalar(), ty);
-        return null;
-    }
+    if (try s.undefinedScalar(ty, rhs, 0)) return null;
     const value = try s.scalarValue(ty, rhs, 0);
     return value;
 }
@@ -5900,7 +5911,7 @@ const NamedParams = struct {
         for (instance, 0..) |arg, i| switch (arg) {
             .type_arg => |ty| try child.locals.put(s.arena, call.params[i].toRef(), .{ .type_value = ty }),
             .record_type => |ty| try child.locals.put(s.arena, call.params[i].toRef(), .{ .record_type = ty }),
-            .value_arg => |v| try child.locals.put(s.arena, call.params[i].toRef(), .typed(v.ty, try child.add(.{ .width = v.ty.storage(), .kind = .{ .constant = v.bits } }))),
+            .value_arg => |v| try child.locals.put(s.arena, call.params[i].toRef(), try child.scalarBinding(v)),
             else => {},
         };
         try bindTypeArguments(&child, call, instance, 0);
@@ -18530,6 +18541,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (arg.toIndex()) |idx| if (p.tag(idx) == .str) {
                         break :blk .{ .string = try s.symbols.dupe(u8, p.data(idx).str.get(p.zir)) };
                     };
+                    if (try s.undefinedType(arg, depth + 1)) |ty| break :blk .{ .value_arg = .{ .ty = try ty.scalar(), .bits = null } };
                     if (try s.inferredCallback(arg)) |key| break :blk .{ .function = key };
                 }
                 const start = s.values.items.len;
@@ -18647,6 +18659,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (instance[index] != .value_arg or param.ty == .any_type) continue;
                 // Fold simple operands here. Only calls need the interpreter.
                 const scalar = sig.scalars[index];
+                if (try s.undefinedScalar(scalar, arg, depth + 1)) {
+                    instance[index].value_arg = .{ .ty = scalar, .bits = null };
+                    continue;
+                }
                 const start = s.values.items.len;
                 const previous = s.comptime_argument;
                 defer s.comptime_argument = previous;
