@@ -63,10 +63,10 @@ pub const Error = elf_object.Error || Allocator.Error || error{
 /// Initial atoms' data references stay for linkWithData.
 /// Reader errors propagate for every inspected member, even a non-match;
 /// unvisited archive tails are not validated. Weak references never extract.
-/// A direct weak definition outranks a lazy strong one. Among lazy functions
-/// prefer strong, then input order. Data demand takes the first provider;
-/// only live data definitions compete by strength and order. Only duplicate
-/// COMDAT groups discard their bytes and references. Failure frees all storage.
+/// A direct weak definition outranks a lazy strong one. Among lazy providers
+/// prefer strong, then weak, then common. Only live definitions compete
+/// by strength and order after extraction. Only duplicate COMDAT groups
+/// discard their bytes and references. Failure frees all storage.
 /// Until Result.deinit keep input bytes, names and initial atoms' referenced
 /// slices intact. The three outer input arrays may be discarded on return.
 pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Input, archives: []const Input, entry: []const u8) Error!Result {
@@ -74,7 +74,6 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     errdefer arena.deinit();
     var r: Resolver = .{ .gpa = gpa, .out = arena.allocator(), .archives = archives };
     defer r.symbols.deinit(gpa);
-    defer r.commons.deinit(gpa);
     defer r.fallbacks.deinit(gpa);
     defer r.groups.deinit(gpa);
     defer r.local_labels.deinit(gpa);
@@ -91,18 +90,15 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     };
     for (r.pending.items) |p| if (!p.weak) try r.demand(p.target.*);
     try r.extract(entry);
-    // Only surviving commons need storage. Later members can enlarge them
-    // or replace them with a section definition.
-    for (r.commons.items) |name| {
-        const sym = r.symbols.getPtr(name).?;
-        if (sym.* != .common) continue;
-        const index = r.data.items.len;
-        try r.data.append(r.out, .bss(try r.out.print(":bss:{d}", .{index}), sym.common.size, sym.common.alignment));
-        sym.* = .{ .data = .{ .index = index, .offset = 0, .weak_order = null } };
-    }
     // Zig's second resolution pass ranks only live members. A dormant
-    // strong provider must not hide an incidentally included weak function.
+    // strong provider must not hide an incidentally included weak definition.
     for (r.fallbacks.keys(), r.fallbacks.values()) |name, fallback| {
+        if (fallback.data) |d| try r.define(name, .{ .data = d });
+        if (fallback.size != 0 and r.symbols.get(name).? == .needed) {
+            const index = r.data.items.len;
+            try r.data.append(r.out, .bss(try r.out.print(":bss:{d}", .{index}), fallback.size, fallback.alignment));
+            try r.define(name, .{ .data = .{ .index = index, .offset = 0, .weak_order = null } });
+        }
         const live = fallback.live orelse continue;
         if (r.symbols.get(name)) |sym| if (sym == .code) continue;
         try r.define(name, .code);
@@ -151,18 +147,27 @@ const Resolver = struct {
         }
     };
     const Member = struct { input: Input, order: Order };
+    const Data = struct { index: usize, offset: u64, weak_order: ?Order };
     const Fallback = struct {
         // Cleared on inclusion even if another copy won the COMDAT group.
         first: ?Member,
         live: ?struct { order: Order, index: usize } = null,
+        data: ?Data = null,
+        common: bool = false,
+        size: usize = 0,
+        alignment: usize = 0,
+
+        fn included(f: *Fallback, member: Member) void {
+            if (f.first != null and f.first.?.order.member == member.order.member) f.first = null;
+        }
     };
     const Symbol = union(enum) {
         provider: Member,
-        needed,
+        // A live common pulls a section definition, never another common.
+        needed: enum { section, any },
         code,
         weak,
-        common: struct { size: usize, alignment: usize },
-        data: struct { index: usize, offset: u64, weak_order: ?Order },
+        data: Data,
     };
     const Sections = std.AutoHashMapUnmanaged(u16, usize);
 
@@ -173,7 +178,6 @@ const Resolver = struct {
     order: Order = .{ .objects = 0, .member = 0 },
     fallbacks: std.array_hash_map.String(Fallback) = .empty,
     symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
-    commons: std.ArrayList([]const u8) = .empty,
     groups: std.StringHashMapUnmanaged(struct { order: Order, index: usize, begin: usize, end: usize }) = .empty,
     // SECTION relocations stay with their original span, even when a later
     // strong definition takes its name. Atom indices survive list growth.
@@ -196,21 +200,14 @@ const Resolver = struct {
     fn define(r: *Resolver, name: []const u8, symbol: Symbol) Error!void {
         const slot = try r.symbols.getOrPut(r.gpa, name);
         if (slot.found_existing) switch (slot.value_ptr.*) {
-            .needed => r.needed -= 1,
+            .needed => |need| {
+                if (need == .section and symbol == .code) return error.DuplicateSymbol;
+                r.needed -= 1;
+            },
             .provider => {},
             .weak => if (symbol != .code) return error.DuplicateSymbol,
             .code => return error.DuplicateSymbol,
-            .common => |*old| switch (symbol) {
-                .common => |new| {
-                    old.size = @max(old.size, new.size);
-                    old.alignment = @max(old.alignment, new.alignment);
-                    return;
-                },
-                .data => |d| if (d.weak_order != null) return,
-                else => return error.DuplicateSymbol,
-            },
             .data => |old| switch (symbol) {
-                .common => if (old.weak_order == null) return,
                 .data => |d| if (d.weak_order) |order| {
                     const previous = old.weak_order orelse return;
                     if (!order.before(previous)) return;
@@ -218,7 +215,6 @@ const Resolver = struct {
                 else => return error.DuplicateSymbol,
             },
         };
-        if (symbol == .common) try r.commons.append(r.gpa, name);
         slot.value_ptr.* = symbol;
     }
 
@@ -253,15 +249,33 @@ const Resolver = struct {
         for (reader.symbols) |sym| {
             const name = try reader.dataName(sym) orelse continue;
             if (sym.shndx == std.elf.SHN_COMMON) {
-                try r.define(name, .{ .common = .{ .size = sym.size, .alignment = sym.value } });
+                const candidate = try r.rememberFallback(name, member, true);
+                candidate.included(member);
+                candidate.size = @max(candidate.size, sym.size);
+                candidate.alignment = @max(candidate.alignment, sym.value);
+                // Zig marks a non-common provider live even without a load.
+                const slot = try r.symbols.getOrPut(r.gpa, name);
+                if (!slot.found_existing) {
+                    slot.value_ptr.* = .{ .needed = .section };
+                    r.needed += 1;
+                }
+                if (slot.value_ptr.* == .code or slot.value_ptr.* == .weak) return error.DuplicateSymbol;
+                if (work) |stack| {
+                    if (slot.value_ptr.* == .provider or !candidate.common) try stack.append(r.gpa, name);
+                }
                 continue;
             }
             const index = try r.sectionIndex(&reader, &sections, sym.shndx);
-            try r.define(name, .{ .data = .{
+            const d: Data = .{
                 .index = index,
                 .offset = sym.value,
                 .weak_order = if (sym.info.bind == .WEAK) member.order else null,
-            } });
+            };
+            if (sym.info.bind == .WEAK and work != null) {
+                const candidate = try r.rememberFallback(name, member, false);
+                candidate.included(member);
+                if (candidate.data == null or member.order.before(candidate.data.?.weak_order.?)) candidate.data = d;
+            } else try r.define(name, .{ .data = d });
         }
         // Append in reader order without inserting atoms between text spans:
         // assembler-resolved calls can cross their boundaries in either direction.
@@ -274,8 +288,8 @@ const Resolver = struct {
             if (f.private) {
                 name = try r.privateName(first, f.section);
             } else if (f.weak) {
-                const candidate = try r.rememberWeak(f.name, member);
-                if (candidate.first != null and candidate.first.?.order.member == member.order.member) candidate.first = null;
+                const candidate = try r.rememberFallback(f.name, member, false);
+                candidate.included(member);
                 if (f.comdat) {
                     // A backward pull can reveal an earlier live group. Each
                     // group owns a whole text section, so reuse its atom slot.
@@ -434,23 +448,23 @@ const Resolver = struct {
         const stack = work orelse return;
         const refs = r.pending.items[start..];
         if (refs.len < 2) {
-            if (refs.len == 1 and !refs[0].weak) try stack.append(r.gpa, refs[0].target.*);
+            if (refs.len == 1 and !refs[0].weak and reader.symbols[refs[0].symbol].shndx == std.elf.SHN_UNDEF) try stack.append(r.gpa, refs[0].target.*);
             return;
         }
         // LLD follows references depth first in symbol order, not relocation
         // order. Push each referenced symbol once, in reverse, without recursion.
         var used = try std.bit_set.Dynamic.initEmpty(r.gpa, reader.symbols.len);
         defer used.deinit(r.gpa);
-        for (refs) |ref| if (!ref.weak) used.set(ref.symbol);
+        for (refs) |ref| if (!ref.weak and reader.symbols[ref.symbol].shndx == std.elf.SHN_UNDEF) used.set(ref.symbol);
         var it = used.iterator(.{ .direction = .reverse });
         while (it.next()) |i| try stack.append(r.gpa, std.mem.sliceTo(reader.strings[reader.symbols[i].name..], 0));
     }
 
     fn demand(r: *Resolver, name: []const u8) Error!void {
         const slot = try r.symbols.getOrPut(r.gpa, name);
-        if (slot.found_existing) return;
-        slot.value_ptr.* = .needed;
-        r.needed += 1;
+        if (slot.found_existing and slot.value_ptr.* != .needed) return;
+        if (!slot.found_existing) r.needed += 1;
+        slot.value_ptr.* = .{ .needed = .any };
     }
 
     fn lookup(r: *Resolver, name: []const u8) Error!Symbol {
@@ -467,7 +481,7 @@ const Resolver = struct {
         while (true) {
             var provider: ?Member = null;
             if (work.pop()) |name| {
-                const sym: Symbol = r.symbols.get(name) orelse .needed;
+                const sym: Symbol = r.symbols.get(name) orelse .{ .needed = .any };
                 if (sym == .provider) {
                     provider = sym.provider;
                 } else if (sym != .needed) {
@@ -498,7 +512,10 @@ const Resolver = struct {
                 while (i != 0) {
                     i -= 1;
                     const name = r.fallbacks.keys()[i];
-                    if (r.symbols.get(name)) |sym| if (sym == .needed) try work.append(r.gpa, name);
+                    const sym = r.symbols.get(name) orelse continue;
+                    if (sym != .needed) continue;
+                    if (sym.needed == .section and r.fallbacks.values()[i].common) continue;
+                    try work.append(r.gpa, name);
                 }
                 continue;
             };
@@ -506,9 +523,12 @@ const Resolver = struct {
         }
     }
 
-    fn rememberWeak(r: *Resolver, name: []const u8, member: Member) Error!*Fallback {
+    fn rememberFallback(r: *Resolver, name: []const u8, member: Member, common: bool) Error!*Fallback {
         const slot = try r.fallbacks.getOrPut(r.gpa, name);
-        if (!slot.found_existing) slot.value_ptr.* = .{ .first = member };
+        if (!slot.found_existing) slot.value_ptr.* = .{ .first = member, .common = common } else if (slot.value_ptr.common and !common) {
+            slot.value_ptr.common = false;
+            slot.value_ptr.first = member;
+        }
         return slot.value_ptr;
     }
 
@@ -535,12 +555,14 @@ const Resolver = struct {
             const input: Member = .{ .input = .{ .name = member.name, .bytes = member.bytes }, .order = r.order };
             while (try reader.next()) |f| {
                 if (f.weak) {
-                    _ = try r.rememberWeak(f.name, input);
+                    _ = try r.rememberFallback(f.name, input, false);
                 } else if (!f.private and try r.remember(f.name, input)) return input;
             }
             for (reader.symbols) |sym| {
                 const name = try reader.dataName(sym) orelse continue;
-                if (try r.remember(name, input)) return input;
+                if (elf_object.replaceableData(sym)) {
+                    _ = try r.rememberFallback(name, input, sym.shndx == std.elf.SHN_COMMON);
+                } else if (try r.remember(name, input)) return input;
             }
         }
     }
@@ -1395,8 +1417,8 @@ test "section and local object pointers can refer back to their own storage" {
     try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
 }
 
-test "data demand extracts the first provider; strength ranks only live definitions" {
-    const Binding = enum(u8) { weak, common, strong };
+test "data demand ranks providers before ranking live definitions" {
+    const Binding = enum(u8) { common, weak, strong };
     for (0..162) |mask| {
         const optional = mask & 1 != 0;
         const rank_a: Binding = @fromBackingInt(@intCast(mask / 2 % 3));
@@ -1450,20 +1472,30 @@ test "data demand extracts the first provider; strength ranks only live definiti
             .calls = pulls[@intFromBool(placement_a != 2)..if (placement_b == 2) @as(usize, 2) else 1],
         };
         const result = resolve(testing.allocator, &.{root}, direct[0..n], &.{.{ .name = "lib.a", .bytes = lib }}, "a");
-        // A required load pulls the first member only when neither is direct.
-        // Either member can also enter independently through its function.
-        const live_a = placement_a != 1 or (!optional and lazy_b);
-        const live_b = placement_b != 1;
+        // Zig marks through undefined symbols and from commons to section
+        // definitions. A direct weak beats a lazy strong at this stage only.
+        const provider_b = if ((rank_a == .common) != (rank_b == .common))
+            rank_a == .common
+        else if (lazy_a != lazy_b)
+            lazy_a
+        else
+            @backingInt(rank_b) > @backingInt(rank_a);
+        const pull = !optional or (placement_a != 1 and rank_a == .common and rank_b != .common) or
+            (placement_b != 1 and rank_b == .common and rank_a != .common);
+        const live_a = placement_a != 1 or (pull and !provider_b);
+        const live_b = placement_b != 1 or (pull and provider_b);
         if (live_a and live_b and rank_a == .strong and rank_b == .strong) {
             try testing.expectError(error.DuplicateSymbol, result);
             continue;
         }
         var linked = try result;
         defer linked.deinit();
+        const members = @as(usize, @intFromBool(live_a)) + @intFromBool(live_b);
+        try testing.expectEqual(3 + 2 * members, linked.atoms.len);
         const ref = linked.atoms[2].calls[0];
         const common_a = live_a and rank_a == .common;
         const common_b = live_b and rank_b == .common;
-        const common = (common_a or common_b) and !(live_a and rank_a == .strong or live_b and rank_b == .strong);
+        const common = (common_a or common_b) and !(live_a and !common_a or live_b and !common_b);
         const count = @as(usize, @intFromBool(live_a and !common_a)) + @intFromBool(live_b and !common_b) + @intFromBool(common);
         try testing.expectEqual(count, linked.data.len);
         try testing.expectEqual(optional, ref.weak_addend != null);
