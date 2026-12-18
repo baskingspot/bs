@@ -126,6 +126,29 @@ test "pointer vector casts widen and check every lane" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_ = @intFromPtr(a); return 0; }", "start"));
 }
 
+test "a vector result follows the inferred operand rather than the mask" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn lane(comptime V: type) type { return @typeInfo(V).vector.child; }
+        \\fn pick(mask: anytype, a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+        \\    return switch (@typeInfo(@TypeOf(mask))) {
+        \\        .vector => @select(lane(@TypeOf(a)), mask, a, b),
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a: @Vector(3, f32) = .{ 0, -3, 7 };
+        \\    const b: @Vector(3, f32) = .{ 2, 4, 6 };
+        \\    const folded = comptime pick(a != @as(@Vector(3, f32), @splat(0)), a, b);
+        \\    const actual = pick(a != @as(@Vector(3, f32), @splat(0)), a, b);
+        \\    if (folded[0] != 2 or folded[1] != -3 or folded[2] != 7) return 1;
+        \\    if (@reduce(.Or, actual != folded)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "record vector fields preserve alignment, snapshots and neighboring bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

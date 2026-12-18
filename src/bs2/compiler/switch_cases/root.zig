@@ -715,6 +715,13 @@ const Reader = struct {
         _ = try nested.itemRef(body, .name);
     }
 
+    fn suppliesResult(r: Reader, i: Inst.Index, next: Inst.Index, value: Inst.Ref) bool {
+        if (value == i.toRef()) return true;
+        if (value != next.toRef()) return false;
+        const cast = r.zir.instructions.get(@backingInt(next));
+        return cast.tag == .as_node and r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand == i.toRef();
+    }
+
     fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, forwarding: bool) !Arm {
         // Only the selected body determines whether execution continues.
         // Sema lowers it in full after every label has been checked.
@@ -805,10 +812,7 @@ const Reader = struct {
                         continue;
                     }
                 }
-                if (value == i.toRef()) continue;
-                const cast = r.zir.instructions.get(@backingInt(body[next]));
-                if (cast.tag != .as_node or value != body[next].toRef() or
-                    r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedExpression;
+                if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression;
             },
             .dbg_stmt, .str, .array_cat, .int, .float, .float128, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
             .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .decl_literal, .backing_int, .int_from_enum => {},
@@ -855,13 +859,9 @@ const Reader = struct {
                 switch (ext.opcode) {
                     .restore_err_ret_index, .int_from_error => {},
                     .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op)) return error.UnsupportedExpression,
-                    .@"asm", .asm_expr => {
-                        // Never skip a volatile instruction independent of the arm result.
-                        if (value == i.toRef()) continue;
-                        const cast = r.zir.instructions.get(@backingInt(body[next]));
-                        if (cast.tag != .as_node or value != body[next].toRef() or
-                            r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedAssembly;
-                    },
+                    .select => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
+                    // Never skip a volatile instruction independent of the arm result.
+                    .@"asm", .asm_expr => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedAssembly,
                     else => return error.UnsupportedExpression,
                 }
             },
@@ -892,8 +892,11 @@ const Reader = struct {
                         const bin = r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data;
                         if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedExpression;
                     },
-                    .extended => if (query.data.extended.opcode != .@"asm" or
-                        r.zir.extraData(Inst.Asm, query.data.extended.operand).data.clobbers != i.toRef()) return error.UnsupportedExpression,
+                    .extended => switch (query.data.extended.opcode) {
+                        .@"asm" => if (r.zir.extraData(Inst.Asm, query.data.extended.operand).data.clobbers != i.toRef()) return error.UnsupportedExpression,
+                        .select => if (r.zir.extraData(Inst.Select, query.data.extended.operand).data.elem_type != i.toRef()) return error.UnsupportedExpression,
+                        else => return error.UnsupportedExpression,
+                    },
                     else => return error.UnsupportedExpression,
                 }
             },

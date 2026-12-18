@@ -14439,7 +14439,7 @@ fn splatValue(s: *Sema, value: Local) !u8 {
 
 fn selectLanes(s: *Sema, args: Inst.Select, depth: u32) !Local {
     const child = try s.boundType(args.elem_type);
-    const pred = try s.infer(args.pred, depth + 1, null);
+    const pred = try s.loadBooleanLanes(try s.infer(args.pred, depth + 1, null));
     const len = try s.operandLen(pred);
     const dest: Program.Vector = .{ .len = len, .lane = try child.vectorLane() };
     if (len == 0) {
@@ -14448,8 +14448,23 @@ fn selectLanes(s: *Sema, args: Inst.Select, depth: u32) !Local {
         }
         return .{ .empty_vector = dest };
     }
-    const lane = try vectorScalar(dest);
     const mask = if (pred == .bool_vector) pred else try s.coerceLanes(pred, len, .boolean);
+    if (child.extendedFloat()) {
+        // Select one address for both words, preserving NaN payloads and signed zero.
+        const flags = if (mask == .bool_vector) try s.unpackMask(mask.bool_vector) else mask;
+        const left = try s.runtimeVector(try s.coerceVector(try s.infer(args.a, depth + 1, null), dest));
+        const right = try s.runtimeVector(try s.coerceVector(try s.infer(args.b, depth + 1, null), dest));
+        const out = try IndirectVector.init(s, dest);
+        const zero = try s.coerce(.{ .literal = 0 }, byte);
+        for (flags.bool_lanes, 0..) |bit, j| {
+            const yes = try left.lanePtr(s, j);
+            const no = try right.lanePtr(s, j);
+            const ptr = try s.choose(try s.compare(.neq, bit, zero, byte), yes, no, .qword);
+            try out.write(s, j, try s.loadExtended(ptr, child.ref));
+        }
+        return .{ .indirect_vector = out };
+    }
+    const lane = try vectorScalar(dest);
     const a = try s.selectOperand(args.a, len, lane, depth + 1);
     const b = try s.selectOperand(args.b, len, lane, depth + 1);
     if (lane.zeroBit()) return a;
@@ -31979,6 +31994,14 @@ fn integerArgument(s: *Sema, arg: Inst.Ref, depth: u32, ty: ?Int) !Program.Argum
     return .{ .wide_int = .{ .ty = to, .number = n.small } };
 }
 
+fn inlineFloatPeer(ty: Program.generic.Type, instance: []const Program.Argument) ?Program.Vector {
+    if (ty != .type_of) return null;
+    const arg = instance[ty.type_of];
+    if (arg != .inline_vector or arg.inline_vector != .float) return null;
+    const v = arg.inline_vector.float;
+    return .{ .len = @intCast(v.refs.len), .lane = .{ .ref = floatRef(v.width) } };
+}
+
 // Expanded arguments bypass runtime input slots. Keep ordinary parameters
 // runtime even when every lane in the caller was a constant.
 fn inlineVector(s: *Sema, value: Local, ordinary: bool) !Program.Argument {
@@ -34166,7 +34189,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 try s.integerArgument(arg, depth + 1, null)
             else if (sig.comptimeVector(param)) |ty|
                 try s.vectorArgument(i, arg, depth + 1, ty) orelse return error.RuntimeArgument
-            else if (try sig.dependentVector(callee, decl.decl, param, index)) |ty| blk: {
+            else if (inlineFloatPeer(param.ty, instance)) |ty| blk: {
+                const lanes = try s.coerceVector(try op.vectorInput(s, ty, depth), ty);
+                break :blk try s.inlineVector(lanes, false);
+            } else if (try sig.dependentVector(callee, decl.decl, param, index)) |ty| blk: {
                 const bits = try ty.lane.bits();
                 if (ordinary and bits != 0 and bits <= 64 and !ty.lane.child().is(.bool_type)) break :blk .fixed;
                 inline_only = true;
@@ -34302,6 +34328,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (!v.indirect()) return error.UnsupportedVectorValue;
                     op.inferred = .{ .word = try s.indirectValue(.{ .vector = v }, value) };
                     break :blk .{ .inferred_vector = v };
+                }
+                // A folded vector result needs constant lanes. A snapshot would
+                // turn the operands into loads before the result can fold.
+                if (value == .float_vector and s.evaluation.depth != 0 and g.result == .type_of and g.result.type_of == index) {
+                    inline_only = true;
+                    break :blk try s.inlineVector(value, false);
                 }
                 if (value == .float_vector or (ordinary and value.numericVector() and !s.vectorElement(value).scalar.zeroBit())) {
                     const child = try scalarTypeValue(s.vectorElement(value).scalar);
@@ -34603,6 +34635,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         if (returns_names) break :result .field_names;
         if (g.result == .prototype) break :result .function;
+        if (inlineFloatPeer(g.result, instance)) |v| {
+            named.vector_result = v;
+            break :result .vector;
+        }
+        if (g.result == .type_of and instance[g.result.type_of] == .inferred_vector) {
+            named.vector_result = instance[g.result.type_of].inferred_vector;
+            inline_only = true;
+            break :result .inline_vector;
+        }
         if (g.result == .parameter) {
             const t = instance[g.result.parameter];
             if (t == .inline_struct and t.inline_struct == .declared and t.inline_struct.declared.schema().layout == .@"packed") break :result .packed_value;
