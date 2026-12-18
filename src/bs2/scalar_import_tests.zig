@@ -6,6 +6,30 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a method follows a sibling namespace alias through re-exports and edits" {
+    const head =
+        \\const api = @import("api.zig");
+        \\const Impl = struct {
+        \\    const platform = api.
+    ;
+    const tail =
+        \\    fn read() u8 { return platform.tls.size; }
+        \\};
+        \\export fn start() u8 { return Impl.read(); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "left;" ++ tail },
+        .{ .path = "api.zig", .bytes = "pub const left = @import(\"left.zig\"); pub const right = @import(\"right.zig\");" },
+        .{ .path = "left.zig", .bytes = "pub const tls = struct { pub const size = 42; };" },
+        .{ .path = "right.zig", .bytes = "pub const tls = struct { pub const size = 17; };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "right;" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "a static optional method receiver follows the selected declaration across edits" {
     const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { const result = lib.Options.result; return result.code; }";
     const lib =

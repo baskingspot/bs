@@ -6603,14 +6603,9 @@ const LayoutQuery = struct {
 
 fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *ScalarWalk, expr: ?Ast.Node.Index) !Files.ScalarDecl {
     const p = &file.program;
-    const lexical = p.lexicalBinding(walk.container, path) catch |err| {
-        if (err != error.ExpectedNamespace or path.fields.len != 1 or path.start != .decl) return err;
-        const owner = walk.owner() orelse return err;
-        const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), path.start.decl) orelse return err;
-        const decl = p.zir.getDeclaration(member);
-        if (decl.type_body == null) return err;
-        try p.checkDecl(decl);
-        return .{ .file = file, .decl = decl, .index = null, .owner = owner, .field = path.fields[0] };
+    const lexical = p.lexicalBinding(walk.container, path) catch |err| switch (err) {
+        error.ExpectedNamespace => null,
+        else => return err,
     };
     if (lexical) |binding| {
         const bound: Files.ScalarDecl = switch (binding) {
@@ -6622,7 +6617,7 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
         return bound;
     }
     var origin: Files.Origin = .empty;
-    return s.files.bind(.projection, s.arena, file, path, &walk.reached, &origin) catch |err| switch (err) {
+    return s.files.bindScoped(.projection, s.arena, file, walk.container, path, &walk.reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.MissingMember, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
     };

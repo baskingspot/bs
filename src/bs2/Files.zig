@@ -702,13 +702,23 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
     return error.NameTooDeep;
 }
 
+const BindKind = enum { call, factory, scalar, projection, alias };
+
+fn Bound(comptime kind: BindKind) type {
+    return switch (kind) {
+        .call, .factory => Function,
+        .scalar, .projection => ScalarDecl,
+        .alias => ?Namespace,
+    };
+}
+
 /// A scalar stops at its declaration so Sema checks each alias initializer.
 /// An alias returns its final namespace, or null for a function alias.
-pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projection, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(switch (kind) {
-    .call, .factory => Function,
-    .scalar, .projection => ScalarDecl,
-    .alias => ?Namespace,
-}) {
+pub fn bind(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !Bound(kind) {
+    return files.bindScoped(kind, scratch, caller, null, target, reached, origin);
+}
+
+pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !Bound(kind) {
     var file = caller;
     var start = target.start;
     var fields: [names.max_fields][]const u8 = undefined;
@@ -716,9 +726,11 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
     @memcpy(fields[rest..], target.fields);
     var origins: [names.max_fields]Origin = undefined;
     origin.* = Origin.path(null, origins[rest..]);
+    var scope = enclosing;
     var public = false;
     aliases: for (0..64) |_| switch (start) {
         .import => |literal| {
+            scope = null;
             const path = if (std.mem.eql(u8, literal, "std"))
                 import_path.std_prefix ++ "std.zig"
             else if (std.mem.eql(u8, literal, "root"))
@@ -744,6 +756,24 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
         },
         .decl => |name| {
             const p = &file.program;
+            // Sibling aliases keep their declaring scope only until the path
+            // reaches an import or file declaration. Preserve the use's suffix.
+            if (scope) |ns| if (try names.findMember(&p.zir, ns.scope, p.zir.typeDecls(ns.owner), name)) |member| {
+                const decl = p.zir.getDeclaration(member);
+                try p.checkDecl(decl);
+                if (kind == .projection and decl.type_body != null and rest + 1 == fields.len)
+                    return .{ .file = file, .decl = decl, .index = null, .owner = ns.owner, .field = fields[rest] };
+                if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.ExpectedNamespace;
+                const body = decl.value_body orelse return error.ExpectedNamespace;
+                const ref = try p.result(body);
+                try checkAlias(p, body, ref);
+                const alias = try names.read(&p.zir, ref, null, fields[0..rest]);
+                start = alias.start;
+                rest -= alias.fields.len;
+                origin.* = Origin.path(.{ .file = file, .node = decl.src_node }, origins[rest..][0..alias.fields.len]);
+                continue;
+            };
+            scope = null;
             const index = p.decls.getIndex(name) orelse return if (rest != fields.len) error.UnknownNamespace else if (kind == .scalar or kind == .projection) error.MissingMember else error.UnknownFunction;
             const decl = p.decls.values()[index];
             if (public and !decl.is_pub) return error.PrivateFunction;
