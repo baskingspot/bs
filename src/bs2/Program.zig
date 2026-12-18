@@ -5531,6 +5531,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
             if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
+            if (index == 0 and passing == .writable and resolver.packedSelf(ref))
+                break :blk try resolver.resolve(&sig, index, ref, &passing);
             break :blk try resolver.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature;
         } else if ((passing.isSlice() and ref.toIndex() == null) or
             (decl.linkage == .normal and passing.isMany() and (ref == .u0_type or ref == .void_type)))

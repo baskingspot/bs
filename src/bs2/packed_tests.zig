@@ -392,12 +392,11 @@ test "writes through a named packed default preserve both neighbors" {
 test "packed floats preserve unaligned payloads and adjacent bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const P = packed struct { low: u3 = 5, x: f32 = 3.14, high: u29 = 17 };
     const prefix = "const P = packed struct { low: u3 = 5, x: f32 = 3.14, high: u29 = 17 };";
-    try tests.checkSource(&s, prefix ++ "const bits: u64 = @bitCast(P{}); export fn start() u64 { return bits; }", "start", @bitCast(P{}));
+    const neighbors = 5 | (17 << 35);
+    try tests.checkSource(&s, prefix ++ "const bits: u64 = @bitCast(P{}); export fn start() u64 { return bits; }", "start", neighbors | (0x4048_f5c3 << 3));
     inline for (.{ 0x8000_0000, 0x7fa1_2345, 1 }) |bits| {
-        const x: f32 = @bitCast(@as(u32, bits));
-        const raw: u64 = @bitCast(P{ .low = 0, .x = x, .high = 0 });
+        const raw = bits << 3;
         const source = prefix ++
             \\fn update(raw: u64) u64 {
             \\    const src: P = @bitCast(raw);
@@ -406,8 +405,51 @@ test "packed floats preserve unaligned payloads and adjacent bits" {
             \\    return @bitCast(dst);
             \\}
         ++ std.fmt.comptimePrint("export fn start() u64 {{ return update({d}); }}", .{raw});
-        try tests.checkSource(&s, source, "start", @bitCast(P{ .x = x }));
+        try tests.checkSource(&s, source, "start", neighbors | raw);
     }
+}
+
+test "packed methods borrow initialized storage and update a split float in place" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn probe() u32 {
+        \\    const P = packed struct {
+        \\        low: f32, flag: bool, x: f32, high: f32,
+        \\        fn update(self: *@This()) void {
+        \\            self.x += 2.5;
+        \\            self.high += self.x;
+        \\        }
+        \\    };
+        \\    var p: P = undefined;
+        \\    p.low = -0.0;
+        \\    p.flag = true;
+        \\    p.x = -1.5;
+    ;
+    const call =
+        \\    p.update();
+        \\    if (!p.flag or @as(u32, @bitCast(p.low)) != 0x80000000) return 0;
+        \\    return @bitCast(p.high);
+        \\}
+    ;
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ call, "probe"));
+    try tests.checkSource(&s, prefix ++ "p.high = 3.0;" ++ call, "probe", 0x40800000);
+}
+
+test "wide packed defaults and copied payloads survive neighboring writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn copy(bits: u32) u64 {
+        \\    const P = packed struct { lo: u5, zero: f32 = -0.0, x: f32 = 1.0, hi: u3 };
+        \\    const x: f32 = @bitCast(bits);
+        \\    var p: P = .{ .lo = 5, .x = x, .hi = 2 };
+        \\    p.lo = 31;
+        \\    p.hi = 7;
+        \\    return (@as(u64, @as(u32, @bitCast(p.zero))) << 32) | @as(u32, @bitCast(p.x));
+        \\}
+        \\export fn probe() u64 { return copy(0x7fa12345); }
+    , "probe", 0x80000000_7fa12345);
 }
 
 test "packed float fields retain their arithmetic type" {
