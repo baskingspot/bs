@@ -741,6 +741,7 @@ const TupleStorage = struct {
             if (t.initial.len != 0) return t.initial[index];
             if (field.fixed != null) return s.tupleDefault(field);
             if (field.ty.is(.void_type)) return .void_value;
+            if (field.ty == .empty_struct) return .{ .record = .{ .ty = try s.emptyTupleRecord(field.ty), .ptr = t.ptr } };
             return .typed(.{ .integer = Program.zero_bit }, try s.coerce(.{ .literal = 0 }, byte));
         }
         if (field.ty == .pointer) {
@@ -5465,7 +5466,12 @@ const LayoutQuery = struct {
                 .tuple => |t| {
                     const idx = try query.tupleIndex(t.count) orelse return .{ .present = false };
                     if (query.kind == .field) return .{ .present = true };
-                    return .{ .ty = (t.fields orelse return error.UnsupportedExpression)[idx].ty };
+                    const field = (t.fields orelse return error.UnsupportedExpression)[idx];
+                    if (field.ty == .empty_struct) {
+                        const r = field.ty.empty_struct;
+                        return .{ .nominal = .{ .file = s.files.by_path.get(r.file).?, .index = r.inst } };
+                    }
+                    return .{ .ty = field.ty };
                 },
                 .anonymous => |a| return .{ .present = try query.anonymous(a.labels) },
             };
@@ -6052,7 +6058,7 @@ const LayoutQuery = struct {
                 }
             };
             if (try q.sema.siblingType(i)) |ty| if (ty == .record_type) return q.recordLayout(ty.record_type.record);
-            if (p.tag(i) == .call or p.tag(i) == .field_call or isTypeQuery(p, i)) try q.sema.bindLocal(ref);
+            if (p.tag(i) == .call or p.tag(i) == .field_call or p.tag(i) == .elem_ptr_load or p.tag(i) == .field_type_ref or isTypeQuery(p, i)) try q.sema.bindLocal(ref);
             if (try q.sema.errorSetType(ref) != null) return error_shape;
             if (try q.sema.findLocal(ref)) |local| {
                 if (local == .union_type and local.union_type.reified()) {
@@ -30675,6 +30681,12 @@ fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
     for (fields, 0..) |*field, index| {
         const item = decl.field(index);
         if (item.ty.toIndex()) |idx| if (isTupleDecl(p, idx)) return error.UnsupportedSignature;
+        if (namespace.structIndex(&p.zir, item.ty)) |inst| {
+            const record = try p.recordType(inst) orelse return error.UnsupportedSignature;
+            if (item.default != .none or record.layout.size != 0) return error.UnsupportedSignature;
+            field.* = .{ .ty = .{ .empty_struct = .{ .file = record.file, .inst = inst, .alignment = record.layout.alignment } } };
+            continue;
+        }
         if (item.ty.toIndex()) |idx| if (p.tag(idx) == .call) try s.bindLocal(item.ty);
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
         const ty = try query.pointerOrOptionalType(item.ty, depth) orelse try s.boundType(item.ty);
@@ -30770,7 +30782,19 @@ fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
     return if (kind == .constant) .{ .bits = kind.constant } else null;
 }
 
+fn emptyTupleRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
+    const r = ty.empty_struct;
+    const file = s.files.by_path.get(r.file).?;
+    return try file.program.recordType(r.inst) orelse error.UnsupportedSignature;
+}
+
 fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Local {
+    if (ty == .empty_struct) {
+        const record = try s.emptyTupleRecord(ty);
+        if (ref.toIndex()) |i| if (s.file.program.tag(i) == .struct_init_empty_result)
+            return s.recordInit(.{ .record = record }, &.{}, null, depth);
+        return .{ .record = try s.recordOperand(ref, record, depth) };
+    }
     if (ty == .single_pointer) {
         const one = ty.single_pointer;
         if (one.optional or one.child != .scalar or one.child.scalar != .integer or one.alignment != null) return error.UnsupportedExpression;
@@ -35431,6 +35455,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
             .size = .one,
             .attrs = .{ .is_const = !mutable, .is_volatile = false, .allow_zero = false, .alignment = ty.alignment },
         } };
+        if (p.data(ty.index).extended.opcode == .struct_decl) return .{ .struct_type = .{ .declared = .{ .file = ty.file, .inst = ty.index } } };
     }
     if (binding == .info_type) return .{ .union_type = try s.infoUnion() };
     return binding;
@@ -35606,7 +35631,12 @@ const ReflectedList = union(enum) {
             },
             .tuple_fields => |t| {
                 const field = t.fields[index];
-                return if (t.attrs) .{ .tuple_attrs = field } else .{ .type_value = field.ty };
+                if (t.attrs) return .{ .tuple_attrs = field };
+                if (field.ty == .empty_struct) {
+                    const r = field.ty.empty_struct;
+                    return .{ .nominal_type = .{ .file = s.files.by_path.get(r.file).?, .index = r.inst } };
+                }
+                return .{ .type_value = field.ty };
             },
         }
     }
@@ -36174,7 +36204,7 @@ fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program
         if (spec.elem != .scalar) return error.UnsupportedUnionType;
         return .{ .array = .{ .elem = spec.elem, .len = std.math.cast(u32, spec.len) orelse return error.Overflow } };
     }
-    if (ty.toIndex()) |i| if (isTupleDecl(p, i)) return .{ .record = try p.tupleRecord(i, p.zir.getUnionDecl(owner.owner).fields_baseline_src_node, .tuple) };
+    if (ty.toIndex()) |i| if (isTupleDecl(p, i)) return .{ .record = try p.tupleRecord(i, owner.owner) };
     if (namespace.structIndex(&p.zir, ty)) |inst| return .{ .record = try p.recordType(inst) orelse return error.UnsupportedUnionType };
     return .{ .scalar = try unionScalar(p, ty) };
 }

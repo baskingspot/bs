@@ -1190,6 +1190,55 @@ test "indexing a tuple literal evaluates even unselected fields once in source o
     , "main", 378);
 }
 
+test "a tuple of an empty sibling struct adds no storage to its owner" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    const State = struct {
+        \\        const Self = @This();
+        \\        const Inner = struct {};
+        \\        data: @Tuple(&.{Inner}),
+        \\        fn size(this: Self) usize { return @sizeOf(@TypeOf(this)); }
+        \\    };
+        \\    var state: State = undefined;
+        \\    return state.size();
+        \\}
+    , "main", 0);
+}
+
+test "empty tuple fields retain distinct struct identities" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const T = struct { struct {}, u8, struct {}, struct { pad: [0]u64 } };
+        \\    const fields = @typeInfo(T).@"struct".field_types;
+        \\    if (@typeInfo(fields[0]) != .@"struct") return 4;
+        \\    if (fields[0] == fields[2]) return 2;
+        \\    if (fields[0] != @FieldType(T, "0")) return 3;
+        \\    if (@typeInfo(@FieldType(T, "0")) != .@"struct") return 6;
+        \\    if (@sizeOf(fields[0]) != 0) return 7;
+        \\    if (@alignOf(T) != 8 or @offsetOf(T, "1") != 0) return 5;
+        \\    return @sizeOf(T);
+        \\}
+    , "main", 1);
+}
+
+test "empty struct fields share no bytes with the mutable tuple element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const T = struct { struct {}, u8, struct {} };
+        \\    var t: T = .{ .{}, 37, .{} };
+        \\    t[1] += 5;
+        \\    if (@TypeOf(t[0]) == @TypeOf(t[2])) return 0;
+        \\    return t[1];
+        \\}
+    , "main", 42);
+}
+
 test "typed tuple stores preserve a snapshot and evaluate initializers once" {
     var s = Session.init(gpa);
     defer s.deinit();

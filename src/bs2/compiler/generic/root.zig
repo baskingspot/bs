@@ -667,6 +667,10 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(last)]) {
         .block, .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type => if (body.len != 2) return error.UnsupportedSignature,
+        .field_type_ref => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
+            .decl_val, .str => {},
+            else => return error.UnsupportedSignature,
+        },
         .elem_ptr_load => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .decl_val, .type_info, .ref, .field_ptr, .int => {},
             else => return error.UnsupportedSignature,

@@ -533,9 +533,14 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         if (slice.passing.terminated() or slice.alignment != null) return error.UnsupportedSignature;
         return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing.isMutableSlice(), .optional = true } };
     }
-    if (f.type_body.len != 2 or f.type_body[0].toRef() != f.ty) return error.UnsupportedSignature;
-    const inst = f.type_body[0];
+    const inst = steps[steps.len - 1];
+    if (inst.toRef() != f.ty) return error.UnsupportedSignature;
+    if (steps.len != 1) {
+        if (p.tag(inst) != .extended or p.data(inst).extended.opcode != .reify_tuple) return error.UnsupportedSignature;
+        if (!aggregate.Tuple.validPrefix(&p.zir, steps[0 .. steps.len - 1], .local)) return error.UnsupportedSignature;
+    }
     if (p.tag(inst) == .extended) switch (p.data(inst).extended.opcode) {
+        .tuple_decl, .reify_tuple => return .{ .record = try p.tupleRecord(inst, container) },
         .enum_decl => return p.enumField("", inst),
         .struct_decl => return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature },
         .union_decl => {
@@ -581,7 +586,6 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                 return resolver.capturedField(container, f.ty);
             return error.UnsupportedSignature;
         },
-        .tuple_decl => return .{ .record = try p.tupleRecord(inst, p.zir.getStructDecl(container).fields_baseline_src_node, .auto) },
         else => {},
     };
     if (try p.optionalPayload(f.ty)) |payload| {
@@ -745,22 +749,37 @@ fn dependentArray(p: *const Program, field: aggregate.Field) bool {
     return false;
 }
 
-pub fn tupleRecord(p: *const Program, inst: Inst.Index, baseline: Ast.Node.Index, order: Layout.Order) !*const Record {
+pub fn tupleRecord(p: *const Program, inst: Inst.Index, owner: Inst.Index) !*const Record {
     const arena = p.local_records.arena;
-    const ext = p.data(inst).extended;
-    const header = p.zir.extraData(Inst.TupleDecl, ext.operand);
-    const refs = p.zir.refSlice(header.end, @as(u32, ext.small) * 2);
-    const fields = try arena.alloc(Record.Field, ext.small);
-    const layouts = try arena.alloc(Layout, ext.small);
+    const baseline = switch (p.data(owner).extended.opcode) {
+        .struct_decl => p.zir.getStructDecl(owner).fields_baseline_src_node,
+        .union_decl => p.zir.getUnionDecl(owner).fields_baseline_src_node,
+        else => return error.UnsupportedSignature,
+    };
+    const tuple = try aggregate.Tuple.read(&p.zir, inst);
+    const fields = try arena.alloc(Record.Field, tuple.len());
+    const layouts = try arena.alloc(Layout, tuple.len());
     for (fields, layouts, 0..) |*field, *layout, i| {
-        if (refs[2 * i + 1] != .none) return error.UnsupportedSignature;
-        const ty = try Scalar.fromRef(refs[2 * i]);
-        field.* = .{ .name = try arena.print("{d}", .{i}), .ty = .{ .scalar = ty }, .offset = undefined, .default_body = null, .fixed = false };
-        layout.* = ty.layout();
+        const item = tuple.field(i);
+        if (item.default != .none) return error.UnsupportedSignature;
+        var ref = item.ty;
+        if (ref.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+            const name = try p.declName(item.ty);
+            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), name) orelse return error.UnsupportedSignature;
+            ref = (try p.recordDecl(p.zir.getDeclaration(member))).toRef();
+        };
+        const elem = try p.element(ref);
+        const ty: Record.FieldType = switch (elem) {
+            .scalar => |t| .{ .scalar = t },
+            .record => |r| if (r.layout.size == 0) .{ .record = r } else return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
+        field.* = .{ .name = try arena.print("{d}", .{i}), .ty = ty, .offset = undefined, .default_body = null, .fixed = false };
+        layout.* = elem.layout();
     }
-    const offsets = try arena.alloc(u32, Layout.storageLen(order, ext.small));
-    const layout = try Layout.structure(order, layouts, offsets);
-    for (fields, offsets[0..fields.len]) |*field, offset| field.offset = offset;
+    const offsets = try arena.alloc(u32, fields.len);
+    const layout = try Layout.structure(.tuple, layouts, offsets);
+    for (fields, offsets) |*field, offset| field.offset = offset;
     const record = try arena.create(Record);
     record.* = .{
         .file = p.file_path,
@@ -2881,6 +2900,8 @@ pub fn literalVector(p: *const Program, i: Inst.Index) !Vector {
 // Keep its identity, never that file's instruction index, across replay.
 pub const TypeValue = union(enum) {
     ref: Inst.Ref,
+    // Tuple fields keep their nominal identity within this file revision.
+    empty_struct: struct { file: []const u8, inst: Inst.Index, alignment: u32 },
     optional_comptime_int,
     optional: Payload,
     optional_wide: WideChild,
@@ -2918,7 +2939,7 @@ pub const TypeValue = union(enum) {
 
     pub fn vectorLane(ty: TypeValue) !Lane {
         const lane: Lane = switch (ty) {
-            .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
+            .empty_struct, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -2962,7 +2983,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
             .optional, .optional_wide => error.UnsupportedSignature,
-            .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector => unreachable,
+            .empty_struct, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector => unreachable,
         };
     }
 
@@ -2981,7 +3002,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| Scalar.fromElementRef(ref),
             .small => |int| .{ .integer = int },
             .optional => |payload| .{ .optional = payload },
-            .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
+            .empty_struct, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
         };
     }
 };
@@ -3062,6 +3083,7 @@ pub const TupleField = struct {
     }
 
     pub fn layout(field: TupleField) !Layout {
+        if (field.ty == .empty_struct) return .{ .size = 0, .alignment = field.ty.empty_struct.alignment };
         if (field.fixed != null or field.ty.is(.void_type) or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
         if (field.ty == .pointer or field.ty == .single_pointer) return .{ .size = 8, .alignment = 8 };
