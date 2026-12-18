@@ -1,0 +1,145 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const testing = std.testing;
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+test "packed parameters keep their type through ordinary and inline calls" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\const Flags = packed struct(u8) { mode: Mode = .write, delta: i3 = -2, active: bool = false, high: u2 = 1 };
+        \\fn bits(f: Flags) u8 { return @bitCast(f); }
+        \\pub inline fn forward(f: Flags) u8 { return bits(f); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u32 {
+        \\    const low: u32 = api.forward(.{});
+        \\    const high: u32 = api.forward(.{ .high = 2, .active = true, .mode = .both });
+        \\    return low + high * 256;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = source ++ "const Mode = enum(u2) { read, write, both };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 0xba59);
+    files[1].bytes = source ++ "const Mode = enum(u2) { both, read, write };";
+    try tests.checkFiles(&s, &files, "start", 0xb85a);
+    try tests.checkSource(&s,
+        \\const F = packed struct { low: u4 = 5, high: u4 };
+        \\fn bits(f: F) u8 { return @bitCast(f); }
+        \\export fn start() u8 { const f: F = .{ .high = 9 }; return bits(f); }
+    , "start", 0x95);
+}
+
+test "runtime packed fields do not sign extend across adjacent flags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const F = packed struct(u16) { low: u3 = 5, data: i8, active: bool, high: u4 = 2 };
+        \\fn bits(f: F) u16 { return @bitCast(f); }
+        \\fn pass(n: i8, active: bool) u16 { return bits(.{ .active = active, .data = n }); }
+        \\export fn start() u32 {
+        \\    const a: u32 = pass(-2, true);
+        \\    const b: u32 = pass(3, false);
+        \\    return a * 65536 + b;
+        \\}
+    , "start", 0x2ff5_201d);
+}
+
+test "packed arguments reject wrong nominal types and invalid fields" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\const F = packed struct { a: bool = false, b: u7 = 0 };
+        \\const G = packed struct { a: bool = false, b: u7 = 0 };
+        \\fn bits(f: F) u8 { return @bitCast(f); }
+        \\export fn start() u8 { return bits(
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "G{}); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ".{ .a = 1 }); }", "start"));
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ ".{ .c = true }); }", "start"));
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ ".{ .b = 128 }); }", "start"));
+}
+
+test "packed literal follows imported defaults, tags and field order across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const flags = "pub const Flags = packed struct(u8) { mode: Mode = .read, delta: i3 = -2, a: bool = false, b: u2 = 1 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() u8 { return @bitCast(@import(\"flags.zig\").Flags{ .b = 2, .a = true }); }" },
+        .{ .path = "flags.zig", .bytes = "const Mode = enum(u2){read,write};" ++ flags },
+    };
+    try tests.checkFiles(&s, &files, "start", 0b10_1_110_00);
+    files[1].bytes = "const Mode = enum(u2){write,read};" ++ flags;
+    try tests.checkFiles(&s, &files, "start", 0b10_1_110_01);
+    files[1].bytes = "const Mode = enum(u2){write,read}; pub const Flags = packed struct { mode: Mode = .read, a: bool, delta: i3 = 2, b: u2 };";
+    try tests.checkFiles(&s, &files, "start", 0b10_010_1_01);
+}
+
+test "a packed scalar constant replays its default in the defining file" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source = "pub const Flags = packed struct { low: u3 = base, high: u5 = 7 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const base = 0; const flags: u8 = @bitCast(@import(\"flags.zig\").Flags{}); export fn start() u8 { return flags; }" },
+        .{ .path = "flags.zig", .bytes = source ++ "const base = 2;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 58);
+    files[1].bytes = source ++ "const base = 6;";
+    try tests.checkFiles(&s, &files, "start", 62);
+    files[1].bytes = source ++ "const base = 6; const unused = false;";
+    try tests.checkFiles(&s, &files, "start", 62);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[0].bytes = "const flags: u8 = @bitCast(@import(\"flags.zig\").Flags{ .high = 2 }); export fn start() u8 { return flags; }";
+    try tests.checkFiles(&s, &files, "start", 22);
+}
+
+test "packed widths count logical bits, independent of ABI padding" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { a: i3 = -2, b: u14 = 1 };
+        \\export fn start() u32 {
+        \\    const p = P{};
+        \\    const raw: u32 = @as(u17, @bitCast(p));
+        \\    return raw + @bitSizeOf(P) + @sizeOf(P) * 100 + @alignOf(P) * 1000;
+        \\}
+    , "start", 14 + 17 + 400 + 4000);
+    const query = "const F = packed struct { mode: Mode, active: bool }; export fn start() usize { return @bitSizeOf(F); }";
+    try tests.checkSource(&s, query ++ "const Mode = enum(u2) { a, b };", "start", 3);
+    try tests.checkSource(&s, query ++ "const Mode = enum(u5) { a, b };", "start", 6);
+}
+
+test "reject invalid defaults, fields, enum types and bit widths" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body = "export fn start() u8 { return @bitCast(P{ .a = 1 }); }";
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ "const P = packed struct(u8){ a: u8 = 256 };", error.OutOfRange },
+        .{ "const P = packed struct(u8){ a: u7 };", error.TypeMismatch },
+        .{ "const P = packed struct { a: u7 };", error.InvalidBitCast },
+        .{ "const P = packed struct { a: bool, b: u7 = 0 };", error.TypeMismatch },
+        .{ "const P = packed struct { a: u4, b: u4 };", error.MissingMember },
+        .{ "const P = packed struct { b: u8 = 0 };", error.MissingMember },
+        .{ "const E = enum{b,c}; const P = packed struct { a: u7, b: E = .b };", error.UnsupportedDeclaration },
+    }) |case| {
+        const src = try std.mem.concatWithSentinel(s.gpa, u8, &.{ case[0], body }, 0);
+        defer s.gpa.free(src);
+        try testing.expectError(case[1], s.begin(src, "start"));
+    }
+}

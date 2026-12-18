@@ -1459,6 +1459,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         },
         .block => if (result_ref != i.toRef()) return error.UnsupportedExpression,
         .switch_block, .has_decl, .enum_literal, .dbg_stmt => {},
+        .validate_struct_init_ty, .struct_init, .struct_init_empty, .struct_init_field_type, .decl_literal => {},
         .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .float, .float128, .bitcast, .float_cast, .float_from_int => {},
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
