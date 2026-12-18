@@ -3640,6 +3640,7 @@ pub const Factory = struct {
     }
 
     pub fn resolveLayout(f: *Factory, arena: Allocator, p: *const Program, resolver: anytype) !*const Record {
+        if (p.data(f.owner).extended.opcode == .opaque_decl) return error.TypeMismatch;
         if (f.record == null) f.record = try p.makeRecord(arena, "", f.owner, f, resolver) orelse return error.UnsupportedSignature;
         return f.record.?;
     }
@@ -3775,7 +3776,7 @@ pub const Factory = struct {
     pub fn sameType(a: *const Factory, b: *const Factory, p: *const Program) !bool {
         if (a == b) return true;
         if (a.owner != b.owner) return false;
-        for (0..p.zir.getStructDecl(a.owner).captures.len) |i| {
+        for (0..namespace.captures(&p.zir, a.owner).len) |i| {
             const x = try a.capture(p, @intCast(i));
             const y = try b.capture(p, @intCast(i));
             if (x == .fixed or y == .fixed) return error.UnsupportedCapture;
@@ -3789,7 +3790,7 @@ pub const Factory = struct {
     }
 
     pub fn captureBinding(f: *const Factory, p: *const Program, slot: u16) !struct { param: Inst.Index, arg: Argument } {
-        const item = p.zir.getStructDecl(f.owner).captures[slot].unwrap();
+        const item = namespace.captures(&p.zir, f.owner)[slot].unwrap();
         if (item == .nested) return (f.parent orelse return error.UnsupportedCapture).captureBinding(p, item.nested);
         if (item != .instruction) return error.UnsupportedCapture;
         const index = std.mem.findScalar(Inst.Index, f.params, item.instruction) orelse return error.UnsupportedCapture;

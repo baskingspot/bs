@@ -237,6 +237,35 @@ test "local opaque aliases preserve identity and expose only public declaration 
     , "start", 38);
 }
 
+test "opaque factory identity uses the computed capture across calls and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn Id(comptime T: type) type {
+        \\            const U = @Int(.unsigned, @typeInfo(T).int.bits);
+        \\            return opaque { fn id(x: U) U { return x; } };
+        \\        }
+        \\    };
+        \\    if (S.Id(u8) != S.Id(i8) or S.Id(u8) == S.Id(i16)) return 1;
+        \\    if (S.Id(i7) != S.Id(u7) or S.Id(i7) == S.Id(i8)) return 4;
+        \\    const a = S.Id(i8).id(42);
+        \\    const b = S.Id(u16).id(300);
+        \\    comptime check(@TypeOf(a) != @TypeOf(b));
+        \\    const O = S.Id(u8);
+        \\    comptime check(O == S.Id(i8));
+        \\    if (O == opaque {}) return 5;
+        \\    if (@typeInfo(O).@"opaque".decl_names.len != 0) return 3;
+        \\    if (b != 300 or @TypeOf(a) != u8) return 2;
+        \\    return if (S.Id(i8) == S.Id(Selected)) a else 17;
+        \\}
+    ;
+    try tests.checkSource(&s, "const Selected = u8;\n" ++ source, "start", 42);
+    try tests.checkSource(&s, "const Selected = u16;\n" ++ source, "start", 17);
+}
+
 test "returned namespace closes over a factory local across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

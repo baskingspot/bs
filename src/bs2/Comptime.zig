@@ -51,6 +51,8 @@ queries: std.ArrayList(Files.Decl),
 // Only publish selected templates after the entire declaration succeeds.
 templates: std.ArrayList([]const u8),
 checked_namespaces: std.StringHashMapUnmanaged(void),
+// Comptime wrappers and the enclosing lowering compare enum types by pointer.
+reified_enums: Enum.Reification.Map,
 active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
 depth: usize,
@@ -69,6 +71,7 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
         .queries = .empty,
         .templates = .empty,
         .checked_namespaces = .empty,
+        .reified_enums = .empty,
         .active_layouts = .empty,
         .overflow_sites = .empty,
         .depth = 0,

@@ -6,6 +6,25 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "@Enum factory identity depends on the evaluated backing and tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\fn E(comptime T: type, comptime n: u8) type {
+        \\    return @Enum(T, .exhaustive, &.{"a", "b"}, &.{1, n});
+        \\}
+        \\export fn start() u8 {
+        \\    const A = E(u8, 5);
+        \\    const B = E(u8, 42);
+        \\    comptime check(A == E(u8, 5));
+        \\    if (A == B or A != E(u8, 5) or A == E(u16, 5)) return 1;
+        \\    if (@backingInt(A.b) != 5) return 2;
+        \\    return @backingInt(B.b);
+        \\}
+    , "start", 42);
+}
+
 test "@Enum preserves site identity and reads only the selected const elements across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

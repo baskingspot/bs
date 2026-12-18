@@ -14,6 +14,36 @@ const Enum = @This();
 
 pub const Key = struct { file: *const Files.File, index: Inst.Index, capture: ?Int };
 
+pub const Reification = struct {
+    site: Key,
+    nonexhaustive: bool,
+    labels: []const []const u8,
+    values: []const Int.Literal,
+
+    pub const Map = std.HashMapUnmanaged(Reification, *const Enum, Context, std.hash_map.default_max_load_percentage);
+
+    const Context = struct {
+        pub fn hash(_: Context, key: Reification) u64 {
+            var h = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&h, key.site);
+            std.hash.autoHash(&h, key.nonexhaustive);
+            for (key.values) |value| std.hash.autoHash(&h, value);
+            for (key.labels) |label| {
+                std.hash.autoHash(&h, label.len);
+                h.update(label);
+            }
+            return h.final();
+        }
+
+        pub fn eql(_: Context, a: Reification, b: Reification) bool {
+            if (!std.meta.eql(a.site, b.site) or a.nonexhaustive != b.nonexhaustive) return false;
+            if (a.labels.len != b.labels.len or !std.mem.eql(Int.Literal, a.values, b.values)) return false;
+            for (a.labels, b.labels) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+            return true;
+        }
+    };
+};
+
 key: Key,
 name: ?[]const u8,
 tag: Int,

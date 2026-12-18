@@ -1818,7 +1818,10 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         const optional = call == .optional_enum;
         const e = if (optional) call.optional_enum else call.enum_value;
         const name = if (e.ty.name) |name| try parent.arena.dupe(u8, name) else null;
-        const ty = try parent.fileEnum(e.ty.key.file, e.ty.key.index, name);
+        const ty = if (e.ty.key.file.program.data(e.ty.key.index).extended.opcode == .reify_enum)
+            e.ty
+        else
+            try parent.fileEnum(e.ty.key.file, e.ty.key.index, name);
         result.* = .{ .direct = .{ .enumeration = .{ .ty = ty, .optional = optional } } };
         try s.endReturn(e.ref);
         return s.finish(if (optional) .qword else Program.storageWidth(ty.tag));
@@ -2321,6 +2324,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     const outer = s.outer orelse return null;
     const local = try outer.findLocal(ref) orelse return null;
     if (local == .array_snapshot) return local;
+    if (local == .factory and local.factory.factory_file.?.program.data(local.factory.owner).extended.opcode == .opaque_decl) return local;
     // A null C pointer has no storage to rebase. Other integer addresses
     // must never alias an interpreter allocation.
     if (local.isC() and local.slice_ptr.extent == null and outer.knownInt(.typed(usize_type, local.slice_ptr.ptr)) == 0) {
@@ -5775,6 +5779,7 @@ const LayoutQuery = struct {
             if (q.sema.locals.get(ref)) |local| if (local == .factory) {
                 const file = local.factory.factory_file.?;
                 const f = local.factory.factory.?;
+                if (file.program.data(f.owner).extended.opcode == .opaque_decl) return error.TypeMismatch;
                 if (file.program.zir.getStructDecl(f.owner).layout == .auto)
                     return q.recordLayout(try f.layout(q.sema.symbols, &file.program));
                 // A returned type's field expressions belong to its specialization,
@@ -9470,30 +9475,37 @@ fn reifiedNames(s: *Sema, refs: []const Inst.Ref) ![]const []const u8 {
 fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyEnum, p.data(i).extended.operand).data;
-    const backing = p.typeValue(args.tag_ty);
-    const empty = args.tag_ty == .noreturn_type;
+    const backing = try s.boundType(args.tag_ty);
+    const empty = backing.is(.noreturn_type);
     const tag = if (empty) Program.zero_bit else if (backing == .layout_int) backing.layout_int else try backing.integer();
     if (tag.bits() > 64) return error.UnsupportedEnum;
     const mode = std.meta.stringToEnum(std.lang.Type.Enum.Mode, try literalName(p, args.mode)) orelse return error.TypeMismatch;
     const name_refs = try s.enumOperands(args.field_names, null);
     const value_refs = try s.enumOperands(args.field_values, tag);
-    // Check array types at each instantiation. Only literal inputs are
-    // supported, so the site determines the same fields across inlinings.
-    const key: Enum.Key = .{ .file = s.file, .index = i, .capture = null };
-    if (s.resolved_enums.get(key)) |ty| return ty;
     if (empty and (mode != .exhaustive or name_refs.len != 0 or value_refs.len != 0)) return error.TypeMismatch;
+    const key: Enum.Key = .{ .file = s.file, .index = i, .capture = if (empty) null else tag };
     const labels = try s.reifiedNames(name_refs);
     const values = try s.arena.alloc(Int.Literal, value_refs.len);
-    for (values, value_refs) |*value, ref| value.* = try p.integer(ref);
-    const ty = try s.arena.create(Enum);
+    for (values, value_refs) |*value, ref| {
+        if (s.locals.get(ref)) |local| {
+            if (local != .integer) return error.TypeMismatch;
+            value.* = s.knownInt(local.integer) orelse return error.RuntimeArgument;
+        } else value.* = try p.integer(ref);
+    }
+    const input: Enum.Reification = .{ .site = key, .nonexhaustive = mode == .nonexhaustive, .labels = labels, .values = values };
+    const pool = &s.evaluation.reified_enums;
+    if (pool.get(input)) |ty| return ty;
+    const arena = s.evaluation.scratch;
+    const ty = try arena.create(Enum);
     ty.* = .{
         .key = key,
         .name = null,
         .tag = tag,
-        .nonexhaustive = mode == .nonexhaustive,
-        .fields = if (empty) .empty else try enum_tags.reify(s.arena, tag, mode == .nonexhaustive, labels, values),
+        .nonexhaustive = input.nonexhaustive,
+        .fields = if (empty) .empty else try enum_tags.reify(arena, tag, input.nonexhaustive, labels, values),
     };
-    try s.resolved_enums.put(s.arena, key, ty);
+    // The input slices may belong to a temporary interpreter graph.
+    try pool.put(arena, .{ .site = key, .nonexhaustive = ty.nonexhaustive, .labels = ty.fields.keys(), .values = ty.fields.values() }, ty);
     return ty;
 }
 
@@ -26887,6 +26899,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             return .{ .known = equal == (op == .eq) };
         }
         if (left == .nominal_type or right == .nominal_type) {
+            if (left == .factory or right == .factory) return .{ .known = op == .neq };
             if (left == .reflected_pointer or right == .reflected_pointer) return .{ .known = op == .neq };
             if (left == .type_value or right == .type_value) return .{ .known = op == .neq };
             const a = s.nominalIdentity(left) orelse return error.TypeMismatch;
@@ -27761,6 +27774,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         // Only inspect a bare outer argument's shape. Its runtime operands
         // belong to another frame and cannot enter comptime evaluation.
         if (args.len == 1) if (s.outer) |outer| if (outer.locals.get(arg)) |value| {
+            if (value == .integer and value.integer == .value) return integerTypeValue(value.integer.value.ty);
             if (value == .packed_words and value.packed_words.ty == .integer) return integerTypeValue(value.packed_words.ty.integer);
             if (try s.localShape(value)) |ty| return ty;
             if (value == .int_vector or value == .byte_vector) return integerVectorType(vectorLen(value), vectorInt(value));
@@ -28338,7 +28352,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
         }
         if (p.tag(i) == .extended) if (s.opaqueType(i)) |ty| return ty;
         const inline_type = p.tag(i) == .extended and switch (p.data(i).extended.opcode) {
-            .union_decl, .reify_union, .reify_pointer, .reify_fn, .reify_struct => true,
+            .union_decl, .reify_union, .reify_pointer, .reify_fn, .reify_struct, .reify_enum => true,
             else => false,
         };
         switch (p.tag(i)) {
@@ -31663,7 +31677,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
 fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
     const params = factory.params;
     const p = &s.file.program;
-    const captures = p.zir.getStructDecl(factory.owner).captures;
+    const captures = namespace.captures(&p.zir, factory.owner);
     // Keep the existing replay path for scopes that need no evaluated locals.
     for (captures) |capture| {
         const item = capture.unwrap();
@@ -31698,7 +31712,7 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
 fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
     const value = s.locals.get(i.toRef()) orelse return .fixed;
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
-    if (value == .type_value and value.type_value == .array) return .{ .type_arg = value.type_value };
+    if (value == .type_value and (value.type_value == .array or value.type_value == .small)) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() == null) return .{ .type_arg = value.type_value };
     const ty, const ref = value.scalarArgument() catch return .fixed;
     const word = s.values.items[ref];
@@ -31966,7 +31980,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             for (values, 0..) |*n, j| n.* = child.knownInt(.typed(lane, try child.vectorLane(lanes, @intCast(j)))) orelse return error.RuntimeArgument;
             break :blk .{ .vector = .{ .words = .{ .lane = lane, .values = values } } };
         } else if (kind == .type_value) blk: {
-            if (operand.toIndex()) |inst| if (p.tag(inst) == .extended and p.data(inst).extended.opcode == .struct_decl) {
+            if (operand.toIndex()) |inst| if (p.tag(inst) == .extended and (p.data(inst).extended.opcode == .struct_decl or p.data(inst).extended.opcode == .opaque_decl)) {
                 if (inputs.len != 0) return error.UnsupportedSignature;
                 try checkFactoryArgs(decl.instance);
                 const origin: Program.Factory.Origin = if (decl.enclosing) |scope|
@@ -31976,6 +31990,13 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 const e = try s.symbols.create(Files.Decl.Enclosing);
                 var factory: Program.Factory = .init(origin, inst, params, decl.instance);
                 try child.freezeCaptures(&factory);
+                // Expanded calls have no instantiated symbol. Their methods do:
+                // different captures can give the same method different ABIs.
+                if (factory.origin == .local and factory.args.len != 0) {
+                    var parent = decl;
+                    try parent.instantiate(s.symbols, factory.args);
+                    factory.origin.local.prefix = parent.symbol;
+                }
                 e.* = try s.factoryScope(decl.file, factory);
                 break :blk .{ .factory = e };
             };
@@ -33075,6 +33096,11 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
         return .{ .pointer_info = try s.pointerReflection(p.data(i).ptr_type) };
     };
     const binding = try s.typeBinding(target);
+    if (binding == .factory) {
+        const scope = binding.factory;
+        const ty: NominalType = .{ .file = scope.factory_file.?, .index = scope.owner };
+        if (ty.isOpaque()) return .{ .nominal_type = ty };
+    }
     if (binding == .nominal_type and binding.nominal_type.file == s.file) {
         const ty = binding.nominal_type;
         if (ty.pointer_mutable) |mutable| return .{ .pointer_info = .{
