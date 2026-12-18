@@ -2276,7 +2276,7 @@ fn registerNamespaces(s: *Sema, i: Inst.Index) !bool {
     }
     if (p.tag(i) != .dbg_var_val) return false;
     const local = p.data(i).str_op;
-    if (localMethod(p, local.operand)) |method| {
+    if (namespace.projection(&p.zir, local.operand)) |method| {
         const decl = p.zir.getStructDecl(method.owner);
         try s.registerLocal(.{ .name = local.getStr(p.zir), .owner = method.owner, .decls = decl.decls, .captures = decl.captures });
         return false;
@@ -2291,7 +2291,7 @@ fn registerNamespaces(s: *Sema, i: Inst.Index) !bool {
     const cond = p.conditional(block) catch return false;
     for ([_][]const Inst.Index{ cond.yes, cond.no }) |arm| {
         const ref = p.result(arm) catch continue;
-        const owner = namespace.structIndex(&p.zir, ref) orelse (localMethod(p, ref) orelse continue).owner;
+        const owner = namespace.structIndex(&p.zir, ref) orelse (namespace.projection(&p.zir, ref) orelse continue).owner;
         const decl = p.zir.getStructDecl(owner);
         try s.namespaces.append(s.arena, .{ .name = local.getStr(p.zir), .owner = owner, .decls = decl.decls, .captures = decl.captures });
     }
@@ -2399,6 +2399,15 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
     return try s.replayBindings(bindings, &s.bindings) and try s.replayBindings(queries, &s.queries);
 }
 
+fn restoreNamespaces(s: *Sema) !void {
+    if (s.namespaces.items.len != 0) return;
+    const p = &s.file.program;
+    const func = (try p.result(s.caller.decl.value_body.?)).toIndex().?;
+    const node = s.caller.decl.src_node;
+    s.baseline = if (p.tree.nodeTag(node) == .test_decl) node else p.tree.nodeData(node).node_and_node[0];
+    try s.replayNamespaces(p.zir.getFnInfo(func).body, 0);
+}
+
 fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(Binding)) !bool {
     try dest.ensureTotalCapacityPrecise(s.arena, previous.len);
     for (previous) |old| {
@@ -2406,13 +2415,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
         if (old.scope == .factory or old.scope == .file_namespace) return false;
         // Local callback keys borrow the defining revision's scope and captures.
         if (old.scope == .callback and old.scope.callback == .returned) return false;
-        if (old.scope == .local and s.namespaces.items.len == 0) {
-            const p = &s.file.program;
-            const func = (try p.result(s.caller.decl.value_body.?)).toIndex().?;
-            const node = s.caller.decl.src_node;
-            s.baseline = if (p.tree.nodeTag(node) == .test_decl) node else p.tree.nodeData(node).node_and_node[0];
-            try s.replayNamespaces(p.zir.getFnInfo(func).body, 0);
-        }
+        if (old.scope == .local) try s.restoreNamespaces();
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
         const binding = switch (old.kind) {
@@ -3740,7 +3743,7 @@ const LayoutQuery = struct {
 
     fn element(q: LayoutQuery, operand: Inst.Ref) !Program.Element {
         const p = &q.file.program;
-        const ref = try p.typeOperand(operand);
+        const ref = if (q.scalar == null and q.file == q.sema.file) try q.sema.localTypeOperand(operand) else try p.typeOperand(operand);
         if (try pointer.decode(&p.zir, ref)) |ptr| return Program.Element.sliceType(ptr);
         if (ref.toIndex()) |i| {
             if (p.tag(i) == .array_type or p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null or
@@ -4045,22 +4048,31 @@ const LayoutQuery = struct {
 
     // The layout read for this initializer already includes the factory
     // arguments. Resolving the declaration again would lose them.
-    fn selfRecord(q: LayoutQuery, ref: Inst.Ref) ?*const Program.Record {
+    fn selfRecord(q: LayoutQuery, ref: Inst.Ref) !?*const Program.Record {
         const ctx = q.scalar orelse return null;
         const record = ctx.walk.default_record orelse return null;
         const i = ref.toIndex() orelse return null;
         const p = &q.file.program;
-        if (p.tag(i) != .extended or p.data(i).extended.opcode != .this) return null;
         // A referenced constant can belong to another container or file.
         if ((ctx.walk.owner() orelse .main_struct_inst) != record.inst or !std.mem.eql(u8, p.file_path, record.file)) return null;
-        return record;
+        if (names.isThis(&p.zir, ref)) return record;
+        if (record.fileOwned() or record.factory != null or q.file != q.sema.file) return null;
+        const slot = Program.generic.captureSlot(p.zir, i) orelse return null;
+        if (q.sema.localOwner()) |owner| {
+            if (namespace.capturedSelf(&p.zir, p.zir.typeDecls(owner), record.inst, slot)) return record;
+        }
+        if (q.sema.replaying) try q.sema.restoreNamespaces();
+        for (q.sema.namespaces.items) |ns| {
+            if (namespace.capturedSelf(&p.zir, ns.decls, record.inst, slot)) return record;
+        }
+        return null;
     }
 
     fn shape(q: LayoutQuery, operand: Inst.Ref, depth: u32, shapes: *Shapes) !Shape {
         if (depth >= 64) return error.ExpressionTooDeep;
         const p = &q.file.program;
         const ref = try p.typeOperand(operand);
-        if (q.selfRecord(ref)) |record| return .{ .layout = record.layout, .bits = null };
+        if (try q.selfRecord(ref)) |record| return .{ .layout = record.layout, .bits = null };
         if (q.scalar == null) if (ref.toIndex()) |i| {
             if (try q.sema.tupleType(ref)) |fields| return .{ .layout = (try q.sema.tupleLayout(fields)).layout, .bits = null };
             if (q.sema.caller.decl.kind == .@"comptime") if (q.sema.caller.context(q.sema.symbols)) |c| {
@@ -4207,7 +4219,7 @@ const LayoutQuery = struct {
                     return if (p.tag(i) == .bit_offset_of) bits else bits / 8;
                 }
             };
-            const self = q.selfRecord(ref);
+            const self = try q.selfRecord(ref);
             const elem: Program.Element = if (self) |r| .{ .record = r } else if (q.scalar == null) try q.sema.recordElement(bin.lhs) else try p.element(bin.lhs);
             if (elem != .record) return error.UnsupportedExpression;
             const index = try elem.record.fieldIndex(name);
@@ -6590,8 +6602,16 @@ fn unionType(s: *Sema, i: Inst.Index) !Local {
 }
 
 fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
-    const ref = Program.generic.castTarget(s.file.program.zir, ty) catch return null;
-    const local = s.locals.get(ref) orelse try s.rootContainer(s.file.program.declName(ref) catch return null) orelse return null;
+    const p = &s.file.program;
+    const ref = Program.generic.castTarget(p.zir, ty) catch return null;
+    if (try s.localContainer(ref)) |child| {
+        if (p.data(child).extended.opcode != .union_decl) return null;
+        if (s.locals.get(child.toRef())) |local| return local.union_type;
+        const value = try s.unionType(child);
+        try s.locals.put(s.arena, child.toRef(), value);
+        return value.union_type;
+    }
+    const local = s.locals.get(ref) orelse try s.rootContainer(p.declName(ref) catch return null) orelse return null;
     return if (local == .union_type) local.union_type else null;
 }
 
@@ -8625,7 +8645,7 @@ fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature,
 
 fn functionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature) !?Binding {
     const p = &s.file.program;
-    if (expected) |sig| if (localMethod(p, ref)) |method| {
+    if (expected) |sig| if (namespace.projection(&p.zir, ref)) |method| {
         if (s.evaluation.depth != 0) return error.RuntimeArgument;
         const binding = try s.bindFunctionAddress(.decl(method.name), .{ .local = try s.localOrdinal(method.owner) }, .{ .check = sig });
         return binding;
@@ -9926,6 +9946,20 @@ fn recordFromPath(s: *Sema, target: names.Path) !?*const Program.Record {
     return record;
 }
 
+fn localOwner(s: *Sema) ?Inst.Index {
+    const e = s.caller.enclosing orelse return null;
+    return if (e.source != null and e.factory == null) e.owner else null;
+}
+
+fn localContainer(s: *Sema, ref: Inst.Ref) !?Inst.Index {
+    const p = &s.file.program;
+    const member = try namespace.typeMember(&p.zir, ref, s.namespaces.items, s.localOwner()) orelse return null;
+    const decl = try p.nestedAlias(.checked, member.decls, p.zir.getDeclaration(member.index), s.files.abi);
+    const child = namespace.container(&p.zir, decl) orelse return null;
+    try s.checkLocal(child);
+    return child;
+}
+
 // Resolve body-local types from this revision's ZIR, not the enclosing
 // function's locals, which may have been replayed. Factories bind their own
 // captures and need the specialization as well as the declaration.
@@ -9933,6 +9967,7 @@ fn localTypeOperand(s: *Sema, ty: Inst.Ref) !Inst.Ref {
     const p = &s.file.program;
     const ref = try p.typeOperand(ty);
     const i = ref.toIndex() orelse return ref;
+    if (try s.localContainer(ref)) |child| return child.toRef();
     if (p.tag(i) != .extended) return ref;
     const ext = p.data(i).extended;
     const scope = s.caller.enclosing orelse return if (ext.opcode == .this) Inst.Index.main_struct_inst.toRef() else ref;
@@ -17750,14 +17785,6 @@ fn callbackKey(s: *Sema, value: Callback) !*const Program.Argument.Callback {
     };
 }
 
-fn localMethod(p: *const Program, ref: Inst.Ref) ?struct { owner: Inst.Index, ptr: Inst.Ref, name: []const u8 } {
-    const load = ref.toIndex() orelse return null;
-    if (p.tag(load) != .field_ptr_load) return null;
-    const field = p.zir.extraData(Inst.Field, p.data(load).pl_node.payload_index).data;
-    const owner = namespace.callOwner(&p.zir, field.lhs) orelse return null;
-    return .{ .owner = owner, .ptr = field.lhs, .name = p.zir.nullTerminatedString(field.field_name_start) };
-}
-
 fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
     const file = s.files.by_path.get(key.file) orelse return error.UnknownNamespace;
     const p = &file.program;
@@ -17783,7 +17810,7 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
     const last = body[body.len - 1];
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     const load = p.data(last).un_node.operand;
-    const method = localMethod(p, load) orelse return error.ExpectedFunction;
+    const method = namespace.projection(&p.zir, load) orelse return error.ExpectedFunction;
     const owner = method.owner;
     for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
         .ret_type, .dbg_stmt, .restore_err_ret_index_fn_entry => {},
@@ -17807,7 +17834,7 @@ fn callbackSignature(s: *Sema, key: *const Program.Argument.Callback) !Program.S
 }
 
 fn functionArgument(s: *Sema, arg: Inst.Ref, depth: u32) !*const Program.Argument.Callback {
-    if (arg.toIndex()) |i| if (error_flow.isCall(s.file.program.tag(i)) or localMethod(&s.file.program, arg) != null) {
+    if (arg.toIndex()) |i| if (error_flow.isCall(s.file.program.tag(i)) or namespace.projection(&s.file.program.zir, arg) != null) {
         const result = try s.infer(arg, depth, null);
         return if (result == .function) s.callbackKey(result.function) else error.TypeMismatch;
     };
@@ -18711,7 +18738,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 },
                 else => return error.ExpectedFunction,
             }
-        } else if (localMethod(p, ref)) |method| {
+        } else if (namespace.projection(&p.zir, ref)) |method| {
             scope = .{ .local = try s.localOrdinal(method.owner) };
             target = .decl(method.name);
         } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .decl_literal_no_coerce) {
@@ -22046,7 +22073,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
                     try s.checkLocal(owner);
                     return .{ .type_value = .{ .ref = selected } };
                 }
-                if (localMethod(p, selected)) |method| try s.checkLocal(method.owner);
+                if (namespace.projection(&p.zir, selected)) |method| try s.checkLocal(method.owner);
             }
             return s.conditionalOperand(selected, depth + 1, arg_type, slice);
         },

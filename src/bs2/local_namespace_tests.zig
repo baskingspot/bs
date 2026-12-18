@@ -72,6 +72,62 @@ test "self-returning callback keeps separate caller slots across layout edits" {
     try tests.checkSource(&s, prefix ++ "padding: u64 = 17, n: u8," ++ suffix, "start", 34);
 }
 
+test "qualified local records use the selected owner and rebind after edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 { return read(); }
+        \\fn read() u8 {
+        \\    const A = struct { const Item = struct { n: u8 }; };
+        \\    const B = struct { const Alias = Item; const Item = extern struct { size: u8 = @sizeOf(Item), n:
+    ;
+    const suffix =
+        \\    }; };
+        \\    const a: A.Item = .{ .n = 11 };
+        \\    const b: B.Alias = B.Item{ .n = 3 };
+        \\    return a.n + b.size;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "u16" ++ suffix, "start", 15);
+    try tests.checkSource(&s, prefix ++ "u32" ++ suffix, "start", 19);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, "const pad = 42;\n" ++ prefix ++ "u32" ++ suffix, "start", 19);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "qualified types do not fall through to a file declaration or another owner" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const Item = struct { n: u8 }; export fn start() u8 { const A = struct { ";
+    const suffix = " }; const x: A.Item = .{ .n = 42 }; return x.n; }";
+    const item = "const Item = struct { n: u8 };";
+    try tests.checkSource(&s, prefix ++ item ++ suffix, "start", 42);
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ suffix, "start"));
+    try testing.expectError(error.Lowering, s.begin(prefix ++ item ++ " fn f() Item { unreachable; }" ++ suffix, "start"));
+    try testing.expectEqualStrings("ambiguous reference", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, prefix ++ item ++ suffix, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "a projected union and a bare sibling alias use the declaring namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Local = struct {
+        \\        const U = union { n: u8, other: u16 };
+        \\        const Alias = U;
+        \\        fn read() u8 {
+        \\            const x: Alias = U{ .n = 13 };
+        \\            return x.n;
+        \\        }
+        \\    };
+        \\    const y: Local.U = Local.Alias{ .n = 29 };
+        \\    return y.n + Local.read();
+        \\}
+    , "start", 42);
+}
+
 test "local checks and methods share record siblings across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

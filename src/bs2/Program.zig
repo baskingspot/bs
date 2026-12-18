@@ -578,7 +578,10 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
     // A single integer occupies the entire packed carrier at offset zero.
     // Other packed layouts need bit offsets, not Record's byte offsets.
     if (container.layout == .@"packed" and (@TypeOf(resolver) == @TypeOf(null) or context == null or count != 1)) return null;
-    const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null) catch return null;
+    // A declaration captured by a local field default is resolved when the
+    // default is observed. No runtime capture is available to this layout.
+    const local_decl = name.len == 0 and container.name_strategy == .parent and container.captures.len == 1 and container.captures[0].tag == .decl_val;
+    const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl) catch return null;
     var observe_source = name.len == 0 and value != .main_struct_inst;
     const fields = try arena.alloc(Record.Field, count);
     const layouts = try arena.alloc(Layout, count);
@@ -2009,7 +2012,13 @@ pub const Enclosing = struct {
         const child = try Factory.structDecl(p, idx, .demand) orelse return null;
         if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
         const cache = p.local_records;
-        if (cache.types.get(child)) |r| return cache.nested.get((r orelse return error.UnsupportedSignature).name);
+        if (cache.types.get(child)) |r| {
+            const record = r orelse return error.UnsupportedSignature;
+            // A local literal can demand the layout before a generic call
+            // needs a symbol for the same type. Keep its local replay offset.
+            if (record.name.len == 0 and e.source != null) return .{ .record = record, .symbol = try arena.print("{s}:{s}:{s}", .{ p.file_path, e.prefix, name }) };
+            return cache.nested.get(record.name);
+        }
         const prefix = if (e.source != null) e.prefix else e.prefix[p.file_path.len + 1 ..];
         const ty = try p.nestedRecord(try cache.arena.print("{s}:{s}", .{ prefix, name }), child);
         return ty;

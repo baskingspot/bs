@@ -7,6 +7,7 @@ const testing = std.testing;
 const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+const names = @import("names");
 
 pub const Namespace = struct {
     name: []const u8,
@@ -70,6 +71,58 @@ pub fn callOwner(zir: *const Zir, obj_ptr: Inst.Ref) ?Inst.Index {
     return structIndex(zir, inst.data.un_tok.operand);
 }
 
+/// A qualified type and a method used as a value have the same spelling.
+/// Preserve the initializer identity even when several locals name it.
+pub fn projection(zir: *const Zir, ref: Inst.Ref) ?struct { owner: Inst.Index, ptr: Inst.Ref, name: []const u8 } {
+    const load = zir.instructions.get(@backingInt(ref.toIndex() orelse return null));
+    if (load.tag != .field_ptr_load) return null;
+    const field = zir.extraData(Inst.Field, load.data.pl_node.payload_index).data;
+    const owner = callOwner(zir, field.lhs) orelse return null;
+    return .{ .owner = owner, .ptr = field.lhs, .name = zir.nullTerminatedString(field.field_name_start) };
+}
+
+/// A qualified access is confined to the explicit owner. A bare name in a
+/// local method may still belong to the file if there is no sibling.
+pub fn typeMember(zir: *const Zir, ref: Inst.Ref, spaces: []const Namespace, enclosing: ?Inst.Index) !?struct { decls: []const Inst.Index, index: Inst.Index } {
+    if (projection(zir, ref)) |field| {
+        for (spaces) |ns| {
+            if (ns.owner != field.owner) continue;
+            const index = try names.findMember(zir, .checked, ns.decls, field.name) orelse return error.MissingMember;
+            return .{ .decls = ns.decls, .index = index };
+        }
+        return error.UnknownNamespace;
+    }
+    const owner = enclosing orelse return null;
+    const inst = zir.instructions.get(@backingInt(ref.toIndex() orelse return null));
+    if (inst.tag != .decl_val) return null;
+    const decls = zir.typeDecls(owner);
+    const index = try names.findMember(zir, .checked, decls, inst.data.str_tok.get(zir.*)) orelse return null;
+    return .{ .decls = decls, .index = index };
+}
+
+/// Only a direct container initializer owns its name, never an alias or a
+/// declaration with the same spelling in another local namespace.
+pub fn container(zir: *const Zir, decl: Inst.Declaration.Unwrapped) ?Inst.Index {
+    const body = decl.value_body orelse return null;
+    if (decl.kind != .@"const" or body.len != 2) return null;
+    const last = zir.instructions.get(@backingInt(body[1]));
+    if (last.tag != .break_inline or last.data.@"break".operand != body[0].toRef()) return null;
+    return ownerIndex(zir, body[0].toRef());
+}
+
+/// AstGen captures the declaration name in `const T = struct { n: u8 =
+/// @sizeOf(T) }`. A declaration capture needs no runtime environment, but
+/// only the declaration that introduced this exact type can mean self.
+pub fn capturedSelf(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Index, slot: u16) bool {
+    const cap = captures(zir, owner)[slot].unwrap();
+    if (cap != .decl_val) return false;
+    for (decls) |index| {
+        const decl = zir.getDeclaration(index);
+        if (decl.kind == .@"const" and decl.name == cap.decl_val and container(zir, decl) == owner) return true;
+    }
+    return false;
+}
+
 pub const Method = struct {
     name: []const u8,
     function: Inst.Index,
@@ -111,6 +164,42 @@ fn testBody(zir: *const Zir) []const Inst.Index {
     const body = zir.getDeclaration(decl).value_body.?;
     const last = zir.instructions.get(@backingInt(body[body.len - 1]));
     return zir.getFnInfo(last.data.@"break".operand.toIndex().?).body;
+}
+
+test "qualified and bare type names stay with the selected owner" {
+    var zir = try lower(
+        \\test {
+        \\    const A = struct { const T = struct {}; };
+        \\    const B = struct { const T = struct { n: u8 = @sizeOf(T) }; const Alias = T; };
+        \\    _ = A;
+        \\    _ = B.T;
+        \\}
+    );
+    defer zir.deinit(testing.allocator);
+    var spaces: [2]Namespace = undefined;
+    var n: usize = 0;
+    var ref: Inst.Ref = .none;
+    for (testBody(&zir)) |i| {
+        if (binding(&zir, i)) |ns| {
+            spaces[n] = ns;
+            n += 1;
+        }
+        if (projection(&zir, i.toRef()) != null) ref = i.toRef();
+    }
+    try testing.expectEqual(2, n);
+    const a, const b = spaces;
+    const ty = container(&zir, zir.getDeclaration(b.decls[0])).?;
+    try testing.expect(capturedSelf(&zir, b.decls, ty, 0));
+    try testing.expect(!capturedSelf(&zir, a.decls, ty, 0));
+    try testing.expectEqual(b.decls[0], (try typeMember(&zir, ref, &spaces, a.owner)).?.index);
+    try testing.expectError(error.UnknownNamespace, typeMember(&zir, ref, spaces[0..1], a.owner));
+    const bare = zir.getDeclaration(b.decls[1]).value_body.?[0].toRef();
+    try testing.expectEqual(b.decls[0], (try typeMember(&zir, bare, &spaces, b.owner)).?.index);
+    try testing.expect(try typeMember(&zir, bare, &spaces, null) == null);
+    spaces[1].decls = &.{ b.decls[0], b.decls[0] };
+    try testing.expectError(error.DuplicateName, typeMember(&zir, ref, &spaces, a.owner));
+    spaces[1].decls = &.{};
+    try testing.expectError(error.MissingMember, typeMember(&zir, ref, &spaces, a.owner));
 }
 
 test "same member spelling, distinct owners, alias and non-namespace calls" {
