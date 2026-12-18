@@ -196,6 +196,18 @@ const Many = struct {
     // slice's .ptr and many-pointer parameters are unbounded in Zig.
     extent: ?ir.Ref = null,
 
+    fn view(ptr: Many, base: Inst.Ref, len: ir.Ref) Sequence {
+        return .{
+            .elem = ptr.elem,
+            .ptr = ptr.ptr,
+            .len = len,
+            .array = false,
+            .writer = if (ptr.writable) base else .none,
+            .alignment = ptr.alignment,
+            .local_storage = ptr.local_storage,
+        };
+    }
+
     fn info(ptr: Many) !pointer.Info {
         if (ptr.elem != .scalar or ptr.elem.scalar != .integer) return error.UnsupportedSignature;
         var ty = try pointer.Info.init(ptr.elem.scalar.integer, if (ptr.is_c) .c else .many, .{ .is_const = !ptr.writable, .allow_zero = ptr.is_c, .alignment = ptr.alignment });
@@ -6079,6 +6091,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .deref => blk: {
             const operand = p.data(i).un_node.operand;
+            if (s.referencedInteger(operand)) |value| return .{ .integer = value };
             if (s.pointerAt(operand) != null) break :blk false;
             const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
             if (base == .pointer) return s.loadScalar(base.pointer.ptr, .{ .integer = base.pointer.ty });
@@ -6979,6 +6992,16 @@ fn dataLocal(s: *Sema, binding: Binding) !Local {
     } };
 }
 
+// Dereferencing a direct reference to an immutable binding recovers its
+// value even for a comptime_int capture, which has no runtime address.
+fn referencedInteger(s: *const Sema, ref: Inst.Ref) ?Operand {
+    const i = ref.toIndex() orelse return null;
+    const p = &s.file.program;
+    if (p.tag(i) != .ref) return null;
+    const local = s.locals.get(p.data(i).un_tok.operand) orelse return null;
+    return if (local == .integer) local.integer else null;
+}
+
 fn derefBase(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (ref.toIndex()) |i| {
         if (s.file.program.tag(i) == .field_ptr_load and !s.locals.contains(ref)) {
@@ -7546,17 +7569,14 @@ fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
 
 fn scalarBorrow(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Pointer {
     if (s.pointerAt(ref)) |ptr| return ptr;
-    const p = &s.file.program;
-    const i = ref.toIndex() orelse return null;
     if (s.elementTarget(ref)) |target| {
         const addr = try s.checkedElement(target, depth, .borrow);
         if (addr != .integer) return error.TypeMismatch;
         return addr.integer;
     }
-    if (p.tag(i) != .ref) return null;
-    const local = s.locals.get(p.data(i).un_tok.operand) orelse return null;
-    if (local != .integer or local.integer != .value) return null;
-    const value = local.integer.value;
+    const operand = s.referencedInteger(ref) orelse return null;
+    if (operand != .value) return null;
+    const value = operand.value;
     return .{ .ptr = value.address orelse return error.TypeMismatch, .ty = value.ty, .writable = false, .local_storage = true };
 }
 
@@ -9452,15 +9472,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const end_ref = if (terminated) op.slice_sentinel.end else op.slice_end.end;
         const end = try s.coerce(try s.expression(end_ref, depth + 1, usize_type), usize_type);
         if (ptr.extent) |limit| try s.checkBound(end, if (terminated) .lt else .lte, limit);
-        const view = try s.subslice(.{
-            .elem = ptr.elem,
-            .alignment = ptr.alignment,
-            .ptr = ptr.ptr,
-            .len = end,
-            .array = false,
-            .writer = if (ptr.writable) lhs else .none,
-            .local_storage = ptr.local_storage,
-        }, start, end, null, true, if (terminated) 0 else null);
+        const view = try s.subslice(ptr.view(lhs, end), start, end, null, true, if (terminated) 0 else null);
         if (terminated) {
             try s.requireZeroSentinel(op.slice_sentinel.sentinel, depth + 1);
             const ty = ptr.elem.scalar.integer;
@@ -11160,22 +11172,184 @@ fn pollErrorUnion(s: *Sema, poll: iteration.ErrorLoop, active: ?ir.Ref) !Edge {
     return edge;
 }
 
+const ForInput = struct {
+    capture: Inst.Ref,
+    borrow: Inst.Ref = .none,
+    len: ?ir.Ref = null,
+    value: union(enum) {
+        counter: ?ir.Ref,
+        sequence: Sequence,
+        many: Many,
+        strings: struct { ptr: ir.Ref, nullable: bool },
+        bytes: []const u8,
+        tuple: []const Local,
+        array: struct { lane: Int, values: []?Literal },
+    },
+};
+
+const ForInputs = struct {
+    items: []ForInput = &.{},
+    snapshot: Inst.Ref = .none,
+    unroll: bool = false,
+
+    // Evaluate every input once, in source order, before for_len performs
+    // even the first subtraction. Later inputs can write earlier storage.
+    fn prepare(f: *ForInputs, s: *Sema, inputs: []const iteration.Input) !ir.Ref {
+        const p = &s.file.program;
+        f.items = try s.arena.alloc(ForInput, inputs.len);
+        // Bare indices have no input expression. In the common (array,
+        // 0..) case LoopWrites can still elide the copy for a read-only body.
+        const defer_copy = !f.unroll and for (inputs[1..]) |other| {
+            if (other.source != .range or other.source.range.start != .none) break false;
+        } else true;
+        for (inputs, f.items) |input, *item| {
+            item.* = .{ .capture = input.capture, .value = undefined };
+            const elem = switch (input.source) {
+                .range => |r| {
+                    item.value = .{ .counter = null };
+                    if (r.start != .none) {
+                        const start = try s.scalarValue(.{ .integer = usize_type }, r.start, 0);
+                        if (s.knownInt(.typed(usize_type, start)) != 0) item.value.counter = start;
+                    }
+                    if (r.end != .none) item.len = try s.scalarValue(.{ .integer = usize_type }, r.end, 0);
+                    continue;
+                },
+                .element => |e| e,
+            };
+            const base = s.recordSource(elem.iterable);
+            const iterable = if (f.unroll) try s.infer(elem.iterable, 0, null) else try s.loopInput(base);
+            if (elem.by_ref) item.borrow = elem.iterable;
+            switch (iterable) {
+                .sequence => |seq| {
+                    if (elem.by_ref and seq.array and !isAddress(p, elem.iterable.toIndex().?)) return error.TypeMismatch;
+                    item.len = seq.len;
+                    item.value = .{ .sequence = seq };
+                    if (f.unroll and !elem.by_ref and item.capture != .none and seq.elem.same(.{ .scalar = .{ .integer = byte } })) {
+                        if (s.knownBytes(seq)) |bytes| {
+                            item.value = .{ .bytes = bytes };
+                            continue;
+                        } else |err| switch (err) {
+                            error.RuntimeArgument, error.TypeMismatch => {},
+                            else => return err,
+                        }
+                    }
+                    if (base != elem.iterable and seq.array and seq.writer != .none and item.capture != .none) {
+                        if (defer_copy) f.snapshot = seq.writer else item.value.sequence = (try s.arrayCopy(seq)).sequence;
+                    }
+                },
+                .slice_ptr => |ptr| {
+                    if (ptr.is_c or ptr.elem != .scalar) return error.UnsupportedExpression;
+                    item.value = .{ .many = ptr };
+                },
+                .process => |table| {
+                    if (elem.by_ref) return error.UnsupportedExpression;
+                    const nullable = switch (table.field) {
+                        .vector => false,
+                        .slice => true,
+                        else => return error.UnsupportedExpression,
+                    };
+                    item.len = table.len;
+                    item.value = .{ .strings = .{ .ptr = table.ptr, .nullable = nullable } };
+                },
+                .tuple => |tuple| {
+                    if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
+                    item.len = try s.coerce(.{ .literal = tuple.len }, usize_type);
+                    item.value = .{ .tuple = tuple };
+                },
+                .comptime_array => |a| {
+                    if (!elem.by_ref or base != elem.iterable) return error.UnsupportedBody;
+                    f.unroll = true;
+                    item.len = try s.coerce(.{ .literal = a.values.len }, usize_type);
+                    item.value = .{ .array = .{ .lane = a.lane, .values = a.values } };
+                },
+                else => return error.UnsupportedExpression,
+            }
+        }
+        return f.checkLengths(s);
+    }
+
+    // Prefer a constant bound, including zero. A dynamic first input
+    // must not hide conflicting constants or force an empty body live.
+    fn checkLengths(f: ForInputs, s: *Sema) !ir.Ref {
+        var limit: ?ir.Ref = null;
+        for (f.items) |*item| {
+            const end = item.len orelse continue;
+            if (item.value == .counter) if (item.value.counter) |start| {
+                item.len = (try s.binaryRefs(.sub, usize_type, end, start, null, null)).value.ref;
+            };
+            if (limit == null or s.values.items[item.len.?].kind == .constant) limit = item.len;
+        }
+        const count = limit orelse return error.UnsupportedBody;
+        for (f.items) |*item| {
+            if (item.value == .many) {
+                item.len = count;
+                continue;
+            }
+            const len = item.len orelse continue;
+            if (len != count) switch (try s.compare(.neq, len, count, usize_type)) {
+                .known => |mismatch| if (mismatch) return error.UnsupportedBody,
+                .runtime => |split| {
+                    try s.endTrap();
+                    try s.beginElse(split);
+                },
+            };
+        }
+        return count;
+    }
+
+    fn bind(f: ForInputs, s: *Sema, position: Operand) !void {
+        for (f.items) |item| {
+            if (item.capture == .none) continue;
+            const local: Local = switch (item.value) {
+                .counter => |start| blk: {
+                    // Check an open counter only on trips actually reached.
+                    var value = position;
+                    if (start) |base| {
+                        const first: Operand = .typed(usize_type, base);
+                        const known = s.knownInt(first);
+                        value = if (position == .literal and known != null)
+                            .{ .literal = known.? + position.literal }
+                        else
+                            try s.binary(.add, usize_type, first, position);
+                    }
+                    break :blk .{ .integer = .typed(usize_type, try s.coerce(value, usize_type)) };
+                },
+                .sequence, .many => blk: {
+                    const index = try s.coerce(position, usize_type);
+                    const seq = if (item.value == .sequence) item.value.sequence else view: {
+                        // A cast's storage extent only guards reached accesses.
+                        // It is not a for length: an earlier break may skip it.
+                        const ptr = item.value.many;
+                        if (ptr.extent) |extent| try s.checkBound(index, .lt, extent);
+                        break :view ptr.view(item.borrow, item.len.?);
+                    };
+                    if (item.borrow != .none) break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index, .borrow) };
+                    break :blk try s.elementValue(seq, index, item.capture);
+                },
+                .strings => |table| try s.stringAt(table.ptr, try s.coerce(position, usize_type), table.nullable),
+                .bytes => |bytes| .{ .integer = .typed(byte, try s.coerce(.{ .literal = bytes[@intCast(position.literal)] }, byte)) },
+                .tuple => |tuple| tuple[@intCast(position.literal)],
+                .array => |a| .{ .comptime_element = .{ .lane = a.lane, .value = &a.values[@intCast(position.literal)] } },
+            };
+            try s.bindConst(item.capture, local);
+        }
+    }
+};
+
 fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, candidate: ?*LoopValue) anyerror!bool {
     const p = &s.file.program;
     const outer_block = if (candidate) |v| v.outer else null;
     var value = if (outer_block == null) candidate else null;
     var buf: [2]Ast.Node.Index = undefined;
-    const each = if (p.tree.fullFor(stmt) != null) try iteration.decode(p.tree, p.zir, stmt, block, &buf) else null;
-    var seq: Sequence = undefined;
-    var second: Sequence = undefined;
-    var strings: ?struct { ptr: ir.Ref, nullable: bool } = null;
-    var start: ?Operand = null;
+    const syntax = p.tree.fullFor(stmt);
+    const inputs: []iteration.Input = if (syntax) |loop| try s.arena.alloc(iteration.Input, loop.ast.inputs.len) else &.{};
+    const each = if (syntax) |loop| try iteration.decode(p.tree, p.zir, loop, s.baseline, block, &buf, inputs) else null;
+    var captures: ForInputs = .{ .unroll = p.tag(block) == .block_inline };
     var limit: ?ir.Ref = null;
     var index: ir.Ref = undefined;
     var updates = if (each) |e| LoopWrites.forUpdates(block, e) else try p.loopUpdates(block, stmt, s.baseline, value != null);
     var carried: [ir.max_loop_values]*ir.Ref = undefined;
     var len: u8 = 0;
-    var snapshot: Inst.Ref = .none;
     var ends_return = false;
     const transfer = updates.outer_target;
     if (transfer) |target| {
@@ -11183,8 +11357,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (s.folded_return != null or (target != parent.target and target != parent.exit)) return error.UnsupportedBody;
     }
     if (value != null and updates.fallback != null) updates.exhaustion = &.{};
-    const handler = if (updates.exhaustion.len == 0) null else if (each != null)
-        p.tree.fullFor(stmt).?.ast.else_expr.unwrap()
+    const handler = if (updates.exhaustion.len == 0) null else if (syntax) |loop|
+        loop.ast.else_expr.unwrap()
     else
         p.tree.fullWhile(stmt).?.ast.else_expr.unwrap();
     if (handler) |node| {
@@ -11200,85 +11374,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     if (each) |e| {
         if (value != null and handler == null and e.fallback == null) return error.UnsupportedExpression;
         if (value == null and e.ends_break and p.data(e.body[e.body.len - 1]).@"break".operand != .void_value) return error.UnsupportedBody;
-        if (e.range_end) |stop| {
-            // Snapshot both bounds before the header. A descending range
-            // overflows usize even if its body would immediately break.
-            start = Operand.typed(usize_type, try s.coerce(try s.expression(e.iterable, 0, usize_type), usize_type));
-            const upper = try s.expression(stop, 0, usize_type);
-            const length = try s.binary(.sub, usize_type, upper, start.?);
-            if (p.tag(block) == .block_inline) {
-                const first = s.knownInt(start.?) orelse return error.UnsupportedCondition;
-                const count = s.knownInt(length) orelse return error.UnsupportedCondition;
-                if (count == 0) return false;
-                try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
-                return s.unrollLoop(updates, result, e.statements, null, .{ .first = @intCast(first), .count = @intCast(count), .index = e.index });
-            }
-            limit = length.value.ref;
-        } else if (p.tag(block) == .block_inline) {
-            const iterable = try s.infer(e.iterable, 0, null);
-            if (iterable != .tuple) return error.UnsupportedBody;
-            const first = if (e.index_start) |ref| blk: {
-                const operand = try s.scalarValue(.{ .integer = usize_type }, ref, 0);
-                break :blk s.knownInt(.typed(usize_type, operand)) orelse return error.UnsupportedCondition;
-            } else 0;
-            if (iterable.tuple.len == 0) return false;
+        limit = try captures.prepare(s, inputs);
+        if (captures.unroll) {
+            if (value != null or e.exhaustion.len != 0) return error.UnsupportedBody;
+            const count = s.knownInt(.typed(usize_type, limit.?)) orelse return error.UnsupportedCondition;
+            if (count == 0) return false;
             try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
-            return s.unrollLoop(updates, result, e.statements, null, .{
-                .first = @intCast(first),
-                .count = iterable.tuple.len,
-                .index = e.index,
-                .tuple = if (e.element == .none) null else .{ .ref = e.element, .values = iterable.tuple },
-            });
-        } else {
-            const source = e.iterable.toIndex() orelse return error.UnsupportedExpression;
-            const base = if (p.tag(source) == .load) p.data(source).un_node.operand else e.iterable;
-            const iterable = try s.loopInput(base);
-            if (iterable == .comptime_array) {
-                if (value != null or e.exhaustion.len != 0 or !e.by_ref or e.paired != null or e.index_start != null or base != e.iterable) return error.UnsupportedBody;
-                try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
-                const array = iterable.comptime_array;
-                return s.unrollLoop(updates, result, e.statements, null, .{
-                    .first = 0,
-                    .count = array.values.len,
-                    .index = e.index,
-                    .array = .{ .ref = e.element, .lane = array.lane, .values = array.values },
-                });
-            }
-            if (iterable == .process) {
-                if (e.by_ref or e.paired != null) return error.UnsupportedExpression;
-                const nullable = switch (iterable.process.field) {
-                    .vector => false,
-                    .slice => true,
-                    else => return error.UnsupportedExpression,
-                };
-                strings = .{ .ptr = iterable.process.ptr, .nullable = nullable };
-                limit = iterable.process.len;
-            } else {
-                if (iterable != .sequence) return error.UnsupportedExpression;
-                seq = iterable.sequence;
-                if (base != e.iterable and seq.array) snapshot = seq.writer;
-                if (e.by_ref and seq.array and !isAddress(p, source)) return error.TypeMismatch;
-                limit = seq.len;
-            }
-            if (e.paired) |pair| {
-                const other = try s.loopInput(pair.iterable);
-                if (other != .sequence or seq.array or other.sequence.array) return error.UnsupportedExpression;
-                second = other.sequence;
-                if (!e.by_ref) for ([_]Program.Element{ seq.elem, second.elem }) |elem| {
-                    if (elem != .scalar and elem != .slice) return error.UnsupportedExpression;
-                };
-                // Check before the empty-loop shortcut or any element load.
-                if (seq.len != second.len) switch (try s.compare(.neq, seq.len, second.len, usize_type)) {
-                    .known => |mismatch| if (mismatch) return error.UnsupportedBody,
-                    .runtime => |split| {
-                        try s.endTrap();
-                        try s.beginElse(split);
-                    },
-                };
-            }
-            if (e.index_start) |offset| {
-                start = Operand.typed(usize_type, try s.coerce(try s.expression(offset, 0, usize_type), usize_type));
-            }
+            return s.unrollLoop(updates, result, e.statements, null, .{ .count = @intCast(count), .captures = captures });
         }
         if (s.knownInt(.typed(usize_type, limit.?)) == 0) switch (flow.exhaustion(false)) {
             .select => return s.selectedStatements(block, handler.?, updates.exhaustion, result, 0),
@@ -11313,7 +11415,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const writes = LoopWrites.analyze(.{
         .program = p,
         .baseline = s.baseline,
-        .snapshot = snapshot,
+        .snapshot = captures.snapshot,
         .outer_block = outer_block,
     }, updates, s) catch |err| {
         if (err == error.TooManyLoopValues) s.reason = .{ .loop_limit = carried.len };
@@ -11321,7 +11423,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     };
     // A by-value array load precedes every iteration, including writes
     // to elements whose payloads have not been captured yet.
-    if (writes.copy_input) seq = (try s.arrayCopy(seq)).sequence;
+    if (writes.copy_input) {
+        const seq = &captures.items[0].value.sequence;
+        seq.* = (try s.arrayCopy(seq.*)).sequence;
+    }
     if (writes.outer_break) {
         // A plain break would need a distinct edge to the fallback.
         if (writes.local_break) return error.UnsupportedBody;
@@ -11419,23 +11524,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         break :guard try s.compare(.neq, try s.merge(live.runtime, yes, no, .byte), zero, byte);
     } else try s.conditionBranch(block, condition_ref, 0);
     if (edge != .runtime) return error.UnsupportedCondition;
-    if (each) |e| {
-        if (e.by_ref) {
-            try s.bindConst(e.element, .{ .pointer = try s.integerElement(seq, e.iterable, index, .borrow) });
-            if (e.paired) |pair| try s.bindConst(pair.element, .{ .pointer = try s.integerElement(second, pair.iterable, index, .borrow) });
-        } else if (e.element != .none) {
-            const element = if (strings) |table| try s.stringAt(table.ptr, index, table.nullable) else try s.elementValue(seq, index, e.element);
-            try s.bindConst(e.element, element);
-            if (e.paired) |pair| try s.bindConst(pair.element, try s.elementValue(second, index, pair.element));
-        }
-        if (e.index) |counter| {
-            const position: Operand = .typed(usize_type, index);
-            const captured = if (start) |base| try s.binary(.add, usize_type, base, position) else position;
-            try s.bindConst(counter, .{ .integer = captured });
-        }
-    }
+    if (each != null) try captures.bind(s, .typed(usize_type, index));
     const outer_snapshot = s.snapshot_loop;
-    s.snapshot_loop = outer_snapshot or snapshot != .none;
+    s.snapshot_loop = outer_snapshot or captures.snapshot != .none;
     defer s.snapshot_loop = outer_snapshot;
     const statements = if (each) |e| e.statements else stmts: {
         const expr = p.tree.fullWhile(stmt).?.ast.then_expr;
@@ -11755,11 +11846,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
 }
 
 const InlineRange = struct {
-    first: usize,
     count: usize,
-    index: ?Inst.Ref,
-    tuple: ?struct { ref: Inst.Ref, values: []const Local } = null,
-    array: ?struct { ref: Inst.Ref, lane: Int, values: []?Literal } = null,
+    captures: ForInputs,
 };
 
 fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, body: []const Ast.Node.Index, step: ?Ast.Node.Index, range: ?InlineRange) !bool {
@@ -11778,13 +11866,7 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
         defer s.variables.shrinkRetainingCapacity(outer);
         if (range) |r| {
             if (offset == r.count) return false;
-            if (r.array) |array| try s.locals.put(s.arena, array.ref, .{ .comptime_element = .{ .lane = array.lane, .value = &array.values[offset] } });
-            if (r.tuple) |tuple| try s.bindConst(tuple.ref, tuple.values[offset]);
-            if (r.index) |ref| {
-                // An open counter may overflow, but only on a reached trip.
-                const position = try s.add(try s.constant(@as(Literal, r.first) + offset, usize_type));
-                try s.bindConst(ref, .{ .integer = .typed(usize_type, position) });
-            }
+            try r.captures.bind(s, .{ .literal = offset });
         } else {
             const edge = try s.conditionBranch(updates.block, updates.condition_ref, 0);
             if (edge != .known) return error.UnsupportedCondition;
@@ -17090,6 +17172,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 return Operand.typed(ptr.ty, load);
             }
             if (tag == .deref) {
+                if (s.referencedInteger(d.un_node.operand)) |value| return value;
                 const base = try s.derefBase(d.un_node.operand, depth + 1) orelse return error.TypeMismatch;
                 if (base != .pointer) return error.TypeMismatch;
                 return (try s.loadScalar(base.pointer.ptr, .{ .integer = base.pointer.ty })).integer;

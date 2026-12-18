@@ -127,8 +127,8 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
         .loop, .block_inline => {
             const stmt = p.data(inst).pl_node.src_node.toAbsolute(input.baseline);
             var buf: [2]Ast.Node.Index = undefined;
-            const loop = if (p.tree.fullFor(stmt) != null) nested: {
-                const each = try iteration.decode(p.tree, p.zir, stmt, inst, &buf);
+            const loop = if (p.tree.fullFor(stmt)) |syntax| nested: {
+                const each = try iteration.decode(p.tree, p.zir, syntax, input.baseline, inst, &buf, null);
                 break :nested forUpdates(inst, each);
             } else if (p.tree.fullWhile(stmt) != null)
                 try p.loopUpdates(inst, stmt, input.baseline, false)

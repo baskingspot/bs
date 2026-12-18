@@ -1651,6 +1651,119 @@ test "paired slice values check lengths before iteration and return at the first
     try tests.checkSource(&s, raw ++ "\"\", \"b\"); }", "main", error.ReachedUnreachable);
 }
 
+test "bounded and open counters share the element position through continue and break" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn copy(start: usize, end: usize, src: []const u8, dst: []u8) void {
+        \\    for (start..end, src, 7.., dst) |i, x, j, *y| {
+        \\        if (x == 'b') continue;
+        \\        if (x == 'd') break;
+        \\        y.* = @intCast(i + 2 * j + x);
+        \\    }
+        \\}
+        \\export fn main() u8 {
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    copy(3,
+    ;
+    try tests.checkSource(&s, source ++ "7, \"abcd\", &buf); return buf[0] + buf[1] + buf[2] + buf[3]; }", "main", 242);
+    try tests.checkSource(&s, source ++ "2, \"abcd\", &buf); return 0; }", "main", error.Overflow);
+    try tests.checkSource(&s, source ++ "3, \"abcd\", &buf); return 0; }", "main", error.ReachedUnreachable);
+    try tests.checkSource(&s, source ++ "7, \"abcd\", buf[0..3]); return 0; }", "main", error.ReachedUnreachable);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn count(n: usize) usize { for (0..n, 1..3, 0..3) |_, _, _| {} return n; }
+        \\export fn main() usize { return count(2); }
+    , "main"));
+}
+
+test "overlapping captures and counter bounds agree with a single cursor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn probe(n: usize, start: usize, end: usize, offset: usize) usize {
+        \\    var buf = [_]u8{ 2, 7, 3, 5, 11 };
+        \\    for (buf[1..n + 1], start..end, buf[0..n], offset..) |*y, i, x, j| {
+        \\        if (i == 3) continue;
+        \\        if (j == 6) break;
+        \\        y.* = @intCast(x + i + 2 * j);
+        \\    }
+        \\    var word: usize = 0;
+        \\    for (buf) |b| word = word * 256 + b;
+        \\    return word;
+        \\}
+        \\export fn main() usize { return probe(4, 2, 6, 3); }
+    , "main");
+    var frames: [1]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var initial = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &initial);
+    for (0..5) |n| for (0..6) |start| for (0..8) |offset| {
+        var mem = initial;
+        var buf = [_]u8{ 2, 7, 3, 5, 11 };
+        var pos: usize = 0;
+        while (pos < n) : (pos += 1) {
+            if (start + pos == 3) continue;
+            if (offset + pos == 6) break;
+            buf[pos + 1] = @intCast(buf[pos] + start + 2 * offset + 3 * pos);
+        }
+        const args = [_]u64{ n, start, start + n, offset };
+        try testing.expectEqual(std.mem.readInt(u40, &buf, .big), try graph.execute(&args, &frames, &scratch, .{ .blocks = 64 }, &mem));
+    };
+}
+
+test "a discarded bound and two captured counters evaluate their inputs once in order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(p: *usize) usize {
+        \\    const n = p.*;
+        \\    p.* += 1;
+        \\    return n;
+        \\}
+        \\export fn main() usize {
+        \\    var n: usize = 0;
+        \\    var result: usize = 0;
+        \\    for (next(&n)..next(&n), next(&n).., next(&n)..next(&n)) |_, i, j| result = i * 100 + j * 10;
+        \\    return result + n;
+        \\}
+    , "main", 235);
+}
+
+test "array snapshots, live pointers and addressable zero-based counters" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    var data = [_]u8{ 1, 2, 3 };
+        \\    var sum: usize = 0;
+        \\    for (data, &data, 0..) |a, *b, i| {
+        \\        data[2] = 9;
+        \\        sum += (&a).* * 10 + b.* + (&i).*;
+        \\    }
+        \\    inline for (.{ 1, 3, 5 }, 0..) |x, i| sum += (&x).* + (&i).*;
+        \\    return sum;
+        \\}
+    , "main", 75 + 12);
+}
+
+test "constant bytes drive inline iteration over a raw pointer and runtime range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn emit(comptime x: u8, i: usize) u8 { return @intCast(x + i); }
+        \\fn fill(out: [*]u8, start: usize) void {
+        \\    const text = "abcd";
+        \\    inline for (out, text[1..3], start..5) |*p, c, i| p.* = emit(c, i);
+        \\}
+        \\export fn main() usize {
+        \\    var out: [2]u8 = undefined;
+        \\    fill(&out, 3);
+        \\    return @as(usize, out[0]) * 256 + out[1];
+        \\}
+    , "main", 101 * 256 + 103);
+}
+
 test "paired slice iteration offsets the captured index, not the element loads" {
     const source =
         \\fn first(a: []const u8, b: []const u8) u8 {
