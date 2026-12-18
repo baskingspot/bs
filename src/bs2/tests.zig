@@ -722,13 +722,44 @@ test "extern declarations enforce the supported C signature before linking" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "export fn main() u8 { return f(); }";
-    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i128", "(bool) u8", "() bool", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
+    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i128", "(bool) u8", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
         try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f" ++ sig ++ ";" ++ caller, "main"));
     }
     try testing.expectError(error.ArgumentCount, s.begin("extern fn f(u32) u8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedSignature, s.begin("const Pair = extern struct { a: i8, b: i16 }; extern fn f(Pair) i8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern const f: u8;" ++ caller, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern \"c\" fn f() u8;" ++ caller, "main"));
+}
+
+test "extern bool results decode as a boolean byte" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const Flag = bool;
+        \\extern fn ready(x: u64) callconv(.c) Flag;
+        \\export fn check(x: u64) u64 { return @intFromBool(!ready(x)); }
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const f = job.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    const inputs = [_]u64{ 0xdead_beef_1234_5600, 0xffff_ffff_ffff_ff01 };
+    for (inputs, 0..) |x, bit| {
+        try testing.expectEqual(1 - bit, try f.execute(&.{x}, &.{.{ .arguments = &.{x}, .result = bit }}, scratch, 8));
+    }
+    if (!native) return;
+    const Probe = struct {
+        // SysV defines AL as 0 or 1. Leave the rest of RAX dirty.
+        fn ready(x: u64) callconv(.c) u64 {
+            return x;
+        }
+    };
+    const page = try x86.testWrapper((try job.run()).code, @intFromPtr(&Probe.ready));
+    defer std.posix.munmap(page);
+    const run: *const fn (u64) callconv(.c) u64 = @ptrCast(page.ptr);
+    for (inputs, 0..) |x, bit| try testing.expectEqual(1 - bit, run(x));
 }
 
 test "C calls extend narrow values in registers, stack slots and exported results" {

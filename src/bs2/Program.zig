@@ -1639,7 +1639,10 @@ fn externType(p: *const Program, operand: Inst.Ref, passing: pointer.Passing) !E
         ref = try p.result(body);
         if (body.len != 1 and !(body.len == 2 and ref == body[0].toRef())) return error.UnsupportedSignature;
     }
-    if (passing == .value) if (floatWidth(ref)) |width| return .{ .scalar = .{ .float = width } };
+    if (passing == .value) {
+        if (floatWidth(ref)) |width| return .{ .scalar = .{ .float = width } };
+        return .{ .scalar = try Scalar.fromRef(ref) };
+    }
     return .{ .scalar = .{ .integer = try intType(ref) } };
 }
 
@@ -1808,6 +1811,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             break :blk .{ .scalar = .{ .integer = try resolver.resolve(index, ref) } };
         };
         if (decl.linkage == .@"export" and elem == .record) return error.UnsupportedSignature;
+        if (external and elem == .scalar and elem.scalar == .boolean) return error.UnsupportedSignature;
         if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) sig.floats.args.set(index);
         sig.passing[index] = passing;
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
