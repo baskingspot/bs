@@ -27206,7 +27206,12 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
             const width = widerFloat(.dword, widerFloat(s.values.items[a].width, s.values.items[b].width));
             const lhs = try s.coerceFloat(.{ .float = a }, width);
             const rhs = try s.coerceFloat(.{ .float = b }, width);
-            lane.* = try s.add(.{ .width = .byte, .kind = .{ .float_compare = .{ .op = op, .lhs = lhs, .rhs = rhs } } });
+            const x = s.values.items[lhs].kind;
+            const y = s.values.items[rhs].kind;
+            lane.* = if (x == .constant and y == .constant)
+                try s.add(.{ .width = .byte, .kind = .{ .constant = ir.evalFloat(width, op, x.constant, y.constant, true) } })
+            else
+                try s.add(.{ .width = .byte, .kind = .{ .float_compare = .{ .op = op, .lhs = lhs, .rhs = rhs } } });
         }
         return .{ .lanes = lanes };
     }
@@ -29801,10 +29806,11 @@ fn inlineVector(s: *Sema, value: Local, ordinary: bool) !Program.Argument {
         return .{ .inline_vector = .{ .wide = .{ .len = value.wide_vector.len, .lanes = lanes } } };
     }
     if (!ordinary and value == .int_vector) return .{ .inline_vector = .{ .small = value.int_vector } };
-    if (!ordinary and value == .float_vector) return .{ .inline_vector = .{ .float = .{
-        .width = s.vectorElement(value).scalar.float,
-        .refs = value.float_vector,
-    } } };
+    if (!ordinary and value == .float_vector) {
+        const refs = value.float_vector;
+        for (refs) |ref| if (s.values.items[ref].kind != .constant) return error.RuntimeArgument;
+        return .{ .inline_vector = .{ .float = .{ .width = s.vectorElement(value).scalar.float, .refs = refs } } };
+    }
     const refs = try s.arena.alloc(ir.Ref, vectorLen(value));
     for (refs, 0..) |*r, n| {
         const src = try s.vectorLane(value, @intCast(n));

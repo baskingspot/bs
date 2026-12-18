@@ -291,6 +291,24 @@ test "integer comparisons produce independent bool arrays in lane order" {
     }
 }
 
+test "comptime float vector comparisons preserve operand order and unordered lanes" {
+    // In lane order: less, equal (signed zeros), greater, unordered.
+    inline for (.{ "<", "<=", "==", "!=", ">=", ">" }, .{ 8, 12, 4, 11, 6, 2 }) |op, expected| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkSource(&s, bool_bits ++ std.fmt.comptimePrint(
+            \\fn Mask(comptime T: type) type {{ return @Vector(@typeInfo(T).vector.len, bool); }}
+            \\inline fn cmp(comptime T: type, a: T, b: T) Mask(T) {{ return a {s} b; }}
+            \\export fn main() u8 {{
+            \\    const nan: f32 = @bitCast(@as(u32, 0x7fc00000));
+            \\    const mask = comptime cmp(@Vector(4, f32), .{{ -2, -0.0, 1, nan }}, .{{ 1, 0.0, -2, 0 }});
+            \\    const result = [4]bool{{ mask[0], mask[1], mask[2], mask[3] }};
+            \\    return bits(bool, &result);
+            \\}}
+        , .{op}), "main", expected);
+    }
+}
+
 test "boolean operators compose with comparison results across all four input pairs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
