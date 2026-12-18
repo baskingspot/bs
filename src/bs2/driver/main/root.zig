@@ -389,6 +389,7 @@ const Revision = struct {
 
 const Host = struct {
     process: std.process.Init,
+    history: ?*c_sources.History = null,
 
     fn library(h: Host, r: *Revision, flag: ?[]const u8) ![]const u8 {
         if (try toolchain.libraryOverride(flag, h.process.environ_map.get("ZIG_LIB_DIR"))) |lib| return lib;
@@ -411,7 +412,7 @@ const Host = struct {
             const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
             const cache = if (b.listen) |listener| listener.cache_dir else ".zig-cache/bs2";
             var headers: std.ArrayList([]const u8) = .empty;
-            const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers);
+            const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers, h.history);
             if (listen) for (headers.items) |header| try r.watch(header);
             for (objects[b.objects.len..], b.c_sources, try batch) |*input, source, bytes| {
                 input.* = .{ .name = source.path, .bytes = bytes };
@@ -428,6 +429,8 @@ const Host = struct {
 
 fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: []const u8) !void {
     const io = init.io;
+    var history: c_sources.History = .init(session.gpa);
+    defer history.deinit();
     var wire: protocol.Session = .empty;
     var buf: [4096]u8 = undefined;
     const stdout = Io.File.stdout();
@@ -451,7 +454,7 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
             var scratch = std.heap.ArenaAllocator.init(session.gpa);
             defer scratch.deinit();
             var revision: Revision = .init(scratch.allocator(), root);
-            const result = try revision.update(Host{ .process = init }, session, command);
+            const result = try revision.update(Host{ .process = init, .history = &history }, session, command);
             var storage: []u8 = &buf;
             while (true) {
                 const response = wire.respond(result, storage) catch |err| switch (err) {

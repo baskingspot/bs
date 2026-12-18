@@ -67,9 +67,11 @@ fn probe(arena: Allocator, io: Io, path: []const u8) !toolchain.Candidate {
         .failed };
 }
 
+pub const History = depfile.History;
+
 /// Return one ELF image per source. Keep headers and diagnostics even when
 /// compilation fails so Maker can watch the files needed to fix the error.
-pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, sources: []const cc.Source, options: []const cc.Option, cache_dir: []const u8, errors: *Io.Writer, headers: *std.ArrayList([]const u8)) ![]const []const u8 {
+pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, sources: []const cc.Source, options: []const cc.Option, cache_dir: []const u8, errors: *Io.Writer, headers: *std.ArrayList([]const u8), history: ?*History) ![]const []const u8 {
     const cwd = Dir.cwd();
     try cwd.createDirPath(io, cache_dir);
     var nonce: [16]u8 = undefined;
@@ -82,6 +84,7 @@ pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, so
     var max_flags: usize = 0;
     for (sources) |source| max_flags = @max(max_flags, source.flags.len);
     const storage = try arena.alloc([]const u8, cc.max_fixed_args + 2 * options.len + max_flags);
+    var batch_failed = false;
     for (sources, objects, 0..) |source, *bytes, i| {
         const object = try arena.print("{s}/{d}.o", .{ scratch, i });
         const deps = try arena.print("{s}/{d}.d", .{ scratch, i });
@@ -102,22 +105,19 @@ pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, so
         });
         try errors.writeAll(result.stderr);
         const failed = result.term != .exited or result.term.exited != 0;
-        readHeaders(arena, io, deps, headers) catch |err| {
-            if (failed) return error.CCompilationFailed;
-            return err;
+        const rule = cwd.readFileAlloc(io, deps, arena, .limited(1 << 24)) catch |err|
+            if (failed and err == error.FileNotFound) null else return err;
+        History.collect(history, i, rule, arena, headers) catch |err| {
+            if (!failed or err != error.InvalidDepFile) return err;
+            try History.collect(history, i, null, arena, headers);
         };
-        if (failed) return error.CCompilationFailed;
+        if (failed and history == null) return error.CCompilationFailed;
+        batch_failed = batch_failed or failed;
+        if (batch_failed) continue;
         bytes.* = try cwd.readFileAlloc(io, object, arena, .limited(1 << 28));
     }
+    if (batch_failed) return error.CCompilationFailed;
     return objects;
-}
-
-fn readHeaders(arena: Allocator, io: Io, deps: []const u8, headers: *std.ArrayList([]const u8)) !void {
-    const start = headers.items.len;
-    errdefer headers.shrinkRetainingCapacity(start);
-    var it = try depfile.Iterator.init(try Dir.cwd().readFileAlloc(io, deps, arena, .limited(1 << 24)));
-    _ = try it.next(); // The driver already watches every explicit source.
-    while (try it.next()) |path| try headers.append(arena, path);
 }
 
 test "zig cc and c++ observe header edits and clean a failed batch before retry" {
@@ -142,7 +142,6 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
         .{ .path = try Dir.path.join(arena, &.{ root, "first.c" }), .flags = &.{} },
         .{ .path = try Dir.path.join(arena, &.{ root, "second.cpp" }), .flags = &.{} },
     };
-    try tmp.dir.writeFile(io, .{ .sub_path = "include/base.h", .data = "#define BASE 1\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "first.c", .data = "#include <base.h>\nint FIRST(void) { return BASE; }\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "second.cpp", .data =
         \\#include <local value.hpp>
@@ -150,16 +149,21 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
         \\template<class T> static T add(T n) { return n + VALUE + EXTRA; }
         \\extern "C" int NAME(void) { return add(FIRST()); }
     });
-    var diagnostics: Io.Writer.Allocating = .init(arena);
+    var history: History = .init(testing.allocator);
+    defer history.deinit();
     for ([_][]const u8{ "#define NAME before\n#define VALUE 3\n", "#error broken_header\n", "#define NAME after\n#define VALUE 42\n" }, 0..) |contents, i| {
+        var diagnostics: Io.Writer.Allocating = .init(arena);
+        try tmp.dir.writeFile(io, .{ .sub_path = "include/base.h", .data = if (i == 1) "#include \"missing.h\"\n" else "#define BASE 1\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = "include/local value.hpp", .data = contents });
         var headers: std.ArrayList([]const u8) = .empty;
-        const result = compile(arena, io, zig, "x86_64-linux", &sources, &options, cache, &diagnostics.writer, &headers);
+        const result = compile(arena, io, zig, "x86_64-linux", &sources, &options, cache, &diagnostics.writer, &headers, &history);
         try testing.expectEqualDeep(@as([]const []const u8, &.{ c_header, cpp_header }), headers.items);
         if (i == 1) {
             try testing.expectError(error.CCompilationFailed, result);
+            try testing.expect(std.mem.find(u8, diagnostics.written(), "missing.h") != null);
             try testing.expect(std.mem.find(u8, diagnostics.written(), "broken_header") != null);
         } else {
+            try testing.expectEqualStrings("", diagnostics.written());
             const objects = try result;
             try testing.expectEqual(2, objects.len);
             for (objects, [_][]const u8{ "first", if (i == 0) "before" else "after" }) |bytes, name| {

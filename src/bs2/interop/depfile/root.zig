@@ -2,6 +2,7 @@
 //! relative to the compiler's working directory.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 pub const Error = error{InvalidDepFile};
@@ -45,6 +46,67 @@ pub const Iterator = struct {
         return path;
     }
 };
+
+/// A listener's source order is fixed. Clang may omit the depfile on a
+/// fatal error, so retain one complete rule per source until replacement.
+pub const History = struct {
+    gpa: Allocator,
+    rules: std.ArrayList([]const u8),
+
+    pub fn init(gpa: Allocator) History {
+        return .{ .gpa = gpa, .rules = .empty };
+    }
+
+    pub fn deinit(h: *History) void {
+        for (h.rules.items) |rule| h.gpa.free(rule);
+        h.rules.deinit(h.gpa);
+    }
+
+    /// Current paths borrow rule. Replayed paths borrow history until the
+    /// next update for that source. A partial rule changes neither list.
+    pub fn collect(h: ?*History, index: usize, rule: ?[]const u8, arena: Allocator, headers: *std.ArrayList([]const u8)) !void {
+        const bytes = rule orelse if (h) |history| blk: {
+            if (index >= history.rules.items.len) return;
+            const old = history.rules.items[index];
+            if (old.len == 0) return;
+            break :blk old;
+        } else return;
+        const start = headers.items.len;
+        errdefer headers.shrinkRetainingCapacity(start);
+        var it = try Iterator.init(bytes);
+        _ = try it.next(); // The driver watches explicit sources separately.
+        while (try it.next()) |path| try headers.append(arena, path);
+
+        const history = h orelse return;
+        if (rule == null) return;
+        while (history.rules.items.len <= index) try history.rules.append(history.gpa, "");
+        const saved = try history.gpa.dupe(u8, bytes);
+        history.gpa.free(history.rules.items[index]);
+        history.rules.items[index] = saved;
+    }
+};
+
+test "missing and partial updates retain only the last complete rule for each source" {
+    const gpa = testing.allocator;
+    var h: History = .init(gpa);
+    defer h.deinit();
+    var headers: std.ArrayList([]const u8) = .empty;
+    defer headers.deinit(gpa);
+    var rule = "b.o: b.c old.h\n".*;
+    try History.collect(&h, 0, null, gpa, &headers);
+    try History.collect(&h, 1, &rule, gpa, &headers);
+    try testing.expectEqualStrings("old.h", headers.items[0]);
+    @memset(&rule, 0);
+    headers.clearRetainingCapacity();
+    try History.collect(&h, 0, "a.o: a.c a.h\n", gpa, &headers);
+    try testing.expectError(error.InvalidDepFile, History.collect(&h, 1, "b.o: b.c new.h \"\"\n", gpa, &headers));
+    try History.collect(&h, 1, null, gpa, &headers);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.h", "old.h" }), headers.items);
+    headers.clearRetainingCapacity();
+    try History.collect(&h, 1, "b.o: b.c\n", gpa, &headers);
+    try History.collect(&h, 1, null, gpa, &headers);
+    try testing.expectEqual(0, headers.items.len);
+}
 
 test "Zig 0.17.1 cc -O0 -g -MD -MV -MF preserves quoted dollars and wraps lines" {
     const bytes =
