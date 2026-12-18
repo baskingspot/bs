@@ -238,6 +238,29 @@ test "private calls return records into the caller's frame" {
     , "main", 37);
 }
 
+test "array assignment stores record call results once in source order" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Pair = struct { id: u8, value: u64 };
+        \\var trace: u32 = 0;
+        \\fn make(id: u8) Pair {
+        \\    trace = trace * 10 + id;
+        \\    return .{ .id = id, .value = @as(u64, id) * 10000000000 };
+        \\}
+        \\export fn start() u8 {
+        \\    var pairs: [2]Pair = undefined;
+        \\    pairs = .{ make(3), make(7) };
+        \\    if (trace != 37) return 1;
+        \\    if (pairs[0].id != 3 or pairs[0].value != 30000000000) return 2;
+        \\    if (pairs[1].id != 7 or pairs[1].value != 70000000000) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "record byte views preserve aliases across private calls and layout edits" {
     const first = "const Buffer = struct { dst: []u8, src: []const u8, end: usize = 1 };\n";
     const second = "const Buffer = struct { src: []const u8, dst: []u8, end: usize = 2 };\n";

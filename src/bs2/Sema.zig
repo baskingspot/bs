@@ -21627,6 +21627,11 @@ fn typeSlice(s: *Sema, operand: Inst.Ref, depth: u32) !Local {
 fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, operand: Inst.Ref, fields: []aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !bool {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.UnsupportedExpression;
+    if (error_flow.isCall(p.tag(i))) {
+        const value = try s.recordOperand(operand, record, depth + 1);
+        try s.copyRecordFields(try s.fieldPtr(ptr, offset), value);
+        return value.borrows_local;
+    }
     if (s.locals.contains(operand)) return error.UnsupportedExpression;
     const initial = if (p.tag(i) == .validate_ptr_struct_init)
         try (stores orelse return error.UnsupportedBody).record(&p.zir, i, fields)
