@@ -95,7 +95,7 @@ fn build(s: *Session, router: [:0]const u8, filters: []const []const u8) ![]u8 {
     return s.finish();
 }
 
-test "a scalar read reaches the imported file then its container, including on replay" {
+test "a scalar read reaches the imported struct's tests without resolving its fields, including on replay" {
     const names = [_][]const u8{ "root.test_0", "lib.test_0", "lib.Box.test_0", "lib.Box.test.inner" };
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -105,7 +105,12 @@ test "a scalar read reaches the imported file then its container, including on r
             \\test { if (@import("lib.zig").Box.n != 3) return error.Bad; }
         )).?);
         try testing.expectEqual(null, try s.supply(
-            \\pub const Box = struct { pub const n: u8 = 3; test {} test "inner" {} };
+            \\pub const Box = struct {
+            \\    value: @compileError("unused field type"),
+            \\    pub const n: u8 = 3;
+            \\    test {}
+            \\    test "inner" {}
+            \\};
             \\test {}
         ));
         try s.generate();

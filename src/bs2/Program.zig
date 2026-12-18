@@ -735,7 +735,6 @@ pub fn member(p: *const Program, owner: []const u8, name: []const u8) !?Decl {
     const i = (try p.result(ns.value_body orelse return error.ExpectedNamespace)).toIndex() orelse return error.ExpectedNamespace;
     if (p.tag(i) != .extended or p.data(i).extended.opcode != .struct_decl) return error.ExpectedNamespace;
     const container = p.zir.getStructDecl(i);
-    if (container.field_names.len != 0) return error.UnsupportedDeclaration;
     const index = try p.findMember(container.decls, name) orelse return null;
     return p.zir.getDeclaration(index);
 }
