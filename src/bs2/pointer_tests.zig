@@ -3872,6 +3872,30 @@ test "callback setters cannot retain a stack slice beyond its owner" {
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]u8{ x[0], 2 }; cb(&w, &a); return w.path; }", "start"));
 }
 
+test "a union record carries a slice table and its length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = union(enum) { none, write: Write, const Write = struct { data: []const []const u8 }; };
+        \\fn take(op: Op) u64 { return op.write.data[1][0] + op.write.data.len; }
+        \\fn send(data: []const []const u8) u64 { return take(.{ .write = .{ .data = data } }); }
+        \\export fn start() u64 { return send(&.{ "", "(" }); }
+    , "start", 42);
+}
+
+test "a setter cannot retain a temporary table even with borrowed children" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Box = struct { data: []const []const u8 };
+        \\fn set(b: *Box, data: []const []const u8) void { b.data = data; }
+        \\export fn start() u8 { var b = Box{ .data = &.{"!"} }; apply(&b, &.{"", "*"}); return b.data[1][0]; }
+        \\fn apply(b: *Box, x: []const []const u8) void {
+    ;
+    try tests.checkSource(&s, prefix ++ "set(b, x); }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "set(b, &.{ \"\", x[1] }); }", "start"));
+}
+
 test "a setter can retain a borrowed child of a temporary slice table" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -296,12 +296,12 @@ pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
     if (body.len == 3 and view.elem != body[0].toRef()) return null;
     if (view.passing.isMany())
         return .{ .many = Element.Address.decode(view) catch return null };
-    if (view.passing == .slice) {
-        if (try pointer.decode(&p.zir, view.elem)) |child| {
-            if (child.passing == .many_z and child.elem == .u8_type) return .slice_string;
-        }
-    }
     if (view.passing != .slice and view.passing != .mutable_slice) return null;
+    if (try pointer.decode(&p.zir, view.elem)) |child| {
+        if (view.passing == .slice and child.passing == .many_z and child.elem == .u8_type) return .slice_string;
+        const elem = Element.sliceType(child) catch return null;
+        return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
+    }
     const int = intType(view.elem) catch return null;
     return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = int } }, .writable = view.passing == .mutable_slice } };
 }
@@ -1603,7 +1603,7 @@ pub const Record = struct {
     };
     pub const Field = struct { name: []const u8, ty: FieldType, offset: u32, alignment: ?std.mem.Alignment = null, default_body: ?[]const Inst.Index, fixed: bool };
 
-    pub fn hasBorrow(r: *const Record, access: enum { any, writable, scalar_pointer, descriptor, slice, context, writable_context, writable_table }) bool {
+    pub fn hasBorrow(r: *const Record, access: enum { any, writable, scalar_pointer, descriptor, slice, context, writable_context, table, writable_table }) bool {
         for (r.fields) |field| switch (field.ty) {
             .tagged => |t| if ((access == .any or access == .slice) and t.has_slice) return true,
             .record => |child| if (child.hasBorrow(access)) return true,
@@ -1616,11 +1616,12 @@ pub const Record = struct {
             .context, .optional_context => |writable| if (switch (access) {
                 .any, .context => true,
                 .writable, .writable_context => writable,
-                .scalar_pointer, .descriptor, .slice, .writable_table => false,
+                .scalar_pointer, .descriptor, .slice, .table, .writable_table => false,
             }) return true,
             .slice => |slice| if (switch (access) {
                 .any, .slice, .descriptor => true,
                 .writable => slice.writable or (slice.elem == .slice and slice.elem.slice.writable),
+                .table => slice.elem == .slice,
                 .writable_table => slice.writable and slice.elem == .slice,
                 .scalar_pointer, .context, .writable_context => false,
             }) return true,

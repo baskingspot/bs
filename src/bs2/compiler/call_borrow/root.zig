@@ -98,8 +98,11 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
             // Even one argument can supply both the table and local bytes.
             if (sources != 0 and ty.hasBorrow(.writable_table) and !arg.owns_table and
                 (sources > @intFromBool(arg.local) or !ty.onlyTable())) p.check_table = true;
-            // An integer slice field can retain a child, never the table.
-            if (sources != 0 and arg.writable and ty.hasBorrow(.descriptor)) {
+            // The children may outlive the temporary table. Even a read-only
+            // table field can retain the table itself.
+            if (arg.writable and ((sources != 0 and ty.hasBorrow(.descriptor)) or
+                (local.table and ty.hasBorrow(.table))))
+            {
                 p.mark.set(i);
             }
         } else if (arg.writable and other) return error.UnsupportedBody;
@@ -262,10 +265,10 @@ const Shape = enum {
         return self == .table;
     }
 
-    pub fn hasBorrow(self: Shape, access: enum { descriptor, slice, context, writable_context, writable_table }) bool {
+    pub fn hasBorrow(self: Shape, access: enum { descriptor, slice, context, writable_context, table, writable_table }) bool {
         return switch (access) {
             .descriptor => self == .descriptor or self == .table or self == .table_with_slice,
-            .writable_table => self == .table or self == .table_with_slice,
+            .table, .writable_table => self == .table or self == .table_with_slice,
             .slice => self == .descriptor or self == .table or self == .table_with_slice or self == .tagged_slice or self == .handle_with_slice,
             .context => self == .const_handle or self == .handle or self == .handle_with_slice,
             .writable_context => self == .handle or self == .handle_with_slice,
@@ -296,9 +299,9 @@ fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: en
             .scalar, .const_handle, .tagged_slice => {},
             .handle => if (source != i) return error.UnsupportedBody,
             .handle_with_slice => return error.UnsupportedBody,
-            .descriptor, .table, .table_with_slice => if (kind == .data) {
-                if (!dest.owns_table and (dest.ty == .table_with_slice or (dest.ty == .table and source != i))) expected.check_table = true;
-                if (dest.writable) expected.mark.set(i);
+            .descriptor, .table, .table_with_slice => {
+                if (kind == .data and !dest.owns_table and (dest.ty == .table_with_slice or (dest.ty == .table and source != i))) expected.check_table = true;
+                if (dest.writable and (kind == .data or dest.ty != .descriptor)) expected.mark.set(i);
             },
         }
     }
