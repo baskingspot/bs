@@ -297,6 +297,58 @@ test "conditional field layout follows type and membership edits in the declarin
     try tests.checkFiles(&s, &files, "start", 12);
 }
 
+test "nested sentinel array fields replay the defining namespace's length and sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const limit = 1;
+        \\export fn start() u8 {
+        \\    return @sizeOf(lib.Parent.Child) * 10 + @alignOf(lib.Parent.Child);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const cfg = @import("cfg.zig");
+        \\pub const Parent = struct {
+        \\    pub const Child = struct {
+        \\        bytes: [limit:end]u16,
+        \\        const limit = if (@TypeOf(cfg.count) == void) 0 else cfg.count - 1;
+        \\        const end = cfg.last + 1;
+        \\    };
+        \\};
+        },
+        .{ .path = "cfg.zig", .bytes = "pub const count = 7; pub const last = 4;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 142);
+    files[2].bytes = "pub const count = 7; pub const last = 2 + 2;";
+    try tests.checkFiles(&s, &files, "start", 142);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[2].bytes = "pub const count = 7; pub const last = 5;";
+    try tests.checkFiles(&s, &files, "start", 142);
+    try testing.expectEqual(0, s.committed.?.reused);
+    files[2].bytes = "pub const count = {}; pub const last = 4;";
+    try tests.checkFiles(&s, &files, "start", 22);
+    files[2].bytes = "pub const count = 3; pub const last = 4;";
+    try tests.checkFiles(&s, &files, "start", 62);
+    files[2].bytes = "pub const count = 3; pub const last = 65535;";
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+}
+
+test "a file record counts its literal sentinel after a computed length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const R = struct {
+        \\    bytes: [limit:0]u8,
+        \\    const limit = count - 1;
+        \\};
+        \\export fn start() u8 { return @sizeOf(R); }
+    ;
+    try tests.checkSource(&s, source ++ "const count = 9;", "start", 9);
+    try tests.checkSource(&s, source ++ "const count = 1;", "start", 1);
+}
+
 test "selected record includes optional callbacks, computed array and target switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -1286,6 +1286,7 @@ const String = union(enum) {
 const ScalarValue = union(enum) {
     info_type,
     info_tag,
+    void_value,
     null_value,
     integer: struct { number: Literal, ty: ?Int },
     boolean: bool,
@@ -3771,7 +3772,7 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
     s.replaying = true;
     defer s.replaying = false;
     try s.reads.appendSlice(s.arena, reads);
-    for (s.reads.items) |*read| {
+    reads: for (s.reads.items, 0..) |*read, index| {
         var file = s.file;
         if (read.fact == .record and !std.mem.eql(u8, read.fact.record.file, s.file.path)) {
             if (read.fact.record.local() != null) return false;
@@ -3798,6 +3799,11 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
             continue;
         };
         if (try read.rebind(&file.program, s.caller.decl, s.caller.context(s.symbols))) continue;
+        // A named record with computed fields may need other files. Its
+        // layout query below rebinds the path and compares the entire record.
+        if (read.fact == .record and read.fact.record.fileOwned()) {
+            for (imports) |old| if (old.query == .layout and old.query.layout.index == index) continue :reads;
+        }
         // A file layout may depend on aliases outside its Program. Rebuild
         // it before rebinding method calls, even for an anonymous argument.
         if (read.fact != .record or read.fact.record.inst != .main_struct_inst) return false;
@@ -5816,6 +5822,7 @@ const LayoutQuery = struct {
                 .boolean => |b| @intFromBool(b),
                 .integer => |n| @intCast(n.number & elem.scalar.storage().mask()),
                 .float => |value_bits| value_bits.bits,
+                .void_value => return error.UnsupportedExpression,
                 .info_type, .info_tag, .type_value, .float_literal, .null_value => unreachable,
             };
         }
@@ -6096,7 +6103,7 @@ const LayoutQuery = struct {
         var fields = decl.iterateFields();
         while (fields.next()) |field| {
             const i = (try p.result(field.type_body)).toIndex() orelse continue;
-            if (p.tag(i) == .block or p.tag(i) == .switch_block or p.tag(i) == .typeof_builtin) return true;
+            if (p.tag(i) == .block or p.tag(i) == .switch_block or p.tag(i) == .typeof_builtin or p.tag(i) == .array_type_sentinel) return true;
             if (alignedSlice(p, i)) return true;
             if (mode == .global or decl.decls.len == 0) continue;
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) continue;
@@ -6177,8 +6184,7 @@ const LayoutQuery = struct {
         if (p.data(inst).extended.opcode != .struct_decl) return null;
         const decl = p.zir.getStructDecl(inst);
         if (decl.layout == .auto) {
-            if (q.scalar == null and p.tag(i) == .decl_val) return q.conditionalShape(i.toRef(), depth);
-            if (q.scalar == null and q.file == q.sema.file and decl.captures.len == 0 and decl.field_align_body_lens == null and decl.field_comptime_bits == null) {
+            if (p.tag(i) != .decl_val and q.scalar == null and q.file == q.sema.file and decl.captures.len == 0 and decl.field_align_body_lens == null and decl.field_comptime_bits == null) {
                 const info = try q.autoShape(inst, null, depth, shapes);
                 return info;
             }
@@ -6398,12 +6404,12 @@ const LayoutQuery = struct {
                 if (record) |r| return q.recordLayout(r);
                 if (try q.containerShape(i, depth, shapes)) |info| return info;
                 if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .decl_val and p.decls.contains(try p.declName(ref))) {
+                    if (try q.conditionalShape(ref, depth)) |info| return info;
                     if (try q.sema.nominalLocal(ref)) |local| {
                         const ty = local.nominal_type;
                         if (try ty.file.program.recordType(ty.index)) |r| return q.recordLayout(r);
                         if (ty.file == q.file) if (try q.containerShape(ty.index, depth, shapes)) |info| return info;
                         if (namespace.structIndex(&ty.file.program.zir, ty.index.toRef()) != null) {
-                            if (ty.file != q.file) if (try q.conditionalShape(ref, depth)) |info| return info;
                             if (ty.file.program.zir.getStructDecl(ty.index).field_default_body_lens != null)
                                 if (try q.sema.tryImportRecord(ref)) |r| return q.recordLayout(r);
                         }
@@ -6846,6 +6852,7 @@ fn scalarInteger(s: *Sema, x: f128, ty: ?Int, explicit: bool) !ScalarValue {
 
 fn coerceScalar(s: *Sema, value: ScalarValue, expected: ?Program.Scalar) !ScalarValue {
     const ty = expected orelse return value;
+    if (value == .void_value or ty == .void_value) return if (value == .void_value and ty == .void_value) value else error.TypeMismatch;
     if (ty == .float) return .{ .float = .{ .width = ty.float, .bits = try value.floatBits(ty.float, false) } };
     if (ty == .integer and value.isFloat()) return s.scalarInteger(try value.asQuad(false), ty.integer, false);
     if (value.isFloat() or value == .type_value or value == .info_type or value == .info_tag or value == .null_value) return error.TypeMismatch;
@@ -6917,6 +6924,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     if (depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
     walk.remaining -= 1;
     const p = &file.program;
+    if (ref == .void_value) return .void_value;
     if (ref == .bool_true or ref == .bool_false) return .{ .boolean = ref == .bool_true };
     if (literalType(p, ref)) |ty| return .{ .type_value = ty };
     const types: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = baseline } };
@@ -7026,6 +7034,19 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             return .{ .float = .{ .width = ty.float, .bits = try value.floatBits(ty.float, true) } };
         },
         .array_type, .array_type_sentinel, .vector_type => return .{ .type_value = try types.sequenceType(i, depth) },
+        .typeof_builtin => {
+            const operand = try p.scalarBody(p.blockBody(i));
+            const value = try s.scalarExpr(file, operand, walk, depth + 1, baseline);
+            return .{ .type_value = switch (value) {
+                .void_value => .{ .ref = .void_type },
+                .integer => |n| if (n.ty) |ty| try scalarTypeValue(.{ .integer = ty }) else .{ .ref = .comptime_int_type },
+                .boolean => .{ .ref = .bool_type },
+                .float => |f| .{ .ref = floatRef(f.width) },
+                .float_literal => .{ .ref = .comptime_float_type },
+                .type_value => .{ .ref = .type_type },
+                else => return error.UnsupportedExpression,
+            } };
+        },
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (p.floatOperandType(cast.dest_type) != cast.dest_type) {
@@ -8067,6 +8088,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
 
 fn scalarLocal(s: *Sema, value: ScalarValue) !Local {
     return switch (value) {
+        .void_value => .void_value,
         .null_value => .null_value,
         .info_type => .info_type,
         .info_tag => .{ .enum_type = (try s.infoUnion()).tag.? },
@@ -25047,7 +25069,7 @@ const PointerLayout = struct {
         return ref;
     }
 
-    fn resolve(s: *Sema, ns: Files.Namespace, depth: u32) !PointerLayout {
+    fn resolve(s: *Sema, ns: Files.Namespace, depth: u32) anyerror!PointerLayout {
         if (depth >= 64) return error.ExpressionTooDeep;
         const file = s.files.by_path.values()[ns.file];
         const p = &file.program;
@@ -25081,6 +25103,11 @@ const PointerLayout = struct {
                 const array = try p.arrayType(try p.scalarBody(f.type_body));
                 const len = std.math.cast(u32, try p.integer(array.len)) orelse return error.Overflow;
                 layout.* = try (try Program.Scalar.fromRef(array.elem_type)).layout().array(len);
+            } else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type_sentinel) {
+                if (order == .@"extern") try checkExternField(p, f.ty);
+                const a = (try q.sequenceType(f.ty.toIndex().?, depth)).array;
+                field.value = .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
+                layout.* = try a.ty.elem.layout().array(try Program.Array.storageCount(a.ty.len, a.sentinel));
             } else if (f.type_body.len == 2 and first.toRef() == f.ty and p.tag(first) == .extended and
                 p.data(first).extended.opcode == .union_decl and p.zir.getUnionDecl(first).kind == .@"extern")
             {

@@ -816,36 +816,27 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                 rest += 1;
                 continue;
             }
-            if (kind == .alias or kind == .factory) {
-                // Only follow plain aliases. A final name alone cannot prove
-                // that discarding the initializer preserves its effects.
-                if (decl.linkage != .normal) return error.ExpectedNamespace;
-                if (kind == .alias and rest == fields.len and body.len == 2 and ref == body[0].toRef()) {
-                    if (namespace.structIndex(&p.zir, ref)) |i| {
-                        const ns: Namespace = .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] };
-                        try reached.append(scratch, ns);
-                        return ns;
-                    }
-                }
-                try checkAlias(p, body, ref);
-            }
-            if (kind == .scalar or kind == .projection or (kind == .call and rest + 1 == fields.len)) {
+            if ((kind == .alias or kind == .factory) and decl.linkage != .normal) return error.ExpectedNamespace;
+            if (kind == .alias or kind == .scalar or kind == .projection or (kind == .call and rest + 1 == fields.len)) {
                 const owner = if (body.len == 2 and ref == body[0].toRef()) blk: {
+                    if (kind == .alias) break :blk namespace.structIndex(&p.zir, ref);
                     if (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
                     break :blk namespace.ownerIndex(&p.zir, ref);
                 } else null;
                 var container = owner;
                 var prefix = p.decls.keys()[index];
                 while (container) |i| {
+                    const ns: Namespace = .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = prefix };
+                    try reached.append(scratch, ns);
+                    if (kind == .alias and rest == fields.len) return ns;
                     origin.* = origins[rest];
                     const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(i), fields[rest]) orelse
                         return if (kind == .call) error.UnknownFunction else error.MissingMember;
                     const found = p.zir.getDeclaration(member);
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
-                    try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = prefix });
                     if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member } };
-                    if (rest + 1 == fields.len) return .{ .file = file, .decl = found, .index = null, .owner = i };
+                    if (kind != .alias and rest + 1 == fields.len) return .{ .file = file, .decl = found, .index = null, .owner = i };
                     if (found.kind != .@"const" or found.linkage != .normal) return error.ExpectedNamespace;
                     if (found.type_body != null) {
                         if (kind == .projection and rest + 2 == fields.len)
@@ -875,6 +866,8 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                     rest += 1;
                 }
             }
+            // A final name alone cannot prove that discarding the initializer preserves its effects.
+            if (kind == .alias or kind == .factory) try checkAlias(p, body, ref);
             const alias = names.read(&p.zir, ref, null, fields[0..rest]) catch return error.ExpectedNamespace;
             start = alias.start;
             // Calling a file alias as a function fails at the alias use,
