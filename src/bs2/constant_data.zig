@@ -113,6 +113,10 @@ pub const Cell = struct {
                 break :blk try p.argumentRecord(name.start.decl) orelse return error.UnsupportedSignature;
             } else cell.global.ty.record;
             if (target.ty != .record or !target.ty.record.sameType(expected)) return error.TypeMismatch;
+            if (address.field.ty.record_pointer.alignment) |required| {
+                const actual = if (target.alignment) |a| a.toByteUnits() else expected.layout.alignment;
+                if (actual < required.toByteUnits()) return error.TypeMismatch;
+            }
         }
         return .{ .decl = decl, .global = target, .sema = cell.sema };
     }
@@ -241,7 +245,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
-            .type_value, .slice, .incomplete, .row, .vector, .callback, .address, .extended => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .vector, .callback, .address, .record_address, .extended => return error.UnsupportedSignature,
             .scalar => |ty| try write(p, row, ty, operand),
             .record => |record| {
                 const init = try p.recordFields(elem, operand, fields, null);

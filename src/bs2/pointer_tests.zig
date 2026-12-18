@@ -115,6 +115,61 @@ test "pointer layout stops at the address, even for a recursive child" {
     , "start", 80);
 }
 
+test "recursive addresses retain their slot and nominal child" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Node = struct { links: [2]*@This(), back: *align(1) @This() };
+        \\    var a: Node = undefined;
+        \\    var b: Node = undefined;
+        \\    a = Node{ .links = .{ &b, &a }, .back = &b };
+        \\    if (a.links[1] != &a or a.links[0] != a.back) return 0;
+        \\    return @sizeOf(Node);
+        \\}
+    , "start", 24);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const A = struct { b: B };
+        \\        const B = struct { next: *?A };
+        \\    };
+        \\    var a: ?S.A = null;
+        \\    var b: ?S.A = .{ .b = .{ .next = &a } };
+        \\    a = .{ .b = .{ .next = &b } };
+        \\    return @intFromBool(a.?.b.next != b.?.b.next);
+        \\}
+    , "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const A = struct { next: *@This() };
+        \\    const B = struct { next: *@This() };
+        \\    var a: A = undefined;
+        \\    var b: B = undefined;
+        \\    a.next = &b;
+        \\    return 0;
+        \\}
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const Node = struct { const Ptr = *align(64) const @This(); next: Ptr };
+        \\    var a: Node = undefined;
+        \\    a.next = &a;
+        \\    return 0;
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const A = struct { b: B };
+        \\        const B = struct { a: A };
+        \\    };
+        \\    const a: ?S.A = null;
+        \\    return @intFromBool(a == null);
+        \\}
+    , "start"));
+}
+
 test "cast field reads use the borrowed bytes at the time of access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
