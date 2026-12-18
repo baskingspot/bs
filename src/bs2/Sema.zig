@@ -1328,6 +1328,10 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     const type_value = p.typeValue(ref);
     if (ref == .comptime_int_type) return .{ .type_value = type_value };
     if (type_value.scalar()) |_| return .{ .type_value = type_value } else |_| {}
+    // Scalar replay resolves the binding again in its declaring file.
+    if (ref.toIndex()) |i| if (platformComparison(p, i)) |comparison| {
+        return .{ .boolean = (try comparison.resolve(.builtin)).? };
+    };
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
@@ -1360,7 +1364,6 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         .switch_block => {
             const block = p.zir.getSwitchBlock(i);
             const operand = backend.readEnum(&p.zir, block.main_operand) orelse return error.UnsupportedExpression;
-            // Scalar replay resolves the binding again in its declaring file.
             if (!builtinNamespace(p, operand.namespace)) return error.UnsupportedExpression;
             const selected = switch (operand.field) {
                 .boolean => unreachable,
@@ -3639,10 +3642,14 @@ fn builtinNamespace(p: *const Program, start: @FieldType(names.Path, "start")) b
     };
 }
 
-fn platformCondition(s: *Sema, i: Inst.Index) !?bool {
-    const p = &s.file.program;
+fn platformComparison(p: *const Program, i: Inst.Index) ?backend.Comparison {
     const comparison = backend.read(&p.zir, i) orelse return null;
     if (!builtinNamespace(p, comparison.namespace)) return null;
+    return comparison;
+}
+
+fn platformCondition(s: *Sema, i: Inst.Index) !?bool {
+    const comparison = platformComparison(&s.file.program, i) orelse return null;
     if (comparison.namespace == .decl) {
         try s.reads.append(s.arena, .{ .owner = "", .name = comparison.namespace.decl, .fact = .builtin });
     }

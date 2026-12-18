@@ -7,6 +7,43 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "lazy builtin conditions replay in the declaring namespace" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const platform = @import("builtin");
+        \\export fn main() u8 { return if (@import("std").enabled) 42 else 7; }
+    };
+    const flags =
+        \\const builtin = @import("builtin");
+        \\const vectors = switch (builtin.zig_backend) {
+        \\    .stage2_aarch64, .stage2_spirv => false,
+        \\    else => true,
+        \\};
+        \\pub const enabled = vectors and !platform.fuzz;
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ flags ++ "const platform = builtin;", 42, 0 },
+        .{ flags ++ "const platform = @import(\"other.zig\");", 7, 0 },
+        .{ "pub const enabled = @import(\"builtin\").mode != .debug and @import(\"missing.zig\").flag;", 7, 1 },
+        .{ "pub const enabled = .stage2_x86_64 == @import(\"builtin\").zig_backend or @compileError(\"dead\");", 42, 0 },
+        .{ flags ++ "const platform = builtin;", 42, 1 },
+    }) |edit| {
+        const files = [_]Session.Source{
+            root,
+            .{ .path = "std:std.zig", .bytes = edit[0] },
+            .{ .path = "std:other.zig", .bytes = "pub const fuzz = true;" },
+        };
+        const image = try s.compileFiles(&files, "main");
+        defer gpa.free(image);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        try fresh.beginFiles(&files, "main");
+        try tests.checkScalarRevision(&fresh, image, edit[1], null);
+    }
+}
+
 test "imported target switches replay only the selected scalar" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const flags = @import("std").flags;

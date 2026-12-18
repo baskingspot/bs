@@ -1099,7 +1099,7 @@ pub fn scalarBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
             if (result_ref != i.toRef()) return error.UnsupportedExpression;
             result_ref = cast.operand;
         },
-        .switch_block, .dbg_stmt => {},
+        .switch_block, .enum_literal, .dbg_stmt => {},
         .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},

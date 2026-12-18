@@ -82,7 +82,7 @@ pub fn read(zir: *const Zir, index: Inst.Index) ?Comparison {
     var scratch: [3][]const u8 = undefined;
     if (inst.tag == .field_ptr_load) {
         const path = names.read(zir, index.toRef(), null, &scratch) catch return null;
-        if (!pathIs(path.fields, &.{"link_libc"})) return null;
+        if (!pathIs(path.fields, &.{"link_libc"}) and !pathIs(path.fields, &.{"fuzz"})) return null;
         return Comparison.boolean(path, false);
     }
     if (inst.tag == .field_call) {
