@@ -24531,9 +24531,17 @@ fn initArrayScalar(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Scalar, val
     if (!elem.zeroBit()) _ = try s.add(.{ .width = elem.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = ref } } });
 }
 
+fn concatOperand(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
+    // Concatenation only reads its operands. Keep literal arrays in static
+    // storage when possible, without turning the array value into a pointer.
+    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .array_init and !s.locals.contains(ref))
+        return s.arrayLiteral(i, depth, null, true);
+    return s.infer(ref, depth, null);
+}
+
 fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
-    const left = try s.infer(bin.lhs, depth, null);
-    const right = try s.infer(bin.rhs, depth, null);
+    const left = try s.concatOperand(bin.lhs, depth);
+    const right = try s.concatOperand(bin.rhs, depth);
     if (left == .tuple and right == .tuple) {
         const a = left.tuple;
         const b = right.tuple;

@@ -328,6 +328,26 @@ test "chained string concatenation specializes by bytes but not runtime array co
     , "main"));
 }
 
+test "string concatenation specializes with a typed array of comptime bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const read =
+        \\fn read(comptime text: []const u8) u8 {
+        \\    if (text.len != 4 or text[0] != 'x' or text[1] != 0 or text[2] != 37 or text[3] != 9) @compileError("wrong bytes");
+        \\    return text[2];
+        \\}
+    ;
+    const head = read ++ "fn wrap(comptime prefix: []const u8, ";
+    const body =
+        \\end: u8) u8 { return read(prefix ++ [3]u8{ 0, end, 9 }); }
+        \\export fn main() u8 { return wrap("x",
+    ;
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ body ++ "37); }", "main"));
+    const known = head ++ "comptime " ++ body;
+    try testing.expectError(error.ComptimeError, s.begin(known ++ "38); }", "main"));
+    try s.begin(known ++ "37); }", "main");
+}
+
 test "queued specialization keeps computed bytes while another function requests a file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
