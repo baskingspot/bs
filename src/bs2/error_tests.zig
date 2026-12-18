@@ -9,6 +9,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try destructures tuple results only on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Error = error{EndOfStream};
+        \\fn pair(n: usize) Error!struct { usize, usize } {
+        \\    if (n == 0) return error.EndOfStream;
+        \\    if (n == 40) return .{ n, 2 };
+        \\    return .{ n, 3 };
+        \\}
+        \\fn mixed(n: usize) Error!struct { u8, usize, u16 } {
+        \\    return .{ 7, n, 513 };
+        \\}
+        \\fn read(n: usize) Error!u8 {
+        \\    const a, const b = try pair(n);
+        \\    const x, const y, const z = try mixed(a);
+        \\    if (x != 7 or y != 40 or z != 513) return 3;
+        \\    return @intCast(y + b);
+        \\}
+        \\export fn start() u8 {
+        \\    _ = read(0) catch |err| {
+        \\        if (err != error.EndOfStream) return 1;
+        \\        return read(40) catch return 2;
+        \\    };
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
 test "field result evaluates the fallible input once even when the payload is unused" {
     var s = Session.init(gpa);
     defer s.deinit();

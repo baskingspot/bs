@@ -851,12 +851,16 @@ fn tupleParameter(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) !?*co
 }
 
 pub fn tupleRecord(p: *const Program, inst: Inst.Index, owner: Inst.Index) !*const Record {
-    const arena = p.local_records.arena;
     const baseline = switch (p.data(owner).extended.opcode) {
         .struct_decl => p.zir.getStructDecl(owner).fields_baseline_src_node,
         .union_decl => p.zir.getUnionDecl(owner).fields_baseline_src_node,
         else => return error.UnsupportedSignature,
     };
+    return p.tupleLayout(inst, owner, baseline);
+}
+
+fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline: Ast.Node.Index) !*const Record {
+    const arena = p.local_records.arena;
     const tuple = try aggregate.Tuple.read(&p.zir, inst);
     const fields = try arena.alloc(Record.Field, tuple.len());
     const layouts = try arena.alloc(Layout, tuple.len());
@@ -866,7 +870,7 @@ pub fn tupleRecord(p: *const Program, inst: Inst.Index, owner: Inst.Index) !*con
         var ref = item.ty;
         if (ref.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
             const name = try p.declName(item.ty);
-            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), name) orelse return error.UnsupportedSignature;
+            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner orelse return error.UnsupportedSignature), name) orelse return error.UnsupportedSignature;
             ref = (try p.recordDecl(p.zir.getDeclaration(member))).toRef();
         };
         const elem = try p.element(ref);
@@ -6357,6 +6361,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
         if (ty.payload == .noreturn_type) break :blk .{ .error_never = set };
         if (p.typeValue(ty.payload).wordPair()) |int| break :blk .{ .error_wide = .{ .payload = int, .errors = set } };
+        if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .tuple_decl) {
+            break :blk .{ .error_record = .{ .payload = try p.tupleLayout(i, null, decl.src_node), .errors = set } };
+        };
         if (ty.nested_payload) |inner| {
             const record = try p.resultRecord(inner, resolver, context) orelse return error.UnsupportedSignature;
             break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional_union } };

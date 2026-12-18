@@ -4786,9 +4786,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (p.tag(v) != .validate_ptr_struct_init) return unsupported;
                     if (try s.initVariant(s.return_ptr.?, 0, result.error_tagged.payload, v.toRef(), &components, depth)) return error.UnsupportedBody;
                 } else {
-                    if (validation) |v| if (p.tag(v) != .validate_ptr_struct_init) return unsupported;
                     const ty = result.recordPayload().?;
-                    const fields = if (validation) |v| try components.record(&p.zir, v, try s.arena.alloc(aggregate.InitField, ty.fields.len)) else &.{};
+                    const fields = if (validation) |v| switch (p.tag(v)) {
+                        .validate_ptr_struct_init => try components.record(&p.zir, v, try s.arena.alloc(aggregate.InitField, ty.fields.len)),
+                        .validate_ptr_array_init => if (ty.kind == .tuple) try s.tupleFields(p, ty, v, &components) else return unsupported,
+                        else => return unsupported,
+                    } else &.{};
                     if (try s.initRecord(s.return_ptr.?, 0, ty, fields, &components, depth)) return error.UnsupportedBody;
                 }
                 if (components.values.count() != 0) return unsupported;
@@ -25888,6 +25891,11 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
             return s.bindConst(ref, .{ .optional_union = inner });
         }
         const record = call.recordValue();
+        if (record.ty.kind == .tuple) {
+            const values = try s.arena.alloc(Local, record.ty.fields.len);
+            for (record.ty.fields, values) |field, *value| value.* = try s.recordField(record, field, ref, ref);
+            return s.bindConst(ref, .{ .tuple = .{ .values = values, .fields = try s.inferredTupleFields(values) } });
+        }
         return s.bindConst(ref, if (call.binding == null) try s.recordCopy(record) else .{ .record = record });
     }
     if (call.ty == .error_single or call.ty == .error_optional_single) return s.bindConst(ref, try s.singleResult(ref, call));
@@ -26569,8 +26577,8 @@ fn payloadShift(s: *Sema, op: ir.Shift, value: ir.Ref) !ir.Ref {
 
 fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Program.Result) !bool {
     const p = &s.file.program;
-    // The last action alone loses the cleanup list on a guarded loop exit.
-    if (s.deferred.items.len != 0) {
+    // The last action alone loses cleanups or stores into the return slot.
+    if (s.deferred.items.len != 0 or p.tag(cond.action) == .ret_load) {
         const guard = p.data(inst).un_node;
         return s.statementIf(guard.operand.toIndex().?, guard.src_node.toAbsolute(s.baseline), result, 0);
     }
