@@ -28532,6 +28532,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     if (try s.checkBlock(s.caller, guard, node, result)) return error.UnsupportedBody;
                     continue;
                 }
+                if (p.tag(guard) == .switch_block_ref) {
+                    const sel = try s.typeSwitch(guard) orelse return error.UnsupportedBody;
+                    defer s.endSelection(guard, sel);
+                    const target = try switch_cases.statement(sel.index, p.tree, node);
+                    if (!try s.selectedStatements(guard, target, sel.body, result, 0)) continue;
+                    closed = try s.closedRepeat(header);
+                    break;
+                }
                 if (p.tag(guard) == .switch_block) {
                     const key, const sw = try s.decodeSwitch(guard, 0, .loop_statement);
                     if (!try s.statementSwitch(guard, node, key, sw, result, 0)) continue;

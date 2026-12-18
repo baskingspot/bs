@@ -7,6 +7,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "loop switch pointer captures update the payload and carry writes across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\fn bump(p: *u8) void { p.* += 1; }
+        \\fn read(p: *u8) u8 { return p.*; }
+        \\export fn start() u8 {
+        \\    var u: U = .{ .a = 2 };
+        \\    var sum: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        switch (u) {
+        \\            .a => |*p|
+    ;
+    const tail =
+        \\            .b => unreachable,
+        \\        }
+        \\        sum += 1;
+        \\    }
+        \\    return sum + u.a;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " { p.* += 2; sum += p.*; }," ++ tail, "start", 29);
+    try tests.checkSource(&s, head ++ " { p.* += 3; sum += p.*; }," ++ tail, "start", 38);
+    try tests.checkSource(&s, head ++ " bump(p)," ++ tail, "start", 8);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ " read(p)," ++ tail, "start"));
+}
+
 test "switch prongs initialize the return slot before leaving the arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

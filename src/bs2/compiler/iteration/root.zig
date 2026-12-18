@@ -469,12 +469,15 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             continue;
         } else if (tag == .ensure_result_used and scope != .step and (counter or tree.fullWhile(stmt) != null or tree.fullSwitch(stmt) != null)) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-            const expected: Inst.Tag = if (!counter and tree.fullSwitch(stmt) != null) .switch_block else blk: {
+            if (!counter and tree.fullSwitch(stmt) != null) {
+                if (z.tag(inner) != .switch_block and !(scope == .runtime_body and z.tag(inner) == .switch_block_ref)) return error.UnsupportedBody;
+            } else {
                 const token = if (counter) (tree.fullFor(stmt) orelse return error.UnsupportedBody).inline_token else tree.fullWhile(stmt).?.inline_token;
-                break :blk if (token == null) .loop else .block_inline;
-            };
+                const expected: Inst.Tag = if (token == null) .loop else .block_inline;
+                if (z.tag(inner) != expected) return error.UnsupportedBody;
+            }
             const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
-            if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(baseline) != stmt) return error.UnsupportedBody;
+            if (z.data(inner).pl_node.src_node.toAbsolute(baseline) != stmt) return error.UnsupportedBody;
             counter = false;
         } else if (scope == .runtime_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
