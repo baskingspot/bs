@@ -232,7 +232,10 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         var payload = body[0 .. body.len - 2];
         if (inst.tag == .optional_type) return .{
             .params = buf[0..params.len],
-            .result = try typeExpr(zir, payload, inst.data.un_node.operand, params),
+            .result = if (payload.len == 1 and captureSlot(zir, payload[0]) != null and inst.data.un_node.operand == payload[0].toRef())
+                .{ .ref = payload[0].toRef() }
+            else
+                try typeExpr(zir, payload, inst.data.un_node.operand, params),
             .wrapper = .optional,
             .error_set = .none,
             .optional_payload = false,

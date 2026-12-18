@@ -220,10 +220,7 @@ pub const Decl = struct {
             .value_arg => |v| try writeValue(&name.writer, v.ty, v.bits),
             .inferred => |ty| try writeScalar(&name.writer, ty),
             .inferred_array => |array| try writeArray(&name.writer, array),
-            .inferred_record => |record| {
-                const prefix = record.local().?.local_prefix.?;
-                try name.writer.print("R{d}:{s}", .{ prefix.len, prefix });
-            },
+            .inferred_record => |ty| try name.writer.print("R{d}:{s}", .{ ty.symbol.len, ty.symbol }),
             .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
         };
         d.symbol = name.written();
@@ -292,6 +289,20 @@ pub const ScalarDecl = struct {
     owner: ?Inst.Index = null,
     field: ?[]const u8 = null,
     receiver: ?Receiver = null,
+
+    // Match the compiler's nominal reflection type after resolving aliases.
+    pub fn isTypeInfo(bound: ScalarDecl) bool {
+        const path = import_path.stdRelative(bound.file.path) orelse return false;
+        const qualified = @typeName(@TypeOf(@typeInfo(u8)));
+        const dot = comptime std.mem.findScalar(u8, qualified, '.').?;
+        if (!std.mem.eql(u8, path, qualified[0..dot] ++ ".zig")) return false;
+        const p = &bound.file.program;
+        const name = p.decls.keys()[bound.index orelse return false];
+        if (!std.mem.eql(u8, name, qualified[dot + 1 ..])) return false;
+        const value = p.result(bound.decl.value_body orelse return false) catch return false;
+        const i = value.toIndex() orelse return false;
+        return p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl;
+    }
 };
 
 const Function = struct {

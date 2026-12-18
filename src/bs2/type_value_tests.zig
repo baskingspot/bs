@@ -169,6 +169,95 @@ fn reflectionFiles(root: [:0]const u8) [3]Session.Source {
     };
 }
 
+test "typed reflection retains the active payload through aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn width(comptime T: type) u8 {
+        \\    const info: Info = @typeInfo(T);
+        \\    if (info != .int) return 0;
+        \\    if (info.int.signedness != .unsigned) return 1;
+        \\    return @intCast(info.int.bits);
+        \\}
+        \\export fn start() u8 { return width(u32) + width(i16) + width(bool); }
+    ;
+    var files = reflectionFiles("const Info = @import(\"std\").lang.Type;\n" ++ body);
+    try tests.checkFiles(&s, &files, "start", 33);
+    files[0].bytes = "const Info = u32;\n" ++ body;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = "const Info = @import(\"std\").lang.Type;\n" ++ body;
+    try tests.checkFiles(&s, &files, "start", 33);
+}
+
+test "layout follows the selected factory and each specialization's captured members" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Store = @import("store.zig").Store;
+        \\export fn start() u8 {
+        \\    return @sizeOf(Store(9)) + @sizeOf(Store(17)) * 2 + @sizeOf(Store(33)) * 10;
+        \\}
+    ;
+    const store =
+        \\fn fits(n: u16) bool { return n <= 16; }
+        \\pub fn Store(comptime n: u16) type {
+        \\    if (fits(n)) return packed struct(Word) {
+        \\        const Word = @Int(.unsigned, n);
+        \\        word: Word,
+        \\    };
+        \\    return extern struct {
+        \\        const count = (n + 15) / 16;
+        \\        words: [count]u16,
+        \\    };
+        \\}
+    ;
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "store.zig", .bytes = store },
+    };
+    try tests.checkFiles(&s, &files, "start", 70);
+}
+
+test "packed factory methods follow edits to the captured width and initial value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const factory =
+        \\fn identity(comptime T: type) type { return T; }
+        \\pub fn Flags(comptime width: u16) type {
+        \\    return packed struct(Bits) {
+        \\        const Self = @This();
+        \\        const Bits = @Int(.unsigned, width);
+        \\        const Mask = identity(Bits);
+        \\        data: Bits,
+        \\        fn bit(i: u3) Bits { return @as(Mask, 1) << i; }
+        \\        pub fn flip(self: *Self, i: u3) void { self.data ^= bit(i); }
+        \\        pub fn count(self: Self) u8 { return @popCount(self.data); }
+        \\        pub const initial: Self = .{ .data =
+    ;
+    const root =
+        \\const Flags = @import("flags.zig").Flags;
+        \\export fn start() u8 {
+        \\    var flags: Flags(
+    ;
+    const prefix, const suffix = comptime std.mem.cut(u8, factory, "(Bits)").?;
+    inline for (.{ .{ 8, 128 }, .{ 9, 256 }, .{ 9, 259 }, .{ 63, 259 }, .{ 8, 128 } }) |edit| {
+        var present: [64]bool = @splat(false);
+        for (0..edit[0]) |i| present[i] = (@as(u64, edit[1]) >> @intCast(i)) & 1 != 0;
+        for ([_]usize{ 7, 1, 0 }) |i| present[i] = !present[i];
+        const init_value = std.fmt.comptimePrint("{d}", .{edit[1]}) ++ " }; }; }";
+        var files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root ++ std.fmt.comptimePrint("{d}", .{edit[0]}) ++ ") = .initial; flags.flip(7); flags.flip(1); flags.flip(0); return flags.count(); }" },
+            .{ .path = "flags.zig", .bytes = factory ++ init_value },
+        };
+        try tests.checkFiles(&s, &files, "start", std.mem.countScalar(bool, &present, true));
+        if (edit[0] == 63) {
+            // The same byte size is not sufficient for the backing integer.
+            files[1].bytes = prefix ++ "(u64)" ++ suffix ++ init_value;
+            try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+        }
+    }
+}
+
 test "dependent comptime arguments recheck the helper and the byte at the asserted end" {
     var s = Session.init(gpa);
     defer s.deinit();

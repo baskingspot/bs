@@ -19,7 +19,7 @@ pub fn structFields(zir: *const Zir, i: Inst.Index, scratch: []Field, captures: 
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .extended or inst.data.extended.opcode != .struct_decl) return error.UnsupportedDeclaration;
     const decl = zir.getStructDecl(i);
-    if (decl.layout == .@"packed" or (!captures and decl.captures.len != 0) or
+    if ((!captures and (decl.layout == .@"packed" or decl.captures.len != 0)) or
         decl.field_align_body_lens != null or
         decl.field_comptime_bits != null) return error.UnsupportedDeclaration;
     if (decl.field_names.len > scratch.len) return error.NoSpaceLeft;

@@ -466,19 +466,32 @@ pub fn enumDecl(p: *const Program, ref: Inst.Ref) !struct { name: []const u8, in
     return error.NameTooDeep;
 }
 
+fn dependentArray(p: *const Program, field: aggregate.Field) bool {
+    if (p.tag(field.ty.toIndex() orelse return false) != .array_type) return false;
+    for (field.type_body) |i| if (p.tag(i) == .decl_val or generic.captureSlot(p.zir, i) != null) return true;
+    return false;
+}
+
 fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
     const container = p.zir.getStructDecl(value);
     if (container.field_names.len == 0 and container.name_strategy != .dbg_var and context == null and name.len == 0) return null;
     const count = container.field_names.len;
+    // A single integer occupies the entire packed carrier at offset zero.
+    // Other packed layouts need bit offsets, not Record's byte offsets.
+    if (container.layout == .@"packed" and (@TypeOf(resolver) == @TypeOf(null) or context == null or count != 1)) return null;
     const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null) catch return null;
     const fields = try arena.alloc(Record.Field, count);
     const layouts = try arena.alloc(Layout, count);
     for (raw, fields, layouts) |f, *field, *layout| {
-        const ty: Record.FieldType = if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
+        const ty: Record.FieldType = if (@TypeOf(resolver) != @TypeOf(null) and container.layout == .@"packed")
+            try resolver.factoryPacked(context.?, f)
+        else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
             if (f.default_body != null) return null;
             break :blk slice;
         } else if (f.type_body.len == 1)
             .{ .scalar = Scalar.fromRef(f.ty) catch return null }
+        else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.dependentArray(f))
+            try resolver.factoryArray(context.?, f)
         else if (generic.fixedArray(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{}) catch return null) |array| blk: {
             if (array.mode != .value) return null;
             if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) return null;
@@ -795,10 +808,10 @@ pub const Record = struct {
             return switch (ty) {
                 .callback => .qword,
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer, .context, .optional_context => .qword,
+                .record_pointer, .context, .optional_context, .optional_many => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
-                .optional, .optional_many, .tagged, .record, .array, .slice, .slice_string, .record_slice, .void_value, .layout_only => error.UnsupportedBody,
+                .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .void_value, .layout_only => error.UnsupportedBody,
             };
         }
     };
@@ -1681,7 +1694,7 @@ pub const Argument = union(enum) {
     tuple: []const Field,
     literal: Int.Literal,
     inferred: Scalar,
-    inferred_record: *const Record,
+    inferred_record: RecordType,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
 
@@ -1730,6 +1743,7 @@ pub const Argument = union(enum) {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
             if (arg.* == .record_type and arg.record_type.record.factory != null) return error.UnsupportedSignature;
+            if (arg.* == .inferred_record and arg.inferred_record.record.factory != null) return error.UnsupportedSignature;
             if (arg.* == .spill) arg.spill.number = try arg.spill.number.clone(arena);
             if (arg.* == .vector_arg) {
                 const lanes = try arena.dupe(wide_literal.Number, arg.vector_arg.lanes);
@@ -1793,9 +1807,14 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
         }
         var signature = try generic.decodeAt(p.zir, func, buf, site);
         errdefer site.* = .result;
-        if (context) |c| if (try c.factory.capturedType(p, info.ret_ty_body)) |ref| {
-            signature.result = .{ .ref = ref };
-        };
+        if (context) |c| {
+            if (signature.wrapper == .optional and signature.result == .ref and signature.result.ref.toIndex() != null) {
+                const i = signature.result.ref.toIndex().?;
+                if (generic.captureSlot(p.zir, i) != null) signature.result = .{ .ref = try c.factory.typeCapture(p, i) orelse return error.UnsupportedSignature };
+            } else if (try c.factory.capturedType(p, info.ret_ty_body)) |ref| {
+                signature.result = .{ .ref = ref };
+            }
+        }
         if (signature.result == .type_call and signature.wrapper != .optional) {
             var budget: usize = 16;
             signature.result = try p.helperResult(signature, resolver, if (context) |c| c.factory else null, signature.result.type_call, null, &budget) orelse signature.result;
@@ -2139,7 +2158,7 @@ pub const Factory = struct {
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
         if (generic.captureSlot(p.zir, body[0])) |slot| {
             const arg = try f.capture(p, slot);
-            if (arg != .type_arg) return error.UnsupportedSignature;
+            if (arg != .type_arg and arg != .record_type) return error.UnsupportedSignature;
             return arg;
         }
         if (p.tag(body[0]) != .typeof_builtin) return null;
@@ -2753,7 +2772,7 @@ pub const Signature = struct {
         }
         if (arg == .inferred_record) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            sig.aggregate_info[index] = .{ .record = arg.inferred_record };
+            sig.aggregate_info[index] = .{ .record = arg.inferred_record.record };
             return;
         }
         if (param.ty == .array) {
@@ -3319,6 +3338,11 @@ fn namedSignatureType(p: *const Program, i: Inst.Index) bool {
 fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anytype, context: ?Context) !?Result {
     const i = ref.toIndex() orelse return null;
     if (!p.namedSignatureType(i)) return null;
+    if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.tag(i) == .decl_val) {
+        if (try resolver.memberInteger(context.?.factory, ref)) |int| {
+            return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
+        }
+    }
     if (try p.resultRecord(ref, resolver, context)) |r| return if (optional) .{ .optional_record = r } else .{ .record = r };
     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
     const resolved = try resolver.resolveResult(ref, optional);
@@ -3595,7 +3619,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
                 continue;
             }
             sig.aggregate_info[index] = .{ .record = null };
-            if (arg == .inferred_pointer or (arg == .type_arg and arg.type_arg == .pointer)) {
+            if (arg == .record_type) {
+                if (decl.linkage != .normal) return error.UnsupportedSignature;
+                sig.passing[index] = .value;
+                sig.setElement(index, .{ .record = arg.record_type.record });
+            } else if (arg == .inferred_pointer or (arg == .type_arg and arg.type_arg == .pointer)) {
                 const ptr = if (arg == .inferred_pointer) arg.inferred_pointer else arg.type_arg.pointer;
                 sig.alignments[index] = ptr.attrs.alignment;
                 sig.passing[index] = ptr.passing();
@@ -3852,9 +3880,10 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .call, .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .sqrt, .floor, .ceil, .trunc, .round, .min, .max => {},
         .extended => switch (p.data(i).extended.opcode) {
-            .this, .float_op_result_ty, .round_op_ty, .round_op, .min_multi, .max_multi => {},
+            .this, .float_op_result_ty, .round_op_ty, .round_op, .min_multi, .max_multi, .closure_get, .std_lang_value => {},
             else => return error.UnsupportedExpression,
         },
+        .reify_int => {},
         .float, .float128, .bitcast, .float_cast, .float_from_int, .abs => {},
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},

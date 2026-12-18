@@ -112,6 +112,64 @@ test "factory checks run with each instance's captures across edits" {
     try tests.checkSource(&s, root ++ "u64" ++ end, "start", 10);
 }
 
+test "anytype record arguments rebind each named layout on replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const A = struct { n: u8, pad: u8 };
+        \\fn read(a: anytype) u8 { return a.n; }
+        \\export fn start() u8 {
+        \\    const a = A{ .n = 3, .pad = 9 };
+        \\    const b = B{ .n = 5, .pad = 1 };
+        \\    return read(a) * 10 + read(b);
+        \\}
+        \\const B = struct {
+    ;
+    try tests.checkSource(&s, root ++ " pad: u8, n: u8 };", "start", 35);
+    try tests.checkSource(&s, root ++ " n: u8, pad: u8 };", "start", 35);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try tests.checkSource(&s, root ++ " n: u8, pad: u8 };", "start", 35);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "generated receivers snapshot nullable pointers and forward context to generic methods" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Ctx = struct {};
+        \\const Lock = struct { state: u8 = 3 };
+        \\fn Map(comptime V: type, comptime C: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Table = Storage(V, C);
+        \\        table: Table, ctx: C, tag: u8,
+        \\        fn init() Self { return .{ .table = .empty, .ctx = undefined, .tag = 1 }; }
+        \\        fn get(self: Self, key: u8) ?V { return self.table.lookup(key, self.ctx); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var m = Map(u8, Ctx).init();
+        \\    m.tag = 2;
+        \\    if (m.get(0) != null) return 1;
+        \\    return (m.get(5) orelse 0) + m.tag;
+        \\}
+        \\fn Storage(comptime V: type, comptime C: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Entry = struct { n: V };
+        \\        ptr: ?[*]Entry = null, lock: Lock = .{}, n: V,
+        \\        fn lookup(self: Self, key: u8, ctx: C) ?V { return self.adapted(key, ctx); }
+        \\        fn adapted(self: Self, key: anytype, ctx: anytype) ?V {
+        \\            _ = ctx;
+        \\            if (key == 0) return null;
+        \\            return self.n + self.lock.state;
+        \\        }
+        \\        const empty: Self = .{ .ptr = null, .n =
+    ;
+    try tests.checkSource(&s, root ++ " 37 }; }; }", "start", 42);
+    try tests.checkSource(&s, root ++ " 11 }; }; }", "start", 16);
+}
+
 test "generated record checks observe nested packed types and imported edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
