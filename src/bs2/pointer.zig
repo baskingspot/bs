@@ -44,7 +44,7 @@ pub const Aligned = struct {
     alignment: Inst.Ref,
 
     pub fn resolve(ty: Aligned, child: Int, alignment: std.mem.Alignment) !Info {
-        return Info.init(child, ty.size, .{ .is_const = ty.is_const, .alignment = alignment });
+        return Info.init(child, ty.size, .{ .is_const = ty.is_const, .allow_zero = ty.size == .c, .alignment = alignment });
     }
 };
 
@@ -79,9 +79,6 @@ pub fn decodeParameter(zir: *const Zir, ref: Inst.Ref, external: bool) !?Type {
     flags.is_mutable = false;
     flags.has_sentinel = false;
     if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
-    // An extern call can pass a single borrow to a C pointer parameter.
-    // This does not introduce nullable or indexable pointers in Zig bodies.
-    if (ptr.size == .c and !external) return error.UnsupportedSignature;
     const info = zir.extraData(Inst.PtrType, ptr.payload_index);
     if (ptr.flags.has_sentinel) {
         const sentinel: Inst.Ref = @fromBackingInt(zir.extra[info.end]);
@@ -102,8 +99,10 @@ pub fn decodeParameter(zir: *const Zir, ref: Inst.Ref, external: bool) !?Type {
         if (ptr.size != .many or ptr.flags.is_mutable) return error.UnsupportedSignature;
         return .{ .passing = .many_z, .elem = .u8_type };
     }
-    const passing: Passing = switch (ptr.size) {
-        .one, .c => if (ptr.flags.is_mutable) .writable else .read_only,
+    // Extern signatures use the single-borrow ABI, including record pointers.
+    const passing: Passing = switch (if (external and ptr.size == .c) Size.one else ptr.size) {
+        .one => if (ptr.flags.is_mutable) .writable else .read_only,
+        .c => if (ptr.flags.is_mutable) .mutable_c else .c,
         .many => .forMany(!ptr.flags.is_mutable, false),
         .slice => .forSlice(!ptr.flags.is_mutable, false),
     };
@@ -133,9 +132,14 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 break :blk zir.refSlice(header.end, header.data.operands_len);
             },
             .break_inline, .@"break" => &.{data[i].@"break".operand},
+            .cmp_eq, .cmp_neq => blk: {
+                const bin = zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data;
+                break :blk &.{ bin.lhs, bin.rhs };
+            },
             .dbg_var_val => &.{data[i].str_op.operand},
             .ref_deref, .deref, .int_from_ptr => &.{data[i].un_node.operand},
             .as_node => &.{zir.extraData(Inst.As, data[i].pl_node.payload_index).data.operand},
+            .store_node, .store_to_inferred_ptr => &.{zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data.rhs},
             else => continue,
         };
         for (refs) |ref| {

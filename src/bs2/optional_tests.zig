@@ -9,6 +9,115 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "C null is absent in ?*T but a present payload in ?[*c]T" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn wrap(p: [*c]u8) ?[*c]u8 { return p; }
+        \\fn pass(p: ?[*c]u8) ?[*c]const u8 { return p; }
+        \\fn optional(p: [*c]u8) ?*u8 { return p; }
+        \\fn raw(p: ?*u8) [*c]u8 { return p; }
+        \\export fn start() u8 {
+        \\    var outer: ?[*c]u8 = null;
+        \\    if (pass(outer) != null) return 1;
+        \\    outer = wrap(null);
+        \\    if (pass(outer) == null or outer.? != null) return 2;
+        \\    var p: ?*u8 = optional(null);
+        \\    if (p != null or raw(p) != null) return 3;
+        \\    var n: u8 = 42;
+        \\    p = &n;
+        \\    const c = raw(p);
+        \\    if (p != c or c != p or optional(c).?.* != 42) return 4;
+        \\    outer = c;
+        \\    const copy = pass(outer);
+        \\    outer = null;
+        \\    if (outer != null) return 5;
+        \\    return copy.?.*;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn wrap(p: [*c]u8) ?[*c]u8 { return p; }
+        \\fn leak() ?[*c]u8 { var n: u8 = 1; return wrap(&n); }
+        \\export fn start() u8 { return leak().?.*; }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn bad(p: [*c]const u8) ?*u8 { return p; } export fn start() u8 { return bad(null).?.*; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn bad(p: ?*u16) [*c]u8 { return p; } export fn start() u8 { return bad(null).*; }", "start"));
+}
+
+test "optional pointers snapshot the address and preserve the pointee across calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(p: *i32, keep: bool) ?*i32 { return if (keep) p else null; }
+        \\fn forward(p: ?*i32) ?*const i32 { return p; }
+        \\fn bump(p: ?*anyopaque) void { @as(*u8, @ptrCast(p.?)).* += 1; }
+        \\export fn start() u8 {
+        \\    var x: ?*anyopaque = null;
+        \\    _ = &x;
+        \\    const aligned: ?*anyopaque = @alignCast(x);
+        \\    if (aligned != null) return 1;
+        \\    var n: i32 = -9;
+        \\    var a: ?*i32 = choose(&n, true);
+        \\    const b = a;
+        \\    a = choose(&n, false);
+        \\    if (a == b or b != &n or forward(a) != null) return 2;
+        \\    if (b) |ptr| { ptr.* = -42; }
+        \\    if (forward(b).?.* != -42) return 3;
+        \\    var byte: u8 = 41;
+        \\    bump(&byte);
+        \\    return byte;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s, "export fn start() u8 { var p: ?*u8 = null; _ = &p; return p.?.*; }", "start", error.ReachedUnreachable);
+}
+
+test "optional pointer coercion rejects incompatible children, lost const and escaping storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn read(p: ?*u32) u8 { return @intFromBool(p == null); } export fn start() u8 { ";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*i32 = null; _ = &p; return read(p); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*const u32 = null; _ = &p; return read(p); }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(head ++ "var p: ?*allowzero u32 = null; _ = &p; return read(p); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn pass(p: ?*u8) ?*u8 { return p; }
+        \\fn leak() ?*u8 { var n: u8 = 1; return pass(&n); }
+        \\export fn start() u8 { return leak().?.*; }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const R = struct { n: u8 };
+        \\fn pass(p: *anyopaque) ?*anyopaque { return p; }
+        \\fn leak() ?*anyopaque { var r = R{ .n = 2 }; return pass(&r); }
+        \\export fn start() u8 { return @intFromBool(leak() != null); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const A = struct { next: ?*A };
+        \\const B = struct { next: ?*B };
+        \\export fn start() u8 {
+        \\    var a: ?*A = null;
+        \\    var b: ?*B = null;
+        \\    _ = &a;
+        \\    _ = &b;
+        \\    return @intFromBool(a == b);
+        \\}
+    , "start"));
+}
+
+test "optional slice slots pass empty and null as distinct values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(xs: ?[]const u8) usize { if (xs) |s| return s.len; return 99; }
+        \\export fn start() usize {
+        \\    var x: ?[]const u8 = null;
+        \\    if (size(x) != 99) return 1;
+        \\    x = &.{};
+        \\    if (size(x) != 0) return 2;
+        \\    x = "abc";
+        \\    return size(x);
+        \\}
+    , "start", 3);
+}
+
 test "embedded optional integers copy Zig payloads without reading nulls or padding" {
     inline for (.{ u1, u8, u16, u29, u32, u64 }) |T| {
         const source = "const R = struct { cached: ?" ++ @typeName(T) ++ " };" ++

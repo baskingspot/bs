@@ -1076,6 +1076,11 @@ pub const Parameter = struct {
     alignment: ?std.mem.Alignment = null,
     array_len: u32,
     array_sentinel: ?u64 = null,
+    optional_c: bool,
+
+    pub fn singleType(param: Parameter) Result.OptionalSingle {
+        return .{ .child = param.elem, .writable = param.passing == .writable or param.passing == .mutable_c, .is_c = param.optional_c };
+    }
 
     pub fn wideInteger(param: Parameter) ?Int {
         if (param.passing != .value or param.elem != .scalar or param.elem.scalar != .integer) return null;
@@ -1084,7 +1089,7 @@ pub const Parameter = struct {
     }
 
     pub fn words(param: Parameter) usize {
-        if (param.wideInteger() != null) return 2;
+        if (param.wideInteger() != null or param.optional_c) return 2;
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return 2;
         return param.passing.words();
     }
@@ -1330,6 +1335,7 @@ pub const Result = union(enum) {
     slice: Slice,
     optional_slice: Slice,
     single: Single,
+    optional_single: OptionalSingle,
     descriptor_ptr: Element.Slice,
     error_single: struct { payload: Single, errors: ?ErrorSet },
     optional_many: pointer.Passing,
@@ -1342,6 +1348,7 @@ pub const Result = union(enum) {
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet },
 
     pub const Single = struct { child: Int, writable: bool, array_len: ?u32 = null };
+    pub const OptionalSingle = struct { child: Element, writable: bool, is_c: bool };
     pub const Slice = struct { elem: Element, passing: pointer.Passing, alignment: ?std.mem.Alignment = null };
 
     fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode, set: ?ErrorSet) Result {
@@ -1409,6 +1416,7 @@ pub const Result = union(enum) {
         if (a == .array) return std.meta.eql(a.array, b.array);
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
+        if (a == .optional_single) return std.meta.eql(a.optional_single, b.optional_single);
         if (a == .optional_many) return a.optional_many == b.optional_many;
         if (a.recordPayload()) |record| if (!record.same(b.recordPayload().?)) return false;
         if (a.slicePayload()) |x| {
@@ -1430,13 +1438,14 @@ pub const Result = union(enum) {
     // Private calls take a final pointer to caller-owned storage for
     // the part of the result that cannot fit in the return register.
     pub fn indirectLayout(r: Result) ?Layout {
+        if (r == .optional_single and r.optional_single.is_c) return .{ .size = 8, .alignment = 8 };
         if (r.wideOptional()) return .{ .size = 1, .alignment = 1 };
         if (r.recordPayload()) |record| return record.layout;
         return switch (r) {
             .wide => .{ .size = 8, .alignment = 8 }, // high word
             .error_single => .{ .size = 8, .alignment = 8 },
             .array => |a| a.layout(),
-            .slice, .optional_slice => .{ .size = 8, .alignment = 8 }, // length
+            .slice, .optional_slice => |ty| if (ty.passing.isMany()) null else .{ .size = 8, .alignment = 8 }, // length
             .error_slice => |ty| .{ .size = if (ty.payload.passing.isMany()) 8 else 16, .alignment = 8 },
             .error_tagged => |ty| ty.payload.layout,
             .error_scalar => |ty| if (ty.payload.storage() == .qword) ty.payload.layout() else null,
@@ -1455,7 +1464,7 @@ pub const Result = union(enum) {
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .wide, .record, .optional_record, .array, .slice, .optional_slice, .single, .descriptor_ptr, .optional_many => .qword,
+            .wide, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
@@ -2357,6 +2366,7 @@ pub const Signature = struct {
     alignments: [max_parameters]?std.mem.Alignment,
     void_params: std.bit_set.Static(max_parameters),
     error_params: std.bit_set.Static(max_parameters),
+    optional_pointers: std.bit_set.Static(max_parameters),
     discarded: std.bit_set.Static(max_parameters),
     type_slices: std.bit_set.Static(max_parameters),
     nested_slices: std.bit_set.Static(max_parameters),
@@ -2377,6 +2387,7 @@ pub const Signature = struct {
             .alignments = @splat(null),
             .void_params = .empty,
             .error_params = .empty,
+            .optional_pointers = .empty,
             .discarded = .empty,
             .type_slices = .empty,
             .nested_slices = .empty,
@@ -2814,7 +2825,7 @@ pub const Signature = struct {
             if (spec.result.slice.aligned) |index| {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 const alignment = try resolver.resultAlignment(decl, index, sig.instance);
-                const info = try pointer.Info.init(slice.elem.scalar.integer, p.data(index).ptr_type.size, .{ .is_const = !spec.result.slice.writable, .alignment = alignment });
+                const info = try pointer.Info.init(slice.elem.scalar.integer, p.data(index).ptr_type.size, .{ .is_const = !spec.result.slice.writable, .allow_zero = false, .alignment = alignment });
                 slice.passing = info.passing();
                 slice.alignment = info.attrs.alignment;
             }
@@ -2904,23 +2915,26 @@ pub const Signature = struct {
         assert(sig.runtime(index) or sig.instance[index] == .value_arg);
         assert(!sig.callbacks.isSet(index));
         assert(!sig.named_params.isSet(index));
-        if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0 };
+        if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0, .optional_c = false };
         if (sig.nested_slices.isSet(index)) return .{
             .elem = .{ .slice = .{ .elem = sig.scalars[index].integer, .writable = sig.writable_children.isSet(index) } },
             .passing = sig.passing[index],
             .array_len = 0,
+            .optional_c = false,
         };
         const info = sig.aggregate_info[index];
         if (sig.passing[index].isArray()) return .{
             .elem = .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
             .array_len = info.array_len,
+            .optional_c = false,
             .alignment = sig.alignments[index],
             .array_sentinel = if (sig.instance.len != 0 and sig.instance[index] == .inferred_array) sig.instance[index].inferred_array.sentinel else null,
         };
         return .{
             .elem = if (sig.incomplete.isSet(index)) .{ .incomplete = info.incomplete } else if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
+            .optional_c = sig.optional_pointers.isSet(index) and sig.passing[index].isC(),
             .alignment = sig.alignments[index],
             .array_len = 0,
         };
@@ -2965,6 +2979,7 @@ pub const Signature = struct {
         if (a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
+        if (!a.optional_pointers.eql(b.optional_pointers)) return false;
         if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
@@ -3228,10 +3243,32 @@ fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anyty
     return resolved;
 }
 
-fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
+// An optional pointer needs the child's identity, not its layout. In
+// particular a struct can point back to itself before its layout exists.
+fn optionalChild(p: *const Program, ref: Inst.Ref) !Element {
+    const i = ref.toIndex() orelse return p.pointerElement(ref);
+    const ty = if (p.tag(i) == .decl_val)
+        try p.result(try p.fieldBody(p.decls.get(try p.declName(ref)) orelse return error.UnsupportedSignature))
+    else
+        ref;
+    const owner = namespace.structIndex(&p.zir, ty) orelse return error.UnsupportedSignature;
+    return .{ .incomplete = &p.zir.instructions.items(.data)[@backingInt(owner)] };
+}
+
+pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
     const ptr = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse return null;
+    if (ptr.passing.isC()) return .{ .optional_single = .{
+        .child = .{ .scalar = .{ .integer = try intType(ptr.elem) } },
+        .writable = ptr.passing.isMutableMany(),
+        .is_c = true,
+    } };
+    if (ptr.passing == .writable or ptr.passing == .read_only) return .{ .optional_single = .{
+        .child = try p.optionalChild(try p.typeOperand(ptr.elem)),
+        .writable = ptr.passing == .writable,
+        .is_c = false,
+    } };
     if (ptr.elem != .u8_type) return error.UnsupportedSignature;
     if (ptr.passing == .many or ptr.passing == .mutable_many) return .{ .optional_many = ptr.passing };
     if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
@@ -3313,7 +3350,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if ((decl.linkage != .normal and scalar != .float) or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .scalar = scalar };
     } else if (if (info.inferred_error_set) null else try pointer.decode(&p.zir, result_ref)) |ptr| blk: {
-        if (decl.linkage != .normal or info.ret_ty_is_generic or !ptr.passing.isSlice()) return error.UnsupportedSignature;
+        if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
+        if (ptr.passing.isC()) break :blk .{ .slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing } };
+        if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         if (nested and ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
         const elem = if (try pointer.decode(&p.zir, ptr.elem)) |child| try Element.sliceType(child) else try p.element(ptr.elem);
         break :blk .{ .slice = .{ .elem = elem, .passing = ptr.passing } };
@@ -3493,6 +3532,23 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         };
         var passing: pointer.Passing = .value;
         var nested: ?Element = null;
+        if (decl.linkage == .normal) if (try p.optionalPointer(ref)) |opt| {
+            sig.optional_pointers.set(index);
+            switch (opt) {
+                .optional_single => |single| {
+                    sig.passing[index] = if (single.is_c) (if (single.writable) .mutable_c else .c) else if (single.writable) .writable else .read_only;
+                    sig.setElement(index, single.child);
+                },
+                .optional_slice => |slice| {
+                    sig.passing[index] = slice.passing;
+                    sig.setElement(index, slice.elem);
+                },
+                else => return error.UnsupportedSignature,
+            }
+            if (ty.data.name == .empty) sig.discarded.set(index);
+            slots = try afterWords(slots, sig.parameter(index).words());
+            continue;
+        };
         if (!external) if (context) |c| if (try c.factory.memberSlice(p, param_body)) |slice| {
             passing = slice.passing;
             sig.alignments[index] = slice.alignment;

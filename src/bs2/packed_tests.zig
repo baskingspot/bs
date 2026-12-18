@@ -42,10 +42,20 @@ test "typed packed stores preserve snapshots, field offsets and signedness" {
         \\fn unpack(raw: u16) i16 {
         \\    const P = packed struct { low: u6, delta: i6, high: u4 };
         \\    const p: P = @bitCast(raw);
-        \\    return @as(i16, p.high) + p.delta;
+        \\    var copy: P = undefined;
+        \\    copy = p;
+        \\    return @as(i16, copy.high) + copy.delta;
         \\}
         \\export fn start() u8 { return @intCast(50 + unpack(0xec35)); }
     , "start", 48);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const P = packed struct { n: u8 };
+        \\    var p: P = undefined;
+        \\    p = @as(u8, 42);
+        \\    return p.n;
+        \\}
+    , "start"));
     try testing.expectError(error.InvalidBitCast, s.begin(
         \\export fn start() u8 {
         \\    const P = packed struct { n: u7 };

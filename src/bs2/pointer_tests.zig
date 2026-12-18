@@ -2047,6 +2047,102 @@ test "path pointers preserve zero termination through calls and recheck it after
     }
 }
 
+test "C pointers index scalar storage and preserve null and const across calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: u8 = 42;
+        \\    const y: [*c]u8 = &x;
+        \\    return y[0];
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn read(p: [*c]const u16) u16 {
+        \\    if (null == p) return 3;
+        \\    return p[0];
+        \\}
+        \\export fn start() u16 {
+        \\    var a = [_]u16{ 11, 22 };
+        \\    const p: [*c]u16 = &a;
+        \\    p[1] = 39;
+        \\    const q: [*c]u16 = null;
+        \\    if (q != null or p == null) return 1;
+        \\    return read(&a[1]) + read(q);
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn pass(p: [*c]u8) [*c]u8 { return p; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 11;
+        \\    const p = pass(&n);
+        \\    const q: *u8 = p;
+        \\    q.* += 1;
+        \\    const m: u8 = 30;
+        \\    const r: [*c]const u8 = &m;
+        \\    return n + r.?.*;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn read(p: [*c]const u8) u8 {
+        \\    if (p) |value| return value.*;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    const n: u8 = 40;
+        \\    const p: [*c]u32 = 0;
+        \\    var q = p + 10;
+        \\    if (q != 40 or 0 >= q or q <= p) return 1;
+        \\    q -= 10;
+        \\    if (q != null) return 2;
+        \\    return read(&n) + read(null);
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: u8 = 12;
+        \\    var p: [*c]u8 = null;
+        \\    if (p != null) return 1;
+        \\    p = &x;
+        \\    p[0] = 42;
+        \\    p = @ptrFromInt(0);
+        \\    if (null != p) return 2;
+        \\    return x;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn check(n: i32) u8 {
+        \\    const p: [*c]u8 = n;
+        \\    const info = @typeInfo([*c]align(4) const i8).pointer;
+        \\    if (info.size != .c or !info.attrs.@"allowzero" or info.attrs.@"volatile") return 1;
+        \\    if (info.attrs.@"align" != 4 or !info.attrs.@"const") return 2;
+        \\    if (p != n) return 3;
+        \\    if (@intFromPtr(p) != 18446744073709551615) return 4;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(-1); }
+    , "start", 42);
+}
+
+test "C pointers reject invalid borrows, null conversions and stack escapes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        "const x: u8 = 42; const p: [*c]u8 = &x; return p[0];",
+        "var x: u16 = 42; const p: [*c]u8 = &x; return p[0];",
+        "const p: [*]u8 = null; return p[0];",
+    }) |body| try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { " ++ body ++ " }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin("export fn start() u8 { const x: u8 = 42; const p: [*c]const u8 = &x; p[0] = 1; return x; }", "start"));
+    try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { const p: [*c]u8 = null; const q: *u8 = p; return q.*; }", "start"));
+    try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { const p: [*c]u8 = null; const q: [*]u8 = p; return q[0]; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn pass(p: [*c]u8) [*c]u8 { return p; }
+        \\fn leak() [*c]u8 { var x: u8 = 42; return pass(&x); }
+        \\export fn start() u8 { return leak()[0]; }
+    , "start"));
+    try tests.checkSource(&s, "fn read(p: [*c]u8) u8 { return p.?[0]; } export fn start() u8 { return read(null); }", "start", error.ReachedUnreachable);
+}
+
 test "many pointers preserve the element type and can only lose write access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

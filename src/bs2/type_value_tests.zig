@@ -48,6 +48,74 @@ test "local array types preserve element, length and sentinel through queries an
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "@as(A, [2]i8{1,2})" ++ suffix, "start"));
 }
 
+test "typed undefined keeps its type across aliases and coercions without supplying bits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const x: u16 = undefined; ";
+    try tests.checkSource(&s, prefix ++
+        \\const alias = x;
+        \\const narrow: u8 = alias;
+        \\var copy = narrow;
+        \\copy = 37;
+        \\return copy + @sizeOf(@TypeOf(alias)) + @sizeOf(@TypeOf(narrow)) + @sizeOf(@TypeOf(@as(u16, undefined)));
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s, prefix ++ "return @sizeOf(@TypeOf(x, @as(u32, 1))); }", "start", 4);
+    try tests.checkSource(&s, prefix ++ "var y: u8 = x; y = 42; return y; }", "start", 42);
+    try tests.checkSource(&s, prefix ++ "var y: f32 = x; y = @floatFromInt(x); y = 42.0; return @intFromBool(y == 42.0); }", "start", 1);
+    try tests.checkSource(&s, prefix ++ "const y: u8 = @intCast(x); return @sizeOf(@TypeOf(y)); }", "start", 1);
+    try tests.checkSource(&s, prefix ++ "var y: u32 = x; const T = @TypeOf(y); y = 42; return @sizeOf(T); }", "start", 4);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const y: bool = x; _ = y; return 0; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "comptime { if (x == 0) unreachable; } return 0; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "const y: u8 = x; return y + 1; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "var y: u8 = 42; y = x; return y; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { const b: bool = undefined; return if (b) 1 else 2; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { return @as(u8, undefined) + 1; }", "start"));
+    try testing.expectError(error.ComptimeError, s.begin("export fn start() u8 { const b: bool = undefined; @setRuntimeSafety(b); return 0; }", "start"));
+    try tests.checkSource(&s, "export fn start() u8 { const bytes: [37]u8 = undefined; const view: []const u8 = &bytes; return @intCast(view.len); }", "start", 37);
+}
+
+test "interned undefined values and extrema retain their types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const flag: bool = undefined;
+        \\    const bit: u1 = undefined;
+        \\    const n: usize = undefined;
+        \\    if (@TypeOf(flag) != bool) return 1;
+        \\    if (@TypeOf(bit) != u1) return 2;
+        \\    if (@TypeOf(n) != usize) return 3;
+        \\    const x: u16 = undefined;
+        \\    var y: u32 = 1000000;
+        \\    _ = &y;
+        \\    const lo = @min(x, y);
+        \\    const hi = @max(y, x);
+        \\    return @sizeOf(@TypeOf(lo)) * 10 + @sizeOf(@TypeOf(hi));
+        \\}
+    , "start", 24);
+    try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { const x: u8 = undefined; return @min(x, 42); }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { const x: u8 = undefined; const y = @max(42, x, 100); return y; }", "start"));
+}
+
+test "undefined float peers keep precision without producing a value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const x: f64 = undefined; ";
+    try tests.checkSource(&s, prefix ++
+        \\const half: f16 = @floatCast(x);
+        \\if (@TypeOf(half) != f16) return 1;
+        \\if (@TypeOf(@min(half, 1.0)) != f16) return 2;
+        \\if (@TypeOf(@max(half, @as(f32, 1), x)) != f64) return 3;
+        \\if (@TypeOf(half, @as(f32, 1)) != f32) return 4;
+        \\if (@TypeOf(@min(@as(u16, undefined), @as(f32, 2))) != f32) return 5;
+        \\return 42; }
+    , "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "const y = @max(x, 1.0); return @intFromBool(y == 1.0); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const y: u8 = x; return y; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { var n: u32 = 1; _ = &n; const x: f32 = undefined; const y = @min(x, n); return @sizeOf(@TypeOf(y)); }", "start"));
+}
+
 test "type comparisons follow imported aliases through edits" {
     var s = Session.init(gpa);
     defer s.deinit();
