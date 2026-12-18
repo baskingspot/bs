@@ -1195,16 +1195,20 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             const node = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(baseline) else null;
             return s.resolveScalar(file, next, walk, depth + 1, node);
         },
-        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .mod_rem => |tag| {
-            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-            const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
-            const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
-            if (lhs != .integer or rhs != .integer) return error.TypeMismatch;
+        .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .mod_rem => |tag| {
             // The ordinary folder needs typed IR operands. Only the resulting
             // number and type escape into the observation, never scratch IR.
             const mark = s.values.items.len;
             defer s.values.shrinkRetainingCapacity(mark);
-            const result = try s.arithmetic(tag, try s.scalarOperand(lhs), try s.scalarOperand(rhs));
+            const result = if (tag == .negate) unary: {
+                const value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
+                break :unary try s.negate(try s.scalarOperand(value), false);
+            } else binop: {
+                const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+                const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
+                const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
+                break :binop try s.arithmetic(tag, try s.scalarOperand(lhs), try s.scalarOperand(rhs));
+            };
             return .{ .integer = .{ .number = s.knownInt(result).?, .ty = if (result == .value) result.value.ty else null } };
         },
         else => {},
@@ -1213,6 +1217,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
 }
 
 fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
+    if (value != .integer) return error.TypeMismatch;
     const n = value.integer;
     const ty = n.ty orelse return .{ .literal = n.number };
     return Operand.typed(ty, try s.add(try s.constant(n.number, ty)));

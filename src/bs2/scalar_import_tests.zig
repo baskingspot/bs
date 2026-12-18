@@ -76,6 +76,12 @@ test "imported @as constants replay type and value and recover from invalid cast
         .{ .expr = "@as(bool, 17)", .result = error.TypeMismatch },
         .{ .expr = "@as(c_int, 2147483648)", .result = error.OutOfRange },
         .{ .expr = "@as(c_int, 17)", .result = 17, .reused = 1 },
+        .{ .expr = "-@as(c_int, 3) + 20", .result = 17, .reused = 1 },
+        .{ .expr = "-@as(c_int, 4) + 20", .result = 16 },
+        .{ .expr = "-@as(i8, -128)", .result = error.Overflow },
+        .{ .expr = "-true", .result = error.TypeMismatch },
+        .{ .expr = "-@as(c_int, 4) + 20", .result = 16, .reused = 1 },
+        .{ .expr = "-@as(c_int, 3) + 20", .result = 17 },
         .{ .expr = "@as(u8, 17)", .result = 17 },
         .{ .expr = "@as(u8, 255) +% 2", .result = 1 },
     };
