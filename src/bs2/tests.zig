@@ -1293,6 +1293,37 @@ test "signed stack arguments and extern results use only their declared bits" {
     }
 }
 
+test "@extern binary80 passes a stack value and pops each x87 result" {
+    if (!native) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn start() u8 {
+        \\    const f = @extern(*const fn (f80) callconv(.c) f80, .{ .name = "negate" });
+        \\    var i: u8 = 0;
+        \\    while (i < 10) : (i += 1) {
+        \\        const bits: u80 = @bitCast(f(0x1.0000000000000002p0));
+        \\        if (bits != 0xbfff8000000000000001) return i;
+        \\    }
+        \\    return i;
+        \\}
+    , "start");
+    try s.generate();
+    // fldt 8(%rsp); fchs; ret. The ninth call overflows an unpopped x87 stack.
+    const obj = try elf_relocatable.link(gpa, &.{.{
+        .name = "negate",
+        .code = "\xdb\x6c\x24\x08\xd9\xe0\xc3",
+        .calls = &.{},
+        .file = "negate.s",
+        .line = 1,
+    }}, &.{});
+    defer gpa.free(obj);
+    const image = try s.finishWithInputs(&.{.{ .name = "negate.o", .bytes = obj }}, &.{});
+    defer gpa.free(image);
+    try execute(image, .{ .exited = 10 });
+}
+
 test "@extern binary128 takes both halves from the C register bank" {
     if (!native) return error.SkipZigTest;
     const gpa = testing.allocator;

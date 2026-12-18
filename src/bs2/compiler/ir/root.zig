@@ -542,21 +542,37 @@ pub const Ref = u32;
 /// Scalar slots after lowering (a private slice consumes two).
 pub const max_arguments = 21;
 
+/// Save XMM0 (binary128) or ST(0) (binary80) here and yield the low word.
+pub const ExtendedResult = struct { ptr: Ref, quad: bool };
+
 /// Width alone cannot distinguish a C float from its integer bit carrier.
 /// Private scalar floats use integer carriers; vectors use the SSE bank.
-pub const FloatAbi = struct {
+/// Pack the three 21-slot masks and result bit so Value stays 64 bytes.
+pub const FloatAbi = packed struct {
     args: std.bit_set.Static(max_arguments),
     /// One qword reference to an immutable 16-byte snapshot in the IR.
     /// Native calls transfer the contents by value, never the reference.
     vectors: std.bit_set.Static(max_arguments),
+    /// Like vectors, but passed on the stack even with free SSE registers.
+    x87: std.bit_set.Static(max_arguments),
     result: bool,
 
-    pub const empty: FloatAbi = .{ .args = .empty, .vectors = .empty, .result = false };
+    pub const empty: FloatAbi = .{ .args = .empty, .vectors = .empty, .x87 = .empty, .result = false };
+
+    pub fn setScalar(abi: *FloatAbi, slot: usize) void {
+        var args = abi.args;
+        args.set(slot);
+        abi.args = args;
+    }
+
+    pub fn snapshots(abi: FloatAbi) std.bit_set.Static(max_arguments) {
+        return abi.vectors.unionWith(abi.x87);
+    }
 
     fn validate(abi: FloatAbi, len: u8, result: Width) !void {
         if (abi.args.findLastSet()) |last| if (last >= len) return error.InvalidRef;
-        if (abi.vectors.findLastSet()) |last| if (last >= len) return error.InvalidRef;
-        if (abi.vectors.intersectWith(abi.args).count() != 0) return error.InvalidRef;
+        if (abi.snapshots().findLastSet()) |last| if (last >= len) return error.InvalidRef;
+        if (abi.vectors.intersectWith(abi.x87).count() != 0 or abi.snapshots().intersectWith(abi.args).count() != 0) return error.InvalidRef;
         if (abi.result and result == .byte) return error.WidthMismatch;
     }
 };
@@ -602,8 +618,7 @@ pub const Value = struct {
         call: struct {
             /// Qword callee address, or null for a direct binding by site.
             target: ?Ref = null,
-            /// External binary128: save XMM0 here and yield its low word.
-            quad_result: ?Ref = null,
+            extended_result: ?ExtendedResult = null,
             variadic: bool = false,
             start: Ref,
             len: u8,
@@ -972,7 +987,7 @@ pub const Function = struct {
                 .parameter => |slot| {
                     if (index != 0 or slot != i or slot != parameters or slot >= max_arguments) return error.InvalidRef;
                     if (floats.args.isSet(slot) and v.width == .byte) return error.WidthMismatch;
-                    if (floats.vectors.isSet(slot) and v.width != .qword) return error.WidthMismatch;
+                    if (floats.snapshots().isSet(slot) and v.width != .qword) return error.WidthMismatch;
                     parameters += 1;
                 },
                 .constant => |n| if (n > v.width.mask()) return error.OutOfRange,
@@ -984,7 +999,7 @@ pub const Function = struct {
                 },
                 .data, .return_address => if (v.width != .qword) return error.WidthMismatch,
                 .va_start => |prefix| {
-                    if (index != 0 or prefix != parameters or floats.args.count() != 0 or floats.vectors.count() != 0) return error.InvalidRef;
+                    if (index != 0 or prefix != parameters or floats.args.count() != 0 or floats.snapshots().count() != 0) return error.InvalidRef;
                     for (f.values[parameters..i]) |prior| if (prior.kind != .constant) return error.InvalidRef;
                     if (v.width != .qword) return error.WidthMismatch;
                 },
@@ -1091,21 +1106,21 @@ pub const Function = struct {
                     try f.validateArm(chain, exit.branch.no, m.no, index, f.values[i..merged]);
                 },
                 .call => |call| {
-                    if (call.variadic and (call.target != null or call.floats.args.count() != 0 or call.floats.vectors.count() != 0 or call.floats.result)) return error.InvalidRef;
+                    if (call.variadic and (call.target != null or call.floats.args.count() != 0 or call.floats.snapshots().count() != 0 or call.floats.result)) return error.InvalidRef;
                     if (call.target) |ref| {
                         if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
                     }
-                    if (call.quad_result) |ptr| {
+                    if (call.extended_result) |result| {
                         if (call.target == null or call.floats.result or v.width != .qword) return error.InvalidRef;
-                        try f.vectorAddress(chain, index, i, ptr, .word);
-                        if (f.values[ptr].kind != .alloc) return error.InvalidRef;
+                        try f.vectorAddress(chain, index, i, result.ptr, .word);
+                        if (f.values[result.ptr].kind != .alloc) return error.InvalidRef;
                     }
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
                     try call.floats.validate(call.len, v.width);
                     if (call.signed.findLastSet()) |last| if (last >= call.len) return error.InvalidRef;
-                    if (call.signed.intersectWith(call.floats.vectors.unionWith(call.floats.args)).count() != 0) return error.InvalidRef;
+                    if (call.signed.intersectWith(call.floats.snapshots().unionWith(call.floats.args)).count() != 0) return error.InvalidRef;
                     for (f.arguments[call.start..][0..call.len], 0..) |ref, slot| {
-                        if (call.floats.vectors.isSet(slot)) {
+                        if (call.floats.snapshots().isSet(slot)) {
                             try f.vectorAddress(chain, index, i, ref, .word);
                             continue;
                         }
@@ -1445,7 +1460,7 @@ pub const Function = struct {
                         break :blk 0;
                     },
                     .call => |call| {
-                        if (call.quad_result != null) return error.UnsupportedExecution;
+                        if (call.extended_result != null) return error.UnsupportedExecution;
                         try budget.chargeBranch();
                         frame.block = index;
                         frame.next = @intCast(i + 1);
@@ -2176,15 +2191,16 @@ test "suspended calls stage ordered arguments and check each frame before execut
     try testing.expectEqualSlices(u64, &args, inner.arguments);
     // Equal-width words can still arrive in different register banks.
     var other = leaf;
-    other.floats = .{ .args = .empty, .vectors = .empty, .result = true };
+    other.floats = .empty;
+    other.floats.?.result = true;
     var rejected = m;
     try testing.expectError(error.CallMismatch, rejected.enter(11, other, &.{24}));
     other.floats.?.result = false;
-    other.floats.?.args.set(1);
+    other.floats.?.setScalar(1);
     rejected = m;
     try testing.expectError(error.CallMismatch, rejected.enter(11, other, &.{24}));
     other.floats.?.args = .empty;
-    other.floats.?.vectors.set(1);
+    other.floats.?.vectors.mask = 0b10;
     rejected = m;
     try testing.expectError(error.CallMismatch, rejected.enter(11, other, &.{24}));
     try m.enter(11, leaf, &.{24});
@@ -2305,14 +2321,14 @@ test "memory operands require dominating definitions, exact widths and encodable
     }
 }
 
-test "vector calls require a full snapshot and a distinct in-range slot" {
+test "vector and x87 calls require a full snapshot and a distinct in-range slot" {
     var values = [_]Value{
         .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 1 } } },
         .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
     };
     const f: Function = .{ .values = &values, .arguments = &.{0}, .blocks = &.{returns(2, 1)}, .result = .qword };
     const abi = &values[1].kind.call.floats;
-    abi.vectors.set(0);
+    abi.vectors.mask = 1;
     try f.validate();
     values[1].kind.call.signed.set(20);
     try testing.expectError(error.InvalidRef, f.validate());
@@ -2320,13 +2336,20 @@ test "vector calls require a full snapshot and a distinct in-range slot" {
     values[1].kind.call.signed.set(0);
     try testing.expectError(error.InvalidRef, f.validate());
     values[1].kind.call.signed = .empty;
-    abi.args.set(0);
+    abi.setScalar(0);
     try testing.expectError(error.InvalidRef, f.validate());
     abi.args = .empty;
-    abi.vectors.set(1);
+    abi.vectors.mask = 0b11;
     try testing.expectError(error.InvalidRef, f.validate());
-    abi.vectors.unset(1);
+    abi.vectors.mask = 1;
+    abi.x87.mask = 1;
+    try testing.expectError(error.InvalidRef, f.validate());
+    abi.vectors = .empty;
+    try f.validate();
     values[0].kind.alloc.size = 15;
+    try testing.expectError(error.OutOfBounds, f.validate());
+    abi.x87 = .empty;
+    abi.vectors.mask = 1;
     try testing.expectError(error.OutOfBounds, f.validate());
 }
 

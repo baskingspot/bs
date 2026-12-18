@@ -22,6 +22,7 @@ fn isMultiply(op: ir.Op) bool {
 }
 
 fn argument(cursor: *sysv.Arguments, abi: ir.FloatAbi, index: usize) sysv.Location {
+    if (abi.x87.isSet(index)) return cursor.stack16();
     if (abi.vectors.isSet(index)) return cursor.vector();
     return cursor.next(abi.args.isSet(index));
 }
@@ -104,7 +105,7 @@ const Frame = struct {
                         // Stack arguments already have stable homes above saved RBP and RIP.
                         const loc = argument(&incoming, floats_in, index);
                         f.incoming[index] = loc;
-                        if (floats_in.vectors.isSet(index)) {
+                        if (floats_in.snapshots().isSet(index)) {
                             // The IR reads a pointer. Only register values need a local copy.
                             if (loc == .xmm) f.size += 16;
                             try f.reserve(index);
@@ -182,8 +183,8 @@ const Frame = struct {
                     },
                     inline .call, .syscall => |args, tag| {
                         if (tag == .call) {
-                            if (args.quad_result) |ptr| try f.use(ptr, true);
-                            if (args.floats.vectors.count() == 0) {
+                            if (args.extended_result) |result| try f.use(result.ptr, true);
+                            if (args.floats.snapshots().count() == 0) {
                                 outgoing = @max(outgoing, sysv.stackSlots(args.len, @intCast(args.floats.args.count())));
                             } else {
                                 var cursor: sysv.Arguments = .empty;
@@ -1228,7 +1229,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         // Save incoming arguments before any register shuffles or arithmetic.
         for (input.values, e.frame.slots, 0..) |v, slot, i| {
             if (slot >= 0 or (v.kind != .parameter and v.kind != .constant)) continue;
-            if (v.kind == .parameter and input.floats != null and input.floats.?.vectors.isSet(i)) {
+            if (v.kind == .parameter and input.floats != null and input.floats.?.snapshots().isSet(i)) {
                 switch (e.frame.incoming[i]) {
                     .xmm => |reg| {
                         try e.memory(.{ .lea_rax_rbp = slot + 8 });
@@ -1566,8 +1567,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             },
                             .stack => |stack_index| {
                                 const offset: i32 = @intCast(e.frame.size - @as(u32, stack_index) * 8);
-                                if (args.floats.vectors.isSet(arg)) {
-                                    // All eight XMM arguments are live. Copy through RAX.
+                                if (args.floats.snapshots().isSet(arg)) {
+                                    // Copy through RAX without disturbing live XMM arguments.
                                     for ([_]i32{ 0, 8 }) |half| {
                                         try e.load(ref);
                                         try e.memory(.{ .load_rax_rax = half });
@@ -1612,10 +1613,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         rel32[relocation] = e.bytes.items.len - 4;
                         relocation += 1;
                     }
-                    if (args.quad_result) |ptr| {
-                        try e.load(ptr);
+                    if (args.extended_result) |result| {
+                        try e.load(result.ptr);
+                        // FSTP writes only ten bytes. Keep the pair's padding zero.
+                        if (!result.quad) try e.packedOp(.pxor, .xmm0, .xmm0);
                         try e.put(.{ .movdqu_m128_rax_xmm = .xmm0 });
-                        try e.fromXmm(.qword, .xmm0);
+                        if (result.quad) {
+                            try e.fromXmm(.qword, .xmm0);
+                        } else {
+                            try e.put(.fstp_m80_rax);
+                            try e.memory(.{ .load_rax_rax = 0 });
+                        }
                     } else if (args.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
                 .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand, rel32, &relocation),
@@ -2116,6 +2124,25 @@ fn testShuffle(abi: ir.FloatAbi, order: []const ir.Ref, callee: usize) ![]align(
     return testWrapper(try emit(arena.allocator(), input), callee);
 }
 
+test "Debug Zig passes binary80 across a stack alignment hole without consuming XMM0" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const Callee = struct {
+        fn check(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, first: u64, x: f80, y: f64, z: f80, last: u64) callconv(.c) u64 {
+            if (first != 18 or last != 17 or y != 3.5) return 0;
+            if (@as(u80, @bitCast(x)) != 0xc002c000000000000003) return 0;
+            return @intFromBool(@as(u80, @bitCast(z)) == 0x3fff8000000000000001);
+        }
+    };
+    var abi: ir.FloatAbi = .empty;
+    abi.x87.mask = (1 << 7) | (1 << 9);
+    abi.setScalar(8);
+    const page = try testShuffle(abi, &.{ 0, 1, 2, 3, 4, 5, 10, 9, 8, 7, 6 }, @intFromPtr(&Callee.check));
+    defer std.posix.munmap(page);
+    const run: *const @TypeOf(Callee.check) = @ptrCast(page.ptr);
+    const testing = std.testing;
+    try testing.expectEqual(1, run(11, 12, 13, 14, 15, 16, 17, 0x1.0000000000000002p0, 3.5, -0x1.8000000000000006p3, 18));
+}
+
 test "Debug Zig receives two live stack vectors after eight Gpr and eight Sse arguments" {
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     const V = @Vector(16, u8);
@@ -2125,7 +2152,7 @@ test "Debug Zig receives two live stack vectors after eight Gpr and eight Sse ar
         }
     };
     var abi: ir.FloatAbi = .empty;
-    for (8..18) |index| abi.vectors.set(index);
+    abi.vectors.mask = 0b11_1111_1111 << 8;
     const page = try testShuffle(abi, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 16 }, @intFromPtr(&Callee.check));
     defer std.posix.munmap(page);
     const run: *const @TypeOf(Callee.check) = @ptrCast(page.ptr);
@@ -2154,9 +2181,8 @@ test "Debug Zig checks both sides of a vector shuffle with a stack alignment hol
     };
     var abi: ir.FloatAbi = .empty;
     // Stack words: g h | lhs lhs | rhs rhs | tail hole | padded padded | last.
-    for (8..18) |index| abi.vectors.set(index);
-    abi.vectors.set(19);
-    abi.args.set(20);
+    abi.vectors.mask = (0b11_1111_1111 << 8) | (1 << 19);
+    abi.setScalar(20);
     const page = try testShuffle(abi, &.{ 18, 7, 6, 5, 4, 3, 2, 1, 19, 17, 16, 15, 14, 13, 12, 11, 10, 9, 0, 8, 20 }, @intFromPtr(&Callee.check));
     defer std.posix.munmap(page);
     const run: *const @TypeOf(Callee.check) = @ptrCast(page.ptr);

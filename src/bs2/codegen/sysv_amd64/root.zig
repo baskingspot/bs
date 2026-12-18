@@ -39,6 +39,11 @@ pub const Arguments = struct {
     /// A native vector occupies one SSE register or two aligned stack slots.
     pub fn vector(a: *Arguments) Location {
         if (a.xmm < xmm_count) return a.next(true);
+        return a.stack16();
+    }
+
+    /// Binary80 always needs this space, regardless of register pressure.
+    pub fn stack16(a: *Arguments) Location {
         a.stack = std.mem.alignForward(u8, a.stack, 2);
         defer a.stack += 2;
         return .{ .stack = a.stack };
@@ -65,24 +70,28 @@ pub fn stackSlots(total: u8, floats: u8) u8 {
 
 test "mixed argument locations match independent bank ranks and a byte stack" {
     // Count earlier arguments of each class directly, including spilled ones.
-    for ([_][]const u8{ "vvvvvvvvvvvvvvvvvvvvv", "gvgvgvgvgvgvgvvv", "ffffvfvfvfgvvgvf", "ggggggggvvvvvvvvvvgvf", "gggggggvvvvvvvvvgvgvv" }) |classes| {
+    for ([_][]const u8{ "vvvvvvvvvvvvvvvvvvvvv", "gvgvgvgvgvgvgvvv", "ffffvfvfvfgvvgvf", "ggggggggvvvvvvvvvvgvf", "gggggggvvvvvvvvvgvgvv", "tgggggggtfvfvfvfvtftg" }) |classes| {
         var args: Arguments = .empty;
         var bytes: usize = 0;
         for (classes, 0..) |class, i| {
             const integers = std.mem.countScalar(u8, classes[0..i], 'g');
-            const rank = if (class == 'g') integers else i - integers;
-            const expected: Location = if (class == 'g' and rank < 6)
-                .{ .gp = @intCast(rank) }
-            else if (class != 'g' and rank < 8)
+            const rank = i - integers - std.mem.countScalar(u8, classes[0..i], 't');
+            const expected: Location = if (class == 'g' and integers < 6)
+                .{ .gp = @intCast(integers) }
+            else if ((class == 'v' or class == 'f') and rank < 8)
                 .{ .xmm = @intCast(rank) }
             else blk: {
-                const size: usize = if (class == 'v') 16 else 8;
+                const size: usize = if (class == 'v' or class == 't') 16 else 8;
                 while (bytes % size != 0) bytes += 1;
                 const offset = bytes;
                 bytes += size;
                 break :blk .{ .stack = @intCast(offset / 8) };
             };
-            try testing.expectEqualDeep(expected, if (class == 'v') args.vector() else args.next(class == 'f'));
+            try testing.expectEqualDeep(expected, switch (class) {
+                't' => args.stack16(),
+                'v' => args.vector(),
+                else => args.next(class == 'f'),
+            });
             try testing.expectEqual(bytes / 8, args.stack);
         }
     }

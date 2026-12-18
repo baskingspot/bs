@@ -5259,11 +5259,9 @@ pub const Signature = struct {
             return .{ .start = start, .len = next.count - start };
         }
         if (!sig.runtime(index)) return layout.place(.erased);
-        // SysV binary128 occupies one full XMM slot, unlike bs's private pair.
-        if (sig.c_abi and sig.extended[index] != .none) {
-            if (sig.extended[index] != .f128_type) return error.UnsupportedCallConv;
-            return layout.place(.vector);
-        }
+        // Both C formats use one snapshot. Only binary128 can use an XMM slot.
+        if (sig.c_abi and sig.extended[index] != .none)
+            return layout.place(if (sig.extended[index] == .f128_type) .vector else .x87);
         // Only full-width SIMD values cross the call in an SSE slot. Other
         // private vectors pass one address to a snapshot of the logical lanes.
         const len = sig.vector_lens[index];
@@ -5294,7 +5292,7 @@ pub const Signature = struct {
     }
 
     pub fn setElement(sig: *Signature, index: usize, elem: Element) void {
-        if (sig.c_abi and sig.passing[index] == .value and elem == .scalar and elem.scalar == .float) sig.floats.args.set(index);
+        if (sig.c_abi and sig.passing[index] == .value and elem == .scalar and elem.scalar == .float) sig.floats.setScalar(index);
         if (elem == .incomplete) {
             sig.incomplete.set(index);
             sig.aggregate_info[index] = .{ .incomplete = elem.incomplete };

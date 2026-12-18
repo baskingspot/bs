@@ -4013,6 +4013,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     if (info.signature.c_abi or layout.vectors.count() != 0) {
         input.floats = info.signature.floats;
         input.floats.?.vectors = layout.vectors;
+        input.floats.?.x87 = layout.x87;
     }
     return input;
 }
@@ -31304,12 +31305,12 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     try s.arguments.appendSlice(s.arena, inputs);
     return s.add(.{ .width = sig.result.storage(), .kind = .{ .call = .{
         .target = target,
-        .quad_result = frame.quad_result,
+        .extended_result = frame.extended_result,
         .variadic = sig.variadic,
         .start = start,
         .len = @intCast(inputs.len),
         .signed = frame.signed,
-        .floats = .{ .args = sig.floats.args, .result = sig.floats.result, .vectors = frame.layout.vectors },
+        .floats = .{ .args = sig.floats.args, .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 },
     } } });
 }
 
@@ -32029,7 +32030,7 @@ const CallOperand = struct {
 // has run. A nested call can change the contents of earlier pointer arguments.
 const CallArguments = struct {
     layout: Program.CallLayout = .empty,
-    quad_result: ?ir.Ref = null,
+    extended_result: ?ir.ExtendedResult = null,
     inputs: [ir.max_arguments]ir.Ref = undefined,
     signed: std.bit_set.Static(ir.max_arguments) = .empty,
     placeholders: std.bit_set.Static(Program.max_parameters) = .empty,
@@ -32137,7 +32138,7 @@ const CallArguments = struct {
                 s.extended_argument = .{ .call = op.call.toRef(), .ty = target };
                 break :blk try s.extendedOperand(target, if (op.value) |v| v.* else try s.inferArgument(op.call, arg, depth + 1));
             } else if (op.value) |v| try s.wideOperand(v.*, int) else try s.wideValue(arg, depth + 1, int);
-            if (a.layout.vectors.isSet(slot)) {
+            if (span.len == 1) {
                 const ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 });
                 try s.storePair(ptr, 0, value.lo, value.hi);
                 a.inputs[slot] = ptr;
@@ -32362,11 +32363,13 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         _ = try frame.lower(s, sig, &op, span, depth);
     }
     if (sig.c_abi and sig.result == .extended) {
-        if (sig.result.extended != .f128_type) return error.UnsupportedCallConv;
-        frame.quad_result = try s.stackSpace(.{ .size = 16, .alignment = 16 });
+        frame.extended_result = .{
+            .ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 }),
+            .quad = sig.result.extended == .f128_type,
+        };
     }
-    var output = try frame.finish(s, if (frame.quad_result == null) sig.result else null, ctx.payload);
-    if (frame.quad_result) |ptr| output.result_ptr = try s.fieldPtr(ptr, 8);
+    var output = try frame.finish(s, if (frame.extended_result == null) sig.result else null, ctx.payload);
+    if (frame.extended_result) |result| output.result_ptr = try s.fieldPtr(result.ptr, 8);
     if (s.query_depth == 0) s.retention.calls_indirect = true;
     if (s.retention.check_indirect == null) s.retention.check_indirect = output.borrow.check;
     const raw = try s.callValue(callee.ptr, sig, &frame);

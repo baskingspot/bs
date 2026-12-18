@@ -10,6 +10,7 @@ const Passing = @import("pointer_type").Passing;
 pub const CallLayout = struct {
     count: u8,
     vectors: std.bit_set.Static(ir.max_arguments),
+    x87: std.bit_set.Static(ir.max_arguments),
 
     pub const max_parameters = 21;
     pub const Span = struct { start: u8, len: u8 };
@@ -18,22 +19,24 @@ pub const CallLayout = struct {
         erased,
         callback,
         vector,
+        x87,
         wide,
         tagged_slice,
         passing: Passing,
     };
 
-    pub const empty: CallLayout = .{ .count = 0, .vectors = .empty };
+    pub const empty: CallLayout = .{ .count = 0, .vectors = .empty, .x87 = .empty };
 
     pub fn place(layout: *CallLayout, shape: Shape) !Span {
         const span = try layout.append(switch (shape) {
             .erased => 0,
-            .callback, .vector => 1,
+            .callback, .vector, .x87 => 1,
             .wide => 2,
             .tagged_slice => 3,
             .passing => |mode| mode.words(),
         });
         if (shape == .vector) layout.vectors.set(span.start);
+        if (shape == .x87) layout.x87.set(span.start);
         return span;
     }
 
@@ -64,6 +67,7 @@ test "every placement from every reachable prefix matches a flat word list" {
         .{ .shape = .erased, .words = "" },
         .{ .shape = .callback, .words = "f" },
         .{ .shape = .vector, .words = "x" },
+        .{ .shape = .x87, .words = "t" },
         .{ .shape = .wide, .words = "lh" },
         .{ .shape = .tagged_slice, .words = "pnt" },
         .{ .shape = .{ .passing = .value }, .words = "v" },
@@ -80,6 +84,7 @@ test "every placement from every reachable prefix matches a flat word list" {
             const actual = layout.place(case.shape);
             try check(&layout, prefix, case.words, actual);
             try testing.expectEqual(if (case.shape == .vector and prefix < ir.max_arguments) @as(?usize, prefix) else null, layout.vectors.findFirstSet());
+            try testing.expectEqual(if (case.shape == .x87 and prefix < ir.max_arguments) @as(?usize, prefix) else null, layout.x87.findFirstSet());
         }
         for ([_]CallLayout.Field{ .literal, .runtime, .indirect, .slice, .array_ptr }, [_][]const u8{ "", "v", "p", "pn", "p" }) |tag, words| {
             var layout = base;
