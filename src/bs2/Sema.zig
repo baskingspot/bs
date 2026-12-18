@@ -4759,7 +4759,15 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 }
             }
             if (try s.typedAggregate(cast.dest_type, cast.operand, &components)) |value| {
-                try s.locals.put(s.arena, ref, value);
+                // Once the initializer has run, an empty array's only storage
+                // is its sentinel. Let comptime capture &arr and derived views.
+                var bound = value;
+                if (cast.operand.toIndex()) |op| if (p.tag(op) == .splat and value.arrayValue()) {
+                    const seq = value.sequence;
+                    if (seq.sentinel != null and try seq.fixedLen(s) == 0)
+                        bound = try s.immutableArray(.literal(seq.elem, &.{}, seq.sentinel), 0);
+                };
+                try s.locals.put(s.arena, ref, bound);
                 continue;
             }
         };
@@ -8629,6 +8637,7 @@ const NamedParams = struct {
                     var walk: ScalarWalk = .{};
                     return .{ .packed_type = try s.packedType(.{ .file = params.file, .ref = capture.instruction.toRef() }, &walk) };
                 }
+                if (try params.capturedRecord(p.data(i).extended.small)) |record| return .{ .record = record };
             }
         };
         if (!names.isThis(&p.zir, ref)) return s.namedType(params.file, ref, params.call);
@@ -12305,10 +12314,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     if (s.evaluation.depth != 0) return .{ .sequence = try s.sequenceArgument(cast.operand, .type_value, .slice, depth + 1) };
                     return s.typeSlice(cast.operand, depth + 1);
                 }
-                if (ty.passing.isMany()) return s.manyArgument(cast.operand, .{ .elem = try p.element(ty.elem), .passing = ty.passing }, depth + 1);
-                if (ty.passing.isSlice()) {
+                if (ty.passing.isMany() or ty.passing.isSlice()) {
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
-                    return .{ .sequence = try s.sequenceArgument(cast.operand, try query.element(ty.elem), ty.passing, depth + 1) };
+                    const elem = try query.element(ty.elem);
+                    if (ty.passing.isMany()) return s.manyArgument(cast.operand, .{ .elem = elem, .passing = ty.passing }, depth + 1);
+                    return .{ .sequence = try s.sequenceArgument(cast.operand, elem, ty.passing, depth + 1) };
                 }
                 if (ty.passing == .read_only) {
                     if (s.locals.get(cast.operand)) |v| if (v == .pointer_word)
@@ -16404,10 +16414,28 @@ fn splatOperand(s: *const Sema, operand: Inst.Ref) Inst.Ref {
     return operand;
 }
 
+// An empty splat needs the operand's type but doesn't consume an undefined
+// value. Only elide a direct local load, never a call or other computation.
+fn emptySplatLoad(s: *Sema, operand: Inst.Ref, elem: Program.Scalar) !bool {
+    const p = &s.file.program;
+    const load = operand.toIndex() orelse return false;
+    if (p.tag(load) != .load) return false;
+    const v = s.variables.get(p.data(load).un_node.operand) orelse return false;
+    if (v.ref != null or v.enum_type != null or v.packed_type != null or v.error_type != null) return false;
+    if (v.ty == .integer and elem == .integer) {
+        if (v.ty.integer.canCoerceTo(elem.integer)) return true;
+        s.reason = narrowing(v.ty.integer, elem.integer);
+        return error.NarrowingReturn;
+    }
+    return std.meta.eql(v.ty, elem);
+}
+
 fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
     const p = &s.file.program;
     const operand = s.splatOperand(p.storeOperands(i).rhs);
     if (operand == .undef) return s.poison(seq.ptr, try s.sequenceBytes(seq));
+    const empty = s.knownInt(.typed(usize_type, seq.len)) == 0;
+    if (empty and seq.elem == .scalar and try s.emptySplatLoad(operand, seq.elem.scalar)) return;
     if (seq.elem == .row) {
         const inner = operand.toIndex() orelse return error.TypeMismatch;
         if (p.tag(inner) == .splat and !s.locals.contains(operand)) {
@@ -16436,6 +16464,7 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
         },
         else => return error.UnsupportedBody,
     };
+    if (empty) return;
     // A builtin splat has no source loop to charge against the branch quota.
     if (s.evaluation.depth != 0) {
         const size = seq.elem.layout().size;
@@ -18128,7 +18157,7 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) !Local {
         return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
     }
     const stride = elem.layout().size;
-    if (elem != .scalar or (elem.scalar != .integer and elem.scalar != .boolean) or stride == 0 or s.evaluation.depth != 0) return s.initArray(array, null, depth);
+    if (elem != .scalar or (elem.scalar != .integer and elem.scalar != .boolean) or stride == 0 or (s.evaluation.depth != 0 and array.len() != 0)) return s.initArray(array, null, depth);
     const storage = try array.layout();
     const bytes = try s.arena.alloc(u8, @max(1, storage.size));
     @memset(bytes, 0);

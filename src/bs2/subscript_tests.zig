@@ -1576,6 +1576,58 @@ test "array splats own their elements before copying and concatenation" {
     , "main", 10 + 5 + 5 + 192 + 0 + 3);
 }
 
+test "array splats resolve a local method's captured record parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u16 {
+        \\    const Pair = struct { x: u16, y: u8 };
+        \\    const S = struct {
+        \\        fn sum(pair: Pair) u16 {
+        \\            const a: [3]Pair = @splat(pair);
+        \\            var total: u16 = 0;
+        \\            for (a) |v| total += v.x + v.y;
+        \\            return total;
+        \\        }
+        \\    };
+        \\    if (comptime S.sum(.{ .x = 401, .y = 2 }) != 1209) return 1;
+        \\    return S.sum(.{ .x = 23, .y = 4 });
+        \\}
+    , "main", 81);
+}
+
+test "empty splats keep operand effects and expose the sentinel through a generic many pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bump(p: *u8) u8 { p.* += 1; return p.*; }
+        \\fn empty(comptime T: type, comptime end: T) T {
+        \\    var x: T = undefined;
+        \\    x = undefined;
+        \\    const a: [0:end]T = @splat(x);
+        \\    const p: [*]const T = &a;
+        \\    const v = comptime p[0];
+        \\    return v;
+        \\}
+        \\fn repeat(comptime T: type, x: T, comptime end: T) T {
+        \\    const a: [3:end]T = @splat(x);
+        \\    const p: [*]const T = &a;
+        \\    return p[0] + p[2] + p[3];
+        \\}
+        \\export fn main() u16 {
+        \\    var n: u8 = 3;
+        \\    const a: [0:19]u8 = @splat(bump(&n));
+        \\    const b: [0]u8 = @splat(bump(&n));
+        \\    if (a[0] != 19 or b.len != 0) return 1;
+        \\    if (n != 5 or empty(u16, 371) != 371) return 2;
+        \\    if (comptime empty(u16, 217) != 217) return 3;
+        \\    return repeat(u16, 23, 613);
+        \\}
+    , "main", 659);
+    const prefix = "export fn main() u16 { var x: u16 = undefined; x = undefined; ";
+    try testing.expectError(error.NarrowingReturn, s.begin(prefix ++ "const a: [0:7]u8 = @splat(x); return a[0]; }", "main"));
+}
+
 test "bool array membership tracks both splat values and byte endpoints" {
     var s = Session.init(gpa);
     defer s.deinit();
