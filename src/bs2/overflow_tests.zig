@@ -45,32 +45,39 @@ test "multiword carry, borrow and signed saturation agree with exact arithmetic"
         const min = std.math.minInt(T);
         const max = std.math.maxInt(T);
         const boundary = 1 << 128;
-        inline for (.{
+        const pairs = .{
             .{ max, 1 },          .{ min, 1 },                      .{ max, max },                                   .{ min, min }, .{ 0, min },
             .{ boundary - 1, 1 }, .{ max, if (min < 0) -1 else 0 },
             // A low carry can cancel signed overflow of the upper word.
             .{ min + 1, if (min < 0) -1 else boundary - 1 },
-        }) |pair| {
-            const a, const b = pair;
-            inline for (.{ true, false }) |add| {
-                const exact = if (add) a + b else a - b;
-                const wrapped = @mod(exact - min, max - min + 1) + min;
-                const limit = @max(min, @min(max, exact));
-                const source = comptime std.fmt.comptimePrint(
-                    \\fn check(comptime T: type, a: T, b: T) u8 {{
+        };
+        inline for (.{ true, false }) |add| {
+            const source = comptime blk: {
+                var text: []const u8 = std.fmt.comptimePrint(
+                    \\fn check(comptime T: type, a: T, b: T, wrapped: T, limit: T, original: T) u8 {{
                     \\    const p = @{0s}WithOverflow(a, b);
-                    \\    if (p[0] != {1d}) return 2;
+                    \\    if (p[0] != wrapped) return 2;
                     \\    var x = a;
-                    \\    x {2s}|= b;
-                    \\    if (x != {3d}) return 3;
-                    \\    if (a != {5d}) return 4;
+                    \\    x {1s}|= b;
+                    \\    if (x != limit) return 3;
+                    \\    if (a != original) return 4;
                     \\    return p[1];
                     \\}}
-                    \\export fn start() u8 {{ return check({4s}, {5d}, {6d}); }}
-                , .{ if (add) "add" else "sub", wrapped, if (add) "+" else "-", limit, @typeName(T), a, b });
-                errdefer print("{s}\n", .{source});
-                try tests.checkSource(&s, source, "start", @intFromBool(exact != wrapped));
-            }
+                    \\export fn start() u8 {{
+                , .{ if (add) "add" else "sub", if (add) "+" else "-" });
+                for (pairs, 1..) |pair, index| {
+                    const a, const b = pair;
+                    const exact = if (add) a + b else a - b;
+                    const wrapped = @mod(exact - min, max - min + 1) + min;
+                    const limit = @max(min, @min(max, exact));
+                    text = text ++ std.fmt.comptimePrint("\n    if (check({0s}, {1d}, {2d}, {3d}, {4d}, {1d}) != {5d}) return {6d};", .{
+                        @typeName(T), a, b, wrapped, limit, @intFromBool(exact != wrapped), index,
+                    });
+                }
+                break :blk text ++ "\n    return 0;\n}";
+            };
+            errdefer print("{s}\n", .{source});
+            try tests.checkSource(&s, source, "start", 0);
         }
     }
 }
