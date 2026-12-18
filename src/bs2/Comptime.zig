@@ -145,9 +145,9 @@ pub const RecordOutput = struct {
                 base += tagged.payloadOffset();
             }
             if (ty == .callback) return error.UnsupportedBody;
-            if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .optional_single or ty == .optional_many or ty == .many_z) {
+            if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .optional_single or ty == .optional_many or ty == .many) {
                 const ptr = try mem.load(address + base, 8);
-                const nullable = ty == .optional_context or ty == .optional_single or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional);
+                const nullable = ty == .optional_context or ty == .optional_single or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional) or (ty == .many and ty.many.passing.acceptsZero());
                 const global = if (ptr == 0 and nullable)
                     null
                 else if (ty == .record_pointer and !ty.record_pointer.writable and ptr >= Graph.table_base)

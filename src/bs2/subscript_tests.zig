@@ -10,6 +10,55 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "only the C pointer in a mixed extern record accepts null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const pair = "const Pair = extern struct { c: [*c]const u8, many: [*]const u8 };";
+    try tests.checkSource(&s, pair ++
+        \\export fn start() u8 {
+        \\    const p = Pair{ .c = null, .many = "az" };
+        \\    if (p.c != null or @intFromPtr(p.many) == 0) return 0;
+        \\    return p.many[1] - p.many[0];
+        \\}
+    , "start", 25);
+    try testing.expectError(error.TypeMismatch, s.begin(pair ++
+        \\export fn start() u8 {
+        \\    const p = Pair{ .c = null, .many = null };
+        \\    return p.many[0];
+        \\}
+    , "start"));
+}
+
+test "local extern array preserves many pointer fields and ABI stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const os = @import("os.zig");
+        \\export fn start() u8 {
+        \\    var v: [3]os.Entry = undefined;
+        \\    v[0].base = "a";
+        \\    v[0].len = 1;
+        \\    const bytes: []const u8 = "xyz";
+        \\    v[2] = .{ .base = bytes.ptr, .len = bytes.len };
+        \\    if (@intFromPtr(&v[2]) - @intFromPtr(&v[0]) != 32) return 1;
+        \\    if (@intFromPtr(&v[2].len) - @intFromPtr(&v[2]) != 8) return 2;
+        \\    if (v[0].len != 1 or v[2].len != 3) return 3;
+        \\    return v[2].base[1] - v[0].base[0];
+        \\}
+        },
+        .{ .path = "os.zig", .bytes = "pub const Entry = extern struct { base: [*]const u8, len: usize };" },
+    }, "start", 24);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Entry = extern struct { base: [*]u8, len: usize };
+        \\export fn start() u8 {
+        \\    var v: [2]Entry = undefined;
+        \\    v[1].base = "immutable";
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
 test "empty ranges on undefined many pointers need no address" {
     var s = Session.init(gpa);
     defer s.deinit();

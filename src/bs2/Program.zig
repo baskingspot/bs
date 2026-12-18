@@ -294,7 +294,8 @@ pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
     if (body.len > 3 or (body.len > 1 and body[body.len - 2].toRef() != ref)) return null;
     const view = try pointer.decode(&p.zir, ref) orelse return null;
     if (body.len == 3 and view.elem != body[0].toRef()) return null;
-    if (view.passing == .many_z and view.elem == .u8_type) return .many_z;
+    if (view.passing.isMany())
+        return .{ .many = Element.Address.decode(view) catch return null };
     if (view.passing == .slice) {
         if (try pointer.decode(&p.zir, view.elem)) |child| {
             if (child.passing == .many_z and child.elem == .u8_type) return .slice_string;
@@ -1073,7 +1074,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (ty != .scalar and ty != .wide and ty != .array and container.layout != .auto) {
             if (container.layout != .@"extern") return null;
             switch (ty) {
-                .void_value, .many_z, .layout_only => {},
+                .void_value, .many, .layout_only => {},
                 .record_pointer => |ptr| if (ptr.local_child == null) return null,
                 .record => |r| if (r.kind != .@"extern") return null,
                 .tagged => |t| if (!std.mem.eql(u8, t.file, p.file_path) or p.zir.getUnionDecl(t.inst).kind != .@"extern") return null,
@@ -1093,7 +1094,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record => |r| r.layout,
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
-            .record_pointer, .context, .optional_context, .callback, .optional_single, .optional_many, .many_z, .layout_only => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .wide => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
@@ -1426,7 +1427,7 @@ pub const Record = struct {
         optional_record: *const Record,
         optional_single: Result.OptionalSingle,
         optional_many,
-        many_z, // [*:0]const u8
+        many: Element.Address,
         optional_error: *error_flow.Capture,
         error_union: struct { codes: *error_flow.Capture, layout: Layout, error_offset: u32 },
         tag: struct { file: []const u8, name: []const u8, ty: Int, inst: Inst.Index },
@@ -1505,7 +1506,7 @@ pub const Record = struct {
                 .callback => .qword,
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer, .context, .optional_context, .optional_single, .optional_many, .many_z => .qword,
+                .record_pointer, .context, .optional_context, .optional_single, .optional_many, .many => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .wide, .optional, .optional_record, .tagged, .record, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,

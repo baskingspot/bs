@@ -86,6 +86,36 @@ test "TLS class changes rebuild addresses, initializer changes only relink" {
     }
 }
 
+test "a nullable TLS pointer follows a qualified cell across alias edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Api = @import("data.zig").Api;
+        \\export fn start() u8 { return Api.read() * 3 + Api.other(); }
+    ;
+    const cells =
+        \\const Left = struct { var x: u8 = 4; };
+        \\const Right = struct { threadlocal var x: u8 = 9; };
+        \\pub const Api = struct {
+        \\    threadlocal var p: ?*u8 = null;
+        \\    pub fn read() u8 {
+        \\        p = &Selected.x;
+        \\        const saved = p;
+        \\        p = null;
+        \\        return saved.?.*;
+        \\    }
+        \\    pub fn other() u8 { return Left.x; }
+        \\};
+    ;
+    inline for (.{ "Left", "Right", "Left" }, .{ 16, 31, 16 }, .{ 0, 2, 2 }) |name, expected, reused| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "data.zig", .bytes = cells ++ "const Selected = " ++ name ++ ";" },
+        }, "start", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
 test "TLS container cells and arrays use the same slots as ordinary data" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -102,6 +132,21 @@ test "TLS container cells and arrays use the same slots as ordinary data" {
     const snapshot = &s.committed.?;
     try testing.expectEqual(3, snapshot.data.count());
     for (snapshot.data.values()) |cell| try testing.expect(cell.is_tls);
+}
+
+test "C pointers to TLS records preserve nullable and full-width address fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Device = extern struct { rx: [*c]u32, tx: [*c]const u16, index: u8 };
+        \\threadlocal var device = Device{ .rx = 0, .tx = 0x123456780, .index = 0xab };
+        \\fn read(p: [*c]const Device) u8 {
+        \\    if (p.*.rx != null or p.*.tx != 0x123456780) return 0;
+        \\    return p.*.index;
+        \\}
+        \\export fn start() u8 { return read(&device); }
+    , "start", 0xab);
+    try testing.expect(s.committed.?.data.values()[0].is_tls);
 }
 
 test "TLS permits type queries but no static or comptime addresses" {

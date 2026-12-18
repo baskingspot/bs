@@ -611,6 +611,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         // consumes its whole layout without visiting any of its fields.
         switch (field.ty) {
             .scalar => |ty| if (ty != .integer and ty != .boolean) return error.UnsupportedSignature,
+            .many => |ptr| if (!ptr.passing.isC()) return error.UnsupportedSignature,
             .wide => {},
             .record, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
@@ -656,6 +657,9 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             try writeVariant(p, row, field, item.operand, null);
         } else if (field.ty == .scalar) {
             try writeField(global, p, row[field.offset..], field, try p.globalOperand(item.operand), null);
+        } else if (field.ty == .many) {
+            const operand = try p.globalOperand(item.operand);
+            if (operand != .null_value) try write(p, row[field.offset..], .{ .integer = .usize }, operand);
         } else if (field.ty == .wide) {
             const bytes = row[field.offset..][0..Program.Record.wide_layout.size];
             const operand = try p.globalOperand(item.operand);
