@@ -1362,6 +1362,26 @@ test "returning conditional arms run their stores once and leave only the live v
     , "start", 42);
 }
 
+test "fallible word pairs preserve signed sums, high bits and failure status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(x: i65, y: i65) anyerror!i65 { return x + y; }
+        \\fn sum(x: u97, y: u97) error{Empty}!u97 {
+        \\    if (x == 0) return error.Empty;
+        \\    return x + y;
+        \\}
+        \\fn check() !u8 {
+        \\    if (try add(1000, 234) != 1234) return 1;
+        \\    if (try add(-0xffffffffffffffff, 6) != -0xfffffffffffffff9) return 2;
+        \\    if (try sum(0xffffffffffffffffffffffff, 8) != 0x1000000000000000000000007) return 3;
+        \\    _ = sum(0, 8) catch return 42;
+        \\    return 4;
+        \\}
+        \\export fn start() u8 { return check() catch 5; }
+    , "start", 42);
+}
+
 test "fallible wide reads preserve both words and remap errors through inline and private calls" {
     var s = Session.init(gpa);
     defer s.deinit();
