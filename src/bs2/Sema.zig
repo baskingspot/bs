@@ -6557,6 +6557,14 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
     };
 }
 
+pub fn globalDefaultOperand(s: *Sema, file: *const Files.File, record: *const Program.Record, operand: Inst.Ref) !Inst.Ref {
+    var walk: ScalarWalk = .{ .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file }, .default_record = record };
+    var depth: u32 = 0;
+    const ref = try s.selectedOperand(file, operand, &walk, &depth, record.baseline);
+    if (walk.reached.items.len != 0) try s.visit(walk.reached.items);
+    return ref;
+}
+
 fn selectedScalar(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) !Inst.Ref {
     const p = &file.program;
     const cond = try p.conditional(i);
@@ -6574,11 +6582,16 @@ fn selectedScalar(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scala
 fn selectedInitializer(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: *u32) !Inst.Ref {
     const p = &bound.file.program;
     walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
-    var ref = try p.scalarBody(bound.decl.value_body orelse return error.UnsupportedExpression);
+    const ref = try p.scalarBody(bound.decl.value_body orelse return error.UnsupportedExpression);
+    return s.selectedOperand(bound.file, ref, walk, depth, bound.decl.src_node);
+}
+
+fn selectedOperand(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *ScalarWalk, depth: *u32, baseline: Ast.Node.Index) !Inst.Ref {
+    var ref = operand;
     while (ref.toIndex()) |i| {
-        if (p.tag(i) != .block) break;
+        if (file.program.tag(i) != .block) break;
         depth.* += 1;
-        ref = try s.selectedScalar(bound.file, i, walk, depth.*, bound.decl.src_node);
+        ref = try s.selectedScalar(file, i, walk, depth.*, baseline);
     }
     return ref;
 }
@@ -24490,6 +24503,13 @@ const PointerLayout = struct {
         if (def.ref.toIndex()) |idx| if (def.file.program.tag(idx) == .array_type) {
             var walk: ScalarWalk = .{};
             const query: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
+            const array = try def.file.program.arrayType(def.ref);
+            if (field) |f| if (Program.Scalar.fromRef(array.elem_type) catch null) |scalar| {
+                const len = try query.length(array.len, depth + 1);
+                try reached.appendSlice(s.arena, walk.reached.items);
+                if (std.math.cast(u32, len)) |n| f.value = .{ .array = .{ .elem = .{ .scalar = scalar }, .len = n } };
+                return scalar.layout().array(len);
+            };
             var shapes: LayoutQuery.Shapes = .empty;
             const info = try query.shape(def.ref, depth + 1, &shapes);
             try reached.appendSlice(s.arena, walk.reached.items);

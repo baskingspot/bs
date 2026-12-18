@@ -1964,6 +1964,28 @@ fn checkGlobalBreak(p: *const Program, body: []const Inst.Index, target: Inst.In
     if (actual != target) return error.UnsupportedExpression;
 }
 
+// Only defer a call or conditional that the writer will visit through
+// the returned literal. An unused binding must not hide an effect.
+fn globalInitField(p: *const Program, record: *const Record, value: Inst.Ref, target: Inst.Ref) !?*const Record.Field {
+    const i = value.toIndex() orelse return null;
+    if (p.tag(i) != .struct_init) return null;
+    const literal = p.zir.extraData(Inst.StructInit, p.data(i).pl_node.payload_index);
+    var cursor = literal.end;
+    for (0..literal.data.fields_len) |_| {
+        const item = p.zir.extraData(Inst.StructInit.Item, cursor);
+        cursor = item.end;
+        const operand = item.data.init;
+        if (operand != target and p.tag(operand.toIndex() orelse continue) != .struct_init) continue;
+        const info = p.zir.extraData(Inst.FieldType, p.data(item.data.field_type).pl_node.payload_index).data;
+        const field = &record.fields[try record.fieldIndex(p.zir.nullTerminatedString(info.name_start))];
+        if (operand == target) return field;
+        if (field.ty == .record) {
+            if (try p.globalInitField(field.ty.record, operand, target)) |found| return found;
+        }
+    }
+    return null;
+}
+
 // AstGen refers directly to a const's initializer at each use. Check the
 // entire executed body first, including instructions no field refers to.
 pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype, record: *const Record) !struct { operand: Inst.Ref, evaluated: ?[]const aggregate.InitField } {
@@ -1973,7 +1995,7 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
     if (block) |i| try p.checkGlobalBreak(init, i);
     const value = try p.result(init);
     var evaluated: ?[]aggregate.InitField = null;
-    steps: for (init[0 .. init.len - 1], 0..) |i, n| switch (p.tag(i)) {
+    for (init[0 .. init.len - 1], 0..) |i, n| switch (p.tag(i)) {
         .decl_literal_no_coerce, .dbg_stmt => {},
         .call, .field_call => |kind| {
             // The writer evaluates only calls consumed by a field. Never
@@ -1992,22 +2014,12 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
                 }
             }
             if (value != i.toRef()) {
-                const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
-                if (p.tag(result_inst) != .struct_init) return error.UnsupportedExpression;
-                const literal = p.zir.extraData(Inst.StructInit, p.data(result_inst).pl_node.payload_index);
-                var cursor = literal.end;
-                for (0..literal.data.fields_len) |_| {
-                    const item = p.zir.extraData(Inst.StructInit.Item, cursor);
-                    cursor = item.end;
-                    if (item.data.init != i.toRef()) continue;
-                    const info = p.zir.extraData(Inst.FieldType, p.data(item.data.field_type).pl_node.payload_index).data;
-                    const field = record.fields[try record.fieldIndex(p.zir.nullTerminatedString(info.name_start))];
-                    if (field.ty == .scalar) continue :steps;
-                    break;
-                } else return error.UnsupportedExpression;
+                const field = try p.globalInitField(record, value, i.toRef()) orelse return error.UnsupportedExpression;
+                if (field.ty == .scalar) continue;
             }
-            const call = names.setCall(&p.zir, i) catch return error.UnsupportedExpression;
-            if (call.field == null and p.tag(call.callee.toIndex() orelse return error.UnsupportedExpression) != .decl_literal_no_coerce) return error.UnsupportedExpression;
+            if (kind == .call) {
+                _ = names.inferredCall(&p.zir, i) catch return error.UnsupportedExpression;
+            } else _ = names.setCall(&p.zir, i) catch return error.UnsupportedExpression;
         },
         .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
         .decl_ref, .validate_ref_ty, .decl_val, .int, .int_big, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
@@ -2020,7 +2032,13 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
                 if (p.tag(use) == .field_call and p.zir.extraData(Inst.FieldCall, p.data(use).pl_node.payload_index).data.obj_ptr == i.toRef()) break;
             } else return error.UnsupportedExpression;
         },
-        .block, .as_node => {
+        .block => {
+            if (block == null) {
+                // The writer selects field operands in the default's declaring scope.
+                _ = try p.globalInitField(record, value, i.toRef()) orelse return error.UnsupportedExpression;
+            } else _ = try p.globalOperand(i.toRef());
+        },
+        .as_node => {
             if (block == null) return error.UnsupportedExpression;
             _ = try p.globalOperand(i.toRef());
         },
@@ -7108,7 +7126,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             }
         },
         .switch_block, .has_decl, .has_field, .field_type_ref, .slice_start, .slice_end, .enum_literal, .dbg_stmt => {},
-        .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal => {},
+        .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal, .decl_literal_no_coerce => {},
         .optional_payload_safe_ptr => {
             if (receiver != null) return error.UnsupportedExpression;
             receiver = i.toRef();

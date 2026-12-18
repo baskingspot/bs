@@ -74,6 +74,19 @@ pub const Path = struct {
 
 pub const max_fields = 32;
 
+pub fn inferredCall(zir: *const Zir, index: Inst.Index) error{UnsupportedSignature}!struct { callee: Inst.Index, argument: ?[]const Inst.Index } {
+    const inst = zir.instructions.get(@backingInt(index));
+    if (inst.tag != .call) return error.UnsupportedSignature;
+    const call = zir.extraData(Inst.Call, inst.data.pl_node.payload_index);
+    const callee = call.data.callee.toIndex() orelse return error.UnsupportedSignature;
+    if (zir.instructions.items(.tag)[@backingInt(callee)] != .decl_literal_no_coerce) return error.UnsupportedSignature;
+    return .{ .callee = callee, .argument = switch (call.data.flags.args_len) {
+        0 => null,
+        1 => (try setCall(zir, index)).argument,
+        else => return error.UnsupportedSignature,
+    } };
+}
+
 pub fn setCall(zir: *const Zir, index: Inst.Index) error{UnsupportedSignature}!struct { callee: Inst.Ref, field: ?[]const u8, argument: []const Inst.Index } {
     const inst = zir.instructions.get(@backingInt(index));
     const callee, const field, const start = switch (inst.tag) {

@@ -280,6 +280,7 @@ const GlobalWriter = struct {
     source: enum { root, nested_literal, file_decl } = .root,
     scope: ?*const Program.Record = null,
     empty_slice: ?Ref = null,
+    stores: ?*aggregate.Stores = null,
     offset: u32 = 0,
 
     fn checkType(w: GlobalWriter, scratch: Allocator, file: *const Files.File, scope: ?names.Container, ref: Ref, child: *const Program.Record) !void {
@@ -309,6 +310,11 @@ const GlobalWriter = struct {
             return;
         }
         const i = value.toIndex() orelse return error.TypeMismatch;
+        if (source.tag(i) == .validate_ptr_struct_init) {
+            const stores = w.stores orelse return error.UnsupportedExpression;
+            const items = try stores.record(&source.zir, i, try scratch.alloc(aggregate.InitField, child.fields.len));
+            return writeRecord(scratch, source, defaults, bytes, child, items, next);
+        }
         if (source.tag(i) == .field_call) {
             const c = try names.setCall(&source.zir, i);
             const arg = c.argument;
@@ -326,8 +332,8 @@ const GlobalWriter = struct {
             next.decl = fn_ref.file.declaration(fn_ref.index);
             return next.construct(scratch, bytes, child, fn_ref.file, next.decl.decl, .empty_slice);
         }
-        const call = if (source.tag(i) == .call) try names.setCall(&source.zir, i) else null;
-        const callee = if (call) |c| c.callee.toIndex() orelse return error.UnsupportedExpression else i;
+        const call = if (source.tag(i) == .call) try names.inferredCall(&source.zir, i) else null;
+        const callee = if (call) |c| c.callee else i;
         if (call != null or source.tag(i) == .decl_literal) {
             if (call == null and child.factory != null) return error.UnsupportedSignature;
             const literal = source.zir.extraData(Inst.Field, source.data(callee).pl_node.payload_index).data;
@@ -343,11 +349,12 @@ const GlobalWriter = struct {
             try defaults.checkDecl(decl);
             if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
             if (call) |c| {
-                for (c.argument[0 .. c.argument.len - 1]) |step| switch (source.tag(step)) {
+                const argument = c.argument orelse return next.construct(scratch, bytes, child, owner, decl, .none);
+                for (argument[0 .. argument.len - 1]) |step| switch (source.tag(step)) {
                     .int, .negate, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .decl_literal, .validate_struct_init_result_ty, .struct_init_field_type, .struct_init => {},
                     else => return error.UnsupportedExpression,
                 };
-                const arg = try Program.generic.operand(source.zir, i, c.argument[c.argument.len - 1]);
+                const arg = try Program.generic.operand(source.zir, i, argument[argument.len - 1]);
                 return w.construct(scratch, bytes, child, owner, decl, .{ .operand = arg });
             }
             const ty = decl.type_body orelse return error.UnsupportedDeclaration;
@@ -367,21 +374,28 @@ const GlobalWriter = struct {
         const fields = try scratch.alloc(aggregate.InitField, child.fields.len);
         const p = &next.decl.file.program;
         const items = try p.recordFields(.{ .record = child }, value, fields, if (source.tag(i) == .decl_literal) null else default_owner);
+        if (next.scope) |scope| for (fields[0..items.len]) |*item| {
+            const index = item.operand.toIndex() orelse continue;
+            if (p.tag(index) != .block) continue;
+            const sema = next.sema orelse return error.UnsupportedExpression;
+            item.operand = try sema.globalDefaultOperand(next.decl.file, scope, item.operand);
+        };
         try writeRecord(scratch, p, defaults, bytes, child, items, next);
     }
 
-    const Argument = union(enum) { operand: Ref, empty_slice };
+    const Argument = union(enum) { operand: Ref, empty_slice, none };
 
-    // Evaluate only a single, straight-line return of an anonymous record.
+    // Evaluate a single return of an anonymous record, possibly selected by target.
     // Parameter operands belong to the caller; all other stores use the callee.
     fn construct(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, owner: *const Files.File, decl: Program.Decl, argument: Argument) !void {
         const p = &owner.program;
         const definition = decl.value_body orelse return error.UnsupportedSignature;
-        if (definition.len != 3 or p.tag(definition[0]) != .param or p.tag(definition[1]) != .func or
-            try p.result(definition) != definition[1].toRef()) return error.UnsupportedSignature;
-        const func = definition[1];
+        const arity: usize = @intFromBool(argument != .none);
+        if (definition.len != arity + 2 or (arity == 1 and p.tag(definition[0]) != .param) or p.tag(definition[arity]) != .func or
+            try p.result(definition) != definition[arity].toRef()) return error.UnsupportedSignature;
+        const func = definition[arity];
         const info = p.zir.getFnInfo(func);
-        if (info.total_params_len != 1 or info.ret_ty_body.len < 2) return error.UnsupportedSignature;
+        if (info.total_params_len != arity or info.ret_ty_body.len < 2) return error.UnsupportedSignature;
         const ret = try p.result(info.ret_ty_body);
         if (ret != info.ret_ty_body[info.ret_ty_body.len - 2].toRef()) return error.UnsupportedSignature;
         for (info.ret_ty_body[0 .. info.ret_ty_body.len - 2]) |step| switch (p.tag(step)) {
@@ -391,6 +405,19 @@ const GlobalWriter = struct {
         if (child.factory) |factory| {
             if (!try factory.isSelf(p, ret)) return error.TypeMismatch;
         } else try w.checkType(scratch, owner, if (argument == .empty_slice) null else .{ .owner = child.inst, .scope = .file }, ret, child);
+        var stores: aggregate.Stores = .empty;
+        const items = try constructorFields(scratch, p, info.body, child.fields.len, w.files.abi, &stores);
+        if (argument == .none) {
+            var callee = w;
+            callee.decl = .init(owner, decl, w.decl.symbol);
+            callee.scope = child;
+            callee.tags = .{ .nested = child.inst };
+            callee.stores = &stores;
+            try writeRecord(scratch, p, p, bytes, child, items, callee);
+            if (stores.values.count() != 0) return error.UnsupportedExpression;
+            return;
+        }
+        if (stores.values.count() != 0) return error.UnsupportedExpression;
         const param = info.param_body[0];
         if (param != definition[0]) return error.UnsupportedSignature;
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
@@ -399,7 +426,6 @@ const GlobalWriter = struct {
         if (argument == .empty_slice) {
             const slice = try p.sliceField(body, ref) orelse return error.UnsupportedSignature;
             if (slice != .slice) return error.UnsupportedSignature;
-            const items = try constructorFields(scratch, p, info.body, child.fields.len);
             var next = w;
             for (items, 0..) |item, index| {
                 if (item.operand != param.toRef()) continue;
@@ -427,7 +453,6 @@ const GlobalWriter = struct {
             if (arg != .null_value) return error.TypeMismatch;
             break :blk null;
         };
-        const items = try constructorFields(scratch, p, info.body, child.fields.len);
         if (items.len != child.fields.len) return error.MissingMember;
         var used = false;
         for (items, 0..) |item, index| {
@@ -461,22 +486,42 @@ const GlobalWriter = struct {
     }
 };
 
-fn constructorFields(scratch: Allocator, p: *const Program, body: []const Inst.Index, count: usize) ![]const aggregate.InitField {
+fn constructorFields(scratch: Allocator, p: *const Program, body: []const Inst.Index, count: usize, abi: ?std.Target.Abi, stores: *aggregate.Stores) ![]const aggregate.InitField {
     if (body.len < 10 or p.tag(body[0]) != .ret_type or p.tag(body[1]) != .dbg_stmt or
-        p.tag(body[2]) != .ret_ptr or p.tag(body[3]) != .opt_eu_base_ptr_init or p.data(body[3]).un_node.operand != body[2].toRef()) return error.UnsupportedExpression;
+        p.tag(body[2]) != .ret_ptr) return error.UnsupportedExpression;
     const end = body[body.len - 4 ..];
-    if (p.tag(end[0]) != .validate_ptr_struct_init or p.tag(end[1]) != .restore_err_ret_index_unconditional or
-        p.tag(end[2]) != .dbg_stmt or p.tag(end[3]) != .ret_load or p.data(end[3]).un_node.operand != body[2].toRef()) return error.UnsupportedExpression;
-    var stores: aggregate.Stores = .empty;
-    for (body[4 .. body.len - 4]) |step| switch (p.tag(step)) {
-        .struct_init_field_ptr => if (p.zir.extraData(Inst.Field, p.data(step).pl_node.payload_index).data.lhs != body[3].toRef()) return error.UnsupportedExpression,
+    const ptr = body[2].toRef();
+    if (p.tag(end[3]) != .ret_load or p.data(end[3]).un_node.operand != ptr) return error.UnsupportedExpression;
+    const sw = body[body.len - 5];
+    const init = if (p.tag(sw) == .switch_block) blk: {
+        if (p.tag(end[0]) != .dbg_stmt or p.tag(end[1]) != .load or p.data(end[1]).un_node.operand != ptr or
+            p.tag(end[2]) != .restore_err_ret_index_fn_entry) return error.UnsupportedExpression;
+        try p.checkSelector(body[3 .. body.len - 4], sw);
+        const arm = try p.targetArm(abi, sw);
+        if (arm.len < 2 or try p.breakTarget(arm[arm.len - 1]) != sw) return error.UnsupportedExpression;
+        break :blk arm[0 .. arm.len - 1];
+    } else blk: {
+        if (p.tag(end[1]) != .restore_err_ret_index_unconditional or p.tag(end[2]) != .dbg_stmt) return error.UnsupportedExpression;
+        break :blk body[3 .. body.len - 3];
+    };
+    const validation = init[init.len - 1];
+    // For .{} AstGen stores the entire value instead of emitting field pointers.
+    if (init.len == 4 and p.tag(init[0]) == .typeof and p.tag(init[1]) == .elem_type and
+        p.tag(init[2]) == .struct_init_empty_result and p.tag(validation) == .store_node)
+    {
+        const store = p.zir.extraData(Inst.Bin, p.data(validation).pl_node.payload_index).data;
+        if (store.lhs != ptr or store.rhs != init[2].toRef()) return error.UnsupportedExpression;
+        return &.{};
+    }
+    if (p.tag(init[0]) != .opt_eu_base_ptr_init or p.data(init[0]).un_node.operand != ptr or
+        p.tag(validation) != .validate_ptr_struct_init or aggregate.Stores.destination(&p.zir, validation) != ptr) return error.UnsupportedExpression;
+    for (init[1 .. init.len - 1]) |step| switch (p.tag(step)) {
+        .opt_eu_base_ptr_init, .struct_init_field_ptr, .decl_ref, .field_ptr, .field_ptr_load, .dbg_stmt => {},
         .int, .negate, .typeof, .elem_type, .validate_ref_ty, .validate_struct_init_result_ty, .struct_init_field_type, .decl_val, .struct_init_ref => {},
-        .store_node => if (!try stores.collect(scratch, &p.zir, step)) return error.UnsupportedExpression,
+        .store_node, .validate_ptr_struct_init => if (!try stores.collect(scratch, &p.zir, step)) return error.UnsupportedExpression,
         else => return error.UnsupportedExpression,
     };
-    const items = try stores.record(&p.zir, end[0], try scratch.alloc(aggregate.InitField, count));
-    if (stores.values.count() != 0) return error.UnsupportedExpression;
-    return items;
+    return stores.record(&p.zir, validation, try scratch.alloc(aggregate.InitField, count));
 }
 
 fn writeFailure(p: *const Program, row: []u8, field: Program.Record.Field, operand: Ref) !void {
@@ -613,7 +658,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             .scalar => |ty| if (ty != .integer and ty != .boolean) return error.UnsupportedSignature,
             .many => |ptr| if (!ptr.passing.isC()) return error.UnsupportedSignature,
             .wide => {},
-            .record, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
+            .array, .record, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
         // A checked null default is already present in the zeroed row.
@@ -687,6 +732,11 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             const bytes = row[field.offset..][0..child.layout.size];
             if (field.default_body != null) @memset(bytes, 0);
             try global.?.nested(scratch, bytes, child, item.operand, null, field.offset);
+        } else if (field.ty == .array) {
+            const array = field.ty.array;
+            if (item.operand != .undef or array.sentinel != null) return error.UnsupportedSignature;
+            const layout = try array.elem.layout().array(array.len);
+            @memset(row[field.offset..][0..layout.size], 0xaa);
         } else if (item.operand == .undef) {
             @memset(row[field.offset..][0..8], 0xaa);
         } else if (item.operand == .null_value) {

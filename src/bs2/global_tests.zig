@@ -577,11 +577,13 @@ test "global scalar fields evaluate direct and qualified calls" {
     const root =
         \\const lib = @import("lib.zig");
         \\const State = @This();
+        \\const Child = struct { value: u8 };
+        \\child: Child,
         \\n: u8,
         \\flag: bool,
         \\fn enabled() bool { return true; }
-        \\export fn start() u8 { if (state.flag) return state.n; return 0; }
-        \\const initial: State = .{ .flag = enabled(), .n = lib.number(7) };
+        \\export fn start() u8 { if (state.flag) return state.n + state.child.value; return 0; }
+        \\const initial: State = .{ .flag = enabled(), .n = lib.number(2), .child = .{ .value = lib.number(5) } };
         \\var state: State = .initial;
     ;
     var files = [_]Session.Source{
@@ -1819,6 +1821,32 @@ test "a file singleton follows imported field layout changes" {
     try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
 }
 
+test "nested global defaults select only the live arm in the declaring scope across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const windows = true;
+        \\const lib = @import("lib.zig");
+        \\const Root = struct { state: lib.State = .{} };
+        \\var data: Root = .{};
+        \\export fn start() u8 { return data.state.writer.file.n; }
+    ;
+    const lib =
+        \\const File = struct { n: u8 };
+        \\const Writer = struct { file: File };
+        \\pub const State = struct {
+        \\    writer: Writer = .{ .file = if (windows) .{ .n = 19 } else .{ .n = if (windows) @compileError("dead") else 7 } },
+        \\    const windows =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ "false; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[1].bytes = lib ++ "true; };";
+    try tests.checkFiles(&s, &files, "start", 19);
+}
+
 test "nested global enum defaults and overrides use their own files on replay" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1882,7 +1910,77 @@ test "an undefined nested record needs its extent but not a field encoder" {
     try testing.expectEqualSlices(u8, &.{ 1, 2 }, data.bytes[@offsetOf(State, "after")..][0..2]);
     try testing.expectEqualSlices(u8, &@as([@sizeOf(Action)]u8, @splat(0xaa)), data.bytes[@offsetOf(State, "action")..][0..@sizeOf(Action)]);
     s.cancel();
+    try s.begin(head ++ " .{ .flags = 3, .mask = undefined }" ++ tail, "start");
+    const bytes = s.state.building.data.get("root.zig:state").?.bytes[@offsetOf(State, "action")..];
+    try testing.expectEqualSlices(u8, &@as([12]u8, @splat(0xaa)), bytes[@offsetOf(Action, "mask")..][0..12]);
+    try testing.expectEqual(3, bytes[@offsetOf(Action, "flags")]);
+    s.cancel();
     try testing.expectError(error.UnsupportedSignature, s.begin(head ++ " .{ .flags = 3, .mask = 1 }" ++ tail, "start"));
+}
+
+test "global record defaults call inferred constructors in their declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const constructor =
+        \\const Item = @This();
+        \\const os = @import("builtin").os.tag;
+        \\number: u32,
+        \\flags: Flags,
+        \\const Flags = struct { ready: bool };
+        \\pub fn make() Item {
+        \\    return switch (os) {
+        \\        .windows => @compileError("wrong target"),
+        \\        else => .{ .number = config.value, .flags = .{ .ready = true } },
+        \\    };
+        \\}
+        \\const config = @import("config.zig");
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const config = struct { pub const value: u32 = 99; };
+        \\const Holder = struct { item: @import("item.zig") };
+        \\const State = struct { holder: Holder = .{ .item = .make() } };
+        \\var state: State = .{};
+        \\fn read() u32 { return if (state.holder.item.flags.ready) state.holder.item.number else 0; }
+        \\export fn start() u32 { return read(); }
+        },
+        .{ .path = "item.zig", .bytes = constructor },
+        .{ .path = "config.zig", .bytes = "pub const value: u32 = 17;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[2].bytes = "pub const other: u32 = 43;";
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+    files[2].bytes = "pub const value: u32 = 43;";
+    try tests.checkFiles(&s, &files, "start", 43);
+    try testing.expectEqual(1, s.committed.?.reused);
+
+    files[1].bytes =
+        \\number: u32 = 61,
+        \\flags: Flags = .{ .ready = true },
+        \\const Flags = struct { ready: bool };
+        \\pub fn make() @This() { return .{}; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 61);
+
+    const nested =
+        \\const Item = @import("item.zig");
+        \\const Holder = struct { item: Item };
+        \\const Outer = struct { holder: Holder };
+        \\const State = struct {
+        \\    const enabled = true;
+        \\    outer: Outer = .{ .holder = .{ .item = if (enabled)
+    ;
+    const tail =
+        \\ else undefined } },
+        \\};
+        \\var state: State = .{};
+        \\export fn start() u32 { return state.outer.holder.item.number; }
+    ;
+    files[0].bytes = nested ++ " .make()" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 61);
+    // The selected arm bypasses globalInit's top-level call check.
+    files[0].bytes = "const other = Item.make;\n" ++ nested ++ " other()" ++ tail;
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
 }
 
 test "global record defaults construct captured enum and packed values across files" {
