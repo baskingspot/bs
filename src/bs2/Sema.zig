@@ -534,8 +534,8 @@ const UnionType = struct {
         return ty.file.program.data(ty.owner).extended.opcode == .reify_union;
     }
 
-    fn addField(ty: *UnionType, name: []const u8, payload: Inst.Ref) !void {
-        if (ty.kind == .@"extern") try checkExternField(&ty.file.program, payload);
+    fn addField(ty: *UnionType, s: *Sema, name: []const u8, payload: Inst.Ref) !void {
+        if (ty.kind == .@"extern" and try ty.qualifiedRecord(s, payload) == null) try checkExternField(&ty.file.program, payload);
         if (payload.toIndex()) |i| if (ty.file.program.tag(i) == .field_ptr_load) {
             ty.qualified_payload = true;
         };
@@ -576,6 +576,7 @@ const UnionType = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&ty.file.program.zir, ref, null, &fields);
         const def = try s.typeDefinition(ty.file, path, &reached);
+        if (ty.kind == .@"extern") try checkExternField(&def.file.program, def.ref);
         const inst = namespace.structIndex(&def.file.program.zir, def.ref) orelse return error.UnsupportedUnionType;
         const ns: Files.Namespace = .init(s.files.by_path.getIndex(def.file.path).?, inst, null);
         const record = try def.file.program.recordType(inst) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.UnsupportedUnionType;
@@ -5994,12 +5995,10 @@ const LayoutQuery = struct {
 
     const UnionShape = union(enum) { bits: Shape, storage: Layout.Union };
 
-    // A nullable single pointer still occupies one word. Its prototype can
-    // refer back to the record whose layout we're computing.
-    fn optionalPointer(q: LayoutQuery, owner: Inst.Index, ty: Inst.Ref, depth: u32) !bool {
+    // Null fits in the pointer word only when the child excludes address zero.
+    // A callback's prototype can refer back to the record being laid out.
+    fn optionalPointer(q: LayoutQuery, owner: Inst.Index, i: Inst.Index, depth: u32) !bool {
         const p = &q.file.program;
-        const i = ty.toIndex() orelse return false;
-        if (p.tag(i) != .optional_type) return false;
         var child = p.data(i).un_node.operand;
         if (child.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
             const name = try p.declName(child);
@@ -6016,7 +6015,26 @@ const LayoutQuery = struct {
                 if (p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type != body[0].toRef()) return false;
             } else if (body.len != 2 or body[0].toRef() != child) return false;
         };
-        return try q.singlePointer(child, depth) != null;
+        if (try q.singlePointer(child, depth)) |one| return !one.allow_zero;
+        const ptr = try pointer.decode(&p.zir, child) orelse return false;
+        return ptr.passing.isMany() and !ptr.passing.acceptsZero();
+    }
+
+    fn externUnionField(q: LayoutQuery, owner: Inst.Index, ty: Inst.Ref, depth: u32) !?Shape {
+        const p = &q.file.program;
+        if (ty.toIndex()) |i| switch (p.tag(i)) {
+            .decl_val, .field_ptr_load => {
+                var walk: ScalarWalk = .{};
+                const active = if (q.scalar) |ctx| ctx.walk else &walk;
+                const layout = try PointerLayout.externNamed(q, ty, active, null, depth);
+                if (q.scalar == null) try q.sema.visit(walk.reached.items);
+                return .{ .layout = layout, .bits = null };
+            },
+            .optional_type => if (q.scalar != null and try q.optionalPointer(owner, i, depth)) return try pointerShape(false, true),
+            else => {},
+        };
+        try checkExternField(p, ty);
+        return null;
     }
 
     fn unionShape(q: LayoutQuery, owner: Inst.Index, depth: u32, shapes: *Shapes) anyerror!UnionShape {
@@ -6046,10 +6064,9 @@ const LayoutQuery = struct {
                 };
                 break :blk ref;
             } else if (decl.kind == .tagged_enum or explicit_tag != null) Inst.Ref.void_type else return error.UnsupportedUnionType;
-            const nullable = decl.kind == .@"extern" and q.scalar != null and try q.optionalPointer(owner, ty, depth);
-            if (decl.kind == .@"extern" and !nullable) try checkExternField(p, ty);
+            const resolved = if (decl.kind == .@"extern") try q.externUnionField(owner, ty, depth) else null;
             if (ty == .noreturn_type and decl.kind.layout() == .auto) continue;
-            const child = if (nullable) try pointerShape(false, true) else if (try pointer.decode(&p.zir, ty)) |ptr| blk: {
+            const child = resolved orelse if (try pointer.decode(&p.zir, ty)) |ptr| blk: {
                 if (ptr.passing.isSlice()) {
                     if (decl.kind.layout() != .auto) return error.UnsupportedUnionType;
                     const target = backend.target(q.sema.files.abi, q.sema.files.cpu);
@@ -11206,7 +11223,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         try ty.fields.ensureTotalCapacity(s.arena, record.fields.len);
         var fields = p.zir.getUnionDecl(i).iterateFields();
         while (fields.next()) |field| {
-            try ty.addField(record.fields[field.idx].name, try packedTypeBody(p, field.type_body.?));
+            try ty.addField(s, record.fields[field.idx].name, try packedTypeBody(p, field.type_body.?));
         }
         return .{ .union_type = ty };
     }
@@ -11235,7 +11252,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     while (try decl.next()) |field| {
         if (field.value != null and backing == null) return error.UnsupportedUnionTag;
         const payload = try s.unionPayloadType(file, i, field.payload);
-        try ty.addField(field.name, payload);
+        try ty.addField(s, field.name, payload);
         if (generated) |e| e.fields.putAssumeCapacityNoClobber(field.name, try tags.assign(if (field.value) |ref| try p.integer(ref) else null));
     }
     if (generated) |e| {
@@ -11329,7 +11346,7 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
     try ty.fields.ensureTotalCapacity(s.arena, labels.len);
     for (labels, types, 0..) |label, ref, index| {
         if (scopes.len != 0 and scopes[index] != null) {
-            try ty.addField(label, ref);
+            try ty.addField(s, label, ref);
             continue;
         }
         const payload = if (try s.findLocal(ref)) |local| blk: {
@@ -11340,7 +11357,7 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
             if (local != .type_value or local.type_value != .ref) return error.TypeMismatch;
             break :blk try s.unionPayloadType(s.file, i, local.type_value.ref);
         } else try s.unionPayloadType(s.file, i, ref);
-        try ty.addField(label, payload);
+        try ty.addField(s, label, payload);
     }
     if (tagged) {
         const tag = try Program.generic.castTarget(p.zir, args.arg_ty);
@@ -25507,11 +25524,10 @@ const PointerLayout = struct {
         return ref;
     }
 
-    fn externNamed(q: LayoutQuery, field: *Field, depth: u32) !Layout {
+    fn externNamed(q: LayoutQuery, ref: Inst.Ref, walk: *ScalarWalk, field: ?*Field, depth: u32) !Layout {
         const s = q.sema;
-        const walk = q.scalar.?.walk;
         var fields: [names.max_fields][]const u8 = undefined;
-        const path = try names.read(&q.file.program.zir, try q.file.program.scalarBody(field.raw.type_body), null, &fields);
+        const path = try names.read(&q.file.program.zir, ref, null, &fields);
         var origin: Files.Origin = .empty;
         const member = try s.files.memberType(s.arena, q.file, walk.container, path, &walk.reached, &origin);
         const p = &member.file.program;
@@ -25529,7 +25545,7 @@ const PointerLayout = struct {
         }
         try checkExternField(p, member.ref);
         const scalar = try Program.Scalar.fromRef(member.ref);
-        field.value = .{ .scalar = scalar };
+        if (field) |f| f.value = .{ .scalar = scalar };
         return scalar.layout();
     }
 
@@ -25565,7 +25581,7 @@ const PointerLayout = struct {
                 field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, f.*, &reached);
                 layout.* = field.factory.?.layout;
             } else if (order == .@"extern" and (tag == .decl_val or tag == .field_ptr_load)) {
-                layout.* = try externNamed(q, field, depth);
+                layout.* = try externNamed(q, try p.scalarBody(f.type_body), &walk, field, depth);
             } else if (tag == .array_type) {
                 if (order == .@"extern") try checkExternField(p, f.ty);
                 const array = try p.arrayType(try p.scalarBody(f.type_body));

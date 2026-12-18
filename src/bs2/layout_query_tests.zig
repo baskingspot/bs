@@ -426,6 +426,53 @@ test "file-level field alias selects void without demanding the other arm" {
     try tests.checkFiles(&s, &files, "start", 2);
 }
 
+test "extern union storage follows qualified record payloads across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const U = extern union { small: u8, full: api.Header.Body };
+        \\export fn start() usize {
+        \\    const u = U{ .small = 7 };
+        \\    return @sizeOf(U) * 1000 + @alignOf(U) * 100 + @as(usize, u.small);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Header = extern struct { pub const Body = extern struct { tag: u16 = 0, data: [9]u8 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 12207);
+    files[1].bytes = "pub const Header = extern struct { pub const Body = extern struct { tag: u32, data: [13]u8 }; };";
+    try tests.checkFiles(&s, &files, "start", 20407);
+    files[1].bytes = "pub const Header = extern struct { pub const Body = struct { tag: u32 }; };";
+    try testing.expectError(error.UnsupportedUnionType, s.compileFiles(&files, "start"));
+}
+
+test "inline extern unions lay out named records, backed flags and nullable many pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Flags = packed struct(u16) { bits: u16 };
+        \\const Entry = extern struct { a: u32, b: u32, c: u32 };
+        \\pub const Request = extern struct {
+        \\    head: extern union { flags: Flags, byte: u8 },
+        \\    code: u8,
+        \\    body: extern union { item: Entry, data:
+    ;
+    const suffix = " }, tail: u8 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("api.zig").Request;
+        \\export fn start() usize { return @sizeOf(R) * 10000 + @offsetOf(R, "code") * 100 + @offsetOf(R, "tail"); }
+        },
+        .{ .path = "api.zig", .bytes = prefix ++ "?[*]u8" ++ suffix },
+    };
+    try tests.checkFiles(&s, &files, "start", 320224);
+    inline for (.{ "?[*]allowzero u8", "?[*c]u8", "?*allowzero u8", "?[]u8" }) |invalid| {
+        files[1].bytes = prefix ++ invalid ++ suffix;
+        try testing.expectError(error.UnsupportedUnionType, s.compileFiles(&files, "start"));
+    }
+}
+
 test "selected record includes optional callbacks, computed array and target switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
