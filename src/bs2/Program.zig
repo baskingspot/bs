@@ -1631,17 +1631,19 @@ pub const Record = struct {
         return r.fields[try r.fieldIndex(name)];
     }
 
-    // Constructor calls can allocate separate layouts for one nominal type.
-    // Compare captures within a snapshot, never declaration indices across edits.
+    // By-value and global views can materialize the same declaration twice.
+    // Compare declaration indices only within a snapshot; replay uses same.
     pub fn sameType(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
         if (a.reified) |r| return r.sameType(b.reified orelse return false);
         if (a.kind == .tuple) return a.same(b);
+        if (a.inst != b.inst) return false;
+        if (a.fileOwned() and b.fileOwned()) return a.same(b);
         const left_factory = a.factory orelse return false;
         const right_factory = b.factory orelse return false;
         const x = left_factory.parent orelse left_factory;
         const y = right_factory.parent orelse right_factory;
-        if (a.inst != b.inst or x.args.len != y.args.len or !a.same(b)) return false;
+        if (x.args.len != y.args.len or !a.same(b)) return false;
         if (x.origin == .local) {
             if (x.origin.local.signature_slot == null or y.origin != .local or !std.mem.eql(u8, x.origin.local.prefix, y.origin.local.prefix)) return false;
         } else if (y.origin != .file or x.origin.file != y.origin.file) return false;

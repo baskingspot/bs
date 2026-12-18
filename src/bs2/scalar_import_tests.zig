@@ -534,6 +534,39 @@ test "by-value file parameters replay imported handle layouts" {
     }
 }
 
+test "a union payload accepts a by-value alias of the same file record across layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const file =
+        \\const Handle = @import("types.zig").Handle;
+        \\const Flags = struct { extra: u32 };
+        \\handle: Handle,
+        \\flags: Flags,
+    ;
+    const op = "pub const Op = union(enum) { none, write: Write, pub const Write = struct { file: Alias }; };";
+    const api = "const Alias = @import(\"file.zig\");" ++ op;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const File = @import("file.zig");
+        \\fn take(op: api.Op) u64 { return op.write.file.handle + op.write.file.flags.extra; }
+        \\fn send(f: File) u64 { return take(.{ .write = .{ .file = f } }); }
+        \\export fn start() u64 { return send(.{ .handle = 39, .flags = .{ .extra = 3 } }) + @sizeOf(File); }
+        },
+        .{ .path = "api.zig", .bytes = api },
+        .{ .path = "file.zig", .bytes = file },
+        .{ .path = "other.zig", .bytes = file },
+        .{ .path = "types.zig", .bytes = "pub const Handle = u64;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 58);
+    files[4].bytes = "pub const Handle = u8;";
+    try tests.checkFiles(&s, &files, "start", 50);
+    files[1].bytes = "const Alias = @import(\"other.zig\");" ++ op;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = api;
+    try tests.checkFiles(&s, &files, "start", 50);
+}
+
 test "file records bind methods to the defining file and replay layout edits" {
     const version =
         \\const Self = @This();
