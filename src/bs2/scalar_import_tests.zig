@@ -430,7 +430,7 @@ test "unsupported scalar declarations point to the rejected part across moves an
         inline for (.{
             .{ "const n: ?[3][]const u8 = undefined;", "?[3][]const u8", 10 },
             .{ "const n: u8 = get(42); fn get(x: u8) u8 { return x; }", "get(42)", 18 },
-            .{ "const n = switch (blk: {\n var x = 0; defer x = 1; break :blk x;\n}) { else => |i| i };", "switch", 11 },
+            .{ "const n = switch (@min(1, 2)) {\n 0 => 1,\n else => 2,\n};", "switch", 11 },
         }) |case| {
             const source = prefix ++ case[0];
             try testing.expectError(error.UnsupportedExpression, s.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = source } }, "main"));

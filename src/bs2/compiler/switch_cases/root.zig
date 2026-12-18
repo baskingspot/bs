@@ -53,11 +53,19 @@ pub fn statement(index: Zir.UnwrappedSwitchBlock.Case.Index, tree: frontend.Ast,
             if (std.meta.eql(index, .@"else")) return c.target_expr;
             continue;
         }
-        if ((c.values.len == 1) != (index.kind == .scalar)) continue;
+        const scalar = c.values.len == 1 and tree.nodeTag(c.values[0]) != .switch_range;
+        if (scalar != (index.kind == .scalar)) continue;
         if (ordinal == index.value) return c.target_expr;
         ordinal += 1;
     }
     return error.UnsupportedBody;
+}
+
+pub fn selectFallback(block: Zir.UnwrappedSwitchBlock) !Selection {
+    if (block.prong_infos.len != 0 or block.has_continue or block.has_under) return error.UnsupportedExpression;
+    const arm = block.else_case orelse return error.UnsupportedExpression;
+    if (arm.is_inline or arm.has_tag_capture or arm.capture == .by_ref) return error.UnsupportedExpression;
+    return .{ .body = arm.body, .index = arm.index, .captures_payload = arm.capture == .by_val };
 }
 
 /// Validate the entire label set, but borrow only the selected body. Enum
@@ -264,13 +272,13 @@ const Reader = struct {
     }
 
     fn arm(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
+        if (directExit(r.zir, body, .@"unreachable")) |trap|
+            return .{ .body = body, .result = trap.toRef(), .index = index };
         // Statement lowering visits the whole body, including its stores.
         if (r.mode == .statement) {
             if (try r.result(body, .@"break") != .void_value) return error.UnsupportedBody;
             return .{ .body = body, .result = .void_value, .index = index };
         }
-        if (directExit(r.zir, body, .@"unreachable")) |trap|
-            return .{ .body = body, .result = trap.toRef(), .index = index };
         if (body.len != 0) {
             const last = body[body.len - 1];
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error)
@@ -293,7 +301,7 @@ const Reader = struct {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
-            .dbg_stmt, .int, .int_type, .decl_val, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
+            .dbg_stmt, .int, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
             .typeof_log2_int_type, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
             .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,

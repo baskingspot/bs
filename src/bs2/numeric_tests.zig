@@ -828,14 +828,14 @@ test "padded division checks the quotient only when it is the result" {
         \\export fn calc(a: i8, b: i8, op: u8) i16 {
         \\    const x: i5 = @intCast(a);
         \\    const y: i5 = @intCast(b);
-        \\    if (op == 6) return @divExact(@as(u5, @bitCast(x)), @as(u5, @bitCast(y)));
         \\    switch (op) {
         \\        0 => return @divTrunc(x, y),
         \\        1 => return @divFloor(x, y),
         \\        2 => return @divCeil(x, y),
         \\        3 => return @divExact(x, y),
         \\        4 => return @rem(x, y),
-        \\        else => return @mod(x, y),
+        \\        5 => return @mod(x, y),
+        \\        else => return @divExact(@as(u5, @bitCast(x)), @as(u5, @bitCast(y))),
         \\    }
         \\}
         \\export fn start() i16 { return calc(-16, -1, 4); }

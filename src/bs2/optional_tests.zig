@@ -9,6 +9,56 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional stores carry both the winning value and its index across iterations" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn nearest(xs: []const i16, target: i16) ?usize {
+        \\    if (xs.len == 0) return null;
+        \\    var best = xs[0];
+        \\    var index: usize = 0;
+        \\    for (xs[1..], 0..) |x, i| {
+        \\        if (@abs(x - target) < @abs(best - target)) {
+        \\            best = x;
+        \\            index = i + 1;
+        \\        }
+        \\    }
+        \\    return index;
+        \\}
+        \\export fn start() u8 {
+        \\    var xs = [_]i16{ 9, -5, -3, 2 };
+        \\    const n = nearest(&xs, -4) orelse unreachable;
+        \\    if (n != 1) return 1;
+        \\    if (nearest(&xs, 1) != 3) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "wide optional equality distinguishes absence, zero and high payload bits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\fn get(x: usize) ?usize { if (x == 1) return null; return x; }
+        \\export fn start() u8 {
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    if (get(1) == 0) return 1;
+        \\    if (0 != get(0)) return 2;
+        \\    if (get(1) != get(1)) return 3;
+        \\    if (get(0) == get(1)) return 4;
+        \\    if (get(0) == get(0x8000000000000000)) return 5;
+        \\    if ((get(1) orelse 42) != 42) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s, prefix ++ "const n = get(1) orelse unreachable; if (n == 0) return 1; return 2; }", "start", error.ReachedUnreachable);
+}
+
 test "optional comptime integers preserve absence, sign and precision across calls" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -179,6 +229,33 @@ test "a loop's optional guard can return from the inline callee without returnin
     for ([_]u64{ 11, 122, 333, 644, 1044, 1044 }, 0..) |expected, last| {
         try testing.expectEqual(expected, try graph.execute(&.{last}, &frames, &scratch, .{ .blocks = 64 }, &mem));
     }
+}
+
+test "a guarded assignment calls once per taken arm and cleans up on early return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\var exits: u8 = 0;
+        \\fn next(x: u8) ?u8 {
+        \\    calls += 1;
+        \\    if (x == 'x') return null;
+        \\    return 7;
+        \\}
+        \\fn finish() void { exits += 1; }
+        \\inline fn fold(bytes: []const u8) u8 {
+        \\    defer finish();
+        \\    var sum: u8 = 0;
+        \\    for (bytes) |x| {
+        \\        if (x == '_') { sum += 1; } else { sum += next(x) orelse return sum; }
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = fold("a_bxc");
+        \\    return n + calls * 10 + exits;
+        \\}
+    , "start", 46);
 }
 
 test "optional call guards keep wide payloads and evaluate fallback only on null" {

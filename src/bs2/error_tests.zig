@@ -8,6 +8,206 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "error union if evaluates once and continues a while with the success arm's writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn read(i: u8) !u8 {
+        \\    calls += 1;
+        \\    if (i == 1) return error.Skip;
+        \\    return i + 3;
+        \\}
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        if (read(i)) |n| {
+        \\            sum += n;
+        \\            continue;
+        \\        } else |_| {}
+        \\        sum += 10;
+        \\    }
+        \\    return sum + calls * 20;
+        \\}
+    , "start", 78);
+}
+
+test "for assignments rejoin in parallel and else continue keeps only its own updates" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var exits: u8 = 0;
+        \\fn tick() u8 { exits += 1; return 0; }
+        \\fn fold(bytes: []const u8) u8 {
+        \\    var a: u8 = 1;
+        \\    var b: u8 = 2;
+        \\    for (bytes) |v| {
+        \\        defer _ = tick();
+        \\        if (v == 'a') { a += b; b += 1; } else { b += a; a += 2; }
+        \\        if (v == 'b') { a += 1; } else { b += 3; continue; }
+        \\        a += b;
+        \\    }
+        \\    return a + b + exits * 10;
+        \\}
+        \\export fn start() u8 { return fold("aba"); }
+    , "start", 67);
+    // An iteration-local scalar joins inside the body, never at the header.
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    for ("ab") |c| {
+        \\        var x: u8 = 0;
+        \\        if (c == 'a') { x += 2; } else { x += 3; }
+        \\        if (x != 0) { { sum += x; } }
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 5);
+}
+
+test "captured errors preserve early exits and loop-carried writes through an else-if" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\fn digit(c: u8) ?u8 { if (c > 9) return null; return c; }
+        \\fn scale(x: i8) error{Large}!i8 {
+        \\    const pair = @mulWithOverflow(x, 10);
+        \\    if (pair[1] != 0) return error.Large;
+        \\    return pair[0];
+        \\}
+        \\fn fold(comptime T: type, bytes: []const u8, comptime neg: bool) error{Bad,Large}!T {
+        \\    if (bytes.len == 0) return error.Bad;
+        \\    if (bytes[0] > 9) return error.Bad;
+        \\    const info = @typeInfo(T);
+        \\    const Wide = @Int(info.int.signedness, @max(8, info.int.bits));
+        \\    var x: Wide = 0;
+        \\    for (bytes) |c| {
+        \\        if (x != 0) {
+        \\            x = try scale(x);
+        \\        } else if (neg) {
+        \\            x = -@as(i8, @intCast(digit(c) orelse return error.Bad));
+        \\            continue;
+        \\        }
+        \\        const d: i8 = @intCast(digit(c) orelse return error.Bad);
+        \\        if (neg) x -= d;
+        \\        if (!neg) x += d;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = fold(i8,
+    ;
+    const tail =
+        \\) catch |e| { if (e == error.Bad) return 1; return 2; };
+        \\    return @bitCast(n);
+        \\}
+    ;
+    inline for (.{
+        .{ "\"\\x01\\x02\\x08\", true", 128 },
+        .{ "\"\\x01\\x02\\x07\", false", 127 },
+        .{ "\"\\x01\\x03\\x00\", true", 2 },
+        .{ "\"\\x00\\xff\", true", 1 },
+        .{ "\"\", false", 1 },
+    }) |case| try tests.checkSource(&s, source ++ case[0] ++ tail, "start", case[1]);
+}
+
+test "a guarded loop carries switch writes and propagates a discarded try through a catch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn check(x: u8) !u8 { if (x == 7) return error.Bad; return x; }
+        \\fn sum(bytes: []const u8) !u8 {
+        \\    var total: u8 = 0;
+        \\    for (bytes) |b| {
+        \\        if (b != 0) {
+        \\            if (b == 9) return error.Other;
+        \\            switch (b) { 1 => total += 2, 2 => total += 3, else => _ = try check(b) }
+        \\            total += 1;
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\fn run(bytes: []const u8) u8 {
+        \\    const n = sum(bytes) catch |e| { if (e == error.Bad) return 10; return 20; };
+        \\    return n;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return run(\"\\x07\\x09\"); }", "main", 10);
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return run(\"\\x09\\x07\"); }", "main", 20);
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return run(\"\\x01\\x00\\x02\\x03\"); }", "main", 8);
+}
+
+test "a comptime switch selects the decoder used by a fallible loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Mode = enum { strict, loose };
+        \\fn loose(b: u8) error{Bad}!u8 { if (b == 0) return error.Bad; return b; }
+        \\fn strict(b: u8) error{Bad,Reserved}!u8 {
+        \\    const x = try loose(b);
+        \\    if (x == 7) return error.Reserved;
+        \\    return x;
+        \\}
+        \\fn count(bytes: []const u8, comptime mode: Mode) !usize {
+        \\    const read = switch (mode) { .strict => strict, .loose => loose };
+        \\    var n: usize = 0;
+        \\    var i: usize = 0;
+        \\    while (i < bytes.len) : (i += 1) {
+        \\        const x = try read(bytes[i]);
+        \\        if (x < 128) { n += 1; } else { n += 2; }
+        \\    }
+        \\    return n;
+        \\}
+        \\fn len(b: []const u8) error{Bad}!usize { return count(b, .loose); }
+        \\fn check(b: []const u8) usize {
+        \\    const n = count(b, .strict) catch |e| { if (e == error.Bad) return 10; return 20; };
+        \\    return n;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn main() u8 { if (check(\"\\x00\") != 10) unreachable; return @intCast(check(\"\\x07\")); }", "main", 20);
+    try tests.checkSource(&s, source ++ "export fn main() u8 { const n = len(\"\\x80\\x07\") catch return 0; return @intCast(n); }", "main", 3);
+}
+
+test "a comptime enum selects the errors escaping a statement switch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const impl =
+        \\const Mode = enum { strict, loose };
+        \\fn size(x: u21) !u3 { if (x < 128) return 1; if (x < 256) return 2; return error.Large; }
+        \\fn put(x: u21, out: []u8, comptime mode: Mode) !u3 {
+        \\    const n = try size(x);
+        \\    switch (n) {
+        \\        1 => out[0] = @intCast(x),
+        \\        2...3 => {
+        \\            if (mode == .strict and x == 200) return error.Reserved;
+        \\            out[0] = 1;
+        \\            out[1] = @intCast(x);
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\    return n;
+        \\}
+    ;
+    const main =
+        \\fn check(x: u21) u8 {
+        \\    var out = [_]u8{0,0};
+        \\    const n = write(x, &out) catch |e| { if (e == error.Large) return 3; return 4; };
+        \\    return out[n - 1];
+        \\}
+        \\export fn main() u8 {
+        \\    if (check(256) != 3 or check(201) != 201 or check(42) != 42) unreachable;
+        \\    return check(200);
+        \\}
+    ;
+    try tests.checkSource(&s, impl ++ "fn write(x:u21,b:[]u8) error{Large,Reserved}!u3 { return put(x,b,.strict); }" ++ main, "main", 4);
+    try tests.checkSource(&s, impl ++ "fn write(x:u21,b:[]u8) error{Large}!u3 { return put(x,b,.loose); }" ++ main, "main", 200);
+    try testing.expectError(error.TypeMismatch, s.compile(impl ++ "fn write(x:u21,b:[]u8) error{Large}!u3 { return put(x,b,.strict); }" ++ main, "main"));
+    try testing.expectEqualStrings("'error.Reserved' not a member of destination error set", s.diagnostic.?.reason.lowering);
+}
+
 test "only narrowing observes the imported inferred body across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

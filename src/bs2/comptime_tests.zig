@@ -6,6 +6,49 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "scalar declaration saves a labeled break before cleanup and binds the switch operand" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const answer = switch (out: { var n = ";
+    const suffix = "; defer n = 91; break :out n; }) { else => |v| v + 10 };" ++
+        "export fn start() u8 { return answer; }";
+    try tests.checkSource(&s, prefix ++ "0" ++ suffix, "start", 10);
+    try tests.checkSource(&s, prefix ++ "-7" ++ suffix, "start", 3);
+    try testing.expectError(error.ComptimeError, s.begin(prefix ++ "-7" ++ suffix ++
+        "comptime { if (answer != 4) @compileError(\"wrong result\"); }", "start"));
+    try tests.checkSource(&s, prefix ++ "23" ++ suffix, "start", 33);
+    try tests.checkSource(&s, "const a: u8 = b: { var x: u8 = 6; defer x = 8; x += 3; break :b x; };" ++
+        "export fn start() u8 { return a; }", "start", 9);
+    try tests.checkSource(&s, "fn check(n: u8) void { if (n != 7) unreachable; }" ++
+        "const a: u8 = switch (b: { var n = 4; defer check(n); defer n = 7; break :b n; }) { else => |v| v };" ++
+        "comptime { if (a != 4) @compileError(\"wrong result\"); } export fn start() u8 { return a; }", "start", 4);
+    try testing.expectError(error.ReachedUnreachable, s.begin("fn fail() void { unreachable; }" ++
+        "const a = b: { defer fail(); break :b 5; }; export fn start() u8 { return a; }", "start"));
+}
+
+test "a scalar edit introducing deferred work cannot replay the old declaration reads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const n: u8 = 11;
+        \\    if (lib.scale != 1.25) unreachable;
+        \\    return lib.a + n;
+        \\}
+    };
+    const block = "pub const scale: f32 = out: { break :out 1.25; };" ++
+        "pub const a: u8 = out: { var n = seed; defer n = 92; break :out n; };";
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ "pub const scale: f32 = 1.25; pub const a: u8 = 4;", 15 },
+        .{ block ++ "const seed = 4;", 15 },
+        .{ block ++ "const seed = 7;", 18 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = edit[0] } }, "start", edit[1]);
+        try testing.expectEqual(0, s.committed.?.reused);
+    }
+}
+
 test "comptime slice assignment updates only the selected elements" {
     const source =
         \\fn check(ok: bool) void { @disableInstrumentation(); if (!ok) unreachable; }

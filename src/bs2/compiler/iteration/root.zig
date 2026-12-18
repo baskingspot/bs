@@ -33,24 +33,30 @@ pub const Loop = struct {
 /// borrow the frontend data and, for short bodies, the caller's buffer.
 pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) error{UnsupportedBody}!Loop {
     const syntax = tree.fullFor(stmt) orelse return error.UnsupportedBody;
-    if (tree.language != .zig_0_17 or syntax.inline_token != null or syntax.label_token != null or syntax.ast.else_expr != .none) return error.UnsupportedBody;
+    if (tree.language != .zig_0_17 or syntax.label_token != null or syntax.ast.else_expr != .none) return error.UnsupportedBody;
     const inputs = syntax.ast.inputs;
     const range = tree.nodeTag(inputs[0]) == .for_range;
+    const unroll = syntax.inline_token != null;
+    if (unroll and !range) return error.UnsupportedBody;
     if (inputs.len > 2 or (range and inputs.len != 1)) return error.UnsupportedBody;
     const indexed = inputs.len == 2 and tree.nodeTag(inputs[1]) == .for_range;
     const paired = inputs.len == 2 and !indexed;
 
     const z: Reader = .{ .zir = zir };
-    if (z.tag(loop) != .loop) return error.UnsupportedBody;
+    const loop_tag: Inst.Tag = if (unroll) .block_inline else .loop;
+    const block_tag: Inst.Tag = if (unroll) .block_inline else .block;
+    const repeat_tag: Inst.Tag = if (unroll) .repeat_inline else .repeat;
+    const branch_tag: Inst.Tag = if (unroll) .condbr_inline else .condbr;
+    if (z.tag(loop) != loop_tag) return error.UnsupportedBody;
     const steps = z.block(loop);
-    if (steps.len != 5 or z.tag(steps[0]) != .load or z.tag(steps[1]) != .block or z.tag(steps[2]) != .add_unsafe or z.tag(steps[3]) != .store_node or z.tag(steps[4]) != .repeat) return error.UnsupportedBody;
+    if (steps.len != 5 or z.tag(steps[0]) != .load or z.tag(steps[1]) != block_tag or z.tag(steps[2]) != .add_unsafe or z.tag(steps[3]) != .store_node or z.tag(steps[4]) != repeat_tag) return error.UnsupportedBody;
     const index = steps[0].toRef();
     const inc = z.bin(steps[2]);
     const store = z.bin(steps[3]);
     if (inc.lhs != index or inc.rhs != .one_usize or store.lhs != z.data(steps[0]).un_node.operand or store.rhs != steps[2].toRef()) return error.UnsupportedBody;
 
     const check = z.block(steps[1]);
-    if (check.len != 2 or z.tag(check[0]) != .cmp_lt or z.tag(check[1]) != .condbr) return error.UnsupportedBody;
+    if (check.len != 2 or z.tag(check[0]) != .cmp_lt or z.tag(check[1]) != branch_tag) return error.UnsupportedBody;
     const cmp = z.bin(check[0]);
     const len = cmp.rhs.toIndex() orelse return error.UnsupportedBody;
     if (cmp.lhs != index or z.tag(len) != .for_len) return error.UnsupportedBody;
@@ -122,12 +128,12 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     };
 }
 
-pub const Scope = union(enum) { for_body, while_body: Node, step, inline_assignments };
+pub const Scope = union(enum) { for_body, inline_body, while_body: Node, step };
 
 pub fn isCounter(zir: Zir, store: Inst.Bin) bool {
     const z: Reader = .{ .zir = zir };
     const alloc = store.lhs.toIndex() orelse return false;
-    return store.rhs == .zero_usize and z.tag(alloc) == .alloc and z.data(alloc).un_node.operand == .usize_type;
+    return store.rhs == .zero_usize and (z.tag(alloc) == .alloc or z.tag(alloc) == .alloc_comptime_mut) and z.data(alloc).un_node.operand == .usize_type;
 }
 
 /// AstGen folds a statement's ensure_result_used into the call flags.
@@ -148,7 +154,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
     var n: usize = 0;
     var pos: usize = 0;
     while (pos < body.len) : (pos += 1) {
-        if (scope == .while_body or scope == .for_body) {
+        if (scope != .step) {
             while (n < statements.len and tree.nodeTag(statements[n]) == .@"defer") : (n += 1) {
                 const action = tree.nodeData(statements[n]).node;
                 if (tree.nodeTag(action) != .assign) return error.UnsupportedBody;
@@ -164,9 +170,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         }
         if (n == statements.len) return error.UnsupportedBody;
         const stmt = statements[n];
-        if (scope == .inline_assignments) {
-            if (tag != .store_node or !assignment(tree, stmt)) return error.UnsupportedBody;
-        } else if (tag == .store_to_inferred_ptr) {
+        if (tag == .store_to_inferred_ptr) {
             if (scope == .step or tree.nodeTag(stmt) != .simple_var_decl or pos + 2 >= body.len) return error.UnsupportedBody;
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
             const resolved = body[pos + 1];
@@ -188,9 +192,13 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             continue;
         } else if (tag == .ensure_result_used and scope == .while_body and (counter or tree.fullWhile(stmt) != null)) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-            const expected: Inst.Tag = if (counter or tree.fullWhile(stmt).?.inline_token == null) .loop else .block_inline;
+            const token = if (counter) tree.fullFor(stmt).?.inline_token else tree.fullWhile(stmt).?.inline_token;
+            const expected: Inst.Tag = if (token == null) .loop else .block_inline;
             if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(scope.while_body) != stmt) return error.UnsupportedBody;
             counter = false;
+        } else if (scope == .inline_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
+            const guard = tree.nodeData(stmt).node;
+            if (!simpleIf(tree, guard, true) or !guardedExit(tree, guard)) return error.UnsupportedBody;
         } else if (!matches(tree, stmt, tag, scope != .step)) return error.UnsupportedBody;
         n += 1;
     }
@@ -211,18 +219,21 @@ pub fn assignment(tree: Ast, node: Node) bool {
     };
 }
 
+pub fn guardedExit(tree: Ast, node: Node) bool {
+    if (tree.nodeTag(node) != .if_simple) return false;
+    const expr = tree.ifSimple(node).ast.then_expr;
+    var buf: [2]Node = undefined;
+    const body = tree.blockStatements(&buf, expr) orelse &.{expr};
+    if (body.len != 1) return false;
+    return tree.nodeTag(body[0]) == .@"break" or tree.nodeTag(body[0]) == .@"continue";
+}
+
 pub fn simpleIf(tree: Ast, node: Node, loop_body: bool) bool {
     if (tree.nodeTag(node) != .if_simple) return false;
     const branch = tree.ifSimple(node);
     if (branch.payload_token != null) return false;
     var buf: [2]Node = undefined;
     const action = if (tree.blockStatements(&buf, branch.ast.then_expr)) |stmts| blk: {
-        if (loop_body and stmts.len > 1 and tree.nodeTag(stmts[stmts.len - 1]) == .@"return") {
-            for (stmts[0 .. stmts.len - 1]) |stmt| {
-                if (!matches(tree, stmt, .dbg_var_val, true)) return false;
-            }
-            return true;
-        }
         if (stmts.len != 1) return false;
         break :blk stmts[0];
     } else branch.ast.then_expr;
@@ -242,7 +253,7 @@ fn matches(tree: Ast, node: Node, tag: Inst.Tag, loop_body: bool) bool {
         .builtin_call => return loop_body and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call"),
         .store_node => return assignment(tree, node),
         .ensure_result_non_error => return loop_body and tree.nodeTag(node) == .assign,
-        .ensure_result_used => return (loop_body and tree.nodeTag(node) == .@"try") or simpleIf(tree, node, loop_body),
+        .ensure_result_used => return if (loop_body) tree.nodeTag(node) == .@"try" or tree.fullIf(node) != null else simpleIf(tree, node, false),
         .dbg_var_val => {
             if (tree.nodeTag(node) != .simple_var_decl) return false;
             const local = tree.simpleVarDecl(node);
@@ -281,7 +292,8 @@ const Reader = struct {
     }
 
     fn voidBreak(z: Reader, i: Inst.Index, target: Inst.Index) bool {
-        if (z.tag(i) != .@"break") return false;
+        const expected: Inst.Tag = if (z.tag(target) == .block_inline) .break_inline else .@"break";
+        if (z.tag(i) != expected) return false;
         const br = z.data(i).@"break";
         return br.operand == .void_value and z.zir.extraData(Inst.Break, br.payload_index).data.block_inst == target;
     }

@@ -6,6 +6,25 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "target byte order arguments retain std.lang.Endian identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const platform = @import("builtin");
+        \\const native = platform.cpu.arch.endian();
+        \\fn read(order: Order) u8 { return if (order == .little) 42 else 7; }
+        \\export fn start() u8 { return read(native); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = body ++ "const Order = @import(\"std\").lang.Endian;" },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Endian = enum { big, little };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = body ++ "const Order = enum { big, little };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "imported enum constants replay both the selected member and its definition" {
     var s = Session.init(gpa);
     defer s.deinit();

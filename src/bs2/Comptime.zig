@@ -53,7 +53,7 @@ pub fn raiseQuota(ctx: *Comptime, requested: u32) void {
     ctx.quota = requested;
 }
 
-pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value {
+pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index) anyerror!Value {
     // Nested explicit expressions recurse through Sema. Ordinary recursion
     // uses the interpreter's bounded frame stack instead of the host stack.
     if (ctx.depth == 8) return error.DepthExceeded;
@@ -64,7 +64,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
     const a = arena.allocator();
     var graph: Graph = .{ .arena = a };
     var ty: Result = undefined;
-    const wrapper = try graph.lower(parent, parent.caller, .{ .wrapper = .{ .root = root, .ty = &ty } });
+    const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .ty = &ty } });
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);

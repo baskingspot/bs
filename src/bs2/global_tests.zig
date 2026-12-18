@@ -199,6 +199,28 @@ test "fallthrough leaves only the innermost scope and reads deferred arguments a
     try testing.expectError(error.TypeMismatch, s.compile("fn fail() !u8 { return error.Bad; } export fn start() u8 { for (0..2) |_| _ = fail(); return 0; }", "start"));
 }
 
+test "inline ranges leave each iteration before repeating or breaking" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var events: usize = 0;
+        \\fn mark(id: usize) usize { events = events * 10 + id; return events; }
+        \\export fn start() u8 {
+        \\    {
+        \\        defer _ = mark(9);
+        \\        inline for (1..6) |i| {
+        \\            defer _ = mark(i);
+        \\            if (i == 2) continue;
+        \\            if (i == 3) { break; }
+        \\            _ = mark(4);
+        \\        }
+        \\        _ = mark(5);
+        \\    }
+        \\    return @intFromBool(events == 412359);
+        \\}
+    , "start", 1);
+}
+
 test "unsupported scopes cannot bypass cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

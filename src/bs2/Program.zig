@@ -1314,11 +1314,18 @@ pub const Signature = struct {
         sig.scalars[index] = ty.elem;
     }
 
+    pub fn namedComptime(p: *const Program, param: generic.Parameter) bool {
+        if (!param.is_comptime or param.ty != .ref) return false;
+        return p.tag(param.ty.ref.toIndex() orelse return false) == .decl_val;
+    }
+
     // Resolve from left to right, both while emitting arguments and when
     // replaying their saved type choices against a new declaration.
     pub fn specialize(sig: *Signature, p: *const Program, param: generic.Parameter, index: usize, slots: usize, resolver: anytype) !void {
         const arg = sig.instance[index];
         if (arg == .enum_arg) {
+            // Named enums are resolved and observed when binding the instance.
+            if (namedComptime(p, param)) return;
             if (!param.is_comptime or param.ty != .enum_decl) return error.UnsupportedSignature;
             // A saved name survives reordering, but removal must recheck the call site.
             for (p.zir.getEnumDecl(param.ty.enum_decl).field_names) |field| {
@@ -1900,7 +1907,10 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             if (result_ref != i.toRef()) return error.UnsupportedExpression;
             result_ref = cast.operand;
         },
-        .block => if (result_ref != i.toRef()) return error.UnsupportedExpression,
+        .block => if (result_ref != i.toRef()) {
+            const consumer = result_ref.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(consumer) != .switch_block or p.zir.getSwitchBlock(consumer).main_operand != i.toRef()) return error.UnsupportedExpression;
+        },
         .switch_block, .has_decl, .enum_literal, .dbg_stmt => {},
         .validate_struct_init_ty, .struct_init, .struct_init_empty, .struct_init_field_type, .decl_literal => {},
         .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
@@ -2040,7 +2050,7 @@ pub fn breakTarget(p: *const Program, inst: Inst.Index) !Inst.Index {
     return p.exitTarget(inst, .@"break");
 }
 
-fn exitTarget(p: *const Program, inst: Inst.Index, expected: Inst.Tag) !Inst.Index {
+pub fn exitTarget(p: *const Program, inst: Inst.Index, expected: Inst.Tag) !Inst.Index {
     if (p.tag(inst) != expected) return error.UnsupportedBody;
     const br = p.data(inst).@"break";
     return p.zir.extraData(Inst.Break, br.payload_index).data.block_inst;
@@ -2050,7 +2060,7 @@ pub const IfStatement = struct { condition: Inst.Ref, action: Inst.Index, yes: [
 
 /// Only a break to the if's own block rejoins after an assignment.
 pub fn ifStatement(p: *const Program, inst: Inst.Index) !IfStatement {
-    const block = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+    const block = (try p.typeOperand(p.data(inst).un_node.operand)).toIndex() orelse return error.UnsupportedBody;
     return p.ifBlock(block);
 }
 
@@ -2120,9 +2130,10 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const target = try p.exitTarget(last, exit_tag);
     if (!(ends_break and produces_value) and p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
     if (target != (if (ends_break) i else cond.yes[0])) return error.UnsupportedBody;
-    if (unroll and (produces_value or terminal)) return error.UnsupportedBody;
-    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], if (unroll) .inline_assignments else .{ .while_body = baseline });
-    try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, if (unroll) .inline_assignments else .step);
+    if (unroll and produces_value) return error.UnsupportedBody;
+    const scope: iteration.Scope = if (unroll) .inline_body else .{ .while_body = baseline };
+    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], scope);
+    try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, .step);
     return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback };
 }
 

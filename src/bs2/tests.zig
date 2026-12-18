@@ -2535,6 +2535,72 @@ test "nested loops seed fresh counters from each row and expand inline updates i
     };
 }
 
+test "inline ranges rebind captures and locals, carrying only outer effects" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(
+        \\export fn score(rows: usize) usize {
+        \\    var row: usize = 0;
+        \\    var x: usize = 0;
+        \\    while (row < rows) : (row += 1) {
+        \\        inline for (0..2) |_| {
+        \\            const next = x * 10 + row + 1;
+        \\            x = next;
+        \\        }
+        \\    }
+        \\    inline for (2..5) |i| {
+        \\        var digit: usize = i;
+        \\        digit += 1;
+        \\        x = x * 10 + digit;
+        \\    }
+        \\    inline for (0..5) |j| {
+        \\        const width = 8 / (1 << j);
+        \\        comptime if (width < 4) break;
+        \\        x = x * 10 + width;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn answer() usize { return score(2); }
+    , "answer");
+    const replay = try s.state.building.units.get("score").?.state.ready.prepareReplay();
+    var scratch: [128]u64 = undefined;
+    for ([_]u64{ 34584, 1134584, 112234584 }, 0..) |expected, rows| {
+        try testing.expectEqual(expected, try replay.execute(&.{rows}, &.{}, &scratch, 256));
+    }
+}
+
+test "inline ranges charge only taken back edges and reject runtime control" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix = "export fn answer() usize { inline for (0..1000) |_| {} ";
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "inline for (0..1) |_| {} return 0; }", "answer"));
+    try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
+    try s.begin("export fn answer() usize { @setEvalBranchQuota(1001); inline for (0..1001) |_| {} return 0; }", "answer");
+    s.cancel();
+    const runtime = "export fn answer() usize { return run(1); } fn run(n: usize) usize { ";
+    try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..n) |_| {} return n; }", "answer"));
+    try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..2) |i| { comptime if (n == i) break; } return n; }", "answer"));
+    try s.begin(prefix ++
+        \\    var x: usize = 1;
+        \\    inline for (2..2) |_| @compileError("empty");
+        \\    inline for (3..9000) |i| {
+        \\        x += i;
+        \\        if (i == 3) break;
+        \\        x += 100;
+        \\    }
+        \\    inline for (5..9000) |i| { x *= i; break; }
+        \\    return x;
+        \\}
+    , "answer");
+    const replay = try s.state.building.units.get("answer").?.state.ready.prepareReplay();
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(20, try replay.execute(&.{}, &.{}, &scratch, 64));
+}
+
 test "inline while needs a known condition and charges the backwards branch quota" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -2556,6 +2622,56 @@ test "inline while needs a known condition and charges the backwards branch quot
     ;
     try testing.expectError(error.UnsupportedCondition, s.begin(prefix ++ "j < total" ++ suffix, "answer"));
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "j < 1001" ++ suffix, "answer"));
+}
+
+test "inline while preserves comptime integers and emits each runtime call" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try checkSource(&s,
+        \\export fn answer() u8 {
+        \\    comptime var i = -2;
+        \\    comptime var sum = 7;
+        \\    inline while (i < 5) : (i += 2) sum += i;
+        \\    return sum;
+        \\}
+    , "answer", 11);
+    try checkSource(&s,
+        \\export fn answer() u8 {
+        \\    comptime var n = 0;
+        \\    inline for (0..3) |_| { n += 1; }
+        \\    var digits: u8 = 0;
+        \\    inline while (n < 9) : (n += 1) {
+        \\        const digit: u8 = n;
+        \\        if (n == 4) continue;
+        \\        if (n == 6) break;
+        \\        digits = digits * 10 + digit;
+        \\    }
+        \\    return digits + n;
+        \\}
+    , "answer", 41);
+    try checkSource(&s,
+        \\export fn answer() u8 {
+        \\    const S = struct {
+        \\        noinline fn append(n: *u8, digit: u8) void { n.* = n.* * 10 + digit; }
+        \\    };
+        \\    var n: u8 = 0;
+        \\    comptime var i: u8 = 1;
+        \\    inline while (i < 4) : (i += 1) {
+        \\        @call(.auto, S.append, .{ &n, i });
+        \\    }
+        \\    return n;
+        \\}
+    , "answer", 123);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\export fn answer() u8 { return choose(true); }
+        \\fn choose(flag: bool) u8 {
+        \\    comptime var n = 1;
+        \\    if (flag) { n += 1; }
+        \\    return n;
+        \\}
+    , "answer"));
 }
 
 test "while restarts a string for and carries its writes across local exits" {

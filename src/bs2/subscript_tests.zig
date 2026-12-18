@@ -129,6 +129,95 @@ test "a guarded store evaluates its index and value only on the taken edge" {
     }
 }
 
+test "guarded stores use successive indices across both loop headers" {
+    const source =
+        \\export fn probe(start: usize, take: usize) usize {
+        \\    var data = [_]usize{ 7, 8, 9 };
+        \\    var used = start;
+        \\    var sum: usize = 0;
+        \\    var row: usize = 0;
+        \\    while (row < 2) : (row += 1) {
+        \\        for (0..2) |col| {
+        \\            const i = row * 2 + col;
+        \\            if (i < take) {
+        \\                data[used] = i + 1;
+        \\                used += 1;
+        \\                sum += data[used - 1];
+        \\            }
+        \\        }
+        \\    }
+        \\    return sum * 10000 + used * 1000 + data[0] * 100 + data[1] * 10 + data[2];
+        \\}
+        \\export fn main() usize { return probe(0, 3); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(source, "main");
+    var frames: [1]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..5) |start| for (0..5) |take| {
+        mem.reset();
+        const result = graph.execute(&.{ start, take }, &frames, &scratch, .{ .blocks = 64 }, &mem);
+        if (take != 0 and start + take > 3) {
+            try testing.expectError(error.OutOfBounds, result);
+            continue;
+        }
+        var data = [_]usize{ 7, 8, 9 };
+        for (0..take) |i| data[start + i] = i + 1;
+        const sum = take * (take + 1) / 2;
+        try testing.expectEqual(sum * 10000 + (start + take) * 1000 + data[0] * 100 + data[1] * 10 + data[2], try result);
+    };
+}
+
+test "paired search carries each inline update through break to the scalar tail" {
+    const bytes = "abacdefghai";
+    const source =
+        \\fn find(slice: []const u8, start: usize, value: u8) ?usize {
+        \\    if (start >= slice.len) return null;
+        \\    var i = start;
+        \\    if (i + 2 < slice.len) {
+        \\        while (true) {
+        \\            inline for (0..2) |_| {
+        \\                const c = slice[i];
+        \\                if (c == value) return i;
+        \\                i += 1;
+        \\            }
+        \\            if (i + 2 >= slice.len) break;
+        \\        }
+        \\    }
+        \\    for (slice[i..], i..) |c, j| {
+        \\        if (c == value) return j;
+        \\    }
+        \\    return null;
+        \\}
+        \\export fn probe(n: usize, start: usize, value: u8) usize {
+    ++ "const bytes: []const u8 = \"" ++ bytes ++ "\";" ++
+        \\    return find(bytes[0..n], start, value) orelse 255;
+        \\}
+        \\export fn main() usize { return probe(11, 1, 'h'); }
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(source, "main");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var initial = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &initial);
+    for (0..bytes.len + 1) |n| for (0..n + 2) |start| for ("abcdefghi!") |value| {
+        var mem = initial;
+        var i = start;
+        while (i < n and bytes[i] != value) i += 1;
+        const expected = if (i < n) i else 255;
+        try testing.expectEqual(expected, try graph.execute(&.{ n, start, value }, &frames, &scratch, .{ .blocks = 64 }, &mem));
+    };
+}
+
 test "a slice cursor snapshots the old view and carries both words through reslicing" {
     const source =
         \\fn advance(buf: []u16, skip: bool, n: usize) []u16 {

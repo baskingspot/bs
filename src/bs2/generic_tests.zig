@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime enum switches select imported generic functions across replay" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const ops = @import("ops.zig");
+        \\fn apply(comptime mode: enum { up, down }, x: u8) u8 {
+        \\    const op = switch (mode) { .up => ops.inc, .down => ops.dec };
+        \\    return op(u8, x);
+        \\}
+        \\export fn start() u8 { return apply(.up, 3) * 10 + apply(.down, 7); }
+    };
+    const ops =
+        \\pub fn inc(comptime T: type, x: T) T { return x + 1; }
+        \\pub fn dec(comptime T: type, x: T) T { return x - amount; }
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{ root, .{ .path = "ops.zig", .bytes = ops ++ "\nconst amount = 1;" } }, "start", 46);
+    try tests.checkFiles(&s, &.{ root, .{ .path = "ops.zig", .bytes = ops ++ "\nconst amount = 3;" } }, "start", 44);
+    // Only dec reads amount. Both apply specializations, inc and start survive.
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
 test "dependent parameters preserve signedness and logical width across replay" {
     const helper =
         \\fn check(comptime T: type, lhs: T, rhs: T, expected: T) !void {
@@ -33,6 +56,46 @@ test "dependent parameters preserve signedness and logical width across replay" 
     try testing.expectEqual(4, s.committed.?.units.count());
     try tests.checkSource(&s, "const moved = 0;\n" ++ helper ++ caller, "start", 5);
     try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "constant switch demands only the selected generic function and follows imported aliases" {
+    const root =
+        \\const math = @import("math.zig");
+        \\const Sign = enum { pos, neg };
+        \\fn apply(x: u8) u8 {
+        \\    const sign: Sign = if (math.mode == 0) .pos else .neg;
+        \\    const add = switch (sign) { .pos => math.add, .neg => math.sub };
+        \\    return add(u8, x, 7) catch 0;
+        \\}
+        \\export fn start() u8 { return apply(34); }
+    ;
+    const ops: Session.Source = .{ .path = "ops.zig", .bytes =
+        \\pub fn add(comptime T: type, a: T, b: T) error{Overflow}!T {
+        \\    const sum = @addWithOverflow(a, b);
+        \\    if (sum[1] != 0) return error.Overflow;
+        \\    return sum[0];
+        \\}
+        \\pub fn sub(comptime T: type, a: T, b: T) error{Overflow}!T {
+        \\    const diff = @subWithOverflow(a, b);
+        \\    if (diff[1] != 0) return error.Overflow;
+        \\    return diff[0];
+        \\}
+    };
+    const math = "const ops = @import(\"ops.zig\"); pub const add = ops.add; pub const sub = ";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ math ++ "ops.missing; pub const mode: u8 = 0;", 41, 0 },
+        .{ math ++ "ops.sub; pub const mode: u8 = 0;", 41, 3 },
+        .{ math ++ "ops.sub; pub const mode: u8 = 1;", 27, 1 },
+        .{ math ++ "ops.add; pub const mode: u8 = 1;", 41, 2 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "math.zig", .bytes = edit[0] }, ops }, "start", edit[1]);
+        try testing.expectEqual(3, s.committed.?.units.count());
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
 }
 
 test "local records borrow slices and bind callbacks per specialization across edits" {

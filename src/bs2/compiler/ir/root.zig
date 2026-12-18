@@ -619,20 +619,29 @@ pub const Function = struct {
             // A loop falls through on its guard's false edge. The final
             // repeat has already proved the path from header to guard.
             const prev = f.blocks[arm - 1].exit;
-            if (prev == .repeat) {
+            if (prev == .repeat and prev.repeat.target >= first) {
                 const loop = f.values[f.start(prev.repeat.target)].kind.loop_param;
-                if (loop.back != arm - 1 or f.blocks[loop.guard].exit.branch.no != arm) return error.InvalidRef;
-                arm = loop.entry;
-                continue;
+                if (loop.back == arm - 1) {
+                    if (f.blocks[loop.guard].exit.branch.no != arm) return error.InvalidRef;
+                    arm = loop.entry;
+                    continue;
+                }
             }
             // A guarded return can itself branch (e.g. return x.?). All
             // branches are forward, so a closed tree of returns and traps
             // leaves only the guard's false edge reaching the continuation.
+            // An inline return can also leave this arm by repeating an
+            // enclosing loop. validateTransfer already checked its arguments.
             const split_at = try f.parent(arm);
             const guard = f.blocks[split_at].exit;
             if (guard != .branch or guard.branch.yes != split_at + 1 or guard.branch.no != arm) return error.InvalidRef;
             for (f.blocks[split_at + 1 .. arm]) |block| switch (block.exit) {
                 .trap, .ret => {},
+                .repeat => |back| {
+                    // A failed try can leave the current loop before the join.
+                    const loop = f.values[f.start(back.target)].kind.loop_param;
+                    if (loop.guard >= first or loop.back < last) return error.InvalidRef;
+                },
                 .branch => |b| if (b.yes >= arm or b.no >= arm) return error.InvalidRef,
                 else => return error.InvalidRef,
             };
