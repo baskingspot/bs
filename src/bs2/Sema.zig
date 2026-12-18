@@ -1998,8 +1998,8 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
         }
         count += 1;
         s.location = p.lines.location(tree.tokenStart(tree.firstToken(stmt))).?;
-        if (tree.nodeTag(stmt) == .simple_var_decl) {
-            const local = tree.simpleVarDecl(stmt);
+        if (tree.nodeTag(stmt) == .simple_var_decl or tree.nodeTag(stmt) == .local_var_decl) {
+            const local = tree.fullVarDecl(stmt).?;
             if (local.comptime_token != null) return error.UnsupportedBody;
             if (tree.tokenTag(local.ast.mut_token) == .keyword_const) {
                 if (p.tag(i) == .validate_ptr_array_init or p.tag(i) == .validate_ptr_struct_init) {
@@ -2053,6 +2053,13 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     else => return error.UnsupportedBody,
                 };
                 const ptr = store.lhs.toIndex() orelse return error.UnsupportedBody;
+                if (extendedAlloc(p, ptr)) {
+                    const a = try s.alignedLocal(ptr, true);
+                    const initial = try s.typedAggregate(a.ty orelse return error.UnsupportedBody, store.rhs, &components) orelse return error.UnsupportedBody;
+                    try s.bindMutableAggregate(store.lhs, initial);
+                    try s.alignAggregate(s.locals.getPtr(store.lhs) orelse return error.UnsupportedBody, a);
+                    continue;
+                }
                 if (p.tag(ptr) != .alloc_comptime_mut) return error.UnsupportedBody;
                 const target = p.data(ptr).un_node.operand;
                 if (target == .type_type) {
@@ -4606,7 +4613,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             const mutable = p.tag(ptr) == .alloc_mut or extendedAlloc(p, ptr);
             if (mutable or p.tag(ptr) == .make_ptr_const) {
                 const alloc = if (mutable) ptr else p.data(ptr).un_node.operand.toIndex() orelse return unsupported;
-                const aligned = if (extendedAlloc(p, alloc)) try s.alignedLocal(alloc) else null;
+                const aligned = if (extendedAlloc(p, alloc)) try s.alignedLocal(alloc, false) else null;
                 if (aligned == null and !mutable and p.tag(alloc) != .alloc) return unsupported;
                 const ty = if (aligned) |a| a.ty orelse return unsupported else p.data(alloc).un_node.operand;
                 if (store) |assignment| if (assignment.lhs != alloc.toRef()) return unsupported;
@@ -4664,7 +4671,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         try s.bindComptimeType(ref, try s.typeInitializer(init_store.rhs));
                         continue;
                     }
-                    if (try s.bindComptimeRecord(ref, init_node, target, init_store.rhs)) continue;
+                    if (try s.bindComptimeRecord(ref, init_node, target, init_store.rhs, null)) continue;
                     if (addressed_comptime and init_store.rhs == .undef) {
                         if (try s.zeroStorage(target, ref)) |value| {
                             try s.locals.put(s.arena, ref, value);
@@ -4704,12 +4711,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 .resolve_inferred_alloc => blk: {
                     if (init_store.lhs != p.data(ptr).un_node.operand) return unsupported;
                     const alloc = init_store.lhs.toIndex() orelse return unsupported;
+                    const aligned = if (extendedAlloc(p, alloc)) try s.alignedLocal(alloc, addressed_comptime) else null;
                     if (addressed_comptime) {
-                        if (p.tag(alloc) != .alloc_inferred_comptime_mut) return unsupported;
-                        if (try s.bindComptimeRecord(ref, init_node, null, init_store.rhs)) continue;
+                        if (aligned == null and p.tag(alloc) != .alloc_inferred_comptime_mut) return unsupported;
+                        if (try s.bindComptimeRecord(ref, init_node, null, init_store.rhs, if (aligned) |a| a.alignment else null)) continue;
+                        if (aligned != null) return unsupported;
                     }
-                    if (extendedAlloc(p, alloc)) {
-                        const a = try s.alignedLocal(alloc);
+                    if (aligned) |a| {
                         if (a.ty != null) return unsupported;
                         if (try s.inferVariable(ref, init_store.rhs)) |v| {
                             try s.bindAlignedScalar(ref, a, v);
@@ -16016,7 +16024,18 @@ const PointerCast = struct {
             const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
             return .{ .pointer = .{ .ptr = ptr, .ty = child.integer, .writable = false, .local_storage = false } };
         }
-        if (s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or !source.pointer.is_volatile)) {
+        // A fixed byte array proves the runtime load fits without relying on
+        // the layout of an enclosing record. Comptime checks the allocation.
+        const byte_array = target == .single_pointer and source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.byte);
+        const interpreted = s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or !source.pointer.is_volatile);
+        if (byte_array or interpreted) {
+            // A byte slice can report a size without reading an auto-layout
+            // record. Reinterpreting the record itself needs a defined layout.
+            if (source == .record and source.record.ty.kind == .auto) return error.TypeMismatch;
+            if (!interpreted) {
+                const seq = source.sequence;
+                if (child.layout().size > try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel)) return error.TypeMismatch;
+            }
             if (source == .pointer and source.pointer.ty.bits() != source.pointer.element().layout().size * 8) return error.UnsupportedExpression;
             if (child.integer.bits() != child.layout().size * 8) return error.TypeMismatch;
             const info: Program.Result.Slice = .{ .elem = .{ .scalar = child }, .passing = .forMany(!writable, false), .alignment = alignment };
@@ -16195,11 +16214,11 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
 
 const AlignedLocal = struct { ty: ?Inst.Ref, alignment: std.mem.Alignment, is_const: bool };
 
-fn alignedLocal(s: *Sema, alloc: Inst.Index) !AlignedLocal {
+fn alignedLocal(s: *Sema, alloc: Inst.Index, in_comptime: bool) !AlignedLocal {
     const p = &s.file.program;
     const ext = p.data(alloc).extended;
     const flags: Inst.AllocExtended.Small = @bitCast(ext.small);
-    if (!flags.has_align or flags.is_comptime) return error.UnsupportedBody;
+    if (!flags.has_align or flags.is_comptime != in_comptime) return error.UnsupportedBody;
     const extra = p.zir.extraData(Inst.AllocExtended, ext.operand);
     const refs = p.zir.refSlice(extra.end, if (flags.has_type) 2 else 1);
     return .{
@@ -20677,7 +20696,7 @@ pub fn elementTarget(s: *const Sema, lhs: Inst.Ref) ?Inst.Bin {
     return target;
 }
 
-fn bindComptimeRecord(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index, declared: ?Inst.Ref, operand: Inst.Ref) !bool {
+fn bindComptimeRecord(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index, declared: ?Inst.Ref, operand: Inst.Ref, alignment: ?std.mem.Alignment) !bool {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     const initializer = p.tree.fullStructInit(&buf, node) orelse return false;
@@ -20695,7 +20714,7 @@ fn bindComptimeRecord(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index, declared: ?
     if (elem != .record or (declared != null and initializer.ast.type_expr.unwrap() != null and !std.meta.eql(try s.recordElement(literal.ty), elem))) return error.TypeMismatch;
     for (elem.record.fields) |field| if (field.fixed or field.ty != .scalar) return error.UnsupportedBody;
     const initial = try s.evaluation.evaluate(s, s.caller, rhs, .{ .ty = elem.record, .local = true });
-    try s.locals.put(s.arena, ref, .{ .record_state = .{ .value = initial.result.record, .runtime_depth = s.runtime_depth } });
+    try s.locals.put(s.arena, ref, .{ .record_state = .{ .value = initial.result.record, .runtime_depth = s.runtime_depth, .alignment = alignment } });
     return true;
 }
 
@@ -22302,6 +22321,7 @@ fn storeElement(s: *Sema, store: Inst.Bin, dest: Local) !void {
 const RecordState = struct {
     value: *Comptime.RecordOutput,
     runtime_depth: u32,
+    alignment: ?std.mem.Alignment,
 
     // A cast can rename a word, but cannot expose padding or split or
     // combine words. The evaluator retains no byte image of the record.
@@ -22407,7 +22427,7 @@ fn comptimeAddress(s: *Sema, ref: Inst.Ref) !?ComptimeAddress {
     if (!target.passing.isSingle() or target.passing.isVolatile()) return error.UnsupportedExpression;
     const writable = target.passing.writableSingle();
     const elem = try s.recordElement(target.elem);
-    if (elem.layout().alignment > ty.layout.alignment or elem.layout().size > ty.layout.size) return error.TypeMismatch;
+    if (elem.layout().alignment > alignmentBytes(.{ .record = ty }, obj.record_state.alignment) or elem.layout().size > ty.layout.size) return error.TypeMismatch;
     if (elem == .scalar) {
         const word = try obj.record_state.project(0, elem.scalar, writable);
         return word;

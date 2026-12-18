@@ -295,6 +295,25 @@ test "comptime field and cast aliases share storage while loads snapshot it" {
     , "start", 23);
 }
 
+test "an extern view uses the comptime variable's declared alignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const Source = extern struct { a: u16, b: u16, c: u8 };
+        \\    const View = extern struct { prefix: u32 align(2), tail: u8 };
+        \\    comptime var src align(
+    ;
+    const tail =
+        \\) = Source{ .a = 7, .b = 23, .c = 89 };
+        \\    const view: *const View = @ptrCast(&src);
+        \\    return view.tail;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "2" ++ tail, "start", 89);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "1" ++ tail, "start"));
+}
+
 test "comptime field and cast aliases cannot escape or write runtime data" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1687,6 +1706,53 @@ test "a declaration shares the backwards branch quota and can only raise it" {
     try s.begin(helpers ++ outer ++ "998" ++ inner, "start");
     s.cancel();
     try testing.expectError(error.BranchQuotaExceeded, s.begin(helpers ++ outer ++ "999" ++ inner, "start"));
+}
+
+test "a byte field projects the same unaligned word at runtime and comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn read() u32 {
+        \\    const S = struct { bytes: [6:0]u8 };
+        \\    const obj = S{ .bytes = "!ABCD?".* };
+        \\    return @as(
+    ;
+    const tail =
+        \\)).*;
+        \\}
+        \\export fn start() u32 {
+        \\    const word = comptime read();
+        \\    if (word != 0x44434241) unreachable;
+        \\    return read();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "*align(1) const u32, @ptrCast(obj.bytes[1..5]" ++ tail, "start", 0x44434241);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const u32, @ptrCast(obj.bytes[1..5]" ++ tail, "start"));
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "*align(1) const u32, @ptrCast(obj.bytes[4..6]" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 { comptime {
+        \\    const S = struct { a: u8, b: u8 };
+        \\    var obj = S{ .a = 5, .b = 4 };
+        \\    const word = @as(*align(1) const u16, @ptrCast(&obj));
+        \\    _ = word.*;
+        \\} return 42; }
+    , "start"));
+}
+
+test "comptime stores into an aligned byte buffer preserve neighboring bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 { comptime {
+        \\    var buf: [8]u8 align(4) = undefined;
+        \\    const word = @as(*u32, @ptrCast(&buf));
+        \\    word.* = 0xa1b2c3d4;
+        \\    @memcpy(buf[4..7], "xyz");
+        \\    if (buf[0] != 0xd4 or buf[3] != 0xa1 or buf[4] != 'x' or buf[6] != 'z') unreachable;
+    ;
+    const end = " } return 42; }";
+    try tests.checkSource(&s, head ++ end, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "_ = buf[7];" ++ end, "start"));
 }
 
 test "comptime integer pointer views alias the original cell in both directions" {
