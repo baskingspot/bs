@@ -5,6 +5,28 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported byte slices relink changed bytes and invalidate changed lengths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const cfg = @import("config.zig");
+        \\export fn main() usize { return cfg.label.len + cfg.label[0]; }
+    };
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ "pub const label: []const u8 = \"ab\";", 99, 0 },
+        .{ "pub const label: []const u8 = \"zb\";", 124, 1 },
+        .{ "pub const label: []const u8 = \"zbc\";", 125, 0 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "config.zig", .bytes = edit[0] } }, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+
+    // Coercing the literal to a slice removes access to its trailing zero.
+    const last: Session.Source = .{ .path = "root.zig", .bytes = "export fn main() u8 { return @import(\"config.zig\").label[2]; }" };
+    try tests.checkFiles(&s, &.{ last, .{ .path = "config.zig", .bytes = "pub const label = \"ab\";" } }, "main", 0);
+    try testing.expectError(error.IndexOutOfBounds, s.compileFiles(&.{ last, .{ .path = "config.zig", .bytes = "pub const label: []const u8 = \"ab\";" } }, "main"));
+}
+
 test "local embedFile rebinds the path when its source moves and checks specialized bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

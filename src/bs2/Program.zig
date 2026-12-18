@@ -442,9 +442,15 @@ pub fn global(p: *const Program, decl: Decl) !Global {
 pub const StringInit = union(enum) { literal: []const u8, embed: []const u8 };
 
 pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
-    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const body = decl.value_body orelse return null;
     if (body.len < 2 or p.tag(body[0]) != .str) return null;
+    if (decl.type_body) |ty| {
+        const ref = try p.result(ty);
+        if (ty.len != 1 and !(ty.len == 2 and ty[0].toRef() == ref)) return null;
+        const ptr = try pointer.decode(&p.zir, ref) orelse return null;
+        if (ptr.passing != .slice or ptr.elem != .u8_type) return null;
+    }
     const bytes = p.data(body[0]).str.get(p.zir);
     if (body.len == 2 and try p.result(body) == body[0].toRef()) return .{ .literal = bytes };
     if (body.len == 3 and p.tag(body[1]) == .embed_file and p.data(body[1]).un_node.operand == body[0].toRef() and

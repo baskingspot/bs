@@ -373,17 +373,27 @@ pub fn build(b: *std.Build) void {
         _ = project.add("lib/app.zig", "pub fn answer() u8 { return @import(\"leaf.zig\").value(); } test { @compileError(\"dependency test\"); }");
         _ = project.add("lib/leaf.zig", "pub fn value() u8 { return 42; }");
         _ = project.add("app.zig",
-            \\export fn main() u8 { return @import("lib").answer(); }
+            \\const config = @import("config");
+            \\export fn main() u8 {
+            \\    if (config.mode != .full) return 1;
+            \\    return @import("lib").answer() + config.label[0] - config.offset;
+            \\}
             \\test "answer" { if (main() != 42) return error.Wrong; }
         );
         const graph = b.addRunArtifact(driver_exe);
-        graph.addArgs(&.{ "build", "check", "--summary", "all", "--color", "off", "--build-file" });
+        graph.addArgs(&.{ "build", "check", "-Dlabel=Zig", "-Dmode=full", "--summary", "all", "--color", "off", "--build-file" });
         graph.addFileArg(project.add("build.zig",
             \\const std = @import("std");
+            \\const Mode = enum { minimal, full };
             \\comptime { if (@import("builtin").mode != .debug) @compileError("expected a Debug configurer"); }
             \\pub fn build(b: *std.Build) void {
             \\    const root = b.createModule(.{ .root_source_file = b.path("app.zig"), .target = b.graph.host, .optimize = .debug });
             \\    root.addImport("lib", b.createModule(.{ .root_source_file = b.path("lib/app.zig"), .optimize = .debug }));
+            \\    const options = b.addOptions();
+            \\    options.addOption(Mode, "mode", b.option(Mode, "mode", "Build mode") orelse .minimal);
+            \\    options.addOption([]const u8, "label", b.option([]const u8, "label", "Build label") orelse "dev");
+            \\    options.addOption(u8, "offset", 'Z');
+            \\    root.addOptions("config", options);
             \\    const exe = b.addExecutable(.{ .name = "configurer", .root_module = root });
             \\    const run = b.addRunArtifact(exe);
             \\    run.expectExitCode(42);

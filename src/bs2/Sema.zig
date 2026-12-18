@@ -234,7 +234,8 @@ pub const Dependency = struct {
     scope: CallScope,
     order: u32,
     exact_bytes: bool,
-    inferred_source: ?[]const u8 = null,
+    string_slice: bool,
+    inferred_source: ?[]const u8,
     kind: union(enum) { call: Program.Signature, data: Program.Array, string: String, global: Program.Global },
 };
 const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: Target = &.{} };
@@ -313,7 +314,8 @@ pub const ImportRead = struct {
     query: Query,
     result: bool,
 
-    const Query = union(enum) { bind, has_decl: []const u8, equal: names.Path, layout: u32 };
+    const EnumConstant = struct { file: []const u8, definition: []const u8, member: []const u8 };
+    const Query = union(enum) { bind, has_decl: []const u8, equal: names.Path, layout: u32, enum_constant: EnumConstant };
 };
 const ImportObservation = struct { read: ImportRead, reached: Target };
 
@@ -980,33 +982,51 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     return s.bindMethod(function.file, .{ .source = null, .prefix = function.file.symbols[function.index], .owner = member.owner, .factory = null }, member.index);
 }
 
-fn embed(s: *Sema, path: []const u8) !String {
+fn embed(s: *Sema, file: *const Files.File, path: []const u8) !String {
     // A demand can escape the temporary graph of an explicit comptime call.
-    const data = try s.files.embed(s.evaluation.symbols, s.file.path, path);
+    const data = try s.files.embed(s.evaluation.symbols, file.path, path);
     return .{ .embedded = .{ .path = path, .data = data } };
 }
 
-fn bindData(s: *Sema, name: []const u8, order: u32) !?Binding {
-    const p = &s.file.program;
-    const index = p.decls.getIndex(name) orelse return null;
-    const decl = p.decls.values()[index];
-    try p.checkDecl(decl);
+fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
+    if (target.fields.len != 0) {
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const found = s.files.bind(.scalar, s.arena, s.file, target, &reached, &origin) catch |err| switch (err) {
+            error.OutOfMemory, error.MissingFile => return err,
+            else => return null,
+        };
+        return s.dataBinding(target, order, found.file.declaration(found.index orelse return null), reached);
+    }
+    const index = s.file.program.decls.getIndex(target.start.decl) orelse return null;
+    const bound = s.file.declaration(index);
+    try s.file.program.checkDecl(bound.decl);
+    return s.dataBinding(target, order, bound, .empty);
+}
+
+fn dataBinding(s: *Sema, target: names.Path, order: u32, bound: Files.Decl, reached: std.ArrayList(Files.Namespace)) !?Binding {
     // Replay rebinds the data, so its length reads belong to this binding,
     // not to separate observations in the caller's instruction stream.
-    var walk: ScalarWalk = .{};
+    var walk: ScalarWalk = .{ .reached = reached };
+    const p = &bound.file.program;
+    const decl = bound.decl;
+    const str = try p.constantString(decl);
+    if (target.fields.len != 0 and str == null) return null;
     return .{
-        .decl = s.file.declaration(index),
+        .decl = bound,
         .dependency = .{
-            .target = names.Path.decl(p.decls.keys()[index]),
+            .target = target,
             .scope = .lexical,
             .order = order,
             .exact_bytes = false,
+            .string_slice = str != null and decl.type_body != null,
+            .inferred_source = null,
             .kind = if (decl.kind == .@"var")
                 .{ .global = try p.global(decl) }
-            else if (try p.constantString(decl)) |value|
+            else if (str) |value|
                 .{ .string = switch (value) {
                     .literal => |bytes| .{ .literal = bytes },
-                    .embed => |path| try s.embed(path),
+                    .embed => |path| try s.embed(bound.file, path),
                 } }
             else blk: {
                 const initializer = try p.constantArray(decl) orelse return null;
@@ -1040,6 +1060,22 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
         if (!try read.rebind(&s.file.program, s.caller.decl, s.caller.context(s.symbols))) return false;
     }
     for (imports) |old| {
+        if (old.query == .enum_constant) {
+            var walk: ScalarWalk = .{};
+            const bound = s.bindConstant(s.file, old.target, &walk, null) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return false,
+            };
+            const current = s.enumConstant(old.target, old.order, bound, walk.reached.items) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return false,
+            } orelse return false;
+            const previous = old.query.enum_constant;
+            if (!std.mem.eql(u8, previous.file, current.read.file) or
+                !std.mem.eql(u8, previous.definition, current.read.definition) or
+                !std.mem.eql(u8, previous.member, current.read.member)) return false;
+            continue;
+        }
         if (old.query == .layout) {
             _ = s.importRecord(old.target, old.order, old.query.layout) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -1062,7 +1098,7 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
         const current = (if (old.default_field) |field|
             s.observeDefault(field, old.order)
         else
-            s.observe(old.target, old.order, null)) catch |err| switch (err) {
+            s.observe(old.target, old.order)) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
         };
@@ -1116,12 +1152,12 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
             },
             .data, .string, .global => blk: {
                 var current = if (old.target) |target|
-                    (s.bindData(target.start.decl, old.order) catch break) orelse break
+                    (s.bindData(target, old.order) catch break) orelse break
                 else inline_data: {
                     var dep = old;
                     if (old.kind.string == .embedded) {
                         const path = try s.symbols.dupe(u8, old.kind.string.embedded.path);
-                        dep.kind.string = s.embed(path) catch break;
+                        dep.kind.string = s.embed(s.file, path) catch break;
                     }
                     break :inline_data Binding{ .dependency = dep, .decl = s.caller };
                 };
@@ -1133,6 +1169,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                     },
                     .string => |str| {
                         if (next != .string or str.bytes().len != next.string.bytes().len) break;
+                        if (old.string_slice != current.dependency.string_slice) break;
                         if (old.exact_bytes and !std.mem.eql(u8, str.bytes(), next.string.bytes())) break;
                         current.dependency.exact_bytes = old.exact_bytes;
                     },
@@ -1938,13 +1975,15 @@ const LayoutQuery = struct {
     }
 };
 
-fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, walk: *ScalarWalk, depth: u32, expr: ?Ast.Node.Index) anyerror!ScalarValue {
-    if (depth >= 64) return error.ExpressionTooDeep;
+fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *ScalarWalk, expr: ?Ast.Node.Index) !Files.ScalarDecl {
     var origin: Files.Origin = .empty;
-    const bound = s.files.bind(.scalar, s.arena, file, path, &walk.reached, &origin) catch |err| switch (err) {
+    return s.files.bind(.scalar, s.arena, file, path, &walk.reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.MissingMember, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
     };
+}
+
+fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32) anyerror!ScalarValue {
     const p = &bound.file.program;
     const node = if (p.tree.fullVarDecl(bound.decl.src_node)) |v| v.ast.init_node.unwrap() orelse bound.decl.src_node else bound.decl.src_node;
     errdefer if (s.error_file == null) {
@@ -2079,7 +2118,8 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             var fields: [names.max_fields][]const u8 = undefined;
             const next = try names.read(&p.zir, ref, null, &fields);
             const node = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(baseline) else null;
-            return s.resolveScalar(file, next, walk, depth + 1, node);
+            if (depth + 1 >= 64) return error.ExpressionTooDeep;
+            return s.resolveScalar(try s.bindConstant(file, next, walk, node), walk, depth + 1);
         },
         .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_ceil, .mod_rem => |tag| {
             // The ordinary folder needs typed IR operands. Only the resulting
@@ -2119,9 +2159,9 @@ fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
     return Operand.typed(ty, try s.add(try s.constant(n.number, ty)));
 }
 
-fn observe(s: *Sema, target: names.Path, order: u32, expr: ?Ast.Node.Index) !Observation {
+fn observe(s: *Sema, target: names.Path, order: u32) !Observation {
     var walk: ScalarWalk = .{};
-    const value = try s.resolveScalar(s.file, target, &walk, 0, expr);
+    const value = try s.resolveScalar(try s.bindConstant(s.file, target, &walk, null), &walk, 0);
     return .{ .read = .{ .target = target, .value = value, .order = order }, .reached = walk.reached.items };
 }
 
@@ -2152,6 +2192,36 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     return .{ .read = .{ .target = .decl(record.name), .default_field = read, .value = value, .order = order }, .reached = walk.reached.items };
 }
 
+// A selected tag alone cannot validate a switch or comparison. Borrow the
+// defining declaration (including its name) and file from this revision.
+fn enumConstant(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, reached: Target) !?struct { read: ImportRead.EnumConstant, index: Inst.Index } {
+    const p = &bound.file.program;
+    const decl = bound.decl;
+    if (bound.index == null or decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .decl_literal or try p.result(body) != body[0].toRef()) return null;
+    const ty = decl.type_body orelse return null;
+    if (ty.len != 2 or p.tag(ty[0]) != .decl_val or try p.result(ty) != ty[0].toRef()) return null;
+    const owner = p.decls.get(try p.declName(ty[0].toRef())) orelse return null;
+    if (owner.kind != .@"const" or owner.type_body != null or owner.linkage != .normal) return null;
+    try p.checkDecl(owner);
+    const definition = owner.value_body orelse return null;
+    if (definition.len != 2 or try p.result(definition) != definition[0].toRef()) return null;
+    const index = definition[0];
+    if (p.tag(index) != .extended or p.data(index).extended.opcode != .enum_decl) return null;
+    const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
+    const read: ImportRead.EnumConstant = .{
+        .file = bound.file.path,
+        .definition = p.tree.getNodeSource(owner.src_node),
+        .member = p.zir.nullTerminatedString(field.field_name_start),
+    };
+    try s.imports.append(s.arena, .{
+        .read = .{ .target = target, .order = order, .query = .{ .enum_constant = read }, .result = true },
+        .reached = reached,
+    });
+    return .{ .read = read, .index = index };
+}
+
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     if (try s.globalAddress(i.toRef())) |addr| return s.loadScalar(addr.ptr, addr.ty);
     if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
@@ -2160,7 +2230,16 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     target.fields = try s.arena.dupe([]const u8, target.fields);
     const p = &s.file.program;
     const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
-    const observed = s.observe(target, s.next_order, expr) catch |err| {
+    var walk: ScalarWalk = .{};
+    const bound = try s.bindConstant(s.file, target, &walk, expr);
+    if (try s.enumConstant(target, s.next_order, bound, walk.reached.items)) |value| {
+        s.next_order += 1;
+        return s.enumValue(i, try s.fileEnum(bound.file, value.index), .{ .enum_literal = value.read.member });
+    }
+    if (target.fields.len != 0) if (bound.index) |index| {
+        if (try s.dataBinding(target, s.next_order, bound.file.declaration(index), walk.reached)) |binding| return s.dataLocal(binding);
+    };
+    const value = s.resolveScalar(bound, &walk, 0) catch |err| {
         if (s.reason == null) s.reason = switch (err) {
             error.TypeMismatch => .constant_type_mismatch,
             error.ExpressionTooDeep => .constant_depth,
@@ -2168,14 +2247,14 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
         };
         return err;
     };
-    try s.scalars.append(s.arena, observed);
+    try s.scalars.append(s.arena, .{ .read = .{ .target = target, .value = value, .order = s.next_order }, .reached = walk.reached.items });
     s.next_order += 1;
-    return switch (observed.read.value) {
+    return switch (value) {
         .float_literal => |bits| .{ .float_literal = @bitCast(bits) },
         .float => |x| .{ .float = try s.add(.{ .width = x.width, .kind = .{ .constant = x.bits } }) },
         .type_value => |ty| .{ .type_value = ty },
         .boolean => |b| .{ .boolean = try s.coerce(.{ .literal = @intFromBool(b) }, byte) },
-        .integer => .{ .integer = try s.scalarOperand(observed.read.value) },
+        .integer => .{ .integer = try s.scalarOperand(value) },
     };
 }
 
@@ -2183,7 +2262,7 @@ fn observeImport(s: *Sema, target: names.Path, order: u32, query: ImportRead.Que
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const ns = try s.files.bind(.alias, s.arena, s.file, target, &reached, origin);
     const result = switch (query) {
-        .layout => unreachable,
+        .layout, .enum_constant => unreachable,
         .bind => false,
         .has_decl => |member| try (ns orelse return error.ExpectedNamespace).hasDecl(s.files, member),
         .equal => |other| blk: {
@@ -2923,7 +3002,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .decl_val => {
             const name = try p.declName(ref);
             if (try s.rootContainer(name)) |ty| return ty;
-            if (try s.bindData(name, s.next_order)) |binding| {
+            if (try s.bindData(.decl(name), s.next_order)) |binding| {
                 if (binding.dependency.kind == .string) return s.dataLocal(binding);
             }
             return s.rootLocal(i);
@@ -3072,7 +3151,7 @@ fn stringLocal(s: *Sema, i: Inst.Index) !Local {
     if (p.tag(i) == .str) return s.inlineString(.{ .literal = p.data(i).str.get(p.zir) });
     const path = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(path) != .str) return error.UnsupportedExpression;
-    return s.inlineString(try s.embed(p.data(path).str.get(p.zir)));
+    return s.inlineString(try s.embed(s.file, p.data(path).str.get(p.zir)));
 }
 
 fn comptimeBytes(s: *Sema, bytes: []const u8) !Local {
@@ -3088,6 +3167,8 @@ fn inlineString(s: *Sema, str: String) !Local {
         .target = null,
         .order = s.next_order,
         .exact_bytes = false,
+        .string_slice = false,
+        .inferred_source = null,
         .kind = .{ .string = str },
     } });
 }
@@ -3104,7 +3185,7 @@ fn globalBinding(s: *Sema, ref: Inst.Ref) !?Binding {
     const name = p.declName(ref) catch return null;
     const decl = p.decls.get(name) orelse return null;
     if (decl.kind != .@"var") return null;
-    return s.bindData(name, s.next_order);
+    return s.bindData(.decl(name), s.next_order);
 }
 
 fn globalAddress(s: *Sema, ref: Inst.Ref) !?struct { ptr: ir.Ref, ty: Program.Scalar } {
@@ -3123,8 +3204,8 @@ fn dataLocal(s: *Sema, binding: Binding) !Local {
         .ptr = ptr,
         .len = len,
         .array = kind == .data,
-        .array_ptr = kind == .string,
-        .sentinel = if (kind == .string) .zero else .from(kind.data.sentinel),
+        .array_ptr = kind == .string and !binding.dependency.string_slice,
+        .sentinel = if (binding.dependency.string_slice) .none else if (kind == .string) .zero else .from(kind.data.sentinel),
     } };
 }
 
@@ -3153,10 +3234,11 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             break :blk local;
         },
         .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
+        .field_ptr_load => try s.importedString(base),
         .field_ptr => blk: {
             if (depth >= 64) return error.ExpressionTooDeep;
             const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
-            const obj = try s.localAt(field.lhs, depth + 1) orelse return null;
+            const obj = try s.localAt(field.lhs, depth + 1) orelse break :blk try s.importedString(base);
             const name = p.zir.nullTerminatedString(field.field_name_start);
             if (obj == .record) {
                 const ty = obj.record.ty;
@@ -3168,7 +3250,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             break :blk try processField(obj, name);
         },
         .str, .embed_file => try s.stringLocal(inst),
-        .decl_val, .decl_ref => try s.dataLocal(try s.bindData(try p.declName(base), s.next_order) orelse return null),
+        .decl_val, .decl_ref => try s.dataLocal(try s.bindData(.decl(try p.declName(base)), s.next_order) orelse return null),
         .elem_ptr_node, .elem_ptr_load, .slice_start, .slice_end, .slice_length => try s.lowerSubscript(inst, depth),
         .extended => try s.overflowPair(inst, depth),
         .array_init, .array_init_ref, .struct_init_empty => try s.aggregateInit(inst, depth, null),
@@ -7166,7 +7248,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, forward_payload: ?ir.Ref, err
         return expanded;
     }
     try s.bindings.append(s.arena, .{
-        .dependency = .{ .target = target, .scope = scope, .order = order, .exact_bytes = false, .kind = .{ .call = sig } },
+        .dependency = .{
+            .target = target,
+            .scope = scope,
+            .order = order,
+            .exact_bytes = false,
+            .string_slice = false,
+            .inferred_source = null,
+            .kind = .{ .call = sig },
+        },
         .decl = decl,
         .reached = reached.items,
     });
@@ -7284,7 +7374,7 @@ fn stringArgument(s: *Sema, arg: Inst.Ref, depth: u32) ![]const u8 {
     const i = arg.toIndex() orelse return error.TypeMismatch;
     if (p.tag(i) == .str) return p.data(i).str.get(p.zir);
     if (p.tag(i) == .decl_val) {
-        var binding = try s.bindData(try p.declName(arg), s.next_order) orelse return error.TypeMismatch;
+        var binding = try s.bindData(.decl(try p.declName(arg)), s.next_order) orelse return error.TypeMismatch;
         if (binding.dependency.kind != .string) return error.TypeMismatch;
         binding.dependency.exact_bytes = true;
         try s.queries.append(s.arena, binding);
@@ -7477,6 +7567,16 @@ fn processField(obj: Local, name: []const u8) !Local {
         .vector, .slice => if (std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, value.len) else return error.UnsupportedExpression,
     };
     return .{ .process = value };
+}
+
+fn importedString(s: *Sema, ref: Inst.Ref) !?Local {
+    var fields: [names.max_fields][]const u8 = undefined;
+    var target = names.read(&s.file.program.zir, ref, null, &fields) catch return null;
+    var binding = try s.bindData(target, s.next_order) orelse return null;
+    target.fields = try s.arena.dupe([]const u8, target.fields);
+    binding.dependency.target = target;
+    const value = try s.dataLocal(binding);
+    return value;
 }
 
 fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {

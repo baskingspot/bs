@@ -240,7 +240,7 @@ pub const Origin = struct {
     }
 };
 
-const ScalarDecl = struct { file: *const File, decl: Program.Decl };
+pub const ScalarDecl = struct { file: *const File, decl: Program.Decl, index: ?usize };
 
 const Function = struct {
     file: *const File,
@@ -408,7 +408,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
             try p.checkDecl(decl);
             public = false;
             if (rest == fields.len) {
-                if (kind == .scalar) return .{ .file = file, .decl = decl };
+                if (kind == .scalar) return .{ .file = file, .decl = decl, .index = index };
                 if (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl) {
                     if (kind == .alias) return null;
                     return .{ .file = file, .index = index, .member = null };
@@ -449,7 +449,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                     try p.checkDecl(found);
                     try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] });
                     if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member, .factory = factory } };
-                    return .{ .file = file, .decl = found };
+                    return .{ .file = file, .decl = found, .index = null };
                 }
             }
             const alias = names.read(&p.zir, ref, null, fields[0..rest]) catch return error.ExpectedNamespace;

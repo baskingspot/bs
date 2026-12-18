@@ -6,6 +6,29 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported enum constants replay both the selected member and its definition" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const cfg = @import("config.zig");
+        \\export fn start() u8 { return @backingInt(cfg.mode); }
+    };
+    const first = "const Mode = enum(u8) { cold, warm, hot }; ";
+    const reordered = "const Mode = enum(u8) { hot, cold, warm }; ";
+    const cold = "pub const mode: Mode = .cold;";
+    const hot = "pub const mode: Mode = .hot;";
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ first ++ hot, 2, 0 },
+        .{ "const unused = 1; " ++ first ++ hot, 2, 1 },
+        .{ reordered ++ hot, 0, 0 },
+        .{ reordered ++ cold, 1, 0 },
+        .{ reordered ++ cold, 1, 1 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "config.zig", .bytes = edit[0] } }, "start", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+}
+
 test "private calls resolve aliases in the declaring file and recheck imported enum tags" {
     var s = Session.init(gpa);
     defer s.deinit();
