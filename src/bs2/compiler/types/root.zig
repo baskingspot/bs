@@ -213,6 +213,19 @@ test "field borrows retain explicit alignment and respect a weaker parent" {
     }
 }
 
+test "union field pointer alignment matches native Zig across layouts" {
+    inline for (.{ union { x: u16, y: u64 }, union(enum) { x: u16, y: u64 }, extern union { x: u16, y: u64 }, packed union { x: u16 } }) |U| {
+        var value: U align(64) = .{ .x = 1 };
+        inline for (.{ *U, *align(1) U, *align(2) U, *align(64) U }) |P| {
+            const ptr: P = &value;
+            const base: ?std.mem.Alignment = if (@typeInfo(P).pointer.attrs.@"align") |a| .fromByteUnits(a) else null;
+            const expected = @typeInfo(@TypeOf(&ptr.x)).pointer.attrs.@"align";
+            const actual = native(U).fieldPointer(if (@typeInfo(U).@"union".layout == .auto) .auto else .@"extern", base, 0, @alignOf(u16), null);
+            try testing.expectEqual(expected, if (actual) |a| a.toByteUnits() else null);
+        }
+    }
+}
+
 test "struct sizes, alignments and declaration offsets match native Zig" {
     try checkStructure(struct {});
     try checkStructure(struct { u8, comptime u64 = 9, u32, void, u8 });

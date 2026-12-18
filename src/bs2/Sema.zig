@@ -570,8 +570,8 @@ const UnionType = struct {
         return record;
     }
 
-    fn fieldAlignment(ty: *const UnionType, storage: Layout.Union) ?std.mem.Alignment {
-        return if (ty.kind == .@"extern") .fromByteUnits(storage.layout.alignment) else null;
+    fn fieldAlignment(ty: *const UnionType, storage: Layout.Union, base: ?std.mem.Alignment, elem: Program.Element) ?std.mem.Alignment {
+        return storage.layout.fieldPointer(if (ty.kind == .@"extern") .@"extern" else .auto, base, storage.payload_offset, elem.layout().alignment, null);
     }
 
     fn arrayPayload(ty: *const UnionType, field: Inst.Ref) bool {
@@ -636,6 +636,7 @@ const UnionSlot = struct {
     ty: *const UnionType,
     storage: Layout.Union,
     ptr: ir.Ref,
+    alignment: ?std.mem.Alignment = null,
     writable: bool = false,
 
     fn parent(slot: UnionSlot) Local {
@@ -646,6 +647,7 @@ const UnionSlot = struct {
         return .{
             .elem = member.array.elem,
             .array = true,
+            .alignment = slot.ty.fieldAlignment(slot.storage, slot.alignment, member.array.elem),
             .ptr = try s.fieldPtr(slot.ptr, slot.storage.payload_offset),
             .len = try s.coerce(.{ .literal = member.array.len }, usize_type),
             .local_storage = true,
@@ -659,10 +661,11 @@ const UnionSlot = struct {
             if (slot.writable) seq.writer = base;
             return arrayAddress(seq);
         }
+        const elem = member.addressElement() orelse return error.UnsupportedUnionType;
         return (FieldAddress{
-            .elem = member.addressElement() orelse return error.UnsupportedUnionType,
+            .elem = elem,
             .ptr = try s.fieldPtr(slot.ptr, slot.storage.payload_offset),
-            .alignment = slot.ty.fieldAlignment(slot.storage),
+            .alignment = slot.ty.fieldAlignment(slot.storage, slot.alignment, elem),
             .writable = slot.writable,
             .local = true,
         }).value();
@@ -882,7 +885,6 @@ const Local = union(enum) {
     container_layout: std.lang.Type.ContainerLayout,
     union_fields: struct { info: Program.UnionInfo, attrs: bool },
     union_attrs,
-    reflected_union: Program.UnionInfo,
     union_info: Program.UnionInfo,
     enum_info: *const Enum,
     opaque_info: NominalType,
@@ -4198,7 +4200,6 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .options => |o| .{ .options = o.fields },
             .inline_tuple => |addr| if (addr) |ptr| .{ .empty_tuple_ptr = ptr } else continue,
             .tuple, .inline_local => continue,
-            .inline_union => |info| .{ .reflected_union = info },
             .inline_callback_type => |sig_type| .{ .function_pointer_type = .{ .callback = sig_type } },
             .inline_error => |arg_error| .{ .captured_error = .{ .names = arg_error.names, .ref = arg_error.status } },
             .inline_struct => |fields| .{ .struct_type = fields },
@@ -4970,8 +4971,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (mutable and value.arrayValue() and value.sequence.elem == .address and !value.sequence.local_storage) value = try s.arrayCopy(value.sequence);
                     if (mutable and value == .sequence and value.sequence.elem != .type_value)
                         value.sequence.writer = ref;
-                    if (aligned) |a| try s.alignAggregate(&value, a);
                     try s.bindConst(ref, value);
+                    if (aligned) |a| try s.alignAggregate(s.locals.getPtr(ref).?, a);
                     store = null;
                     continue;
                 }
@@ -10441,8 +10442,20 @@ fn namedUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*const UnionTyp
 
 fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     const p = &file.program;
-    var decl = try union_decl.read(&p.zir, i);
     const ty = try s.arena.create(UnionType);
+    if (isPacked(p, i.toRef())) {
+        var walk: ScalarWalk = .{};
+        const record = try s.arena.create(PackedType);
+        record.* = try s.packedType(.{ .file = file, .ref = i.toRef() }, &walk);
+        ty.* = .{ .file = file, .owner = i, .kind = .ordinary, .overlay = record };
+        try ty.fields.ensureTotalCapacity(s.arena, record.fields.len);
+        var fields = p.zir.getUnionDecl(i).iterateFields();
+        while (fields.next()) |field| {
+            try ty.addField(record.fields[field.idx].name, try packedTypeBody(p, field.type_body.?));
+        }
+        return .{ .union_type = ty };
+    }
+    var decl = try union_decl.read(&p.zir, i);
     ty.* = .{ .file = file, .owner = i, .kind = switch (decl.tag) {
         .inferred, .backing, .explicit => .tagged,
         .ordinary => .ordinary,
@@ -10584,8 +10597,8 @@ fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
     const p = &s.file.program;
     const ref = Program.generic.castTarget(p.zir, ty) catch return null;
     if (ref.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl) {
-        if (try s.findLocal(ref)) |local| return if (local == .union_type) local.union_type else null;
         if (isPacked(p, ref)) return null;
+        if (try s.findLocal(ref)) |local| return if (local == .union_type) local.union_type else null;
         const union_type = try s.localUnionDecl(i);
         return union_type;
     };
@@ -17718,6 +17731,12 @@ fn alignedLocal(s: *Sema, alloc: Inst.Index, in_comptime: bool) !AlignedLocal {
 
 fn alignAggregate(s: *Sema, value: *Local, a: AlignedLocal) !void {
     const ptr = switch (value.*) {
+        .union_slot, .union_value => blk: {
+            const slot = if (value.* == .union_slot) &value.union_slot else if (value.union_value.address) |*slot| slot else return;
+            slot.alignment = a.alignment;
+            slot.writable = !a.is_const;
+            break :blk &slot.ptr;
+        },
         .sequence => |*seq| blk: {
             if (!seq.array or !seq.local_storage) return error.UnsupportedBody;
             if (a.is_const) seq.writer = .none;
@@ -19430,11 +19449,14 @@ const PackedInit = struct {
     const Slot = struct {
         ty: PackedField,
         offset: u16,
+        in_host: bool = false,
 
         fn member(slot: Slot, name: []const u8) !Slot {
             if (slot.ty != .record) return error.TypeMismatch;
             var child = try slot.ty.record.member(name);
             child.offset += slot.offset;
+            // A packed struct introduces a host, a union only overlays it.
+            child.in_host = slot.in_host or !slot.ty.record.overlay;
             return child;
         }
     };
@@ -19624,7 +19646,28 @@ const PackedPointer = struct {
             return .{ .ptr = ptr, .carrier = v.carrier, .slot = v.slot, .writable = v.writable, .alignment = v.alignment };
         }
 
+        fn fieldType(v: View, s: *Sema) !?Local {
+            const child: Program.TypeValue = switch (v.slot.ty) {
+                .integer => |int| (try integerTypeValue(int)).type_value,
+                .boolean => .{ .ref = .bool_type },
+                .float => |width| .{ .ref = floatRef(width) },
+                .extended_float => |ref| .{ .ref = ref },
+                else => return null,
+            };
+            const target = backend.target(s.files.abi, s.files.cpu);
+            const host: Layout = .{ .size = v.carrier.abiSize(&target), .alignment = v.carrier.abiAlignment(&target) };
+            var ptr = try pointer.Reflection.init(child, .one, .{
+                .is_const = !v.writable,
+                .is_volatile = false,
+                .allow_zero = false,
+                .alignment = if (v.slot.in_host) v.alignment orelse .fromByteUnits(host.alignment) else host.fieldPointer(.@"extern", v.alignment, 0, v.slot.ty.carrier().abiAlignment(&target), null),
+            }, null);
+            if (v.slot.in_host) ptr.bit_range = .field(v.carrier, v.slot.offset, &target);
+            return pointerTypeValue(ptr);
+        }
+
         fn matches(v: View, s: *Sema, ptr: PackedPointer) bool {
+            if (v.slot.in_host != ptr.slot.in_host) return false;
             const target = backend.target(s.files.abi, s.files.cpu);
             if (!std.meta.eql(PackedRange.field(v.carrier, v.slot.offset, &target), PackedRange.field(ptr.carrier, ptr.slot.offset, &target))) return false;
             const a = v.slot.ty;
@@ -19667,7 +19710,7 @@ const PackedPointer = struct {
     }
 
     fn parameter(ty: Program.Argument.PackedPointer, address: ir.Ref) Local {
-        return .{ .packed_ptr = .{ .ptr = address, .carrier = ty.carrier, .alignment = ty.alignment, .slot = .{ .ty = .{ .integer = ty.child }, .offset = ty.offset } } };
+        return .{ .packed_ptr = .{ .ptr = address, .carrier = ty.carrier, .alignment = ty.alignment, .slot = .{ .ty = .{ .integer = ty.child }, .offset = ty.offset, .in_host = ty.in_host } } };
     }
 
     fn member(self: PackedPointer, name: []const u8) !PackedPointer {
@@ -19684,10 +19727,13 @@ const PackedPointer = struct {
         const extra = zir.extraData(Inst.PtrType, ty.payload_index);
         const child = extra.data.elem_type;
         const host = q.integerShape(self.carrier.bits()).layout;
+        if (flags.has_bit_range != self.slot.in_host) return error.TypeMismatch;
         if (flags.has_bit_range) {
-            if (self.slot.ty != .integer or self.slot.ty.integer != try (try q.sema.boundType(child)).integer()) return error.TypeMismatch;
             const range = zir.refSlice(extra.end + 1, 2);
             if (try q.length(range[0], depth + 1) != self.slot.offset or try q.length(range[1], depth + 1) != host.size) return error.TypeMismatch;
+        }
+        if (self.slot.ty == .integer) {
+            if (self.slot.ty.integer != try (try q.sema.boundType(child)).integer()) return error.TypeMismatch;
         } else {
             if (self.slot.ty != .record or self.carrier != self.slot.ty.record.carrier) return error.TypeMismatch;
             const record = try q.sema.localPackedType(child) orelse return error.TypeMismatch;
@@ -30317,23 +30363,9 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
 
     // A comptime query can inspect a runtime field's address type without
     // capturing the record or reading any of its (possibly undefined) bytes.
-    if (p.tag(i) == .typeof_builtin) packed_address: {
+    if (p.tag(i) == .typeof_builtin) {
         const frame = if (s.outer != null and s.outer.?.file == s.file) s.outer.? else s;
-        const view = try frame.packedAddressView(args[0], 0) orelse break :packed_address;
-        const child: Program.TypeValue = switch (view.slot.ty) {
-            .integer => |int| (try integerTypeValue(int)).type_value,
-            .boolean => .{ .ref = .bool_type },
-            .float => |width| .{ .ref = floatRef(width) },
-            .extended_float => |ref| .{ .ref = ref },
-            else => break :packed_address,
-        };
-        const target = backend.target(s.files.abi, s.files.cpu);
-        return .{ .reflected_pointer = .{
-            .child = child,
-            .size = .one,
-            .attrs = .{ .is_const = !view.writable, .is_volatile = false, .allow_zero = false, .alignment = view.alignment orelse .fromByteUnits(view.carrier.abiAlignment(&target)) },
-            .bit_range = .field(view.carrier, view.slot.offset, &target),
-        } };
+        if (try frame.packedAddressView(args[0], 0)) |view| if (try view.fieldType(frame)) |ty| return ty;
     }
     if (p.tag(i) == .typeof_builtin) if (s.outer) |outer| if (outer.file == s.file) {
         if (try outer.addressType(i.toRef())) |a| if (a.elem == .scalar) {
@@ -30716,6 +30748,7 @@ fn recordIdentity(local: Local) ?*const Program.Record {
 }
 
 fn localShape(s: *Sema, local: Local) !?Local {
+    if (local == .packed_ptr) return local.packed_ptr.view().fieldType(s);
     if (PackedType.of(local)) |ty| return .{ .struct_type = ty.declaration() };
     if (local == .pair_array) return .{ .pair_array_type = .{ .len = @intCast(local.pair_array.lanes.len), .lane = local.pair_array.lane } };
     if (local == .empty_vector) return .{ .type_value = .{ .vector = local.empty_vector } };
@@ -30825,7 +30858,7 @@ fn packedDeclaration(s: *Sema, ref: Inst.Ref) !?Program.StructFields {
     return .{ .declared = .{ .file = ty.file, .inst = ty.index } };
 }
 
-fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, depth: u32) !Program.Argument {
+fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, saved: **const Local, depth: u32) !Program.Argument {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, arg);
@@ -30837,9 +30870,9 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
             // supplies `type`, so evaluate its operand as a type argument.
             if (result.toIndex()) |idx| if (p.tag(idx) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
-                if (cast.dest_type == call.toRef()) return s.typeArgument(call, cast.operand, returns_names, depth + 1);
+                if (cast.dest_type == call.toRef()) return s.typeArgument(call, cast.operand, returns_names, saved, depth + 1);
             };
-            return s.typeArgument(call, result, returns_names, depth + 1);
+            return s.typeArgument(call, result, returns_names, saved, depth + 1);
         }
     };
     if (try s.packedDeclaration(ref)) |fields| return .{ .inline_struct = fields };
@@ -30886,8 +30919,14 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     const ty = try s.typeBinding(arg);
     return switch (ty) {
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
-        .union_type => |u| .{ .inline_union = u.info() },
-        .reflected_union => |info| .{ .inline_union = info },
+        // Expansion can construct the union, so retain its layout and identity
+        // rather than reducing the argument to its reflection fields.
+        .union_type => blk: {
+            const local = try s.arena.create(Local);
+            local.* = ty;
+            saved.* = local;
+            break :blk .inline_local;
+        },
         .record_type => |r| .{ .record_type = r },
         .factory => |e| .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
         .struct_type => |fields| if (returns_names or fields == .tuple or (fields == .declared and fields.declared.schema().layout == .@"packed"))
@@ -32511,11 +32550,10 @@ fn addressType(s: *Sema, ty: Inst.Ref) !?AddressType {
             .union_value => |v| v.address,
             else => null,
         };
-        if (slot) |u| return .{
-            .elem = (try s.unionMemberType(u.ty, projection.name)).addressElement() orelse return null,
-            .writable = u.writable,
-            .alignment = u.ty.fieldAlignment(u.storage),
-        };
+        if (slot) |u| {
+            const elem = (try s.unionMemberType(u.ty, projection.name)).addressElement() orelse return null;
+            return .{ .elem = elem, .writable = u.writable, .alignment = u.ty.fieldAlignment(u.storage, u.alignment, elem) };
+        }
         if (obj != .record) return null;
         const r = obj.record.ty;
         const member = r.fields[try r.fieldIndex(projection.name)];
@@ -32675,7 +32713,8 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
         if (array != null) return error.TypeMismatch;
         const storage = try s.unionStorage(u);
         const member = try s.unionMemberType(u, name);
-        break :blk .{ member.addressElement() orelse return error.TypeMismatch, storage.payload_offset, storage.layout.alignment, u.fieldAlignment(storage) };
+        const child = member.addressElement() orelse return error.TypeMismatch;
+        break :blk .{ child, storage.payload_offset, storage.layout.alignment, u.fieldAlignment(storage, dest.alignment, child) };
     } else blk: {
         if (elem != .record) return error.TypeMismatch;
         const parent = elem.record;
@@ -33898,7 +33937,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :blk .{ .value_arg = undefined };
                 }
                 break :blk .fixed;
-            } else if (sig.typeArgument(param)) try s.typeArgument(i, arg, returns_names, depth) else if (callee.cpuParameter(param)) blk: {
+            } else if (sig.typeArgument(param)) try s.typeArgument(i, arg, returns_names, &named.inline_locals[index], depth) else if (callee.cpuParameter(param)) blk: {
                 if (!try s.targetCpu(arg, .value)) return error.TypeMismatch;
                 break :blk .target_cpu;
             } else if (param.is_comptime and param.ty == .slice and param.ty.slice.elem == .type_type and !param.ty.slice.writable) blk: {
@@ -34192,7 +34231,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (ptr.slot.ty != .integer or ptr.carrier.bits() > 64) return error.UnsupportedSignature;
                     try ptr.checkInitialized();
                     op.inferred = .{ .word = ptr.ptr };
-                    break :blk .{ .inferred_packed_pointer = .{ .carrier = ptr.carrier, .offset = ptr.slot.offset, .child = ptr.slot.ty.integer, .alignment = ptr.alignment } };
+                    break :blk .{ .inferred_packed_pointer = .{ .carrier = ptr.carrier, .offset = ptr.slot.offset, .in_host = ptr.slot.in_host, .child = ptr.slot.ty.integer, .alignment = ptr.alignment } };
                 }
                 if (value == .sequence) {
                     const seq = value.sequence;
@@ -34263,7 +34302,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 op.inferred = .{ .word = ref };
                 break :blk .{ .inferred = ty };
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
-            if (instance[index] == .inline_enum or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
+            if (instance[index] == .inline_enum or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
                 inline_only = true;
                 continue;
             }
@@ -36328,7 +36367,6 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
     if (binding == .pair_array_type) return binding;
     if (binding == .type_value and binding.type_value.is(.void_type)) return .void_value;
     if (binding == .union_type) return .{ .union_info = binding.union_type.info() };
-    if (binding == .reflected_union) return .{ .union_info = binding.reflected_union };
     if (binding == .function_type) return .{ .function_info = binding.function_type };
     if (binding == .error_set) return .{ .error_set_info = binding.error_set };
     if (binding == .error_union_type) return .{ .error_union_info = binding.error_union_type };
@@ -38598,7 +38636,7 @@ fn typeId(local: Local) !std.lang.TypeId {
         .enum_type => return .@"enum",
         .optional_pointer_type, .optional_union_type => return .optional,
         .nominal_type => |t| return if (t.pointer_mutable != null) .pointer else if (t.isOpaque()) .@"opaque" else error.TypeMismatch,
-        .union_type, .reflected_union => return .@"union",
+        .union_type => return .@"union",
         .type_value => |value| value,
         else => return error.TypeMismatch,
     };

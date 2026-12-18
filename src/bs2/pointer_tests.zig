@@ -3917,6 +3917,95 @@ test "aggregate alignment changes placement but only extern offsets strengthen f
     , "probe", 29);
 }
 
+test "generic union field pointers inherit alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u32 {
+        \\    const S = struct {
+        \\        fn read(comptime U: type) u32 {
+        \\            var a: U = .{ .x = 11 };
+        \\            var b: U align(1) = .{ .x = 31 };
+        \\            const ap = &a.x;
+        \\            const bp = &b.x;
+        \\            if (@TypeOf(bp) != *align(1) u32) return 0;
+        \\            return ap.* + bp.*;
+        \\        }
+        \\    };
+        \\    const U = union { x: u32 };
+        \\    const P = packed union { x: u32 };
+        \\    return S.read(U) + S.read(P);
+        \\}
+    , "probe", 84);
+}
+
+test "union field pointers inherit extra alignment only with defined layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "extern union", "union", "union(enum)", "packed union" }, .{ "*align(64) u32", "*u32", "*u32", "*align(64) u32" }) |kind, strong| {
+        try tests.checkSource(&s, "const U = " ++ kind ++ " { x: u32 };\n" ++
+            \\export fn probe() u32 {
+            \\    var a: U = .{ .x = 7 };
+            \\    var b: U align(1) = .{ .x = 12 };
+            \\    var c: U align(64) = .{ .x = 23 };
+            \\    const ap = &a.x;
+            \\    const bp = &b.x;
+            \\    const cp = &c.x;
+            \\    comptime { if (@TypeOf(&b.x) != *align(1) u32) @compileError("weak alignment"); }
+            \\    if (@TypeOf(ap) != *u32 or @TypeOf(bp) != *align(1) u32) return 1;
+            \\    if (@TypeOf(cp) !=
+        ++ " " ++ strong ++ ") return 2;" ++
+            \\    if (@intFromPtr(cp) % 64 != 0) return 3;
+            \\    return ap.* + bp.* + cp.*;
+            \\}
+        , "probe", 42);
+    }
+}
+
+test "nested packed union pointers retain the outer host and bit offset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = packed union { x: u20 };
+        \\const S = packed struct(u24) { a: u2, u: U, b: u2 };
+        \\export fn probe() u32 {
+        \\    var a: S = undefined;
+        \\    var b: S align(1) = undefined;
+        \\    var c: S align(64) = undefined;
+        \\    const ap = &a.u.x;
+        \\    const bp = &b.u.x;
+        \\    const cp = &c.u.x;
+        \\    if (@TypeOf(ap) != *align(4:2:4) u20 or @TypeOf(bp) != *align(1:2:4) u20) return 1;
+        \\    if (@TypeOf(cp) != *align(64:2:4) u20) return 2;
+        \\    if (@TypeOf(cp) == *align(64:0:4) u20 or @TypeOf(cp) == *align(64:2:3) u20) return 3;
+        \\    a.u = .{ .x = 7 };
+        \\    b.u = .{ .x = 12 };
+        \\    c.u = .{ .x = 23 };
+        \\    return ap.* + bp.* + cp.*;
+        \\}
+    , "probe", 42);
+}
+
+test "generic field borrows distinguish a packed union from a zero-offset host" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = packed union { x: u32 };
+        \\const S = packed struct { u: U };
+        \\fn kind(p: anytype) u32 {
+        \\    if (@TypeOf(p) == *u32) return 10;
+        \\    if (@TypeOf(p) == *align(4:0:4) u32) return 32;
+        \\    return 0;
+        \\}
+        \\export fn probe() u32 {
+        \\    var a: U = .{ .x = 3 };
+        \\    var b: S = .{ .u = .{ .x = 5 } };
+        \\    const p: *u32 = &a.x;
+        \\    return kind(p) + kind(&b.u.x);
+        \\}
+    , "probe", 42);
+}
+
 test "packed field borrows check the host alignment, offset and size" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
