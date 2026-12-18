@@ -147,6 +147,11 @@ pub const Decl = struct {
         return .{ .arena = arena, .factory = e.factory orelse return null };
     }
 
+    pub fn lookup(d: *const Decl, name: []const u8) !names.Binding {
+        const p = &d.file.program;
+        return names.lookup(&p.zir, &p.decls, if (d.enclosing) |e| e.container() else null, name);
+    }
+
     pub fn source(d: Decl) []const u8 {
         if (d.enclosing) |e| if (e.source) |body| return body;
         return d.file.program.tree.getNodeSource(d.decl.src_node);
@@ -321,7 +326,7 @@ pub const Namespace = struct {
     pub fn hasDecl(ns: Namespace, files: *const Files, name: []const u8) !bool {
         const p = &files.by_path.values()[ns.file].program;
         if (ns.name == null) return (p.decls.get(name) orelse return false).is_pub;
-        const index = try p.findMember(.file, p.zir.typeDecls(ns.container), name) orelse return false;
+        const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(ns.container), name) orelse return false;
         return p.zir.getDeclaration(index).is_pub;
     }
 };
@@ -500,7 +505,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
                 var prefix = p.decls.keys()[index];
                 while (container) |i| {
                     origin.* = origins[rest];
-                    const member = try p.findMember(if (factory != null) .local else .file, p.zir.typeDecls(i), fields[rest]) orelse
+                    const member = try names.findMember(&p.zir, if (factory) |f| f.scope else .file, p.zir.typeDecls(i), fields[rest]) orelse
                         return if (kind == .call) error.UnknownFunction else error.MissingMember;
                     const found = p.zir.getDeclaration(member);
                     if (file != caller and !found.is_pub) return error.PrivateFunction;

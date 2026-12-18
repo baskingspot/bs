@@ -1655,7 +1655,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         const file = s.files.by_path.values()[ns.file];
         if (ns.container != .main_struct_inst) member: {
             const p = &file.program;
-            const method = try p.findMember(.file, p.zir.typeDecls(ns.container), target.start.decl) orelse {
+            const method = try names.findMember(&p.zir, .file, p.zir.typeDecls(ns.container), target.start.decl) orelse {
                 if (is_default) break :member;
                 return error.UnknownFunction;
             };
@@ -1682,7 +1682,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         if (e.factory == null) return error.UnknownNamespace;
         const file = e.factory_file orelse constructor.file;
         const owner = &file.program;
-        const index = try owner.findMember(e.factory.?.scope, owner.zir.getStructDecl(e.owner).decls, target.start.decl) orelse return error.UnknownFunction;
+        const index = try names.findMember(&owner.zir, e.container().scope, owner.zir.typeDecls(e.owner), target.start.decl) orelse return error.UnknownFunction;
         if (file != s.file and !owner.zir.getDeclaration(index).is_pub) return error.PrivateFunction;
         return s.bindMethod(file, e, index);
     }
@@ -1692,24 +1692,21 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         const ordinal = scope.local;
         if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
         const ns = s.namespaces.items[ordinal];
-        const index = try p.findMember(.local, ns.decls, target.start.decl) orelse return error.UnknownFunction;
+        const index = try names.findMember(&p.zir, .local, ns.decls, target.start.decl) orelse return error.UnknownFunction;
         return s.bindMethod(s.file, try s.localScope(ordinal), index);
     }
     // A sibling can be named directly or through a plain @This() alias.
-    // AstGen has already rejected ambiguous references.
-    if (s.caller.enclosing) |e| {
-        if (target.start == .decl and target.fields.len <= 1) {
-            const decls = p.zir.typeDecls(e.owner);
-            const container: Program.Scope = if (e.source == null) .file else if (e.factory) |f| f.scope else .local;
-            if (try p.findMember(container, decls, target.start.decl)) |index| {
-                if (target.fields.len == 0) return s.bindMethod(s.file, e, index);
-                if (!try p.isThisAlias(index)) {
-                    origin.trailing = 1;
-                    return error.ExpectedNamespace;
-                }
-                const method = try p.findMember(container, decls, target.fields[0]) orelse return error.UnknownFunction;
-                return s.bindMethod(s.file, e, method);
+    if (target.start == .decl and target.fields.len <= 1 and s.caller.enclosing != null) {
+        const binding = try s.caller.lookup(target.start.decl);
+        if (binding == .sibling) {
+            const e = s.caller.enclosing.?;
+            if (target.fields.len == 0) return s.bindMethod(s.file, e, binding.sibling);
+            if (!try p.isThisAlias(binding.sibling)) {
+                origin.trailing = 1;
+                return error.ExpectedNamespace;
             }
+            const method = try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), target.fields[0]) orelse return error.UnknownFunction;
+            return s.bindMethod(s.file, e, method);
         }
     }
     const function = try s.files.bind(.call, s.arena, s.file, target, reached, origin);
@@ -1753,20 +1750,20 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
         const found = try s.importedDecl(target, &reached) orelse return null;
         return s.dataBinding(target, .lexical, order, found.file.declaration(found.index orelse return null), reached);
     }
-    if (s.caller.enclosing) |e| if (e.factory != null) {
-        const p = &s.file.program;
-        const name = target.start.decl;
-        if (try p.findMember(e.factory.?.scope, p.zir.typeDecls(e.owner), name)) |index| {
+    const name = target.start.decl;
+    const bound = switch (try s.caller.lookup(name)) {
+        .missing => return null,
+        .file => |index| s.file.declaration(index),
+        .sibling => |index| blk: {
+            const e = s.caller.enclosing.?;
+            const p = &s.file.program;
             const decl = p.zir.getDeclaration(index);
-            if (p.arrayBlock(decl) == null) return null;
-            try p.checkDecl(decl);
-            var bound: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ e.prefix, name }));
-            bound.enclosing = e;
-            return s.dataBinding(target, .lexical, order, bound, .empty);
-        }
+            if (e.factory == null or p.arrayBlock(decl) == null) return null;
+            var member: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ e.prefix, name }));
+            member.enclosing = e;
+            break :blk member;
+        },
     };
-    const index = s.file.program.decls.getIndex(target.start.decl) orelse return null;
-    const bound = s.file.declaration(index);
     try s.file.program.checkDecl(bound.decl);
     return s.dataBinding(target, .lexical, order, bound, .empty);
 }
@@ -1774,7 +1771,7 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
 fn localMember(s: *Sema, ordinal: usize, name: []const u8) !Program.Decl {
     if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
     const p = &s.file.program;
-    const index = try p.findMember(.local, s.namespaces.items[ordinal].decls, name) orelse return error.MissingMember;
+    const index = try names.findMember(&p.zir, .local, s.namespaces.items[ordinal].decls, name) orelse return error.MissingMember;
     const decl = p.zir.getDeclaration(index);
     try p.checkDecl(decl);
     if (decl.is_threadlocal or decl.linkage != .normal) return error.UnsupportedDeclaration;
@@ -3075,7 +3072,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
 
 const ScalarWalk = struct {
     reached: std.ArrayList(Files.Namespace) = .empty,
-    owner: ?Inst.Index = null,
+    container: ?names.Container = null,
     default_record: ?*const Program.Record = null,
     factory: ?*const Program.Factory = null,
     named_type: bool = false,
@@ -3084,8 +3081,15 @@ const ScalarWalk = struct {
 
     fn lexical(s: *const Sema) ScalarWalk {
         const e = s.caller.enclosing orelse return .{};
-        if (e.factory) |f| return .{ .owner = e.owner, .factory = f };
-        return .{ .owner = if (e.source == null) e.owner else null };
+        return .{ .container = e.container(), .factory = e.factory };
+    }
+
+    fn specialization(f: *const Program.Factory) ScalarWalk {
+        return .{ .container = .{ .owner = f.owner, .scope = f.scope }, .factory = f };
+    }
+
+    fn owner(walk: *const ScalarWalk) ?Inst.Index {
+        return if (walk.container) |ns| ns.owner else null;
     }
 };
 
@@ -3099,7 +3103,7 @@ const LayoutQuery = struct {
     const Shape = struct { layout: Layout, bits: ?u64 };
 
     fn specialization(s: *Sema, file: *const Files.File, f: *const Program.Factory, walk: *ScalarWalk) LayoutQuery {
-        walk.* = .{ .factory = f, .owner = f.owner };
+        walk.* = .specialization(f);
         const baseline = file.program.zir.getStructDecl(f.owner).fields_baseline_src_node;
         return .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = baseline } };
     }
@@ -3365,7 +3369,7 @@ const LayoutQuery = struct {
         const p = &q.file.program;
         if (p.tag(i) != .extended or p.data(i).extended.opcode != .this) return null;
         // A referenced constant can belong to another container or file.
-        if ((ctx.walk.owner orelse .main_struct_inst) != record.inst or !std.mem.eql(u8, p.file_path, record.file)) return null;
+        if ((ctx.walk.owner() orelse .main_struct_inst) != record.inst or !std.mem.eql(u8, p.file_path, record.file)) return null;
         return record;
     }
 
@@ -3482,14 +3486,16 @@ const LayoutQuery = struct {
 };
 
 fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *ScalarWalk, expr: ?Ast.Node.Index) !Files.ScalarDecl {
-    if (walk.owner) |owner| if (path.start == .decl and path.fields.len == 0) {
+    if (path.start == .decl and path.fields.len == 0) {
         const p = &file.program;
-        if (try p.findMember(if (walk.factory != null) .local else .file, p.zir.typeDecls(owner), path.start.decl)) |index| {
-            const decl = p.zir.getDeclaration(index);
-            try p.checkDecl(decl);
-            return .{ .file = file, .decl = decl, .index = null, .owner = owner };
-        }
-    };
+        const bound: Files.ScalarDecl = switch (try names.lookup(&p.zir, &p.decls, walk.container, path.start.decl)) {
+            .sibling => |index| .{ .file = file, .decl = p.zir.getDeclaration(index), .index = null, .owner = walk.owner() },
+            .file => |index| .{ .file = file, .decl = p.decls.values()[index], .index = index },
+            .missing => return s.pathFailure(error.MissingMember, file, expr, .empty),
+        };
+        try p.checkDecl(bound.decl);
+        return bound;
+    }
     var origin: Files.Origin = .empty;
     return s.files.bind(.projection, s.arena, file, path, &walk.reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.MissingMember, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
@@ -3518,7 +3524,7 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
     const record = source.zir.getStructDecl(index);
     var depth = initial_depth;
     while (depth < 64) : (depth += 1) {
-        walk.owner = current.owner;
+        walk.container = if (current.owner) |owner| .{ .owner = owner, .scope = .file } else null;
         const p = &current.file.program;
         const decl = current.decl;
         if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
@@ -3559,8 +3565,9 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
             const ty = try source.scalarCastType(try source.scalarBody(field.type_body));
             // An override replaces the value, not Zig's check of the default.
             if (field.default_body) |body| {
-                walk.owner = index;
-                defer walk.owner = current.owner;
+                const previous = walk.container;
+                walk.container = .{ .owner = index, .scope = .file };
+                defer walk.container = previous;
                 const value = try s.scalarExpr(def.file, try source.scalarBody(body), walk, depth + 1, record.fields_baseline_src_node);
                 result = try s.coerceScalar(value, ty);
             }
@@ -3588,12 +3595,14 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
     if (bound.receiver != null) return error.TypeMismatch;
     // A sibling initializer sees its own container. A file constant
     // reached from a method must not inherit the method's namespace.
-    const previous = walk.owner;
-    defer walk.owner = previous;
+    const previous = walk.container;
+    defer walk.container = previous;
     const factory = walk.factory;
     defer walk.factory = factory;
-    if (bound.owner != previous or bound.index != null) walk.factory = null;
-    walk.owner = bound.owner;
+    if (bound.owner != walk.owner() or bound.index != null) {
+        walk.factory = null;
+        walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
+    }
     if (bound.field) |name| return s.projectedScalar(bound, name, walk, depth);
     if (bound.isTypeInfo()) return .info_type;
     const init_value = p.scalarInit(bound.decl, &site) catch |err| {
@@ -3723,7 +3732,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .extended => if (Program.generic.captureSlot(p.zir, i)) |slot| {
             const f = walk.factory orelse return error.UnsupportedCapture;
-            if (walk.owner != f.owner) return error.UnsupportedCapture;
+            if (walk.owner() != f.owner) return error.UnsupportedCapture;
             return switch (try f.capture(p, slot)) {
                 .type_arg => |ty| .{ .type_value = ty },
                 .value_arg => |v| if (v.ty == .integer) .{ .integer = .{ .number = decode(v.ty.integer, v.bits), .ty = v.ty.integer } } else error.TypeMismatch,
@@ -3900,7 +3909,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     };
     const default = field.default_body.?;
     const initializer = try p.scalarBody(if (field.ty == .tag) try p.invariantBody(default) else default);
-    var walk: ScalarWalk = .{ .owner = if (record.inst == .main_struct_inst) null else record.inst, .default_record = record };
+    var walk: ScalarWalk = .{ .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file }, .default_record = record };
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
         .scalar => |ty| try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), ty),
@@ -4078,9 +4087,7 @@ fn importPath(s: *Sema, ref: Inst.Ref) !?names.Path {
     }
     var fields: [names.max_fields][]const u8 = undefined;
     var target = names.read(&p.zir, ref, null, &fields) catch return null;
-    // A sibling in a generated namespace uses the caller's captures. Leave
-    // it to lexical lookup rather than starting a file-level alias walk.
-    if (target.start == .decl and !p.decls.contains(target.start.decl)) return null;
+    if (target.start == .decl and try s.caller.lookup(target.start.decl) != .file) return null;
     target.fields = try s.arena.dupe([]const u8, target.fields);
     return target;
 }
@@ -4758,7 +4765,7 @@ const NamedParams = struct {
         if (field.default_body != null) return error.UnsupportedSignature;
         const s = params.sema;
         const p = &params.file.program;
-        var walk: ScalarWalk = .{ .factory = f, .owner = f.owner };
+        var walk: ScalarWalk = .specialization(f);
         const backing = try s.packedBacking(params.file, f.owner, &walk);
         const ty = try s.packedField(params.file, try p.scalarBody(field.type_body), &walk);
         if (ty != .integer or ty.integer.bits() == 0) return error.UnsupportedSignature;
@@ -4808,12 +4815,12 @@ const NamedParams = struct {
 
     pub fn memberInteger(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref) anyerror!?Int {
         const p = &params.file.program;
-        const member = try p.findMember(.local, p.zir.typeDecls(f.owner), try p.declName(ref)) orelse return null;
+        const member = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), try p.declName(ref)) orelse return null;
         const decl = p.zir.getDeclaration(member);
         const body = decl.value_body orelse return null;
         const result = (try p.result(body)).toIndex() orelse return null;
         if (p.tag(result) != .reify_int) return null;
-        var walk: ScalarWalk = .{ .factory = f, .owner = f.owner };
+        var walk: ScalarWalk = .specialization(f);
         try p.checkDecl(decl);
         const ty = try params.sema.resolveScalar(.{ .file = params.file, .owner = f.owner, .decl = decl, .index = null }, &walk, 0);
         if (ty != .type_value) return error.TypeMismatch;
@@ -5287,7 +5294,7 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
 fn unionPayloadType(s: *Sema, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
     const p = &s.file.program;
     var ty = ref;
-    var sibling = true;
+    var ns: ?names.Container = .{ .owner = owner, .scope = .local };
     for (0..64) |_| {
         const i = ty.toIndex() orelse return if (@backingInt(ty) <= @backingInt(Inst.Ref.empty_tuple_type)) ty else error.UnsupportedUnionType;
         switch (p.tag(i)) {
@@ -5300,12 +5307,14 @@ fn unionPayloadType(s: *Sema, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
             else => return error.UnsupportedUnionType,
         }
         const name = try p.declName(ty);
-        const member = if (sibling) try p.findMember(.local, p.zir.typeDecls(owner), name) else null;
-        const decl = if (member) |index| p.zir.getDeclaration(index) else blk: {
-            sibling = false;
-            const index = p.decls.getIndex(name) orelse return error.MissingMember;
-            try s.reads.append(s.arena, .declSource(p, index));
-            break :blk p.decls.values()[index];
+        const decl = switch (try names.lookup(&p.zir, &p.decls, ns, name)) {
+            .missing => return error.MissingMember,
+            .sibling => |index| p.zir.getDeclaration(index),
+            .file => |index| blk: {
+                ns = null;
+                try s.reads.append(s.arena, .declSource(p, index));
+                break :blk p.decls.values()[index];
+            },
         };
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.UnsupportedUnionType;
@@ -5976,22 +5985,25 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .array_cat => return s.arrayCat(p.storeOperands(i), depth + 1),
         .decl_val => {
             const name = try p.declName(ref);
-            if (s.caller.context(s.symbols)) |c| if (try c.factory.memberType(p, name)) |ty| {
-                return .{ .type_value = p.typeValue(ty) };
-            };
-            if (p.decls.get(name)) |decl| {
+            const found = try s.caller.lookup(name);
+            if (found == .sibling) {
+                if (s.caller.enclosing.?.factory) |f| if (try f.boundType(p, found.sibling)) |ty| {
+                    return .{ .type_value = p.typeValue(ty) };
+                };
+            } else if (found == .file) {
+                const decl = p.decls.values()[found.file];
                 if (p.tree.nodeTag(decl.src_node) == .fn_decl)
                     return .{ .function = .{ .returned = try s.functionArgument(ref, depth) } };
                 if (decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
                     if (decl.value_body) |body| if (body.len == 2 and p.tag(body[0]) == .enum_literal and try p.result(body) == body[0].toRef()) {
                         try p.checkDecl(decl);
-                        try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(name).?));
+                        try s.reads.append(s.arena, .declSource(p, found.file));
                         return .{ .enum_literal = p.data(body[0]).str_tok.get(p.zir) };
                     };
                 }
                 if (try s.targetCpu(ref, .value)) return .target_cpu;
+                if (try s.rootContainer(name)) |ty| return ty;
             }
-            if (try s.rootContainer(name)) |ty| return ty;
             if (try s.bindData(.decl(name), s.next_order)) |binding| {
                 if (binding.dependency.kind == .string or (binding.dependency.kind == .data and binding.dependency.sequence_form == .pointer)) return s.dataLocal(binding);
             }
@@ -7600,6 +7612,10 @@ fn trackLayout(s: *Sema, target: names.Path, order: u32, previous: ?u32, scope: 
 
 fn tryImportRecord(s: *Sema, ref: Inst.Ref) !?*const Program.Record {
     const target = try s.importPath(ref) orelse return null;
+    return s.recordFromPath(target);
+}
+
+fn recordFromPath(s: *Sema, target: names.Path) !?*const Program.Record {
     const record = s.importRecord(target, s.next_order, null, .value) catch |err| switch (err) {
         // A field may instead name a scalar type, such as @typeInfo(V).vector.child.
         error.ExpectedNamespace, error.UnsupportedSignature => return null,
@@ -7805,7 +7821,7 @@ fn factoryLiteral(s: *Sema, e: Program.Enclosing, name: []const u8, depth: u32) 
     const factory = e.factory.?;
     const file = e.factory_file orelse s.file;
     const owner = &file.program;
-    const index = try owner.findMember(factory.scope, owner.zir.getStructDecl(e.owner).decls, name) orelse return error.MissingMember;
+    const index = try names.findMember(&owner.zir, factory.scope, owner.zir.typeDecls(e.owner), name) orelse return error.MissingMember;
     const decl = owner.zir.getDeclaration(index);
     if (file != s.file and !decl.is_pub) return error.PrivateFunction;
     try owner.checkDecl(decl);
@@ -8289,7 +8305,7 @@ fn packedRecord(s: *Sema, def: TypeDefinition, literal: ?PackedInit, walk: *Scal
     while (fields.next()) |field| {
         var ref = try p.scalarBody(field.type_body);
         if (ref.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
-            if (try p.findMember(.local, decl.decls, try p.declName(ref))) |member| {
+            if (try names.findMember(&p.zir, .local, decl.decls, try p.declName(ref))) |member| {
                 const alias = try p.nestedAlias(.local, decl.decls, p.zir.getDeclaration(member), s.files.abi);
                 ref = try p.scalarBody(alias.value_body.?);
             }
@@ -8497,7 +8513,7 @@ fn callbackDefault(s: *Sema, layout: u32, field: Program.Record.Field) !Binding 
     var scope: CallScope = .{ .record_default = layout };
     if (!record.fileOwned()) {
         const p = &s.file.program;
-        if (try p.findMember(.local, p.zir.getStructDecl(record.inst).decls, cb.default_name) != null)
+        if (try names.findMember(&p.zir, .local, p.zir.typeDecls(record.inst), cb.default_name) != null)
             scope = .{ .local = try s.localOrdinal(record.inst) };
     }
     return s.bindFunctionAddress(.decl(cb.default_name), scope, cb.signature);
@@ -13489,11 +13505,13 @@ fn typeArgument(s: *Sema, arg: Inst.Ref, returns_names: bool) !Program.Argument 
     if (ref.toIndex()) |i| {
         // Unlike a result location, a type argument can demand a bare call.
         if (ref == arg and (p.tag(i) == .call or p.tag(i) == .field_call)) try s.bindLocal(ref);
-        if (p.tag(i) == .decl_val) if (try s.file.recordTypeArgument(try p.declName(ref))) |ty| return .{ .record_type = ty };
         if (p.tag(i) == .field_ptr_load or p.tag(i) == .decl_val) {
-            if (try s.tryImportRecord(ref)) |record| {
-                const file = s.files.by_path.get(record.file).?;
-                return .{ .record_type = try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature };
+            if (try s.importPath(ref)) |path| {
+                if (path.fields.len == 0) if (try s.file.recordTypeArgument(path.start.decl)) |ty| return .{ .record_type = ty };
+                if (try s.recordFromPath(path)) |record| {
+                    const file = s.files.by_path.get(record.file).?;
+                    return .{ .record_type = try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature };
+                }
             }
         }
     }
@@ -14053,7 +14071,7 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
     const file = s.files.by_path.get(key.file) orelse return error.UnknownNamespace;
     const p = &file.program;
     if (key.local) |scope| {
-        const member = try p.findMember(.local, p.zir.typeDecls(scope.owner), key.name) orelse return error.UnknownFunction;
+        const member = try names.findMember(&p.zir, scope.container().scope, p.zir.typeDecls(scope.owner), key.name) orelse return error.UnknownFunction;
         return s.bindMethod(file, scope.*, member);
     }
     const index = p.decls.getIndex(key.name) orelse return error.UnknownFunction;
@@ -14083,8 +14101,8 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
     const ns = p.zir.getStructDecl(owner);
     const factory: Program.Factory = .init(index, owner, info.param_body[0..args.len], args);
     for (0..ns.captures.len) |slot| _ = try factory.capture(p, @intCast(slot));
-    const member = try p.findMember(.local, ns.decls, method.name) orelse return error.UnknownFunction;
     const scope = try s.factoryScope(file, factory);
+    const member = try names.findMember(&p.zir, scope.container().scope, ns.decls, method.name) orelse return error.UnknownFunction;
     return s.bindMethod(file, scope, member);
 }
 

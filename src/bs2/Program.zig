@@ -46,7 +46,7 @@ zir: Zir,
 borrowed: bool,
 std_root_sibling: bool,
 addresses: pointer.Addresses,
-decls: std.array_hash_map.String(Decl),
+decls: names.Declarations,
 records: std.array_hash_map.String(*const Record),
 local_records: *LocalRecords,
 imports: []const []const u8,
@@ -231,7 +231,7 @@ fn selectedSwitch(p: *const Program, body: []const Inst.Index, abi: ?std.Target.
 
 // Resolve aliases inside the declaring container, not in the file namespace.
 // The selected declaration, rather than the alias, owns the method symbols.
-pub fn nestedAlias(p: *const Program, scope: Scope, decls: []const Inst.Index, first: Decl, abi: ?std.Target.Abi) !Decl {
+pub fn nestedAlias(p: *const Program, scope: names.Scope, decls: []const Inst.Index, first: Decl, abi: ?std.Target.Abi) !Decl {
     var decl = first;
     for (0..alias_limit) |_| {
         try p.checkDecl(decl);
@@ -239,7 +239,7 @@ pub fn nestedAlias(p: *const Program, scope: Scope, decls: []const Inst.Index, f
         const body = try p.selectedSwitch(decl.value_body orelse return error.UnsupportedSignature, abi);
         decl.value_body = body;
         if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return decl;
-        const member = try p.findMember(scope, decls, try p.declName(body[0].toRef())) orelse return decl;
+        const member = try names.findMember(&p.zir, scope, decls, try p.declName(body[0].toRef())) orelse return decl;
         decl = p.zir.getDeclaration(member);
     }
     return error.NameTooDeep;
@@ -265,7 +265,7 @@ pub fn invariantBody(p: *const Program, body: []const Inst.Index) ![]const Inst.
 }
 
 fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8, name: []const u8) anyerror!?Record.FieldType {
-    const member = try p.findMember(.local, decls, name) orelse return null;
+    const member = try names.findMember(&p.zir, .local, decls, name) orelse return null;
     if (std.mem.countScalar(u8, prefix, ':') >= alias_limit) return error.NameTooDeep;
     const decl = try p.nestedAlias(.local, decls, p.zir.getDeclaration(member), null);
     const body = try p.invariantBody(decl.value_body.?);
@@ -336,10 +336,11 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
                 if (p.tag(elem) != .extended or p.data(elem).extended.opcode != .this) {
                     if (p.tag(elem) != .decl_val) return error.UnsupportedSignature;
                     const name = try p.declName(ptr.elem);
-                    const decl = if (try p.findMember(.local, p.zir.getStructDecl(container).decls, name)) |member|
-                        p.zir.getDeclaration(member)
-                    else
-                        p.decls.get(name) orelse return error.UnsupportedSignature;
+                    const decl = switch (try names.lookup(&p.zir, &p.decls, .{ .owner = container, .scope = .local }, name)) {
+                        .sibling => |member| p.zir.getDeclaration(member),
+                        .file => |index| p.decls.values()[index],
+                        .missing => return error.UnsupportedSignature,
+                    };
                     _ = try p.recordDecl(decl);
                 }
                 return .{ .record_slice = ptr.passing == .mutable_slice };
@@ -1294,11 +1295,12 @@ pub const SetBuilder = struct {
             .error_set_decl => try b.add((try ErrorSet.literal(p, i)).members),
             .decl_val => {
                 const name = p.data(i).str_tok.get(p.zir);
-                if (scope) |owner| if (try p.findMember(.local, p.zir.typeDecls(owner), name)) |member| {
-                    try b.visit(p, p.zir.getDeclaration(member), owner, resolver);
-                    continue;
-                };
-                try b.visit(p, p.decls.get(name) orelse return error.UnsupportedSignature, null, resolver);
+                const ns: ?names.Container = if (scope) |owner| .{ .owner = owner, .scope = .local } else null;
+                switch (try names.lookup(&p.zir, &p.decls, ns, name)) {
+                    .sibling => |member| try b.visit(p, p.zir.getDeclaration(member), scope, resolver),
+                    .file => |index| try b.visit(p, p.decls.values()[index], null, resolver),
+                    .missing => return error.UnsupportedSignature,
+                }
             },
             .decl_ref, .field_ptr, .import, .ref => {},
             .field_ptr_load => {
@@ -1665,6 +1667,10 @@ pub const Enclosing = struct {
     owner: Inst.Index,
     factory: ?*Factory,
     factory_file: ?*const Files.File = null,
+
+    pub fn container(e: Enclosing) names.Container {
+        return .{ .owner = e.owner, .scope = if (e.factory) |f| f.scope else if (e.source == null) .file else .local };
+    }
 };
 
 pub const IntVector = struct { lane: Int, refs: []const ir.Ref };
@@ -1834,11 +1840,15 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
     if (call.count > buf.len) return error.UnsupportedSignature;
     // Siblings share the enclosing source read. Once the chain enters
     // a file declaration, further names resolve only in that file.
-    const sibling = if (scope) |f| try p.findMember(.local, p.zir.getStructDecl(f.owner).decls, call.name) else null;
-    const helper = if (sibling) |member| (namespace.method(&p.zir, member) orelse return error.UnsupportedSignature).decl else blk: {
-        const position = p.decls.getIndex(call.name) orelse return error.UnsupportedSignature;
-        if (@TypeOf(resolver) != @TypeOf(null)) try resolver.observeHelper(position);
-        break :blk p.decls.values()[position];
+    const ns: ?names.Container = if (scope) |f| .{ .owner = f.owner, .scope = f.scope } else null;
+    const binding = try names.lookup(&p.zir, &p.decls, ns, call.name);
+    const helper = switch (binding) {
+        .sibling => |member| (namespace.method(&p.zir, member) orelse return error.UnsupportedSignature).decl,
+        .file => |position| blk: {
+            if (@TypeOf(resolver) != @TypeOf(null)) try resolver.observeHelper(position);
+            break :blk p.decls.values()[position];
+        },
+        .missing => return error.UnsupportedSignature,
     };
     if (helper.linkage != .normal) return error.UnsupportedSignature;
     if (p.tree.nodeTag(helper.src_node) != .fn_decl) return if (scope == null) null else error.UnsupportedSignature;
@@ -1881,7 +1891,7 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
         };
     }
     return switch (output) {
-        .type_call => |next| p.helperResult(signature, resolver, if (sibling == null) null else scope, next, current, budget),
+        .type_call => |next| p.helperResult(signature, resolver, if (binding == .sibling) scope else null, next, current, budget),
         .parameter => |i| current[i],
         else => output,
     };
@@ -1898,7 +1908,7 @@ pub const Factory = struct {
     record: ?*const Record,
     parent: ?*const Factory,
     members: std.StringHashMapUnmanaged(*const Record),
-    scope: Scope,
+    scope: names.Scope,
 
     pub fn init(index: usize, owner: Inst.Index, params: []const Inst.Index, args: []const Argument) Factory {
         return .{
@@ -1915,7 +1925,7 @@ pub const Factory = struct {
     }
 
     pub fn memberStruct(f: *const Factory, p: *const Program, name: []const u8) !?Inst.Index {
-        const idx = try p.findMember(f.scope, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
+        const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
         const decl = p.zir.getDeclaration(idx);
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
@@ -2003,7 +2013,7 @@ pub const Factory = struct {
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val and field.ty == body[0].toRef()) {
                 const name = try p.declName(field.ty);
                 const decls = p.zir.getStructDecl(f.owner).decls;
-                const idx = try p.findMember(f.scope, decls, name) orelse
+                const idx = try names.findMember(&p.zir, f.scope, decls, name) orelse
                     return .{ .record = try resolver.fileRecord(field.ty, .value) orelse return error.UnsupportedSignature };
                 const decl = try p.nestedAlias(f.scope, decls, p.zir.getDeclaration(idx), resolver.sema.files.abi);
                 const expr = decl.value_body.?;
@@ -2055,7 +2065,7 @@ pub const Factory = struct {
         const ref = try p.typeOperand(operand);
         const i = ref.toIndex() orelse return false;
         if (p.tag(i) == .decl_val) {
-            const alias = try p.findMember(f.scope, p.zir.getStructDecl(f.owner).decls, try p.declName(ref)) orelse return false;
+            const alias = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), try p.declName(ref)) orelse return false;
             return p.isThisAlias(alias);
         }
         return p.tag(i) == .extended and p.data(i).extended.opcode == .this;
@@ -2079,7 +2089,7 @@ pub const Factory = struct {
     fn sliceAlias(f: *const Factory, p: *const Program, ref: Inst.Ref) !?Result.Slice {
         if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
         const name = try p.declName(ref);
-        const idx = try p.findMember(f.scope, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
+        const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
         const decl = p.zir.getDeclaration(idx);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         var expr = decl.value_body orelse return null;
@@ -2110,7 +2120,11 @@ pub const Factory = struct {
     }
 
     pub fn memberType(f: *const Factory, p: *const Program, name: []const u8) !?Inst.Ref {
-        const idx = try p.findMember(f.scope, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
+        const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
+        return f.boundType(p, idx);
+    }
+
+    pub fn boundType(f: *const Factory, p: *const Program, idx: Inst.Index) !?Inst.Ref {
         const decl = p.zir.getDeclaration(idx);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         const body = decl.value_body orelse return null;
@@ -3767,22 +3781,6 @@ pub fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
 fn isThisBody(p: *const Program, body: []const Inst.Index) !bool {
     return body.len == 2 and try p.result(body) == body[0].toRef() and
         p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .this;
-}
-
-pub const Scope = enum { file, local, checked_factory };
-
-pub fn findMember(p: *const Program, scope: Scope, decls: []const Inst.Index, name: []const u8) !?Inst.Index {
-    var found: ?Inst.Index = null;
-    for (decls) |idx| {
-        const decl = p.zir.getDeclaration(idx);
-        // Queue.reach checks files; Sema.factoryScope checks instantiated records.
-        if (decl.linkage == .@"export" or (scope == .local and decl.kind == .@"comptime")) return error.UnsupportedDeclaration;
-        if (decl.kind != .@"const" and decl.kind != .@"var") continue;
-        if (!std.mem.eql(u8, p.zir.nullTerminatedString(decl.name), name)) continue;
-        if (found != null) return error.DuplicateName;
-        found = idx;
-    }
-    return found;
 }
 
 pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {

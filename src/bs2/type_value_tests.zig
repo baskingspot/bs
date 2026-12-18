@@ -228,6 +228,7 @@ test "packed factory methods follow edits to the captured width and initial valu
         \\        const Self = @This();
         \\        const Bits = @Int(.unsigned, width);
         \\        const Mask = identity(Bits);
+        \\        comptime { if (width == 7) @compileError("too narrow"); }
         \\        data: Bits,
         \\        fn bit(i: u3) Bits { return @as(Mask, 1) << i; }
         \\        pub fn flip(self: *Self, i: u3) void { self.data ^= bit(i); }

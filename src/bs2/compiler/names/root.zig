@@ -1,5 +1,5 @@
-//! Syntactic paths in successful AstGen output. Only Sema can tell
-//! whether a declaration names a namespace or a runtime value.
+//! Paths and lexical bindings in successful AstGen output. Look up the
+//! declaration before deciding whether it names a type, value or function.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -8,6 +8,35 @@ const testing = std.testing;
 const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+
+pub const Declarations = std.array_hash_map.String(Inst.Declaration.Unwrapped);
+pub const Scope = enum { file, local, checked_factory };
+pub const Container = struct { owner: Inst.Index, scope: Scope };
+
+/// File indices and sibling instructions belong to this lowering only. Replay
+/// looks up the spelling again, since edits can move either declaration.
+pub const Binding = union(enum) { file: usize, sibling: Inst.Index, missing };
+
+pub fn lookup(zir: *const Zir, roots: *const Declarations, enclosing: ?Container, name: []const u8) !Binding {
+    if (enclosing) |ns| {
+        if (try findMember(zir, ns.scope, zir.typeDecls(ns.owner), name)) |index| return .{ .sibling = index };
+    }
+    return .{ .file = roots.getIndex(name) orelse return .missing };
+}
+
+pub fn findMember(zir: *const Zir, scope: Scope, decls: []const Inst.Index, name: []const u8) !?Inst.Index {
+    var found: ?Inst.Index = null;
+    for (decls) |idx| {
+        const decl = zir.getDeclaration(idx);
+        // Queue.reach checks files; Sema.factoryScope checks instantiated records.
+        if (decl.linkage == .@"export" or (scope == .local and decl.kind == .@"comptime")) return error.UnsupportedDeclaration;
+        if (decl.kind != .@"const" and decl.kind != .@"var") continue;
+        if (!std.mem.eql(u8, zir.nullTerminatedString(decl.name), name)) continue;
+        if (found != null) return error.DuplicateName;
+        found = idx;
+    }
+    return found;
+}
 
 pub const Path = struct {
     start: union(enum) { decl: []const u8, import: []const u8 },
@@ -137,6 +166,34 @@ fn initializer(zir: *const Zir, index: usize) Inst.Ref {
     const decl = zir.getStructDecl(.main_struct_inst).decls[index];
     const body = zir.getDeclaration(decl).value_body.?;
     return zir.instructions.items(.data)[@backingInt(body[body.len - 1])].@"break".operand;
+}
+
+test "a bare name stays in the current container until a file declaration is selected" {
+    var zir = try lower(
+        \\const base = u8;
+        \\const Box = struct {
+        \\    const Word = base;
+        \\    comptime {}
+        \\};
+    );
+    defer zir.deinit(testing.allocator);
+    var roots: Declarations = .empty;
+    defer roots.deinit(testing.allocator);
+    for (zir.getStructDecl(.main_struct_inst).decls) |i| {
+        const decl = zir.getDeclaration(i);
+        try roots.put(testing.allocator, zir.nullTerminatedString(decl.name), decl);
+    }
+    const owner = initializer(&zir, 1).toIndex().?;
+    const word = zir.getStructDecl(owner).decls[0];
+    for ([_]Scope{ .file, .checked_factory }) |scope| {
+        const ns: Container = .{ .owner = owner, .scope = scope };
+        try testing.expectEqual(word, (try lookup(&zir, &roots, ns, "Word")).sibling);
+        try testing.expectEqual(0, (try lookup(&zir, &roots, ns, "base")).file);
+        try testing.expect(try lookup(&zir, &roots, ns, "absent") == .missing);
+    }
+    try testing.expect(try lookup(&zir, &roots, null, "Word") == .missing);
+    try testing.expectError(error.UnsupportedDeclaration, lookup(&zir, &roots, .{ .owner = owner, .scope = .local }, "Word"));
+    try testing.expectError(error.DuplicateName, findMember(&zir, .file, &.{ word, word }, "Word"));
 }
 
 test "Zig 0.17.1 import and declaration aliases preserve quoted segments" {

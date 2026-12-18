@@ -4,6 +4,7 @@
 const std = @import("std");
 
 const Inst = @import("frontend").Zir.Inst;
+const names = @import("names");
 
 const Info = @import("pointer.zig").Info;
 const Program = @import("Program.zig");
@@ -107,10 +108,10 @@ fn publicValue(p: *const Program, decl: Program.Decl) !Inst.Index {
 pub fn call(p: *const Program, decl: Program.Decl, member: []const u8, receiver: Info) !?u64 {
     const ty = try publicValue(p, decl);
     if (p.tag(ty) != .extended or p.data(ty).extended.opcode != .union_decl) return error.ExpectedNamespace;
-    const nested = try p.findMember(.local, p.zir.getUnionDecl(ty).decls, "Pointer") orelse return error.MissingMember;
+    const nested = try names.findMember(&p.zir, .local, p.zir.getUnionDecl(ty).decls, "Pointer") orelse return error.MissingMember;
     const owner = try publicValue(p, p.zir.getDeclaration(nested));
     if (p.tag(owner) != .extended or p.data(owner).extended.opcode != .struct_decl) return error.ExpectedNamespace;
-    const idx = try p.findMember(.local, p.zir.getStructDecl(owner).decls, member) orelse return error.UnknownFunction;
+    const idx = try names.findMember(&p.zir, .local, p.zir.getStructDecl(owner).decls, member) orelse return error.UnknownFunction;
     const method = p.zir.getDeclaration(idx);
     try p.checkDecl(method);
     if (!method.is_pub) return error.PrivateFunction;
