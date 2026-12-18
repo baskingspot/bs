@@ -51,6 +51,22 @@ test "private unsigned parameters and results preserve logical widths across car
     if (tests.native) try tests.execute(image, .{ .exited = 0 });
 }
 
+test "truncate widens padded integers of the same signedness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn widen(x: i3, y: u5) u8 {
+        \\    const a: i9 = @truncate(x);
+        \\    const b: u9 = @truncate(y);
+        \\    if (a != -3 or b != 31) return 1;
+        \\    const folded: i5 = @truncate(@as(i3, -4));
+        \\    if (folded != -4) return 2;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return widen(-3, 31); }
+    , "start", 0);
+}
+
 test "padded casts check and truncate at the logical boundary in IR and machine code" {
     inline for (.{ u9, u15, u17, u21, u29, u31, u33, u63 }) |T| {
         var s = Session.init(testing.allocator);

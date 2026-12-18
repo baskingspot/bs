@@ -7117,7 +7117,6 @@ fn intCast(s: *Sema, input: Operand, to: Int, checked: bool) !ir.Ref {
     if (!checked) {
         if (to == Program.zero_bit) return s.add(try s.constant(0, to));
         if (input == .value and input.value.ty.signedness() != to.signedness()) return error.UnsupportedTruncate;
-        if (input == .value and input.value.ty != Program.zero_bit and input.value.ty.bits() < to.bits()) return error.UnsupportedTruncate;
     }
     const bits: u8 = @intCast(to.bits());
     if (s.knownInt(input)) |n| {
