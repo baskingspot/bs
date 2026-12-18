@@ -143,6 +143,49 @@ test "local array and slice fields follow the captured record across edits" {
     try tests.checkSource(&s, head ++ "u32" ++ tail, "start", 39);
 }
 
+test "layout-only records resolve sibling types and selected storage before assigning offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api = "pub const Fail = error{Oops}; pub const Tables = struct { pub const Word = @import(\"word.zig\").Word; }; ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const enabled = true;
+        \\const absent = @TypeOf(api.read) == void and enabled;
+        \\const Extra = if (absent) struct { n: u64 } else struct {};
+        \\const Data = [2 * api.Tables.Word.width]u8;
+        \\const R = struct {
+        \\    const Flag = struct { x: bool = false };
+        \\    const Err = error{Missing};
+        \\    data: Data,
+        \\    flag: Flag = .{},
+        \\    extra: Extra,
+        \\    status: ?Err = null,
+        \\    result: api.Fail!u32,
+        \\    guard: if (enabled) u8 else void,
+        \\};
+        \\export fn start() usize {
+        \\    return @sizeOf(R) * 10000 + @alignOf(R) * 100 + @offsetOf(R, "flag");
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = undefined },
+        .{ .path = "word.zig", .bytes = undefined },
+    };
+    inline for (.{ false, true, true }, .{ 7, 7, 11 }) |absent, width| {
+        files[1].bytes = api ++ if (absent) "pub const read = {};" else "pub fn read() void {}";
+        files[2].bytes = "pub const Word = Make(8); fn Make(comptime n: usize) type { return struct { pub const value = n; pub const width = " ++ std.fmt.comptimePrint("{d}", .{width}) ++ "; }; }";
+        const R = struct {
+            data: [2 * width]u8,
+            flag: struct { x: bool },
+            extra: if (absent) struct { n: u64 } else struct {},
+            status: ?error{Missing},
+            result: error{Oops}!u32,
+            guard: u8,
+        };
+        try tests.checkFiles(&s, &files, "start", @sizeOf(R) * 10000 + @alignOf(R) * 100 + @offsetOf(R, "flag"));
+    }
+}
+
 test "conditional field layout follows type and membership edits in the declaring file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

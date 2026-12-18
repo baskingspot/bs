@@ -471,6 +471,30 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selec
     if (files.platformComparison(p, i, null)) |cmp| return (try cmp.resolve(.builtin)).?;
     if (Program.comparisonOp(p.tag(i))) |op| {
         const bin = p.storeOperands(i);
+        if ((op == .eq or op == .neq) and (bin.lhs == .void_type or bin.rhs == .void_type)) {
+            const other = if (bin.lhs == .void_type) bin.rhs else bin.lhs;
+            const query = other.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(query) != .typeof_builtin) return error.UnsupportedExpression;
+            // A platform can export either a function or a void placeholder.
+            // Inspect the declaration without analyzing the function body.
+            const value = try p.scalarBody(p.blockBody(query));
+            switch (p.tag(value.toIndex() orelse return error.UnsupportedExpression)) {
+                .decl_val, .field_ptr_load => {},
+                else => return error.UnsupportedExpression,
+            }
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try names.read(&p.zir, value, null, &fields);
+            var origin: Origin = .empty;
+            if (files.binding_predicate) return error.NameTooDeep;
+            files.binding_predicate = true;
+            defer files.binding_predicate = false;
+            const bound = try files.bind(.scalar, budget.scratch, files.by_path.get(p.file_path).?, path, budget.reached, &origin);
+            const owner = &bound.file.program;
+            if (owner.tree.nodeTag(bound.decl.src_node) == .fn_decl) return op == .neq;
+            if (bound.decl.kind != .@"const" or bound.decl.type_body != null) return error.UnsupportedExpression;
+            if (try owner.scalarBody(bound.decl.value_body orelse return error.UnsupportedExpression) != .void_value) return error.UnsupportedExpression;
+            return op == .eq;
+        }
         const left = bin.lhs.toIndex() orelse return error.UnsupportedExpression;
         const right = bin.rhs.toIndex() orelse return error.UnsupportedExpression;
         if (p.tag(left) != .bit_size_of or p.tag(right) != .bit_size_of) return error.UnsupportedExpression;
@@ -639,7 +663,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
     var origins: [names.max_fields]Origin = undefined;
     origin.* = Origin.path(null, origins[rest..]);
     var public = false;
-    for (0..64) |_| switch (start) {
+    aliases: for (0..64) |_| switch (start) {
         .import => |literal| {
             const path = if (std.mem.eql(u8, literal, "std"))
                 import_path.std_prefix ++ "std.zig"
@@ -687,6 +711,21 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
             }
             const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
             const ref = try p.result(body);
+            // A literal member of a returned struct needs no capture bindings.
+            // Leave computed members to specialization in Sema.
+            if (kind == .projection and rest + 1 == fields.len and decl.linkage == .normal and ref.toIndex() != null and p.tag(ref.toIndex().?) == .call) {
+                if (try files.bindFactory(scratch, file, body, reached)) |bound| {
+                    const factory = bound.value;
+                    for (factory.args) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
+                    const callee = &bound.file.program;
+                    const member = try names.findMember(&callee.zir, .local, callee.zir.typeDecls(factory.owner), fields[rest]) orelse return error.MissingMember;
+                    const found = callee.zir.getDeclaration(member);
+                    if (bound.file != caller and !found.is_pub) return error.PrivateFunction;
+                    try callee.checkDecl(found);
+                    _ = try callee.integer(try callee.scalarBody(found.value_body orelse return error.ExpectedNamespace));
+                    return .{ .file = bound.file, .decl = found, .index = null, .owner = factory.owner };
+                }
+            }
             if (direct_method and decl.type_body == null) {
                 if (try files.bindFactory(scratch, file, body, reached)) |bound| {
                     // Sema must validate the specialization before looking up its method.
@@ -760,6 +799,18 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                     if (kind == .projection and rest + 2 == fields.len) {
                         if ((try p.result(nested)).toIndex()) |value| if (p.tag(value) == .struct_init_anon)
                             return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
+                    }
+                    // Replace the member with its imported path, retaining
+                    // the selectors that follow it in the original query.
+                    if (kind == .projection and nested.len > 2) {
+                        const value = try p.result(nested);
+                        try checkAlias(p, nested, value);
+                        const alias = try names.read(&p.zir, value, null, fields[0 .. rest + 1]);
+                        if (alias.start != .import) return error.ExpectedNamespace;
+                        start = alias.start;
+                        rest = rest + 1 - alias.fields.len;
+                        origin.* = Origin.path(.{ .file = file, .node = found.src_node }, origins[rest..][0..alias.fields.len]);
+                        continue :aliases;
                     }
                     if (nested.len != 2 or try p.result(nested) != nested[0].toRef()) return error.ExpectedNamespace;
                     container = namespace.structIndex(&p.zir, nested[0].toRef()) orelse return error.ExpectedNamespace;

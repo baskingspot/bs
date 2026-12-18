@@ -4512,6 +4512,13 @@ const LayoutQuery = struct {
     pub fn globalRecord(q: LayoutQuery) !*const Program.Record {
         const p = &q.file.program;
         if (p.zir.getStructDecl(.main_struct_inst).field_align_body_lens != null) return error.UnsupportedSignature;
+        if (try selectedFields(p, .main_struct_inst)) {
+            const s = q.sema;
+            const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(q.file.path).?, .container = .main_struct_inst, .name = null };
+            const layout = try PointerLayout.resolve(s, ns, 0);
+            try q.scalar.?.walk.reached.appendSlice(s.arena, layout.reached);
+            return layout.materialize(s, ns, .global);
+        }
         var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null, .call = &q.scalar.?.walk.reached };
         // A frozen address outlives the evaluator. Keep its layout in the
         // revision, with children owned by their defining files.
@@ -4924,6 +4931,22 @@ const LayoutQuery = struct {
     // A type with defaults may have no materializable Record. A size query
     // needs just the selected fields, without evaluating any defaults.
     fn conditionalShape(q: LayoutQuery, ref: Inst.Ref, depth: u32) anyerror!?Shape {
+        const layout = try q.conditionalLayout(ref, depth) orelse return null;
+        return .{ .layout = layout.layout, .bits = null };
+    }
+
+    fn selectedFields(p: *const Program, container: Inst.Index) !bool {
+        const decl = p.zir.getStructDecl(container);
+        if (decl.layout != .auto) return false;
+        var fields = decl.iterateFields();
+        while (fields.next()) |field| {
+            const i = (try p.result(field.type_body)).toIndex() orelse continue;
+            if (p.tag(i) == .block or p.tag(i) == .switch_block) return true;
+        }
+        return false;
+    }
+
+    fn conditionalLayout(q: LayoutQuery, ref: Inst.Ref, depth: u32) anyerror!?PointerLayout {
         const s = q.sema;
         const path = try s.importPath(ref) orelse return null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -4934,18 +4957,13 @@ const LayoutQuery = struct {
         } orelse return null;
         const p = &s.files.by_path.values()[ns.file].program;
         const decl = p.zir.getStructDecl(ns.container);
-        if (decl.layout != .auto) return null;
         // Imported records without defaults already went through valueRecord.
         if (p != &q.file.program and decl.field_default_body_lens == null) return null;
-        var fields = decl.iterateFields();
-        while (fields.next()) |field| {
-            const i = (try p.result(field.type_body)).toIndex() orelse continue;
-            if (p.tag(i) == .block or p.tag(i) == .switch_block) break;
-        } else return null;
+        if (!try selectedFields(p, ns.container)) return null;
         const layout = try PointerLayout.resolve(s, ns, depth);
         try s.visit(reached.items);
         try s.visit(layout.reached);
-        return .{ .layout = layout.layout, .bits = null };
+        return layout;
     }
 
     fn containerShape(q: LayoutQuery, i: Inst.Index, depth: u32, shapes: *Shapes) anyerror!?Shape {
@@ -5217,7 +5235,16 @@ const LayoutQuery = struct {
                 }
             };
             const self = try q.selfRecord(ref);
-            const elem: Program.Element = if (self) |r| .{ .record = r } else if (q.scalar == null) try q.sema.recordElement(bin.lhs) else try p.element(bin.lhs);
+            const elem: Program.Element = if (self) |r| .{ .record = r } else if (q.scalar == null) q.sema.recordElement(bin.lhs) catch |err| {
+                if (err != error.ExpectedName and err != error.UnsupportedSignature) return err;
+                const layout = try q.conditionalLayout(ref, depth) orelse return err;
+                for (layout.fields, 0..) |field_info, index| {
+                    if (!std.mem.eql(u8, field_info.raw.name, name)) continue;
+                    const bytes: u64 = layout.offsets[index];
+                    return if (p.tag(i) == .bit_offset_of) bytes * 8 else bytes;
+                }
+                return error.MissingMember;
+            } else try p.element(bin.lhs);
             if (elem != .record) return error.UnsupportedExpression;
             const index = try elem.record.fieldIndex(name);
             if (elem.record.fields[index].fixed) return error.TypeMismatch;
@@ -18412,11 +18439,13 @@ const PointerLayout = struct {
     offsets: []const u32,
     reached: Target,
     record: ?*const Program.Record = null,
+    global: ?*const Program.Record = null,
 
     const Field = struct {
         raw: *const aggregate.Field,
         value: Program.Record.FieldType = .layout_only,
         nested: ?Files.Namespace = null,
+        factory: ?*const Program.Record = null,
         underaligned: bool = false,
         enumeration: ?*const Enum = null,
     };
@@ -18437,17 +18466,35 @@ const PointerLayout = struct {
             }
         }
         if (reached) |path| try path.appendSlice(s.arena, layout.reached);
-        if (layout.record) |record| return record;
-        // Extern fallback fields contain only scalars and opaque storage. A
-        // global may keep their offsets after the lowering frame is gone.
-        const arena = if (decl.layout == .@"extern") s.evaluation.symbols else s.symbols;
+        return layout.materialize(s, ns, .value);
+    }
+
+    // Frozen globals outlive the evaluator. Keep the entire selected tree in
+    // the revision, separate from the shallow records used by runtime reads.
+    fn materialize(layout: PointerLayout, s: *Sema, ns: Files.Namespace, mode: enum { value, global }) anyerror!*const Program.Record {
+        if (if (mode == .global) layout.global else layout.record) |record| return record;
+        const file = s.files.by_path.values()[ns.file];
+        const p = &file.program;
+        const decl = p.zir.getStructDecl(ns.container);
+        const arena = if (mode == .global or decl.layout == .@"extern") s.evaluation.symbols else s.symbols;
         const fields = try arena.alloc(Program.Record.Field, layout.fields.len);
         for (layout.fields, fields, 0..) |f, *field, i| {
+            var ty = f.value;
+            if (mode == .global) {
+                if (f.raw.align_body != null) return error.UnsupportedSignature;
+                if (ty == .optional_error) if (f.raw.default_body) |body| {
+                    if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
+                };
+                if (f.nested) |child| {
+                    const nested = try PointerLayout.resolve(s, child, 0);
+                    ty = .{ .record = try nested.materialize(s, child, .global) };
+                } else if (f.factory) |factory| ty = .{ .record = factory };
+            }
             field.* = .{
                 .name = f.raw.name,
                 .offset = layout.offsets[i],
                 .default_body = f.raw.default_body,
-                .ty = f.value,
+                .ty = ty,
                 .fixed = false,
             };
         }
@@ -18464,7 +18511,8 @@ const PointerLayout = struct {
             .kind = if (decl.layout == .@"extern") .@"extern" else .auto,
         };
         const key = &p.zir.instructions.items(.data)[@backingInt(ns.container)];
-        s.pointer_layouts.getPtr(key).?.*.?.record = record;
+        const cached = &s.pointer_layouts.getPtr(key).?.*.?;
+        if (mode == .global) cached.global = record else cached.record = record;
         return record;
     }
 
@@ -18479,9 +18527,40 @@ const PointerLayout = struct {
         return .{ .size = try std.math.add(u32, payload.size, payload.alignment), .alignment = payload.alignment };
     }
 
-    fn storage(s: *Sema, file: *const Files.File, field: *Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
+    fn siblingDecl(p: *const Program, scope: ?names.Container, path: names.Path) !?Inst.Index {
+        const container = scope orelse return null;
+        if (path.start != .decl) return null;
+        return names.findMember(&p.zir, .file, p.zir.typeDecls(container.owner), path.start.decl);
+    }
+
+    fn fieldErrors(s: *Sema, p: *const Program, scope: ?names.Container, path: names.Path, reached: *std.ArrayList(Files.Namespace)) !Program.ErrorSet {
+        var walk: SetWalk = .{ .sema = s };
+        var builder: Program.SetBuilder = .empty;
+        if (try siblingDecl(p, scope, path)) |idx| {
+            if (path.fields.len != 0) return error.UnsupportedSignature;
+            try builder.visit(p, p.zir.getDeclaration(idx), scope.?.owner, &walk);
+        } else try walk.visit(&builder, p, path);
+        try reached.appendSlice(s.arena, walk.reached.items);
+        return builder.finish(s.arena);
+    }
+
+    fn storage(s: *Sema, file: *const Files.File, scope: ?names.Container, field: *Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
         const p = &file.program;
         const ref = field.raw.ty;
+        if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
+            if (depth >= 64) return error.ExpressionTooDeep;
+            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            var parts: [names.max_fields][]const u8 = undefined;
+            _ = try fieldErrors(s, p, scope, try names.read(&p.zir, bin.lhs, null, &parts), reached);
+            // The more aligned component comes first. Do not expose the
+            // payload's field type as the type of the entire error union.
+            var raw = field.raw.*;
+            raw.ty = bin.rhs;
+            var payload: Field = .{ .raw = &raw };
+            const layout = try storage(s, file, scope, &payload, depth + 1, reached);
+            var offsets: [2]u32 = undefined;
+            return Layout.structure(.auto, &.{ Program.ErrorSet.layout, layout }, &offsets);
+        };
         var child = ref;
         if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
             child = p.data(i).un_node.operand;
@@ -18508,7 +18587,15 @@ const PointerLayout = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, child, null, &fields);
         var origin: Files.Origin = .empty;
-        const ns = s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| switch (err) {
+        const ns: ?Files.Namespace = if (try siblingDecl(p, scope, path) != null) blk: {
+            if (child != ref) break :blk null;
+            const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
+            break :blk .{
+                .file = s.files.by_path.getIndex(member.file.path).?,
+                .container = namespace.structIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature,
+                .name = member.prefix,
+            };
+        } else s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| switch (err) {
             error.ExpectedNamespace => null,
             error.UnsupportedExpression => return if (child == ref) selectedEnumStorage(s, file, path) else err,
             else => return err,
@@ -18528,12 +18615,8 @@ const PointerLayout = struct {
         }
         if (child != ref) {
             // Only proven error sets use the reserved zero error code for null.
-            var walk: SetWalk = .{ .sema = s };
-            var builder: Program.SetBuilder = .empty;
-            try walk.visit(&builder, p, path);
-            try reached.appendSlice(s.arena, walk.reached.items);
-            const set = try builder.finish(s.arena);
-            if (set.members.len <= 255) field.value = .{ .optional_error = try set.fieldCodes(s.symbols) };
+            const set = try fieldErrors(s, p, scope, path, reached);
+            if (set.members.len <= 255) field.value = .{ .optional_error = try set.fieldCodes(s.evaluation.symbols) };
             return Program.ErrorSet.layout;
         }
         const def = try s.typeDefinition(file, path, reached);
@@ -18567,7 +18650,8 @@ const PointerLayout = struct {
         if (decl.tag != .inferred) return error.UnsupportedSignature;
         const count = p.zir.getUnionDecl(owner).field_names.len;
         // Record.Tagged represents a one-byte inferred discriminant.
-        const variants = if (count >= 2 and count <= 256) try s.symbols.alloc(Program.Record.Tagged.Variant, count) else null;
+        const arena = s.evaluation.symbols;
+        const variants = if (count >= 2 and count <= 256) try arena.alloc(Program.Record.Tagged.Variant, count) else null;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         var payload: Layout = .{ .size = 0, .alignment = 1 };
         var walk: ScalarWalk = .{};
@@ -18593,12 +18677,12 @@ const PointerLayout = struct {
         const tag = enum_tags.Assignment.init(null, @intCast(count)).tag;
         const shape = try Layout.unionStorage(payload, integerLayout(s, tag));
         if (variants) |items| {
-            const tagged = try s.symbols.create(Program.Record.Tagged);
+            const tagged = try arena.create(Program.Record.Tagged);
             tagged.* = .{
                 .captured = false,
                 .file = file.path,
                 .inst = owner,
-                .name = try s.symbols.dupe(u8, name),
+                .name = try arena.dupe(u8, name),
                 .variants = items,
                 .has_slice = false,
                 .tag_offset = shape.tag_offset.?,
@@ -18778,6 +18862,7 @@ const PointerLayout = struct {
         const key = &p.zir.instructions.items(.data)[@backingInt(ns.container)];
         if (s.pointer_layouts.get(key)) |cached| return cached orelse error.ExpressionTooDeep;
         try s.pointer_layouts.put(s.arena, key, null);
+        errdefer _ = s.pointer_layouts.remove(key);
         const decl = p.zir.getStructDecl(ns.container);
         const order: Layout.Order = switch (decl.layout) {
             .auto => .auto,
@@ -18797,7 +18882,8 @@ const PointerLayout = struct {
             field.* = .{ .raw = f };
             const first = f.type_body[0];
             if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call) {
-                layout.* = (try factoryRecord(s, s.arena, file, ns.container, f.*, &reached)).layout;
+                field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, f.*, &reached);
+                layout.* = field.factory.?.layout;
             } else if (f.type_body.len == 2 and first.toRef() == f.ty and p.tag(first) == .extended and
                 p.data(first).extended.opcode == .union_decl and p.zir.getUnionDecl(first).kind == .@"extern")
             {
@@ -18808,7 +18894,7 @@ const PointerLayout = struct {
                     if (f.type_body.len != 1) return error.UnsupportedDeclaration;
                     try checkExternField(p, f.ty);
                 }
-                layout.* = try storage(s, file, field, depth, &reached);
+                layout.* = try storage(s, file, walk.container, field, depth, &reached);
                 // A pointer's layout stays usable even if its element type
                 // cannot be represented as a record value.
                 if (field.value == .layout_only) field.value = (p.sliceField(f.type_body, f.ty) catch null) orelse .layout_only;

@@ -1110,6 +1110,42 @@ test "singleton copies imported record constants and defaults from their own fil
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "singleton field addresses follow the selected declaration and its imported layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Self = @This();
+        \\const api = @import("api.zig");
+        \\const enabled = api.Kind != void and @hasField(api.Kind, "ready");
+        \\first: u32 = 7,
+        \\part: if (enabled) api.Part else api.Other,
+        \\last: u8 = 3,
+        \\const initial: Self = .{ .part = undefined };
+        \\var state: Self = .initial;
+        \\export fn start() usize { return @intFromPtr(&state.last) - @intFromPtr(&state); }
+        },
+        .{ .path = "api.zig", .bytes = undefined },
+    };
+    inline for (.{ true, true, false, false, true }, .{ u64, u8, u8, u64, u64 }, .{ 0, 0, 0, 1, 0 }) |enabled, T, reused| {
+        const kind = if (enabled) "pub const Kind = enum { ready };" else "pub const Kind = void;";
+        files[1].bytes = kind ++ "pub const Part = struct { n: " ++ @typeName(T) ++ " }; pub const Other = struct { n: u16 };";
+        const Model = struct { first: u32, part: struct { n: if (enabled) T else u16 }, last: u8 };
+        try tests.checkFiles(&s, &files, "start", @offsetOf(Model, "last"));
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+    // The selected child can itself need the current file graph. Its field
+    // type is not available from the file-local record cache.
+    files[1].bytes =
+        \\pub const Kind = enum { ready };
+        \\const wide = false;
+        \\pub const Part = struct { n: if (wide) u64 else u16 };
+    ;
+    const Nested = struct { first: u32, part: struct { n: u16 }, last: u8 };
+    try tests.checkFiles(&s, &files, "start", @offsetOf(Nested, "last"));
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
 test "a file record singleton copies a named initializer and relinks its opaque context" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
