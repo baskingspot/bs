@@ -24485,6 +24485,27 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
     return s.variables;
 }
 
+fn mergeSequence(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, a: Sequence, b: Sequence, peer: PointerPeer, writer: Inst.Ref) !Sequence {
+    // A shared constant length needs no transfer. Define it after the
+    // join so neither arm's private definition escapes its block.
+    const len = s.knownInt(.typed(usize_type, a.len));
+    const fixed = len != null and len == s.knownInt(.typed(usize_type, b.len));
+    if (!fixed) try s.joinOperands(yes, no, &.{ a.ptr, a.len }, &.{ b.ptr, b.len });
+    return .{
+        .elem = a.elem,
+        .ptr = try s.merge(split, yes, no, .qword),
+        .len = if (fixed) try s.coerce(.{ .literal = len.? }, usize_type) else try s.merge(split, yes, no, .qword),
+        .array = false,
+        .array_ptr = peer.len != null,
+        .allow_zero = peer.allow_zero,
+        .alignment = peer.alignment,
+        .sentinel = peer.sentinel,
+        .writer = if (peer.writable) writer else .none,
+        .local_storage = peer.local_storage,
+        .table = if (a.table == b.table) a.table else null,
+    };
+}
+
 fn mergePair(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, lhs: [2]ir.Ref, rhs: [2]ir.Ref) ![2]ir.Ref {
     try s.joinOperands(yes, no, &lhs, &rhs);
     return .{
@@ -35650,6 +35671,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     var enumeration: ?*const Enum = null;
     var has_null = false;
     var aggregate_join: ?AggregateJoin = null;
+    var sequences: ?[]Sequence = null;
     for (sw.cases, 0..) |case, index| {
         const split = try s.switchBranch(key.value, case.ranges);
         const last = trap_default and index + 1 == sw.cases.len;
@@ -35665,7 +35687,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         // Packed null always has the same encoding. Poison needs the
         // final width, so reserve its definition here like a literal.
         if (case.arm.result == .undef or case.arm.result == .null_value) {
-            if (error_codes != null or identities != null) return error.TypeMismatch;
+            if (error_codes != null or identities != null or sequences != null) return error.TypeMismatch;
             const undef = case.arm.result == .undef;
             has_null = has_null or !undef;
             const ref = if (undef) try s.add(undefined) else try s.coerce(.{ .literal = 1 }, ir.Width.qword.integer());
@@ -35678,6 +35700,14 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         if (float != null and value == .extended_pair) {
             const pair = value.extended_pair.bits;
             arm.* = .{ .split = split, .yes = try s.endArm(pair.lo), .second = pair.hi };
+            try s.beginElse(split);
+            continue;
+        }
+        if (live == 1 and value == .sequence and !value.sequence.array) sequences = try s.arena.alloc(Sequence, arms.len);
+        if (sequences) |items| {
+            if (value != .sequence or value.sequence.array) return error.TypeMismatch;
+            items[live - 1] = value.sequence;
+            arm.* = .{ .split = split, .yes = try s.endArm(value.sequence.ptr) };
             try s.beginElse(split);
             continue;
         }
@@ -35731,6 +35761,19 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (enumeration != null and word != null) return error.TypeMismatch;
     try s.bindSwitchCapture(key, sw, sw.fallback);
     if (live == 0) return context.value(s, sw.fallback.result, depth + 1);
+    if (sequences) |items| {
+        var result = try context.value(s, sw.fallback.result, depth + 1);
+        if (result != .sequence or result.sequence.array) return error.TypeMismatch;
+        var it = std.mem.reverseIterator(arms);
+        while (it.next()) |arm| {
+            const a = items[it.index];
+            const left = try PointerPeer.from(s, .{ .sequence = a });
+            const joined = try left.combine(try PointerPeer.from(s, result));
+            if (joined.writable) return error.UnsupportedExpression;
+            result.sequence = try s.mergeSequence(arm.split, arm.yes, try s.endArm(result.sequence.ptr), a, result.sequence, joined, .none);
+        }
+        return result;
+    }
     if (identities != null or (float != null and Program.floatWidth(float.?) == null)) {
         const value = try IdentityJoin.operand(context, s, sw.fallback.result, depth + 1);
         var pair = if (identities) |*join| try join.arm(s, value) else blk: {
@@ -35847,7 +35890,7 @@ fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
     if (ref.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(ref)) {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.dest_type.toIndex()) |dest| switch (p.tag(dest)) {
-            .call, .field_call, .elem_type => return cast.operand,
+            .call, .field_call, .elem_type, .array_init_elem_type => return cast.operand,
             .ret_type => if (s.folded_return != null) return cast.operand,
             else => {},
         };
@@ -36237,26 +36280,7 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
                 .local_storage = peer.local_storage,
             } };
         }
-        const a = arm_value.sequence;
-        const b = other.sequence;
-        // A shared constant length needs no transfer. Define it after the
-        // join so neither arm's private definition escapes its block.
-        const len = s.knownInt(.typed(usize_type, a.len));
-        const fixed = len != null and len == s.knownInt(.typed(usize_type, b.len));
-        if (!fixed) try s.joinOperands(yes, no, &.{ a.ptr, a.len }, &.{ b.ptr, b.len });
-        const seq: Sequence = .{
-            .elem = a.elem,
-            .ptr = try s.merge(split, yes, no, .qword),
-            .len = if (fixed) try s.coerce(.{ .literal = len.? }, usize_type) else try s.merge(split, yes, no, .qword),
-            .array = false,
-            .array_ptr = peer.len != null,
-            .allow_zero = peer.allow_zero,
-            .alignment = peer.alignment,
-            .sentinel = peer.sentinel,
-            .writer = if (peer.writable) i.toRef() else .none,
-            .local_storage = peer.local_storage,
-            .table = if (a.table == b.table) a.table else null,
-        };
+        const seq = try s.mergeSequence(split, yes, no, arm_value.sequence, other.sequence, peer, i.toRef());
         if (success_set) |set| return .{ .slice_success = .{ .set = set, .value = seq } };
         return .{ .sequence = seq };
     }

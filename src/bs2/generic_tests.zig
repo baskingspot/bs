@@ -3174,6 +3174,42 @@ test "comptime byte slices specialize by content across named edits and replay" 
     }
 }
 
+test "tuple argument evaluates the selected arm once between its neighbors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mark(p: *u8, digit: u8) u32 { p.* = p.* * 10 + digit; return digit; }
+        \\fn read(xs: anytype) u8 {
+        \\    if (@TypeOf(xs[1]) != u32) return 99;
+        \\    return @intCast(xs[1]);
+        \\}
+        \\fn run(flag: bool) u8 {
+        \\    var n: u8 = 0;
+        \\    const v = read(.{ mark(&n, 1), if (flag) mark(&n, 2) else mark(&n, 3), mark(&n, 4) });
+        \\    if (v != (if (flag) @as(u8, 2) else @as(u8, 3))) return 0;
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return if (run(true) == 124) run(false) else 0; }
+    , "start", 134);
+}
+
+test "nested tuple switch keeps the selected string length and sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(n: u8) u8 {
+        \\    const xs = .{if (n == 0) "" else switch (n) { 1 => "up", 2 => "down", else => "x" }};
+        \\    if (@TypeOf(xs[0]) != [:0]const u8) return 99;
+        \\    if (xs[0].len == 0) return 1;
+        \\    return @as(u8, @intCast(xs[0].len)) + (xs[0][0] - 'a');
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 1 or run(1) != 22 or run(2) != 7) return 0;
+        \\    return run(3);
+        \\}
+    , "start", 24);
+}
+
 test "inline tuples evaluate all elements once in argument order" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
