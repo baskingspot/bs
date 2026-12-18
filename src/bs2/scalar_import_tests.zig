@@ -706,6 +706,29 @@ test "imported target switches replay only the selected scalar" {
     }
 }
 
+test "imported predicates select function aliases lazily across edits" {
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const run = if (api.enabled) api.left else api.right;
+        \\export fn start() u8 { return run(); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const b = @import("builtin");
+        \\pub const enabled = b.os.tag == .linux and @import("flags.zig").active;
+        \\pub fn left() u8 { return 42; }
+        \\pub fn right() u8 { return 17; }
+        },
+        .{ .path = "flags.zig", .bytes = undefined },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "b.link_libc and b.abi.isGnu()", "true", "false" }, .{ 17, 42, 17 }) |flag, expected| {
+        files[2].bytes = "const b = @import(\"builtin\"); pub const active = " ++ flag ++ ";";
+        try tests.checkFiles(&s, &files, "start", expected);
+    }
+}
+
 test "target-selected namespace aliases replay equal-width integer types" {
     const prefix =
         \\const b = @import("builtin");

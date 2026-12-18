@@ -486,6 +486,21 @@ const Selector = struct {
     remaining: usize = Program.alias_limit,
 };
 
+fn predicateDecl(files: *Files, comptime kind: enum { scalar, member_type }, p: *const Program, value: Inst.Ref, budget: *Selector) !if (kind == .scalar) ScalarDecl else MemberType {
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = try names.read(&p.zir, value, null, &fields);
+    var origin: Origin = .empty;
+    // Binding a namespace may start another selector with a fresh budget.
+    if (files.binding_predicate) return error.NameTooDeep;
+    files.binding_predicate = true;
+    defer files.binding_predicate = false;
+    const file = files.by_path.get(p.file_path).?;
+    return switch (kind) {
+        .scalar => files.bind(.scalar, budget.scratch, file, path, budget.reached, &origin),
+        .member_type => files.memberType(budget.scratch, file, null, path, budget.reached, &origin),
+    };
+}
+
 fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selector) anyerror!bool {
     // Bound total work even when both operands refer back to earlier aliases.
     if (budget.remaining == 0) return error.NameTooDeep;
@@ -496,13 +511,7 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selec
     switch (p.tag(i)) {
         .has_decl => {
             const args = try p.memberArgs(i);
-            var fields: [names.max_fields][]const u8 = undefined;
-            const path = try names.read(&p.zir, args.owner, null, &fields);
-            var origin: Origin = .empty;
-            if (files.binding_predicate) return error.NameTooDeep;
-            files.binding_predicate = true;
-            defer files.binding_predicate = false;
-            const ty = try files.memberType(budget.scratch, files.by_path.get(p.file_path).?, null, path, budget.reached, &origin);
+            const ty = try files.predicateDecl(.member_type, p, args.owner, budget);
             const owner = &ty.file.program;
             const container = namespace.containerIndex(&owner.zir, ty.ref) orelse return error.ExpectedNamespace;
             return names.hasDecl(&owner.zir, &owner.decls, container, args.literal orelse return error.UnsupportedExpression);
@@ -534,6 +543,13 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selec
     }
     if (try p.fileCpuQuery(i, null)) |query| return query.resolve(p, files.cpu);
     if (files.platformComparison(p, i, null)) |cmp| return (try cmp.resolve(.builtin)).?;
+    if (p.tag(i) == .field_ptr_load) {
+        const bound = try files.predicateDecl(.scalar, p, ref, budget);
+        const owner = &bound.file.program;
+        const init_value = try owner.scalarInit(bound.decl, null);
+        if (init_value.ty) |ty| if (!ty.is(.bool_type)) return error.TypeMismatch;
+        return files.condition(owner, init_value.operand, budget);
+    }
     if (Program.comparisonOp(p.tag(i))) |op| {
         const bin = p.storeOperands(i);
         const ty = if (bin.lhs == .void_type or bin.lhs == .type_type) bin.lhs else bin.rhs;
@@ -548,17 +564,11 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selec
                 .decl_val, .field_ptr_load => {},
                 else => return error.UnsupportedExpression,
             }
-            var fields: [names.max_fields][]const u8 = undefined;
-            const path = try names.read(&p.zir, value, null, &fields);
-            var origin: Origin = .empty;
-            if (files.binding_predicate) return error.NameTooDeep;
-            files.binding_predicate = true;
-            defer files.binding_predicate = false;
-            const bound = try files.bind(.scalar, budget.scratch, files.by_path.get(p.file_path).?, path, budget.reached, &origin);
+            const bound = try files.predicateDecl(.scalar, p, value, budget);
             const owner = &bound.file.program;
             if (owner.tree.nodeTag(bound.decl.src_node) == .fn_decl) return op == .neq;
             if (ty == .type_type) {
-                const def = try files.memberType(budget.scratch, files.by_path.get(p.file_path).?, null, path, budget.reached, &origin);
+                const def = try files.predicateDecl(.member_type, p, value, budget);
                 if (namespace.containerIndex(&def.file.program.zir, def.ref) == null) return error.UnsupportedExpression;
                 return op == .eq;
             }
