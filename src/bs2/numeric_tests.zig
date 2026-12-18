@@ -806,6 +806,82 @@ test "signed division distinguishes constant results and runtime faults" {
     const bad = try s.compile("fn f(a:i8,b:i8) i8 { return @rem(a,b); } export fn start() i8 { return f(-128,-1); }", "start");
     defer testing.allocator.free(bad);
     if (tests.native) try tests.execute(bad, .{ .signal = .ILL });
+    const inexact = try s.compile("fn f(a:i5,b:i5) i8 { return @divExact(a,b); } export fn start() i8 { return f(-7,3); }", "start");
+    defer testing.allocator.free(inexact);
+    if (tests.native) try tests.execute(inexact, .{ .signal = .ILL });
+}
+
+test "padded division checks the quotient only when it is the result" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const n = @divExact(@as(i5, -12), -3);
+        \\export fn start() u8 { return comptime @divExact(@as(u7, 100), @as(u7, n)); }
+    , "start", 25);
+    try testing.expectError(error.UnexpectedRemainder, s.begin("export fn start() i8 { return @divExact(@as(i5, -7), -2); }", "start"));
+    try testing.expectEqual(.unexpected_remainder, s.diagnostic.?.reason);
+    try testing.expectError(error.Overflow, s.begin("export fn start() i8 { return @divExact(@as(i5, -16), -1); }", "start"));
+    try testing.expectEqual(5, s.diagnostic.?.reason.overflow.bits);
+    try s.begin(
+        \\export fn calc(a: i8, b: i8, op: u8) i16 {
+        \\    const x: i5 = @intCast(a);
+        \\    const y: i5 = @intCast(b);
+        \\    if (op == 6) return @divExact(@as(u5, @bitCast(x)), @as(u5, @bitCast(y)));
+        \\    switch (op) {
+        \\        0 => return @divTrunc(x, y),
+        \\        1 => return @divFloor(x, y),
+        \\        2 => return @divCeil(x, y),
+        \\        3 => return @divExact(x, y),
+        \\        4 => return @rem(x, y),
+        \\        else => return @mod(x, y),
+        \\    }
+        \\}
+        \\export fn start() i16 { return calc(-16, -1, 4); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(s.gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const replay = try job.input.prepareReplay();
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const page = if (tests.native) try mapLeaf(job) else null;
+    defer if (tests.native) std.posix.munmap(page);
+    for (0..32) |i| for (0..32) |j| {
+        const x: i8 = @as(i8, @intCast(i)) - 16;
+        const y: i8 = @as(i8, @intCast(j)) - 16;
+        for (0..7) |op| {
+            const result = replay.execute(&.{ @as(u8, @bitCast(x)), @as(u8, @bitCast(y)), op }, &.{}, scratch, 16);
+            if (y == 0) {
+                try testing.expectError(error.DivisionByZero, result);
+                continue;
+            }
+            if (op < 4 and x == -16 and y == -1) {
+                try testing.expectError(error.Overflow, result);
+                continue;
+            }
+            const a: i16 = if (op == 6) x & 31 else x;
+            const b: i16 = if (op == 6) y & 31 else y;
+            const trunc = @divTrunc(a, b);
+            const floor = @divFloor(a, b);
+            if ((op == 3 or op == 6) and trunc * b != a) {
+                try testing.expectError(error.UnexpectedRemainder, result);
+                continue;
+            }
+            const expected: i16 = switch (op) {
+                1 => floor,
+                2 => -@divFloor(-a, b),
+                4 => a - trunc * b,
+                5 => a - floor * b,
+                else => trunc,
+            };
+            try testing.expectEqual(@as(u16, @bitCast(expected)), try result);
+            if (tests.native) {
+                const run: *const fn (i8, i8, u8) callconv(.c) i16 = @ptrCast(page.ptr);
+                try testing.expectEqual(expected, run(x, y, @intCast(op)));
+            }
+        }
+    };
 }
 
 test "ceiling division folds page counts and checks a runtime divisor" {

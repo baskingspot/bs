@@ -104,7 +104,7 @@ pub fn arithmetic(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Inst.Inde
     const root = body[body.len - 2];
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(root)]) {
-        .abs, .negate, .add, .sub, .mul, .div, .sqrt, .floor, .ceil, .trunc, .round => {},
+        .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => if (zir.instructions.items(.data)[@backingInt(root)].extended.opcode != .round_op) return null,
         else => return null,
     }
@@ -113,8 +113,8 @@ pub fn arithmetic(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Inst.Inde
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
-        .int, .float, .float128, .abs, .negate, .add, .sub, .mul, .div => {},
-        .as_node, .bitcast, .float_cast, .float_from_int => {},
+        .int, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {},
+        .int_type, .as_node, .bitcast, .float_cast, .float_from_int => {},
         .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
             .float_op_result_ty, .round_op_ty, .round_op => {},

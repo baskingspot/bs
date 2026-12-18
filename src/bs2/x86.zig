@@ -493,7 +493,13 @@ const Emitter = struct {
         try e.put(if (wide) .shr_rax_cl else .shr_eax_cl);
     }
 
-    fn signedDivision(e: *Emitter, width: ir.Width, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
+    fn requireExact(e: *Emitter) !void {
+        try e.put(.test_rdx_rdx);
+        try e.put(.{ .je_rel8 = 2 });
+        try e.put(.ud2);
+    }
+
+    fn signedDivision(e: *Emitter, width: ir.Width, bits: u6, op: ir.Op, lhs: ir.Ref, rhs: ir.Ref) !void {
         try e.load(lhs);
         try e.loadRcx(rhs);
         if (width != .qword) {
@@ -518,13 +524,15 @@ const Emitter = struct {
                 try e.put(.cmp_rcx_neg_one);
                 try e.put(.{ .jnz_rel8 = 17 });
             }
-            try e.put(.{ .mov_rdx = ~(width.mask() / 2) });
+            const mask = if (bits == 0) width.mask() else ir.lowMask(bits);
+            try e.put(.{ .mov_rdx = ~(mask >> 1) });
             try e.put(.cmp_rax_rdx);
             try e.put(.{ .jnz_rel8 = 2 });
             try e.put(.ud2);
         }
         try e.put(.cqo);
         try e.put(.idiv_rcx);
+        if (op == .div_exact_signed) return e.requireExact();
         if (op == .rem_signed or op == .mod_signed) try e.put(.mov_rax_rdx);
         const ceiling = op == .div_ceil_signed;
         if (ceiling or op == .div_floor_signed or op == .mod_signed) {
@@ -642,7 +650,7 @@ const Emitter = struct {
         const op = b.op;
         const lhs = b.lhs;
         const rhs = b.rhs;
-        if (op.signedDivision()) return e.signedDivision(width, op, lhs, rhs);
+        if (op.signedDivision()) return e.signedDivision(width, b.bits, op, lhs, rhs);
         const wide = width == .qword;
         const add = op == .add or op == .add_signed or op == .add_wrap or op == .add_sat or op == .add_sat_signed;
         const operand = e.frame.values[rhs].kind;
@@ -661,6 +669,7 @@ const Emitter = struct {
             }
             try e.put(.xor_edx_edx);
             try e.put(if (wide) .div_rcx else .div_ecx);
+            if (op == .div_exact) return e.requireExact();
             if (op == .mod) try e.put(if (wide) .mov_rax_rdx else .mov_eax_edx);
             if (op == .div_ceil) {
                 try e.put(.test_rdx_rdx);
@@ -785,7 +794,7 @@ const Emitter = struct {
                     try e.put(.{ .mov_eax = @intCast(limit) });
                 }
             },
-            .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => unreachable,
+            .div_exact, .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => unreachable,
             .div, .div_ceil, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
     }

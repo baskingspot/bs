@@ -571,7 +571,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Comptime
         else => {},
     }
     const call: CallResult = switch (p.tag(root)) {
-        .abs, .negate, .add, .sub, .mul, .div, .sqrt, .floor, .ceil, .trunc, .round, .extended => blk: {
+        .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .sqrt, .floor, .ceil, .trunc, .round, .extended => blk: {
             const value = try s.infer(root.toRef(), 0, null);
             if (value == .float_literal) break :blk .{ .float_literal = value.float_literal };
             if (value == .integer and value.integer == .literal) break :blk .{ .literal = value.integer.literal };
@@ -2214,7 +2214,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             if (depth + 1 >= 64) return error.ExpressionTooDeep;
             return s.resolveScalar(try s.bindConstant(file, next, walk, node), walk, depth + 1);
         },
-        .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_ceil, .mod_rem => |tag| {
+        .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => |tag| {
             // The ordinary folder needs typed IR operands. Only the resulting
             // number and type escape into the observation, never scratch IR.
             const mark = s.values.items.len;
@@ -2443,6 +2443,7 @@ fn evaluate(s: *Sema, call: Inst.Index, node: Ast.Node.Index) !Comptime.Value {
     return s.evaluation.evaluate(s, call) catch |err| {
         if (s.diagnostic == null and s.reason == null) switch (err) {
             error.BranchQuotaExceeded => s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.quota }),
+            error.UnexpectedRemainder => s.report(s.file, s.file.program.tree.nodeToSpan(node), .unexpected_remainder),
             error.RuntimeArgument, error.ComptimeExtern, error.Overflow, error.DivisionByZero, error.ReachedUnreachable, error.OutOfBounds, error.OutOfRange, error.DepthExceeded, error.BudgetExceeded, error.Exhausted, error.NoSpaceLeft => s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .comptime_failure = err }),
             else => {},
         };
@@ -6397,6 +6398,8 @@ fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, fla
     var scale = false;
     if (ty.bits() != @backingInt(width)) switch (operation) {
         .bit_and, .bit_or, .xor => {}, // Canonical padding survives bitwise operations.
+        .div, .div_ceil, .div_exact, .mod, .mod_signed, .rem_signed => {},
+        .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .div_exact_signed => bits = @intCast(ty.bits()),
         else => {
             if (!operation.supportsPadding()) return error.UnsupportedExpression;
             scale = ty.signedness() == .signed;
@@ -6428,7 +6431,11 @@ fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, fla
         if ((op == .rem_signed or op == .mod_signed) and right.constant == width.mask())
             return Operand.typed(ty, try s.add(try s.constant(0, ty)));
         const n = op.evalBits(width, bits, left.constant, right.constant) catch |err| {
-            s.reason = .{ .overflow = .{ .bits = ty.bits(), .signed = ty.signedness() == .signed } };
+            s.reason = switch (err) {
+                error.Overflow => .{ .overflow = .{ .bits = ty.bits(), .signed = ty.signedness() == .signed } },
+                error.DivisionByZero => .division_by_zero,
+                error.UnexpectedRemainder => .unexpected_remainder,
+            };
             return err;
         };
         break :folded try s.add(.{ .width = width, .kind = .{ .constant = n } });
@@ -8177,7 +8184,8 @@ fn arithmetic(s: *Sema, tag: Inst.Tag, lhs: Operand, rhs: Operand) !Operand {
         .xor => .xor,
         .div_ceil => if (unsigned) .div_ceil else .div_ceil_signed,
         .div_floor => if (unsigned) .div else .div_floor_signed,
-        .div, .div_trunc, .div_exact => if (unsigned) .div else .div_trunc_signed,
+        .div_exact => if (unsigned) .div_exact else .div_exact_signed,
+        .div, .div_trunc => if (unsigned) .div else .div_trunc_signed,
         .mod => if (unsigned) .mod else .mod_signed,
         .mod_rem, .rem => if (unsigned) .mod else .rem_signed,
         else => unreachable,
@@ -8185,11 +8193,6 @@ fn arithmetic(s: *Sema, tag: Inst.Tag, lhs: Operand, rhs: Operand) !Operand {
     if ((op.unsignedDivision() or op.signedDivision()) and s.knownInt(rhs) == 0) {
         s.reason = .division_by_zero;
         return error.DivisionByZero;
-    }
-    if (tag == .div_exact) {
-        const a = s.knownInt(lhs) orelse return error.UnsupportedExpression;
-        const b = s.knownInt(rhs) orelse return error.UnsupportedExpression;
-        if (b != -1 and @rem(a, b) != 0) return error.UnexpectedRemainder;
     }
     // Zig 0.17.1 truncates signed comptime `/`. For `%` with a
     // negative operand it additionally requires an exact division.
@@ -8205,6 +8208,10 @@ fn arithmetic(s: *Sema, tag: Inst.Tag, lhs: Operand, rhs: Operand) !Operand {
             .sub, .sub_wrap, .sub_sat => try std.math.sub(i128, lhs.literal, rhs.literal),
             .mul, .mul_wrap, .mul_sat => try std.math.mul(i128, lhs.literal, rhs.literal),
             .div, .div_trunc_signed => try std.math.divTrunc(i128, lhs.literal, rhs.literal),
+            .div_exact, .div_exact_signed => std.math.divExact(i128, lhs.literal, rhs.literal) catch |err| {
+                if (err == error.UnexpectedRemainder) s.reason = .unexpected_remainder;
+                return err;
+            },
             .div_floor_signed => try std.math.divFloor(i128, lhs.literal, rhs.literal),
             .div_ceil, .div_ceil_signed => try std.math.divCeil(i128, lhs.literal, rhs.literal),
             .mod, .rem_signed => if (rhs.literal == -1) 0 else @rem(lhs.literal, rhs.literal),

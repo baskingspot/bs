@@ -199,6 +199,7 @@ pub const Op = enum {
     sub,
     mul,
     div,
+    div_exact,
     div_ceil,
     mod,
     add_wrap,
@@ -217,6 +218,7 @@ pub const Op = enum {
     sub_sat_signed,
     mul_sat_signed,
     div_trunc_signed,
+    div_exact_signed,
     div_floor_signed,
     div_ceil_signed,
     rem_signed,
@@ -225,17 +227,18 @@ pub const Op = enum {
     pub fn supportsPadding(op: Op) bool {
         return switch (op) {
             .add, .sub, .mul, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .mul_sat => true,
+            .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed => true,
             else => false,
         };
     }
 
     pub fn unsignedDivision(op: Op) bool {
-        return op == .div or op == .div_ceil or op == .mod;
+        return op == .div or op == .div_exact or op == .div_ceil or op == .mod;
     }
 
     pub fn signedDivision(op: Op) bool {
         return switch (op) {
-            .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => true,
+            .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => true,
             else => false,
         };
     }
@@ -249,36 +252,40 @@ pub const Op = enum {
         };
         _ = checked.eval(width, left, right) catch |err| switch (err) {
             error.Overflow => return true,
-            error.DivisionByZero => unreachable,
+            error.DivisionByZero, error.UnexpectedRemainder => unreachable,
         };
         return false;
     }
 
-    pub fn eval(op: Op, width: Width, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
+    pub fn eval(op: Op, width: Width, left: u64, right: u64) error{ Overflow, DivisionByZero, UnexpectedRemainder }!u64 {
         return op.evalBits(width, 0, left, right);
     }
 
-    pub fn evalBits(op: Op, width: Width, bits: u6, left: u64, right: u64) error{ Overflow, DivisionByZero }!u64 {
+    pub fn evalBits(op: Op, width: Width, bits: u6, left: u64, right: u64) error{ Overflow, DivisionByZero, UnexpectedRemainder }!u64 {
         // The full product fits in u128. A wrapped difference on underflow
         // exceeds every width's mask and retains the correct low bits.
         const lhs: u128 = left;
         const rhs: u128 = right;
+        const mask = if (bits == 0) width.mask() else lowMask(bits);
         const result = switch (op) {
             .add, .add_wrap, .add_sat => lhs + rhs,
             .sub, .sub_wrap => lhs -% rhs,
             .sub_sat => lhs -| rhs,
             .mul, .mul_wrap, .mul_sat => lhs * rhs,
             .div => if (right == 0) return error.DivisionByZero else left / right,
+            .div_exact => try std.math.divExact(u64, left, right),
             .div_ceil => if (right == 0) return error.DivisionByZero else @divCeil(left, right),
             .mod => if (right == 0) return error.DivisionByZero else left % right,
-            .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => {
+            .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => {
                 const a = width.signedValue(left);
                 const b = width.signedValue(right);
                 if (b == 0) return error.DivisionByZero;
-                // Zig 0.17.1 x86 Debug computes a width-sized quotient even for remainders.
-                if (b == -1 and left == width.mask() / 2 + 1) return error.Overflow;
+                // Remainders use the carrier's quotient; only a returned
+                // quotient must also fit the logical signed width.
+                if (b == -1 and a == ~@as(i64, @intCast(mask >> 1))) return error.Overflow;
                 const n = switch (op) {
                     .div_trunc_signed => @divTrunc(a, b),
+                    .div_exact_signed => try std.math.divExact(i64, a, b),
                     .div_floor_signed => @divFloor(a, b),
                     .div_ceil_signed => @divCeil(a, b),
                     .rem_signed => @rem(a, b),
@@ -307,13 +314,12 @@ pub const Op = enum {
                 break :blk @as(u128, @bitCast(n));
             },
         };
-        const mask = if (bits == 0) width.mask() else lowMask(bits);
         switch (op) {
             .add, .sub, .mul => if (result > mask) return error.Overflow,
             .add_sat, .sub_sat, .mul_sat => return @intCast(@min(result, mask)),
             .add_signed, .sub_signed, .mul_signed, .add_sat_signed, .sub_sat_signed, .mul_sat_signed => {},
-            .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => unreachable,
-            .div, .div_ceil, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
+            .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => unreachable,
+            .div, .div_exact, .div_ceil, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         return @intCast(result & mask);
     }
@@ -395,7 +401,7 @@ pub const Value = struct {
         unary: struct { op: Unary, operand: Ref },
         bit_count: BitCount,
         shift: struct { op: Shift, operand: Ref, count: Ref },
-        /// Padded unsigned arithmetic uses its logical bit count; zero uses storage width.
+        /// Logical bits for padded unsigned arithmetic and signed quotients; zero uses storage width.
         binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0 },
         /// Second result of the immediately preceding wrapping binary in this block.
         overflow: std.lang.Signedness,
@@ -2554,8 +2560,12 @@ test "binary operations match native results and traps before zero extension" {
             for (inputs) |lhs| {
                 for (inputs) |rhs| {
                     const actual = replay.execute(&.{lhs}, &.{.{ .arguments = &.{}, .result = rhs }}, &scratch, f.blocks.len);
-                    if ((op == .div or op == .div_ceil or op == .mod) and rhs == 0) {
+                    if ((op == .div or op == .div_exact or op == .div_ceil or op == .mod) and rhs == 0) {
                         try testing.expectError(error.DivisionByZero, actual);
+                        continue;
+                    }
+                    if (op == .div_exact and lhs % rhs != 0) {
+                        try testing.expectError(error.UnexpectedRemainder, actual);
                         continue;
                     }
                     const S = @Int(.signed, @bitSizeOf(T));
@@ -2574,10 +2584,10 @@ test "binary operations match native results and traps before zero extension" {
                         .add => @addWithOverflow(lhs, rhs),
                         .sub => @subWithOverflow(lhs, rhs),
                         .mul => @mulWithOverflow(lhs, rhs),
-                        .div => .{ lhs / rhs, 0 },
+                        .div, .div_exact => .{ lhs / rhs, 0 },
                         .div_ceil => .{ @intCast((@as(u128, lhs) + rhs - 1) / rhs), 0 },
                         .mod => .{ lhs % rhs, 0 },
-                        .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => blk: {
+                        .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => blk: {
                             if (b == 0) {
                                 try testing.expectError(error.DivisionByZero, actual);
                                 continue;
@@ -2586,9 +2596,13 @@ test "binary operations match native results and traps before zero extension" {
                             const magnitude: i128 = @abs(a) / @abs(b);
                             const opposite = (a < 0) != (b < 0);
                             const trunc = if (opposite) -magnitude else magnitude;
+                            if (op == .div_exact_signed and trunc * b != a) {
+                                try testing.expectError(error.UnexpectedRemainder, actual);
+                                continue;
+                            }
                             const floor = if (opposite and trunc * b != a) trunc - 1 else trunc;
                             const n: S = @intCast(switch (op) {
-                                .div_trunc_signed => trunc,
+                                .div_trunc_signed, .div_exact_signed => trunc,
                                 .div_floor_signed => floor,
                                 .div_ceil_signed => if (!opposite and trunc * b != a) trunc + 1 else trunc,
                                 .rem_signed => a - trunc * b,
