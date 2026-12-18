@@ -538,7 +538,7 @@ pub const ByteVector = struct {
     }
 };
 
-pub const AtomicRmw = enum { Xchg, Add, Sub, And, Nand, Or, Xor, Min, Max };
+pub const AtomicRmw = enum { Xchg, Add, Sub, And, Nand, Or, Xor, Min, Max, FAdd, FSub, FMin, FMax };
 
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
@@ -962,6 +962,10 @@ pub const Function = struct {
                     if (try f.widthOf(chain, index, i, a.ptr) != .qword or
                         try f.widthOf(chain, index, i, a.value) != v.width) return error.WidthMismatch;
                     if (tag == .cmpxchg and try f.widthOf(chain, index, i, a.expected) != v.width) return error.WidthMismatch;
+                    if (tag == .atomic_rmw) switch (a.op) {
+                        .FAdd, .FSub, .FMin, .FMax => if (v.width != .dword and v.width != .qword) return error.WidthMismatch,
+                        else => {},
+                    };
                 },
                 .poison => |r| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.dst) != .qword or
@@ -1296,6 +1300,16 @@ pub const Function = struct {
                         const operand = scratch[a.value];
                         try mem.store(scratch[a.ptr], bytes, switch (a.op) {
                             .Xchg => operand,
+                            .FAdd => evalFloat(v.width, FloatOp.add, old, operand, folded),
+                            .FSub => evalFloat(v.width, FloatOp.sub, old, operand, folded),
+                            // Zig Debug emits MINSS/MAXSS (or SD) with the operand
+                            // second: ties and unordered pairs select its exact bits.
+                            .FMin, .FMax => extrema: {
+                                const min = a.op == .FMin;
+                                if (folded) break :extrema evalFloat(v.width, if (min) FloatOp.min else FloatOp.max, old, operand, true);
+                                const cmp: std.math.CompareOperator = if (min) .lt else .gt;
+                                break :extrema if (evalFloat(v.width, cmp, old, operand, false) != 0) old else operand;
+                            },
                             .Add => old +% operand,
                             .Sub => old -% operand,
                             .And => old & operand,

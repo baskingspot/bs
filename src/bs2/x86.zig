@@ -400,6 +400,11 @@ const Emitter = struct {
         });
     }
 
+    fn commitOrRetry(e: *Emitter, width: ir.Width, retry: usize) !void {
+        try e.lockedCompareExchange(width);
+        try e.put(.{ .jnz_rel8 = -@as(i8, @intCast(e.bytes.items.len + 2 - retry)) });
+    }
+
     fn loadScalar(e: *Emitter, width: ir.Width, offset: i32) !void {
         try e.memory(switch (width) {
             .byte => .{ .movzx_eax_byte_rax = offset },
@@ -1441,7 +1446,31 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                 .qword => .lock_xadd_rax_rcx,
                             });
                         },
-                        else => {
+                        .FAdd, .FSub, .FMin, .FMax => {
+                            // Keep the operand in XMM1 across retries. CMPXCHG
+                            // compares raw bits, even for NaNs and signed zero.
+                            try e.toXmm(v.width, .xmm1);
+                            try e.put(.mov_rax_rcx);
+                            try e.loadScalar(v.width, 0);
+                            const retry = e.bytes.items.len;
+                            try e.put(.mov_r10_rax);
+                            try e.toXmm(v.width, .xmm0);
+                            try e.put(.{ .scalar_xmm0_xmm1 = .{
+                                .size = if (v.width == .dword) .single else .double,
+                                .op = switch (a.op) {
+                                    .FAdd => .add,
+                                    .FSub => .sub,
+                                    .FMin => .min,
+                                    .FMax => .max,
+                                    else => unreachable,
+                                },
+                            } });
+                            try e.fromXmm(v.width, .xmm0);
+                            try e.put(.{ .mov_arg_rax = 2 });
+                            try e.put(.mov_rax_r10);
+                            try e.commitOrRetry(v.width, retry);
+                        },
+                        .And, .Nand, .Or, .Xor, .Min, .Max => {
                             // CMPXCHG leaves the observed old value in RAX. On failure
                             // recompute from that observation and the original operand.
                             try e.put(.mov_r10_rax);
@@ -1467,10 +1496,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                         if (a.signed) .cmovl_rdx_rax else .cmovb_rdx_rax
                                     else if (a.signed) .cmovg_rdx_rax else .cmova_rdx_rax);
                                 },
-                                .Xchg, .Add, .Sub => unreachable,
+                                else => unreachable,
                             }
-                            try e.lockedCompareExchange(v.width);
-                            try e.put(.{ .jnz_rel8 = -@as(i8, @intCast(e.bytes.items.len + 2 - retry)) });
+                            try e.commitOrRetry(v.width, retry);
                         },
                     }
                 },

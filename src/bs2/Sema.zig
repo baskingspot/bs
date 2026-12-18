@@ -13927,8 +13927,9 @@ fn bindEnumSlot(s: *Sema, ref: Inst.Ref, ty: *const Enum, rhs: Inst.Ref, aligned
 fn borrowVariable(s: *Sema, ref: Inst.Ref, value: Variable) !void {
     if (value.comptime_depth != null) return error.UnsupportedBody;
     if (value.ty == .optional) return s.bindOptionalSlot(ref, .{ .ty = value.ty.optional, .ref = value.ref.? });
-    if (value.ty != .integer or value.packed_type != null) return error.UnsupportedBody;
+    if ((value.ty != .integer and value.ty != .float) or value.packed_type != null) return error.UnsupportedBody;
     const ptr = try s.stackScalar(value.ty, value.ref, value.ty.layout().alignment);
+    if (value.ty == .float) return s.locals.put(s.arena, ref, .{ .scalar_ptr = .{ .ty = value.ty, .ptr = ptr } });
     if (value.enum_type) |ty| return s.locals.put(s.arena, ref, .{ .enum_slot = .{ .ty = ty, .ptr = ptr } });
     try s.locals.put(s.arena, ref, .{ .pointer = .{ .ty = value.ty.integer, .ptr = ptr, .writable = true, .local_storage = true } });
 }
@@ -18347,14 +18348,34 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     return .{ .optional = .{ .ty = payload, .ref = merged } };
 }
 
+fn floatRmw(s: *Sema, ptr: @FieldType(Local, "scalar_ptr"), operand: Inst.Ref, operation: std.lang.AtomicRmwOp, depth: u32) !Local {
+    const width = ptr.ty.float;
+    if (!ptr.writable) return error.TypeMismatch;
+    try checkAlignment(.{ .scalar = ptr.ty }, ptr.alignment, null);
+    const op: ir.AtomicRmw = switch (operation) {
+        .Xchg => .Xchg,
+        .Add => .FAdd,
+        .Sub => .FSub,
+        .Min => .FMin,
+        .Max => .FMax,
+        else => return error.TypeMismatch,
+    };
+    if (width == .word and op != .Xchg) return error.UnsupportedExpression;
+    // AstGen coerces to the builtin's type, which must match the cell exactly.
+    const value = try s.infer(operand, depth + 1, null);
+    if (value != .float or s.values.items[value.float].width != width) return error.TypeMismatch;
+    return .{ .float = try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
+        .ptr = ptr.ptr,
+        .value = value.float,
+        .op = op,
+        .signed = false,
+    } } }) };
+}
+
 fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const data = p.data(inst).pl_node;
     const args = p.zir.extraData(Args, data.payload_index).data;
-    const cell = try s.atomicCell(args.ptr, depth);
-    const ptr = cell.ptr;
-    try checkAlignment(ptr.element(), ptr.field_alignment, null);
-    const width = try atomicWidth(ptr.ty);
     const order = try atomicOrder(p, args.ordering);
     const invalid: ?[]const u8 = switch (Args) {
         Inst.AtomicLoad => if (order == .release or order == .acq_rel) "@atomicLoad atomic ordering must not be release or acq_rel" else null,
@@ -18363,6 +18384,14 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         else => unreachable,
     };
     if (invalid) |message| return s.invalidOrder(data.src_node, 1, message);
+    const op = if (Args == Inst.AtomicRmw) std.meta.stringToEnum(std.lang.AtomicRmwOp, try literalName(p, args.operation)) orelse return error.MissingMember else {};
+    if (Args == Inst.AtomicRmw) if (s.pointerLocal(args.ptr)) |addr| {
+        if (addr == .scalar_ptr and addr.scalar_ptr.ty == .float) return s.floatRmw(addr.scalar_ptr, args.operand, op, depth);
+    };
+    const cell = try s.atomicCell(args.ptr, depth);
+    const ptr = cell.ptr;
+    try checkAlignment(ptr.element(), ptr.field_alignment, null);
+    const width = try atomicWidth(ptr.ty);
     if (Args == Inst.AtomicLoad) {
         if (cell.enumeration) |ty| {
             if (try s.enumTarget(args.elem_type) != ty) return error.TypeMismatch;
@@ -18378,12 +18407,13 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         } } });
         return .void_value;
     }
-    const op = std.meta.stringToEnum(ir.AtomicRmw, try literalName(p, args.operation)) orelse return error.UnsupportedExpression;
     if (cell.enumeration != null and op != .Xchg) return error.TypeMismatch;
     return cell.result(try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
         .ptr = ptr.ptr,
         .value = value,
-        .op = op,
+        .op = switch (op) {
+            inline else => |tag| @field(ir.AtomicRmw, @tagName(tag)),
+        },
         .signed = ptr.ty.signedness() == .signed,
     } } }));
 }

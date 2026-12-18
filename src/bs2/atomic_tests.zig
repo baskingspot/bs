@@ -174,6 +174,95 @@ test "sequential stores fence later loads and discarded fetches stay locked" {
     }
 }
 
+test "float RMW requires matching types, arithmetic or exchange, and at least monotonic ordering" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{
+        "f32, &x, .Add, 1, .unordered",
+        "f32, &x, .And, 1, .monotonic",
+        "f64, &x, .Sub, 1, .monotonic",
+        "u32, &x, .Xchg, 1, .monotonic",
+    }) |args| {
+        try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { var x: f32 = 0; _ = @atomicRmw(" ++ args ++ "); return 0; }", "start"));
+    }
+}
+
+test "comptime atomic extrema ignore a lone NaN and take the right zero" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check() u8 {
+        \\    var x: f32 = 0;
+        \\    const nan: f32 = @bitCast(@as(u32, 0x7fc00001));
+        \\    _ = @atomicRmw(f32, &x, .Min, nan, .seq_cst);
+        \\    const old = @atomicRmw(f32, &x, .Max, -0.0, .seq_cst);
+        \\    if (@as(u32, @bitCast(old)) != 0) return 1;
+        \\    if (@as(u32, @bitCast(x)) != 0x80000000) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return comptime check(); }
+    , "start", 42);
+}
+
+test "float fetches return the original bits and commit Zig Debug's candidate" {
+    inline for (.{ f32, f64 }) |F| {
+        inline for (.{ .Xchg, .Add, .Sub, .Min, .Max }) |op| try floatFetch(F, op);
+    }
+}
+
+fn floatFetch(comptime F: type, comptime op: std.lang.AtomicRmwOp) !void {
+    const U = @Int(.unsigned, @bitSizeOf(F));
+    const ty = @typeName(F);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply("export fn step(p: *" ++ @typeName(U) ++ ", v: " ++ ty ++ ") " ++ ty ++
+        " { var x: " ++ ty ++ " = @bitCast(p.*); const old = @atomicRmw(" ++ ty ++ ", &x, ." ++ @tagName(op) ++
+        ", v, .seq_cst); p.* = @bitCast(x); return old; }"));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const replay = try job.input.prepareReplay();
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    var cells: [16]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const ptr = try mem.alloc(@sizeOf(F), @sizeOf(F));
+    const page = if (tests.native) try mapLeaf(job) else undefined;
+    defer if (tests.native) std.posix.munmap(page);
+    const step: *const fn (*U, F) callconv(.c) F = if (tests.native) @ptrCast(page.ptr) else undefined;
+    const edges = [_]F{ 0, -0.0, -3.5, 2.25, std.math.inf(F), std.math.nan(F), -std.math.snan(F) };
+    for (edges) |x| for (edges) |v| {
+        var oracle = x;
+        const old: U = @bitCast(@atomicRmw(F, &oracle, op, v, .seq_cst));
+        const next: U = @bitCast(oracle);
+        try testing.expectEqual(@as(U, @bitCast(x)), old);
+        var frame = mem;
+        try frame.store(ptr, @sizeOf(F), old);
+        try testing.expectEqual(old, try replay.executeMemory(&.{ ptr, @as(U, @bitCast(v)) }, &.{}, scratch, 8, &frame, &.{}));
+        try testing.expectEqual(next, try frame.load(ptr, @sizeOf(F)));
+        if (tests.native) {
+            var actual = old;
+            try testing.expectEqual(old, @as(U, @bitCast(step(&actual, v))));
+            try testing.expectEqual(next, actual);
+        }
+    };
+    if (tests.native and op != .Xchg) {
+        const cas = if (F == f32) "\xf0\x0f\xb1\x11" else "\xf0\x48\x0f\xb1\x11";
+        try testing.expectEqual(1, std.mem.count(u8, page, cas));
+        // Simulate a competing writer deterministically: replace only the first
+        // load with xor eax,eax, leaving the CAS and its retry path untouched.
+        const load = if (F == f32) "\x8b\x00" else "\x48\x8b\x00";
+        const at = (std.mem.find(u8, page, "\x48\x89\xc8" ++ load) orelse return error.MissingLoad) + 3;
+        try std.process.protectMemory(page, .{ .read = true, .write = true });
+        @memcpy(page[at..][0..load.len], if (F == f32) "\x31\xc0" else "\x31\xc0\x90");
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        var oracle: F = if (op == .Min) -7 else 7;
+        var actual: U = @bitCast(oracle);
+        try testing.expectEqual(@atomicRmw(F, &oracle, op, 2, .seq_cst), step(&actual, 2));
+        try testing.expectEqual(@as(U, @bitCast(oracle)), actual);
+    }
+}
+
 test "mixed atomic histories agree with Zig Debug and leave neighbors intact" {
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| try history(T);
 }
