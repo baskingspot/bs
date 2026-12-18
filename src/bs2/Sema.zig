@@ -16269,9 +16269,23 @@ fn bindUndefinedPacked(s: *Sema, ref: Inst.Ref, ty: Inst.Ref) !bool {
     return true;
 }
 
+fn packedSlot(s: *Sema, ptr: Inst.Ref) !?PackedInit.Slot {
+    if (try s.packedTarget(ptr, 0)) |target| return target.slot;
+    if (try s.packedVariable(ptr)) |target| return target.slot;
+    return null;
+}
+
 fn localPackedType(s: *Sema, ty: Inst.Ref) !?PackedType {
     const p = &s.file.program;
-    const ref = try s.localTypeOperand(ty);
+    var target = ty;
+    if (ty.toIndex()) |dest| if (p.tag(dest) == .elem_type) {
+        const ptr = try s.resultLocationPtr(dest);
+        if (try s.packedSlot(ptr)) |slot| return if (slot.ty == .record) slot.ty.record else null;
+        const alloc = ptr.toIndex() orelse return null;
+        if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return null;
+        target = p.data(alloc).un_node.operand;
+    };
+    const ref = try s.localTypeOperand(target);
     var walk: ScalarWalk = .{};
     if (!isPacked(p, ref)) {
         const idx = ref.toIndex() orelse return null;
@@ -16298,13 +16312,7 @@ fn packedRecordOperand(s: *Sema, ty: PackedType, rhs: Inst.Ref) anyerror!ir.Ref 
     const i = rhs.toIndex() orelse return error.TypeMismatch;
     if (p.tag(i) == .bitcast and !s.locals.contains(rhs)) {
         const cast = p.storeOperands(i);
-        var target = cast.lhs;
-        if (target.toIndex()) |dest| if (p.tag(dest) == .elem_type) {
-            const alloc = (try s.resultLocationPtr(dest)).toIndex() orelse return error.TypeMismatch;
-            if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return error.TypeMismatch;
-            target = p.data(alloc).un_node.operand;
-        };
-        const actual = try s.localPackedType(target) orelse return error.TypeMismatch;
+        const actual = try s.localPackedType(cast.lhs) orelse return error.TypeMismatch;
         if (!std.meta.eql(actual.def, ty.def)) return error.TypeMismatch;
         return (try s.integerBitCast(cast.rhs, ty.carrier, 1)).value.ref;
     }
@@ -16495,8 +16503,11 @@ fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk,
         var ref = try packedTypeBody(p, body);
         if (ref.toIndex()) |idx| if (p.tag(idx) == .extended and p.data(idx).extended.opcode == .closure_get and walk.factory(def.file) == null) {
             const capture = decl.captures[p.data(idx).extended.small].unwrap();
-            if (capture != .instruction) return error.UnsupportedCapture;
-            ref = capture.instruction.toRef();
+            ref = switch (capture) {
+                .instruction => |i| i.toRef(),
+                .decl_val => |name| if (def.file == s.file) (try s.capturedContainer(p.zir.nullTerminatedString(name))).toRef() else return error.UnsupportedCapture,
+                else => return error.UnsupportedCapture,
+            };
         };
         ref = try s.packedMemberType(p, decl.decls, ref);
         const ty = try s.packedField(def.file, ref, walk, depth);
@@ -25582,8 +25593,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Program.Scalar) !
         .scalar_ptr => |addr| return addr.ty,
         else => {},
     };
-    const slot = if (try s.packedTarget(ptr, 0)) |target| target.slot else if (try s.packedVariable(ptr)) |target| target.slot else null;
-    if (slot) |field| return switch (field.ty) {
+    if (try s.packedSlot(ptr)) |field| return switch (field.ty) {
         .integer => |ty| .{ .integer = ty },
         .boolean => .boolean,
         .float => |w| .{ .float = w },

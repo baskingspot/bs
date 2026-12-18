@@ -8,6 +8,49 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a cast assigned to a packed child uses the child's type and range" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Child = packed struct(u9) { a: u3, b: u6 };
+        \\const P = packed struct { lo: u5, child: Child, hi: u2 };
+        \\export fn probe() u16 {
+        \\    var p: P = @bitCast(@as(u16, 65535));
+        \\    p.child =
+    ;
+    const end = "; return @bitCast(p); }";
+    try tests.checkSource(&s, prefix ++ "@bitCast(@as(u9, 89))" ++ end, "probe", 0xcb3f);
+    try tests.checkSource(&s, prefix ++ "@fromBackingInt(17)" ++ end, "probe", 0xc23f);
+    try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "@bitCast(@as(u16, 89))" ++ end, "probe"));
+}
+
+test "sibling packed declarations compose across a word boundary in a local method" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u16 {
+        \\    const S = struct {
+        \\        const Child = packed struct(u9) { a: u3, b: u6 };
+        \\        const Middle = packed struct { pre: u5, child: Child, post: u2 };
+        \\        const Outer = packed struct { lo: u56, m: Middle, hi: u8 };
+        \\        fn run() u16 {
+        \\            var p: Outer = undefined;
+        \\            p.lo = 23;
+        \\            p.hi = 181;
+        \\            p.m.pre = 31;
+        \\            p.m.post = 3;
+        \\            p.m.child = @fromBackingInt(89);
+        \\            const copy = p.m;
+        \\            p.m.child.b += 1;
+        \\            if (p.lo != 23 or p.hi != 181 or copy.child.b != 11) return 0;
+        \\            return @bitCast(p.m);
+        \\        }
+        \\    };
+        \\    return S.run();
+        \\}
+    , "probe", 31 | (1 << 5) | (12 << 8) | (3 << 14));
+}
+
 test "only the written nested field is readable across a word boundary" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
