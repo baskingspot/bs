@@ -337,6 +337,10 @@ pub fn build(b: *std.Build) void {
             \\    small.unset(0);
             \\    if (!small.isSet(62) or small.count() != 1) return 58;
             \\    if ((small.findFirstSet() orelse return 59) != 62) return 60;
+            \\    var cell: std.atomic.Value(u32) = .{ .raw = 17 };
+            \\    if (cell.cmpxchgStrong(17, 301, .acquire, .monotonic) != null) return 61;
+            \\    const old = cell.cmpxchgStrong(17, 42, .acquire, .monotonic) orelse return 62;
+            \\    if (old != 301 or cell.swap(55, .release) != 301 or cell.raw != 55) return 63;
             \\    var letters: [26]u8 = undefined;
             \\    for ("qwertyuiopasdfghjklzxcvbnm", 0..) |c, i| letters[i] = c;
             \\    std.mem.sortUnstable(u8, &letters, {}, std.sort.asc(u8));

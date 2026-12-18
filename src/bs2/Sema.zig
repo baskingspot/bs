@@ -2513,12 +2513,17 @@ fn directLiteral(p: *const Program, i: Inst.Index) bool {
     return true;
 }
 
+fn factoryEnum(s: *Sema, n: Program.Factory.Nominal) !*const Enum {
+    return s.fileEnum(s.files.by_path.get(n.file).?, n.inst, null);
+}
+
 // Decode only immutable scalar initializers. A method has its own IR and
 // can be analyzed after replay, when the enclosing locals no longer exist.
 fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
     const p = &s.file.program;
     if (s.caller.enclosing.?.factory) |f| {
         const binding = try f.captureBinding(p, slot);
+        if (f.nominal) |n| return .{ .enum_type = try s.factoryEnum(n) };
         return switch (binding.arg) {
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
@@ -9721,6 +9726,7 @@ const NamedParams = struct {
                 if (try params.siblingResult(ref)) |ty| return ty;
             }
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) {
+                if (scope.factory) |f| if (f.nominal) |n| return .{ .enum_type = try s.factoryEnum(n) };
                 const capture = namespace.captures(&p.zir, scope.owner)[p.data(i).extended.small].unwrap();
                 if (capture == .instruction and isPacked(p, capture.instruction.toRef())) {
                     var walk: ScalarWalk = .{};
@@ -23131,6 +23137,22 @@ const AtomicCell = struct {
 };
 
 fn atomicCell(s: *Sema, ref: Inst.Ref, depth: u32) !AtomicCell {
+    if (s.localProjection(ref)) |proj| if (proj.obj == .record and s.file.program.tag(ref.toIndex().?) == .field_ptr) {
+        const r = proj.obj.record;
+        const field = r.ty.fields[try r.ty.fieldIndex(proj.name)];
+        if (!field.fixed and field.ty == .layout_only) if (r.ty.factory) |f| if (f.nominal) |n| {
+            const e = try s.factoryEnum(n);
+            const tag = try e.runtimeTag();
+            const layout = (Program.Scalar{ .integer = tag }).layout();
+            return .{ .enumeration = e, .ptr = .{
+                .ptr = try s.fieldPtr(r.ptr, field.offset),
+                .ty = tag,
+                .writable = r.writable(proj.base),
+                .field_alignment = r.ty.layout.fieldPointer(r.ty.kind, r.field_alignment, field.offset, layout.alignment, field.alignment),
+                .local_storage = r.borrow == .none or r.local_projection,
+            } };
+        };
+    };
     if (s.pointerLocal(ref)) |local| if (local == .enum_slot) {
         const slot = local.enum_slot;
         return .{ .enumeration = slot.ty, .ptr = .{
@@ -23150,8 +23172,14 @@ fn atomicWidth(ty: Int) !ir.Width {
     return width;
 }
 
-fn atomicOrder(p: *const Program, ref: Inst.Ref) !std.lang.AtomicOrder {
-    return std.meta.stringToEnum(std.lang.AtomicOrder, try literalName(p, ref)) orelse error.MissingMember;
+fn atomicOrder(s: *Sema, ref: Inst.Ref) !std.lang.AtomicOrder {
+    const name = if (s.locals.get(ref)) |value| blk: {
+        if (value != .enum_value) return error.TypeMismatch;
+        const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "lang", "AtomicOrder" }), null);
+        if (ty != .enum_type or ty.enum_type != value.enum_value.ty) return error.TypeMismatch;
+        break :blk (try s.comptimeEnum(ref.toIndex().?, ty.enum_type, value)).enum_arg;
+    } else try literalName(&s.file.program, ref);
+    return std.meta.stringToEnum(std.lang.AtomicOrder, name) orelse error.MissingMember;
 }
 
 fn invalidOrder(s: *Sema, node: Ast.Node.Offset, from_end: usize, message: []const u8) error{TypeMismatch} {
@@ -23165,8 +23193,8 @@ fn invalidOrder(s: *Sema, node: Ast.Node.Offset, from_end: usize, message: []con
 fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.Cmpxchg, p.data(inst).extended.operand).data;
-    const success = try atomicOrder(p, args.success_order);
-    const failure = try atomicOrder(p, args.failure_order);
+    const success = try s.atomicOrder(args.success_order);
+    const failure = try s.atomicOrder(args.failure_order);
     if (success == .unordered) return s.invalidOrder(args.node, 2, "success atomic ordering must be monotonic or stricter");
     if (failure == .unordered) return s.invalidOrder(args.node, 1, "failure atomic ordering must be monotonic or stricter");
     if (@backingInt(failure) > @backingInt(success)) return s.invalidOrder(args.node, 1, "failure atomic ordering must be no stricter than success");
@@ -23248,7 +23276,7 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
     const p = &s.file.program;
     const data = p.data(inst).pl_node;
     const args = p.zir.extraData(Args, data.payload_index).data;
-    const order = try atomicOrder(p, args.ordering);
+    const order = try s.atomicOrder(args.ordering);
     const invalid: ?[]const u8 = switch (Args) {
         Inst.AtomicLoad => if (order == .release or order == .acq_rel) "@atomicLoad atomic ordering must not be release or acq_rel" else null,
         Inst.AtomicStore => if (order == .acquire or order == .acq_rel) "@atomicStore atomic ordering must not be acquire or acq_rel" else null,

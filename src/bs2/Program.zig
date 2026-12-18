@@ -3817,15 +3817,25 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
             }
         }
         var signature = try generic.decodeAt(p.zir, func, buf, site);
+        // Keep nominal captures for the named resolver. Their integer carrier
+        // alone cannot distinguish enums with the same backing type.
+        if (context) |c| if (c.factory.nominal == null) {
+            for (buf[0..info.total_params_len], 0..) |*arg, index| {
+                if (arg.ty != .ref) continue;
+                const i = arg.ty.ref.toIndex() orelse continue;
+                errdefer site.* = .{ .parameter = index };
+                if (try c.factory.typeCapture(p, i)) |ref| arg.ty.ref = ref;
+            }
+        };
         errdefer site.* = .result;
-        if (context) |c| {
+        if (context) |c| if (c.factory.nominal == null) {
             if (signature.wrapper == .optional and signature.result == .ref and signature.result.ref.toIndex() != null) {
                 const i = signature.result.ref.toIndex().?;
                 if (generic.captureSlot(p.zir, i) != null) signature.result = .{ .ref = try c.factory.typeCapture(p, i) orelse return error.UnsupportedSignature };
             } else if (try c.factory.capturedType(p, info.ret_ty_body)) |ref| {
                 signature.result = .{ .ref = ref };
             }
-        }
+        };
         if (signature.result == .type_call and signature.wrapper != .optional) {
             var budget: usize = 16;
             signature.result = try p.helperResult(signature, resolver, if (context) |c| c.factory else null, signature.result.type_call, null, &budget) orelse signature.result;
@@ -5400,7 +5410,7 @@ pub const Signature = struct {
                 break :blk scalar;
             };
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
-                if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or names.isThis(&p.zir, param.ty.ref)) {
+                if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or names.isThis(&p.zir, param.ty.ref) or generic.captureSlot(p.zir, i) != null) {
                     if (index == 0) if (try resolver.selfType(param.ty.ref, true)) |record| {
                         sig.aggregate_info[index] = .{ .record = record };
                         return;
@@ -6122,6 +6132,10 @@ fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: 
 
 fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anytype, context: ?Context) !?Result {
     const i = ref.toIndex() orelse return null;
+    if (@TypeOf(resolver) != @TypeOf(null) and generic.captureSlot(p.zir, i) != null) {
+        const captured = try resolver.resolveResult(ref, optional);
+        return captured;
+    }
     if (!p.namedSignatureType(i)) return null;
     if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.tag(i) == .decl_val) {
         if (try resolver.memberInteger(context.?.factory, ref)) |int| {
