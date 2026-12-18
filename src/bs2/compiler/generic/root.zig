@@ -617,6 +617,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         },
         .extended => {
             const ext = inst.data.extended;
+            if (ext.opcode == .this) return .{ .ref = result };
             if (ext.opcode != .typeof_peer) return error.UnsupportedSignature;
             const peer = zir.extraData(Inst.TypeOfPeer, ext.operand);
             if (peer.data.body_len != 1 or try operand(zir, body[0], zir.bodySlice(peer.data.body_index, 1)[0]) != .void_value)

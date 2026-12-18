@@ -487,6 +487,75 @@ test "packed floats preserve unaligned payloads and adjacent bits" {
     }
 }
 
+test "packed casts preserve both halves of an unaligned f128 and its neighbors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u64 {
+        \\    const P = packed struct { lo: u3 = 5, x: f128 = -3, hi: bool = true };
+        \\    const Words = packed struct { lo: u3, lower: u64, upper: u64, hi: bool };
+        \\    var p = P{};
+        \\    const before: Words = @bitCast(p);
+        \\    const bits: u128 = 0x7fff123456789abcdef0123456789abc;
+        \\    const payload: f128 = @bitCast(bits);
+        \\    p.x = payload;
+        \\    const after: Words = @bitCast(p);
+        \\    if (before.upper != 0xc000800000000000 or before.lower != 0) return 0;
+        \\    if (!after.hi or after.lo != 5 or after.upper != 0x7fff123456789abc) return 1;
+        \\    const back: P = @bitCast(after);
+        \\    if (@as(u128, @bitCast(back.x)) != bits) return 2;
+        \\    return after.lower;
+        \\}
+    , "probe", 0xdef0123456789abc);
+}
+
+test "comptime packed images retain the declared fields and signed bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u32 {
+        \\    const P = packed struct { flag: bool = true, n: i5 = -6, x: f16 = 1.5, end: u2 = 2 };
+        \\    const bits = comptime @as(u24, @bitCast(P{}));
+        \\    const p = comptime @as(P, @bitCast(bits));
+        \\    var other = P{};
+        \\    _ = &other;
+        \\    inline for (@typeInfo(P).@"struct".field_names) |name| {
+        \\        if (@field(p, name) != @field(other, name)) return 0;
+        \\    }
+        \\    return bits;
+        \\}
+    , "probe", 1 | (26 << 1) | (0x3e00 << 6) | (2 << 22));
+}
+
+test "generic packed construction and by-value methods use logical bit order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fill(comptime T: type) T {
+        \\    var result: T = undefined;
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+        \\        if (!attrs.@"comptime") @field(result, name) = @as(Field, true);
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn probe() u8 {
+        \\    const P = packed struct {
+        \\        a: bool, b: bool, c: bool, d: bool,
+        \\        fn read(self: @This(), comptime Bits: type) u8 {
+        \\            const bits: Bits = @bitCast(self);
+        \\            if (bits[0] != 1 or bits[1] != 0 or bits[2] != 1 or bits[3] != 1) return 0;
+        \\            return 1;
+        \\        }
+        \\    };
+        \\    var p = fill(P);
+        \\    p.b = false;
+        \\    const snapshot = p;
+        \\    return snapshot.read([4]u1) + snapshot.read(@Vector(4, u1));
+        \\}
+    , "probe", 2);
+}
+
 test "packed methods borrow initialized storage and update a split float in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

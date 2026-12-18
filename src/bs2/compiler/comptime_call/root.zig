@@ -160,6 +160,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
     const operands = if (mask) body[0 .. body.len - 1] else body[0 .. body.len - 2];
     for (operands) |i| switch (tags[@backingInt(i)]) {
         .typeof, .elem_type, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
+        .validate_struct_init_ty, .struct_init_empty, .struct_init_field_type, .struct_init => {},
         .array_type, .bit_not, .vector_type, .validate_array_init_ty, .array_init_elem_type, .array_init, .splat_op_result_ty, .splat, .int_cast => if (!mask) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},

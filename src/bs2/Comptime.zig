@@ -26,7 +26,7 @@ pub const max_values = 65536;
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
 pub const Aggregate = struct { labels: ?[]const []const u8, fields: []const Program.TupleField };
-pub const Result = union(enum) { word: Program.Result, words: struct { ty: Int, bytes: []const u8 }, enumeration: struct { ty: *const Enum, optional: bool }, literal: Number, float_literal: f128, extended_float: Program.ExtendedFloat, null_value, optional_literal: ?Number, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, aggregate: Aggregate, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
+pub const Result = union(enum) { word: Program.Result, words: struct { ty: Int, bytes: []const u8 }, packed_decl: struct { file: *const Files.File, ref: Inst.Ref }, enumeration: struct { ty: *const Enum, optional: bool }, literal: Number, float_literal: f128, extended_float: Program.ExtendedFloat, null_value, optional_literal: ?Number, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, aggregate: Aggregate, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
 pub const Vector = union(enum) {
     words: struct { lane: Int, values: []const Literal },
     numbers: Program.Argument.VectorArg,

@@ -4100,6 +4100,7 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
     if (p.tag(name) == .block_comptime) {
         const block = p.zir.extraData(Inst.BlockComptime, p.data(name).pl_node.payload_index);
         const body = p.zir.bodySlice(block.end, block.data.body_len);
+        if (body.len == 1) return .{ .object = field.lhs, .name = (try p.result(body)).toIndex() orelse return error.UnsupportedExpression };
         if (body.len < 2) return error.UnsupportedExpression;
         name = body[body.len - 2];
         if (try p.result(body) != name.toRef()) return error.UnsupportedExpression;
@@ -4808,7 +4809,7 @@ pub const Signature = struct {
                 break :blk scalar;
             };
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
-                if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
+                if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or names.isThis(&p.zir, param.ty.ref)) {
                     if (index == 0) if (try resolver.selfType(param.ty.ref, true)) |record| {
                         sig.aggregate_info[index] = .{ .record = record };
                         return;
