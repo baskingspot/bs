@@ -893,8 +893,8 @@ const Local = union(enum) {
     pair_array_type: Program.Vector,
     vector_storage: Sequence,
     vector_ptr: struct { slots: Sequence, is_volatile: bool },
-    comptime_array: struct { lane: Int, values: []?Literal },
-    comptime_element: struct { lane: Int, value: *?Literal },
+    comptime_array: InlineArray,
+    comptime_element: struct { array: InlineArray, index: usize },
     selected_lanes: struct { lane: Int, mask: ir.Ref, selection: vector_scan.Selection },
     reflected_pointer: pointer.Reflection,
     optional_pointer_type: pointer.Reflection,
@@ -2236,7 +2236,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     if (lane.bits() == 0 or lane.bits() > 64 or len > max_vector_lanes) return error.UnsupportedBody;
                     const values = try s.arena.alloc(?Literal, len);
                     @memset(values, null);
-                    try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{ .lane = lane, .values = values } });
+                    try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .integers = .{ .lane = lane, .values = values } } } });
                     continue;
                 };
                 const initial_value = try s.typedAggregate(target, store.rhs, &components);
@@ -10366,17 +10366,30 @@ fn reflectedOperand(s: *Sema, ref: Inst.Ref) !?ReflectedList {
     return ReflectedList.from(try s.infer(value, 0, null));
 }
 
+fn inlineArrayOperand(s: *Sema, ref: Inst.Ref) ?InlineArray {
+    const index = aggregate.unionOperand(&s.file.program.zir, ref) catch return null;
+    const local = s.locals.get(index.toRef()) orelse return null;
+    return if (local == .comptime_array) local.comptime_array else null;
+}
+
 fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyUnion, p.data(i).extended.operand).data;
     const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, args.layout)) orelse return error.TypeMismatch;
-    const labels = if (try s.reflectedOperand(args.field_names)) |list| blk: {
+    const labels = if (s.inlineArrayOperand(args.field_names)) |a| blk: {
+        if (a.slots != .names) return error.TypeMismatch;
+        break :blk try InlineArray.freeze([]const u8, s.arena, a.slots.names);
+    } else if (try s.reflectedOperand(args.field_names)) |list| blk: {
         if (list != .field_names) return error.TypeMismatch;
         const names_list = try s.arena.alloc([]const u8, list.len());
         for (names_list, 0..) |*name, index| name.* = try s.fieldName(list.field_names, index);
         break :blk names_list;
     } else try s.reifiedNames(try s.enumOperands(args.field_names, null));
-    const types = if (try s.reflectedOperand(args.field_types)) |list| blk: {
+    const types = if (s.inlineArrayOperand(args.field_types)) |a| blk: {
+        if (a.slots != .types) return error.TypeMismatch;
+        if (a.len() != labels.len) return error.ArrayLengthMismatch;
+        break :blk try InlineArray.freeze(Inst.Ref, s.arena, a.slots.types);
+    } else if (try s.reflectedOperand(args.field_types)) |list| blk: {
         if (list != .union_fields or list.union_fields.attrs) return error.TypeMismatch;
         if (list.len() != labels.len) return error.ArrayLengthMismatch;
         const info = list.union_fields.info;
@@ -13340,7 +13353,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 };
                 if (cast.operand.toIndex()) |load| if (p.tag(load) == .load) {
                     if (s.locals.get(p.data(load).un_node.operand)) |local| if (local == .comptime_array) {
-                        const array = local.comptime_array;
+                        if (local.comptime_array.slots != .integers) return error.TypeMismatch;
+                        const array = local.comptime_array.slots.integers;
                         if (array.values.len != target.vector.len) return error.TypeMismatch;
                         const refs = try s.arena.alloc(ir.Ref, array.values.len);
                         for (array.values, refs) |v, *r| r.* = try s.add(try s.constant(v orelse return error.Uninitialized, array.lane));
@@ -17463,6 +17477,18 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
         };
     }
     const spec = try query.arraySpec(i.toRef());
+    if (s.type_result and spec.sentinel == null and (spec.elem == .type_value or spec.elem.same(string_element))) {
+        if (spec.len > Comptime.max_values) return error.NoSpaceLeft;
+        var array: InlineArray = .{ .runtime_depth = s.runtime_depth, .slots = undefined };
+        if (spec.elem == .type_value) {
+            array.slots = .{ .types = try s.arena.alloc(?Inst.Ref, spec.len) };
+            @memset(array.slots.types, null);
+        } else {
+            array.slots = .{ .names = try s.arena.alloc(?[]const u8, spec.len) };
+            @memset(array.slots.names, null);
+        }
+        return .{ .comptime_array = array };
+    }
     const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel);
     if (spec.elem == .slice) try s.scratch_tables.put(s.arena, seq.descriptorTable().?, .fresh);
     return .{ .sequence = seq };
@@ -21871,6 +21897,27 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
     } } }));
 }
 
+// Captures alias these slots through successive unrolled iterations. A type
+// built from the finished array snapshots the values, never the pointers.
+const InlineArray = struct {
+    runtime_depth: u32,
+    slots: union(enum) { integers: struct { lane: Int, values: []?Literal }, names: []?[]const u8, types: []?Inst.Ref },
+
+    fn len(a: InlineArray) usize {
+        return switch (a.slots) {
+            .integers => |ints| ints.values.len,
+            .names => |items| items.len,
+            .types => |items| items.len,
+        };
+    }
+
+    fn freeze(comptime T: type, arena: Allocator, slots: []const ?T) ![]const T {
+        const out = try arena.alloc(T, slots.len);
+        for (out, slots) |*dest, src| dest.* = src orelse return error.Uninitialized;
+        return out;
+    }
+};
+
 // Whole-array copies can share immutable snapshots. Only the binding changes,
 // so an existing slice sees the new elements and retains its own endpoint.
 const ComptimeArray = struct {
@@ -23957,10 +24004,20 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             return target.store(s, store.rhs, null);
         }
         if (s.pointerLocal(store.lhs)) |local| if (local == .comptime_element) {
-            if (conditional != null) return error.RuntimeArgument;
             const elem = local.comptime_element;
-            const ref = try s.scalarValue(.{ .integer = elem.lane }, store.rhs, 0);
-            elem.value.* = s.knownInt(.typed(elem.lane, ref)) orelse return error.RuntimeArgument;
+            if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
+            switch (elem.array.slots) {
+                .integers => |ints| {
+                    const ref = try s.scalarValue(.{ .integer = ints.lane }, store.rhs, 0);
+                    ints.values[elem.index] = s.knownInt(.typed(ints.lane, ref)) orelse return error.RuntimeArgument;
+                },
+                .names => |items| items[elem.index] = try s.stringArgument(store.rhs, 0),
+                .types => |items| {
+                    const ty = try s.typeInitializer(store.rhs) orelse return error.Uninitialized;
+                    if (ty != .ref) return error.UnsupportedUnionType;
+                    items[elem.index] = ty.ref;
+                },
+            }
             return;
         };
         if (s.locals.get(store.lhs)) |local| switch (local) {
@@ -25200,7 +25257,7 @@ const ForInput = struct {
         reflected: ReflectedList,
         tuple: []const Local,
         tuple_storage: TupleStorage,
-        array: struct { lane: Int, values: []?Literal },
+        array: InlineArray,
     },
 };
 
@@ -25237,6 +25294,7 @@ const ForInputs = struct {
             const iterable = if (f.unroll) try s.infer(elem.iterable, 0, null) else try s.loopInput(base);
             if (elem.by_ref) item.borrow = elem.iterable;
             if (ReflectedList.from(iterable)) |list| {
+                if (s.type_result) f.unroll = true;
                 if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
                 item.len = try s.coerce(.{ .literal = list.len() }, usize_type);
                 item.value = .{ .reflected = list };
@@ -25292,8 +25350,8 @@ const ForInputs = struct {
                 .comptime_array => |a| {
                     if (!elem.by_ref or base != elem.iterable) return error.UnsupportedBody;
                     f.unroll = true;
-                    item.len = try s.coerce(.{ .literal = a.values.len }, usize_type);
-                    item.value = .{ .array = .{ .lane = a.lane, .values = a.values } };
+                    item.len = try s.coerce(.{ .literal = a.len() }, usize_type);
+                    item.value = .{ .array = a };
                 },
                 else => return error.UnsupportedExpression,
             }
@@ -25376,7 +25434,7 @@ const ForInputs = struct {
                     (try slots.project(s, @intCast(position.literal))).value()
                 else
                     try slots.read(s, @intCast(position.literal)),
-                .array => |a| .{ .comptime_element = .{ .lane = a.lane, .value = &a.values[@intCast(position.literal)] } },
+                .array => |a| .{ .comptime_element = .{ .array = a, .index = @intCast(position.literal) } },
             };
             try s.bindConst(item.capture, local);
         }
@@ -30338,7 +30396,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Program.Scalar) !
     };
     if (try s.resultField(ptr)) |field| return if (field.ty == .scalar) field.ty.scalar else error.UnsupportedBody;
     if (s.pointerLocal(ptr)) |v| switch (v) {
-        .comptime_element => |elem| return .{ .integer = elem.lane },
+        .comptime_element => |elem| if (elem.array.slots == .integers) return .{ .integer = elem.array.slots.integers.lane },
         .scalar_ptr => |addr| return addr.ty,
         else => {},
     };
@@ -34273,9 +34331,13 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             _ = try result.type_value.scalar();
         }
         if (child.blocks.items.len != s.blocks.items.len) return error.RuntimeArgument;
-        for (child.values.items[body_start..]) |v| if (v.kind != .constant) return error.RuntimeArgument;
-        // Byte parameters materialize a data address during binding. A folded
-        // return keeps the observation but emits no address or relocation.
+        for (child.values.items[body_start..]) |v| switch (v.kind) {
+            .constant => {},
+            .data => |slot| if (!child.type_result or child.bindings.items[slot].dependency.kind != .string) return error.RuntimeArgument,
+            else => return error.RuntimeArgument,
+        };
+        // Byte parameters and reflected names can materialize string addresses.
+        // A folded return keeps the observation but emits no relocation.
         try child.queries.appendSlice(s.arena, child.bindings.items[s.bindings.items.len..]);
         child.bindings.shrinkRetainingCapacity(s.bindings.items.len);
         child.values.shrinkRetainingCapacity(s.values.items.len);

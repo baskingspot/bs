@@ -571,6 +571,34 @@ test "@Union accepts reflected lists and keeps the source tag identity" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "info.field_attrs, info.field_types);" ++ suffix, "start"));
 }
 
+test "@Union snapshots names and types written through parallel for captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Input = union(enum) { a: u16, b: u64 };
+        \\fn mapped(comptime T: type) type {
+        \\    const info = @typeInfo(T).@"union";
+        \\    const count = info.field_names.len;
+        \\    var labels: [count][]const u8 = undefined;
+        \\    var types: [count]type = undefined;
+        \\    for (info.field_names, info.field_types, &labels, &types) |name, F, *label, *ty| {
+        \\        label.* = name;
+    ;
+    const suffix =
+        \\    }
+        \\    return @Union(.auto, info.tag_type.?, &labels, &types, &@splat(.{}));
+        \\}
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(mapped(Input)).@"union";
+        \\    if (info.field_types[0] != u32 or info.field_types[1] != u8) return 1;
+        \\    if (info.field_names[0][0] != 'a' or info.field_names[1][0] != 'b') return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "ty.* = if (F == u16) u32 else u8;" ++ suffix, "start", 42);
+    try testing.expectError(error.Uninitialized, s.compile(prefix ++ "if (F == u16) ty.* = u32;" ++ suffix, "start"));
+}
+
 test "field queries use declared names and types, independent of layout" {
     var s = Session.init(gpa);
     defer s.deinit();
