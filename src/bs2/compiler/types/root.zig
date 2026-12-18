@@ -347,6 +347,18 @@ pub const Int = enum(i18) {
         return src.signedness() == .unsigned and src.bits() < dst.bits();
     }
 
+    /// All bits starting at `first` must equal the source sign (sign_fill)
+    /// or zero. Include the destination sign bit, and never lose a negative
+    /// source sign even when converting to a wider unsigned type.
+    pub fn castGuard(src: Int, dst: Int) ?struct { first: u16, sign_fill: bool } {
+        if (src.canCoerceTo(dst)) return null;
+        const signed = dst.signedness() == .signed;
+        return .{
+            .first = @min(src.bits() - 1, dst.bits() - @intFromBool(signed)),
+            .sign_fill = signed and src.signedness() == .signed,
+        };
+    }
+
     pub fn peer(lhs: Int, rhs: Int) error{UnsupportedMixedSign}!Int {
         // Equal ranges keep the first type, even when their ABI is identical.
         if (rhs.canCoerceTo(lhs)) return lhs;
@@ -410,6 +422,26 @@ test "range boundaries and coercions agree with inclusion of Zig integer interva
         inline for (types) |D| {
             const dst = try Int.init(@typeInfo(D).int.signedness, @bitSizeOf(D));
             try testing.expectEqual(lo >= std.math.minInt(D) and hi <= std.math.maxInt(D), src.canCoerceTo(dst));
+        }
+    }
+}
+
+test "cast guards accept exactly the destination interval" {
+    const types = .{ u0, i1, u7, i64, u128, i129, u140, i256, u257 };
+    inline for (types) |S| {
+        const src = try Int.init(@typeInfo(S).int.signedness, @bitSizeOf(S));
+        inline for (types) |D| {
+            const dst = try Int.init(@typeInfo(D).int.signedness, @bitSizeOf(D));
+            const lo = std.math.minInt(D);
+            const hi = std.math.maxInt(D);
+            for ([_]i259{ std.math.minInt(S), lo - 1, lo, -1, 0, hi, hi + 1, std.math.maxInt(S) }) |n| {
+                if (n < std.math.minInt(S) or n > std.math.maxInt(S)) continue;
+                const fits = if (src.castGuard(dst)) |g|
+                    (n >> @intCast(g.first)) == @as(i259, if (g.sign_fill and n < 0) -1 else 0)
+                else
+                    true;
+                try testing.expectEqual(lo <= n and n <= hi, fits);
+            }
         }
     }
 }

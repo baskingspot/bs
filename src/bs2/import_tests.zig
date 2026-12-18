@@ -299,7 +299,7 @@ test "unsupported types follow the imported signature and body across edits" {
         .{ .path = "a.zig", .source = "pub fn run(_: u8, _: i129) u8 { return 0; }", .line = 1, .column = 22, .ty = "i129" },
         .{ .path = "b.zig", .source = "\npub fn run(_: u8, _: u8) i129 { return 0; }", .line = 2, .column = 26, .ty = "i129" },
         .{ .path = "b.zig", .source = "\n\npub fn run(_: anytype, _: [2]u128) u8 { return 0; }", .line = 3, .column = 27, .ty = "[2]u128" },
-        .{ .path = "b.zig", .source = "pub fn run(_: u8, _: u8) u8 {\n    var x: i129 = 1;\n    _ = &x; return 0; }", .line = 2, .column = 12, .ty = "i129" },
+        .{ .path = "b.zig", .source = "pub fn run(_: u8, _: u8) u8 {\n    var x: c_longdouble = 1;\n    _ = &x; return 0; }", .line = 2, .column = 12, .ty = "c_longdouble" },
     }) |edit| {
         var buf: [128]u8 = undefined;
         const root = try std.mem.printSentinel(&buf, "const lib = @import(\"{s}\");\n{s}", .{ edit.path, call }, 0);

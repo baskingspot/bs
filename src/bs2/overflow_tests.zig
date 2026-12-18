@@ -9,6 +9,45 @@ const tests = @import("tests.zig");
 
 const Operation = enum { add, sub, mul };
 
+test "multiword carry, borrow and signed saturation agree with exact arithmetic" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ u129, i129, u192, i192, u200, i200 }) |T| {
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        const boundary = 1 << 128;
+        inline for (.{
+            .{ max, 1 },          .{ min, 1 },                      .{ max, max },                                   .{ min, min }, .{ 0, min },
+            .{ boundary - 1, 1 }, .{ max, if (min < 0) -1 else 0 },
+            // A low carry can cancel signed overflow of the upper word.
+            .{ min + 1, if (min < 0) -1 else boundary - 1 },
+        }) |pair| {
+            const a, const b = pair;
+            inline for (.{ true, false }) |add| {
+                const exact = if (add) a + b else a - b;
+                const wrapped = @mod(exact - min, max - min + 1) + min;
+                const limit = @max(min, @min(max, exact));
+                const source = comptime std.fmt.comptimePrint(
+                    \\fn check(comptime T: type, a: T, b: T) u8 {{
+                    \\    const p = @{0s}WithOverflow(a, b);
+                    \\    if (p[0] != {1d}) return 2;
+                    \\    var x = a;
+                    \\    x {2s}|= b;
+                    \\    if (x != {3d}) return 3;
+                    \\    if (a != {5d}) return 4;
+                    \\    return p[1];
+                    \\}}
+                    \\export fn start() u8 {{ return check({4s}, {5d}, {6d}); }}
+                , .{ if (add) "add" else "sub", wrapped, if (add) "+" else "-", limit, @typeName(T), a, b });
+                errdefer print("{s}\n", .{source});
+                try tests.checkSource(&s, source, "start", @intFromBool(exact != wrapped));
+            }
+        }
+    }
+}
+
 test "overflow pairs match Zig across the word and sign boundaries" {
     inline for (.{ u4, i9, u64, i64, u65, i65, u97, i97, u128, i128 }) |T| {
         if (@bitSizeOf(T) > 64) {

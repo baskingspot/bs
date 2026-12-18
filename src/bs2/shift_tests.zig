@@ -1,9 +1,55 @@
 const std = @import("std");
 const testing = std.testing;
 
+const ir = @import("ir");
+const memory = @import("memory");
+
 const Session = @import("Session.zig");
 const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
+const prepareGraph = @import("tests.zig").prepareGraph;
+
+test "indirect shifts match Zig at every legal count and clear sign padding" {
+    inline for (.{ u129, i129, u140, i140, u256, i256, i301 }) |T| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const source = comptime std.fmt.comptimePrint(
+            \\fn probe(comptime T: type, x: T, n: {s}, l: T, r: T) bool {{
+            \\    return x << n == l and x >> n == r;
+            \\}}
+            \\export fn start() u8 {{ return @intFromBool(probe({s}, 0, 0, 0, 0)); }}
+        , .{ @typeName(std.math.Log2Int(T)), @typeName(T) });
+        try s.begin(source, "start");
+        const units = s.state.building.units.keys();
+        try testing.expectEqual(2, units.len);
+        var cells: [512]memory.Cell = undefined;
+        var constants = memory.Memory.init(&cells);
+        const graph = try prepareGraph(&s, units[1], &constants);
+        var frames: [2]ir.Frame = undefined;
+        var scratch: [512]u64 = undefined;
+        const U = @Int(.unsigned, @bitSizeOf(T));
+        const Storage = @Int(.unsigned, std.mem.alignForward(usize, @bitSizeOf(T), 64));
+        const high: U = 1 << (@bitSizeOf(T) - 1);
+        if (!std.math.isPowerOfTwo(@bitSizeOf(T))) {
+            var mem = constants;
+            try testing.expectError(error.OutOfBounds, graph.execute(&.{ 0, @bitSizeOf(T), 0, 0 }, &frames, &scratch, .{ .blocks = 16 }, &mem));
+        }
+        for ([_]U{ 0, high, high - 1, ~@as(U, 4), high | (1 << 77) | 0xfedcba9876543210 }) |raw| {
+            const x: T = @bitCast(raw);
+            for (0..@bitSizeOf(T)) |count| {
+                const n: std.math.Log2Int(T) = @intCast(count);
+                var mem = constants;
+                var args: [4]u64 = .{ undefined, count, undefined, undefined };
+                for ([_]T{ x, x << n, x >> n }, [_]usize{ 0, 2, 3 }) |v, i| {
+                    var bytes: [@bitSizeOf(Storage) / 8]u8 = undefined;
+                    std.mem.writeInt(Storage, &bytes, @as(U, @bitCast(v)), .little);
+                    args[i] = try mem.input(&bytes, 8);
+                }
+                try testing.expectEqual(1, try graph.execute(&args, &frames, &scratch, .{ .blocks = 16 }, &mem));
+            }
+        }
+    }
+}
 
 test "root constants complement and shift at the declared integer width" {
     const check = @import("tests.zig").checkSource;
@@ -79,7 +125,16 @@ test "wide shifts carry across words, discard padding and check before narrowing
     try check(&s, "fn f(n: u7) u64 { return @intCast(@as(u65, 1) << n); } export fn start() u64 { return f(64); }", "start", error.OutOfRange);
     try testing.expectError(error.OutOfRange, s.begin("export fn start() u64 { return @truncate(@as(u65, 1) << 65); }", "start"));
     try check(&s, "export fn start() i64 { return @truncate((@as(i65, 1) << 64) >> 64); }", "start", std.math.maxInt(u64));
-    try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() i64 { return @truncate(@as(i129, 1) << 64); }", "start"));
+    try check(&s,
+        \\export fn start() u8 {
+        \\    if (@as(i129, 1) << 128 != -(1 << 128)) return 1;
+        \\    if (@as(u140, 1 << 139) << 1 != 0) return 2;
+        \\    if (@as(i256, -(1 << 200) - 1) >> 200 != -2) return 3;
+        \\    if ((-1 << 139) >> 1 != -1 << 138) return 4;
+        \\    return 0;
+        \\}
+    , "start", 0);
+    try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { return @intFromBool(@as(i140, -1) >> 140 == -1); }", "start"));
 }
 
 test "signed shifts check logical counts and preserve sign padding in folded and runtime values" {

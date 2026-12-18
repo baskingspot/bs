@@ -106,6 +106,20 @@ pub const Number = union(enum) {
         n.view(&buf).writeTwosComplement(bytes, .little);
     }
 
+    pub fn reverse(n: Number, arena: Allocator, ty: Int, op: enum { bit_reverse, byte_swap }) !Number {
+        if (op == .byte_swap and ty.bits() % 8 != 0) return error.UnsupportedExpression;
+        var buf: Buffer = undefined;
+        const input = n.view(&buf);
+        var result = big.Mutable.init(try arena.alloc(Limb, big.calcNonZeroTwosCompLimbCount(ty.bits())), 0);
+        switch (op) {
+            .bit_reverse => result.bitReverse(input, ty.signedness(), ty.bits()),
+            .byte_swap => result.byteSwap(input, ty.signedness(), ty.bits() / 8),
+        }
+        const v = result.toConst();
+        if (v.fits(Small)) return .{ .small = try v.toInt(Small) };
+        return .{ .spill = .{ .value = v } };
+    }
+
     pub fn order(a: Number, b: Number) std.math.Order {
         if (a == .small and b == .small) return std.math.order(a.small, b.small);
         var left: Buffer = undefined;
@@ -131,12 +145,15 @@ pub const Number = union(enum) {
 
     /// comptime_int has no boundary at which to wrap or saturate. Only the
     /// evaluator's magnitude budget limits the result, never its inline size.
-    pub fn arithmetic(a: Number, arena: Allocator, op: enum { add, sub, mul }, b: Number) !Number {
+    pub fn arithmetic(a: Number, arena: Allocator, op: enum { add, sub, mul, bit_and, bit_or, xor }, b: Number) !Number {
         if (a == .small and b == .small) {
             const n, const overflow = switch (op) {
                 .add => @addWithOverflow(a.small, b.small),
                 .sub => @subWithOverflow(a.small, b.small),
                 .mul => @mulWithOverflow(a.small, b.small),
+                .bit_and => return .{ .small = a.small & b.small },
+                .bit_or => return .{ .small = a.small | b.small },
+                .xor => return .{ .small = a.small ^ b.small },
             };
             if (overflow == 0) return .{ .small = n };
         }
@@ -151,11 +168,69 @@ pub const Number = union(enum) {
             .add => result.add(x, y),
             .sub => result.sub(x, y),
             .mul => result.mulNoAlias(x, y, null),
+            .bit_and => result.bitAnd(x, y),
+            .bit_or => result.bitOr(x, y),
+            .xor => result.bitXor(x, y),
         }
         const n = result.toConst();
         if (n.bitCountAbs() > max_bits) return error.BudgetExceeded;
         if (n.fits(Small)) return .{ .small = try n.toInt(Small) };
         return .{ .spill = .{ .value = n } };
+    }
+
+    pub fn divTrunc(a: Number, arena: Allocator, b: Number) !Number {
+        var left: Buffer = undefined;
+        var right: Buffer = undefined;
+        const x = a.view(&left);
+        const y = b.view(&right);
+        if (y.eqlZero()) return error.DivisionByZero;
+        var q = big.Mutable.init(try arena.alloc(Limb, x.limbs.len), 0);
+        var r = big.Mutable.init(try arena.alloc(Limb, y.limbs.len), 0);
+        const scratch = try arena.alloc(Limb, big.calcDivLimbsBufferLen(x.limbs.len, y.limbs.len));
+        q.divTrunc(&r, x, y, scratch);
+        const n = q.toConst();
+        if (n.fits(Small)) return .{ .small = try n.toInt(Small) };
+        return .{ .spill = .{ .value = n } };
+    }
+
+    pub fn shiftRight(n: Number, arena: Allocator, count: Small) !Number {
+        if (count < 0) return error.OutOfRange;
+        if (count == 0) return n;
+        if (n == .small) {
+            if (count >= @bitSizeOf(Small)) return .{ .small = if (n.small < 0) -1 else 0 };
+            return .{ .small = n.small >> @intCast(count) };
+        }
+        const x = n.spill.value;
+        if (count >= x.bitCountAbs()) return .{ .small = if (x.positive) 0 else -1 };
+        var result = big.Mutable.init(try arena.alloc(Limb, x.limbs.len + 1), 0);
+        result.shiftRight(x, @intCast(count));
+        const v = result.toConst();
+        if (v.fits(Small)) return .{ .small = try v.toInt(Small) };
+        return .{ .spill = .{ .value = v } };
+    }
+
+    pub fn truncated(n: Number, arena: Allocator, ty: Int) !Number {
+        if (n.fits(ty)) return n;
+        var buf: Buffer = undefined;
+        var result = big.Mutable.init(try arena.alloc(Limb, big.calcNonZeroTwosCompLimbCount(ty.bits())), 0);
+        result.truncate(n.view(&buf), ty.signedness(), ty.bits());
+        const v = result.toConst();
+        if (v.fits(Small)) return .{ .small = try v.toInt(Small) };
+        return .{ .spill = .{ .value = v } };
+    }
+
+    pub fn shiftLeftFixed(n: Number, arena: Allocator, ty: Int, count: u16) !Number {
+        if (count >= ty.bits()) return error.OutOfRange;
+        if (count == 0) return n;
+        var buf: Buffer = undefined;
+        const x = n.view(&buf);
+        const len = @divCeil(@as(usize, ty.bits()) + count, limb_bits);
+        var result = big.Mutable.init(try arena.alloc(Limb, len), 0);
+        result.shiftLeft(x, count);
+        result.truncate(result.toConst(), ty.signedness(), ty.bits());
+        const v = result.toConst();
+        if (v.fits(Small)) return .{ .small = try v.toInt(Small) };
+        return .{ .spill = .{ .value = v } };
     }
 
     pub fn shiftLeft(n: Number, arena: Allocator, count: Small) !Number {
@@ -176,6 +251,27 @@ pub const Number = union(enum) {
         return .{ .spill = .{ .value = result.toConst() } };
     }
 };
+
+test "wide reversals agree with Zig on signed and unsigned partial and whole limbs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rng: std.Random.DefaultPrng = .init(0x3e12);
+    inline for (.{ u129, i140, u144, i144, i191, u192, i256, u256 }) |T| {
+        const ty = try Int.init(@typeInfo(T).int.signedness, @bitSizeOf(T));
+        for (0..64) |_| {
+            const x = rng.random().int(T);
+            var limbs: [big.calcTwosCompLimbCount(@bitSizeOf(T))]Limb = undefined;
+            const input: Number = .{ .spill = .{ .value = big.Mutable.init(&limbs, x).toConst() } };
+            var buf: Buffer = undefined;
+            const bits = try input.reverse(arena.allocator(), ty, .bit_reverse);
+            try testing.expectEqual(@bitReverse(x), try bits.view(&buf).toInt(T));
+            if (@bitSizeOf(T) % 8 == 0) {
+                const bytes = try input.reverse(arena.allocator(), ty, .byte_swap);
+                try testing.expectEqual(@byteSwap(x), try bytes.view(&buf).toInt(T));
+            }
+        }
+    }
+}
 
 test "float conversion keeps guard and sticky bits across limbs and checks the rounded range" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -209,6 +305,9 @@ test "arithmetic crosses the inline limit in both directions and enforces the ma
     const min: Number = .{ .small = std.math.minInt(Small) };
     const product = try min.arithmetic(alloc, .mul, max);
     try testing.expectEqual(.eq, (try product.arithmetic(alloc, .add, min)).order(try min.shiftLeft(alloc, 129)));
+    try testing.expectEqual(min.small, (try product.divTrunc(alloc, max)).small);
+    try testing.expectEqual(-1, (try product.divTrunc(alloc, try one.shiftLeft(alloc, 257))).small);
+    try testing.expectError(error.DivisionByZero, product.divTrunc(alloc, .{ .small = 0 }));
     try testing.expectEqual(0, (try product.arithmetic(alloc, .mul, .{ .small = 0 })).small);
     const limit = try one.shiftLeft(alloc, max_bits - 1);
     try testing.expectError(error.BudgetExceeded, limit.arithmetic(alloc, .add, limit));

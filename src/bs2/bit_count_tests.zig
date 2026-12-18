@@ -1,4 +1,6 @@
 const std = @import("std");
+const assert = std.debug.assert;
+const print = std.debug.print;
 const testing = std.testing;
 
 const mapLeaf = @import("numeric_tests.zig").mapLeaf;
@@ -6,6 +8,55 @@ const Session = @import("Session.zig");
 const checkSource = @import("tests.zig").checkSource;
 const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
+const simulationHeap = @import("tests.zig").simulationHeap;
+
+test "multiword counts agree with scanning individual bits in constants and parameters" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ u129, i140, u256, i256, u257 }) |T| {
+        const bits = @bitSizeOf(T);
+        const U = @Int(.unsigned, bits);
+        const high: U = 1 << (bits - 1);
+        for ([_]U{ 0, 1, high, high - 1, 1 << 70, high | (1 << 64) | 8, ~@as(U, 0) }) |raw| {
+            var left: usize = bits;
+            var right: usize = bits;
+            var ones: usize = 0;
+            for (0..bits) |i| {
+                if (raw & (@as(U, 1) << @intCast(i)) == 0) continue;
+                left = bits - 1 - i;
+                right = @min(right, i);
+                ones += 1;
+            }
+            var buf: [1024]u8 = undefined;
+            const source = try std.mem.printSentinel(&buf,
+                \\fn run(comptime T: type, x: T) u8 {{
+                \\    if (@clz(x) != {2d} or @ctz(x) != {3d} or @popCount(x) != {4d}) return 1;
+                \\    return 0;
+                \\}}
+                \\export fn start() u8 {{
+                \\    const x: {0s} = {1d};
+                \\    if (@clz(x) != {2d} or @ctz(x) != {3d} or @popCount(x) != {4d}) return 2;
+                \\    return run({0s}, x);
+                \\}}
+            , .{ @typeName(T), @as(T, @bitCast(raw)), left, right, ones }, 0);
+            errdefer print("{s}\n", .{source});
+            try checkSource(&s, source, "start", 0);
+        }
+    }
+    if (native) {
+        const image = try s.compile(
+            \\noinline fn check(comptime A: type, a: A, comptime B: type, b: B) bool {
+            \\    return @clz(a) == 0 and @ctz(a) == 139 and @popCount(a) == 1 and
+            \\        @clz(b) == 192 and @ctz(b) == 64 and @popCount(b) == 1;
+            \\}
+            \\export fn start() u8 { return @intFromBool(check(i140, -(1 << 139), u257, 1 << 64)); }
+        , "start");
+        defer s.gpa.free(image);
+        try execute(image, .{ .exited = 1 });
+    }
+}
 
 test "two-word unary operations respect logical sign, carry and zero limbs" {
     var s = Session.init(testing.allocator);

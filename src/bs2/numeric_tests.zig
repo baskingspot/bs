@@ -20,6 +20,36 @@ pub fn mapLeaf(job: Session.Job) ![]align(std.heap.page_size_min) u8 {
     return page;
 }
 
+test "indirect bitwise results match native Zig across word boundaries" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ u129, i129, u191, i192, u193, i193 }) |T| {
+        const a: T = std.math.maxInt(T) - 0x123456789abcdef0123456789abcdef;
+        const b: T = std.math.minInt(T) + 0x5555555555555555aaaaaaaaaaaaaaaa;
+        const source = try testing.allocator.printSentinel(
+            \\noinline fn check(comptime T: type, x: T, y: T) u8 {{
+            \\    if ((x & y) != {d}) return 1;
+            \\    if ((x | y) != {d}) return 2;
+            \\    if (({d} ^ x) != {d}) return 3;
+            \\    if (~x != {d}) return 4;
+            \\    if (~y != {d}) return 5;
+            \\    return 42;
+            \\}}
+            \\fn known(comptime T: type, comptime x: T, comptime y: T) u8 {{
+            \\    if (~y != {d}) return 6;
+            \\    if ((x & y) != {d}) return 7;
+            \\    if ((x | y) != {d}) return 8;
+            \\    if ((x ^ y) != {d}) return 9;
+            \\    if (~x != {d}) return 10;
+            \\    return check(T, x, y);
+            \\}}
+            \\export fn start() u8 {{ return known({s}, {d}, {d}); }}
+        , .{ a & b, a | b, b, a ^ b, ~a, ~b, ~b, a & b, a | b, a ^ b, ~a, @typeName(T), a, b }, 0);
+        defer testing.allocator.free(source);
+        try tests.checkSource(&s, source, "start", 42);
+    }
+}
+
 test "private unsigned parameters and results preserve logical widths across carriers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -193,6 +223,81 @@ test "wide private returns preserve the sign and check every bit discarded by in
     try tests.checkSource(&s, prefix ++ "export fn start() i8 { return signed(-(1 << 64)); }", "start", error.OutOfRange);
     try tests.checkSource(&s, prefix ++ "export fn start() u64 { return unsigned((1 << 64) - 1); }", "start", std.math.maxInt(u64));
     try tests.checkSource(&s, prefix ++ "export fn start() u64 { return unsigned(-1); }", "start", error.OutOfRange);
+}
+
+test "indirect integer conversions preserve logical bits across word boundaries" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const a: u257 = (1 << 256) | 42;
+        \\    const b: u129 = @truncate(a);
+        \\    if (b != 42) return 1;
+        \\    return @truncate(b);
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn check(comptime C: type, comptime D: type, a: i8, b: u128, c: C, d: D) u8 {
+        \\    const x: i140 = @intCast(a);
+        \\    const y: i255 = @intCast(b);
+        \\    const z: i256 = @truncate(c);
+        \\    const low: u140 = @truncate(d);
+        \\    if (x != -128 or y != (1 << 128) - 1) return 1;
+        \\    if (z != -(1 << 139) or low != (1 << 139) + 129) return 2;
+        \\    const back: i140 = @intCast(z);
+        \\    const byte: i8 = @truncate(x);
+        \\    const pair: u128 = @intCast(y);
+        \\    const small: u7 = @truncate(d);
+        \\    if (back != c or byte != -128 or pair != b or small != 1) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(i140, u257, -128, (1 << 128) - 1, -(1 << 139), (1 << 256) + (1 << 139) + 129); }
+    , "start", 42);
+}
+
+test "typed multiword assignment snapshots the old value and clears padding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, a: T) u8 {
+        \\    var x: i129 = a;
+        \\    const before = x;
+        \\    x = ~x;
+        \\    if (before != -2 or a != -2 or x != 1) return 1;
+        \\    x = @bitReverse(x);
+        \\    if (x != -(1 << 128)) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(i129, -2); }
+    , "start", 42);
+}
+
+test "indirect intCast checks sign and every discarded word in Debug" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "i257", "i140", "-(1 << 139)", "-(1 << 139) - 1" },
+        .{ "i257", "i140", "(1 << 139) - 1", "1 << 139" },
+        .{ "u257", "u128", "(1 << 128) - 1", "1 << 192" },
+        .{ "u140", "i128", "(1 << 127) - 1", "1 << 127" },
+        .{ "i140", "u64", "(1 << 64) - 1", "-1" },
+        .{ "i140", "i7", "-64", "-65" },
+        .{ "i140", "u256", "1 << 138", "-1" },
+        .{ "i127", "u140", "1 << 125", "-1" },
+        .{ "u257", "i140", "(1 << 139) - 1", "1 << 139" },
+        .{ "i8", "u140", "0", "-1" },
+    }) |case| {
+        const prefix = "fn check(comptime S: type, n: S, comptime D: type, expected: D) u8 { const x: D = @intCast(n); return @intFromBool(x == expected); } export fn start() u8 { return check(" ++ case[0] ++ ", ";
+        const suffix = ", " ++ case[1] ++ ", " ++ case[2] ++ "); }";
+        try tests.checkSource(&s, prefix ++ case[2] ++ suffix, "start", 1);
+        const bad = prefix ++ case[3] ++ suffix;
+        try tests.checkSource(&s, bad, "start", error.OutOfRange);
+        if (tests.native) {
+            const image = try s.compile(bad, "start");
+            defer testing.allocator.free(image);
+            try tests.execute(image, .{ .signal = .ILL });
+        }
+    }
 }
 
 test "wide casts and mixed arithmetic use the logical high word" {
@@ -554,6 +659,26 @@ test "signed padded arithmetic checks, wraps and saturates at the logical sign b
         try tests.checkSource(&s, prefix ++ "x *| -1" ++ call, "start", std.math.maxInt(T));
         try tests.checkSource(&s, prefix ++ "x *% 2" ++ call, "start", 0);
     }
+}
+
+test "scalar reversal crosses word boundaries in private calls and typed constants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bits(comptime T: type, x: T, expected: T) bool { return @bitReverse(x) == expected; }
+        \\fn bytes(comptime T: type, x: T, expected: T) bool { return @byteSwap(x) == expected; }
+        \\export fn start() u8 {
+        \\    if (!bits(i95, 1, -1 << 94)) return 1;
+        \\    if (!bits(i140, -1 << 139, 1)) return 2;
+        \\    if (!bits(u129, 1 << 64, 1 << 64)) return 3;
+        \\    if (!bytes(i144, 1 << 64, 1 << 72)) return 4;
+        \\    if (!bytes(u256, 1 << 120, 1 << 128)) return 5;
+        \\    if (@bitReverse(@as(i140, 1)) != -1 << 139) return 6;
+        \\    if (@byteSwap(@as(u144, 1 << 136)) != 1) return 7;
+        \\    return 0;
+        \\}
+    , "start", 0);
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { return if (@byteSwap(@as(u140, 1)) == 0) 1 else 0; }", "start"));
 }
 
 test "padded integers cannot inherit overflow flags or external ABI from their carrier" {

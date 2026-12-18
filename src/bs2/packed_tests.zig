@@ -2,6 +2,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const ir = @import("ir");
+const memory = @import("memory");
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -31,6 +34,65 @@ test "nested float writes leave neighbors at bit offsets despite child padding" 
         \\    return @bitCast(p);
         \\}
     , "probe", 0xad06_0405);
+}
+
+test "word comparisons and extrema agree with native Zig integers" {
+    const alloc = testing.allocator;
+    inline for (.{ i129, u192, i192, i200, u255 }) |T| {
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(alloc);
+        try source.appendSlice(alloc,
+            \\fn check(comptime T: type, a: T, b: T, less: bool, equal: bool) bool {
+            \\    if ((a < b) != less or (a == b) != equal or (a != b) == equal) return false;
+            \\    if ((a >= b) == less or (a <= b) != (less or equal) or (a > b) == (less or equal)) return false;
+            \\    if (less) return @min(a,b) == a and @max(a,b) == b;
+            \\    return @min(a,b) == b and @max(a,b) == a;
+            \\}
+            \\export fn start() u8 {
+        );
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        const values = if (min < 0)
+            [_]T{ min, min + 1, min + (1 << 64), -1, 0, (1 << 64) - 1, 1 << 64, max }
+        else
+            [_]T{ 0, 1, (1 << 64) - 1, 1 << 64, (1 << 128) - 1, 1 << 128, max - 1, max };
+        for (values) |a| for (values) |b| {
+            try source.print(alloc, "if (!check({s},{s}0x{x},{s}0x{x},{},{})) return 1;\n", .{ @typeName(T), if (a < 0) "-" else "", @abs(a), if (b < 0) "-" else "", @abs(b), a < b, a == b });
+        };
+        try source.appendSlice(alloc, "return 42; }");
+        const text = try source.toOwnedSliceSentinel(alloc, 0);
+        defer alloc.free(text);
+        var s = Session.init(alloc);
+        defer s.deinit();
+        try s.begin(text, "start");
+        var frames: [2]ir.Frame = undefined;
+        var scratch: [2048]u64 = undefined;
+        var cells: [8192]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&s, "start", &mem);
+        try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 4096 }, &mem));
+    }
+}
+
+test "word comparisons respect the integer range and packed declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: u129 = 1 << 128;
+        \\    _ = &x;
+        \\    if (-1 >= x or x == -1 or x >= (1 << 129)) return 0;
+        \\    if (x <= 1 or (1 << 129) == x) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    inline for (.{ "a == b", "a == @backingInt(b)", "a < a and b == b" }) |expr| {
+        try testing.expectError(error.TypeMismatch, s.begin(
+            \\const A = packed struct { n: u200 };
+            \\const B = packed struct { n: u200 };
+            \\fn check(a: A, b: B) bool { return
+        ++ " " ++ expr ++ "; } export fn start() u8 { return @intFromBool(check(.{ .n = 0 }, .{ .n = 0 })); }", "start"));
+    }
 }
 
 test "packed projections use bit widths even when child storage rounds up" {
