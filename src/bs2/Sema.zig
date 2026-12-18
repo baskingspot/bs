@@ -2528,8 +2528,12 @@ fn directLiteral(p: *const Program, i: Inst.Index) bool {
     return true;
 }
 
-fn factoryEnum(s: *Sema, n: Program.Factory.Nominal) !*const Enum {
-    return s.fileEnum(s.files.by_path.get(n.file).?, n.inst, null);
+fn factoryNominal(s: *Sema, n: Program.Factory.Nominal) !NamedType {
+    const file = s.files.by_path.get(n.file).?;
+    if (file.program.data(n.inst).extended.opcode == .enum_decl)
+        return .{ .enum_type = try s.fileEnum(file, n.inst, null) };
+    var walk: ScalarWalk = .{};
+    return .{ .packed_type = try s.packedType(.{ .file = file, .ref = n.inst.toRef() }, &walk) };
 }
 
 // Decode only immutable scalar initializers. A method has its own IR and
@@ -2538,7 +2542,12 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
     const p = &s.file.program;
     if (s.caller.enclosing.?.factory) |f| {
         const binding = try f.captureBinding(p, slot);
-        if (f.nominal) |n| return .{ .enum_type = try s.factoryEnum(n) };
+        if (f.nominal) |n| {
+            const file = s.files.by_path.get(n.file).?;
+            if (file.program.data(n.inst).extended.opcode == .struct_decl)
+                return .{ .struct_type = .{ .declared = .{ .file = file, .inst = n.inst } } };
+            return .{ .enum_type = try s.fileEnum(file, n.inst, null) };
+        }
         return switch (binding.arg) {
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
@@ -9554,6 +9563,15 @@ const NamedParams = struct {
     }
 
     fn packedOf(params: *NamedParams, ty: Program.generic.Type, instance: []const Program.Argument) !?PackedParam {
+        if (ty == .ref) {
+            const i = ty.ref.toIndex() orelse return null;
+            const scope = params.enclosing orelse return null;
+            const factory = scope.factory orelse return null;
+            const n = factory.nominal orelse return null;
+            if (Program.generic.captureSlot(params.file.program.zir, i) == null) return null;
+            const capture = try params.sema.factoryNominal(n);
+            return if (capture == .packed_type) .{ .record = capture.packed_type } else null;
+        }
         if (ty == .parameter) {
             const index = ty.parameter;
             if (instance[index] != .inline_struct) return null;
@@ -9928,7 +9946,7 @@ const NamedParams = struct {
                 if (try params.siblingResult(ref)) |ty| return ty;
             }
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) {
-                if (scope.factory) |f| if (f.nominal) |n| return .{ .enum_type = try s.factoryEnum(n) };
+                if (scope.factory) |f| if (f.nominal) |n| return s.factoryNominal(n);
                 const capture = namespace.captures(&p.zir, scope.owner)[p.data(i).extended.small].unwrap();
                 if (capture == .instruction and isPacked(p, capture.instruction.toRef())) {
                     var walk: ScalarWalk = .{};
@@ -23414,8 +23432,16 @@ fn poisonElement(s: *Sema, dst: ir.Ref, elem: Program.Element) !void {
 const AtomicCell = struct {
     ptr: Pointer,
     enumeration: ?*const Enum = null,
+    packed_type: ?PackedType = null,
+
+    fn checkPackedType(cell: AtomicCell, s: *Sema, ref: Inst.Ref) !void {
+        const target = try Program.generic.castTarget(s.file.program.zir, ref);
+        const value = try s.findLocal(target) orelse return error.TypeMismatch;
+        if (value != .struct_type or !std.meta.eql(value.struct_type, cell.packed_type.?.declaration())) return error.TypeMismatch;
+    }
 
     fn result(cell: AtomicCell, ref: ir.Ref) Local {
+        if (cell.packed_type) |ty| return .{ .packed_value = .{ .ty = ty, .ref = ref } };
         if (cell.enumeration) |ty| return .{ .enum_value = .{ .ty = ty, .ref = ref } };
         return .{ .integer = .typed(cell.ptr.ty, ref) };
     }
@@ -23424,6 +23450,14 @@ const AtomicCell = struct {
     // that exact type even if the value fits a narrower cell.
     fn operand(cell: AtomicCell, s: *Sema, ref: Inst.Ref, depth: u32) !ir.Ref {
         if (!cell.ptr.writable) return error.TypeMismatch;
+        if (cell.packed_type) |ty| {
+            const p = &s.file.program;
+            const i = ref.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(i) != .as_node) return error.TypeMismatch;
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            try cell.checkPackedType(s, cast.dest_type);
+            return s.packedRecordOperand(ty, cast.operand);
+        }
         if (cell.enumeration) |ty| {
             const value = try s.infer(ref, depth + 1, null);
             if (value != .enum_value or value.enum_value.ty != ty) return error.TypeMismatch;
@@ -23440,16 +23474,20 @@ fn atomicCell(s: *Sema, ref: Inst.Ref, depth: u32) !AtomicCell {
         const r = proj.obj.record;
         const field = r.ty.fields[try r.ty.fieldIndex(proj.name)];
         if (!field.fixed and field.ty == .layout_only) if (r.ty.factory) |f| if (f.nominal) |n| {
-            const e = try s.factoryEnum(n);
-            const tag = try e.runtimeTag();
+            const ty = try s.factoryNominal(n);
+            const tag = if (ty == .enum_type) try ty.enum_type.runtimeTag() else ty.packed_type.carrier;
             const layout = (Program.Scalar{ .integer = tag }).layout();
-            return .{ .enumeration = e, .ptr = .{
-                .ptr = try s.fieldPtr(r.ptr, field.offset),
-                .ty = tag,
-                .writable = r.writable(proj.base),
-                .field_alignment = r.ty.layout.fieldPointer(r.ty.kind, r.field_alignment, field.offset, layout.alignment, field.alignment),
-                .local_storage = r.borrow == .none or r.local_projection,
-            } };
+            return .{
+                .enumeration = if (ty == .enum_type) ty.enum_type else null,
+                .packed_type = if (ty == .packed_type) ty.packed_type else null,
+                .ptr = .{
+                    .ptr = try s.fieldPtr(r.ptr, field.offset),
+                    .ty = tag,
+                    .writable = r.writable(proj.base),
+                    .field_alignment = r.ty.layout.fieldPointer(r.ty.kind, r.field_alignment, field.offset, layout.alignment, field.alignment),
+                    .local_storage = r.borrow == .none or r.local_projection,
+                },
+            };
         };
     };
     if (s.pointerLocal(ref)) |local| if (local == .enum_slot) {
@@ -23529,6 +23567,7 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     const ptr = cell.ptr;
     try checkAlignment(ptr.element(), ptr.field_alignment, null);
     const width = try atomicWidth(ptr.ty);
+    if (cell.packed_type != null) return error.UnsupportedExpression;
     if (cell.enumeration != null and width == .qword) return error.UnsupportedEnum;
     const expected = try cell.operand(s, args.expected_value, depth);
     const value = if (cell.enumeration != null)
@@ -23592,7 +23631,9 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
     try checkAlignment(ptr.element(), ptr.field_alignment, null);
     const width = try atomicWidth(ptr.ty);
     if (Args == Inst.AtomicLoad) {
-        if (cell.enumeration) |ty| {
+        if (cell.packed_type != null) {
+            try cell.checkPackedType(s, args.elem_type);
+        } else if (cell.enumeration) |ty| {
             if (try s.enumTarget(args.elem_type) != ty) return error.TypeMismatch;
         } else if (try (try s.boundType(args.elem_type)).integer() != ptr.ty) return error.TypeMismatch;
         return cell.result(try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } }));

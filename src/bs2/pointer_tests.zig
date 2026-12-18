@@ -2002,6 +2002,63 @@ test "a method borrows the generated record embedded in an incomplete pointee" {
     try testing.expectEqual(11, try mem.load(ptr, 4));
 }
 
+test "atomic factory methods retain the packed capture across field edits" {
+    const root =
+        \\const cells = @import("cell.zig");
+        \\const M = struct {
+        \\    state: cells.Cell(State),
+        \\    const State = packed struct(u32) {
+    ;
+    const body =
+        \\    };
+        \\};
+        \\fn change(m: *M) u16 {
+        \\    const before = m.state.load(true);
+        \\    m.state.store(.{ .a = 17, .b = 1234 }, true);
+        \\    const old = m.state.flip(.{ .a = 1, .b = 0 }, true);
+        \\    if (old.b != 1234) return 0;
+        \\    return before.a;
+        \\}
+        \\export fn start() u8 {
+        \\    const V = struct { f: *const fn (*M) u16 };
+        \\    const v: *const V = &.{ .f = change };
+        \\    _ = v;
+        \\    return 0;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = undefined },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub inline fn load(c: *const Self, comptime _: bool) T { return @atomicLoad(T, &c.raw, .acquire); }
+        \\        pub inline fn store(c: *Self, x: T, comptime _: bool) void { @atomicStore(T, &c.raw, x, .release); }
+        \\        pub inline fn flip(c: *Self, x: T, comptime _: bool) T { return @atomicRmw(T, &c.raw, .Xor, x, .monotonic); }
+        \\    };
+        \\}
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ .{ "a: u16, b: u16,", 23, 0x04d20010 }, .{ "b: u16, a: u16,", 42, 0x001004d2 } }) |case| {
+        files[0].bytes = root ++ case[0] ++ body;
+        try s.beginFiles(&files, "start");
+        var cells: [64]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&s, "root.zig:change", &mem);
+        const ptr = try mem.alloc(4, 4);
+        try mem.store(ptr, 4, 0x002a0017);
+        var frames: [4]ir.Frame = undefined;
+        var scratch: [64]u64 = undefined;
+        try testing.expectEqual(case[1], try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+        try testing.expectEqual(case[2], try mem.load(ptr, 4));
+        try s.generate();
+        testing.allocator.free(try s.finish());
+    }
+}
+
 test "default callback borrows an imported embedded receiver across layout edits" {
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
