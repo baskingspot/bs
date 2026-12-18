@@ -1,6 +1,7 @@
 //! Resolve code and data symbols before handing the combined atoms to the linker.
 
 const std = @import("std");
+const print = std.debug.print;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -451,7 +452,8 @@ const Resolver = struct {
                 // Elf/file.zig:symbolRank gives every lazy strong provider
                 // priority over every lazy weak one. Only settle outstanding
                 // weak candidates after the last archive, in encounter order.
-                if (r.fallbacks.count() == 0) return;
+                // Even without weak candidates, the entry can still pull an
+                // indexed member. Diagnose missing references after inclusion.
                 exhausted = true;
                 var i = r.fallbacks.count();
                 while (i != 0) {
@@ -636,6 +638,118 @@ test "model two providers, direct, lazy or pulled independently, with a required
             found = item.file;
         };
         try testing.expectEqualDeep(winner, found);
+    }
+}
+
+// In input order, a, b and c each define t and call the next member's
+// unique function. The last edge either closes the cycle or goes missing.
+// Only the direct caller asks for t, so its first choice is independent of
+// extraction order. The final choice depends on the whole reachable set.
+const Ring = struct {
+    direct: [3]bool,
+    weak: [3]bool,
+    optional: [3]bool,
+    require_t: bool,
+    broken: bool,
+    entry: u8,
+
+    const tags = "abc";
+    const names = [_][]const u8{ "a.o", "b.o", "c.o" };
+    const Outcome = struct { live: [3]bool, winner: ?usize };
+
+    fn model(r: Ring) error{ DuplicateSymbol, MissingSymbol }!Outcome {
+        var live = r.direct;
+        if (r.require_t and std.mem.findScalar(bool, &live, true) == null) {
+            // Zig's lazy strong definitions outrank even earlier weak ones.
+            live[std.mem.findScalar(bool, &r.weak, false) orelse 0] = true;
+        }
+        for (tags, 0..) |tag, i| if (r.entry == tag) {
+            live[i] = true;
+        };
+        // Three rounds suffice even when demand travels backwards.
+        for (0..3) |_| {
+            for (0..3) |i| {
+                if (!live[i] or r.optional[i] or (i == 2 and r.broken)) continue;
+                live[(i + 1) % 3] = true;
+            }
+        }
+        var winner: ?usize = null;
+        for (live, 0..) |included, i| {
+            if (!included) continue;
+            if (winner) |prev| {
+                if (r.weak[i]) continue;
+                if (!r.weak[prev]) return error.DuplicateSymbol;
+            }
+            winner = i;
+        }
+        if (live[2] and !r.optional[2] and r.broken) return error.MissingSymbol;
+        return .{ .live = live, .winner = winner };
+    }
+
+    fn check(r: Ring, gpa: Allocator) !void {
+        var caller = fixture('m', 'n', 't');
+        if (!r.require_t) caller[156] = 0x20;
+        var direct: [4]Input = undefined;
+        direct[0] = .{ .name = "main.o", .bytes = &caller };
+        var n: usize = 1;
+        var libs: [3]Input = undefined;
+        var l: usize = 0;
+        var storage: [3][std.elf.ARMAG.len + 60 + 520]u8 = undefined;
+        inline for (tags, 0..) |tag, i| {
+            var obj = fixture('t', tag, if (i == 2 and r.broken) 'z' else tags[(i + 1) % 3]);
+            if (r.weak[i]) obj[108] = 0x22;
+            if (r.optional[i]) obj[156] = 0x20;
+            storage[i] = (std.elf.ARMAG ++ header(names[i] ++ "/") ++ obj).*;
+            if (r.direct[i]) {
+                direct[n] = .{ .name = names[i], .bytes = storage[i][std.elf.ARMAG.len + 60 ..] };
+                n += 1;
+            } else {
+                libs[l] = .{ .name = "lib.a", .bytes = &storage[i], .objects_before = n };
+                l += 1;
+            }
+        }
+        const result = resolve(gpa, &.{}, direct[0..n], libs[0..l], &.{r.entry});
+        const expected = r.model() catch |err| return testing.expectError(err, result);
+        var linked = try result;
+        defer linked.deinit();
+        var actual: Outcome = .{ .live = @splat(false), .winner = null };
+        var count: usize = 2;
+        for (expected.live) |live| if (live) {
+            count += 2;
+        };
+        try testing.expectEqual(count, linked.atoms.len);
+        for (linked.atoms) |a| {
+            for (names, 0..) |name, i| {
+                if (!std.mem.eql(u8, a.file, name)) continue;
+                if (std.mem.eql(u8, a.name, tags[i..][0..1])) {
+                    actual.live[i] = true;
+                    try testing.expectEqual(r.optional[i], a.calls[0].weak_addend != null);
+                } else if (std.mem.eql(u8, a.name, "t")) {
+                    try testing.expect(actual.winner == null);
+                    actual.winner = i;
+                    try testing.expectEqual(r.weak[i], a.weak == .selected);
+                } else try testing.expect(a.weak == .shadowed);
+            }
+        }
+        try testing.expectEqualDeep(expected, actual);
+    }
+};
+
+test "model archive demand and live bindings around a three-object ring" {
+    var bytes: [32768]u8 = undefined;
+    var buffer = std.heap.FixedBufferAllocator.init(&bytes);
+    for (0..8192) |mask| {
+        buffer.reset();
+        const r: Ring = .{
+            .direct = .{ mask & 1 != 0, mask & 2 != 0, mask & 4 != 0 },
+            .weak = .{ mask & 8 != 0, mask & 16 != 0, mask & 32 != 0 },
+            .optional = .{ mask & 64 != 0, mask & 128 != 0, mask & 256 != 0 },
+            .require_t = mask & 512 != 0,
+            .broken = mask & 1024 != 0,
+            .entry = "mabc"[mask >> 11],
+        };
+        errdefer print("ring {d}: {any}\n", .{ mask, r });
+        try r.check(buffer.allocator());
     }
 }
 
