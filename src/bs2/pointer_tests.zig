@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "many pointer parameters follow imported record aliases across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\pub const Item = extern struct { n: usize };
+        \\pub const Other = extern struct { n: usize };
+        \\export fn start() usize {
+        \\    const items = [_]Item{ .{ .n = 3 }, .{ .n = 39 } };
+        \\    return @import("sum.zig").sum(&items);
+        \\}
+    ;
+    const head = "const Item = @import(\"root.zig\").Item; pub fn sum(p: ";
+    const body = ") usize { return p[0].n + p[1].n; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "sum.zig", .bytes = head ++ "[*]const Item" ++ body },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ "[*]Item" ++ body;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = head ++ "[*]const @import(\"root.zig\").Other" ++ body;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "type queries on an aligned array do not read undefined slice bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

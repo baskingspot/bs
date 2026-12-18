@@ -7020,7 +7020,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             .{ .scalar = sig.errorParameter(index) }
         else if (external or (decl.linkage == .@"export" and passing.isC()))
             try p.externType(ref, passing)
-        else if ((passing == .slice or passing == .mutable_slice) and ref.toIndex() != null)
+        else if (ref.toIndex() != null and (passing == .slice or passing == .mutable_slice or
+            ((passing == .many or passing == .mutable_many) and p.namedSignatureType(ref.toIndex().?))))
             .{ .record = self orelse try p.resultRecord(ref, resolver, context) orelse return error.UnsupportedSignature }
         else if (self) |r| blk: {
             if ((index != 0 and passing == .value) or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
