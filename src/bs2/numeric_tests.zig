@@ -526,6 +526,35 @@ test "padded integer bit casts load only the bytes in the array" {
     , "start", 42);
 }
 
+test "scalar bit casts initialize independent byte arrays once in native order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(p: *u8) u32 {
+        \\    p.* += 1;
+        \\    return 0xf1ab2300 | @as(u32, p.*);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 6;
+        \\    const a: [4]u8 = @bitCast(next(&n));
+        \\    var b: [4]u8 = a;
+        \\    var c: [4]u8 = @bitCast(next(&n));
+        \\    if (n != 8 or b[0] != 7 or c[0] != 8) return 1;
+        \\    b[1] = 0;
+        \\    c[0] = 0;
+        \\    if (a[0] != 7 or a[1] != 0x23 or a[2] != 0xab or a[3] != 0xf1) return 2;
+        \\    const odd: [3]u8 = @bitCast(@as(i24, -4660));
+        \\    if (odd[0] != 0xcc or odd[1] != 0xed or odd[2] != 0xff) return 3;
+        \\    const f: [4]u8 = @bitCast(@as(f32, -1.5));
+        \\    if (f[2] != 0xc0 or f[3] != 0xbf) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    inline for (.{ "u25", "i31", "u16", "u64" }) |ty| {
+        try testing.expectError(error.InvalidBitCast, s.begin("export fn start() u8 { const a: [4]u8 = @bitCast(@as(" ++ ty ++ ", 1)); return a[0]; }", "start"));
+    }
+}
+
 test "byte array bit casts require the exact destination bit count" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -4655,12 +4655,32 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
     } };
 }
 
+// AstGen can reuse a const initializer's ZIR for `var b = a`. Snapshot
+// the bound array instead of replaying the initializer's effects.
+fn boundIntegerArray(s: *Sema, rhs: Inst.Ref) ?Sequence {
+    const value = s.locals.get(rhs) orelse return null;
+    if (value != .sequence or !value.sequence.array) return null;
+    const elem = value.sequence.elem;
+    return if (elem == .scalar and elem.scalar == .integer) value.sequence else null;
+}
+
 fn bindInferredAggregate(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref) !bool {
     const i = rhs.toIndex() orelse return false;
-    const tag = s.file.program.tag(i);
+    const p = &s.file.program;
+    const tag = p.tag(i);
+    if (s.boundIntegerArray(rhs)) |seq| {
+        try s.bindMutableAggregate(ref, try s.arrayCopy(seq));
+        return true;
+    }
+    if (tag == .as_node and !s.locals.contains(rhs)) {
+        const as = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+        const op = as.operand.toIndex() orelse return false;
+        if (p.tag(op) != .bitcast) return false;
+        const value = try s.arrayBitCast(as.dest_type, op) orelse return false;
+        try s.bindMutableAggregate(ref, value);
+        return true;
+    }
     if (tag != .array_init and tag != .struct_init_empty and tag != .struct_init) return false;
-    // `var b = a` can reuse a const initializer's ZIR. A copy must
-    // snapshot its bytes, never rerun its effects.
     if (s.locals.contains(rhs)) return error.UnsupportedBody;
     try s.bindMutableAggregate(ref, try s.aggregateInit(i, 0, null));
     return true;
@@ -4733,10 +4753,45 @@ fn checkArrayValue(s: *Sema, ty: Inst.Ref, value: Local) !Local {
     return value;
 }
 
+fn arrayBitCast(s: *Sema, ty: Inst.Ref, i: Inst.Index) !?Local {
+    const p = &s.file.program;
+    const target = (try p.typeOperand(ty)).toIndex() orelse return null;
+    if (p.tag(target) != .array_type) return null;
+    if (s.locals.contains(i.toRef())) return error.UnsupportedBody;
+    const cast = p.storeOperands(i);
+    if (cast.lhs != ty) {
+        const dest = cast.lhs.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(dest) != .elem_type) return error.TypeMismatch;
+        const alloc = (try s.resultLocationPtr(dest)).toIndex() orelse return error.TypeMismatch;
+        if ((p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) or p.data(alloc).un_node.operand != ty) return error.TypeMismatch;
+    }
+    const array = try p.arrayType(target.toRef());
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const elem = try query.element(array.elem_type);
+    if (elem != .scalar or elem.scalar != .integer or elem.scalar.integer.bits() != 8) return error.UnsupportedExpression;
+    const len = try query.length(array.len, 0);
+    if (len > 8) return error.InvalidBitCast;
+    const value = try s.bitCast(try s.infer(cast.rhs, 0, null), @intCast(len * 8));
+    // The private slot fits the entire carrier, but only the low
+    // logical bytes belong to the array on little-endian x86.
+    const width = s.values.items[value].width;
+    const ptr = try s.stackSpace(.{ .size = @backingInt(width) / 8, .alignment = 1 });
+    _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value } } });
+    return .{ .sequence = .{ .ptr = ptr, .len = try s.coerce(.{ .literal = len }, usize_type), .elem = elem, .array = true, .local_storage = true } };
+}
+
 fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stores) !?Local {
     const p = &s.file.program;
     const i = rhs.toIndex() orelse return null;
+    if (s.boundIntegerArray(rhs)) |seq| {
+        const target = (try p.typeOperand(ty)).toIndex() orelse return null;
+        if (p.tag(target) != .array_type) return null;
+        _ = try s.checkArrayValue(target.toRef(), .{ .sequence = seq });
+        const copy = try s.arrayCopy(seq);
+        return copy;
+    }
     switch (p.tag(i)) {
+        .bitcast => return s.arrayBitCast(ty, i),
         .struct_init_empty_result => return try s.emptyAggregate(ty, null, 0),
         .splat => {
             const target = ty.toIndex() orelse return null;

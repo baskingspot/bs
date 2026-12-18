@@ -1137,6 +1137,6 @@ test "element stores enforce bounds, integer range and ownership" {
     try testing.expectError(error.UnsupportedBody, s.compile("export fn main() u8 { const a = [_]u8{7}; a[0] = 1; return a[0]; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.compile("export fn main() u8 { const a = [_]u8{7}; const b = a[0..]; b[0] = 1; return a[0]; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "const b = a; a[0] = 2; b[0] = 1; return a[0]; }", "main"));
-    try testing.expectError(error.UnsupportedBody, s.compile("export fn main() u8 { var x: u8 = 7; const a = [_]u8{x, 5}; x += 1; var b = a; b[1] = 1; return b[0]; }", "main"));
+    try run(&s, "export fn main() u8 { var x: u8 = 7; const a = [_]u8{x, 5}; x += 1; var b = a; b[1] = 1; return b[0] + a[1]; }", .{ .exited = 12 });
     try run(&s, prefix ++ "var i: usize = 0; i += 4294967296; a[i] = 1; return 0; }", .{ .signal = .ILL });
 }
