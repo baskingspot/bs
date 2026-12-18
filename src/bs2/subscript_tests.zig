@@ -83,6 +83,119 @@ test "a global can retain a literal pointer table but not a stack table" {
     , "main"));
 }
 
+test "tuple elements widen once in order before the sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(n: *u8) u8 { n.* += 1; return n.*; }
+        \\export fn main() u8 {
+        \\    var n: u8 = 199;
+        \\    const t = .{ next(&n), 513, next(&n) };
+        \\    const a: [3:0x1234]u16 = t;
+        \\    if (n != 201 or a.len != 3) return 1;
+        \\    if (a[0] != 200 or a[1] != 513 or a[2] != 201) return 2;
+        \\    if (a[3] != 0x1234) return 3;
+        \\    return 0;
+        \\}
+    , "main", 0);
+}
+
+test "array conversion checks unread elements, length and sentinel independently" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { const t = ";
+    const suffix = "; return a[0]; }";
+    inline for (.{
+        .{ ".{1, 256}; const a: [2:7]u8 = t", error.OutOfRange },
+        .{ ".{1, true}; const a: [2:7]u8 = t", error.TypeMismatch },
+        .{ ".{1, 2}; const a: [3:7]u8 = t", error.ArrayLengthMismatch },
+        .{ ".{1, 2}; const a: [2:256]u8 = t", error.OutOfRange },
+        .{ "[2:8]u8{1, 2}; const a: [2:7]u8 = t", error.TypeMismatch },
+    }) |case| try testing.expectError(case[1], s.compile(prefix ++ case[0] ++ suffix, "main"));
+    try testing.expectError(error.OutOfRange, s.compile(
+        \\export fn main() u16 {
+        \\    const S = struct {
+        \\        const v: @Vector(2, u8) = .{ 1, 256 };
+        \\        var a: [2:7]u16 = v;
+        \\    };
+        \\    return S.a[0];
+        \\}
+    , "main"));
+}
+
+test "referenced array exposes both sentinel bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var c: u16 = 300; _ = &c;
+        \\    const f = &[_:0x1234]u16{c};
+        \\    const g = @as(*const [4]u8, @ptrCast(f));
+        \\    if (g[0] != 44 or g[1] != 1) return 1;
+        \\    if (g[2] != 52 or g[3] != 18) return 2;
+        \\    return 0;
+        \\}
+    , "main", 0);
+}
+
+test "static tuple and vector initializers append the destination sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "", ": @Vector(3, u8)" }) |ty| {
+        try tests.checkSource(&s, "export fn main() u8 { const S = struct { const a" ++ ty ++ " = .{ 2, 7, 241 };" ++
+            \\    var b: [3:91]u8 = a;
+            \\};
+            \\if (S.b[0] != 2 or S.b[1] != 7 or S.b[2] != 241) return 1;
+            \\return S.b[3]; }
+        , "main", 91);
+    }
+}
+
+test "tuple reference supplies each result type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const T = struct { u64, *const u32 };
+        \\    const v: *const T = &.{ @intCast(12345), @ptrFromInt(0x1000) };
+        \\    if (v[0] != 12345 or @intFromPtr(v[1]) != 0x1000) return 1;
+        \\    return 0;
+        \\}
+    , "main", 0);
+}
+
+test "null sentinel follows present zero in optional slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(v: [:null]const ?u8) u8 {
+        \\    if (v.len != 2 or v[0] != 0 or v[2] != null) return 1;
+        \\    return v[1].?;
+        \\}
+        \\export fn main() u8 {
+        \\    var n: u8 = 42; _ = &n;
+        \\    if (read(&[_:null]?u8{0, n}) != 42) return 2;
+        \\    return read(&.{0, n});
+        \\}
+    , "main", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn read(v: [:null]const ?u8) u8 { return v[0].?; }
+        \\export fn main() u8 { return read(&[_:0]?u8{42}); }
+    , "main"));
+}
+
+test "array in anonymous record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const x = .{ .foo = [2]u16{ @intCast(10), @intCast(20) } };
+        \\    if (x.foo.len != 2 or x.foo[0] != 10) return 1;
+        \\    return @intCast(x.foo[1]);
+        \\}
+    , "main", 20);
+}
+
 fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !void {
     const image = try s.compile(source, "main");
     defer gpa.free(image);

@@ -1939,6 +1939,96 @@ test "comptime type queries still demand the queried generic body after an edit"
     }
 }
 
+test "comptime aggregate peers inspect mutable bindings without capturing their values" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    var a: [2:0]u8 = .{ 1, 2 };
+        \\    var b: [2]u8 = .{ 3, 4 };
+        \\    var v: @Vector(2, u64) = .{ 5, 6 };
+        \\    _ = .{ &a, &b, &v };
+        \\    const t = .{ 7, 8 };
+        \\    comptime {
+        \\        if (@TypeOf(a) != [2:0]u8 or @TypeOf(v) != @Vector(2, u64)) @compileError("binding");
+        \\        if (@TypeOf(a, a) != [2:0]u8 or @TypeOf(a, b) != [2]u8) @compileError("sentinel");
+        \\        if (@TypeOf(b, v) != @Vector(2, u64) or @TypeOf(v, b) != @Vector(2, u64)) @compileError("lane");
+        \\        if (@TypeOf(t, b) != [2]u8 or @TypeOf(v, t) != @Vector(2, u64)) @compileError("tuple");
+        \\        if (@TypeOf(t, b, v) != @Vector(2, u64) or @TypeOf(v, t, b) != @Vector(2, u64)) @compileError("three");
+        \\
+    ;
+    const suffix = "} return b[1]; }";
+    try tests.checkSource(&s, prefix ++ suffix, "start", 4);
+    inline for (.{ "b", "v" }) |name| {
+        try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "const copy = " ++ name ++ "; _ = copy;" ++ suffix, "start"));
+    }
+}
+
+test "array joins snapshot both choices and keep only shared sentinels" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(t: bool) u8 {
+        \\    var a: [2:7]u8 = .{ 2, 3 };
+        \\    var b: [2:7]u8 = .{ 4, 5 };
+        \\    var c: [2]u8 = .{ 6, 8 };
+        \\    const tup = .{ 9, 10 };
+        \\    const x = if (t) a else b;
+        \\    const y = if (t) c else a;
+        \\    const z = if (t) tup else c;
+        \\    a[0] = 99;
+        \\    b[0] = 99;
+        \\    c[1] = 99;
+        \\    if (@TypeOf(x) != [2:7]u8 or @TypeOf(y) != [2]u8 or @TypeOf(z) != [2]u8) return 0;
+        \\    return x[0] + x[2] + y[1] + z[1];
+        \\}
+        \\export fn start() u8 { return choose(true) + choose(false); }
+    , "start", 49);
+}
+
+test "array joins check both lengths but execute only the selected initializer" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(i: u8) u8 {
+        \\    const a = [2]u8{ 10, 32 };
+        \\    const r = if (i < 2) [2]u8{ a[i], 0 } else [2]u8{ a[i - 2], 1 };
+        \\    const q = switch (i) { 1 => [2]u8{ a[i], 0 }, else => r };
+        \\    return q[0];
+        \\}
+        \\export fn start() u8 { return choose(1) + choose(2); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn choose(t: bool) u8 {
+        \\    const r = if (t) [2]u8{ 1, 2 } else [3]u8{ 3, 4, 5 };
+        \\    return r[0];
+        \\}
+        \\export fn start() u8 { return choose(true); }
+    , "start"));
+}
+
+test "vector joins widen array lanes and select each switch prong" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(x: u8) u64 {
+        \\    var a: [2]u8 = .{ 250, 3 };
+        \\    var v: @Vector(2, u64) = .{ 300, 5 };
+        \\    const tup = .{ 7, 11 };
+        \\    const r = switch (x) { 0 => tup, 1 => a, else => v };
+        \\    const q = if (x == 1) a else v;
+        \\    a[0] = 1;
+        \\    v[1] = 2;
+        \\    if (@TypeOf(r) != @Vector(2, u64) or @TypeOf(q) != @Vector(2, u64)) return 0;
+        \\    return r[0] + q[1];
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(0) != 12 or choose(1) != 253 or choose(2) != 305) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "aggregate peers keep only shared sentinels and fixed fields" {
     const Peer = Program.AggregatePeer;
     const array: Peer = .{ .array = .{ .ty = .{ .len = 2, .elem = .boolean }, .sentinel = 1 } };
@@ -1951,17 +2041,28 @@ test "aggregate peers keep only shared sentinels and fixed fields" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
-    try testing.expectEqual(array.array, (try array.resolve(array, scratch)).array);
+    try testing.expectEqual(array.array, (try Peer.resolve(&.{ array, array }, scratch)).array);
     for ([_]Peer{ plain, tuple }) |other| {
-        try testing.expectEqual(plain.array, (try array.resolve(other, scratch)).array);
-        try testing.expectEqual(plain.array, (try other.resolve(array, scratch)).array);
-        try testing.expectError(error.TypeMismatch, other.resolve(short, scratch));
-        try testing.expectError(error.TypeMismatch, short.resolve(other, scratch));
+        try testing.expectEqual(plain.array, (try Peer.resolve(&.{ array, other }, scratch)).array);
+        try testing.expectEqual(plain.array, (try Peer.resolve(&.{ other, array }, scratch)).array);
+        try testing.expectError(error.TypeMismatch, Peer.resolve(&.{ other, short }, scratch));
+        try testing.expectError(error.TypeMismatch, Peer.resolve(&.{ short, other }, scratch));
     }
     const other: Peer = .{ .tuple = &.{ yes, yes } };
     const merged: []const Program.TupleField = &.{ yes, runtime };
-    try testing.expectEqualDeep(merged, (try tuple.resolve(other, scratch)).tuple);
-    try testing.expectEqualDeep(merged, (try other.resolve(tuple, scratch)).tuple);
+    try testing.expectEqualDeep(merged, (try Peer.resolve(&.{ tuple, other }, scratch)).tuple);
+    try testing.expectEqualDeep(merged, (try Peer.resolve(&.{ other, tuple }, scratch)).tuple);
+}
+
+test "a later vector lane can reconcile earlier signed and unsigned peers" {
+    const Peer = Program.AggregatePeer;
+    const signed: Peer = .{ .vector = .{ .len = 2, .elem = .{ .integer = try .init(.signed, 8) } } };
+    const unsigned: Peer = .{ .vector = .{ .len = 2, .elem = .{ .integer = try .init(.unsigned, 8) } } };
+    const wider: Peer = .{ .vector = .{ .len = 2, .elem = .{ .integer = try .init(.signed, 16) } } };
+    const short: Peer = .{ .array = .{ .ty = .{ .len = 1, .elem = signed.vector.elem }, .sentinel = null } };
+    try testing.expectError(error.TypeMismatch, Peer.resolve(&.{ short, signed }, gpa));
+    try testing.expectError(error.UnsupportedMixedSign, Peer.resolve(&.{ signed, unsigned }, gpa));
+    try testing.expectEqual(wider.vector, (try Peer.resolve(&.{ signed, unsigned, wider }, gpa)).vector);
 }
 
 test "inline peer queries preserve array, record and tuple identity" {

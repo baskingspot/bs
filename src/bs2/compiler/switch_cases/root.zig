@@ -688,7 +688,11 @@ const Reader = struct {
                 if (r.zir.instructions.items(.tag)[@backingInt(user)] != .switch_block or
                     r.zir.getSwitchBlock(user).main_operand != i.toRef()) return error.UnsupportedExpression;
             },
-            .@"try", .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
+            .array_type, .array_type_sentinel, .vector_type, .validate_array_init_ty, .array_init_elem_type => {
+                const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
+                if (r.zir.instructions.items(.tag)[@backingInt(result_inst)] != .array_init) return error.UnsupportedExpression;
+            },
+            .@"try", .switch_block, .array_init => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {

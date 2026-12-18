@@ -65,7 +65,7 @@ pub fn aligned(zir: *const Zir, ty: @FieldType(Inst.Data, "ptr_type")) !Aligned 
 }
 
 /// A local result location can evaluate the sentinel expression. The
-/// signature decoder below only admits sentinels it can prove are zero.
+/// signature decoder below only admits integer zero and optional null.
 pub const Terminated = struct { elem: Inst.Ref, sentinel: Inst.Ref, passing: Passing };
 
 pub fn terminated(zir: *const Zir, ref: Inst.Ref) !?Terminated {
@@ -99,14 +99,16 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     if (zir.instructions.items(.tag)[i] != .ptr_type) return null;
     const ptr = zir.instructions.items(.data)[i].ptr_type;
     if (try terminated(zir, ref)) |ty| {
-        _ = try Program.intType(ty.elem);
+        const optional = if (ty.elem.toIndex()) |el| ty.passing == .slice_z and zir.instructions.items(.tag)[@backingInt(el)] == .optional_type else false;
+        if (!optional) _ = try Program.intType(ty.elem);
         // AstGen folds byte and usize coercions, but leaves @as(T, 0)
         // for the other integer widths.
         if (ty.sentinel.toIndex()) |index| {
             const inst = zir.instructions.get(@backingInt(index));
             if (inst.tag != .as_node) return error.UnsupportedSignature;
             const cast = zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
-            if (cast.dest_type != ty.elem or cast.operand != .zero) return error.UnsupportedSignature;
+            const expected: Inst.Ref = if (optional) .null_value else .zero;
+            if (cast.dest_type != ty.elem or cast.operand != expected) return error.UnsupportedSignature;
         } else if (!(ty.elem == .u8_type and ty.sentinel == .zero_u8) and !(ty.elem == .usize_type and ty.sentinel == .zero_usize)) return error.UnsupportedSignature;
         return .{ .passing = ty.passing, .elem = ty.elem };
     }

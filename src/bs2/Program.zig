@@ -1894,7 +1894,10 @@ pub const Result = union(enum) {
         sentinel_bits: ?u64 = null,
 
         pub fn sentinel(ty: Slice) ?u64 {
-            return ty.sentinel_bits orelse if (ty.passing.terminated()) 0 else null;
+            if (ty.sentinel_bits) |bits| return bits;
+            if (!ty.passing.terminated()) return null;
+            // Optional slices terminate in packed null, not present zero.
+            return @intFromBool(ty.elem == .scalar and ty.elem.scalar == .optional);
         }
     };
 
@@ -2233,14 +2236,41 @@ pub const TupleField = struct {
     }
 };
 
-/// The two operands of an aggregate @TypeOf. Only a tuple that loses
+/// The shape of an aggregate @TypeOf operand. Only a tuple that loses
 /// comptime fields needs new storage, owned by the query's scratch arena.
 pub const AggregatePeer = union(enum) {
     array: ArrayType,
+    vector: FixedArray,
     record: *const Record,
     tuple: []const TupleField,
 
-    pub fn resolve(a: AggregatePeer, b: AggregatePeer, scratch: Allocator) !AggregatePeer {
+    pub fn resolve(operands: []const AggregatePeer, scratch: Allocator) !AggregatePeer {
+        // A later vector can reconcile unequal array elements, and a wider
+        // signed lane can reconcile earlier signed and unsigned lanes.
+        for (operands) |operand| if (operand == .vector) {
+            const len = operand.vector.len;
+            var lanes: ScalarPeers = .empty;
+            for (operands) |peer| {
+                const shape = switch (peer) {
+                    .record => return error.TypeMismatch,
+                    .tuple => |fields| {
+                        if (len != fields.len) return error.TypeMismatch;
+                        continue;
+                    },
+                    .array => |array| array.ty,
+                    .vector => |vector| vector,
+                };
+                if (shape.len != len) return error.TypeMismatch;
+                try lanes.add(shape.elem, false);
+            }
+            return .{ .vector = .{ .len = len, .elem = (try lanes.result()).? } };
+        };
+        var merged = operands[0];
+        for (operands[1..]) |other| merged = try merged.combine(other, scratch);
+        return merged;
+    }
+
+    fn combine(a: AggregatePeer, b: AggregatePeer, scratch: Allocator) !AggregatePeer {
         if (a == .record or b == .record) {
             if (a != .record or b != .record or !a.record.sameType(b.record)) return error.TypeMismatch;
             return a;
@@ -4203,6 +4233,13 @@ fn optionalComptimeInt(p: *const Program, ref: Inst.Ref) bool {
     return p.tag(i) == .optional_type and p.data(i).un_node.operand == .comptime_int_type;
 }
 
+pub fn optionalElement(p: *const Program, ref: Inst.Ref) !?Element {
+    const payload = try p.optionalPayload(ref) orelse return null;
+    // The packed carrier needs room for both the payload and its tag.
+    if (payload.scalar().storage() == .qword) return error.UnsupportedSignature;
+    return .{ .scalar = .{ .optional = payload } };
+}
+
 pub fn optionalPayload(p: *const Program, ref: Inst.Ref) !?Payload {
     if (ref == .none) return null;
     const i = ref.toIndex() orelse return null;
@@ -4867,6 +4904,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             passing = ptr.passing;
             ref = ptr.elem;
+            if (passing == .slice_z and decl.linkage == .normal) nested = try p.optionalElement(ref);
             if (context) |c| if (passing.isSlice() and param_body.len == 3 and ref == param_body[0].toRef()) {
                 nested = (try c.factory.capturedSlice(p, param_body[0], param_body[1].toRef())).elem;
             };
