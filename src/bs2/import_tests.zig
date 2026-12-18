@@ -65,10 +65,12 @@ test "failed imported scalar edits use the current initializer, store or return 
     const prefix = "pub fn flag() bool { return run(3) == 7; }\nfn run(v: i8) u8 {\n    var x: u3 = @intCast(v);\n";
     const suffix = "; return x; }";
     const good: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "    x = 7" ++ suffix };
-    var s = Session.init(gpa);
+    var heap = helpers.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const initial = try s.compileFiles(&.{ root, good }, "main");
-    defer gpa.free(initial);
+    defer s.gpa.free(initial);
     for ([_]struct { [:0]const u8, anyerror, []const u8, []const u8 }{
         .{ "pub fn flag() bool { return @addWithOverflow(@as(u3, 7), 8)[1] == 0; }", error.OutOfRange, "8", "lib.zig:1:58: error: type 'u3' cannot represent integer value '8'\n" },
         .{ "pub fn flag() bool { const bit = @subWithOverflow(@as(u3, 0), 1)[1]; return bit; }", error.UnsupportedCondition, "bit", "lib.zig:1:77: error: expected type 'bool', found 'u1'\n" },
@@ -84,7 +86,7 @@ test "failed imported scalar edits use the current initializer, store or return 
         .{ "\npub fn flag() bool {\n    const n: i16 = -3;\n    return n; }", error.UnsupportedCondition, "n", "lib.zig:4:12: error: expected type 'bool', found 'i16'\n" },
     }) |case| {
         const files = [_]Session.Source{ root, .{ .path = good.path, .bytes = case[0] } };
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(heap.allocator());
         defer fresh.deinit();
         for ([_]*Session{ &s, &fresh }) |session| {
             try testing.expectError(case[1], session.beginFiles(&files, "main"));
@@ -100,7 +102,7 @@ test "failed imported scalar edits use the current initializer, store or return 
         }
     }
     const restored = try s.compileFiles(&.{ root, good }, "main");
-    defer gpa.free(restored);
+    defer s.gpa.free(restored);
     try testing.expectEqualSlices(u8, initial, restored);
     try testing.expectEqual(null, s.diagnostic);
     try testing.expectEqual(3, s.committed.?.reused);

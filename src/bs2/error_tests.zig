@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -434,7 +435,9 @@ test "explicit anyerror carries the same status and payload through IR and nativ
 }
 
 test "try reuses a caller only while the payload signature holds" {
-    var s = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const callers =
         \\test { const n = try get(); if (n < 0) return error.SkipZigTest; }
@@ -452,12 +455,12 @@ test "try reuses a caller only while the payload signature holds" {
         const source = try gpa.printSentinel("{s}\n{s}", .{ edit[0], callers }, 0);
         defer gpa.free(source);
         const image = try compile(&s, source);
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         try testing.expectEqual(edit[1], s.committed.?.reused);
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(heap.allocator());
         defer fresh.deinit();
         const clean = try compile(&fresh, source);
-        defer gpa.free(clean);
+        defer fresh.gpa.free(clean);
         try testing.expectEqualSlices(u8, clean, image);
         if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, edit[2]);
     }
@@ -466,7 +469,9 @@ test "try reuses a caller only while the payload signature holds" {
 }
 
 test "named generic errors replay both sides of try and recheck unchanged leaf bodies" {
-    var s = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const body =
         \\fn charToDigit(c: u8, base: u8) (DigitError!u8) {
@@ -487,7 +492,7 @@ test "named generic errors replay both sides of try and recheck unchanged leaf b
     const digit = "const DigitError = error{InvalidCharacter};\n";
     const source = parse ++ digit ++ body;
     const image = try compile(&s, source);
-    defer gpa.free(image);
+    defer s.gpa.free(image);
     if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x00\x01");
     for ([_]struct { [:0]const u8, []const u8, u32 }{
         .{ "const ParseIntError = error{InvalidCharacter};\n" ++ digit ++ body, "Overflow", 9 },
@@ -496,7 +501,7 @@ test "named generic errors replay both sides of try and recheck unchanged leaf b
         .{ parse ++ "const DigitError = error{Other};\n" ++ body, "Other", 8 },
         .{ parse ++ "const DigitError = error{InvalidCharacter, Other};\n" ++ body, "Other", 8 },
     }) |edit| {
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(heap.allocator());
         defer fresh.deinit();
         try testing.expectError(error.TypeMismatch, compile(&fresh, edit[0]));
         try testing.expectError(error.TypeMismatch, compile(&s, edit[0]));
@@ -512,12 +517,12 @@ test "named generic errors replay both sides of try and recheck unchanged leaf b
         .{ source, 4 },
     }) |edit| {
         const replayed = try compile(&s, edit[0]);
-        defer gpa.free(replayed);
+        defer s.gpa.free(replayed);
         try testing.expectEqual(edit[1], s.committed.?.reused);
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(heap.allocator());
         defer fresh.deinit();
         const clean = try compile(&fresh, edit[0]);
-        defer gpa.free(clean);
+        defer fresh.gpa.free(clean);
         try testing.expectEqualSlices(u8, clean, replayed);
     }
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -92,7 +93,9 @@ test "local namespace rebinds a captured enum and its inferred type after edits"
 }
 
 test "enum switch replays tag permutations, rejects invalid edits and preserves nominal identity" {
-    var s = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const first = "const E = enum(u8){ a=17,b=3,c=200 }; ";
     const second = "const E = enum(u8){ a=3,b=17,c=200 }; ";
@@ -107,7 +110,7 @@ test "enum switch replays tag permutations, rejects invalid edits and preserves 
         // Only declarations change. The switch source is byte-identical.
         try testing.expectError(error.TypeMismatch, s.compile(decl ++ "const Alias = B; " ++ valid, "start"));
         try testing.expectError(error.MissingSwitchCase, s.compile("const E = enum(u8){a=17,b=3,c=200,d}; " ++ alias ++ valid, "start"));
-        gpa.free(try s.compile(source, "start"));
+        s.gpa.free(try s.compile(source, "start"));
         try testing.expectEqual(2, s.committed.?.reused);
         inline for (.{
             .{ ".a => 11, Alias.a, .c => 42", error.DuplicateSwitchValue },
@@ -164,7 +167,9 @@ test "signed sub-byte tags already occupy a byte at joins and checked casts" {
 }
 
 test "local enum edits match native Zig tags and rebuild only the declaring function" {
-    var s = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     inline for (0..16) |i| {
         const high = 254 - i * 7;
@@ -355,7 +360,9 @@ test "inferred enum checks both tag width and membership, aliases retain identit
 }
 
 test "fromBackingInt validates sparse holes and signed interval endpoints in Debug" {
-    var s = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const sparse = "const E = enum(u8) { a = 2, b = 17, c = 255 }; ";
     const fold = "export fn start() u8 { const v: E = @fromBackingInt(3); return @backingInt(v); }";
