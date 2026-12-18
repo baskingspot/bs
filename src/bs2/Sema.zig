@@ -1373,7 +1373,9 @@ error_file: ?*const Files.File,
 next_order: u32,
 replaying: bool,
 reads: std.ArrayList(Program.Read),
-locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
+// Most expanded calls bind only a few locals. Keep their keys contiguous
+// so small scopes can search without hashing or touching the large values.
+locals: std.array_hash_map.Auto(Inst.Ref, Local),
 // A binding owns its slot even if another binding shares its SSA value.
 scalar_addresses: std.AutoHashMapUnmanaged(Inst.Ref, ScalarPointer),
 // Borrow the initializer refs of const arrays in this lowering only. A
@@ -20292,7 +20294,7 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
         } else if (field.binding != .none) {
             try s.bindDestructure(field, depth, scope);
         } else if (s.elementTarget(field.lhs) != null) {
-            const ptr = s.locals.fetchRemove(field.lhs).?.value.pointer;
+            const ptr = s.locals.fetchSwapRemove(field.lhs).?.value.pointer;
             if (ptr.ty.isWordPair()) {
                 try s.storeElement(.{ .lhs = field.lhs, .rhs = field.rhs }, .{ .pointer = ptr });
             } else try s.storeThrough(ptr, field.rhs, depth);
@@ -22570,7 +22572,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (dest != .optional_slot) return error.UnsupportedBody;
         const slot = dest.optional_slot;
         try s.locals.put(s.arena, store.lhs, try slot.checkedPayload(s));
-        defer _ = s.locals.remove(store.lhs);
+        defer _ = s.locals.swapRemove(store.lhs);
         return s.storeScalar(slot.ptr, 0, slot.ty.scalar(), store.rhs, 0);
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .record) {
@@ -22593,7 +22595,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     // still be undefined on the first assignment.
     const element = try s.bindFieldElement(store.lhs);
     defer {
-        if (element) |root| _ = s.locals.remove(root);
+        if (element) |root| _ = s.locals.swapRemove(root);
     }
     if (element == store.lhs) return s.storePointer(s.cursorAt(store.lhs).?, store.rhs, 0);
     if (try s.fixedTarget(store.lhs)) |dest| return s.checkFixed(dest.record, dest.field, store.rhs, null, 0);
@@ -22742,12 +22744,12 @@ fn storeElement(s: *Sema, store: Inst.Bin, dest: Local) !void {
     if (dest == .pointer and dest.pointer.ty.isWordPair()) {
         const ptr = dest.pointer;
         try s.locals.put(s.arena, base, .{ .integer_slot = .{ .ptr = ptr.ptr, .ty = ptr.ty } });
-        defer _ = s.locals.remove(base);
+        defer _ = s.locals.swapRemove(base);
         const value = try s.wideValue(store.rhs, 0, ptr.ty);
         return s.storePair(ptr.ptr, 0, value.lo, value.hi);
     }
     try s.locals.put(s.arena, base, dest);
-    defer _ = s.locals.remove(base);
+    defer _ = s.locals.swapRemove(base);
     if (dest == .scalar_ptr) return s.storeScalar(dest.scalar_ptr.ptr, 0, dest.scalar_ptr.ty, store.rhs, 0);
     try s.storeThrough(dest.pointer, store.rhs, 0);
 }
@@ -31204,7 +31206,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (tuple != .tuple) return error.TypeMismatch;
                 try s.locals.put(s.arena, call.args, tuple);
             }
-            defer if (bind) assert(s.locals.remove(call.args));
+            defer if (bind) assert(s.locals.swapRemove(call.args));
             return s.comptimeResult(i);
         }
         direct_callee = call.callee;
@@ -36047,8 +36049,8 @@ fn endSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection) void {
     // expand still has to evaluate the selected return operand in this scope.
     if (s.folded_return) |ret| if (ret.* != null) return;
     const block = s.file.program.zir.getSwitchBlock(i);
-    if (sel.tag_capture) _ = s.locals.remove((block.tag_capture_placeholder.unwrap() orelse i).toRef());
-    if (sel.capture != .none) _ = s.locals.remove((block.payload_capture_placeholder.unwrap() orelse i).toRef());
+    if (sel.tag_capture) _ = s.locals.swapRemove((block.tag_capture_placeholder.unwrap() orelse i).toRef());
+    if (sel.capture != .none) _ = s.locals.swapRemove((block.payload_capture_placeholder.unwrap() orelse i).toRef());
 }
 
 const ScalarLabels = struct {
@@ -36257,7 +36259,7 @@ fn bindSwitchCapture(s: *Sema, key: Operand, sw: switch_cases.Switch, arm: switc
 }
 
 fn endSwitchCapture(s: *Sema, sw: switch_cases.Switch) void {
-    if (sw.capture) |capture| _ = s.locals.remove(capture.ref);
+    if (sw.capture) |capture| _ = s.locals.swapRemove(capture.ref);
 }
 
 // Value switches snapshot one scalar before running defers. A pointer
@@ -36365,7 +36367,7 @@ const WideDispatch = struct {
         const key = try s.loadWide(ptr, ty);
         const capture = p.zir.getSwitchBlock(owner).payload_capture_placeholder.unwrap() orelse owner;
         try s.bindConst(capture.toRef(), key);
-        defer _ = s.locals.remove(capture.toRef());
+        defer _ = s.locals.swapRemove(capture.toRef());
         const seen = try s.arena.alloc(Range, p.zir.getSwitchBlock(owner).totalItemsLen());
         var used: usize = 0;
         for (cases, 0..) |case, index| {
@@ -36622,7 +36624,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
             .{ .captured_error = .{ .names = codes, .ref = key.ref } }
         else
             .typed(loop.ty, key.ref));
-        defer _ = s.locals.remove(capture.toRef());
+        defer _ = s.locals.swapRemove(capture.toRef());
         if (!try s.statementSwitch(i, node, .{ .value = key }, sw, s.body_result orelse .plain_void, depth)) return error.UnsupportedBody;
     }
     try s.closeLoop(carried[0..len], first, header, guard, try s.closedRepeat(header));
