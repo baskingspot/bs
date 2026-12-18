@@ -19,6 +19,28 @@ pub const Codes = struct {
 
     pub const empty: Codes = .{ .names = .empty };
     pub const symbol = ":errors";
+    pub const names_symbol = ":error-names";
+    pub const name_stride = 16;
+
+    /// Indexed by the same one-based code as the identity table. Relative
+    /// offsets keep the names relocatable, including in comptime memory.
+    pub fn nameTable(c: *const Codes, arena: Allocator) ![]const u8 {
+        var pos = (c.names.count() + 1) * name_stride;
+        var size = pos;
+        for (c.names.keys()) |name| size += name.len + 1;
+        const bytes = try arena.alloc(u8, size);
+        @memset(bytes[0..name_stride], 0);
+        for (c.names.keys(), 1..) |name, code| {
+            const entry = bytes[code * name_stride ..];
+            std.mem.writeInt(u64, entry[0..8], pos, .little);
+            std.mem.writeInt(u64, entry[8..16], name.len, .little);
+            @memcpy(bytes[pos..][0..name.len], name);
+            pos += name.len;
+            bytes[pos] = 0;
+            pos += 1;
+        }
+        return bytes;
+    }
 
     /// Only the base is dereferenced. The first two bytes can hold the
     /// final count even though the first error's address is base + 1.
@@ -66,6 +88,14 @@ test "global codes reserve zero, deduplicate names and exceed status width" {
     const table = try codes.table(a);
     try testing.expectEqual(301, table.len);
     try testing.expectEqualSlices(u8, &.{ 0x2c, 0x01 }, table[0..2]);
+    const strings = try codes.nameTable(a);
+    for (1..301) |code| {
+        const entry = strings[code * Codes.name_stride ..];
+        const start = std.mem.readInt(u64, entry[0..8], .little);
+        const len = std.mem.readInt(u64, entry[8..16], .little);
+        try testing.expectEqualStrings(try a.print("E{d}", .{code}), strings[start..][0..len]);
+        try testing.expectEqual(0, strings[start + len]);
+    }
     try testing.expectEqual(null, codes.decode(301));
     try testing.expectEqual(null, codes.decode(65535));
 }

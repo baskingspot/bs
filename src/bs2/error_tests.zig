@@ -9,6 +9,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "error name views follow relocated identities and keep the terminator outside the length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn give() anyerror { return error.Longer; }
+        \\fn view(e: anyerror) [:0]const u8 { return @errorName(e); }
+        \\fn initial(e: error{Longer,X}) u8 { return @errorName(e)[0]; }
+        \\export fn start() u8 {
+        \\    const a = view(give());
+        \\    if (a.len != 6 or a[5] != 'r' or a[a.len] != 0) return 1;
+        \\    if (initial(error.X) != 'X' or initial(error.Longer) != 'L') return 2;
+        \\    const b = @errorName(error.X);
+        \\    if (b.len != 1 or b[1] != 0) return 3;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, "const E = error{X,Longer};" ++ body, "start", 42);
+    try tests.checkSource(&s, "const E = error{Other,Longer,X};" ++ body, "start", 42);
+    try testing.expectEqual(4, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.begin("fn bad() []u8 { return @errorName(error.X); } export fn start() u8 { return bad()[0]; }", "start"));
+}
+
 test "integer error codes follow names across private calls and membership edits" {
     var s = Session.init(gpa);
     defer s.deinit();

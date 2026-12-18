@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
@@ -786,6 +787,7 @@ pub const Dependency = struct {
         string: String,
         global: Program.Global,
         error_base,
+        error_strings,
         error_name: []const u8,
         literal_aggregate: struct { bytes: []const u8, alignment: u32, slots: []const TableSlot = &.{} },
     };
@@ -937,7 +939,7 @@ pub const ImportRead = struct {
     const EnumConstant = struct { file: []const u8, definition: []const u8, member: []const u8 };
     const LayoutScope = union(enum) { value, field: u32 };
     const LayoutRead = struct { index: u32, scope: LayoutScope };
-    const Query = union(enum) { bind, zon: []const u8, equal: names.Path, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path, ordered: bool = false } };
+    const Query = union(enum) { bind, zon: []const u8, type_name: []const u8, equal: names.Path, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path, ordered: bool = false } };
 };
 const ImportObservation = struct { read: ImportRead, reached: Target };
 
@@ -2653,6 +2655,11 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
         read.* = .layout(record, s.caller.decl);
     }
     for (imports) |old| {
+        if (old.query == .type_name) {
+            const current = try s.declaredName(old.target, old.order) orelse return false;
+            if (!std.mem.eql(u8, current, old.query.type_name)) return false;
+            continue;
+        }
         if (old.query == .zon) {
             const input = s.files.zonInput(s.file, old.target.start.import) catch return false;
             if (!std.mem.eql(u8, old.query.zon, input.bytes)) return false;
@@ -2743,7 +2750,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
         const binding = switch (old.kind) {
-            .math, .error_name, .error_base => Binding{ .dependency = old, .decl = s.caller },
+            .math, .error_name, .error_base, .error_strings => Binding{ .dependency = old, .decl = s.caller },
             .literal_aggregate => Binding{
                 .dependency = old,
                 // The declaration source read checked the initializer. Rebind
@@ -2827,7 +2834,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                         if (old.observed == .string_bytes and !std.mem.eql(u8, str.bytes(), next.string.bytes())) break;
                     },
                     .global => |global| if (next != .global or !global.ty.same(next.global.ty)) break,
-                    .call, .math, .error_name, .error_base, .literal_aggregate => unreachable,
+                    .call, .math, .error_name, .error_base, .error_strings, .literal_aggregate => unreachable,
                 }
                 current.dependency.observed = old.observed;
                 break :blk current;
@@ -5863,7 +5870,7 @@ fn observeImport(s: *Sema, target: names.Path, order: u32, query: ImportRead.Que
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const ns = try s.files.bind(.alias, s.arena, s.file, target, &reached, origin);
     const result = switch (query) {
-        .layout, .enum_constant, .error_set, .zon => unreachable,
+        .layout, .enum_constant, .error_set, .zon, .type_name => unreachable,
         .bind => ns == null,
         .equal => |other| blk: {
             const lhs = ns orelse return error.ExpectedNamespace;
@@ -9665,7 +9672,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const ty = opt.ty.scalar();
             return .typed(ty, if (opt.status != null) opt.ref else try s.unpackPayload(opt.ref, ty.storage()));
         },
-        .tag_name => return s.tagName(i, depth),
+        .tag_name, .type_name, .error_name => return s.nameView(i, depth),
         .str, .embed_file => return s.stringLocal(i),
         .import => return s.rootLocal(i),
         .array_cat => return s.arrayCat(p.storeOperands(i), depth + 1),
@@ -10490,6 +10497,156 @@ fn reduceVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
     return .{ .boolean = try s.add(.{ .width = .byte, .kind = .{ .reduce_mask = .{ .mask = matches.bool_vector, .op = op } } }) };
 }
 
+fn nameView(s: *Sema, i: Inst.Index, depth: u32) !Local {
+    const p = &s.file.program;
+    const operand = p.data(i).un_node.operand;
+    switch (p.tag(i)) {
+        .tag_name => return s.tagName(i, depth),
+        .type_name => return s.inlineString(.{ .literal = try s.typeNameBytes(operand, depth + 1) }),
+        .error_name => {
+            const value = try s.infer(operand, depth + 1, null);
+            if (value == .error_literal) return s.inlineString(.{ .literal = value.error_literal.name });
+            // Dense catch codes are local to their owner. Use the global
+            // identity, then index the final link's table, even on replay.
+            const code = try s.errorOffset(value);
+            const base = try s.dataAddress(s.inlineData(.error_strings));
+            const entry = try s.offsetPtr(base, code.value.ref, error_flow.Codes.name_stride, .add);
+            const offset = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = entry, .offset = 0 } } });
+            const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = entry, .offset = 8 } } });
+            const ptr = try s.binaryRefs(.add_wrap, usize_type, base, offset, null, null);
+            return .{ .sequence = .{ .elem = .{ .scalar = .{ .integer = byte } }, .array = false, .ptr = ptr.value.ref, .len = len, .sentinel = 0 } };
+        },
+        else => unreachable,
+    }
+}
+
+// Observe the defining path, not the caller's spelling of an alias. Replay
+// still visits the new namespace when the printed name is unchanged.
+fn declaredName(s: *Sema, target: names.Path, order: u32) !?[]const u8 {
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    const def = s.files.memberType(s.arena, s.file, null, target, &reached, &origin) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    const owner = namespace.containerIndex(&def.file.program.zir, def.ref) orelse return null;
+    const prefix = try def.file.typePrefix(s.arena);
+    const name = if (owner == .main_struct_inst) prefix else try s.arena.print("{s}.{s}", .{ prefix, def.prefix orelse return null });
+    try s.imports.append(s.arena, .{ .read = .{ .target = target, .order = order, .query = .{ .type_name = name }, .result = true }, .reached = reached.items });
+    return name;
+}
+
+fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
+    if (ref.toIndex()) |i| {
+        if (p.tag(i) == .block_inline) return s.prototypeName(i, depth);
+        if (try s.importPath(ref)) |path| if (try s.declaredName(path, s.next_order)) |name| {
+            s.next_order += 1;
+            return name;
+        };
+        if (namespace.containerIndex(&p.zir, ref) != null) {
+            const decl = s.caller.decl;
+            if (s.caller.enclosing != null or s.caller.instance.len != 0 or s.caller.file != s.file) return error.UnsupportedExpression;
+            const func = (try p.result(decl.value_body orelse return error.UnsupportedExpression)).toIndex() orelse return error.UnsupportedExpression;
+            if (!Program.generic.isRegular(p.zir, func)) return error.UnsupportedExpression;
+            const scope = switch (decl.kind) {
+                .@"test" => "test.",
+                .@"const" => "",
+                else => return error.UnsupportedExpression,
+            };
+            for (p.zir.getFnInfo(func).body) |step| {
+                if (p.tag(step) != .dbg_var_val) continue;
+                const local = p.data(step).str_op;
+                if (local.operand == ref) return s.arena.print("{s}.{s}{s}.{s}", .{ try s.file.typePrefix(s.arena), scope, p.zir.nullTerminatedString(decl.name), local.getStr(p.zir) });
+            }
+            return error.UnsupportedExpression;
+        }
+    }
+    return switch (try s.infer(ref, depth, null)) {
+        .type_value => |t| s.typeSpelling(t),
+        .factory => |scope| blk: {
+            const file = scope.factory_file orelse return error.UnsupportedExpression;
+            const factory = scope.factory orelse return error.UnsupportedExpression;
+            if (factory.origin != .file or factory.parent != null) return error.UnsupportedExpression;
+            var out: Io.Writer.Allocating = .init(s.arena);
+            try out.writer.print("{s}.{s}(", .{ try file.typePrefix(s.arena), file.program.decls.keys()[factory.origin.file] });
+            for (factory.args, 0..) |arg, n| {
+                if (arg != .type_arg) return error.UnsupportedExpression;
+                if (n != 0) try out.writer.writeByte(',');
+                try out.writer.writeAll(try s.typeSpelling(arg.type_arg));
+            }
+            try out.writer.writeByte(')');
+            break :blk out.written();
+        },
+        .error_set => |set| if (set.members == null) "anyerror" else error.UnsupportedExpression,
+        else => error.TypeMismatch,
+    };
+}
+
+fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
+    const p = &s.file.program;
+    const body = p.blockBody(block);
+    const func = (try p.result(body)).toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(func) != .func and p.tag(func) != .func_fancy) return error.UnsupportedExpression;
+    const info = p.zir.getFnInfo(func);
+    if (info.param_body_inst != block or info.body.len != 0 or info.inferred_error_set or info.ret_ty_ref == .none) return error.UnsupportedExpression;
+    var cc: []const u8 = "";
+    var variadic = false;
+    if (p.tag(func) == .func_fancy) {
+        const extra = p.zir.extraData(Inst.FuncFancy, p.data(func).pl_node.payload_index);
+        const bits = extra.data.bits;
+        if (bits.has_cc_body or (bits.is_var_args and !bits.has_cc_ref)) return error.UnsupportedExpression;
+        if (bits.has_cc_ref) {
+            const conv = try p.typeOperand(p.zir.refSlice(extra.end, 1)[0]);
+            if (!std.mem.eql(u8, try literalName(p, conv), "c")) return error.UnsupportedExpression;
+            cc = "callconv(.c) ";
+        }
+        variadic = bits.is_var_args;
+    }
+    const noalias_bits = Program.generic.noaliasBits(p.zir, func, info);
+    var out: Io.Writer.Allocating = .init(s.arena);
+    const w = &out.writer;
+    try w.writeAll("fn (");
+    for (body[0..info.total_params_len], 0..) |param, n| {
+        if (n != 0) try w.writeAll(", ");
+        if (p.tag(param) != .param and p.tag(param) != .param_comptime) return error.UnsupportedExpression;
+        if (p.tag(param) == .param_comptime) try w.writeAll("comptime ");
+        if (n < 32 and noalias_bits >> @intCast(n) & 1 != 0) try w.writeAll("noalias ");
+        const data = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+        const ty = try p.result(p.zir.bodySlice(data.end, data.data.type.body_len));
+        try w.writeAll(try s.typeNameBytes(ty, depth + 1));
+    }
+    if (variadic) try w.writeAll(if (info.total_params_len == 0) "..." else ", ...");
+    try w.print(") {s}{s}", .{ cc, try s.typeNameBytes(info.ret_ty_ref, depth + 1) });
+    return out.written();
+}
+
+fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
+    switch (ty) {
+        .ref => |ref| {
+            if (@backingInt(ref) > @backingInt(Inst.Ref.noreturn_type)) return error.UnsupportedExpression;
+            return std.mem.cutSuffix(u8, @tagName(ref), "_type").?;
+        },
+        .small, .layout_int => |int| return s.arena.print("{c}{d}", .{ @as(u8, if (int.signedness() == .signed) 'i' else 'u'), int.bits() }),
+        .single_pointer => |ptr| {
+            if (ptr.alignment != null or ptr.child != .scalar) return error.UnsupportedExpression;
+            return s.arena.print("{s}*{s}{s}{s}", .{ if (ptr.optional) "?" else "", if (ptr.writable) "" else "const ", if (ptr.is_volatile) "volatile " else "", try s.typeSpelling(try scalarTypeValue(ptr.child.scalar)) });
+        },
+        .pointer => |ptr| {
+            if (ptr.attrs.alignment != null) return error.UnsupportedExpression;
+            const prefix: []const u8 = switch (ptr.size) {
+                .one => unreachable,
+                .slice => if (ptr.terminated) "[:0]" else "[]",
+                .many => if (ptr.terminated) "[*:0]" else "[*]",
+                .c => "[*c]",
+            };
+            return s.arena.print("{s}{s}{s}", .{ prefix, if (ptr.attrs.is_const) "const " else "", try s.typeSpelling(try scalarTypeValue(.{ .integer = ptr.child })) });
+        },
+        else => return error.UnsupportedExpression,
+    }
+}
+
 fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const value = try s.infer(s.file.program.data(i).un_node.operand, depth + 1, null);
     if (value == .enum_literal) return s.inlineString(.{ .literal = value.enum_literal });
@@ -10581,13 +10738,16 @@ fn intFromError(s: *Sema, value: Local) !Operand {
         const code = try (try s.errorCodes()).encode(name);
         return .typed(error_int, try s.coerce(.{ .literal = code }, error_int));
     }
+    return .typed(error_int, try s.intCast(try s.errorOffset(value), error_int, false));
+}
+
+fn errorOffset(s: *Sema, value: Local) !Operand {
     // Runtime addresses are relocated on replay. A comptime call can
     // instead embed their difference in the caller's machine code.
     if (s.evaluation.depth != 0) _ = try s.errorCodes();
     const address = try s.errorIdentity(value);
     const base = try s.dataAddress(s.inlineData(.error_base));
-    const offset = try s.binaryRefs(.sub_wrap, usize_type, address, base, null, null);
-    return .typed(error_int, try s.intCast(offset, error_int, false));
+    return s.binaryRefs(.sub_wrap, usize_type, address, base, null, null);
 }
 
 fn errorFromInt(s: *Sema, input: Operand) !Local {
@@ -11029,7 +11189,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (obj != .process) return null;
             break :blk try processField(obj, name);
         },
-        .tag_name => try s.tagName(inst, depth),
+        .tag_name, .type_name, .error_name => try s.nameView(inst, depth),
         .str, .embed_file => try s.stringLocal(inst),
         .decl_val, .decl_ref => blk: {
             const name = try p.declName(base);
@@ -18887,6 +19047,7 @@ fn returnError(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
 }
 
 fn returnNamedError(s: *Sema, name: []const u8, result: Program.Result, span: Ast.Span) !void {
+    if (result == .error_identity) return s.endReturn(try s.errorIdentity(.{ .error_literal = .{ .name = name } }));
     if (result == .optional_error) return s.endReturn(try s.optionalErrorWord(result.optional_error, .{ .error_literal = .{ .name = name } }));
     if (!result.fallible()) return error.TypeMismatch;
     if (result.errors()) |set| {
@@ -19045,7 +19206,7 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
     // AstGen materializes the function return coercion on each branch.
     // returnExpr needs the unwrapped operand before it packs the result.
     var ref = try p.result(body);
-    if (result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .optional_many or result == .optional_error or result == .wide or result == .extended or result.fallible() or (result == .scalar and result.scalar == .optional)) {
+    if (result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .optional_many or result == .optional_error or result == .error_identity or result == .wide or result == .extended or result.fallible() or (result == .scalar and result.scalar == .optional)) {
         if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (cast.dest_type.toIndex()) |dest| {
@@ -19257,6 +19418,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         }
     }
     errdefer s.conversionFailure(s.file, node);
+    if (result == .error_identity) return s.endReturn(try s.errorIdentity(try s.infer(ref, depth + 1, null)));
     if (result == .optional_error) return s.endReturn(try s.optionalErrorWord(result.optional_error, try s.infer(ref, depth + 1, null)));
     if (result == .error_void or result == .plain_void) {
         if (ref != .void_value) {
@@ -21275,6 +21437,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .optional_enum) return .{ .optional_enum = result.optional_enum };
     const call = result.emitted;
     if (call.ty == .plain_void) return .void_value;
+    if (call.ty == .error_identity) return .{ .error_identity = call.value };
     if (call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
     if ((call.ty == .error_scalar or call.ty == .error_void) and call.ty.errors() != null and call.result_ptr == null) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);

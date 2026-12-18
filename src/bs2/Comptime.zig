@@ -259,6 +259,7 @@ const Graph = struct {
     instances: std.array_hash_map.Auto(Key, ir.Program.Definition) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     mem: memory.Memory = .init(&.{}),
+    error_strings: ?u64 = null,
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(Files.Namespace) = .empty,
 
@@ -328,6 +329,11 @@ const Graph = struct {
                     // table can start at zero since no error has offset zero.
                     .error_base => 0,
                     .error_name => |name| try (try parent.files.errorCodes(ctx.symbols)).encode(name),
+                    .error_strings => g.error_strings orelse blk: {
+                        const codes = try parent.files.errorCodes(ctx.symbols);
+                        g.error_strings = try g.mem.input(try codes.nameTable(a), 8);
+                        break :blk g.error_strings.?;
+                    },
                     .data => |array| blk: {
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         break :blk try g.mem.input(input.bytes, input.alignment);

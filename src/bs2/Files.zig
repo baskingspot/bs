@@ -119,6 +119,17 @@ pub const File = struct {
         return .init(file, file.program.decls.values()[index], file.symbols[index]);
     }
 
+    pub fn typePrefix(file: *const File, arena: Allocator) ![]const u8 {
+        const path = if (import_path.named(file.path)) |n| n.relative else if (import_path.library(file.path)) |lib| lib.relative else file.path;
+        const prefix = path[0 .. path.len - Io.Dir.path.extension(path).len];
+        if (std.mem.findScalar(u8, prefix, '/') == null) return prefix;
+        const dotted = try arena.dupe(u8, prefix);
+        for (dotted) |*c| {
+            if (c.* == '/') c.* = '.';
+        }
+        return dotted;
+    }
+
     pub fn recordTypeArgument(file: *const File, name: []const u8) !?Program.Argument.RecordType {
         const record = try file.program.argumentRecord(name) orelse return file.program.local_records.nested.get(name);
         const index = file.program.decls.getIndex(record.name) orelse return null;
@@ -471,7 +482,7 @@ fn checkAlias(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !void 
     }
 }
 
-pub const MemberType = struct { file: *const File, ref: Inst.Ref };
+pub const MemberType = struct { file: *const File, ref: Inst.Ref, prefix: ?[]const u8 = null };
 
 /// Follow a reflected type without demanding its layout. An alias starts
 /// in its declaring scope. A qualified name cannot fall back to the file.
@@ -533,7 +544,7 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                 break :blk ty;
             },
         };
-        if (rest == fields.len) return .{ .file = file, .ref = ref };
+        if (rest == fields.len) return .{ .file = file, .ref = ref, .prefix = prefix };
         start = .{ .decl = fields[rest] };
         origin.* = origins[rest];
         rest += 1;

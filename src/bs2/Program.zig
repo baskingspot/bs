@@ -1759,6 +1759,7 @@ pub const Result = union(enum) {
     error_single: struct { payload: Single, errors: ?ErrorSet },
     optional_many: pointer.Passing,
     optional_error: ?ErrorSet,
+    error_identity,
     plain_void,
     never,
     error_void: ?ErrorSet,
@@ -1913,7 +1914,7 @@ pub const Result = union(enum) {
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .wide, .extended, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many, .optional_error => .qword,
+            .wide, .extended, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many, .optional_error, .error_identity => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
@@ -4378,6 +4379,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         return .{ .scalar = (try p.externType(result_ref, .value)).scalar };
     }
     if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
+        if (result_ref == .anyerror_type) return .error_identity;
         if (p.typeValue(result_ref).wordPair()) |int| return .{ .wide = int };
         if (p.typeValue(result_ref).extendedFloat()) return .{ .extended = result_ref };
     }

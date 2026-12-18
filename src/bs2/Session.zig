@@ -159,6 +159,7 @@ const Snapshot = struct {
         checked: usize = 0,
         assembly: module_asm.Symbols = .empty,
         needs_error_table: bool = false,
+        needs_error_names: bool = false,
 
         fn addExport(q: *Queue, function: Files.Decl) !void {
             const slot = try q.work.getOrPut(q.scratch, function.symbol);
@@ -329,7 +330,7 @@ const Snapshot = struct {
         queue.main = try root.program.mainParameter(main.decl);
         const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
         switch (result) {
-            .wide, .extended, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many, .optional_error, .error_wide, .error_single, .error_slice, .error_record, .error_tagged => return error.UnsupportedEntry,
+            .wide, .extended, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many, .optional_error, .error_identity, .error_wide, .error_single, .error_slice, .error_record, .error_tagged => return error.UnsupportedEntry,
             .never, .plain_void => {}, // Only void reaches startup again, with zero.
             .error_void => s.startup.result = .error_void,
             .scalar, .error_scalar => {
@@ -445,6 +446,7 @@ const Snapshot = struct {
                 read.target = try imp.read.target.clone(a);
                 read.query = switch (imp.read.query) {
                     .bind, .layout, .enum_constant, .zon => imp.read.query,
+                    .type_name => |name| .{ .type_name = try a.dupe(u8, name) },
                     .error_set => |q| .{ .error_set = .{ .set = q.set, .ordered = q.ordered, .argument = if (q.argument) |arg| try arg.clone(a) else null } },
                     .equal => |other| .{ .equal = try other.clone(a) },
                 };
@@ -465,6 +467,7 @@ const Snapshot = struct {
                 const symbol = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
                     .math => |name| name,
                     .error_name, .error_base => error_flow.Codes.symbol,
+                    .error_strings => error_flow.Codes.names_symbol,
                     else => try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index }),
                 };
                 relocations[index] = .{
@@ -478,6 +481,7 @@ const Snapshot = struct {
                     .call => try queue.demand(binding.decl, binding.dependency.instance_quota),
                     .math => s.needs_math = true,
                     .error_base => queue.needs_error_table = true,
+                    .error_strings => queue.needs_error_names = true,
                     .error_name => |name| {
                         queue.needs_error_table = true;
                         bindings[index].kind.error_name = try a.dupe(u8, name);
@@ -557,6 +561,11 @@ const Snapshot = struct {
             const codes = try s.files.errorCodes(a);
             const name = error_flow.Codes.symbol;
             try s.data.put(a, name, .rodata(name, try codes.table(a), 2));
+        }
+        if (queue.needs_error_names) {
+            const codes = try s.files.errorCodes(a);
+            const name = error_flow.Codes.names_symbol;
+            try s.data.put(a, name, .rodata(name, try codes.nameTable(a), 8));
         }
         for (queue.assembly.keys(), queue.assembly.values()) |name, symbol| {
             const target = try symbol.resolve(s.units.contains(name) or s.data.contains(name));

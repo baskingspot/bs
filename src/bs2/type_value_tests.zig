@@ -57,6 +57,43 @@ test "function type queries follow prototype edits and defer inferred error sets
     try tests.checkSource(&s, "fn f() callconv(.c) u16 { unreachable; }" ++ body, "probe", 16);
 }
 
+test "type name follows the defining file and invalidates a retargeted alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Alias = @import("dir/lib.zig").Alias;
+        \\fn read(name: [:0]const u8) u8 {
+        \\    if (name.len != 9 or name[0] != 'd' or name[7] != '.' or name[9] != 0) return 1;
+        \\    return name[8];
+        \\}
+        \\export fn start() u8 { return read(@typeName(Alias)); }
+    };
+    for ([_][:0]const u8{
+        "const A = struct {}; pub const Alias = A;",
+        "const A = struct { n: u8 }; pub const Alias = A;",
+        "const B = struct { n: u8 }; pub const Alias = B;",
+    }, 0..) |dep, i| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "dir/lib.zig", .bytes = dep } }, "start", if (i == 2) 'B' else 'A');
+        try testing.expectEqual(([_]usize{ 0, 2, 1 })[i], s.committed.?.reused);
+    }
+}
+
+test "type name borrows immutable scalar, pointer and prototype spellings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first(text: []const u8) u8 { return text[0]; }
+        \\export fn start() u8 {
+        \\    var s: [:0]const u8 = "a";
+        \\    if (first(@typeName(@TypeOf(&s[0]))) != '*') return 1;
+        \\    const name = @typeName(fn (u32, ...) callconv(.c) void);
+        \\    if (name.len != 31 or name[4] != 'u' or name[name.len] != 0) return 2;
+        \\    return first(@typeName(i64));
+        \\}
+    , "start", 'i');
+    try testing.expectError(error.TypeMismatch, s.begin("fn bad() []u8 { return @typeName(u8); } export fn start() u8 { return bad()[0]; }", "start"));
+}
+
 test "reflected fields distinguish records with identical layouts" {
     var s = Session.init(gpa);
     defer s.deinit();
