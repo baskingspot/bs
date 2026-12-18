@@ -6,6 +6,21 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime overflow after a nested call reports the logical operands' result at the operator" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "+", "*" }, .{ "-66", "189" }) |op, value| {
+        const source = "fn id(x: i7) i7 { return x; }\n" ++
+            "fn calc() i7 {\n    return id(-63) " ++ op ++ " -3;\n}\n" ++
+            "export fn start() i8 { return comptime calc(); }";
+        try testing.expectError(error.Overflow, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(3, d.location.line);
+        try testing.expectEqual(20, d.location.column);
+        try testing.expectEqualStrings("overflow of integer type 'i7' with value '" ++ value ++ "'", d.reason.lowering);
+    }
+}
+
 test "comptime diagnostics read the caught error or byte only on the failing path" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -55,6 +70,66 @@ test "comptime calls update the receiver without changing earlier record views" 
         \\    return a.choice.name[0] + b.choice.name[1];
         \\}
     , "start", 'b' + 'y');
+}
+
+test "frozen fields specialize a call alongside runtime record arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Side = enum { left, right };
+        \\const Size = union(enum) { none, count: usize };
+        \\const Item = struct { text: []const u8, side: Side, size: Size, fill: u8 };
+        \\const Options = struct { side: Side, count: ?usize };
+        \\fn make(comptime text: []const u8) Item {
+        \\    return .{ .text = text, .side = .right, .size = .{ .count = 9 }, .fill = 7 };
+        \\}
+        \\fn read(comptime text: []const u8, comptime fill: u8, options: Options) u8 {
+        \\    if (options.side != .right or options.count != 9) return 1;
+        \\    if (text.len == 0) return 11;
+        \\    return text[0] + fill;
+        \\}
+        \\fn run(comptime input: []const u8) u8 {
+        \\    const item = comptime make(input);
+        \\    const count = switch (item.size) { .none => null, .count => |n| n };
+        \\    return read(item.text, item.fill, .{ .side = item.side, .count = count });
+        \\}
+        \\export fn start() u8 { return run(
+    ;
+    try tests.checkSource(&s, head ++ "\"a\"); }", "start", 104);
+    try tests.checkSource(&s, head ++ "\"b\"); }", "start", 105);
+    try tests.checkSource(&s, head ++ "\"\"); }", "start", 11);
+}
+
+test "comptime calls reborrow fixed byte views and their array copies across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn parse(comptime bytes: []const u8) u8 {
+        \\    if (bytes.len == 0) return 3;
+        \\    if (bytes.len != 2 or bytes[0] != 0) return 1;
+        \\    return bytes[1];
+        \\}
+        \\fn read(comptime text: []const u8) u8 {
+        \\    const view = text[1..4][1..3];
+        \\    const copy = view.*;
+        \\    const empty = text[2..2].*;
+        \\    const a = comptime parse(&copy);
+        \\    const b = comptime parse(view);
+        \\    const c = comptime parse(&empty);
+        \\    return a + b + c;
+        \\}
+        \\export fn start() u8 { return read(
+    ;
+    try tests.checkSource(&s, head ++ "\"xy\\x00Az\"); }", "start", 133);
+    try tests.checkSource(&s, head ++ "\"xy\\x00Bz\"); }", "start", 135);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn first(comptime bytes: []const u8) u8 { return bytes[0]; }
+        \\fn read(text: []const u8) u8 {
+        \\    const copy = text[1..3].*;
+        \\    return comptime first(&copy);
+        \\}
+        \\export fn start() u8 { return read("abc"); }
+    , "start"));
 }
 
 test "comptime array dereference snapshots a computed slice before its source changes" {
@@ -137,6 +212,34 @@ test "comptime record results freeze byte views and only the active union payloa
     try testing.expectError(error.InactiveUnionField, s.compile(head ++ ".none = {}" ++ tail, "start"));
     try testing.expectError(error.MissingMember, s.compile(head ++ ".missing = 0" ++ tail, "start"));
     try tests.checkSource(&s, head ++ ".count = 513" ++ tail, "start", 611);
+}
+
+test "selected switch arms keep null distinct from zero through optional calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Choice = union(enum) { none, number: usize, named: []const u8 };
+        \\const Item = struct { arg: Choice };
+        \\fn wide(n: ?usize) usize { return n orelse 42; }
+        \\fn narrow(n: ?u8) u8 { return n orelse 7; }
+        \\export fn start() usize {
+        \\    const item = comptime make();
+        \\    const pos = comptime switch (item.arg) {
+        \\        .none => null,
+        \\        .number => |n| n,
+        \\        .named => |text| text.len,
+        \\    };
+        \\    const other = switch (item.arg) { .none => null, else => 0 };
+        \\    const a = comptime wide(pos);
+        \\    return a + narrow(other);
+        \\}
+        \\fn make() Item { return .{ .arg = .{
+    ;
+    const tail = " } }; }";
+    try tests.checkSource(&s, head ++ ".none = {}" ++ tail, "start", 49);
+    try tests.checkSource(&s, head ++ ".number = 0" ++ tail, "start", 0);
+    try tests.checkSource(&s, head ++ ".number = 513" ++ tail, "start", 513);
+    try tests.checkSource(&s, head ++ ".named = \"xyz\"" ++ tail, "start", 3);
 }
 
 test "comptime switch captures a local union only with a known payload" {
@@ -230,7 +333,7 @@ test "comptime methods commit scalar fields once, including on null returns" {
         \\    comptime var x: lib.Cursor = .{ .limit = 2 };
         \\    comptime var y: lib.Cursor = .{ .limit = 1 };
         \\    const indexed = comptime x.take(1).?;
-        \\    const first = comptime x.take(null).?;
+        \\    const first = comptime x.take(null) orelse @compileError("empty");
         \\    const skipped = comptime x.take(32);
         \\    const other = comptime y.take(null).?;
         \\    const second = comptime x.take(null).?;
@@ -258,6 +361,14 @@ test "comptime methods commit scalar fields once, including on null returns" {
         \\};
     ;
     try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib } }, "start", 9);
+    try testing.expectError(error.ComptimeError, s.begin(
+        \\fn absent() ?usize { return null; }
+        \\export fn start() usize {
+        \\    const n = comptime absent() orelse @compileError("empty");
+        \\    return n;
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("empty", s.diagnostic.?.reason.lowering);
 }
 
 test "factory tables follow record captures and initializer edits" {
@@ -444,6 +555,61 @@ test "comptime byte concatenation checks every initializer and retains interior 
     try tests.checkSource(&s, prefix ++ "11" ++ suffix, "main", 18);
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "256" ++ suffix, "main"));
     try tests.checkSource(&s, prefix ++ "31" ++ suffix, "main", 38);
+}
+
+test "inline loops evaluate comptime calls only on reached iterations with the current index" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\fn scan(comptime text: []const u8) u8 {
+        \\    comptime var i = 0;
+        \\    inline while (true) {
+        \\        if (i >= text.len) break;
+        \\        comptime check(text[i] != '!');
+        \\        i += 1;
+        \\    }
+        \\    return i;
+        \\}
+        \\export fn start() u8 { return scan(
+    ;
+    try tests.checkSource(&s, head ++ "\"ab\"); }", "start", 2);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "\"a!\"); }", "start"));
+    try tests.checkSource(&s, head ++ "\"\"); }", "start", 0);
+}
+
+test "comptime slices snapshot concatenated bytes across resets and same-length edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn read(bytes: []const u8) u8 {
+        \\    return bytes[0] * 2 + bytes[1] * 3 + bytes[2] * 5;
+        \\}
+        \\export fn main() u8 {
+        \\    comptime var literal: []const u8 = "";
+        \\    inline for (0..3) |i| {
+        \\        const start = i + 1;
+        \\        const end = start + 1;
+        \\        literal = literal ++ fmt[start..end];
+        \\    }
+        \\    const saved = literal;
+        \\    literal = "";
+        \\    literal = literal ++ fmt[4..5];
+        \\    if (saved.len != 3 or literal.len != 1) return 99;
+        \\    return read(saved) + literal[0];
+        \\}
+    ;
+    try tests.checkSource(&s, "const fmt: []const u8 = \"x\\x03\\x00\\x07\\x0b\";" ++ body, "main", 52);
+    try tests.checkSource(&s, "const fmt: []const u8 = \"x\\x07\\x00\\x03\\x0b\";" ++ body, "main", 40);
+}
+
+test "comptime slice stores require known bytes and control flow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn collect(fmt: []const u8) u8 { comptime var literal: []const u8 = \"a\"; ";
+    const tail = "return literal[0]; } export fn main() u8 { return collect(\"xy\"); }";
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "literal = literal ++ fmt[1..2];" ++ tail, "main"));
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "if (fmt.len != 0) literal = \"b\";" ++ tail, "main"));
 }
 
 test "scalar declaration saves a labeled break before cleanup and binds the switch operand" {
@@ -933,6 +1099,29 @@ test "comptime refuses runtime captures and bounds recursive work" {
     try s.begin(id ++ "export fn start() u8 { const x = comptime id(42); return x; }", "start");
     s.cancel();
     try testing.expectEqual(null, s.committed);
+}
+
+test "expanded calls charge only when reached, including repeated evaluations" {
+    const prefix =
+        \\fn one(x: u8) !u8 { if (x == 0) return error.Zero; return x; }
+        \\fn check(n: u8) u8 {
+        \\    if (n == 0) return 0;
+        \\    const v = one(n) catch |err| @compileError(@errorName(err));
+        \\    return v;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = comptime check(0);
+        \\    const b = comptime check(2);
+        \\    const c = comptime check(2);
+        \\    inline for (0..
+    ;
+    const suffix = ") |_| {} return a + b + c; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Three calls to check, but only two to one.
+    try s.begin(prefix ++ "995" ++ suffix, "start");
+    s.cancel();
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "996" ++ suffix, "start"));
 }
 
 test "comptime ranges check discarded prototypes and charge each repeat" {

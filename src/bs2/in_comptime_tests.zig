@@ -4,6 +4,29 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a decisive right operand skips dead inline loops but still charges the left call" {
+    const prefix =
+        \\fn gate() bool { return false; }
+        \\fn check() u8 {
+        \\    if (gate() and !@inComptime()) {
+        \\        inline for (0..1001) |_| {}
+        \\    }
+        \\    if (gate() or @inComptime()) return 42 else {
+        \\        inline for (0..1001) |_| {}
+        \\        return 0;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const n = comptime check();
+        \\    inline for (0..
+    ;
+    const suffix = ") |_| {} return n; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "997" ++ suffix, "start", 42);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "998" ++ suffix, "start"));
+}
+
 test "known statement arms keep writes and calls only on the selected path" {
     const source =
         \\fn cold() void { @compileError("unused"); }

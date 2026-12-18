@@ -7,6 +7,75 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested comptime switches return or continue through the selected prong only" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const choose =
+        \\fn choose(comptime key: []const u8, x: u8) u8 {
+        \\    switch (key.len) {
+        \\        1 => switch (key[0]) {
+        \\            's' => return x,
+        \\            'd' => @compileError("bad key"),
+        \\            else => {},
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    return 3;
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, choose ++
+        \\export fn answer() u8 { return choose("s", 36) + choose("", 1) + choose("x", 2); }
+    , "answer", 42);
+    try testing.expectError(error.ComptimeError, s.compile(choose ++
+        \\export fn answer() u8 { return choose("d", 1); }
+    , "answer"));
+    const prefix = "export fn answer() u8 { switch (@as(u8, 1)) { 1 => return 7, ";
+    const suffix = " => {}, else => {} } return 9; }";
+    try testing.expectError(error.UnsupportedExpression, s.compile(prefix ++ "0...1" ++ suffix, "answer"));
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ "256" ++ suffix, "answer"));
+}
+
+test "an unbraced switch loop writes every digit pair before a fallible return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn emit(buf: []u8, n: usize, pair: [2]u8) error{Full}!usize {
+        \\    const count = n * 2;
+        \\    if (count > buf.len) return error.Full;
+        \\    switch (n) {
+        \\        0 => {},
+        \\        else => for (0..n) |i| {
+        \\            buf[i * 2 ..][0..2].* = pair;
+        \\        },
+        \\    }
+        \\    return count;
+        \\}
+        \\export fn probe(n: usize, v: u8) usize {
+        \\    var buf = [_]u8{ 0, 0, 0, 0 };
+        \\    const pair = "070809101112"[v * 2 ..][0..2].*;
+        \\    const len = emit(&buf, n, pair) catch return 255;
+        \\    return len + (@as(usize, buf[0]) << 8) + (@as(usize, buf[1]) << 16) +
+        \\        (@as(usize, buf[2]) << 24) + (@as(usize, buf[3]) << 32);
+        \\}
+        \\export fn start() usize { return probe(2, 3); }
+    , "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [96]memory.Cell = undefined;
+    var constants = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &constants);
+    for (7..13) |v| for (0..4) |n| {
+        var mem = constants;
+        var expected: u64 = if (n > 2) 255 else 2 * n;
+        if (n <= 2) for (0..2 * n) |i| {
+            const digit = if (i % 2 == 0) v / 10 else v % 10;
+            expected |= ('0' + digit) << @intCast(8 * (i + 1));
+        };
+        try testing.expectEqual(expected, try graph.execute(&.{ n, v - 7 }, &frames, &scratch, .{ .blocks = 64 }, &mem));
+    };
+}
+
 test "a terminating switch prong runs its loop before returning an error" {
     const sink =
         \\const Sink = @This();

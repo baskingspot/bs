@@ -1391,6 +1391,19 @@ pub const Option = struct {
     }
 };
 
+// A projection for reflection only, never a type identity.
+pub const StructFields = union(enum) {
+    tuple: usize,
+    record: []const []const u8,
+
+    pub fn len(fields: StructFields) usize {
+        return switch (fields) {
+            .tuple => |n| n,
+            .record => |r| r.len,
+        };
+    }
+};
+
 // One entry per source parameter.
 pub const Argument = union(enum) {
     fixed,
@@ -1405,6 +1418,7 @@ pub const Argument = union(enum) {
     string: []const u8,
     options: struct { schema: []const u8, fields: []const Option },
     inline_tuple,
+    inline_struct: StructFields,
     inline_mask: ir.Ref,
     enum_arg: []const u8,
     tuple: []const Field,
@@ -1924,7 +1938,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
         },
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .literal, .wide_int, .spill, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .literal, .wide_int, .spill, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .enum_arg, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => if (sig.passing[i] == .value and !sig.error_params.isSet(i)) sig.scalars[i] else error.UnsupportedSignature,
         },
         .peers => |query| blk: {
@@ -2413,7 +2427,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .inferred, .inferred_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .literal, .value_arg, .wide_int, .spill, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .literal, .value_arg, .wide_int, .spill, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .enum_arg, .tuple, .void_value, .function => false,
         };
     }
 
@@ -3128,20 +3142,32 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
     // A literal result alone does not prove the initializer is pure.
     for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
         .as_node => {
-            // AstGen pushes the declaration's coercion into each arm.
-            // resolveScalar applies it once, after evaluating the selected arm.
+            // AstGen pushes the declaration or field coercion into each arm.
+            // Sema applies it once, after evaluating the selected arm.
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             const dest = cast.dest_type.toIndex() orelse continue;
-            if (p.tag(dest) != .declaration) continue;
+            if (p.tag(dest) != .declaration and p.tag(dest) != .struct_init_field_type) continue;
             if (result_ref != i.toRef()) return error.UnsupportedExpression;
             result_ref = cast.operand;
         },
         .block => if (result_ref != i.toRef()) {
             const consumer = result_ref.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(consumer) != .switch_block or p.zir.getSwitchBlock(consumer).main_operand != i.toRef()) return error.UnsupportedExpression;
+            switch (p.tag(consumer)) {
+                .switch_block => if (p.zir.getSwitchBlock(consumer).main_operand != i.toRef()) return error.UnsupportedExpression,
+                .struct_init => {
+                    const init = p.zir.extraData(Inst.StructInit, p.data(consumer).pl_node.payload_index);
+                    var cursor = init.end;
+                    for (0..init.data.fields_len) |_| {
+                        const item = p.zir.extraData(Inst.StructInit.Item, cursor);
+                        if (item.data.init == i.toRef()) break;
+                        cursor = item.end;
+                    } else return error.UnsupportedExpression;
+                },
+                else => return error.UnsupportedExpression,
+            }
         },
         .switch_block, .has_decl, .enum_literal, .dbg_stmt => {},
-        .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_field_type, .decl_literal => {},
+        .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal => {},
         .call, .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (p.data(i).extended.opcode) {
@@ -3453,7 +3479,7 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     if (!(ends_break and produces_value) and p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
     if (target != (if (ends_break) i else cond.yes[0])) return error.UnsupportedBody;
     if (unroll and produces_value) return error.UnsupportedBody;
-    const scope: iteration.Scope = if (unroll) .inline_body else .{ .runtime_body = baseline };
+    const scope: iteration.Scope = if (unroll) .{ .inline_body = baseline } else .{ .runtime_body = baseline };
     try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], scope);
     try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, .step);
     return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback, .exhaustion = exhaustion, .poll = poll };

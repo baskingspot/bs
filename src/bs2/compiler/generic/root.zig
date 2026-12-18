@@ -229,6 +229,20 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
     }
     const result: Type = result: {
         if (body.len == 0) break :result try direct(info.ret_ty_ref, params);
+        // AstGen spells []const [:0]const u8 with two pointer instructions.
+        if (body.len == 3 and tags[@backingInt(body[0])] == .ptr_type and tags[@backingInt(body[1])] == .ptr_type) {
+            const inner = zir.instructions.items(.data)[@backingInt(body[0])].ptr_type;
+            const outer = zir.instructions.items(.data)[@backingInt(body[1])].ptr_type;
+            const child = zir.extraData(Inst.PtrType, inner.payload_index);
+            var flags = inner.flags;
+            flags.has_sentinel = false;
+            if (inner.size == .slice and inner.flags.has_sentinel and @as(u8, @bitCast(flags)) == 0 and
+                child.data.elem_type == .u8_type and zir.extra[child.end] == @backingInt(Inst.Ref.zero_u8) and
+                outer.size == .slice and @as(u8, @bitCast(outer.flags)) == 0 and
+                zir.extraData(Inst.PtrType, outer.payload_index).data.elem_type == body[0].toRef() and
+                try operand(zir, func, body[2]) == body[1].toRef())
+                break :result .{ .slice = .{ .parameter = null, .elem = .slice_const_u8_sentinel_0_type, .writable = false } };
+        }
         if (body.len == 2 and (captureSlot(zir, body[0]) != null or tags[@backingInt(body[0])] == .vector_type) and
             try operand(zir, func, body[1]) == body[0].toRef()) break :result .{ .ref = body[0].toRef() };
         if (body.len == 4 and tags[@backingInt(body[2])] == .call)

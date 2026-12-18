@@ -23,13 +23,14 @@ pub const max_values = 65536;
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
-pub const Result = union(enum) { word: Program.Result, literal: Literal, float_literal: f128, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, array: struct { lane: Int, bytes: []const u8 }, record: *RecordOutput };
+pub const Result = union(enum) { word: Program.Result, literal: Literal, float_literal: f128, null_value, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, record: *RecordOutput };
 pub const Value = struct { result: Result, bits: u64 };
 
 gpa: Allocator,
 scratch: Allocator,
 symbols: Allocator,
 queries: std.ArrayList(Files.Decl),
+overflow_sites: std.ArrayList(Sema.OverflowSite),
 depth: usize,
 remaining: usize,
 quota: u32,
@@ -42,6 +43,7 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
         .scratch = scratch,
         .symbols = symbols,
         .queries = .empty,
+        .overflow_sites = .empty,
         .depth = 0,
         .remaining = 1024,
         .quota = quota,
@@ -56,8 +58,15 @@ pub fn raiseQuota(ctx: *Comptime, requested: u32) void {
 }
 
 pub const RecordOutput = struct {
+    pub const Word = struct { offset: u32, width: ir.Width, bits: u64, bytes: ?[]const u8 };
+
     ty: *const Program.Record,
-    words: std.ArrayList(struct { offset: u32, width: ir.Width, bits: u64, bytes: ?[]const u8 = null }),
+    words: std.ArrayList(Word),
+
+    pub fn wordAt(out: *const RecordOutput, offset: u32) Word {
+        for (out.words.items) |word| if (word.offset == offset) return word;
+        unreachable;
+    }
 
     // Extract initialized words only, never padding or virtual addresses.
     fn read(out: *RecordOutput, arena: Allocator, mem: *const memory.Memory, address: u64) !void {
@@ -70,7 +79,7 @@ pub const RecordOutput = struct {
                 const tagged = ty.tagged;
                 const tag = try mem.load(address + base + tagged.tag_offset, 1);
                 if (tag >= tagged.variants.len) return error.OutOfRange;
-                try out.words.append(arena, .{ .offset = base + tagged.tag_offset, .width = .byte, .bits = tag });
+                try out.words.append(arena, .{ .offset = base + tagged.tag_offset, .width = .byte, .bits = tag, .bytes = null });
                 ty = try tagged.payload(tag);
                 if (ty == .void_value) continue;
                 base += tagged.payloadOffset();
@@ -84,7 +93,7 @@ pub const RecordOutput = struct {
                 const ptr = try mem.load(address + base, 8);
                 const bytes = try readBytes(arena, mem, ptr, len);
                 try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = bytes });
-                try out.words.append(arena, .{ .offset = base + 8, .width = .qword, .bits = len });
+                try out.words.append(arena, .{ .offset = base + 8, .width = .qword, .bits = len, .bytes = null });
                 continue;
             }
             const width = if (ty == .array) ty.array.elem.storage() else try ty.storage();
@@ -93,17 +102,15 @@ pub const RecordOutput = struct {
             const size = @backingInt(width) / 8;
             for (0..count) |j| {
                 const offset = base + @as(u32, @intCast(j)) * size;
-                try out.words.append(arena, .{ .offset = offset, .width = width, .bits = try mem.load(address + offset, size) });
+                try out.words.append(arena, .{ .offset = offset, .width = width, .bits = try mem.load(address + offset, size), .bytes = null });
             }
             if (field.ty == .optional and field.ty.optional.bits() == 64)
-                try out.words.append(arena, .{ .offset = field.offset + 8, .width = .byte, .bits = try mem.load(address + field.offset + 8, 1) });
+                try out.words.append(arena, .{ .offset = field.offset + 8, .width = .byte, .bits = try mem.load(address + field.offset + 8, 1), .bytes = null });
         }
     }
 };
 
 fn readBytes(arena: Allocator, mem: *const memory.Memory, ptr: u64, len: usize) ![]const u8 {
-    // Even an empty view needs an addressable data symbol.
-    if (len == 0) return &.{0};
     const bytes = try arena.alloc(u8, len);
     for (bytes, 0..) |*b, i| b.* = @intCast(try mem.load(ptr + i, 1));
     return bytes;
@@ -127,6 +134,8 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     if (ctx.depth == 8) return error.DepthExceeded;
     ctx.depth += 1;
     defer ctx.depth -= 1;
+    const mark = ctx.overflow_sites.items.len;
+    defer ctx.overflow_sites.shrinkRetainingCapacity(mark);
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -136,15 +145,19 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);
     const bits = while (true) switch (machine.step() catch |err| {
+        const frame = machine.frames[machine.depth - 1];
+        const slots = machine.scratch[machine.used - frame.body.values.len .. machine.used];
+        if (err == error.Overflow and frame.overflow_site != 0) {
+            const site = ctx.overflow_sites.items[frame.overflow_site - 1];
+            try site.report(parent, slots[site.lhs], slots[site.rhs]);
+        }
         if (err == error.ReachedUnreachable) {
-            const frame = machine.frames[machine.depth - 1];
             if (graph.failures.get(&frame.body.blocks[frame.block])) |failure| {
                 var diagnostic = failure.diagnostic;
-                const slots = machine.scratch[machine.used - frame.body.values.len .. machine.used];
                 diagnostic.reason = .{ .lowering = switch (failure.message) {
                     .literal => diagnostic.reason.lowering,
                     .capture => |capture| capture.names.names.keys()[slots[capture.ref] - 1],
-                    .bytes => |bytes| (try readBytes(ctx.scratch, &graph.mem, slots[bytes.ptr], bytes.len))[0..bytes.len],
+                    .bytes => |bytes| try readBytes(ctx.scratch, &graph.mem, slots[bytes.ptr], bytes.len),
                 } };
                 parent.diagnostic = diagnostic;
                 return error.ComptimeError;

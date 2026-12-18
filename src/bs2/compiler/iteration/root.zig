@@ -138,7 +138,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     };
 }
 
-pub const Scope = union(enum) { runtime_body: Node, inline_body, step };
+pub const Scope = union(enum) { runtime_body: Node, inline_body: Node, step };
 
 pub const ErrorLoop = struct {
     call: Inst.Index,
@@ -242,7 +242,8 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
             const resolved = body[pos + 1];
             const binding = body[pos + 2];
-            if (z.tag(ptr) != .alloc_inferred_mut or z.tag(resolved) != .resolve_inferred_alloc or z.data(resolved).un_node.operand != ptr.toRef() or
+            const expected: Inst.Tag = if (scope == .inline_body and tree.simpleVarDecl(stmt).comptime_token != null) .alloc_inferred_comptime_mut else .alloc_inferred_mut;
+            if (z.tag(ptr) != expected or z.tag(resolved) != .resolve_inferred_alloc or z.data(resolved).un_node.operand != ptr.toRef() or
                 z.tag(binding) != .dbg_var_ptr or z.data(binding).str_op.operand != resolved.toRef()) return error.UnsupportedBody;
             pos += 2;
         } else if (tag == .store_node and scope != .step and tree.nodeTag(stmt) == .simple_var_decl) {
@@ -274,18 +275,19 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             if (counter or !isCounter(zir, z.bin(inst))) return error.UnsupportedBody;
             counter = true;
             continue;
-        } else if (tag == .ensure_result_used and scope == .runtime_body and (counter or tree.fullWhile(stmt) != null)) {
+        } else if (tag == .ensure_result_used and scope != .step and (counter or tree.fullWhile(stmt) != null or tree.fullSwitch(stmt) != null)) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-            const token = if (counter) (tree.fullFor(stmt) orelse return error.UnsupportedBody).inline_token else tree.fullWhile(stmt).?.inline_token;
-            const expected: Inst.Tag = if (token == null) .loop else .block_inline;
-            if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
+            const expected: Inst.Tag = if (!counter and tree.fullSwitch(stmt) != null) .switch_block else blk: {
+                const token = if (counter) (tree.fullFor(stmt) orelse return error.UnsupportedBody).inline_token else tree.fullWhile(stmt).?.inline_token;
+                break :blk if (token == null) .loop else .block_inline;
+            };
+            const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
+            if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(baseline) != stmt) return error.UnsupportedBody;
             counter = false;
-        } else if (scope == .runtime_body and tag == .ensure_result_used and tree.fullSwitch(stmt) != null) {
-            const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-            if (z.tag(inner) != .switch_block or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
         } else if (scope == .inline_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
-            const guard = tree.nodeData(stmt).node;
-            if (!simpleIf(tree, guard, true) or !guardedExit(tree, guard)) return error.UnsupportedBody;
+            const expr = tree.nodeData(stmt).node;
+            var buf: [1]Node = undefined;
+            if (tree.fullCall(&buf, expr) == null and !(simpleIf(tree, expr, true) and guardedExit(tree, expr))) return error.UnsupportedBody;
         } else if (!matches(tree, stmt, tag, scope != .step)) return error.UnsupportedBody;
         n += 1;
     }

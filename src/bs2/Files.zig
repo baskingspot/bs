@@ -162,7 +162,7 @@ pub const Decl = struct {
             .fixed => try name.writer.writeByte('f'),
             .target_cpu => try name.writer.writeByte('P'),
             .void_value => try name.writer.writeByte('z'),
-            .inline_tuple, .inline_mask => unreachable,
+            .inline_tuple, .inline_struct, .inline_mask => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
                 try name.writer.print("{c}{d}:{s}{d}:{s}", .{ @as(u8, if (key.factory_type != null) 'G' else 'F'), key.file.len, key.file, key.name.len, key.name });
@@ -257,7 +257,7 @@ pub const Origin = struct {
     }
 };
 
-pub const ScalarDecl = struct { file: *const File, decl: Program.Decl, index: ?usize };
+pub const ScalarDecl = struct { file: *const File, decl: Program.Decl, index: ?usize, field: ?[]const u8 = null };
 
 const Function = struct {
     file: *const File,
@@ -338,9 +338,9 @@ pub fn selectedBody(files: *const Files, p: *const Program, init_body: []const I
 
 /// A scalar stops at its declaration so Sema checks each alias initializer.
 /// An alias returns its final namespace, or null for a function alias.
-pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(switch (kind) {
+pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(switch (kind) {
     .call => Function,
-    .scalar => ScalarDecl,
+    .scalar, .projection => ScalarDecl,
     .alias => ?Namespace,
 }) {
     var file = caller;
@@ -376,19 +376,24 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
         },
         .decl => |name| {
             const p = &file.program;
-            const index = p.decls.getIndex(name) orelse return if (rest != fields.len) error.UnknownNamespace else if (kind == .scalar) error.MissingMember else error.UnknownFunction;
+            const index = p.decls.getIndex(name) orelse return if (rest != fields.len) error.UnknownNamespace else if (kind == .scalar or kind == .projection) error.MissingMember else error.UnknownFunction;
             const decl = p.decls.values()[index];
             if (public and !decl.is_pub) return error.PrivateFunction;
             try p.checkDecl(decl);
             public = false;
             if (rest == fields.len) {
-                if (kind == .scalar) return .{ .file = file, .decl = decl, .index = index };
+                if (kind == .scalar or kind == .projection) return .{ .file = file, .decl = decl, .index = index };
                 if (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl) {
                     if (kind == .alias) return null;
                     return .{ .file = file, .index = index, .member = null };
                 }
             }
-            if (decl.kind != .@"const" or decl.type_body != null) return error.ExpectedNamespace;
+            if (decl.kind != .@"const") return error.ExpectedNamespace;
+            if (decl.type_body != null) {
+                if (kind == .projection and rest + 1 == fields.len and decl.linkage == .normal)
+                    return .{ .file = file, .decl = decl, .index = null, .field = fields[rest] };
+                return error.ExpectedNamespace;
+            }
             const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
             const ref = try p.result(body);
             if (kind == .call and rest < fields.len and decl.linkage == .normal) {

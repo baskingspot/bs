@@ -2,7 +2,8 @@
 //! successful Zig 0.17 AstGen output.
 //! Sema owns name resolution, argument bodies, execution and result types.
 
-const testing = @import("std").testing;
+const std = @import("std");
+const testing = std.testing;
 
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
@@ -96,7 +97,7 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
 
 /// Scalar operands form one expression tree. Reject statement effects
 /// that walking the result alone would leave unevaluated.
-pub fn scalarExpression(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Inst.Index {
+pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) error{UnsupportedBody}!?Inst.Index {
     const inst = zir.instructions.get(@backingInt(block));
     const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
     const body = zir.bodySlice(extra.end, extra.data.body_len);
@@ -104,6 +105,16 @@ pub fn scalarExpression(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Ins
     const root = body[body.len - 2];
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(root)]) {
+        .block => {
+            if (tree.nodeTag(node) != .@"comptime") return null;
+            const inner = tree.nodeData(node).node;
+            if (tree.nodeTag(inner) != .@"orelse") return null;
+            const lhs, const rhs = tree.nodeData(inner).node_and_node;
+            var buf: [1]Ast.Node.Index = undefined;
+            if (tree.fullCall(&buf, lhs) == null) return null;
+            if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
+                !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
+        },
         .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {

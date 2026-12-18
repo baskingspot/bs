@@ -1617,6 +1617,75 @@ test "tuple field names are decimal and select the corresponding runtime argumen
     try checkRevisions(&.{.{ body, 65, 3, 0 }});
 }
 
+const reflected_names =
+    \\fn labels(comptime T: type) []const [:0]const u8 {
+    \\    return switch (@typeInfo(T)) {
+    \\        .@"struct" => |info| info.field_names,
+    \\        else => comptime unreachable,
+    \\    };
+    \\}
+;
+
+test "comptime field names select reordered and repeated heterogeneous arguments" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const body = reflected_names ++
+        \\fn pick(args: anytype, comptime i: usize, comptime j: usize) usize {
+        \\    const names = comptime labels(@TypeOf(args));
+        \\    if (@field(args, names[1])) return 99;
+        \\    return @field(args, names[i]) * 10 + @field(args, names[j]) + @field(args, names[2]).len;
+        \\}
+        \\fn run(n: usize, b: bool, text: []const u8, m: u8) usize { return pick(.{ n, b, text, m },
+    ;
+    const tail = "); } export fn start() usize { return run(7, false, \"cat\", 4); }";
+    // Model choices by source positions, independently of tuple word offsets.
+    for ([_]usize{ 0, 3 }) |i| for ([_]usize{ 0, 3 }) |j| {
+        const source = try heap.allocator().printSentinel("{s}{d}, {d}{s}", .{ body, i, j, tail }, 0);
+        defer heap.allocator().free(source);
+        const values = [_]usize{ 7, 0, 0, 4 };
+        try tests.checkSource(&session, source, "start", values[i] * 10 + values[j] + 3);
+    };
+    try testing.expectError(error.IndexOutOfBounds, session.compile(body ++ "4, 0" ++ tail, "start"));
+    const call = "export fn start() u8 { return pick(.{ 7, true }, 0); }";
+    try testing.expectError(error.RuntimeArgument, session.compile(reflected_names ++
+        \\fn pick(args: anytype, i: usize) u8 {
+        \\    const names = comptime labels(@TypeOf(args));
+        \\    return @field(args, names[i]);
+        \\}
+    ++ call, "start"));
+    try testing.expectError(error.RuntimeArgument, session.compile(reflected_names ++
+        \\fn pick(args: anytype, comptime i: usize) u8 {
+        \\    const names = labels(@TypeOf(args));
+        \\    return @field(args, names[i]);
+        \\}
+    ++ call, "start"));
+}
+
+test "reflected record names select by spelling across declaration orders" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const body = reflected_names ++
+        \\const B = struct { n: u8, flag: bool };
+        \\fn pick(args: A, other: B) u8 {
+        \\    const names = comptime labels(@TypeOf(other));
+        \\    if (@field(args, names[1])) return 99;
+        \\    return @field(args, names[0]);
+        \\}
+    ;
+    try tests.checkSource(&session, body ++
+        \\const A = struct { flag: bool, n: u8 };
+        \\export fn start() u8 { return pick(.{.flag=false,.n=37}, .{.flag=true,.n=4}); }
+    , "start", 37);
+    try testing.expectError(error.MissingMember, session.compile(body ++
+        \\const A = struct { flag: bool, x: u8 };
+        \\export fn start() u8 { return pick(.{.flag=false,.x=37}, .{.flag=true,.n=4}); }
+    , "start"));
+}
+
 test "reflected tuple fields forward runtime words across string edits" {
     const body =
         \\fn pick(args: anytype, comptime i: usize, comptime j: usize) usize {

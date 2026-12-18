@@ -194,12 +194,15 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     if (tags[@backingInt(last)] != tag) return null;
     for (body[0 .. body.len - 1]) |inst| {
         const prefix = tags[@backingInt(inst)];
-        if (prefix != .dbg_stmt and !(tag == .@"break" and prefix == .restore_err_ret_index_unconditional)) return null;
+        if (prefix == .dbg_stmt) continue;
+        if (tag == .break_inline and prefix == .check_comptime_control_flow) continue;
+        if ((tag == .@"break" or tag == .break_inline) and prefix == .restore_err_ret_index_unconditional) continue;
+        return null;
     }
     return last;
 }
 
-pub const Mode = union(enum) { expression, literal_expression, returns, statement, loop_statement, catch_return, break_value: Inst.Index };
+pub const Mode = union(enum) { expression, literal_expression, returns, statement, known_statement, loop_statement, inline_loop, catch_return, break_value: Inst.Index };
 
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
     const named = @TypeOf(labels) != @TypeOf(null) and @TypeOf(labels).named;
@@ -337,7 +340,21 @@ const Reader = struct {
         return a;
     }
 
+    fn statementArm(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
+        const operand = try r.result(body, .@"break");
+        // An unbraced loop supplies the break operand. Only ordinary
+        // statement lowering visits and validates that loop in Sema.
+        if (operand != .void_value) {
+            const i = operand.toIndex() orelse return error.UnsupportedBody;
+            if (r.mode != .statement or r.zir.instructions.items(.tag)[@backingInt(i)] != .loop) return error.UnsupportedBody;
+        }
+        return .init(body, .void_value, index);
+    }
+
     fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
+        // Only the selected body determines whether execution continues.
+        // Sema lowers it in full after every label has been checked.
+        if (r.mode == .known_statement) return .init(raw, .void_value, index);
         // AstGen saves the error trace at entry to each catch switch prong.
         var body = if (raw.len != 0 and r.zir.instructions.items(.tag)[@backingInt(raw[0])] == .save_err_ret_index) raw[1..] else raw;
         var reader = r;
@@ -358,11 +375,11 @@ const Reader = struct {
             body = nested;
         }
         if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
+        if (r.mode == .inline_loop) if (directExit(r.zir, body, .break_inline)) |exit| {
+            return .init(body, exit.toRef(), index);
+        };
         // Statement lowering visits the whole body, including its stores.
-        if (r.mode == .statement or r.mode == .loop_statement) {
-            if (try r.result(body, .@"break") != .void_value) return error.UnsupportedBody;
-            return .init(body, .void_value, index);
-        }
+        if (r.mode == .statement or r.mode == .loop_statement or r.mode == .inline_loop) return r.statementArm(body, index);
         if (body.len != 0) {
             const last = body[body.len - 1];
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error) return .init(body, last.toRef(), index);
@@ -384,7 +401,7 @@ const Reader = struct {
                 if (test_inst.tag != .ret_is_non_err) return error.UnsupportedBody;
                 break :blk test_inst.data.un_node.operand;
             }
-            if (end.tag == .@"break" and try r.result(body, .@"break") == .void_value) return .init(body, .void_value, index);
+            if (end.tag == .@"break") return r.statementArm(body, index);
             if (end.tag == .ret_err_value) break :blk body[body.len - 1].toRef();
             if (end.tag != .ret_node) return error.UnsupportedBody;
             break :blk end.data.un_node.operand;

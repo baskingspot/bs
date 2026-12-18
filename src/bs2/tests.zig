@@ -3170,6 +3170,42 @@ test "inline while needs a known condition and charges the backwards branch quot
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "j < 1001" ++ suffix, "answer"));
 }
 
+test "nested inline loops step on continue and preserve the break index" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try checkSource(&s,
+        \\export fn answer() u32 { return scan("ax{{b}}c"); }
+        \\fn scan(comptime bytes: []const u8) u32 {
+        \\    comptime var i = 0;
+        \\    var trace: u32 = 0;
+        \\    inline while (true) {
+        \\        const start = i;
+        \\        inline while (i < bytes.len) : (i += 1) {
+        \\            switch (bytes[i]) {
+        \\                '{', '}' => break,
+        \\                'x' => continue,
+        \\                else => {},
+        \\            }
+        \\            trace += 1;
+        \\        }
+        \\        comptime var end = i;
+        \\        comptime var escaped = false;
+        \\        if (i + 1 < bytes.len and bytes[i + 1] == bytes[i]) {
+        \\            end += 1;
+        \\            i += 2;
+        \\            escaped = true;
+        \\        }
+        \\        trace = trace * 100 + (end - start) * 10 + i;
+        \\        if (escaped) continue;
+        \\        break;
+        \\    }
+        \\    return trace;
+        \\}
+    , "answer", 1352818);
+}
+
 test "inline while preserves comptime integers and emits each runtime call" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

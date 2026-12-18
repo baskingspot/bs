@@ -6,6 +6,35 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "scalar projection replays the selected initializer and declaration default" {
+    const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { return lib.settings.limit; }";
+    const lib =
+        \\const root = @import("root");
+        \\pub const Settings = struct { limit: u8 = base, enabled: bool = false };
+        \\pub const settings: Settings = if (@hasDecl(root, "custom")) root.custom else .{};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ "const base = 17;" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .limit = base }; const base = 42;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = lib ++ "const base = 256;";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+    files[1].bytes = lib ++ "const base = 23;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .enabled = if (base > 3) true else false }; const base = 9;";
+    try tests.checkFiles(&s, &files, "start", 23);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .limit = if (base > 3) 9 else 8 }; const base = 2;";
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[0].bytes = root;
+    try tests.checkFiles(&s, &files, "start", 23);
+}
+
 test "a quoted method and a nested method have distinct symbols" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

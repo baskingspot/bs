@@ -393,6 +393,8 @@ pub const Value = struct {
         data: u32,
         load: struct { ptr: Ref, offset: u32 },
         store: struct { ptr: Ref, offset: u32, value: Ref },
+        /// Enter an expanded call without pushing an interpreter frame.
+        comptime_call,
         /// Interpreter-only storage transfer. Returns dst without observing the bytes.
         comptime_move: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Fresh byte array on each execution, owned by this evaluation.
@@ -418,7 +420,7 @@ pub const Value = struct {
         bit_count: BitCount,
         shift: struct { op: Shift, operand: Ref, count: Ref },
         /// Logical bits for padded unsigned arithmetic and signed quotients; zero uses storage width.
-        binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0 },
+        binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0, overflow_site: u32 = 0 },
         /// Second result of the immediately preceding wrapping binary in this block.
         overflow: std.lang.Signedness,
         widen: Ref,
@@ -708,6 +710,7 @@ pub const Function = struct {
                     parameters += 1;
                 },
                 .constant => |n| if (n > v.width.mask()) return error.OutOfRange,
+                .comptime_call => {},
                 .alloc => |a| {
                     if (v.width != .qword) return error.WidthMismatch;
                     if (a.size == 0) return error.InvalidSize;
@@ -1008,6 +1011,10 @@ pub const Function = struct {
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .syscall, .client_request, .return_address => return error.UnsupportedExecution,
+                    .comptime_call => blk: {
+                        try budget.chargeBranch();
+                        break :blk 0;
+                    },
                     .call => {
                         try budget.chargeBranch();
                         frame.block = index;
@@ -1043,7 +1050,10 @@ pub const Function = struct {
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
                     .bit_count => |c| c.eval(scratch[c.operand]),
                     .shift => |s| try s.op.eval(v.width, scratch[s.operand], scratch[s.count]),
-                    .binary => |b| try b.op.evalBits(v.width, b.bits, scratch[b.lhs], scratch[b.rhs]),
+                    .binary => |b| b.op.evalBits(v.width, b.bits, scratch[b.lhs], scratch[b.rhs]) catch |err| {
+                        frame.overflow_site = b.overflow_site;
+                        return err;
+                    },
                     .overflow => |sign| blk: {
                         const prev = f.values[i - 1];
                         const b = prev.kind.binary;
@@ -1120,11 +1130,13 @@ pub const Frame = struct {
     function: Ref,
     block: Ref,
     next: ?Ref,
+    /// Opaque diagnostic index, set only on failure of a binary instruction.
+    overflow_site: u32,
     body: Function,
     data: []const u64,
 
     fn init(function: Ref, body: Function, data: []const u64) Frame {
-        return .{ .function = function, .block = 0, .next = null, .body = body, .data = data };
+        return .{ .function = function, .block = 0, .next = null, .overflow_site = 0, .body = body, .data = data };
     }
 };
 
