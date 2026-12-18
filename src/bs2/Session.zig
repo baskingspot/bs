@@ -135,6 +135,7 @@ const Snapshot = struct {
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
     math: math_symbols.Runtime = .none,
+    data_exports: bool = false,
     reused: usize = 0,
 
     fn demandExtern(s: *Snapshot, name: []const u8) void {
@@ -534,6 +535,7 @@ const Snapshot = struct {
             const bindings = deps[0..sema.bindings.items.len];
             const queries = deps[bindings.len..];
             const relocations = try a.alloc(TextReloc, bindings.len);
+            const data_base = s.data.count();
             for (sema.bindings.items, 0..) |binding, index| {
                 bindings[index] = binding.dependency;
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
@@ -560,7 +562,7 @@ const Snapshot = struct {
                     },
                     .extern_address => {
                         bindings[index].kind.extern_address = symbol;
-                        s.demandExtern(symbol);
+                        if (binding.dependency.function_address) s.demandExtern(symbol);
                     },
                     .math => |name| {
                         if (std.mem.startsWith(u8, name, ir.FloatUnary.prefix)) {
@@ -578,7 +580,14 @@ const Snapshot = struct {
                     },
                     .literal_aggregate => |literal| {
                         try queue.table(s, symbol, literal, sema.queries.items);
-                        bindings[index].kind.literal_aggregate.bytes = s.data.get(symbol).?.bytes;
+                        const cell = s.data.getPtr(symbol).?;
+                        if (literal.public) |def| {
+                            s.data_exports = true;
+                            const name = try a.dupe(u8, def.name);
+                            bindings[index].kind.literal_aggregate.public.?.name = name;
+                            cell.public = .{ .name = name, .weak = def.weak, .order = data_base + def.order };
+                        }
+                        bindings[index].kind.literal_aggregate.bytes = cell.bytes;
                         bindings[index].kind.literal_aggregate.slots = try a.dupe(constant_data.Table.Slot, literal.slots);
                     },
                     .string => |str| {
@@ -1050,11 +1059,12 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     }
     const image = if (relocatable) object: {
         if (archives.len != 0 or (attempt.output == .object and direct.len != 0)) return error.UnsupportedLinkInput;
-        const obj = try elf_relocatable.link(s.gpa, atoms, attempt.data.values());
+        const data = if (attempt.data_exports) try objects.objectData(scratch.allocator(), attempt.data.values()) else attempt.data.values();
+        const obj = try elf_relocatable.link(s.gpa, atoms, data);
         if (attempt.output == .object) break :object obj;
         defer s.gpa.free(obj);
         break :object try writeArchive(s.gpa, obj, direct);
-    } else if (direct.len != 0 or archives.len != 0 or attempt.math != .none) linked: {
+    } else if (direct.len != 0 or archives.len != 0 or attempt.math != .none or attempt.data_exports) linked: {
         const entry = attempt.entry.?;
         const runtime = [_]LinkInput{.{ .name = "math.o", .bytes = switch (attempt.math) {
             .none, .scalar => @embedFile("math.o"),
@@ -1062,10 +1072,9 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
             .unary => @embedFile("unary_math.o"),
         } }};
         const inputs = if (attempt.math != .none) try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &runtime }) else direct;
-        var resolved = try objects.resolve(s.gpa, atoms, inputs, archives, entry);
+        var resolved = try objects.resolveWithData(s.gpa, atoms, attempt.data.values(), inputs, archives, entry);
         defer resolved.deinit();
-        const data = try std.mem.concat(resolved.arena.allocator(), Data, &.{ attempt.data.values(), resolved.data });
-        break :linked try elf.linkExecutable(s.gpa, resolved.atoms, data, entry, attempt.startup);
+        break :linked try elf.linkExecutable(s.gpa, resolved.atoms, resolved.data, entry, attempt.startup);
     } else try elf.linkExecutable(s.gpa, atoms, attempt.data.values(), attempt.entry.?, attempt.startup);
     if (s.state == .building) {
         if (s.committed) |*prev| prev.release(&attempt.files);

@@ -144,11 +144,15 @@ const Layout = struct {
             const start = std.mem.alignForward(usize, part.size, d.alignment);
             if (start > std.math.maxInt(u32) or d.size() > std.math.maxInt(u32) - start) return error.ImageTooLarge;
             try l.add(gpa, d.name, data_sections.get(d.kind), start, d.size());
+            if (d.public) |def| {
+                try l.add(gpa, def.name, data_sections.get(d.kind), start, d.size());
+                if (def.weak) l.symbols.getPtr(def.name).?.entry.info.bind = .WEAK;
+            }
             part.size = start + d.size();
             part.pointers += d.pointers.len;
         }
         // Table entries require definitions. Resolve them before adding
-        // undefined functions for external calls.
+        // undefined symbols for external references.
         for (data) |d| for (d.pointers) |p| {
             if (p.weak_addend != null or p.encoding == .pc32) return error.UnsupportedRelocation;
             const target = l.symbols.get(p.target) orelse return error.MissingSymbol;
@@ -160,11 +164,12 @@ const Layout = struct {
             if (ref.weak_addend != null or ref.absolute()) return error.UnsupportedRelocation;
             if (l.symbols.get(ref.target)) |s| {
                 if ((s.entry.info.type == .OBJECT) != (ref.kind == .data)) return error.WrongSymbolKind;
-                if (ref.kind == .data and ref.target_offset >= s.entry.size) return error.InvalidCall;
+                if (ref.kind == .data and s.entry.shndx != std.elf.SHN_UNDEF and ref.target_offset >= s.entry.size) return error.InvalidCall;
             } else {
                 if (ref.target.len == 0 or std.mem.findScalar(u8, ref.target, 0) != null) return error.InvalidCall;
-                if (ref.kind == .data or local(ref.target)) return error.MissingSymbol;
+                if (local(ref.target)) return error.MissingSymbol;
                 try l.add(gpa, ref.target, std.elf.SHN_UNDEF, 0, 0);
+                if (ref.kind == .data) l.symbols.getPtr(ref.target).?.entry.info.type = .OBJECT;
             }
         };
         // ELF requires every local symbol before the first global.
@@ -544,7 +549,7 @@ test "BSS alone bounds memory independently of the file" {
     try testing.expectError(error.ImageTooLarge, link(gpa, &.{}, &.{ large, .bss("extra", 2, 2) }));
 }
 
-test "only external calls may remain unresolved" {
+test "only external symbols may remain unresolved" {
     var ref: atom.TextReloc = .call("a:g", 1);
     const a: atom.Atom = .{ .name = "f", .file = "a", .line = 1, .code = "\xe8....", .calls = (&ref)[0..1] };
     const gpa = testing.allocator;
@@ -552,7 +557,7 @@ test "only external calls may remain unresolved" {
     ref.target = "bad\x00name";
     try testing.expectError(error.InvalidCall, link(gpa, &.{a}, &.{}));
     ref.kind = .data;
-    ref.target = "d";
+    ref.target = "a:d";
     try testing.expectError(error.MissingSymbol, link(gpa, &.{a}, &.{}));
     ref.target = "f";
     try testing.expectError(error.WrongSymbolKind, link(gpa, &.{a}, &.{}));

@@ -26,6 +26,7 @@ pub const Table = struct {
     slots: []const Slot,
     // Repeated reads of one file constant must address the same table.
     symbol: ?[]const u8 = null,
+    public: ?Data.Export = null,
 
     /// Place the strings after their pointers in a single read-only atom.
     /// Even the empty string has an addressable trailing zero.

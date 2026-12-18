@@ -1,8 +1,71 @@
 const std = @import("std");
 const testing = std.testing;
 
+const elf_relocatable = @import("elf_relocatable");
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "opaque and typed extern pointers share the exported cell across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const reader =
+        \\export fn start() i32 {
+        \\    const a = @extern(*anyopaque, .{ .name = "mystery" });
+        \\    const b: *i32 = @ptrCast(@alignCast(a));
+        \\    const c = @extern(*const i32, .{ .name = "mys" ++ "tery" });
+        \\    b.* += 7;
+        \\    return c.*;
+        \\}
+    ;
+    try tests.checkSource(&s, "export var mystery: i32 = 1234;" ++ reader, "start", 1241);
+    try tests.checkSource(&s, "export var mystery: i32 = 19;" ++ reader, "start", 26);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.MissingSymbol, s.compile(reader, "start"));
+}
+
+test "extern data follows the strongest export and the first weak export on a tie" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const a: u8 = 42;
+        \\    const b: u8 = 211;
+        \\    @export(&b, .{ .name = "pick", .linkage = .weak });
+    ;
+    const strong =
+        \\    const c: u8 = 123;
+        \\    @export(&c, .{ .name = "pick", .linkage = .strong });
+    ;
+    const suffix =
+        \\    @export(&a, .{ .name = "pick", .linkage = .weak });
+        \\    const p = @extern(*const u8, .{ .name = "pick" });
+        \\    return p.*;
+        \\}
+    ;
+    const both = prefix ++ strong ++ suffix;
+    const weak = prefix ++ suffix;
+    inline for (.{ .{ both, 123 }, .{ weak, 211 } }) |case| {
+        const image = try s.compile(case[0], "start");
+        defer testing.allocator.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = case[1] });
+    }
+    // A strong definition at a nonzero section offset can displace both
+    // local weak definitions without changing the original relocations.
+    const obj = try elf_relocatable.link(testing.allocator, &.{}, &.{
+        .rodata("padding", "abc", 1), .rodata("pick", "\x61", 1),
+    });
+    defer testing.allocator.free(obj);
+    try s.begin(weak, "start");
+    try testing.expect(s.state == .relink);
+    const linked = try s.finishWithInputs(&.{.{ .name = "strong.o", .bytes = obj }}, &.{});
+    defer testing.allocator.free(linked);
+    if (tests.native) try tests.execute(linked, .{ .exited = 97 });
+    const restored = try s.compile(weak, "start");
+    defer testing.allocator.free(restored);
+    if (tests.native) try tests.execute(restored, .{ .exited = 211 });
+    try testing.expectError(error.DuplicateSymbol, s.compile("export const pick: u8 = 5;" ++ both, "start"));
+}
 
 test "static union payload in a sibling record" {
     var s = Session.init(testing.allocator);

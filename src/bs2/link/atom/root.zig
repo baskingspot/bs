@@ -52,8 +52,11 @@ pub const Pointer = struct {
 
 pub const Data = struct {
     pub const Kind = enum { rodata, data, bss };
+    pub const Export = struct { name: []const u8, weak: bool, order: usize };
 
     name: []const u8,
+    /// A public definition in addition to the literal's private identity.
+    public: ?Export = null,
     bytes: []const u8,
     kind: Kind,
     bss_size: usize,
@@ -76,7 +79,15 @@ pub const Data = struct {
         return if (d.kind == .bss) d.bss_size else d.bytes.len;
     }
 
+    pub fn symbol(d: Data) []const u8 {
+        return if (d.public) |def| def.name else d.name;
+    }
+
     pub fn validate(d: Data) !void {
+        if (d.public) |def| {
+            if (!validName(def.name) or std.mem.findScalar(u8, def.name, ':') != null or
+                std.mem.findScalar(u8, d.name, ':') == null) return error.InvalidAtom;
+        }
         if ((d.kind == .bss) != (d.bytes.len == 0) or (d.kind == .bss) != (d.bss_size != 0) or
             !validName(d.name) or d.alignment == 0 or
             !std.math.isPowerOfTwo(d.alignment)) return error.InvalidAtom;

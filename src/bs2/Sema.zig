@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
 const assignment_join = @import("assignment_join");
+const SymbolOptions = @import("atom").Data.Export;
 const backend = @import("backend");
 const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
@@ -1437,6 +1438,7 @@ outer: ?*Sema,
 captured_literals: std.AutoHashMapUnmanaged(ir.Ref, ir.Ref),
 error_file: ?*const Files.File,
 next_order: u32,
+export_count: usize,
 replaying: bool,
 reads: std.ArrayList(Program.Read),
 // Most expanded calls bind only a few locals. Keep their keys contiguous
@@ -1590,6 +1592,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .captured_literals = .empty,
         .error_file = null,
         .next_order = 0,
+        .export_count = 0,
         .replaying = false,
         .reads = .empty,
         .locals = .empty,
@@ -4666,7 +4669,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 return true;
             },
             .call, .field_call, .builtin_call => if (!p.callStatement(inst)) continue,
-            .dbg_var_val, .dbg_var_ptr, .ensure_result_used, .ensure_result_non_error => {},
+            .@"export", .dbg_var_val, .dbg_var_ptr, .ensure_result_used, .ensure_result_non_error => {},
             else => continue,
         }
         if (count == statements.len and label != null and p.tag(inst) == .ensure_result_non_error and iteration.discardedExit(p.zir, body) == inst) {
@@ -4677,6 +4680,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         if (discarded != 0 and p.tag(inst) != .ensure_result_non_error) return unsupported;
         const stmt = ungroup(p.tree, statements[count]);
         count += 1;
+        if (p.tag(inst) == .@"export") {
+            if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != stmt) return unsupported;
+            try s.exportLiteral(inst, depth);
+            continue;
+        }
         if (error_flow.isCall(p.tag(inst))) {
             if (!error_flow.callSyntax(p.tree, stmt)) return unsupported;
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
@@ -15030,10 +15038,24 @@ fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const ptr = (try p.typeOperand(bin.lhs)).toIndex() orelse return error.UnsupportedSignature;
     if (p.tag(ptr) != .ptr_type) return error.UnsupportedSignature;
     const ty = p.data(ptr).ptr_type;
-    if (ty.size != .one or @as(u8, @bitCast(ty.flags)) != 0) return error.UnsupportedSignature;
+    if (ty.size != .one or ty.flags.is_allowzero or ty.flags.is_volatile or ty.flags.has_sentinel or
+        ty.flags.has_align or ty.flags.has_addrspace or ty.flags.has_bit_range) return error.UnsupportedSignature;
     const child = p.zir.extraData(Inst.PtrType, ty.payload_index).data.elem_type;
     const value = try s.infer(child, depth + 1, null);
-    if (value != .function_type) return error.UnsupportedSignature;
+    if (value == .type_value) {
+        const elem: Program.Element = if (value.type_value.is(.anyopaque_type))
+            .{ .incomplete = null }
+        else
+            .{ .scalar = try value.type_value.scalar() };
+        const symbol = try s.externName(bin.rhs, depth);
+        return (FieldAddress{
+            .elem = elem,
+            .ptr = try s.dataAddress(s.inlineData(.{ .extern_address = symbol })),
+            .writable = ty.flags.is_mutable,
+            .local = false,
+        }).value();
+    }
+    if (value != .function_type or ty.flags.is_mutable) return error.UnsupportedSignature;
     const proto = value.function_type;
     if (proto.convention != .c) return error.UnsupportedCallConv;
     if (proto.varargs) return error.UnsupportedVarArgs;
@@ -15054,26 +15076,55 @@ fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
         sig.passing[index] = .value;
         sig.setElement(index, .{ .scalar = scalar });
     }
+    return .{ .function_pointer = try s.externPointer(try s.externName(bin.rhs, depth), sig) };
+}
 
-    const options = (try p.typeOperand(bin.rhs)).toIndex() orelse return error.UnsupportedExpression;
+fn exportLiteral(s: *Sema, inst: Inst.Index, depth: u32) !void {
+    const p = &s.file.program;
+    const exp = p.zir.extraData(Inst.Export, p.data(inst).pl_node.payload_index).data;
+    const ptr = exp.exported.toIndex() orelse return error.UnsupportedDeclaration;
+    if (p.tag(ptr) != .ref) return error.UnsupportedDeclaration;
+    const local = s.locals.get(p.data(ptr).un_tok.operand) orelse return error.UnsupportedDeclaration;
+    if (local != .integer or local.integer != .value) return error.UnsupportedDeclaration;
+    const addr = local.integer.value.address orelse return error.UnsupportedDeclaration;
+    const kind = s.values.items[addr].kind;
+    if (kind != .data) return error.RuntimeArgument;
+    const options = try s.symbolOptions(exp.options, depth, .definition);
+    const binding = &s.bindings.items[kind.data].dependency.kind;
+    if (binding.* != .literal_aggregate or binding.literal_aggregate.public != null) return error.UnsupportedDeclaration;
+    binding.literal_aggregate.public = options;
+    s.export_count += 1;
+}
+
+fn externName(s: *Sema, ref: Inst.Ref, depth: u32) ![]const u8 {
+    return (try s.symbolOptions(ref, depth, .reference)).name;
+}
+
+fn symbolOptions(s: *Sema, ref: Inst.Ref, depth: u32, use: enum { definition, reference }) !SymbolOptions {
+    const p = &s.file.program;
+    const options = (try p.typeOperand(ref)).toIndex() orelse return error.UnsupportedExpression;
     var fields: [@typeInfo(std.lang.ExternOptions).@"struct".field_names.len]aggregate.InitField = undefined;
     const literal = try aggregate.structInit(&p.zir, options, &fields);
     var name: ?[]const u8 = null;
+    var weak = false;
     for (literal.fields, 0..) |field, index| {
         for (literal.fields[0..index]) |prev| if (std.mem.eql(u8, prev.name, field.name)) return error.DuplicateField;
         if (std.mem.eql(u8, field.name, "name")) {
             name = try s.externString(field.operand, depth + 1) orelse return error.TypeMismatch;
-        } else if (std.mem.eql(u8, field.name, "library_name")) {
+        } else if (use == .reference and std.mem.eql(u8, field.name, "library_name")) {
             if (try s.externString(field.operand, depth + 1) != null) return error.UnsupportedLibrary;
         } else if (std.mem.eql(u8, field.name, "linkage")) {
-            if (!std.mem.eql(u8, try literalName(p, field.operand), "strong")) return error.UnsupportedLinkage;
+            const linkage = try literalName(p, field.operand);
+            weak = use == .definition and std.mem.eql(u8, linkage, "weak");
+            if (!weak and !std.mem.eql(u8, linkage, "strong")) return error.UnsupportedLinkage;
         } else return error.UnsupportedExpression;
     }
     const symbol = name orelse return error.MissingMember;
     if (symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidSymbol;
     // The linker reserves colon-qualified names for file-local definitions.
     if (std.mem.findScalar(u8, symbol, ':') != null) return error.UnsupportedLinkage;
-    return .{ .function_pointer = try s.externPointer(symbol, sig) };
+    // Equal-strength definitions compete in export order, not storage order.
+    return .{ .name = symbol, .weak = weak, .order = s.export_count };
 }
 
 fn runtimeCallback(s: *Sema, value: Callback) !FunctionPointer {
@@ -31786,7 +31837,8 @@ fn externArgument(s: *Sema, arg: Inst.Ref, depth: u32) !?FunctionPointer {
     if (try s.findLocal(arg)) |local| return if (local == .extern_function) local.extern_function else null;
     if (p.tag(idx) == .deref) {
         const source = builtinExtern(p, p.data(idx).un_node.operand) orelse return null;
-        return (try s.externAddress(source, depth)).function_pointer;
+        const value = try s.externAddress(source, depth);
+        return if (value == .function_pointer) value.function_pointer else error.TypeMismatch;
     }
     const field = namespace.projection(&p.zir, arg) orelse return null;
     const owner = p.zir.getStructDecl(field.owner);
@@ -31980,6 +32032,10 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
         return .{ .empty_tuple_ptr = ctx.ptr };
     }
     const elem = try s.recordElement(ptr.elem);
+    if (elem == .scalar and ctx.base == null) {
+        try s.requireAlignment(ctx.ptr, elem.layout().alignment);
+        return (FieldAddress{ .elem = elem, .ptr = ctx.ptr, .writable = ptr.passing == .writable, .local = ctx.local }).value();
+    }
     if (elem != .record) return error.TypeMismatch;
     try s.observeElement(elem);
     try s.requireAlignment(ctx.ptr, elem.record.layout.alignment);
@@ -33331,6 +33387,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const member = try s.localMember(scope.local, target.start.decl);
                 if (member.kind == .@"const" and member.type_body == null) if (builtinExtern(p, try p.result(member.value_body.?))) |rhs| {
                     const value = try s.externAddress(rhs, depth);
+                    if (value != .function_pointer) return error.TypeMismatch;
                     return s.indirectCall(value.function_pointer, i, &args, depth, call_context);
                 };
             }

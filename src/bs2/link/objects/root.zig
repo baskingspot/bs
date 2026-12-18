@@ -57,10 +57,24 @@ pub const Error = elf_object.Error || Allocator.Error || error{
     WrongSymbolKind,
 };
 
+pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Input, archives: []const Input, entry: []const u8) Error!Result {
+    return resolveWithData(gpa, initial, &.{}, objects, archives, entry);
+}
+
+/// A relocatable object publishes one definition per name. Leave private
+/// references to every literal intact, including the losing definitions.
+pub fn objectData(arena: Allocator, data: []const atom.Data) Error![]const atom.Data {
+    var r: Resolver = .{ .gpa = arena, .out = arena, .archives = &.{} };
+    try r.initialData(data);
+    r.keepWinners();
+    return r.data.items;
+}
+
 /// Include initial atoms and direct objects unconditionally. Extract members
 /// in archive order for outstanding references, following backward references
 /// immediately. Resolve the entry last, as LLD does.
-/// Initial atoms' data references stay for linkWithData.
+/// Private data references stay symbolic. Public ones may name a label
+/// inside an object section, so resolve them after all definitions compete.
 /// Reader errors propagate for every inspected member, even a non-match;
 /// unvisited archive tails are not validated. Weak references never extract.
 /// A direct weak definition outranks a lazy strong one. Among lazy providers
@@ -68,8 +82,8 @@ pub const Error = elf_object.Error || Allocator.Error || error{
 /// by strength and order after extraction. Only duplicate COMDAT groups
 /// discard their bytes and references. Failure frees all storage.
 /// Until Result.deinit keep input bytes, names and initial atoms' referenced
-/// slices intact. The three outer input arrays may be discarded on return.
-pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Input, archives: []const Input, entry: []const u8) Error!Result {
+/// slices intact. The outer input arrays may be discarded on return.
+pub fn resolveWithData(gpa: Allocator, initial: []const atom.Atom, data: []const atom.Data, objects: []const Input, archives: []const Input, entry: []const u8) Error!Result {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     var r: Resolver = .{ .gpa = gpa, .out = arena.allocator(), .archives = archives };
@@ -84,13 +98,31 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
         for (a.aliases orelse &.{}) |alias| try r.define(alias, .code);
     }
     try r.atoms.appendSlice(r.out, initial);
+    try r.initialData(data);
     var work: std.ArrayList([]const u8) = .empty;
     defer work.deinit(gpa);
     for (objects, 1..) |obj, i| try r.include(.{ .input = obj, .order = .{ .objects = i, .member = 0 } }, &work);
-    for (initial) |a| for (a.calls) |call| {
-        if (call.absolute()) return error.UnsupportedRelocation;
-        if (call.targetsCode() and call.weak_addend == null) try r.demand(call.target);
-    };
+    for (initial, 0..) |a, index| {
+        var copy: ?[]atom.TextReloc = null;
+        for (a.calls, 0..) |call, i| {
+            if (call.absolute()) return error.UnsupportedRelocation;
+            if (call.kind == .data) {
+                if (std.mem.findScalar(u8, call.target, ':') != null) continue;
+                // Relinking the same code must start with the original names.
+                if (copy == null) copy = try r.out.dupe(atom.TextReloc, a.calls);
+                const ref = &copy.?[i];
+                try r.pending.append(gpa, .{
+                    .target = &ref.target,
+                    .offset = &ref.target_offset,
+                    .delta = call.target_offset,
+                    .weak = call.weak_addend != null,
+                    .kind = .data,
+                });
+            }
+            if (call.weak_addend == null) try r.demand(call.target);
+        }
+        if (copy) |calls| r.atoms.items[index].calls = calls;
+    }
     try r.extract(entry, &work);
     // Zig's second resolution pass ranks only live members. A dormant
     // strong provider must not hide an incidentally included weak definition.
@@ -107,6 +139,7 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
         r.atoms.items[live.index].name = name;
         r.atoms.items[live.index].weak = .selected;
     }
+    r.keepWinners();
     for (r.local_labels.items) |label| label.target.* = r.atoms.items[label.index].name;
     if (try r.lookup(entry) != .code) return error.WrongSymbolKind;
     for (initial) |a| for (a.calls) |call| {
@@ -197,6 +230,28 @@ const Resolver = struct {
     }) = .empty,
     atoms: std.ArrayList(atom.Atom) = .empty,
     data: std.ArrayList(atom.Data) = .empty,
+
+    fn initialData(r: *Resolver, data: []const atom.Data) Error!void {
+        try r.data.appendSlice(r.out, data);
+        for (data, 0..) |d, index| {
+            const def = d.public orelse if (std.mem.findScalar(u8, d.name, ':') == null)
+                atom.Data.Export{ .name = d.name, .weak = false, .order = index }
+            else
+                continue;
+            try r.define(def.name, .{ .data = .{
+                .index = index,
+                .offset = 0,
+                .weak_order = if (def.weak) .{ .objects = 0, .member = def.order } else null,
+            } });
+        }
+    }
+
+    fn keepWinners(r: *Resolver) void {
+        for (r.data.items, 0..) |*d, index| {
+            const def = d.public orelse continue;
+            if (r.symbols.get(def.name).?.data.index != index) d.public = null;
+        }
+    }
 
     fn define(r: *Resolver, name: []const u8, symbol: Symbol) Error!void {
         const slot = try r.symbols.getOrPut(r.gpa, name);
@@ -1196,14 +1251,14 @@ test "backward references select lazy members in symbol order, not relocation or
     try testing.expectEqualStrings("cd.o", result.atoms[2].file);
 }
 
-test "entry can pull a member and call back into initial code; data stays symbolic" {
+test "entry can pull a member and call back into initial code; private data stays symbolic" {
     const lib = std.elf.ARMAG ++ header("entry.o/") ++ fixture('a', 'b', 'z');
     const initial: atom.Atom = .{
         .name = "z",
         .file = "z.zig",
         .line = 7,
         .code = "\x8b\x05\x00\x00\x00\x00\xc3",
-        .calls = &.{.data("x", 2, 0, 0)},
+        .calls = &.{.data("z.zig:x", 2, 0, 0)},
     };
     var result = try resolve(testing.allocator, &.{initial}, &.{}, &.{.{ .name = "lib.a", .bytes = lib }}, "b");
     defer result.deinit();

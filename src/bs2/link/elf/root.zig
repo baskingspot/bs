@@ -124,12 +124,12 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
             if (d.kind != kind) continue;
             loaded = std.mem.alignForward(usize, base + loaded, d.alignment) - base;
             if (loaded > std.math.maxInt(i32) or d.size() > std.math.maxInt(i32) - loaded or
-                d.name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
+                d.symbol().len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
             const slot = try offsets.getOrPut(gpa, d.name);
             if (slot.found_existing or std.mem.eql(u8, d.name, "_start")) return error.DuplicateSymbol;
             slot.value_ptr.* = .{ .start = @intCast(loaded), .size = @intCast(d.size()) };
             loaded += d.size();
-            strings += d.name.len + 1;
+            strings += d.symbol().len + 1;
         }
         part.end = loaded;
         if (kind != .bss) file_end = loaded;
@@ -301,13 +301,13 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         const at: usize = @intCast(offsets.get(d.name).?.start);
         try w.writeStruct(Elf.Sym{
             .name = @intCast(name),
-            .info = .{ .bind = .GLOBAL, .type = .OBJECT },
+            .info = .{ .bind = if (d.public != null and d.public.?.weak) .WEAK else .GLOBAL, .type = .OBJECT },
             .other = .{ .visibility = .DEFAULT },
             .shndx = parts.get(d.kind).index,
             .value = base + at,
             .size = d.size(),
         }, .little);
-        name += d.name.len + 1;
+        name += d.symbol().len + 1;
     }
     try w.writeAll(table_names);
     for (atoms) |atom| {
@@ -320,7 +320,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         }
     }
     for (data) |d| {
-        try w.writeAll(d.name);
+        try w.writeAll(d.symbol());
         try w.writeByte(0);
     }
     try dwarf.write(&w, atoms, cu_name, low, base + end);
