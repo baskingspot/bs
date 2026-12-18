@@ -157,7 +157,7 @@ test "unsupported generic types distinguish a caller argument from a returned ty
         \\    return [2]T;
         \\}
     };
-    inline for (.{ "f128", "u128", "u8" }, .{ "root.zig", "lib.zig", "lib.zig" }, .{ "f128", "[2]T", "[2]T" }) |arg, path, ty| {
+    inline for (.{ "f128", "u128" }, .{ "root.zig", "lib.zig" }, .{ "f128", "[2]T" }) |arg, path, ty| {
         const root: Session.Source = .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\");\nexport fn main() u8 { const R = lib.make(" ++ arg ++ "); _ = R; return 0; }" };
         try testing.expectError(error.UnsupportedSignature, s.compileFiles(&.{ root, lib }, "main"));
         const d = s.diagnostic orelse return error.ExpectedDiagnostic;
@@ -165,6 +165,15 @@ test "unsupported generic types distinguish a caller argument from a returned ty
         const source = if (std.mem.eql(u8, path, root.path)) root.bytes else lib.bytes;
         try testing.expectEqualStrings(ty, source[d.span.start..d.span.end]);
     }
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn main() u8 {
+        \\    const R = lib.make(u8);
+        \\    const a = R{ 17, 25 };
+        \\    return a[0] + a[1];
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ root, lib }, "main", 42);
 }
 
 test "unsupported nested expression follows the imported function across revisions" {

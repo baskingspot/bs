@@ -11,6 +11,43 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "local array types preserve element, length and sentinel through queries and literals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const TwoBytes = [2]u8;
+        \\    const a = TwoBytes{ 3, 39 };
+        \\    const B = @TypeOf(a);
+        \\    if (B != TwoBytes or B == [2]i8 or B == [3]u8) return 1;
+        \\    if (@TypeOf(B) != type or @sizeOf(B) != 2) return 2;
+        \\    const info = @typeInfo(B).array;
+        \\    if (info.len != 2 or info.child != u8) return 3;
+        \\    var b: B = a;
+        \\    b[0] = 7;
+        \\    const c = B{ b[0], a[1] };
+        \\    return a[0] + c[1];
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const A: type = [2:7]u8;
+        \\    const a: A = .{ 5, 35 };
+        \\    if (@TypeOf(a) != A or A == [2:0]u8 or A == [2]u8) return 1;
+        \\    if (@sizeOf(A) != 3) return 2;
+        \\    const b: A = @splat(9);
+        \\    const c: [2]u8 = b;
+        \\    if (@TypeOf(c) == A or c[0] != 9) return 3;
+        \\    return a[1] + b[2];
+        \\}
+    , "start", 42);
+    const prefix = "export fn start() u8 { const A = [2]u8; const a = ";
+    const suffix = "; return a[0]; }";
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(prefix ++ "A{1}" ++ suffix, "start"));
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ "A{1,256}" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "@as(A, [2]i8{1,2})" ++ suffix, "start"));
+}
+
 test "type comparisons follow imported aliases through edits" {
     var s = Session.init(gpa);
     defer s.deinit();

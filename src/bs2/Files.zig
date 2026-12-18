@@ -163,8 +163,13 @@ pub const Decl = struct {
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
                 if (key.local) |e| try name.writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });
-                try name.writer.print("{c}{d}:{s}{d}:{s}", .{ @as(u8, if (key.factory_type != null) 'G' else 'F'), key.file.len, key.file, key.name.len, key.name });
-                if (key.factory_type) |ty| try writeType(&name.writer, ty);
+                if (key.factory_args.len == 0) try name.writer.writeByte('F') else try name.writer.print("G{d}:", .{key.factory_args.len});
+                try name.writer.print("{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name });
+                for (key.factory_args) |binding| switch (binding) {
+                    .type_arg => |ty| try writeType(&name.writer, ty),
+                    .value_arg => |v| try writeValue(&name.writer, v.ty, v.bits),
+                    else => unreachable,
+                };
             },
             .tuple => |fields| {
                 try name.writer.writeByte('(');
@@ -205,12 +210,7 @@ pub const Decl = struct {
                 }
                 try name.writer.writeByte('}');
             },
-            .value_arg => |v| switch (v.ty) {
-                .optional => return error.UnsupportedSignature,
-                .float => |width| try name.writer.print("vr{d}:{d}", .{ @backingInt(width), v.bits }),
-                .boolean => try name.writer.print("vb{d}", .{v.bits}),
-                .integer => |int| try name.writer.print("vi{d}:{d}", .{ @backingInt(int), v.bits }),
-            },
+            .value_arg => |v| try writeValue(&name.writer, v.ty, v.bits),
             .inferred => |ty| try writeScalar(&name.writer, ty),
             .inferred_array => |array| try writeArray(&name.writer, array),
             .inferred_record => |record| {
@@ -221,6 +221,15 @@ pub const Decl = struct {
         };
         d.symbol = name.written();
         d.instance = args;
+    }
+
+    fn writeValue(writer: *Io.Writer, ty: Program.Scalar, bits: u64) !void {
+        switch (ty) {
+            .optional => return error.UnsupportedSignature,
+            .float => |width| try writer.print("vr{d}:{d}", .{ @backingInt(width), bits }),
+            .boolean => try writer.print("vb{d}", .{bits}),
+            .integer => |int| try writer.print("vi{d}:{d}", .{ @backingInt(int), bits }),
+        }
     }
 
     fn writeArray(writer: *Io.Writer, array: Program.ArrayInfo) !void {
@@ -234,6 +243,7 @@ pub const Decl = struct {
             .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
             .small => |int| try writer.print("p{d}", .{@backingInt(int)}),
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
+            .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null }),
             .array_pointer => |array| try writeArray(writer, array),
             .pointer => |ptr| try writer.print("P{d}:{d}:{d}", .{ @backingInt(ptr.passing()), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0, @backingInt(ptr.child) }),
             .optional_comptime_int => try writer.writeByte('?'),

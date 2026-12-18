@@ -123,7 +123,7 @@ test "constant data matches little-endian fields, row stride and zero padding wi
         .{ "empty", 8, &.{0} },
     };
     for (cases) |case| {
-        const array = (try p.constantArray(p.decls.get(case[0]).?)).?;
+        const array = (try p.constantArray(p.decls.get(case[0]).?)).?.init;
         const ty = try p.arrayType(array.ty);
         const data = try encode(a, a, &p, case[0], .rodata, .{ .elem = try p.element(ty.elem_type), .operands = array.operands, .sentinel = null });
         try testing.expectEqual(case[1], data.alignment);

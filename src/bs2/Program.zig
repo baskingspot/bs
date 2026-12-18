@@ -971,15 +971,21 @@ pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
     return if (p.tag(ty) == .array_type) root else null;
 }
 
-pub fn constantArray(p: *const Program, decl: Decl) !?aggregate.ArrayInit {
+pub fn constantArray(p: *const Program, decl: Decl) !?struct { init: aggregate.ArrayInit, pointer: bool } {
     if (decl.kind != .@"const" and decl.kind != .@"var") return null;
     const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
     switch (p.tag(i)) {
         .array_init, .struct_init_empty, .struct_init_empty_result => {},
+        .array_init_ref => if (decl.kind != .@"const" or decl.type_body != null) return null,
+        .ref => {
+            if (decl.kind != .@"const" or decl.type_body != null) return null;
+            const value = p.data(i).un_tok.operand.toIndex() orelse return null;
+            if (p.tag(value) != .struct_init_empty) return null;
+            return .{ .init = try p.arrayInit(value), .pointer = true };
+        },
         else => return null,
     }
-    const array = try p.arrayInit(i);
-    return array;
+    return .{ .init = try p.arrayInit(i), .pointer = p.tag(i) == .array_init_ref };
 }
 
 pub fn arrayInit(p: *const Program, i: Inst.Index) !aggregate.ArrayInit {
@@ -1255,6 +1261,11 @@ pub const ArrayInfo = struct {
     alignment: ?std.mem.Alignment,
 };
 
+pub const ArrayType = struct {
+    ty: FixedArray,
+    sentinel: ?u64,
+};
+
 pub const Result = union(enum) {
     scalar: Scalar,
     wide: Int,
@@ -1427,11 +1438,12 @@ pub const TypeValue = union(enum) {
     layout_int: Int,
     vector: Vector,
     pointer: pointer.Info,
+    array: ArrayType,
     array_pointer: ArrayInfo,
 
     pub fn vectorLane(ty: TypeValue) !Lane {
         const lane: Lane = switch (ty) {
-            .pointer, .array_pointer, .vector, .optional_comptime_int => return error.UnsupportedSignature,
+            .pointer, .array, .array_pointer, .vector, .optional_comptime_int => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -1453,7 +1465,7 @@ pub const TypeValue = union(enum) {
         return switch (ty) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
-            .optional_comptime_int, .layout_int, .pointer, .array_pointer, .vector => unreachable,
+            .optional_comptime_int, .layout_int, .pointer, .array, .array_pointer, .vector => unreachable,
         };
     }
 
@@ -1466,7 +1478,7 @@ pub const TypeValue = union(enum) {
         return switch (ty) {
             .ref => |ref| if (floatWidth(ref)) |width| .{ .float = width } else Scalar.fromRef(ref),
             .small => |int| .{ .integer = int },
-            .pointer, .array_pointer, .vector, .layout_int, .optional_comptime_int => error.UnsupportedSignature,
+            .pointer, .array, .array_pointer, .vector, .layout_int, .optional_comptime_int => error.UnsupportedSignature,
         };
     }
 };
@@ -1572,18 +1584,22 @@ pub const Argument = union(enum) {
     pub const Spill = struct { ty: ?Int, number: wide_literal.Spill };
     pub const VectorArg = struct { ty: Vector, lanes: []const wide_literal.Number };
     pub const Field = union(enum) { literal: Int.Literal, runtime: Scalar, slice: pointer.Info, array_ptr: ArrayInfo };
-    // A factory identifies its returned method by the outer declaration
-    // and its type argument. Re-read the member from this revision's ZIR.
+    // Only type and scalar arguments, so replay can copy the bindings
+    // and re-read the returned member from this revision's ZIR.
     pub const Callback = struct {
         file: []const u8,
         name: []const u8,
-        factory_type: ?TypeValue = null,
-        local: ?*const Enclosing = null,
+        factory_args: []const Argument,
+        local: ?*const Enclosing,
     };
 
     fn sameFunction(a: Argument, b: Argument) bool {
-        return b == .function and a.function.local == b.function.local and std.mem.eql(u8, a.function.file, b.function.file) and
-            std.mem.eql(u8, a.function.name, b.function.name) and std.meta.eql(a.function.factory_type, b.function.factory_type);
+        if (b != .function) return false;
+        const x = a.function;
+        const y = b.function;
+        if (x.local != y.local or !std.mem.eql(u8, x.file, y.file) or !std.mem.eql(u8, x.name, y.name) or x.factory_args.len != y.factory_args.len) return false;
+        for (x.factory_args, y.factory_args) |left, right| if (!std.meta.eql(left, right)) return false;
+        return true;
     }
 
     fn sameOptions(a: Argument, b: Argument) bool {
@@ -1612,7 +1628,12 @@ pub const Argument = union(enum) {
             if (arg.* == .function) {
                 assert(arg.function.local == null);
                 const key = try arena.create(Callback);
-                key.* = .{ .file = try arena.dupe(u8, arg.function.file), .name = try arena.dupe(u8, arg.function.name), .factory_type = arg.function.factory_type };
+                key.* = .{
+                    .file = try arena.dupe(u8, arg.function.file),
+                    .name = try arena.dupe(u8, arg.function.name),
+                    .factory_args = try arena.dupe(Argument, arg.function.factory_args),
+                    .local = null,
+                };
                 arg.function = key;
             }
             if (arg.* == .string) arg.string = try arena.dupe(u8, arg.string);
@@ -2060,6 +2081,16 @@ pub fn scalarOption(p: *const Program, ty: Scalar, ref: Inst.Ref) !Option.Value 
     return .{ .integer = .{ .ty = ty.integer, .number = n } };
 }
 
+fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?pointer.Info {
+    if (body.len != 2 and body.len != 3) return null;
+    const last = body[body.len - 2];
+    if (ref != last.toRef() or p.tag(last) != .ptr_type or !p.data(last).ptr_type.flags.has_align) return null;
+    const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
+    if (body.len == 3 and ptr.alignment != body[0].toRef()) return error.UnsupportedSignature;
+    const info = try ptr.resolve(try intType(ptr.child), try pointer.byteAlignment(try p.integer(ptr.alignment)));
+    return info;
+}
+
 /// A direct call with literal arguments (including target-selected enum
 /// tags) and an unconditional struct return. Check whole bodies for effects.
 pub fn factory(p: *const Program, arena: Allocator, body: []const Inst.Index, abi: ?std.Target.Abi) !?Factory {
@@ -2095,12 +2126,17 @@ pub fn factory(p: *const Program, arena: Allocator, body: []const Inst.Index, ab
             arg.* = try p.factoryOptions(arena, param.ty.type_call, args[0..pos], call.inst, expr);
             continue;
         }
-        if (param.isTypeArgument() and (expr.len == 1 or (expr.len == 2 and ref == expr[0].toRef()))) {
-            if (try pointer.decode(&p.zir, ref)) |ptr| {
-                const child = try Element.sliceType(ptr);
-                arg.* = .{ .type_arg = .{ .pointer = try pointer.Info.fromPassing(child.slice.elem, ptr.passing, null) } };
+        if (param.isTypeArgument()) {
+            if (try p.alignedPointer(expr, ref)) |ptr| {
+                if (ptr.size != .slice) return error.UnsupportedSignature;
+                arg.* = .{ .type_arg = .{ .pointer = ptr } };
                 continue;
             }
+            if (expr.len == 1 or (expr.len == 2 and ref == expr[0].toRef())) if (try pointer.decode(&p.zir, ref)) |ptr| {
+                if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
+                arg.* = .{ .type_arg = .{ .pointer = try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null) } };
+                continue;
+            };
         }
         if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
         if (param.isTypeArgument()) {
@@ -3153,11 +3189,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     }
     if (!info.inferred_error_set and (body.len == 2 or body.len == 3)) {
         const last = body[body.len - 2];
-        if (p.tag(last) == .ptr_type and p.data(last).ptr_type.flags.has_align and try p.result(body) == last.toRef()) {
-            if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
-            const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
-            if (ptr.size != .slice or (body.len == 3 and ptr.alignment != body[0].toRef())) return error.UnsupportedSignature;
-            return .fromSlice(try ptr.resolve(try intType(ptr.child), try pointer.byteAlignment(try p.integer(ptr.alignment))));
+        if (try p.alignedPointer(body, try p.result(body))) |ptr| {
+            if (decl.linkage != .normal or info.ret_ty_is_generic or ptr.size != .slice) return error.UnsupportedSignature;
+            return .fromSlice(ptr);
         }
         if (p.tag(last) == .optional_type and try p.result(body) == last.toRef()) {
             if (try p.optionalPointer(last.toRef())) |result_type| {
@@ -3336,7 +3370,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             sig.aggregate_info[index] = .{ .record = null };
             if (arg == .inferred_pointer or (arg == .type_arg and arg.type_arg == .pointer)) {
                 const ptr = if (arg == .inferred_pointer) arg.inferred_pointer else arg.type_arg.pointer;
-                if (ptr.attrs.alignment != null) return error.UnsupportedSignature;
+                sig.alignments[index] = ptr.attrs.alignment;
                 sig.passing[index] = ptr.passing();
                 sig.scalars[index] = .{ .integer = ptr.child };
             } else {
@@ -3370,19 +3404,14 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         var nested: ?Element = null;
         if (!external) if (context) |c| if (try c.factory.memberSlice(p, param_body)) |slice| {
             passing = slice.passing;
+            sig.alignments[index] = slice.alignment;
             nested = slice.elem;
         };
-        if (!external and (param_body.len == 2 or param_body.len == 3)) {
-            const last = param_body[param_body.len - 2];
-            if (p.tag(last) == .ptr_type and p.data(last).ptr_type.flags.has_align and ref == last.toRef()) {
-                const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
-                if (param_body.len == 3 and ptr.alignment != param_body[0].toRef()) return error.UnsupportedSignature;
-                const aligned = try ptr.resolve(try intType(ptr.child), try pointer.byteAlignment(try p.integer(ptr.alignment)));
-                sig.alignments[index] = aligned.attrs.alignment;
-                passing = aligned.passing();
-                ref = try intRef(aligned.child);
-            }
-        }
+        if (!external) if (try p.alignedPointer(param_body, ref)) |aligned| {
+            sig.alignments[index] = aligned.attrs.alignment;
+            passing = aligned.passing();
+            ref = try intRef(aligned.child);
+        };
         if (try pointer.decodeParameter(&p.zir, ref, external)) |ptr| {
             passing = ptr.passing;
             ref = ptr.elem;

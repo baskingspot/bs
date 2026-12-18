@@ -1897,6 +1897,38 @@ test "returned methods keep factory, file and captured type distinct across repl
     }
 }
 
+test "returned comparators specialize forwarded calls by scalar capture across edits" {
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn order(comptime T: type, comptime mask: T) fn(void, T, T) bool {
+        \\    return struct {
+        \\        fn less(_: void, x: T, y: T) bool { return (x ^ mask) < (y ^ mask); }
+        \\    }.less;
+        \\}
+    };
+    const root =
+        \\const order = @import("lib.zig").order;
+        \\fn apply(comptime less: fn(void, u8, u8) bool) u8 { return if (less({}, 5, 2)) 1 else 0; }
+        \\fn forward(comptime cmp: anytype) u8 { return apply(cmp); }
+        \\export fn start() u8 {
+        \\    return forward(order(u8, 4)) * 10 + forward(order(u8,
+    ;
+    const end = ")); }";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8, usize, usize }{
+        .{ root ++ "0" ++ end, 10, 7, 0 },
+        .{ root ++ "4" ++ end, 11, 4, 2 },
+        .{ root ++ "0" ++ end, 10, 7, 2 },
+        .{ root ++ "0" ++ end ++ "\nconst unused = 1;", 10, 7, 4 },
+    }) |case| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = case[0] }, lib }, "start", case[1]);
+        try testing.expectEqual(case[2], s.committed.?.units.count());
+        try testing.expectEqual(case[3], s.committed.?.reused);
+    }
+}
+
 test "returned method must match both prototypes without discarding factory work" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -2314,6 +2346,49 @@ test "private tuples forward byte slices and reuse code across length edits" {
         .{ b, 125, 4, 3 },
         .{ b, 125, 4, 4 },
     });
+}
+
+test "only empty array pointers can strengthen alignment through a tuple" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn size(t: anytype) u8 {
+        \\    const p = t[0];
+        \\    const x: []align(4) const u8 = p;
+        \\    return @intCast(x.len);
+        \\}
+        \\export fn start() u8 { return size(.{
+    ;
+    try tests.checkSource(&s, prefix ++ "\"\"}); }", "start", 0);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "\"a\"}); }", "start"));
+    try tests.checkSource(&s, prefix ++ "\"\"}); }", "start", 0);
+}
+
+test "factory parameters retain slice alignment and sentinel requirements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const factory =
+        \\fn F(comptime T: type) type {
+        \\    return struct { fn get(x: T) u8 { return x[1]; } };
+        \\}
+    ;
+    const aligned = " = [_]u8{97,98}; return F([]align(4) const u8).get(&b); }";
+    const start = factory ++ "export fn start() u8 { const b";
+    try tests.checkSource(&s, start ++ " align(4)" ++ aligned, "start", 98);
+    try testing.expectError(error.TypeMismatch, s.compile(start ++ aligned, "start"));
+    const terminated = factory ++ "export fn start() u8 { return F([:0]const u8).get(";
+    try tests.checkSource(&s, terminated ++ "\"ab\"); }", "start", 98);
+    try testing.expectError(error.TypeMismatch, s.compile(terminated ++ "&[_:7]u8{97,98}); }", "start"));
+}
+
+test "replay distinguishes a global array pointer from its backing array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const read = "; export fn start() u8 { const x: []const u8 = a; return x[0]; }";
+    try tests.checkSource(&s, "const a = &[_]u8{42}" ++ read, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile("const a = [_]u8{42}" ++ read, "start"));
+    try tests.checkSource(&s, "const a = &[_]u8{43}" ++ read, "start", 43);
+    try testing.expectEqual(1, s.committed.?.reused);
 }
 
 test "tuple forwarding preserves byte array pointer types and aliases" {
