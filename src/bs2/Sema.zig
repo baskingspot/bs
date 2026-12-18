@@ -25833,7 +25833,37 @@ fn writableRecord(s: *Sema, ref: Inst.Ref) !?RecordValue {
     return .{ .ptr = try s.dataAddress(binding), .ty = g.ty.record, .borrow = .writable };
 }
 
-fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Inst.Ref, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, pointer_only: bool = false, enumeration: ?*const Enum = null } {
+fn factoryFieldAddress(s: *Sema, record: *const Program.Record, index: usize, rhs: Inst.Ref) !RecordAddress {
+    if (record.factory != null) return error.UnsupportedBody;
+    const file = s.files.by_path.getIndex(record.file).?;
+    const layout = try PointerLayout.resolve(s, .{ .file = file, .container = record.inst, .name = record.name }, 0);
+    const owner = s.files.by_path.values()[file];
+    const zir = &owner.program.zir;
+    const raw = layout.fields[index].raw;
+    const ptr = try pointer.decode(zir, raw.ty) orelse return error.UnsupportedBody;
+    if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedBody;
+    if (!try Program.generic.Callback.factoryPointer(zir, raw.type_body[0 .. raw.type_body.len - 1], raw.ty)) return error.UnsupportedBody;
+
+    // Parameters carry the factory identity alone. A concrete local also
+    // needs the specialized layout for the address and alignment checks.
+    const src = s.locals.get(rhs) orelse return error.TypeMismatch;
+    const elem: Program.Element = if (src == .record) blk: {
+        var child = raw.*;
+        child.ty = ptr.elem;
+        child.type_body = raw.type_body[0 .. raw.type_body.len - 1];
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const expected = try PointerLayout.factoryRecord(s, s.arena, owner, record.inst, child, &reached);
+        try s.visit(reached.items);
+        if (!src.record.ty.sameType(expected)) return error.TypeMismatch;
+        break :blk .{ .record = src.record.ty };
+    } else blk: {
+        var params: NamedParams = .{ .sema = s, .file = owner, .enclosing = .{ .owner = record.inst, .source = null, .prefix = record.name, .factory = null } };
+        break :blk try params.factoryPointee(ptr.elem.toIndex().?);
+    };
+    return s.recordAddress(rhs, elem, ptr.passing == .writable, false, null, 0);
+}
+
+fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Inst.Ref, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, pointer_only: bool = false, enumeration: ?*const Enum = null, direct_index: ?usize = null } {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .field_ptr) return null;
@@ -25924,11 +25954,12 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
     }
     if (obj != .record) return error.TypeMismatch;
     const r = obj.record;
-    const f = r.ty.fields[try r.ty.fieldIndex(name)];
+    const index = try r.ty.fieldIndex(name);
+    const f = r.ty.fields[index];
     if (f.fixed) return error.UnsupportedBody;
     // Loading a pointer to reach its pointee does not write the containing record.
     if (!r.writable(base) and !(intermediate and f.ty == .record_pointer)) return error.TypeMismatch;
-    return .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = try s.fieldValueType(r.ty, f.ty) };
+    return .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = try s.fieldValueType(r.ty, f.ty), .direct_index = index };
 }
 
 fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores) !void {
@@ -26128,6 +26159,15 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (try s.fieldTarget(store.lhs, false)) |field| {
         if (element != null and field.ty != .scalar and field.ty != .many and field.ty != .optional and field.ty != .optional_record and field.ty != .optional_error and field.ty != .slice) return error.UnsupportedBody;
         if (field.enumeration) |e| return s.storeTag(field.ptr, field.offset, e, store.rhs, 0);
+        if (field.ty == .layout_only) {
+            const index = field.direct_index orelse return error.UnsupportedBody;
+            const addr = try s.factoryFieldAddress(field.record.?, index, store.rhs);
+            const dest = &s.locals.getPtr(field.base).?.record;
+            if (addr.local) try dest.borrowLocal(s.in_loop);
+            if (dest.borrow != .none) s.retention.stores_descriptor = true;
+            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = field.ptr, .offset = field.offset, .value = addr.ptr } } });
+            return;
+        }
         if ((field.ty == .record_pointer or field.ty == .optional_single) and store.rhs != .null_value) {
             // A store through another pointer cannot attach the borrow to its owner.
             const owner = field.record orelse return error.UnsupportedBody;

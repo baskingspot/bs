@@ -2126,6 +2126,59 @@ test "a method borrows the generated record embedded in an incomplete pointee" {
     try testing.expectEqual(11, try mem.load(ptr, 4));
 }
 
+test "factory pointer stores check specialization, const and local lifetime" {
+    const source =
+        \\const cells = @import("cell.zig");
+        \\const M = struct {{ guard: usize, slot: *cells.Cell({s}) }};
+        \\fn set(ctx: *anyopaque, value: *{s}cells.Cell(u32)) void {{
+        \\    const m: *M = @ptrCast(@alignCast(ctx));
+        \\    {s}
+        \\}}
+        \\export fn start() u8 {{
+        \\    const V = struct {{ f: *const fn (*anyopaque, *{s}cells.Cell(u32)) void }};
+        \\    const v: *const V = &.{{ .f = set }};
+        \\    _ = v;
+        \\    return 0;
+        \\}}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = undefined },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(x: T) Self { return .{ .raw = x }; }
+        \\    };
+        \\}
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "i32", "", "m.slot = value;", error.TypeMismatch },
+        .{ "u32", "const ", "m.slot = value;", error.TypeMismatch },
+        .{ "i32", "", "_ = value; var x: cells.Cell(u32) = .init(0); m.slot = &x;", error.TypeMismatch },
+        .{ "u32", "", "_ = value; var x: cells.Cell(u32) = .init(0); m.slot = &x;", error.UnsupportedBody },
+    }) |case| {
+        files[0].bytes = std.fmt.comptimePrint(source, .{ case[0], case[1], case[2], case[1] });
+        try testing.expectError(case[3], s.beginFiles(&files, "start"));
+    }
+    files[0].bytes = std.fmt.comptimePrint(source, .{ "u32", "", "m.slot = value;", "" });
+    try s.beginFiles(&files, "start");
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:set", &mem);
+    const ptr = try mem.alloc(16, 8);
+    const value = try mem.alloc(4, 4);
+    try mem.store(ptr, 8, 77);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    _ = try graph.execute(&.{ ptr, value }, &frames, &scratch, .{ .blocks = 16 }, &mem);
+    try testing.expectEqual(value, try mem.load(ptr + 8, 8));
+    try testing.expectEqual(77, try mem.load(ptr, 8));
+}
+
 test "atomic factory methods retain the packed capture across field edits" {
     const root =
         \\const cells = @import("cell.zig");
