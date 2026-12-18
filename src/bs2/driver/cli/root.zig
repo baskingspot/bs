@@ -32,6 +32,7 @@ pub const usage =
     \\Executable options: -fentry=<export>, -target <triple> (default native), -O Debug
     \\Additional inputs for build-exe, run and test: [file.c | file.cpp | file.o | lib.a]...
     \\For C and C++ sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
+    \\  -isystem dir and -idirafter dir add system and fallback include directories.
     \\  -cflags [flags] -- replaces flags for following sources; -cflags -- clears them.
     \\  Supported: -I, -D, -U, -isystem, -idirafter, -include, -std=, -W warnings.
     \\Freestanding C++ only: use extern "C" interfaces. No libc, C++ runtime, exceptions or RTTI.
@@ -302,6 +303,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             if (i == args.len) return error.MissingArgument;
             c_flags = args[start..i];
             try cc.validateFlags(c_flags);
+        } else if (executable and (std.mem.eql(u8, arg, "-isystem") or std.mem.eql(u8, arg, "-idirafter"))) {
+            i += 1;
+            if (i == args.len or args[i].len == 0 or args[i][0] == '-' or args[i][0] == '@') return error.MissingArgument;
+            try c_options.append(arena, if (std.mem.eql(u8, arg, "-isystem")) .{ .system = args[i] } else .{ .after = args[i] });
         } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
             if (!executable and !library) return error.UnsupportedOption;
             if (arg.len == 2) i += 1;
@@ -373,7 +378,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     // Module.addObject and linkLibrary add an include directory even for a Zig-only link.
     if (c_sources.items.len == 0) for (c_options.items) |option| {
         if (option == .include and listen and (objects.items.len != 0 or archives.items.len != 0)) continue;
-        invalid_arg.* = if (option == .include) "-I" else "-D";
+        invalid_arg.* = option.flag();
         return error.UnsupportedOption;
     };
     if (!listen and (maker.count() != 0 or (is_test and provided_name != null))) return error.UnsupportedOption;
@@ -522,7 +527,9 @@ test "C options keep order and duplicates across source arguments" {
     const a = arena.allocator();
     const b = (try parse(a, &.{ "run", "-Ifirst", "a.c", "-D", "N=1 + 2", "root.zig", "-I", "next dir", "b.c", "-DFLAG", "-Ifirst" })).run;
     try testing.expectEqualDeep(@as([]const cc.Option, &.{ .{ .include = "first" }, .{ .define = "N=1 + 2" }, .{ .include = "next dir" }, .{ .define = "FLAG" }, .{ .include = "first" } }), b.c_options);
-    for ([_][]const u8{ "-I", "-D" }) |flag| {
+    const mixed = (try parse(a, &.{ "build-exe", "a.c", "-idirafter", "late dir", "-DNAME=one", "-isystem", "sys dir", "--dep", "api", "-Mroot=app.zig", "-Mapi=generated/api.zig", "--listen=-" })).build_exe;
+    try testing.expectEqualDeep(@as([]const cc.Option, &.{ .{ .after = "late dir" }, .{ .define = "NAME=one" }, .{ .system = "sys dir" } }), mixed.c_options);
+    for ([_][]const u8{ "-I", "-D", "-isystem", "-idirafter" }) |flag| {
         try testing.expectError(error.MissingArgument, parse(a, &.{ "run", "root.zig", "a.c", flag }));
         for ([_][]const u8{ "", "-Odebug", "@args" }) |bad| try testing.expectError(error.MissingArgument, parse(a, &.{ "run", "root.zig", "a.c", flag, bad }));
         for ([_][]const u8{ "run", "build-exe", "test", "build-obj" }) |cmd| try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "root.zig", flag, "value" }));

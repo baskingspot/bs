@@ -20,8 +20,19 @@ pub const max_fixed_args = 19 + cpp_flags.len;
 
 pub const Option = union(enum) {
     include: []const u8,
+    system: []const u8,
+    after: []const u8,
     /// NAME or NAME=value, without the -D prefix or shell quoting.
     define: []const u8,
+
+    pub fn flag(option: Option) []const u8 {
+        return switch (option) {
+            .include => "-I",
+            .system => "-isystem",
+            .after => "-idirafter",
+            .define => "-D",
+        };
+    }
 };
 
 pub const Source = struct {
@@ -83,9 +94,9 @@ pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, I
     @memcpy(storage[prefix.len..][0..flags.len], flags);
     var i: usize = prefix.len + flags.len;
     for (request.options) |option| {
-        storage[i], storage[i + 1] = switch (option) {
-            .include => |path| .{ "-I", path },
-            .define => |macro| .{ "-D", macro },
+        storage[i] = option.flag();
+        storage[i + 1] = switch (option) {
+            inline else => |value| value,
         };
         i += 2;
     }
@@ -116,15 +127,16 @@ test "Debug argv preserves option order, duplicates and argument boundaries" {
         .source = "src/a file.cpp",
         .object = "out/a.o",
         .depfile = "deps/a.d",
-        .options = &.{ .{ .include = "first dir" }, .{ .define = "N=1 + 2" }, .{ .include = "second" }, .{ .define = "N=1 + 2" } },
+        .options = &.{ .{ .include = "first dir" }, .{ .define = "N=1 + 2" }, .{ .after = "late dir" }, .{ .system = "second" }, .{ .define = "N=1 + 2" } },
         .extra_flags = &.{ "-UN", "-D", "N=3 + 4" },
     };
     const expected = [_][]const u8{
-        "my tools/zig", "c++",                       "-target",        "aarch64-linux-gnu", "-O0",       "-g",          "-fno-omit-frame-pointer",
-        "-fPIC",        "-fsanitize-trap=undefined", "-ffreestanding", "-fno-exceptions",   "-fno-rtti", "-nostdinc++", "-I",
-        "first dir",    "-D",                        "N=1 + 2",        "-I",                "second",    "-D",          "N=1 + 2",
-        "-UN",          "-D",                        "N=3 + 4",        "-MD",               "-MV",       "-MF",         "deps/a.d",
-        "-x",           "c++",                       "-c",             "src/a file.cpp",    "-o",        "out/a.o",
+        "my tools/zig", "c++",                       "-target",        "aarch64-linux-gnu", "-O0",       "-g",             "-fno-omit-frame-pointer",
+        "-fPIC",        "-fsanitize-trap=undefined", "-ffreestanding", "-fno-exceptions",   "-fno-rtti", "-nostdinc++",    "-I",
+        "first dir",    "-D",                        "N=1 + 2",        "-idirafter",        "late dir",  "-isystem",       "second",
+        "-D",           "N=1 + 2",                   "-UN",            "-D",                "N=3 + 4",   "-MD",            "-MV",
+        "-MF",          "deps/a.d",                  "-x",             "c++",               "-c",        "src/a file.cpp", "-o",
+        "out/a.o",
     };
     var storage: [expected.len][]const u8 = undefined;
     @memset(&storage, "unused");
