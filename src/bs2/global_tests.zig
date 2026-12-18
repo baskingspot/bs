@@ -1070,6 +1070,46 @@ test "a file singleton follows imported field layout changes" {
     try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
 }
 
+test "singleton copies imported record constants and defaults from their own file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const Part = @import("child.zig").Part;
+        \\a: Part = .init,
+        \\b: Part,
+        \\c: Part,
+        \\const initial: Self = blk: {
+        \\    const which: Part = if (choose) .init else .other;
+        \\    break :blk .{ .b = which, .c = .{ .n = 4 } };
+        \\};
+        \\var state: Self = .initial;
+        \\export fn start() u8 {
+        \\    state.a.n += 1;
+        \\    return state.a.n * 2 + state.b.n + state.c.n + state.c.extra;
+        \\}
+    ;
+    const part = "pub const Part = struct { n: u8, extra: u8 = ";
+    const values = ", pub const init: Part = .{ .n = 10 }; pub const other: Part = .{ .n = 19 }; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const choose = true;" },
+        .{ .path = "child.zig", .bytes = part ++ "6" ++ values },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const choose = false;";
+    try tests.checkFiles(&s, &files, "start", 51);
+    files[1].bytes = part ++ "256" ++ values;
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    files[1].bytes = part ++ "9" ++ values;
+    try tests.checkFiles(&s, &files, "start", 54);
+    const changed = "9, pub const init: Part = .{ .n = 15 }; pub const other: ";
+    files[1].bytes = part ++ changed ++ "Other = .{ .n = 19 }; }; const Other = struct { n: u8, extra: u8 = 9 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = part ++ changed ++ "Part = .{ .n = 19 }; };";
+    try tests.checkFiles(&s, &files, "start", 64);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "a file record singleton copies a named initializer and relinks its opaque context" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

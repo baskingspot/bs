@@ -1537,7 +1537,7 @@ fn checkGlobalBreak(p: *const Program, body: []const Inst.Index, target: Inst.In
 
 // AstGen refers directly to a const's initializer at each use. Check the
 // entire executed body first, including instructions no field refers to.
-fn globalInit(p: *const Program, body: []const Inst.Index) !Inst.Ref {
+pub fn globalInit(p: *const Program, body: []const Inst.Index) !Inst.Ref {
     const result_ref = try p.result(body);
     const block = if (body.len == 2 and body[0].toRef() == result_ref and p.tag(body[0]) == .block) body[0] else null;
     const init = if (block) |i| p.blockBody(i) else body;
@@ -1652,9 +1652,6 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                 if (child.factory != null and member.ty == .layout_only) continue;
                 if (member.ty == .record_pointer and member.ty.record_pointer.optional) continue;
                 if (member.ty != .scalar or (member.ty.scalar != .integer and member.ty.scalar != .boolean)) return error.UnsupportedSignature;
-                // Nested literals belong to this file. Defaults from a different
-                // file cannot be interpreted in its ZIR.
-                if (member.default_body != null and !std.mem.eql(u8, child.file, p.file_path)) return error.UnsupportedSignature;
             }
             continue;
         }

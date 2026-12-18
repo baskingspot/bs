@@ -172,7 +172,7 @@ const Snapshot = struct {
                 if (root.enclosing != null) return error.UnsupportedDeclaration;
                 if (q.work.contains(root.symbol)) return error.DuplicateSymbol;
                 // References and unreferenced exports share the defining cell.
-                return constant_data.globals(s.arena.allocator(), q.scratch, &s.data, .{
+                return constant_data.globals(s.arena.allocator(), q.scratch, &s.files, &s.data, .{
                     .decl = root,
                     .global = try p.global(root.decl, null, null),
                 });
@@ -534,7 +534,7 @@ const Snapshot = struct {
                         }
                         if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[0..str.literal.len];
                     },
-                    .global => |global| try constant_data.globals(a, scratch, &s.data, .{ .decl = binding.decl, .global = global }),
+                    .global => |global| try constant_data.globals(a, scratch, &s.files, &s.data, .{ .decl = binding.decl, .global = global }),
                     .data => |array| {
                         // Code depends on shape alone. Always link this revision's bytes.
                         const slot = try s.data.getOrPut(a, symbol);
