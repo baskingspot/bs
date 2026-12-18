@@ -222,6 +222,91 @@ test "ZON records observe nested arrays, enum tags and omitted defaults across e
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "empty ZON vectors retain their pointer lane type through generic calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\inline fn length(a: anytype, b: anytype) u8 {
+        \\    return count(@TypeOf(a, b), a, b);
+        \\}
+        \\inline fn count(comptime T: type, a: T, b: T) u8 {
+        \\    _ = a;
+        \\    _ = b;
+        \\    return @typeInfo(T).vector.len;
+        \\}
+        \\export fn main() u8 {
+        \\    const a: @Vector(0, *const u8) = @import("empty.zon");
+        \\    const b: @Vector(0, *const u8) = .{};
+        \\    const c: @Vector(0, ?*const u8) = @import("empty.zon");
+        \\    const d: @Vector(0, ?*const u8) = .{};
+        \\    return length(a, b) + length(c, d);
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "empty.zon", .bytes = ".{}" } }, "main", 0);
+}
+
+test "ZON pointer vectors preserve literal identity and nullable lanes across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn read() u8 {
+        \\    const a: @Vector(3, *const u8) = @import("a.zon");
+        \\    const b: @Vector(3, ?*const u8) = @import("b.zon");
+        \\    const expected: @Vector(3, ?*const u8) = .{ &2, null, &6 };
+        \\    if (b[0] != expected[0] or b[1] != null or b[2] != expected[2]) return 0;
+        \\    return a[0].* + a[1].* + b[2].?.*;
+        \\}
+        \\export fn main() u8 { return read(); }
+    };
+    const b: Session.Source = .{ .path = "b.zon", .bytes = ".{ 2, null, 6 }" };
+    const first = ".{ 3, 9, 2 }";
+    const second = ".{ 3, 4, 2 }";
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ first, 18, 0 }, .{ first, 18, 2 }, .{ first, 18, 2 }, .{ second, 13, 1 },
+    }) |edit| {
+        try helpers.checkFiles(&s, &.{ root, b, .{ .path = "a.zon", .bytes = edit[0] } }, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ ".{ 3, 4 }", error.ArrayLengthMismatch },
+        .{ ".{ 3, null, 2 }", error.TypeMismatch },
+        .{ ".{ 3, 256, 2 }", error.OutOfRange },
+    }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ root, b, .{ .path = "a.zon", .bytes = bad[0] } }, "main"));
+    try helpers.checkFiles(&s, &.{ root, b, .{ .path = "a.zon", .bytes = second } }, "main", 13);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "ZON packed fields use declaration offsets, defaults and union overlays" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn read() u8 {
+        \\    const U = packed union { x: f32, y: u32 };
+        \\    const S = packed struct { x: u3 = 2, y: f32, z: i7 };
+        \\    const u: U = @import("u.zon");
+        \\    const v: S = @import("s.zon");
+        \\    if (u.y != 0x3f000000 or v.y != u.x or v.z != -10) return 0;
+        \\    return v.x;
+        \\}
+        \\export fn main() u8 { return read(); }
+    };
+    const u: Session.Source = .{ .path = "u.zon", .bytes = ".{ .x = 0.5 }" };
+    const first: Session.Source = .{ .path = "s.zon", .bytes = ".{ .z = -10, .y = 0.5 }" };
+    const second: Session.Source = .{ .path = "s.zon", .bytes = ".{ .z = -10, .x = 7, .y = 0.5 }" };
+    try helpers.checkFiles(&s, &.{ root, u, first }, "main", 2);
+    try helpers.checkFiles(&s, &.{ root, u, second }, "main", 7);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, second, .{ .path = "u.zon", .bytes = ".{ .x = 0.5, .y = 1 }" } }, "main"));
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ ".{ .y = 0.5 }", error.MissingMember },
+        .{ ".{ .y = 0.5, .z = -65 }", error.OutOfRange },
+        .{ ".{ .y = 0.5, .z = 1, .z = 2 }", error.Lowering },
+    }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ root, u, .{ .path = "s.zon", .bytes = bad[0] } }, "main"));
+    try helpers.checkFiles(&s, &.{ root, u, second }, "main", 7);
+    // Packed layout and defaults are evaluated again. The caller can replay.
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "ZON lists take their destination type and decoded strings survive replay" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1069,6 +1069,17 @@ const Local = union(enum) {
         return if (v.lane.child().extendedFloat()) v else null;
     }
 
+    // These lanes cannot participate in scalar aggregate coercion. Empty
+    // pointer vectors still have a pointee type despite having no storage.
+    fn exactVector(local: Local) ?Program.Vector {
+        return switch (local) {
+            .indirect_vector => |v| v.ty,
+            .empty_vector => |v| if (v.lane.isPointer()) v else null,
+            .undef => |ty| if (ty == .vector and (ty.vector.indirect() or ty.vector.lane.isPointer())) ty.vector else null,
+            else => null,
+        };
+    }
+
     fn numericVector(local: Local) bool {
         return local.integerVector() or local == .float_vector;
     }
@@ -3854,7 +3865,11 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
         const binding = switch (old.kind) {
             .extern_address, .math, .error_name, .error_base, .error_strings => Binding{ .dependency = old, .decl = s.caller, .reached = &.{} },
             .literal_aggregate => Binding{
-                .dependency = old,
+                .dependency = blk: {
+                    var dep = old;
+                    if (old.kind.literal_aggregate.symbol) |name| dep.kind.literal_aggregate.symbol = try s.symbols.dupe(u8, name);
+                    break :blk dep;
+                },
                 .reached = &.{},
                 // The declaration source read checked the initializer. Rebind
                 // its symbol just as the slot queries rebind their functions.
@@ -7060,6 +7075,13 @@ fn zonDocument(s: *Sema, i: Inst.Index, scalar_pointer: bool) !?*const Zoir {
     return z;
 }
 
+fn zonAddress(s: *Sema, node: Zoir.Node, int: Int, optional: bool) !ir.Ref {
+    if (optional and node == .null) return s.coerce(.{ .literal = 0 }, usize_type);
+    const value = try zonConvert(.{ .integer = int }, try zonLeaf(node));
+    if (value != .integer) return error.TypeMismatch;
+    return s.integerLiteralAddress(int, (try s.constant(value.integer.number, int)).kind.constant);
+}
+
 fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     const p = &s.file.program;
     const dest = pointer.decode(&p.zir, ty) catch null;
@@ -7069,13 +7091,7 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     if (single) {
         const child = try p.scalarCastType(dest.?.elem);
         if (child != .integer or child.integer.bits() == 0) return error.UnsupportedSignature;
-        const layout = child.layout();
-        const value = try zonConvert(child, try zonLeaf(root));
-        if (value != .integer) return error.TypeMismatch;
-        const bits = try s.constant(value.integer.number, child.integer);
-        const bytes = try s.arena.alloc(u8, layout.size);
-        constant_data.writeBits(bytes, bits.kind.constant);
-        const addr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+        const addr = try s.zonAddress(root, child.integer, false);
         return .{ .pointer = .{ .ptr = addr, .ty = child.integer, .writable = false, .local_storage = false } };
     }
     if (root == .enum_literal) {
@@ -7129,12 +7145,26 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     if (try s.literalVector(ref)) |v| {
         const items = try zonItems(root, v.len);
         if (v.len == 0) return .{ .empty_vector = v };
+        if (v.lane == .single_pointer) {
+            const ptr = v.lane.single_pointer;
+            if (ptr.writable or ptr.is_volatile or ptr.child != .scalar or ptr.child.scalar != .integer or ptr.child.scalar.integer.bits() == 0) return error.UnsupportedSignature;
+            const out = try IndirectVector.init(s, v);
+            for (0..v.len) |n| {
+                const addr = try s.zonAddress(items.at(@intCast(n)).get(z), ptr.child.scalar.integer, ptr.optional);
+                try s.storePointerLane(out, n, addr);
+            }
+            return .{ .indirect_vector = out };
+        }
         const lane = try vectorScalar(v);
         const refs = try s.arena.alloc(ir.Ref, v.len);
         for (refs, 0..) |*r, n| r.* = try s.zonBits(items.at(@intCast(n)).get(z), lane);
         return Local.lanes(lane, refs);
     }
     if (root == .array_literal) return error.UnsupportedZonValue;
+    if (try s.localPackedType(ref)) |record| {
+        const value = try s.zonPacked(z, root, record);
+        return value;
+    }
     const elem = try s.recordElement(ref);
     if (elem != .record) return error.TypeMismatch;
     const ptr = try s.stackSpace(elem.layout());
@@ -7231,16 +7261,46 @@ fn storeZonScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, node: 
     _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
 }
 
-fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32, record: *const Program.Record) anyerror!void {
-    const layout = try s.observeRecord(record);
+fn zonFields(s: *Sema, z: *const Zoir, node: Zoir.Node) ![]const aggregate.InitField {
     const count = switch (node) {
         .empty_literal => 0,
         .struct_literal => |v| v.names.len,
         else => return error.TypeMismatch,
     };
     const fields = try s.arena.alloc(aggregate.InitField, count);
-    for (fields, 0..) |*item, n| {
+    for (fields, 0..) |*item, n|
         item.* = .{ .name = node.struct_literal.names[n].get(z), .operand = .none };
+    return fields;
+}
+
+fn zonPacked(s: *Sema, z: *const Zoir, node: Zoir.Node, record: PackedType) !Local {
+    if (record.carrier.bits() > 64) return error.UnsupportedZonValue;
+    const fields = try s.zonFields(z, node);
+    const slots = try s.arena.alloc(PackedInit.Slot, fields.len);
+    var walk: ScalarWalk = .{};
+    var value = try s.packedRecord(record, .{ .file = s.file, .fields = fields, .baseline = s.baseline, .slots = slots }, &walk, 0);
+    try s.visit(walk.reached.items);
+    for (slots, 0..) |slot, n| {
+        const child = node.struct_literal.vals.at(@intCast(n)).get(z);
+        const number: Literal = switch (slot.ty) {
+            .float => |width| try (try zonFloatLeaf(child)).floatBits(width, false),
+            .boolean => @intFromBool((try s.coerceScalar(try zonLeaf(child), .boolean)).boolean),
+            .integer => |int| blk: {
+                const input = try zonConvert(.{ .integer = int }, try zonLeaf(child));
+                if (input != .integer) return error.TypeMismatch;
+                break :blk input.integer.number;
+            },
+            else => return error.UnsupportedZonValue,
+        };
+        try value.put(slot.offset, slot.ty.carrier(), std.math.cast(i128, number) orelse return error.OutOfRange);
+    }
+    return .{ .packed_value = .{ .ty = record, .ref = try s.add(try s.constant(value.raw, record.carrier)) } };
+}
+
+fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32, record: *const Program.Record) anyerror!void {
+    const layout = try s.observeRecord(record);
+    const fields = try s.zonFields(z, node);
+    for (0..fields.len) |n| {
         const field = try record.initField(fields, n);
         if (field.fixed) return error.UnsupportedBody;
         const child = node.struct_literal.vals.at(@intCast(n)).get(z);
@@ -8147,7 +8207,9 @@ fn integerLiteralAddress(s: *Sema, ty: Int, bits: u64) !ir.Ref {
     const layout = (Program.Scalar{ .integer = ty }).layout();
     const bytes = try s.arena.alloc(u8, layout.size);
     constant_data.writeBits(bytes, bits);
-    return s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+    // A ZON pointer and &n of the same type and value share one constant.
+    const symbol = try s.symbols.print(":int:{d}:{x}", .{ @backingInt(ty), bits });
+    return s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{}, .symbol = symbol } }));
 }
 
 fn evaluate(s: *Sema, owner: Files.Decl, root: Inst.Index, node: Ast.Node.Index) !Comptime.Value {
@@ -14557,6 +14619,14 @@ fn pointerLaneOperand(s: *Sema, out: IndirectVector, j: usize, operand: Inst.Ref
     if (operand.toIndex()) |i| if (p.tag(i) == .ptr_from_int and !s.locals.contains(operand)) {
         const addr = try s.expression(p.storeOperands(i).rhs, depth + 1, usize_type);
         return s.storePointerLane(out, j, try s.coerce(addr, usize_type));
+    };
+    if (operand.toIndex()) |i| if (p.tag(i) == .ref and out.ty.lane == .single_pointer) literal: {
+        const ptr = out.ty.lane.single_pointer;
+        if (ptr.writable or ptr.is_volatile or ptr.child != .scalar or ptr.child.scalar != .integer) break :literal;
+        const n = p.integer(referenceBase(p, operand)) catch break :literal;
+        const int = ptr.child.scalar.integer;
+        const addr = try s.integerLiteralAddress(int, (try s.constant(n, int)).kind.constant);
+        return s.storePointerLane(out, j, addr);
     };
     if (s.evaluation.depth != 0) return error.RuntimeArgument;
     const ty = try pointerLane(out.ty.lane);
@@ -30962,15 +31032,14 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .address_array = .{ .len = len, .elem = elem } } };
         }
-        if (args.len > 1 and index == 0 and local == .indirect_vector) {
-            const ty = local.indirect_vector.ty;
+        if (args.len > 1 and index == 0) if (local.exactVector()) |ty| {
             for (args[1..]) |other| {
                 const v = try s.queryOperand(other);
-                if (v != .indirect_vector or !std.meta.eql(ty, v.indirect_vector.ty)) return error.TypeMismatch;
+                if (!std.meta.eql(ty, v.exactVector() orelse return error.TypeMismatch)) return error.TypeMismatch;
             }
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .vector = ty } };
-        }
+        };
         if (args.len > 1 and index == 0) if (try s.aggregatePeer(local)) |lhs| {
             var pair: [2]Program.AggregatePeer = undefined;
             const operands = if (args.len == 2) &pair else try s.arena.alloc(Program.AggregatePeer, args.len);
