@@ -169,6 +169,26 @@ test "wide private returns preserve the sign and check every bit discarded by in
     try tests.checkSource(&s, prefix ++ "export fn start() u64 { return unsigned(-1); }", "start", error.OutOfRange);
 }
 
+test "wide casts and mixed arithmetic use the logical high word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn widen(x: i65) i128 { return x; }
+        \\fn low(x: i128) i65 { return @truncate(x); }
+        \\fn checked(x: i128) u65 { return @intCast(x); }
+        \\fn wrap(x: u65, y: i66) @TypeOf(x, y) { return x +% y; }
+        \\fn sat(comptime T: type, x: T, y: u65) @TypeOf(x, y) { return x +| y; }
+        \\fn mix(x: u65, y: i66) u8 {
+        \\    if (@TypeOf(x + y) != i66) return 2;
+        \\    if (wrap(x, y) != -(1 << 65) or sat(i66, y, x) != (1 << 65) - 1) return 3;
+        \\    return @intFromBool(widen(low(1 << 64)) == -(1 << 64));
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "export fn start() u8 { return mix(checked((1 << 65) - 1), 1); }", "start", 1);
+    try tests.checkSource(&s, prefix ++ "export fn start() u64 { return @truncate(checked(1 << 65)); }", "start", error.OutOfRange);
+    try tests.checkSource(&s, prefix ++ "export fn start() u64 { return @truncate(checked(-1)); }", "start", error.OutOfRange);
+}
+
 test "comptime_int compound assignment grows and shrinks without a fixed width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

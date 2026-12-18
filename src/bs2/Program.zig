@@ -1712,6 +1712,11 @@ pub const TypeValue = union(enum) {
         return if (ty == .ref) intType(ty.ref) else error.UnsupportedSignature;
     }
 
+    fn valueScalar(ty: TypeValue) !Scalar {
+        if (ty.wordPair()) |int| return .{ .integer = int };
+        return ty.scalar();
+    }
+
     pub fn scalar(ty: TypeValue) !Scalar {
         return switch (ty) {
             .ref => |ref| if (floatWidth(ref)) |width| .{ .float = width } else Scalar.fromRef(ref),
@@ -1982,6 +1987,15 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
             signature.result = try p.helperResult(signature, resolver, if (context) |c| c.factory else null, signature.result.type_call, null, &budget) orelse signature.result;
         }
         return signature;
+    }
+    // A result peer query depends on parameters even when all their
+    // types are fixed. Resolve it after placing the parameters too.
+    if (info.ret_ty_is_generic and info.ret_ty_body.len == 2) {
+        const i = info.ret_ty_body[0];
+        if (p.tag(i) == .typeof_builtin or (p.tag(i) == .extended and p.data(i).extended.opcode == .typeof_peer)) {
+            const signature = try generic.decodeAt(p.zir, func, buf, site);
+            return signature;
+        }
     }
     return null;
 }
@@ -2587,15 +2601,21 @@ fn reifiedInt(p: *const Program, ty: generic.Type, sig: *const Signature) !Int {
 }
 
 fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scalar {
+    const scalar = try p.resolveValueType(ty, sig);
+    if (scalar == .integer and scalar.integer.isWordPair()) return error.UnsupportedSignature;
+    return scalar;
+}
+
+fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scalar {
     const args = sig.instance;
     return switch (ty) {
-        .ref => |ref| p.typeValue(ref).scalar(),
+        .ref => |ref| p.typeValue(ref).valueScalar(),
         .reify_int => blk: {
             const int = try p.reifiedInt(ty, sig);
-            if (int.bits() > 64) return error.UnsupportedSignature;
+            if (int.bits() > 128) return error.UnsupportedSignature;
             break :blk .{ .integer = int };
         },
-        .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
+        .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.valueScalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
             .target_cpu, .type_arg, .record_type, .literal, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
@@ -3010,15 +3030,12 @@ pub const Signature = struct {
             if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
-                if (ty == .type_arg) if (ty.type_arg.wordPair()) |int| break :blk .{ .integer = int };
                 if (ty == .type_arg and ty.type_arg == .pointer) {
                     const slice = try Element.Slice.fromInfo(ty.type_arg.pointer);
                     sig.passing[index] = ty.type_arg.pointer.passing();
                     break :blk .{ .integer = slice.elem };
                 }
             }
-            if (param.ty == .ref) if (p.typeValue(param.ty.ref).wordPair()) |int| break :blk .{ .integer = int };
-            if (param.ty == .reify_int) break :blk .{ .integer = try p.reifiedInt(param.ty, sig) };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
@@ -3034,7 +3051,7 @@ pub const Signature = struct {
                     break :blk elem.scalar;
                 };
             }
-            break :blk try p.resolveType(param.ty, sig);
+            break :blk try p.resolveValueType(param.ty, sig);
         };
     }
 
@@ -3143,25 +3160,16 @@ pub const Signature = struct {
             };
             return;
         }
-        const result_int: ?Int = switch (spec.result) {
-            .ref => |ref| p.typeValue(ref).wordPair(),
-            .parameter => |i| blk: {
-                const arg = sig.instance[i];
-                break :blk if (arg == .type_arg and arg.type_arg == .layout_int) arg.type_arg.layout_int else null;
-            },
-            .reify_int => try p.reifiedInt(spec.result, sig),
-            else => null,
-        };
-        if (result_int) |int| if (int.bits() > 64) {
-            if (!int.isWordPair()) return error.UnsupportedSignature;
+        const ty = try p.resolveValueType(spec.result, sig);
+        if (ty == .integer and ty.integer.isWordPair()) {
+            const int = ty.integer;
             sig.result = switch (spec.wrapper) {
                 .plain => .{ .wide = int },
                 .fallible => .{ .error_wide = .{ .payload = int, .errors = set } },
                 .optional => return error.UnsupportedSignature,
             };
             return;
-        };
-        const ty: Scalar = if (result_int) |int| .{ .integer = int } else try p.resolveType(spec.result, sig);
+        }
         sig.result = switch (spec.wrapper) {
             .plain => .{ .scalar = ty },
             .fallible => try Result.errorScalar(ty, set),
@@ -3213,9 +3221,7 @@ pub const Signature = struct {
 
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
         if (sig.passing[index] != .value or sig.error_params.isSet(index)) return error.UnsupportedSignature;
-        const ty = sig.scalars[index];
-        if (ty == .integer and ty.integer.isWordPair()) return error.UnsupportedSignature;
-        return ty;
+        return sig.scalars[index];
     }
 
     pub fn parameter(sig: *const Signature, index: usize) Parameter {
