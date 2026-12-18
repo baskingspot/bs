@@ -7156,7 +7156,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const n = try s.tagInitializer(file, ty, initializer, &walk, null);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
-        .wide, .record, .optional_empty_record, .packed_record, .tagged, .error_union, .optional_many, .many_z => return error.UnsupportedBody,
+        .wide, .vector, .record, .optional_empty_record, .packed_record, .tagged, .error_union, .optional_many, .many_z => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -12524,6 +12524,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const member = ty.fields[try ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start))];
                 if (member.fixed) return error.UnsupportedBody;
                 if (member.ty == .array) return arrayAddress((try s.recordField(obj.record, member, field.lhs, i.toRef())).sequence);
+                if (member.ty == .vector) return .{ .vector_ptr = .{
+                    .slots = try s.vectorField(obj.record, member, field.lhs, i.toRef()),
+                    .is_volatile = false,
+                } };
                 return (FieldAddress{
                     .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
                     .elem = member.ty.addressElement() orelse return error.TypeMismatch,
@@ -12649,6 +12653,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (s.variables.contains(ptr)) return s.loadVariable(ptr);
             if (try s.packedVariable(ptr)) |target| return target.load(s);
             if (try s.packedTarget(ptr, 0)) |target| return target.load(s);
+            if (try s.recordProjection(ptr)) |proj| if (proj.field.ty == .vector) {
+                return s.recordField(proj.record, proj.field, proj.base, ptr);
+            };
             if (s.outer) |outer| if (outer.locals.get(ptr)) |local| {
                 if (local == .packed_value or local == .int_vector or (s.query_depth != 0 and (local == .cursor or local == .tuple_pointer or local == .empty_tuple_ptr))) return (try s.findLocal(ptr)).?;
             };
@@ -15223,6 +15230,11 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (s.sliceAliasAddress(p.data(inst).un_node.operand)) |addr| return .{ .slice_address = addr };
             const local = try s.derefBase(p.data(inst).un_node.operand, depth + 1) orelse return null;
             if (local == .pointer or local == .descriptor or local == .packed_ptr or local == .optional_slot) break :blk local;
+            if (local == .vector_ptr and !local.vector_ptr.is_volatile) {
+                var slots = local.vector_ptr.slots;
+                if (slots.writer != .none) slots.writer = base;
+                break :blk .{ .vector_storage = slots };
+            }
             if (local == .record and local.record.borrow != .none) break :blk local;
             if (local != .sequence or !local.sequence.array_ptr) return null;
             break :blk local;
@@ -15310,7 +15322,10 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     return s.loadRecordPointer(owner, ptr, obj.record.ptr, member.offset, obj.record.borrows_local);
                 }
                 if (member.ty == .tagged) return taggedField(obj.record, member);
-                if (member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .context and member.ty != .slice and member.ty != .slice_string and member.ty != .many_z and member.ty != .array) return null;
+                if (member.ty == .vector and p.tag(inst) == .field_ptr) {
+                    return .{ .vector_storage = try s.vectorField(obj.record, member, field.lhs, base) };
+                }
+                if (member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .context and member.ty != .slice and member.ty != .slice_string and member.ty != .many_z and member.ty != .array and member.ty != .vector) return null;
                 return try s.recordField(obj.record, member, field.lhs, base);
             }
             if (obj != .process) return null;
@@ -17732,13 +17747,19 @@ fn vectorSlots(s: *Sema, ptr: ir.Ref, v: Program.Vector) !Sequence {
     return .{ .ptr = ptr, .elem = .{ .scalar = try vectorScalar(v) }, .len = try s.coerce(.{ .literal = v.len }, usize_type), .array = true };
 }
 
+fn vectorField(s: *Sema, record: RecordValue, field: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Sequence {
+    var slots = try s.vectorSlots(try s.fieldPtr(record.ptr, field.offset), field.ty.vector);
+    if (record.writable(base)) slots.writer = owner;
+    return slots;
+}
+
 fn assignVector(s: *Sema, seq: Sequence, operand: Inst.Ref, depth: u32) !void {
     const p = &s.file.program;
     if (operand.toIndex()) |i| if (!s.locals.contains(operand)) {
         if (p.tag(i) == .splat) return s.fillSplat(seq, i, depth);
         if (p.tag(i) == .array_init) {
             const literal = try p.arrayInit(i);
-            if (literal.ty.toIndex()) |t| if (p.tag(t) == .array_init_elem_type or p.tag(t) == .indexable_ptr_elem_type) {
+            if (literal.ty.toIndex()) |t| if (p.tag(t) == .array_init_elem_type or p.tag(t) == .indexable_ptr_elem_type or p.tag(t) == .struct_init_field_type) {
                 if (literal.operands.len != try seq.fixedLen(s)) return error.ArrayLengthMismatch;
                 return s.storeVector(seq, try s.literalLanes(seq.elem.scalar, literal.operands, depth));
             };
@@ -18510,8 +18531,12 @@ fn literalVector(s: *Sema, ty: Inst.Ref) !?Program.Vector {
     const idx = operand.toIndex() orelse return null;
     // A compound assignment gives .{ ... } the type of the load. Recover
     // its shape from the destination without evaluating the load twice.
-    if (p.tag(idx) == .typeof) {
-        const dst = s.vectorSource(p.data(idx).un_node.operand) orelse return null;
+    if (p.tag(idx) == .typeof or (p.tag(idx) == .extended and p.data(idx).extended.opcode == .inplace_arith_result_ty)) {
+        const ptr = s.resultLocationPtr(idx) catch return null;
+        const dst = s.locals.get(ptr) orelse {
+            const proj = try s.recordProjection(ptr) orelse return null;
+            return if (proj.field.ty == .vector) proj.field.ty.vector else null;
+        };
         if (dst != .vector_storage) return null;
         const seq = dst.vector_storage;
         return (try vectorTypeValue(try seq.fixedLen(s), seq.elem.scalar)).vector;
@@ -19907,6 +19932,11 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             try s.storePair(ptr, offset, value.process.ptr, value.process.len);
         },
         .scalar => |scalar| try s.storeScalar(ptr, offset, scalar, operand, depth),
+        .vector => |v| {
+            const dst = try s.fieldPtr(ptr, offset);
+            if (operand == .undef) return s.poisonElement(dst, .{ .vector = v });
+            try s.assignVector(try s.vectorSlots(dst, v), operand, depth);
+        },
         .wide => |int| {
             if (operand == .undef) return s.poison(try s.fieldPtr(ptr, offset), try s.coerce(.{ .literal = Program.Record.wide_layout.size }, usize_type));
             const value = try s.wideValue(operand, depth + 1, int);
@@ -20322,6 +20352,17 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value);
             },
             .scalar, .wide, .optional, .optional_empty_record, .optional_many, .many_z, .optional_error, .tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .vector => |v| {
+                const p = &s.file.program;
+                if (init_field.operand.toIndex()) |rhs| if (p.tag(rhs) == .validate_ptr_array_init) {
+                    const ptrs = aggregate.Stores.components(&p.zir, rhs);
+                    if (ptrs.len != v.len) return error.ArrayLengthMismatch;
+                    const dst = try s.fieldPtr(ptr, offset + field.offset);
+                    _ = try s.storeArrayElements(dst, .{ .scalar = try v.storageLane() }, ptrs, stores orelse return error.UnsupportedBody, depth + 1);
+                    continue;
+                };
+                try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth);
+            },
             .array => |a| if (init_field.operand != .undef) {
                 const p = &s.file.program;
                 const rhs = init_field.operand.toIndex() orelse return error.TypeMismatch;
@@ -22157,8 +22198,10 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             break :blk addr.vector;
         }
         const tag = p.tag(dest.toIndex() orelse return error.UnsupportedBody);
-        if (tag != .ref_deref and tag != .decl_ref) return error.UnsupportedBody;
+        if (tag != .ref_deref and tag != .decl_ref and tag != .field_ptr) return error.UnsupportedBody;
         const target = try s.localAt(dest, 0) orelse return error.UnsupportedBody;
+        if (target == .vector_storage and target.vector_storage.writer == dest) break :blk target.vector_storage;
+        if (tag == .field_ptr) return error.UnsupportedBody;
         if (target != .sequence or target.sequence.writer == .none) return error.TypeMismatch;
         break :blk target.sequence;
     };
@@ -22222,6 +22265,11 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     };
     if (s.pointerAt(store.lhs) != null) return false;
     const target = try s.localAt(store.lhs, 0) orelse return false;
+    if (target == .vector_storage) {
+        if (target.vector_storage.writer != store.lhs) return error.TypeMismatch;
+        try s.assignVector(target.vector_storage, store.rhs, 0);
+        return true;
+    }
     if (target == .descriptor) {
         _ = try s.storeDescriptor(target.descriptor, 0, store.rhs, 0);
         return true;
@@ -22449,6 +22497,11 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         if (field.ty == .void_value or (field.ty == .scalar and field.ty.scalar.zeroBit())) continue;
         if (field.ty == .wide or field.ty == .slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, 2);
+            continue;
+        }
+        if (field.ty == .vector) {
+            const v = field.ty.vector;
+            try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), try v.storageLane(), v.len);
             continue;
         }
         if (field.ty == .array) {
@@ -23359,14 +23412,19 @@ fn initRecordAt(s: *Sema, dest: RecordValue, inst: Inst.Index, components: *aggr
     }
 }
 
-fn fixedTarget(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record, field: Program.Record.Field } {
+fn recordProjection(s: *Sema, ptr: Inst.Ref) !?struct { record: RecordValue, field: Program.Record.Field, base: Inst.Ref } {
     const projection = s.localProjection(ptr) orelse return null;
     if (projection.obj != .record) return null;
     const record = projection.obj.record.ty;
     const field = record.fields[try record.fieldIndex(projection.name)];
-    if (!field.fixed) return null;
-    if (!projection.obj.record.writable(projection.base)) return error.TypeMismatch;
-    return .{ .record = record, .field = field };
+    return .{ .record = projection.obj.record, .field = field, .base = projection.base };
+}
+
+fn fixedTarget(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record, field: Program.Record.Field } {
+    const proj = try s.recordProjection(ptr) orelse return null;
+    if (!proj.field.fixed) return null;
+    if (!proj.record.writable(proj.base)) return error.TypeMismatch;
+    return .{ .record = proj.record.ty, .field = proj.field };
 }
 
 fn assignMemory(s: *Sema, store: Inst.Bin) !void {
@@ -36071,6 +36129,7 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
     };
     return switch (f.ty) {
         .layout_only, .record_slice, .sentinel_slice, .error_union => error.UnsupportedBody,
+        .vector => |v| s.loadLanes(try s.fieldPtr(record.ptr, f.offset), try v.storageLane(), v.len, false),
         .packed_record => |r| .{ .packed_value = .{
             .ty = try s.packedChild(record.ty, r.inst),
             .ref = try s.add(.{ .width = try f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
@@ -36887,6 +36946,11 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                     const address = try FieldAddress.fromLocal(try s.infer(operand, depth + 1, null));
                     return Operand.typed(usize_type, address.ptr);
                 };
+                // Reading a field's address does not require a writable record.
+                if (try s.recordProjection(operand)) |proj| {
+                    if (proj.field.fixed) return error.UnsupportedBody;
+                    return Operand.typed(usize_type, try s.fieldPtr(proj.record.ptr, proj.field.offset));
+                }
                 if (try s.fieldTarget(operand, false)) |field| return Operand.typed(usize_type, try s.fieldPtr(field.ptr, field.offset));
                 if (try s.localAt(operand, depth + 1)) |local| {
                     if (TupleStorage.get(TupleStorage.address(local))) |t| return Operand.typed(usize_type, t.ptr);
@@ -36913,6 +36977,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 .slice_ptr => |ptr| ptr.ptr,
                 .field_address => |address| address.ptr,
                 .scalar_ptr => |address| address.ptr,
+                .vector_ptr => |address| address.slots.ptr,
                 .packed_ptr => |ptr| ptr.ptr,
                 .pointer => |ptr| ptr.ptr,
                 .sequence => |seq| if (seq.array_ptr) seq.ptr else return error.TypeMismatch,

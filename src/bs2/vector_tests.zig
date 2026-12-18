@@ -11,6 +11,48 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record vector fields preserve alignment, snapshots and neighboring bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { guard: u8, data: @Vector(4, f32), other: @Vector(3, u32) };
+        \\export fn start() u8 {
+        \\    var r = R{ .guard = 97, .data = [_]f32{ 1, 2, 3, 4 }, .other = .{ 11, 21, 31 } };
+        \\    if (@alignOf(R) != 16 or @sizeOf(R) != 48 or @offsetOf(R, "other") != 16) return 1;
+        \\    if (@intFromPtr(&r.other) % 16 != 0) return 2;
+        \\    const saved = r.data;
+        \\    r.data = .{ 5, 6, 7, 8 };
+        \\    r.other[1] = 40;
+        \\    r.other += .{ 0, 2, 0 };
+        \\    if (saved[3] != 4 or r.data[3] != 8) return 3;
+        \\    if (r.other[0] != 11 or r.other[1] != 42 or r.other[2] != 31) return 4;
+        \\    if (r.guard != 97) return 5;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "record vector fields own their lanes across copies and pointer stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const V = @Vector(3, u16);
+        \\    const R = struct { data: V };
+        \\    var r: R = .{ .data = .{ 1, 258, 700 } };
+        \\    const copy = r;
+        \\    const ptr = &r.data;
+        \\    if (@intFromPtr(ptr) == @intFromPtr(&copy.data)) return 3;
+        \\    ptr.* = .{ 5, 30, 300 };
+        \\    const sum = copy.data + ptr.*;
+        \\    if (sum[0] != 6 or sum[1] != 288 or sum[2] != 1000) return 1;
+        \\    ptr.* = @splat(11);
+        \\    if (r.data[2] != 11 or copy.data[2] != 700) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "undefined vector locals use the lanes of the comptime type" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

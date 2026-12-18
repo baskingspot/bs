@@ -342,6 +342,7 @@ fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8,
     if (std.mem.countScalar(u8, prefix, ':') >= alias_limit) return error.NameTooDeep;
     const decl = try p.nestedAlias(.local, decls, p.zir.getDeclaration(member), null);
     const body = try p.invariantBody(decl.value_body.?);
+    if (try p.vectorField(try p.result(body))) |ty| return ty;
     if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.UnsupportedSignature;
     const child = body[0];
     if (p.tag(child) == .decl_val) {
@@ -426,6 +427,14 @@ pub fn optionalRecordPointer(p: *const Program, f: aggregate.Field, container: I
     };
     if (f.default_body) |init| if (init.len != 1 or try p.result(init) != .null_value) return error.UnsupportedSignature;
     return .{ .record_pointer = .{ .target = target, .writable = ptr.passing == .writable, .optional = true } };
+}
+
+fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .vector_type) return null;
+    const v = try p.literalVector(i);
+    _ = try v.storageLane();
+    return .{ .vector = v };
 }
 
 fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
@@ -546,17 +555,16 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             return p.singleVariant(arena, inst, p.zir.nullTerminatedString(field.name), ty, layout);
         },
         .closure_get => {
-            if (prefix.len != 0 and f.default_body == null) {
-                const slot = p.data(inst).extended.small;
-                const capture = p.zir.getStructDecl(container).captures[slot].unwrap();
-                if (capture == .instruction) if (try generic.fixedArray(p.zir, &.{capture.instruction}, capture.instruction.toRef(), &.{})) |array| {
+            const capture = p.zir.getStructDecl(container).captures[p.data(inst).extended.small].unwrap();
+            if (capture == .instruction and f.default_body == null) {
+                if (try p.vectorField(capture.instruction.toRef())) |ty| return ty;
+                if (prefix.len != 0) if (try generic.fixedArray(p.zir, &.{capture.instruction}, capture.instruction.toRef(), &.{})) |array| {
                     const fixed = try Signature.fixedArray(&.{}, p, array);
                     return .{ .array = .{ .elem = .{ .scalar = fixed.elem }, .len = fixed.len } };
                 };
             }
             if (try p.capturedRecord(container, f.ty, parent)) |record| return .{ .record = record };
             if (!f.fixed and f.default_body == null) {
-                const capture = p.zir.getStructDecl(container).captures[p.data(inst).extended.small].unwrap();
                 if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .struct_decl) {
                     const child = p.zir.getStructDecl(capture.instruction);
                     if (child.layout == .@"packed" and child.field_names.len == 1 and child.backing_int_type_body == null) {
@@ -605,7 +613,11 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         return .{ .record = try p.namedRecord("", .main_struct_inst) orelse return error.UnsupportedSignature };
     if ((f.fixed or f.default_body == null) and body.len == 2 and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .struct_decl)
         return .{ .record = try p.pointedRecord(f.ty) };
-    if (f.default_body == null) if (try p.sliceField(body, try p.result(body))) |slice| return slice;
+    if (f.default_body == null) {
+        const ref = try p.result(body);
+        if (try p.vectorField(ref)) |ty| return ty;
+        if (try p.sliceField(body, ref)) |slice| return slice;
+    }
     if (body.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(body)) };
     if (body.len == 2 and try p.result(body) == body[0].toRef() and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl)
         return .{ .tagged = try p.taggedField(name, body[0]) };
@@ -813,6 +825,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // default. Resolve that capture when evaluating the default, not here.
         if (item == .nested and (parent != null or (container.name_strategy == .anon and container.layout == .auto and container.field_default_body_lens != null))) continue;
         if (name.len != 0 and item == .instruction and p.tag(item.instruction) == .array_type) continue;
+        if (item == .instruction and p.tag(item.instruction) == .vector_type) continue;
         if (item != .instruction or p.tag(item.instruction) != .extended or p.data(item.instruction).extended.opcode != .struct_decl) break false;
     } else true;
     const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl or local_types) catch return null;
@@ -853,7 +866,10 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .{ .wide = p.typeValue(f.ty).wordPair().? }
         else if (f.type_body.len == 1)
             .{ .scalar = Scalar.fromRef(f.ty) catch return null }
-        else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type_sentinel) blk: {
+        else if (p.vectorField(f.ty) catch return null) |ty| blk: {
+            if (f.default_body != null) return null;
+            break :blk ty;
+        } else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type_sentinel) blk: {
             if (f.fixed) return null;
             if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) {
                 const init = (try p.result(body)).toIndex() orelse return null;
@@ -943,6 +959,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .tagged => |t| t.layout,
             .wide => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
+            .vector => |v| try v.layout(),
             .array => |a| try a.elem.layout().array(try Array.storageCount(a.len, a.sentinel)),
             .optional => |payload| try payload.optionalLayout(),
             .optional_empty_record => .{ .size = 1, .alignment = 1 },
@@ -1252,6 +1269,7 @@ pub const Record = struct {
         callback: CallbackField,
         scalar: Scalar,
         wide: Int,
+        vector: Vector,
         array: FieldArray,
         optional: Payload,
         optional_empty_record: *const Record,
@@ -1337,7 +1355,7 @@ pub const Record = struct {
                 .optional_error => .word,
                 .optional_empty_record => .byte,
                 .tag => |backing| storageWidth(backing.ty),
-                .wide, .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
+                .wide, .optional, .tagged, .record, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }
     };
