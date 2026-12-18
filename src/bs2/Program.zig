@@ -2084,6 +2084,10 @@ pub const Enclosing = struct {
 };
 
 pub const IntVector = struct { lane: Int, refs: []const ir.Ref };
+pub const Wide = struct { ty: Int, lo: ir.Ref, hi: ir.Ref };
+// A splat stores one pair so expanding a call or mapping a unary operation
+// does not emit the same two-word computation once per logical lane.
+pub const WideVector = struct { len: u32, lanes: []const Wide };
 
 // A typed undefined argument has specialization identity but no readable bits.
 pub const ScalarArgument = struct { ty: Scalar, bits: ?u64 };
@@ -2141,7 +2145,7 @@ pub const Argument = union(enum) {
     inline_tuple: ?ir.Ref,
     inline_struct: StructFields,
     inline_mask: ir.Ref,
-    inline_vector: IntVector,
+    inline_vector: union(enum) { small: IntVector, wide: WideVector },
     enum_arg: []const u8,
     null_enum,
     tuple: []const Field,
@@ -3178,6 +3182,22 @@ pub const Signature = struct {
         sig.error_params.set(index);
         sig.aggregate_info[index] = .{ .error_type = null };
         return .{ .integer = .usize };
+    }
+
+    pub fn dependentVector(sig: *const Signature, p: *const Program, decl: Decl, param: generic.Parameter, index: usize) !?Vector {
+        if (param.is_comptime or param.ty != .ref or param.optional) return null;
+        const i = param.ty.ref.toIndex() orelse return null;
+        if (p.tag(i) != .vector_type) return null;
+        const args = p.storeOperands(i);
+        const func = (try p.result(decl.value_body.?)).toIndex().?;
+        const params = p.zir.getFnInfo(func).param_body[0..index];
+        for (params) |param_inst| {
+            if (args.lhs == param_inst.toRef() or args.rhs == param_inst.toRef()) break;
+        } else return null;
+        const instance = sig.instance[0..index];
+        const len = try dimension(instance, p, params, args.lhs, 0);
+        const child = try arrayTypeValue(instance, p, params, args.rhs);
+        return .{ .len = std.math.cast(u32, len) orelse return error.OutOfRange, .lane = try child.vectorLane() };
     }
 
     pub fn vectorLane(sig: *Signature, index: usize, v: Vector) !Scalar {

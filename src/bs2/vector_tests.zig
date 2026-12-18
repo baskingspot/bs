@@ -8,6 +8,64 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+const bool_bits =
+    \\fn bits(comptime T: type, a: []const T) u8 {
+    \\    var result: u8 = 0;
+    \\    for (a) |b| result = result * 2 + @as(u8, @intFromBool(b));
+    \\    return result;
+    \\}
+    \\
+;
+
+test "integer comparisons produce independent bool arrays in lane order" {
+    inline for (.{ "<", "<=", "==", "!=", ">=", ">" }, .{ 9, 13, 4, 11, 6, 2 }) |op, expected| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkSource(&s, bool_bits ++ std.fmt.comptimePrint(
+            \\fn probe(x: i32) u8 {{
+            \\    var a: @Vector(4, i32) = .{{ x, -1, 0, 42 }};
+            \\    const b: @Vector(4, i32) = .{{ 0, -1, -1, 43 }};
+            \\    const result: [4]bool = a {s} b;
+            \\    a[0] = 0;
+            \\    return bits(bool, &result);
+            \\}}
+            \\export fn main() u8 {{ return probe(-2147483648); }}
+        , .{op}), "main", expected);
+    }
+}
+
+test "boolean operators compose with comparison results across all four input pairs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, bool_bits ++
+        \\fn probe(x: i32) u8 {
+        \\    const a: @Vector(4, i32) = .{ x, -1, 0, 42 };
+        \\    const b: @Vector(4, i32) = .{ 0, -1, -1, 43 };
+        \\    const lt: @Vector(4, bool) = a < b;
+        \\    var p: @Vector(4, bool) = [4]bool{false, false, true, true};
+        \\    const q: @Vector(4, bool) = .{true, false, true, false};
+        \\    const both: [4]bool = p & q;
+        \\    const either: [4]bool = p | q;
+        \\    const diff = p ^ q;
+        \\    p[0] = true;
+        \\    if (bits(bool, &both) != 2 or bits(bool, &either) != 11) return 6;
+        \\    if (!@reduce(.And, diff == lt)) return 7;
+        \\    if (bits(bool, &@as([4]bool, ~diff)) != 6) return 8;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return probe(-2147483648); }
+    , "main", 0);
+}
+
+test "boolean vector operators reject different lengths and integer lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const start = "export fn main() u8 { const a = @Vector(2, bool){true, false}; const b = a ";
+    const end = "; return @intFromBool(b[0]); }";
+    try testing.expectError(error.TypeMismatch, s.begin(start ++ "^ @Vector(2, u1){1, 0}" ++ end, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(start ++ "== @Vector(3, bool){true, false, true}" ++ end, "main"));
+}
+
 test "integer vector bits use logical widths and preserve lane order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -32,6 +90,53 @@ test "integer vector bits use logical widths and preserve lane order" {
         \\    return 0;
         \\}
         \\export fn main() u8 { return probe(-16); }
+    , "main", 0);
+}
+
+test "dependent vector parameters preserve both words and widen count lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, comptime n: u32, x: @Vector(n, T), expected: @Vector(n, u32)) u8 {
+        \\    const l = @clz(x);
+        \\    const r = @ctz(x);
+        \\    const p = @popCount(x);
+        \\    if (l[0] != expected[0] or l[1] != expected[1] or l[2] != expected[2]) return 1;
+        \\    if (r[0] != 65 or r[1] != 64 or r[2] != 1) return 2;
+        \\    if (p[0] != 0 or p[1] != 1 or p[2] != 64) return 3;
+        \\    const rev = @bitReverse(x);
+        \\    const inv = ~x;
+        \\    if (rev[1] != 1 or inv[2] != 1) return 4;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 {
+        \\    const x = @Vector(3, i65){ 0, -18446744073709551616, -2 };
+        \\    const e = @Vector(3, u7){ 65, 0, 0 };
+        \\    if (comptime check(i65, 3, x, e) != 0) return 5;
+        \\    return check(i65, 3, x, e);
+        \\}
+    , "main", 0);
+}
+
+test "vector bit operations exclude padding and handle zero-width lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: i24) u8 {
+        \\    const v = @Vector(2, i24){ x, 0x123456 };
+        \\    const swapped = @byteSwap(v);
+        \\    const reversed = @bitReverse(v);
+        \\    if (swapped[0] != -65537 or swapped[1] != 0x563412) return 1;
+        \\    if (reversed[0] != 0x7fffff or reversed[1] != 0x6a2c48) return 2;
+        \\    const z: @Vector(3, u0) = @splat(0);
+        \\    const counts = @clz(@ctz(@popCount(z)));
+        \\    if (counts[2] != 0) return 3;
+        \\    const w = @as(@Vector(64, u128), @splat(0x10000000000000000));
+        \\    const leading = @clz(w);
+        \\    if (leading[63] != 63) return 4;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return probe(-2); }
     , "main", 0);
 }
 
@@ -1232,7 +1337,7 @@ test "a vector reduction cannot read adjacent storage or reinterpret other lanes
     const mask = "export fn main() u8 { const v: @Vector(16, u8) = @splat(1); const matches = v == v; ";
     try testing.expectError(error.InvalidBitCast, s.begin(mask ++ "return @bitCast(matches); }", "main"));
     try testing.expectError(error.UnsupportedCondition, s.begin(mask ++ "if (matches) return 1; return 0; }", "main"));
-    try testing.expectError(error.UnsupportedVectorValue, s.begin("export fn main() u8 { const v: @Vector(4, u8) = @splat(1)" ++ suffix, "main"));
+    try tests.checkSource(&s, "export fn main() u8 { const v: @Vector(4, u8) = @splat(1)" ++ suffix, "main", 1);
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@Vector(8, u8) = a[0..7].*" ++ suffix, "main"));
     try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { const v: @Vector(8, u8) = @splat(1); return @intFromBool(@reduce(.Or, v == @as(@Vector(16, u8), @splat(1)))); }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(mask ++ "return @bitCast(@as(@Vector(8, bool), matches)); }", "main"));
