@@ -20,6 +20,7 @@ test "private float words stay out of root scalar reads and generic tuples" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try testing.expectError(error.UnsupportedSignature, s.begin("const n: f32 = 1; export fn main() u8 { return @intFromFloat(n); }", "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("const n = @as(f64, 1); export fn main() u8 { return @intFromFloat(n); }", "main"));
     try testing.expectError(error.UnsupportedExpression, s.begin("fn first(x: anytype) u8 { return @intFromFloat(x[0]); } export fn main() u8 { return first(.{@as(f32, 1)}); }", "main"));
 }
 

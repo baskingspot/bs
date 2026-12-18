@@ -160,7 +160,8 @@ pub const Decl = struct {
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .string => |bytes| try name.writer.print("s{x}:", .{bytes}),
             .value_arg => |v| switch (v.ty) {
-                .optional, .float => return error.UnsupportedSignature,
+                .optional => return error.UnsupportedSignature,
+                .float => |width| try name.writer.print("vr{d}:{d}", .{ @backingInt(width), v.bits }),
                 .boolean => try name.writer.print("vb{d}", .{v.bits}),
                 .integer => |int| try name.writer.print("vi{d}:{d}", .{ @backingInt(int), v.bits }),
             },
@@ -172,7 +173,8 @@ pub const Decl = struct {
 
     fn writeScalar(writer: *Io.Writer, ty: Program.Scalar) !void {
         switch (ty) {
-            .optional, .float => return error.UnsupportedSignature,
+            .optional => return error.UnsupportedSignature,
+            .float => |width| try writer.print("r{d}", .{@backingInt(width)}),
             .boolean => try writer.writeByte('b'),
             .integer => |int| try writer.print("i{d}", .{@backingInt(int)}),
         }

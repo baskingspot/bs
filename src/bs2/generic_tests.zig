@@ -6,6 +6,30 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic floats preserve precision and signed zero across specializations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(comptime T: type, x: T) T { return identity(x) + 1.0; }
+        \\fn identity(x: anytype) @TypeOf(x) { return x; }
+        \\fn bits(comptime x: f32) u32 { return @bitCast(x); }
+        \\fn width(comptime T: type) u8 { return @bitSizeOf(T); }
+        \\export fn start() u8 {
+        \\    if (add(f32, 16777216.0) != 16777216.0) return 1;
+        \\    if (add(f64, 16777216.0) != 16777217.0) return 2;
+        \\    if (bits(0.0) != 0 or bits(-0.0) != 0x80000000) return 3;
+        \\    return width(f32) + width(f64);
+        \\}
+    , "start", 96);
+    inline for (.{ "?T", "!T" }, .{ "orelse", "catch" }) |result, fallback| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(
+            "fn wrap(comptime T: type, x: T) " ++ result ++ " { return x; }" ++
+                "export fn start() u8 { return @intFromFloat(wrap(f32, 1) " ++ fallback ++ " 0); }",
+            "start",
+        ));
+    }
+}
+
 test "mixed generic arguments leave the seventh slot for the wide optional status" {
     const body =
         \\fn number(comptime T: type, x: T, y: f32) f64 {
@@ -1062,7 +1086,7 @@ test "forwarded type arguments and unsupported generic work" {
     try testing.expectError(error.UnsupportedSignature, session.compile("fn id(comptime _: type, x: anytype) @TypeOf(x + 1) { return x; }\n" ++ wrap ++ caller, "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile(id ++
         "export fn start() u8 { return id(blk: { @compileLog(\"stop\"); break :blk u8; }, 1); }", "start"));
-    inline for (.{ "i5", "u65", "f32" }) |ty| {
+    inline for (.{ "i5", "u65", "f16", "f80", "f128" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, session.compile(
             "fn ignore(comptime _: type) u8 { return 1; } export fn start() u8 { return ignore(" ++ ty ++ "); }",
             "start",

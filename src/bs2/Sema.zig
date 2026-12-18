@@ -1260,7 +1260,12 @@ const LayoutQuery = struct {
         } else try q.sema.boundType(ref);
         if (ty.is(.void_type) or (ty == .small and ty.small == Program.zero_bit)) return .{ .layout = .{ .size = 0, .alignment = 1 }, .bits = 0 };
         const t = try ty.scalar();
-        return .{ .layout = t.layout(), .bits = if (t == .boolean) 1 else t.integer.bits() };
+        return .{ .layout = t.layout(), .bits = switch (t) {
+            .boolean => 1,
+            .integer => |int| int.bits(),
+            .float => |width| @backingInt(width),
+            .optional => unreachable,
+        } };
     }
 
     fn valueOf(q: LayoutQuery, i: Inst.Index, depth: u32) !u64 {
@@ -1304,6 +1309,7 @@ fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, walk: *Sca
 }
 
 fn coerceScalar(s: *Sema, value: ScalarValue, ty: ?Program.Scalar) !ScalarValue {
+    if (ty != null and ty.? == .float) return error.UnsupportedSignature;
     if (value == .type_value) return if (ty == null) value else error.TypeMismatch;
     if (value == .boolean) {
         if (ty != null and ty.? != .boolean) {
@@ -4437,7 +4443,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
                     }
                     break :blk .{ .tuple = shape };
                 }
-                const ty, const ref = try value.scalarArgument();
+                const ty, const ref = try s.localWord(value);
                 inferred = ref;
                 break :blk .{ .inferred = ty };
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;

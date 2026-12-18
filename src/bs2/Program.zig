@@ -578,7 +578,7 @@ pub const TypeValue = union(enum) {
 
     pub fn scalar(ty: TypeValue) !Scalar {
         return switch (ty) {
-            .ref => |ref| Scalar.fromRef(ref),
+            .ref => |ref| if (floatWidth(ref)) |width| .{ .float = width } else Scalar.fromRef(ref),
             .small => |int| .{ .integer = int },
         };
     }
@@ -671,7 +671,7 @@ pub const ScalarPeers = struct {
 fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scalar {
     const args = sig.instance;
     return switch (ty) {
-        .ref => |ref| if (floatWidth(ref)) |width| .{ .float = width } else p.typeValue(ref).scalar(),
+        .ref => |ref| p.typeValue(ref).scalar(),
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
             .type_arg, .literal, .string, .inline_tuple, .tuple, .void_value, .function => error.UnsupportedSignature,
@@ -808,9 +808,7 @@ pub const Signature = struct {
         }
         sig.scalars[index] = if (param.is_comptime) blk: {
             if (arg != .value_arg) return error.UnsupportedSignature;
-            const ty = try p.resolveType(param.ty, sig);
-            if (ty == .float) return error.UnsupportedSignature;
-            break :blk ty;
+            break :blk try p.resolveType(param.ty, sig);
         } else if (param.ty == .any_type) blk: {
             if (arg != .inferred) return error.UnsupportedSignature;
             break :blk arg.inferred;
