@@ -241,6 +241,59 @@ test "optional arrays snapshot the payload and keep writes on the taken path" {
     , "start", error.ReachedUnreachable);
 }
 
+test "optional payload addresses alias static records across replacement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Foo = struct { a: i32 };
+        \\        var global: ?Foo = null;
+        \\        pub fn get() anyerror!*Foo { return &global.?; }
+        \\    };
+        \\    S.global = S.Foo{ .a = 13 };
+        \\    const p = S.get() catch unreachable;
+        \\    const old = S.global;
+        \\    if (p.a != 13) unreachable;
+        \\    S.global = S.Foo{ .a = 29 };
+        \\    const q = S.get() catch unreachable;
+        \\    p.a += 7;
+        \\    if (old.?.a != 13) unreachable;
+        \\    return @intCast(q.a);
+        \\}
+    , "start", 36);
+    try tests.checkSource(&s,
+        \\const Foo = struct { a: i32 };
+        \\var global: ?Foo = null;
+        \\export fn start() u8 {
+        \\    const p = &global.?;
+        \\    _ = p;
+        \\    return 0;
+        \\}
+    , "start", error.ReachedUnreachable);
+}
+
+test "optional payload addresses retain the caller's storage and pointer alignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn update(p: *align(1) ?u32) void {
+        \\    comptime if (@TypeOf(&p.*.?) != *align(1) u32) @compileError("alignment");
+        \\    const q = &p.*.?;
+        \\    q.* = p.*.? + 17;
+        \\}
+        \\fn read(p: *align(2) const ?u32) u32 {
+        \\    comptime if (@TypeOf(&p.*.?) != *align(2) const u32) @compileError("const alignment");
+        \\    return p.*.?;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: ?u32 = 10;
+        \\    update(&x);
+        \\    return @intCast(read(&x));
+        \\}
+    , "start", 27);
+}
+
 test "optional locals keep presence separate from payload writes" {
     var s = Session.init(gpa);
     defer s.deinit();

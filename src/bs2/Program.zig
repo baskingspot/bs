@@ -1637,8 +1637,8 @@ pub const Array = struct {
 
 pub const Global = struct {
     ty: Element,
-    // For pointer slots ty describes the pointee, not the stored words.
-    indirect: ?pointer.Passing,
+    // ty describes the value, optional payload or pointer's pointee.
+    storage: union(enum) { direct, optional_record, pointer: pointer.Passing },
     operand: Inst.Ref,
     owner: ?Inst.Index,
     alignment: ?std.mem.Alignment,
@@ -1651,9 +1651,21 @@ pub const Global = struct {
     initializer: ?usize = null,
 
     pub fn scalar(g: Global) !Scalar {
-        return if (g.indirect == null and g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
+        return if (g.storage == .direct and g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
     }
 };
+
+fn storageRecord(p: *const Program, child: Inst.Ref, owner: ?Inst.Index) !*const Record {
+    const record = if (names.isThis(&p.zir, child)) try p.recordType(owner orelse .main_struct_inst) else named: {
+        const name = try p.declName(child);
+        if (owner) |scope| if (try names.findMember(&p.zir, .checked, p.zir.typeDecls(scope), name)) |member|
+            break :named try p.recordType(try p.recordDecl(p.zir.getDeclaration(member)));
+        break :named try p.argumentRecord(name);
+    };
+    const ty = record orelse return error.UnsupportedSignature;
+    if (ty.hasBorrow(.any)) return error.UnsupportedSignature;
+    return ty;
+}
 
 pub fn localUndefined(p: *const Program, decl: Decl, declared: Inst.Ref, owner: Inst.Index) !Global {
     const body = decl.type_body.?;
@@ -1665,18 +1677,10 @@ pub fn localUndefined(p: *const Program, decl: Decl, declared: Inst.Ref, owner: 
     }
     const elem: Element = if (child.toIndex() == null)
         .{ .scalar = .{ .integer = try intType(child) } }
-    else blk: {
-        const record = if (names.isThis(&p.zir, child)) try p.recordType(owner) else named: {
-            const name = try p.declName(child);
-            const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name) orelse break :named try p.argumentRecord(name);
-            break :named try p.recordType(try p.recordDecl(p.zir.getDeclaration(member)));
-        };
-        const ty = record orelse return error.UnsupportedSignature;
-        if (ty.hasBorrow(.any)) return error.UnsupportedSignature;
-        break :blk .{ .record = ty };
-    };
+    else
+        .{ .record = try p.storageRecord(child, owner) };
     if (ptr) |info| if (!info.passing.isSingle() and elem != .scalar) return error.UnsupportedSignature;
-    return .{ .ty = elem, .indirect = if (ptr) |info| info.passing else null, .operand = .undef, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+    return .{ .ty = elem, .storage = if (ptr) |info| .{ .pointer = info.passing } else .direct, .operand = .undef, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
 }
 
 pub const StaticPointer = struct {
@@ -1725,7 +1729,7 @@ fn scalarGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declare
     };
     return .{
         .ty = .{ .scalar = if (p.countType(declared)) |int| .{ .integer = int } else try Scalar.fromRef(declared) },
-        .indirect = null,
+        .storage = .direct,
         .operand = operand,
         .owner = null,
         .alignment = try p.declAlignment(decl),
@@ -1938,10 +1942,18 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     const ty = if (decl.type_body) |annotation| blk: {
         const declared = try p.result(annotation);
         if (annotation.len == 1) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
+        if (annotation.len == 3 and declared == annotation[1].toRef() and p.tag(annotation[1]) == .optional_type and
+            p.data(annotation[1]).un_node.operand == annotation[0].toRef() and p.tag(annotation[0]) == .decl_val and
+            decl.kind == .@"var" and body.len == 1 and operand == .null_value)
+        {
+            const record = try p.storageRecord(annotation[0].toRef(), owner);
+            if (record.layout.size == 0) return error.UnsupportedSignature;
+            return .{ .ty = .{ .record = record }, .storage = .optional_record, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+        }
         if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
             if (try pointer.decode(&p.zir, declared)) |outer| {
                 if (outer.passing == .many) if (try pointer.decode(&p.zir, outer.elem)) |inner| {
-                    return .{ .ty = .{ .address = try .decode(inner) }, .indirect = outer.passing, .operand = operand, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
+                    return .{ .ty = .{ .address = try .decode(inner) }, .storage = .{ .pointer = outer.passing }, .operand = operand, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
                 };
             }
         }
@@ -1965,7 +1977,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     else
         null;
     if (resolved) |elem| if (elem == .union_storage) {
-        return .{ .ty = elem, .indirect = null, .operand = try p.scalarBody(body), .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
+        return .{ .ty = elem, .storage = .direct, .operand = try p.scalarBody(body), .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
     };
     const record = (if (resolved) |elem|
         elem.record
@@ -2006,7 +2018,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         tag_count += 1;
     }
     const tags = if (@TypeOf(resolver) != @TypeOf(null) and tag_count != 0) try resolver.globalTags(record, value.operand, tag_count) else &.{};
-    return .{ .ty = .{ .record = record }, .indirect = null, .operand = value.operand, .owner = owner, .alignment = null, .read_only = decl.kind == .@"const", .tags = tags, .evaluated = value.evaluated, .initializer = initializer };
+    return .{ .ty = .{ .record = record }, .storage = .direct, .operand = value.operand, .owner = owner, .alignment = null, .read_only = decl.kind == .@"const", .tags = tags, .evaluated = value.evaluated, .initializer = initializer };
 }
 
 fn fileType(p: *const Program, ty: Inst.Ref) !bool {
@@ -4048,11 +4060,14 @@ pub fn scalarOption(p: *const Program, ty: Scalar, ref: Inst.Ref) !Option.Value 
 }
 
 fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?struct { ty: pointer.Aligned, alignment: std.mem.Alignment } {
-    if (body.len != 2 and body.len != 3) return null;
+    if (body.len < 2 or body.len > 4) return null;
     const last = body[body.len - 2];
     if (ref != last.toRef() or p.tag(last) != .ptr_type or !p.data(last).ptr_type.flags.has_align) return null;
     const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
-    if (body.len == 3 and ptr.alignment != body[0].toRef()) return error.UnsupportedSignature;
+    for (body[0 .. body.len - 2]) |i| {
+        if (ptr.alignment == i.toRef()) continue;
+        if (ptr.child != i.toRef() or p.tag(i) != .optional_type) return error.UnsupportedSignature;
+    }
     return .{ .ty = ptr, .alignment = try pointer.byteAlignment(try p.integer(ptr.alignment)) };
 }
 
@@ -6007,10 +6022,8 @@ fn errorSingle(p: *const Program, ptr: pointer.Type, set: ?ErrorSet, resolver: a
                 break :child try p.optionalChild(container.toRef(), resolver);
             }
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(elem) == .decl_val) if (resolver.enclosing) |e| {
-                if (try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ptr.elem))) |idx| {
-                    const container = namespace.container(&p.zir, p.zir.getDeclaration(idx)) orelse return error.UnsupportedSignature;
-                    break :child try p.optionalChild(container.toRef(), resolver);
-                }
+                if (try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ptr.elem)) != null)
+                    break :child try resolver.pointerIdentity(ptr.elem);
             };
             break :child try p.optionalChild(ptr.elem, resolver);
         };
@@ -6402,6 +6415,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if ((index != 0 and passing == .value) or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
+            if (try p.optionalPayload(ref)) |payload| {
+                if (payload.scalar().zeroBit()) return error.UnsupportedSignature;
+                break :blk .{ .scalar = .{ .optional = payload } };
+            }
             if (ref == .bool_type or floatWidth(ref) != null) break :blk .{ .scalar = try singleChild(ref, passing) };
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
