@@ -623,20 +623,26 @@ test "listener retries publication after an edit, independent of earlier diagnos
     try testing.expectEqual(first, reverted);
 }
 
-test "check-only listener watches a dependency's embedded file and hashes bytes after NUL" {
+test "check-only replies replace watches across failed updates and hash bytes after NUL" {
     const testing = std.testing;
     const Replay = struct {
         const Self = @This();
 
-        blob: ?[]const u8,
+        lib: enum { missing, broken, plain, embeds } = .embeds,
+        blob: ?[]const u8 = "\x00\xff",
 
         fn readSource(h: Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
             if (std.mem.eql(u8, path, "src/app.zig"))
                 return gpa.dupeSentinel(u8, "pub fn main() u8 { return @import(\"lib\").first(); }", 0);
-            if (std.mem.eql(u8, path, "vendor/lib.zig")) return gpa.dupeSentinel(u8,
+            if (std.mem.eql(u8, path, "vendor/lib.zig")) return gpa.dupeSentinel(u8, switch (h.lib) {
+                .missing => return error.FileNotFound,
+                .broken => "pub fn first() u8 { @compileError(\"stop\"); }",
+                .plain => "pub fn first() u8 { return 0; }",
+                .embeds =>
                 \\const data = @embedFile("assets/data.bin");
                 \\pub fn first() u8 { return data[0]; }
-            , 0);
+                ,
+            }, 0);
             try testing.expectEqualStrings("vendor/assets/data.bin", path);
             return gpa.dupeSentinel(u8, h.blob orelse return error.FileNotFound, 0);
         }
@@ -661,28 +667,78 @@ test "check-only listener watches a dependency's embedded file and hashes bytes 
     try command.build_exe.graph.locate(args.allocator(), "/work");
     var session = Session.init(testing.allocator);
     defer session.deinit();
-    // Only the first byte is used, so hashing just the return value would miss this edit.
-    const original = "\x00\xff";
-    var digests: std.ArrayList(std.Build.Cache.BinDigest) = .empty;
-    for ([_]?[]const u8{ original, null, "\x00\xfe", original }) |blob| {
+    var wire: protocol.Session = .empty;
+    var buf: [1024]u8 = undefined;
+    _ = try wire.handshake(.{ .flags = .{
+        .output_mode = .Exe,
+        .link_mode = .static,
+        .link_libc = false,
+        .link_libcpp = false,
+        .link_libunwind = false,
+        .pie = false,
+    } }, &buf);
+    const revisions = [_]Replay{
+        .{},
+        .{ .lib = .missing },
+        .{ .lib = .broken },
+        .{},
+        .{ .blob = null },
+        .{ .lib = .plain, .blob = null },
+        .{ .blob = null },
+        .{ .blob = "\x00\xfe" },
+        .{},
+    };
+    const updates: [revisions.len][8]u8 = @splat(.{ 1, 0, 0, 0, 0, 0, 0, 0 });
+    const stream = updates ++ [1][8]u8{@splat(0)};
+    var input: []const u8 = std.mem.asBytes(&stream);
+    var original: ?std.Build.Cache.BinDigest = null;
+    for (revisions) |host| {
+        // Predict dependencies from the logical files, never from observed reads.
+        const sources = "\x01src/app.zig\x00\x01vendor/lib.zig";
+        const watches = if (host.lib == .embeds) sources ++ "\x00\x01vendor/assets/data.bin" else sources;
+        const failure: ?[]const u8 = switch (host.lib) {
+            .missing => "cannot read vendor/lib.zig: FileNotFound",
+            .broken => "stop",
+            .plain => null,
+            .embeds => if (host.blob == null) "cannot read vendor/assets/data.bin: FileNotFound" else null,
+        };
+        try testing.expectEqual(protocol.Request.update, try wire.next(&input));
         var scratch = std.heap.ArenaAllocator.init(testing.allocator);
         defer scratch.deinit();
         var revision: Revision = .init(scratch.allocator(), command.build_exe.root);
-        const result = try revision.update(Replay{ .blob = blob }, &session, command);
+        const result = try revision.update(host, &session, command);
         try testing.expect(session.state == .idle);
-        try testing.expectEqualStrings("\x01src/app.zig\x00\x01vendor/lib.zig\x00\x01vendor/assets/data.bin", result.file_system_inputs);
-        const errors = result.errors;
-        if (blob == null) {
-            try testing.expect(result.artifact == null);
+        try testing.expect(session.committed == null);
+        try testing.expectEqual(failure == null, result.artifact != null);
+        // Run out of space just after the watch frame. Retry without recompiling.
+        try testing.expectError(error.WriteFailed, wire.respond(result, buf[0 .. 8 + watches.len]));
+        try testing.expectError(error.InvalidOrder, wire.next(&input));
+        var reader = Io.Reader.fixed(try wire.respond(result, &buf));
+        const client: std.zig.Client = .{ .in = &reader, .out = undefined };
+        const paths = try client.receiveMessage();
+        try testing.expectEqual(.file_system_inputs, paths.tag);
+        try testing.expectEqualStrings(watches, try reader.take(paths.bytes_len));
+        if (failure == null) {
+            const emit = try client.receiveMessage();
+            try testing.expectEqual(.emit_digest, emit.tag);
+            try testing.expectEqual(1 + std.Build.Cache.bin_digest_len, emit.bytes_len);
+            try testing.expectEqual(0, try reader.takeByte());
+            const digest = (try reader.takeArray(std.Build.Cache.bin_digest_len)).*;
+            // All successes return zero, but only identical inputs restore the digest.
+            if (original == null) original = digest;
+            const same = host.lib == .embeds and std.mem.eql(u8, host.blob.?, "\x00\xff");
+            try testing.expectEqual(same, std.mem.eql(u8, &original.?, &digest));
+        }
+        const end = try client.receiveMessage();
+        try testing.expectEqual(.error_bundle, end.tag);
+        const errors = try std.zig.Server.allocErrorBundle(scratch.allocator(), try reader.take(end.bytes_len));
+        if (failure) |message| {
             try testing.expectEqual(1, errors.errorMessageCount());
             const err = errors.getErrorMessage(errors.getMessages()[0]);
-            try testing.expectEqualStrings("cannot read vendor/assets/data.bin: FileNotFound", errors.nullTerminatedString(err.msg));
-            continue;
-        }
-        try testing.expectEqual(0, errors.errorMessageCount());
-        try digests.append(args.allocator(), result.artifact.?.digest);
+            try testing.expectEqualStrings(message, errors.nullTerminatedString(err.msg));
+        } else try testing.expectEqual(0, errors.errorMessageCount());
+        try testing.expectEqual(0, reader.bufferedLen());
     }
-    const first, const edited, const reverted = digests.items[0..3].*;
-    try testing.expect(!std.mem.eql(u8, &first, &edited));
-    try testing.expectEqual(first, reverted);
+    try testing.expectEqual(protocol.Request.exit, try wire.next(&input));
+    try testing.expectEqual(0, input.len);
 }
