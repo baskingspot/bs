@@ -2410,6 +2410,38 @@ test "while results evaluate only the chosen exit and preserve the last writes" 
     if (native) try execute(image, .{ .exited = 137 });
 }
 
+test "a while saves the enclosing block result before cleanup and skips the fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn mark(n: usize) usize { return n; }
+        \\export fn find(n: usize, stop: usize) usize {
+        \\    const index: usize = found: {
+        \\        var i: usize = 0;
+        \\        defer _ = mark(99);
+        \\        while (i < n) : (i += 1) {
+        \\            defer _ = mark(i + 10);
+        \\            if (i == stop) break :found mark(i);
+        \\        }
+        \\        break :found if (n == stop) return 70 else mark(i + 20);
+        \\    };
+        \\    return index + 1;
+        \\}
+        \\export fn start() usize { return find(3, 1); }
+    , "start");
+    const replay = try s.state.building.units.get("find").?.state.ready.prepareReplay();
+    var scratch: [64]u64 = undefined;
+    const first: ir.Call = .{ .arguments = &.{10}, .result = 0 };
+    const second: ir.Call = .{ .arguments = &.{11}, .result = 0 };
+    const hit: ir.Call = .{ .arguments = &.{1}, .result = 400 };
+    const miss: ir.Call = .{ .arguments = &.{22}, .result = 500 };
+    const done: ir.Call = .{ .arguments = &.{99}, .result = 0 };
+    try testing.expectEqual(401, try replay.execute(&.{ 3, 1 }, &.{ first, hit, second, done }, &scratch, 64));
+    try testing.expectEqual(501, try replay.execute(&.{ 2, 3 }, &.{ first, second, miss, done }, &scratch, 64));
+    try testing.expectEqual(70, try replay.execute(&.{ 2, 2 }, &.{ first, second, done }, &scratch, 64));
+    try testing.expectEqual(70, try replay.execute(&.{ 0, 0 }, &.{done}, &scratch, 64));
+}
+
 test "while true carries the break value without charging a repeat for break" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
