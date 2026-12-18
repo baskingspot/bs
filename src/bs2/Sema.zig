@@ -6096,7 +6096,7 @@ const LayoutQuery = struct {
         var fields = decl.iterateFields();
         while (fields.next()) |field| {
             const i = (try p.result(field.type_body)).toIndex() orelse continue;
-            if (p.tag(i) == .block or p.tag(i) == .switch_block) return true;
+            if (p.tag(i) == .block or p.tag(i) == .switch_block or p.tag(i) == .typeof_builtin) return true;
             if (alignedSlice(p, i)) return true;
             if (mode == .global or decl.decls.len == 0) continue;
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) continue;
@@ -6393,7 +6393,8 @@ const LayoutQuery = struct {
                         const ty = local.nominal_type;
                         if (try ty.file.program.recordType(ty.index)) |r| return q.recordLayout(r);
                         if (ty.file == q.file) if (try q.containerShape(ty.index, depth, shapes)) |info| return info;
-                        if (try q.conditionalShape(ref, depth)) |info| return info;
+                        if (ty.file != q.file and namespace.structIndex(&ty.file.program.zir, ty.index.toRef()) != null)
+                            if (try q.conditionalShape(ref, depth)) |info| return info;
                     }
                 }
             },
@@ -24635,8 +24636,9 @@ const PointerLayout = struct {
             if (child != ref) break :blk null;
             const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
             if (member.ref.toIndex() == null) {
-                field.value = .{ .scalar = try Program.Scalar.fromRef(member.ref) };
-                return field.value.scalar.layout();
+                const scalar = try Program.Scalar.fromRef(member.ref);
+                if (field) |f| f.value = .{ .scalar = scalar };
+                return scalar.layout();
             }
             const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
             switch (member.file.program.data(index).extended.opcode) {
@@ -24647,7 +24649,7 @@ const PointerLayout = struct {
                 },
                 .enum_decl => {
                     const e = try s.fileEnum(member.file, index, null);
-                    field.enumeration = e;
+                    if (field) |f| f.enumeration = e;
                     return integerLayout(s, e.tag);
                 },
                 else => return error.UnsupportedSignature,
@@ -24728,6 +24730,16 @@ const PointerLayout = struct {
         if (try owner.program.recordType(ns.container)) |r| {
             if (field) |f| f.value = .{ .record = r };
             return r.layout;
+        }
+        // A layout-only payload needs neither extern field access nor defaults.
+        if (field == null and namespace.structIndex(&owner.program.zir, ns.container.toRef()) != null and owner.program.zir.getStructDecl(ns.container).layout == .@"extern") {
+            var walk: ScalarWalk = .{};
+            const decl = owner.program.zir.getStructDecl(ns.container);
+            const query: LayoutQuery = .{ .sema = s, .file = owner, .scalar = .{ .walk = &walk, .baseline = decl.fields_baseline_src_node } };
+            var shapes: LayoutQuery.Shapes = .empty;
+            const info = try query.containerShape(ns.container, depth + 1, &shapes) orelse return error.UnsupportedSignature;
+            try reached.appendSlice(s.arena, walk.reached.items);
+            return info.layout;
         }
         const nested = try PointerLayout.resolve(s, ns, depth + 1);
         if (field) |f| f.nested = ns;
@@ -24909,6 +24921,26 @@ const PointerLayout = struct {
     fn fieldType(q: LayoutQuery, f: aggregate.Field, depth: u32) !Inst.Ref {
         const p = &q.file.program;
         const root = f.ty.toIndex() orelse return f.ty;
+        if (p.tag(root) == .typeof_builtin) {
+            if (f.type_body.len != 2 or f.type_body[0] != root) return error.UnsupportedSignature;
+            const arg = p.blockBody(root);
+            if (arg.len != 2 or p.tag(arg[0]) != .decl_val or try p.result(arg) != arg[0].toRef()) return error.UnsupportedSignature;
+            const walk = q.scalar.?.walk;
+            const name = try p.declName(arg[0].toRef());
+            const idx = try siblingDecl(p, walk.container, .decl(name)) orelse return error.UnsupportedSignature;
+            const decl = p.zir.getDeclaration(idx);
+            try p.checkDecl(decl);
+            if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
+            const body = try q.sema.files.selectedBody(q.sema.arena, p, decl.value_body orelse return error.UnsupportedSignature, &walk.reached);
+            const i = (try p.result(body)).toIndex() orelse return error.UnsupportedSignature;
+            if (p.tag(i) != .as_node or body.len < 4 or body[body.len - 2] != i) return error.UnsupportedSignature;
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            const opt = body[body.len - 3];
+            if (cast.operand != .null_value or cast.dest_type != opt.toRef() or p.tag(opt) != .optional_type) return error.UnsupportedSignature;
+            var fields: [names.max_fields][]const u8 = undefined;
+            _ = try SetWalk.path(p, body[0 .. body.len - 3], p.data(opt).un_node.operand, &fields);
+            return cast.dest_type;
+        }
         if (p.tag(root) != .block and p.tag(root) != .switch_block) return f.ty;
         const ctx = q.scalar.?;
         var ref = try p.scalarBody(f.type_body);

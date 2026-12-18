@@ -5,6 +5,39 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "field layout follows the type of a selected typed null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Stats = @import("stats.zig").Stats;
+        \\export fn start() usize {
+        \\    if (@offsetOf(Stats, "usage") != 0) return 0;
+        \\    return @sizeOf(Stats) * 10000 + @alignOf(Stats) * 100 + @offsetOf(Stats, "flag");
+        \\}
+        },
+        .{ .path = "stats.zig", .bytes =
+        \\const native_os = @import("builtin").os.tag;
+        \\const api = @import("api.zig");
+        \\pub const Stats = struct {
+        \\    flag: bool,
+        \\    usage: @TypeOf(initial) = initial,
+        \\    const initial = switch (native_os) {
+        \\        .linux, .freebsd => @as(?api.Usage, null),
+        \\        else => {},
+        \\    };
+        \\};
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const Time = extern struct { seconds: i64, micros: i64 };
+        \\pub const Usage = extern struct { time: Time, pages: [3]u32 = @splat(0) };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 48 * 10000 + 8 * 100 + 40);
+    files[2].bytes = "pub const Usage = extern struct { pages: u16 };";
+    try tests.checkFiles(&s, &files, "start", 6 * 10000 + 2 * 100 + 4);
+}
+
 test "error union layout includes each nested error code" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
