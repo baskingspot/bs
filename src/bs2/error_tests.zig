@@ -76,6 +76,52 @@ test "field result ignores undefined on catch success" {
     , "start", 2);
 }
 
+test "bare merged error results agree across callback fields by name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\const Table = struct { run: *const fn (api.Input) api.Failure };
+        \\const Errors = error{Stopped} || error{Denied, Stopped};
+        \\fn run(mode: api.Mode) Errors {
+        \\    if (mode == .stop) return error.Stopped;
+        \\    return error.Denied;
+        \\}
+        \\fn call(t: *const Table) u8 {
+        \\    if (t.run(.stop) != error.Stopped) return 1;
+        \\    if (t.run(.go) != error.Denied) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return call(&.{ .run = run }); }
+    ;
+    const mode = "pub const Mode = enum(u8) { stop, go };";
+    const errors = "pub const Failure = error{Denied} || error{Stopped};";
+    const alias = "pub const Input = Mode;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = mode ++ alias ++ errors },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = mode ++ alias ++ "pub const Failure = error{Denied} || error{Other};";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = mode ++ "pub const Input = enum(u8) { stop, go };" ++ errors;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "bare merged error expressions in signatures and callback results" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Cold};
+        \\fn read() (error{Hot} || E) { return error.Hot; }
+        \\fn cold() error{Cold} { return error.Cold; }
+        \\fn invoke(f: *const fn () (E || error{Hot})) u8 {
+        \\    return if (f() == error.Hot) 40 else 2;
+        \\}
+        \\export fn start() u8 { return invoke(read) + invoke(cold); }
+    , "start", 42);
+}
+
 test "a returned error set call compares by name in both operand orders" {
     var s = Session.init(gpa);
     defer s.deinit();

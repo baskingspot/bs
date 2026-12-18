@@ -5787,6 +5787,7 @@ pub const Signature = struct {
             .error_record => |*r| r.errors = dest,
             .error_tagged => |*r| r.errors = dest,
             .error_void => adjusted.error_void = dest,
+            .bare_error => adjusted.bare_error = dest,
             else => return false,
         }
         if (!expected.result.same(adjusted)) return false;
@@ -6351,6 +6352,11 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     if (body.len >= 2 and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         const last = body[body.len - 2];
         if (try p.result(body) == last.toRef()) {
+            if (p.tag(last) == .error_set_decl) return .{ .bare_error = try ErrorSet.literal(p, last) };
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .merge_error_sets) {
+                const ref = try generic.Callback.checkType(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
+                return resolver.resolveResult(ref, false);
+            }
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .call) {
                 const call = try generic.directCall(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
                 return resolver.computedResult(decl, call, &.{});
@@ -6505,11 +6511,17 @@ fn callbackRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
 }
 
 fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index, outer: []const generic.Callback.Binding, named: ?*?Signature.Named) !Result {
-    if (ref.toIndex()) |i| if (named != null and p.namedSignatureType(i)) {
-        if (try p.callbackRecord(ref, resolver, owner)) |r| return .{ .record = r };
-        named.?.* = .{ .file = p.file_path, .ref = ref };
-        return .plain_void;
-    };
+    if (named) |deferred| {
+        if (ref == .anyerror_type) return .{ .bare_error = null };
+        if (ref.toIndex()) |i| {
+            if (p.tag(i) == .error_set_decl) return .{ .bare_error = try ErrorSet.literal(p, i) };
+            if (p.namedSignatureType(i) or p.tag(i) == .merge_error_sets) {
+                if (try p.callbackRecord(ref, resolver, owner)) |r| return .{ .record = r };
+                deferred.* = .{ .file = p.file_path, .ref = ref };
+                return .plain_void;
+            }
+        }
+    }
     if (ref == .void_type) return .plain_void;
     if (try pointer.decode(&p.zir, ref)) |ptr| {
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;

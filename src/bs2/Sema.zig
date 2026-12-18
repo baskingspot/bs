@@ -9929,8 +9929,39 @@ const NamedParams = struct {
         return tagged;
     }
 
+    fn mergeResult(params: *NamedParams, builder: *Program.SetBuilder, ref: Inst.Ref, depth: u32) !void {
+        if (depth >= 64) return error.ExpressionTooDeep;
+        const p = &params.file.program;
+        if (ref == .anyerror_type) {
+            builder.open = true;
+            return;
+        }
+        const i = ref.toIndex() orelse return error.UnsupportedSignature;
+        switch (p.tag(i)) {
+            .merge_error_sets => {
+                const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+                try params.mergeResult(builder, bin.lhs, depth + 1);
+                try params.mergeResult(builder, bin.rhs, depth + 1);
+            },
+            .error_set_decl => try builder.add((try Program.ErrorSet.literal(p, i)).members),
+            .decl_val, .field_ptr_load => {
+                const sibling = if (p.tag(i) == .decl_val) try params.siblingSet(ref) else null;
+                try builder.add((sibling orelse try params.resolveSet(ref)).members);
+            },
+            else => return error.UnsupportedSignature,
+        }
+    }
+
     pub fn resolveResult(params: *NamedParams, ref: Inst.Ref, optional: bool) !Program.Result {
-        const value = try params.signatureType(ref);
+        if (!optional and params.file.program.tag(ref.toIndex().?) == .merge_error_sets) {
+            var builder: Program.SetBuilder = .empty;
+            try params.mergeResult(&builder, ref, 0);
+            return .{ .bare_error = if (builder.open) null else try builder.finish(params.sema.symbols) };
+        }
+        const value = params.signatureType(ref) catch |err| {
+            if (optional or err != error.UnsupportedSignature) return err;
+            return .{ .bare_error = try params.file.program.errorSet(ref, params) };
+        };
         if (value == .slice and !optional) return .fromSlice(value.slice);
         const int = if (value == .integer) value.integer else blk: {
             if (value != .enum_type) return error.UnsupportedSignature;
@@ -15693,13 +15724,18 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
     var result: CallbackParams = .{ .signature = sig };
     if (proto.named_result) |named| {
         const file = s.files.by_path.get(named.file).?;
-        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = if (file == s.file) null else &reached };
         sig.result = try params.resolveResult(named.ref, false);
-        result.result_enum = params.result orelse return error.UnsupportedSignature;
+        if (sig.result != .bare_error or named.error_set != null) result.result_enum = params.result orelse return error.UnsupportedSignature;
         if (named.error_set) |ref| {
             const set = try file.program.errorSet(ref, &params) orelse return error.UnsupportedSignature;
             sig.result = try .errorScalar(sig.result.scalar, set);
         }
+        if (reached.items.len != 0) try s.visit(reached.items);
+        if (file == s.file) if (sig.result.errors()) |set| {
+            for (set.owners) |owner| try s.reads.append(s.arena, .declSource(&file.program, owner));
+        };
         sig.named_result = null;
     }
     var it = proto.named_params.iterator(.{});
