@@ -417,7 +417,7 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
             if (body.len != 2) return error.UnsupportedSignature;
             const elem = body[0];
             const inst = zir.instructions.get(@backingInt(elem));
-            if (inst.tag != .extended or inst.data.extended.opcode != .closure_get) return error.UnsupportedSignature;
+            if (inst.tag != .decl_val and (inst.tag != .extended or inst.data.extended.opcode != .closure_get)) return error.UnsupportedSignature;
             if (zir.extraData(Inst.PtrType, ty.data.ptr_type.payload_index).data.elem_type != elem.toRef()) return error.UnsupportedSignature;
         },
         .field_ptr_load => _ = try names.setPrefix(&zir, body, ref),
@@ -651,6 +651,8 @@ test "explicit sets retain their identity; plain returns are distinct" {
         \\fn b() error{Bad}!bool { return true; }
         \\fn c() anyerror!void {}
         \\fn d() u8 { return 2; }
+        \\const Future = opaque {};
+        \\fn e() E!*Future { return error.Bad; }
     );
     defer f.deinit();
     const a = (try returnType(f.zir, f.function(0))).?;
@@ -664,6 +666,9 @@ test "explicit sets retain their identity; plain returns are distinct" {
     try testing.expectEqual(.anyerror_type, c.error_set);
     try testing.expectEqual(.void_type, c.payload);
     try testing.expect(try returnType(f.zir, f.function(3)) == null);
+    const e = (try returnType(f.zir, f.function(4))).?;
+    try testing.expectEqual(.decl_val, tags[@backingInt(e.error_set.toIndex().?)]);
+    try testing.expectEqual(.ptr_type, tags[@backingInt(e.payload.toIndex().?)]);
 }
 
 test "optional returns consume the whole child type before the wrapper" {

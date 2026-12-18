@@ -1374,7 +1374,7 @@ pub const Element = union(enum) {
     record: *const Record,
     record_address: *const Record,
     union_storage: *const UnionStorage,
-    // Only for single-pointer parameters. The container instruction is
+    // For single-pointer parameters and results. The container instruction is
     // unique within a live file revision, even without a record layout.
     // anyopaque has no container identity.
     incomplete: ?*const Inst.Data,
@@ -2483,7 +2483,7 @@ pub const Result = union(enum) {
     const ErrorScalar = struct { payload: Scalar, errors: ?ErrorSet };
 
     pub const Single = struct {
-        child: Scalar,
+        child: Element,
         writable: bool,
         is_volatile: bool,
         allow_zero: bool,
@@ -2491,6 +2491,10 @@ pub const Result = union(enum) {
         array_len: ?u32,
 
         pub fn scalar(child: Scalar, passing: pointer.Passing) Single {
+            return init(.{ .scalar = child }, passing);
+        }
+
+        fn init(child: Element, passing: pointer.Passing) Single {
             assert(passing.isSingle());
             return .{ .child = child, .writable = passing.writableSingle(), .is_volatile = passing.isVolatile(), .allow_zero = passing.allowZero(), .array_len = null };
         }
@@ -2529,7 +2533,7 @@ pub const Result = union(enum) {
 
     fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode) Single {
         assert(mode != .value);
-        return .{ .child = ty.elem, .writable = mode == .writable, .is_volatile = false, .allow_zero = false, .array_len = ty.len };
+        return .{ .child = .{ .scalar = ty.elem }, .writable = mode == .writable, .is_volatile = false, .allow_zero = false, .array_len = ty.len };
     }
 
     pub fn borrowsScalar(r: Result) bool {
@@ -4347,7 +4351,7 @@ pub const Signature = struct {
                 !std.meta.eql(try p.resolveType(ty, sig), actual.scalars[i])) return error.TypeMismatch;
         }
         if (info.ret_ty_ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
-            const expected = try p.callbackResult(info.ret_ty_ref, null);
+            const expected = try p.callbackResult(info.ret_ty_ref, null, null);
             // A comptime callback is called directly, so widening the error
             // set doesn't require matching indirect-call status codes.
             if (expected == .error_void and actual.result == .error_void) {
@@ -5199,6 +5203,7 @@ pub const Signature = struct {
         if (dest.missing(src) != null) return false;
         switch (adjusted) {
             .error_scalar => |*r| r.errors = dest,
+            .error_single => |*r| r.errors = dest,
             .error_void => adjusted.error_void = dest,
             else => return false,
         }
@@ -5775,11 +5780,11 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (try p.namedErrorResult(ty.payload, set, resolver, context)) |named| break :blk named;
         if (try pointer.decode(&p.zir, ty.payload)) |ptr| {
             if (ptr.passing.isSingle()) {
-                const child: Scalar = if (ptr.elem.toIndex()) |elem|
-                    .{ .integer = try (try (context orelse return error.UnsupportedSignature).factory.capturedArgument(p, elem)).integer() }
-                else
-                    try singleChild(ptr.elem, ptr.passing);
-                break :blk .{ .error_single = .{ .payload = .scalar(child, ptr.passing), .errors = set } };
+                if (ptr.elem.toIndex()) |elem| if (generic.captureSlot(p.zir, elem) != null) {
+                    const child = try (try (context orelse return error.UnsupportedSignature).factory.capturedArgument(p, elem)).integer();
+                    break :blk .{ .error_single = .{ .payload = .scalar(.{ .integer = child }, ptr.passing), .errors = set } };
+                };
+                break :blk try p.errorSingle(ptr, set, resolver, null);
             }
             if (!ptr.passing.isSlice() and !ptr.passing.isMany()) return error.UnsupportedSignature;
             const slice: Result.Slice = if (ptr.elem.toIndex()) |elem|
@@ -5794,6 +5799,28 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         .noreturn_type => .never,
         else => |ref| .{ .scalar = try Scalar.fromRef(ref) },
     };
+}
+
+fn errorSingle(p: *const Program, ptr: pointer.Type, set: ?ErrorSet, resolver: anytype, owner: ?Inst.Index) !Result {
+    const child: Element = child: {
+        if (ptr.passing == .read_only or ptr.passing == .writable) if (ptr.elem.toIndex()) |elem| {
+            if (generic.captureSlot(p.zir, elem)) |slot| {
+                const container = owner orelse return error.UnsupportedSignature;
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
+                if (resolver.file != resolver.sema.file or !resolver.sema.capturedSelf(container, slot)) return error.UnsupportedSignature;
+                break :child try p.optionalChild(container.toRef());
+            }
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(elem) == .decl_val) if (resolver.enclosing) |e| {
+                if (try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ptr.elem))) |idx| {
+                    const container = namespace.container(&p.zir, p.zir.getDeclaration(idx)) orelse return error.UnsupportedSignature;
+                    break :child try p.optionalChild(container.toRef());
+                }
+            };
+            break :child try p.optionalChild(ptr.elem);
+        };
+        break :child .{ .scalar = try singleChild(ptr.elem, ptr.passing) };
+    };
+    return .{ .error_single = .{ .payload = .init(child, ptr.passing), .errors = set } };
 }
 
 pub fn singleChild(ref: Inst.Ref, passing: pointer.Passing) !Scalar {
@@ -5823,7 +5850,7 @@ fn pointerElement(p: *const Program, ref: Inst.Ref) !Element {
     return .{ .scalar = .{ .integer = try intType(ref) } };
 }
 
-fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !Result {
+fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index) !Result {
     if (ref == .void_type) return .plain_void;
     if (try pointer.decode(&p.zir, ref)) |ptr| {
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
@@ -5834,6 +5861,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !Result {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const set = try p.errorSet(bin.lhs, resolver);
         if (bin.rhs == .void_type) return .{ .error_void = set };
+        if (try pointer.decode(&p.zir, bin.rhs)) |ptr| if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
         return Result.errorScalar(try p.callbackScalar(bin.rhs, .result), set orelse return error.UnsupportedSignature);
     };
     return .{ .scalar = try p.callbackScalar(ref, .result) };
@@ -5872,7 +5900,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
                 break :result .{ .record = try p.recordType(container) orelse return error.UnsupportedSignature };
             }
         };
-        break :result try p.callbackResult(proto.result, resolver);
+        break :result try p.callbackResult(proto.result, resolver, owner);
     };
     var sig: Signature = .init(proto.params.len, result_type, &.{});
     if (proto.c_convention) sig.useCConvention();

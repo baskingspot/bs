@@ -1937,6 +1937,77 @@ test "runtime table passes a nested callback after two slices and returns an opt
     }) |bad| try testing.expectError(error.TypeMismatch, s.begin(source ++ bad ++ " };", "run"));
 }
 
+test "a local callback can fail before producing a pointer to its parent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn run() u8 {
+        \\    const S = struct {
+        \\        const Foo = struct { fun: *const fn (i32) anyerror!*Foo };
+        \\        const Err = error{Bad};
+        \\        fn bar(_: i32) anyerror!*Foo { return Err.Bad; }
+        \\        fn invoke() u8 {
+        \\            var x = Foo{ .fun = @This().bar };
+        \\            _ = x.fun(1) catch return 42;
+        \\            return 1;
+        \\        }
+        \\    };
+        \\    return S.invoke();
+        \\}
+    , "run", 42);
+}
+
+test "a callback returns its parent address without needing the parent layout in its result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Foo = struct { fun: *const fn (*Foo) error{Bad}!*Foo };
+        \\fn bar(x: *Foo) error{Bad}!*Foo { return x; }
+        \\export fn run() u8 {
+        \\    var x = Foo{ .fun = bar };
+        \\    const result = x.fun(&x) catch return 1;
+        \\    return if (@intFromPtr(result) == @intFromPtr(&x)) 42 else 2;
+        \\}
+    , "run", 42);
+}
+
+test "a nested callback preserves both the error status and the opaque result address" {
+    const source =
+        \\const Alignment = enum(u6) { one, two, four, _ };
+        \\const E = error{ Busy, Bad };
+        \\const Future = opaque {};
+        \\const Task = opaque {};
+        \\const Box = struct { n: u8 };
+        \\fn submit(user: ?*anyopaque, n: usize, a: Alignment, in: []const u8, b: Alignment, start: *const fn (*const anyopaque, *anyopaque) void) E!*Future {
+        \\    const src = Box{ .n = in[1] };
+        \\    var dst = Box{ .n = 0 };
+        \\    if (user == null and n == 7 and a == .four and b == .two) start(&src, &dst);
+        \\    if (dst.n == 33) return @ptrFromInt(0x1234_5678_9abc_def1);
+        \\    if (dst.n == 42) return error.Busy;
+        \\    return error.Bad;
+        \\}
+        \\fn copy(src: *const anyopaque, dst: *anyopaque) void {
+        \\    const x: *const Box = @ptrCast(@alignCast(src));
+        \\    const y: *Box = @ptrCast(@alignCast(dst));
+        \\    y.n = x.n;
+        \\}
+        \\export fn run() u8 {
+        \\    const table = Table{ .concurrent = submit };
+        \\    const pending = table.concurrent(null, 7, .four, "A!", .two, copy);
+        \\    const first = pending catch return 3;
+        \\    if (@intFromPtr(first) != 0x1234_5678_9abc_def1) return 5;
+        \\    _ = table.concurrent(null, 7, .four, "A*", .two, copy) catch |err| return if (err == error.Busy) 42 else 2;
+        \\    return 1;
+        \\}
+        \\const Table = struct { concurrent: *const fn (?*anyopaque, usize, Alignment, []const u8, Alignment, *const fn (*const anyopaque, *anyopaque) void)
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ " E!*Future };", "run", 42);
+    inline for (.{ "E!*Task", "error{Bad}!*Future", "?*Future", "E!*u8" }) |bad|
+        try testing.expectError(error.TypeMismatch, s.begin(source ++ " " ++ bad ++ " };", "run"));
+}
+
 test "projected table entries resolve imported value and error types only on use" {
     const table =
         \\const File = @import("file.zig");
