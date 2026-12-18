@@ -182,7 +182,8 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         try runner.report(errors, tests, result.stdout, result.term.exited, result.stderr);
         return result.term.exited;
     }
-    var child = try std.process.spawn(io, .{ .argv = &.{path} });
+    const argv = try command.run.runArgv(init.arena.allocator(), path);
+    var child = try std.process.spawn(io, .{ .argv = argv });
     return switch (try child.wait(io)) {
         .exited => |code| code,
         else => |term| {

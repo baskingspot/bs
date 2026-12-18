@@ -17,7 +17,7 @@ pub const usage =
     \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 build-lib <root.zig> [-static] [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 (build-exe | build-obj | build-lib) <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
-    \\       bs2 run <root.zig> [options]
+    \\       bs2 run <root.zig> [options] [-- args...]
     \\       bs2 translate-c <header.h> [-lc] [-I dir] [-isystem dir] [-idirafter dir] [-D name[=value]] [-target <triple>] [-O Debug]
     \\                [--cache-dir <dir>] [--global-cache-dir <dir>] [--listen=-]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
@@ -127,6 +127,12 @@ pub const Build = struct {
     emit: Emit,
     target: []const u8,
     listen: ?Listen,
+    run_args: []const []const u8,
+
+    /// The caller owns the vector. Strings borrow the executable path and argv.
+    pub fn runArgv(b: *const Build, gpa: Allocator, exe: []const u8) ![]const []const u8 {
+        return std.mem.concat(gpa, []const u8, &.{ &.{exe}, b.run_args });
+    }
 };
 
 /// Maker 0.17.1 uses the same compiler for its configurer and project steps.
@@ -211,6 +217,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var entry: ?[]const u8 = null;
     var emit: Emit = .default;
     var no_exec = false;
+    var run_args: []const []const u8 = &.{};
     var target: ?[]const u8 = null;
     var debug = false;
     var listen = false;
@@ -224,6 +231,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         errdefer invalid_arg.* = arg;
+        if (run and std.mem.eql(u8, arg, "--")) {
+            run_args = args[i + 1 ..];
+            break;
+        }
         if (std.mem.eql(u8, arg, "-target")) {
             if (target != null) return error.DuplicateOption;
             i += 1;
@@ -375,6 +386,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .entry = entry,
         .filters = filters.items,
         .no_exec = no_exec or listen,
+        .run_args = run_args,
         .target = triple,
         .listen = listener,
     };
@@ -439,6 +451,23 @@ test "tests accept link inputs when checking, linking without running and servin
     const maker = try parse(a, &.{ "test", "lib.a", "-Igenerated", "-Mroot=suite.zig", "--listen=-" });
     try testing.expect(maker.listener() != null and maker.@"test".no_exec);
     try testing.expectEqualStrings("lib.a", maker.@"test".archives[0]);
+}
+
+test "only run ends compiler options at a standalone --" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = (try parse(a, &.{ "run", "a.zig", "-cflags", "-Wall", "--", "b.c", "--", "", "two words", "--", "--listen=-", "c.c" })).run;
+    try testing.expectEqual(1, b.c_sources.len);
+    try testing.expectEqualStrings("b.c", b.c_sources[0].path);
+    const expected: []const []const u8 = &.{ "./app", "", "two words", "--", "--listen=-", "c.c" };
+    try testing.expectEqualDeep(expected, try b.runArgv(a, "./app"));
+    for ([_][]const []const u8{ &.{ "run", "a.zig" }, &.{ "run", "a.zig", "--" } }) |args| {
+        const plain = (try parse(a, args)).run;
+        try testing.expectEqualDeep(expected[0..1], try plain.runArgv(a, "./app"));
+    }
+    try testing.expectError(error.MissingRoot, parse(a, &.{ "run", "--", "a.zig" }));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "a.zig", "--" }));
 }
 
 test "-cflags persists across adjacent sources, replaces and resets independently of module options" {
