@@ -235,6 +235,69 @@ const Root = struct {
         }
         return .linked;
     }
+
+    fn exact(root: Root, t: runner.Test) !Result {
+        const result = try root.link(null, .{ .root_decl = t.decl });
+        if (result == .blocked) {
+            if (result.blocked == error.TestNotFound) return error.DiscoveryMismatch;
+            if (result.blocked == error.OutOfMemory) return error.OutOfMemory;
+            try root.record(t.name, "blocked", result.blocked);
+        }
+        return result;
+    }
+};
+
+const max_workers = 4;
+const parallel_root_bytes = 256 * 1024;
+
+const Retries = struct {
+    next: std.atomic.Value(usize) = .init(0),
+    tests: []const runner.Test,
+    rows: []Row,
+
+    const Row = struct {
+        out: Io.Writer.Allocating,
+        outcomes: Outcomes = .initFill(0),
+        result: Root.Result = undefined,
+    };
+
+    fn take(q: *Retries, root: Root) !bool {
+        const i = q.next.fetchAdd(1, .monotonic);
+        if (i >= q.tests.len) return false;
+        const row = &q.rows[i];
+        var attempt = root;
+        attempt.outcomes = &row.outcomes;
+        attempt.jsonl = &row.out.writer;
+        row.result = try attempt.exact(q.tests[i]);
+        return true;
+    }
+
+    fn help(q: *Retries, root: Root) anyerror!void {
+        var cache: DependencySyntax = .{};
+        defer cache.deinit(root.gpa);
+        var session = Session.init(root.gpa);
+        defer session.deinit();
+        var path: [Dir.max_path_bytes]u8 = undefined;
+        session.failure_path = &path;
+        var attempt = root;
+        attempt.session = &session;
+        attempt.dependencies = &cache;
+        while (try q.take(attempt)) {}
+    }
+
+    fn run(q: *Retries, root: Root) !void {
+        var workers: [max_workers - 1]Io.Future(anyerror!void) = undefined;
+        var started: usize = 0;
+        errdefer for (workers[0..started]) |*worker| worker.cancel(root.io) catch continue;
+        while (true) {
+            // A range may finish while we compile a test. Try again then.
+            while (started < workers.len) : (started += 1) {
+                workers[started] = root.io.concurrent(help, .{ q, root }) catch break;
+            }
+            if (!try q.take(root)) break;
+        }
+        for (workers[0..started]) |*worker| try worker.await(root.io);
+    }
 };
 
 const Individual = struct {
@@ -254,13 +317,27 @@ const Individual = struct {
             const prime = try root.link(count, .none);
             if (prime == .blocked and prime.blocked == error.OutOfMemory) return error.OutOfMemory;
         }
-        for (tests) |t| {
-            switch (try root.link(count, .{ .root_decl = t.decl })) {
+        // A large generated root can keep one range busy long after the
+        // others finish. Let spare workers compile exact retries, keeping
+        // only immutable syntax shared and emitting rows in discovery order.
+        var rows: []Retries.Row = &.{};
+        defer for (rows) |*row| row.out.deinit();
+        if (root.jsonl != null and count > 1 and root.syntax.tree.source.len >= parallel_root_bytes) {
+            rows = try scratch.allocator().alloc(Retries.Row, count);
+            for (rows) |*row| row.* = .{ .out = .init(root.gpa) };
+            var queue: Retries = .{ .tests = tests, .rows = rows };
+            try queue.run(root);
+        }
+        for (tests, 0..) |t, i| {
+            const result = if (rows.len == 0) try root.exact(t) else blk: {
+                const row = &rows[i];
+                try root.jsonl.?.writeAll(row.out.written());
+                for (&root.outcomes.?.values, row.outcomes.values) |*total, n| total.* += n;
+                break :blk row.result;
+            };
+            switch (result) {
                 .linked => r.linked += 1,
                 .blocked => |err| {
-                    if (err == error.TestNotFound) return error.DiscoveryMismatch;
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    try root.record(t.name, "blocked", err);
                     r.blocked += 1;
                     const entry = try r.blockers.getOrPut(arena, @errorName(err));
                     if (!entry.found_existing) entry.value_ptr.* = .{
@@ -426,10 +503,8 @@ fn measureRanges(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, ranges
     if (ranges) |queue| {
         const n = queue.buffered.len + 1;
         while (true) {
-            const ticket = queue.next.fetchAdd(1, .monotonic);
-            if (ticket >= n) return;
-            // Start both ends early so a costly suffix can't strand the other workers.
-            const i = if (ticket % 2 == 0) ticket / 2 else n - 1 - ticket / 2;
+            const i = queue.next.fetchAdd(1, .monotonic);
+            if (i >= n) return;
             report.jsonl = if (i == 0) out else &queue.buffered[i - 1].writer;
             const range = paths[i * paths.len / n .. (i + 1) * paths.len / n];
             for (range) |path| try report.measure(arena.allocator(), gpa, io, dir, path);
@@ -444,18 +519,17 @@ fn measureRanges(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, ranges
 // of independent syntax caches and keep neighboring roots together for reuse.
 fn sweep(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, jsonl: bool, out: *Io.Writer) !void {
     if (!jsonl) return measureRanges(io, dir, paths, mode, null, out);
-    var storage: [3]Io.Future(anyerror!void) = undefined;
-    const count: usize = @min(paths.len, std.Thread.getCpuCount() catch 1, storage.len + 1);
+    var storage: [max_workers]Io.Future(anyerror!void) = undefined;
+    const count: usize = @min(paths.len, std.Thread.getCpuCount() catch 1, storage.len);
     const per_worker = 4;
-    var buffers: [(storage.len + 1) * per_worker - 1]Io.Writer.Allocating = undefined;
+    var buffers: [storage.len * per_worker - 1]Io.Writer.Allocating = undefined;
     const ranges = if (count == 1) 1 else @min(paths.len, count * per_worker);
     var queue: Ranges = .{ .buffered = buffers[0 .. ranges - 1] };
     for (queue.buffered) |*rows| rows.* = .init(std.heap.smp_allocator);
     defer for (queue.buffered) |*rows| rows.deinit();
-    const workers = storage[0 .. count - 1];
+    const workers = storage[0..count];
     for (workers) |*worker| worker.* = io.async(measureRanges, .{ io, dir, paths, mode, &queue, out });
     errdefer for (workers) |*worker| worker.cancel(io) catch continue;
-    try measureRanges(io, dir, paths, mode, &queue, out);
     for (workers) |*worker| try worker.await(io);
     for (queue.buffered) |*rows| try out.writeAll(rows.written());
 }
@@ -486,7 +560,11 @@ pub fn main(init: std.process.Init) !void {
     std.mem.sort([]const u8, paths.items, {}, lessThan);
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
-    try sweep(init.io, dir, paths.items, mode, jsonl, &stdout.interface);
+    // File ranges and exact retries draw from the same four-worker budget.
+    const limit: Io.Limit = .limited(@min(std.Thread.getCpuCount() catch 1, max_workers));
+    var pool = Io.Threaded.init(init.gpa, .{ .async_limit = limit, .concurrent_limit = limit });
+    defer pool.deinit();
+    try sweep(pool.io(), dir, paths.items, mode, jsonl, &stdout.interface);
     try stdout.interface.flush();
 }
 
@@ -661,6 +739,13 @@ test "execute isolates linked siblings across traps and retries blocked files" {
     for (cases) |case| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = case.path, .data = case.bytes });
         try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, case.path);
+    }
+    // Cross the parallel retry threshold without moving any diagnostic.
+    const padded = try arena.allocator().alloc(u8, parallel_root_bytes);
+    for (cases[1..]) |case| {
+        @memcpy(padded[0..case.bytes.len], case.bytes);
+        @memset(padded[case.bytes.len..], ' ');
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = case.path, .data = padded });
     }
     var out = Io.Writer.Allocating.init(arena.allocator());
     try sweep(testing.io, tmp.dir, &.{ "single.zig", "sub/single.zig", "mixed.zig" }, .execute, true, &out.writer);
