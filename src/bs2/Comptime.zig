@@ -474,6 +474,7 @@ const Graph = struct {
         var data: []u64 = &.{};
         var cursor: usize = 0;
         for (body.values, 0..) |v, i| {
+            if (v.kind == .tls_address) return error.RuntimeArgument;
             if ((v.kind == .alloc or v.kind == .comptime_snapshot or v.kind == .data) and g.mem.cells.len == 0) {
                 g.mem = .initComptime(try a.alloc(memory.Cell, 65536));
             }

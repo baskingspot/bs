@@ -263,7 +263,7 @@ fn checkAttributes(p: *const Program, decl: Decl) !void {
     }
     if (decl.linkage == .@"extern" and !p.isFunctionDecl(decl)) return error.UnsupportedDeclaration;
     if (decl.align_body == null and decl.linksection_body == null) return;
-    if (decl.linkage == .@"extern" or decl.is_threadlocal) return error.UnsupportedDeclaration;
+    if (decl.linkage == .@"extern" or (decl.is_threadlocal and decl.linksection_body != null)) return error.UnsupportedDeclaration;
     if (!p.isFunctionDecl(decl)) {
         const ty = decl.type_body orelse return error.UnsupportedDeclaration;
         if (ty.len != 1) return error.UnsupportedDeclaration;
@@ -2057,7 +2057,7 @@ pub fn globalOperand(p: *const Program, operand: Inst.Ref) !Inst.Ref {
 pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anytype) !Global {
     try p.checkDecl(decl);
     const exported = owner == null and p.exportedData(decl);
-    if (decl.is_threadlocal or (!exported and (decl.is_pub or decl.linkage != .normal))) return error.UnsupportedDeclaration;
+    if (!exported and (decl.is_pub or decl.linkage != .normal)) return error.UnsupportedDeclaration;
     if (exported and (decl.type_body == null or decl.type_body.?.len != 1)) return error.UnsupportedDeclaration;
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const operand = try p.result(body);

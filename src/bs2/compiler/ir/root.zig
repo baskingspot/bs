@@ -634,6 +634,8 @@ pub const Value = struct {
         client_request: struct { ptr: Ref, default: Ref },
         alloc: Layout,
         data: u32,
+        /// Same binding ordinals as data, resolved in the current thread.
+        tls_address: u32,
         /// A volatile access executes exactly once in program order, even
         /// when its result is unused. It does not imply atomic ordering.
         load: struct { ptr: Ref, offset: u32, is_volatile: bool = false },
@@ -997,7 +999,7 @@ pub const Function = struct {
                     if (a.size == 0) return error.InvalidSize;
                     if (@popCount(a.alignment) != 1) return error.InvalidAlignment;
                 },
-                .data, .return_address => if (v.width != .qword) return error.WidthMismatch,
+                .data, .tls_address, .return_address => if (v.width != .qword) return error.WidthMismatch,
                 .va_start => |prefix| {
                     if (index != 0 or prefix != parameters or floats.args.count() != 0 or floats.snapshots().count() != 0) return error.InvalidRef;
                     for (f.values[parameters..i]) |prior| if (prior.kind != .constant) return error.InvalidRef;
@@ -1334,7 +1336,7 @@ pub const Function = struct {
                     .parameter => |slot| parameters[slot],
                     .constant => |n| n,
                     .alloc => |a| if (scratch[i] != 0) scratch[i] else try mem.alloc(a.size, a.alignment),
-                    .data => |slot| if (slot < data.len) data[slot] else return error.InvalidRef,
+                    .data, .tls_address => |slot| if (slot < data.len) data[slot] else return error.InvalidRef,
                     .load => |l| blk: {
                         const address = std.math.add(u64, scratch[l.ptr], l.offset) catch return error.OutOfBounds;
                         break :blk try mem.load(address, @backingInt(v.width) / 8);
@@ -1612,9 +1614,10 @@ pub const Frame = struct {
 
 fn validateBody(body: Function, data: []const u64) !void {
     try body.validate();
-    for (body.values) |v| {
-        if (v.kind == .data and v.kind.data >= data.len) return error.InvalidRef;
-    }
+    for (body.values) |v| switch (v.kind) {
+        .data, .tls_address => |slot| if (slot >= data.len) return error.InvalidRef,
+        else => {},
+    };
 }
 
 fn validateCall(caller: Function, site: Ref, callee: Function) !void {
@@ -1741,7 +1744,8 @@ pub const Program = struct {
         body: Function,
         /// One binding per direct call in definition order, even in skipped arms.
         calls: []const Target,
-        /// Virtual addresses in the Memory supplied to execute, indexed by .data.
+        /// Virtual addresses indexed by .data and .tls_address. Each replay
+        /// context supplies its own TLS addresses alongside shared globals.
         data: []const u64,
 
         pub fn target(def: Definition, site: Ref) !Ref {
@@ -2442,6 +2446,41 @@ test "byte equality reads both full objects even when lane zero decides the resu
         const partial = try mem.alloc(16, 1);
         try mem.store(partial, 1, if (op == .And) 0 else '0');
         try testing.expectError(error.Uninitialized, f.executeMemory(&.{ a, partial }, &.{}, &scratch, 1, &mem, &.{}));
+    }
+}
+
+test "interleaved replays share a global but resolve TLS in their own context" {
+    var values = [_]Value{
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .tls_address = 1 } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 1, .offset = 0 } } },
+        .{ .width = .byte, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 3 } } },
+        .{ .width = .byte, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 2 } } },
+    };
+    const body: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(6, 3)}, .result = .byte };
+    values[1].width = .dword;
+    try testing.expectError(error.WidthMismatch, body.validate());
+    values[1].width = .qword;
+    var cells: [3]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const shared = try mem.alloc(1, 1);
+    const a = try mem.alloc(1, 1);
+    const b = try mem.alloc(1, 1);
+    try mem.store(shared, 1, 7);
+    try mem.store(a, 1, 11);
+    try mem.store(b, 1, 23);
+    const short: Program = .{ .functions = &.{.{ .body = body, .calls = &.{}, .data = &.{shared} }} };
+    try testing.expectError(error.InvalidRef, short.prepareReplay(0));
+    const first: Program = .{ .functions = &.{.{ .body = body, .calls = &.{}, .data = &.{ shared, a } }} };
+    const second: Program = .{ .functions = &.{.{ .body = body, .calls = &.{}, .data = &.{ shared, b } }} };
+    const contexts = [_]Program.Replay{ try first.prepareReplay(0), try second.prepareReplay(0) };
+    var stack: [1]Frame = undefined;
+    var words: [values.len]u64 = undefined;
+    // Each invocation swaps the selected thread's byte with the global.
+    for ([_]usize{ 0, 1, 0, 1 }, [_][3]u64{ .{ 11, 7, 23 }, .{ 23, 7, 11 }, .{ 7, 23, 11 }, .{ 11, 23, 7 } }) |id, expected| {
+        try testing.expectEqual(expected[0], try contexts[id].execute(&.{}, &stack, &words, .{ .blocks = 1 }, &mem));
+        for ([_]u64{ shared, a, b }, expected) |addr, byte| try testing.expectEqual(byte, try mem.load(addr, 1));
     }
 }
 

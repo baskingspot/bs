@@ -6,6 +6,8 @@ const testing = std.testing;
 pub const Instruction = union(enum) {
     lea_rax_rbp: i32,
     lea_rax_rip: i32,
+    load_rax_fs_zero,
+    lea_rax_rax_disp32: i32,
     movzx_eax_byte_rax: i32,
     movzx_eax_word_rax: i32,
     load_eax_rax: i32,
@@ -16,12 +18,14 @@ pub const Instruction = union(enum) {
     store_rax_rcx: i32,
 };
 
-/// Writes one instruction, leaving a short buffer unchanged. The RIP-relative
-/// displacement always occupies the final four bytes.
+/// Writes one instruction, leaving a short buffer unchanged. RIP-relative
+/// and TLS relocations need the final four bytes even at displacement zero.
 pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
     return switch (inst) {
         .lea_rax_rbp => |d| based(out, "\x48\x8d", 5, d),
         .lea_rax_rip => |d| put(out, "\x48\x8d\x05" ++ std.mem.toBytes(std.mem.nativeToLittle(i32, d))),
+        .load_rax_fs_zero => put(out, "\x64\x48\x8b\x04\x25\x00\x00\x00\x00"),
+        .lea_rax_rax_disp32 => |d| put(out, "\x48\x8d\x80" ++ std.mem.toBytes(std.mem.nativeToLittle(i32, d))),
         .movzx_eax_byte_rax => |d| based(out, "\x0f\xb6", 0, d),
         .movzx_eax_word_rax => |d| based(out, "\x0f\xb7", 0, d),
         .load_eax_rax => |d| based(out, "\x8b", 0, d),
@@ -54,6 +58,9 @@ test "GNU as --64 memory encodings and exact buffer bounds" {
         .{ .{ .lea_rax_rip = 0 }, "\x48\x8d\x05\x00\x00\x00\x00" },
         .{ .{ .lea_rax_rip = -7 }, "\x48\x8d\x05\xf9\xff\xff\xff" },
         .{ .{ .lea_rax_rip = 0x12345678 }, "\x48\x8d\x05\x78\x56\x34\x12" },
+        .{ .load_rax_fs_zero, "\x64\x48\x8b\x04\x25\x00\x00\x00\x00" },
+        .{ .{ .lea_rax_rax_disp32 = 0 }, "\x48\x8d\x80\x00\x00\x00\x00" },
+        .{ .{ .lea_rax_rax_disp32 = -2147483648 }, "\x48\x8d\x80\x00\x00\x00\x80" },
         .{ .{ .movzx_eax_byte_rax = 0 }, "\x0f\xb6\x00" },
         .{ .{ .movzx_eax_word_rax = 127 }, "\x0f\xb7\x40\x7f" },
         .{ .{ .load_eax_rax = 128 }, "\x8b\x80\x80\x00\x00\x00" },
@@ -65,7 +72,7 @@ test "GNU as --64 memory encodings and exact buffer bounds" {
     };
     for (cases) |case| {
         const inst, const expected = case;
-        var buf: [7]u8 = @splat(0xcc);
+        var buf: [9]u8 = @splat(0xcc);
         const before = buf;
         for (0..expected.len) |size| {
             try testing.expectError(error.NoSpace, encode(buf[0..size], inst));

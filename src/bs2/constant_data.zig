@@ -101,6 +101,7 @@ pub const Cell = struct {
             .missing => return error.MissingMember,
         };
         try p.checkDecl(decl.decl);
+        if (decl.decl.is_threadlocal) return error.RuntimeArgument;
         const writable = switch (address.field.ty) {
             .record_pointer => |ptr| ptr.writable,
             .context, .optional_context => |access| access,
@@ -138,6 +139,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
         addresses.clearRetainingCapacity();
         const kind: Data.Kind = if (current.decl.decl.kind == .@"const") .rodata else .data;
         var data = try storage(arena, scratch, files, current, kind, &addresses, tables);
+        data.is_tls = current.decl.decl.is_threadlocal;
         if (current.global.alignment) |alignment| data.alignment = alignment.toByteUnits();
         const pointers = try arena.alloc(Pointer, addresses.items.len);
         for (addresses.items, pointers) |address, *ptr| {

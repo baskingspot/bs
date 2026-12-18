@@ -1210,6 +1210,7 @@ pub const Dependency = struct {
     order: u32,
     observed: enum { shape, string_bytes, sentinel },
     sequence_form: enum { pointer, slice, array, mutable_array },
+    is_tls: bool,
     global_pointer: ?Program.StaticPointer.Access = null,
     inferred_source: ?[]const u8,
     assigned_from: ?usize,
@@ -3143,7 +3144,7 @@ fn localMember(s: *Sema, ordinal: usize, name: []const u8) !Program.Decl {
     const index = try names.findMember(&p.zir, .checked, s.namespaces.items[ordinal].decls, name) orelse return error.MissingMember;
     const decl = p.zir.getDeclaration(index);
     try p.checkDecl(decl);
-    if (decl.is_threadlocal or decl.linkage == .@"export") return error.UnsupportedDeclaration;
+    if (decl.linkage == .@"export") return error.UnsupportedDeclaration;
     // A folded member leaves no storage binding to recheck on replay.
     if (!s.replaying and decl.kind == .@"const" and decl.linksection_body != null)
         try s.reads.append(s.arena, .localSection(index, s.caller.decl));
@@ -3216,6 +3217,7 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
         binding.decl = bound;
         binding.reached = walk.reached.items;
         binding.dependency.scope = .{ .local = ordinal };
+        binding.dependency.is_tls = decl.is_threadlocal;
         binding.dependency.target = .decl(name);
         if (s.replaying) binding.dependency.order = order;
         return .{ .binding = binding, .packed_type = cell.ty };
@@ -3431,6 +3433,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         const operand = try p.result(decl.value_body orelse return error.UnsupportedDeclaration);
         if (p.tag(operand.toIndex() orelse return error.TypeMismatch) != .decl_ref) return error.TypeMismatch;
         decl = try s.localMember(ordinal, try p.declName(operand));
+        if (decl.is_threadlocal) return error.RuntimeArgument;
         break :blk ty;
     } else null;
     const storage = try s.bindLocalStorage(ordinal, decl, s.next_order);
@@ -3551,7 +3554,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
             break :blk null;
         }
         if (scope != .local) {
-            if (decl.is_threadlocal or decl.linkage != .normal) return error.UnsupportedDeclaration;
+            if (decl.linkage != .normal) return error.UnsupportedDeclaration;
             if (s.evaluation.depth != 0) return error.RuntimeArgument;
         }
         const key = .{ bound.file, ty.toIndex().? };
@@ -3565,7 +3568,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     } else null;
     const initializer = if (computed == null and str == null) try p.constantArray(decl) else null;
     if (initializer != null and decl.kind == .@"var") {
-        if (decl.is_threadlocal or decl.linkage != .normal) return error.UnsupportedDeclaration;
+        if (decl.linkage != .normal) return error.UnsupportedDeclaration;
         if (s.evaluation.depth != 0) return error.RuntimeArgument;
     }
     const data = if (initializer) |literal| blk: {
@@ -3603,6 +3606,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
             .scope = scope,
             .order = if (s.replaying) order else s.next_order,
             .observed = .shape,
+            .is_tls = decl.is_threadlocal,
             .sequence_form = if (str) |value|
                 if (value == .array) .array else if (value == .slice or decl.type_body != null) .slice else .pointer
             else if (initializer != null and initializer.?.pointer) .pointer else if (data != null and decl.kind == .@"var") .mutable_array else .array,
@@ -3914,6 +3918,8 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 };
                 const next = current.dependency.kind;
                 if (old.sequence_form != current.dependency.sequence_form) break;
+                // Only an emitted address depends on the access sequence.
+                if (dest == &s.bindings and old.is_tls != current.dependency.is_tls) break;
                 switch (old.kind) {
                     .data => |array| {
                         if (next != .data or array.len() != next.data.len() or !array.elem.same(next.data.elem)) break;
@@ -7607,6 +7613,7 @@ fn unwrapStaticReceiver(s: *Sema, unwrap: Inst.Index, initial_depth: u32) anyerr
             if (decl.kind == .@"var") {
                 // Re-evaluate the selector on edits. The relocation itself
                 // belongs to the selected cell, not to a copy of its value.
+                if (decl.is_threadlocal) return error.RuntimeArgument;
                 try s.visit(walk.reached.items);
                 const binding = s.globalData(path, s.next_order, bound, .empty) catch |err| {
                     s.failed_decl = .{ .file = file, .node = decl.src_node };
@@ -8407,9 +8414,14 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 if (s.values.items[ref].kind != .constant) return error.RuntimeArgument;
                 return local;
             };
-            // A bare declaration address already lowers to a relocation.
-            if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .decl_ref)
-                return s.infer(result, 0, null);
+            // A bare declaration address bypasses the interpreter. A TLS
+            // relocation still needs the current thread at runtime.
+            if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .decl_ref) {
+                const before = s.bindings.items.len;
+                const value = try s.infer(result, 0, null);
+                for (s.bindings.items[before..]) |binding| if (binding.dependency.is_tls) return error.RuntimeArgument;
+                return value;
+            }
             // Snapshot a comptime variable in its owning frame before the next store.
             if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .load) {
                 const ptr = p.data(body[0]).un_node.operand;
@@ -15200,6 +15212,7 @@ fn inlineData(s: *const Sema, kind: Dependency.Kind) Binding {
         .order = s.next_order,
         .observed = .shape,
         .sequence_form = .pointer,
+        .is_tls = false,
         .inferred_source = null,
         .assigned_from = null,
         .function_address = false,
@@ -15686,6 +15699,7 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
             .order = s.next_order,
             .observed = .shape,
             .sequence_form = .pointer,
+            .is_tls = false,
             .inferred_source = null,
             .assigned_from = null,
             .function_address = true,
@@ -15698,7 +15712,8 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
 
 fn dataAddress(s: *Sema, binding: Binding) !ir.Ref {
     s.next_order += 1;
-    const ptr = try s.add(.{ .width = .qword, .kind = .{ .data = @intCast(s.bindings.items.len) } });
+    const slot: u32 = @intCast(s.bindings.items.len);
+    const ptr = try s.add(.{ .width = .qword, .kind = if (binding.dependency.is_tls) .{ .tls_address = slot } else .{ .data = slot } });
     try s.bindings.append(s.arena, binding);
     return ptr;
 }
@@ -15711,7 +15726,7 @@ fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl,
             // A sibling write and an outer field read share the namespace's
             // storage, even when the writing method has several instances.
             if (e.source != null) {
-                if (bound.decl.kind != .@"var" or bound.decl.is_threadlocal or bound.decl.linkage != .normal) return error.UnsupportedDeclaration;
+                if (bound.decl.kind != .@"var" or bound.decl.linkage != .normal) return error.UnsupportedDeclaration;
                 const symbol = try s.symbols.print("{s}:{s}", .{ e.prefix, bound.file.program.zir.nullTerminatedString(bound.decl.name) });
                 var member: Files.Decl = .init(bound.file, bound.decl, symbol);
                 member.enclosing = e;
@@ -15736,6 +15751,7 @@ fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.S
     const path = try names.readLexical(&bound.file.program.zir, spec.address, null, &fields);
     walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
     const storage = try s.bindConstant(bound.file, path, walk, null);
+    if (storage.decl.is_threadlocal) return error.RuntimeArgument;
     if (!storage.file.program.hasStorage(storage.decl)) return error.TypeMismatch;
     var binding = try s.globalData(target, order, storage, walk.reached);
     const global = binding.dependency.kind.global;
@@ -15805,6 +15821,7 @@ fn globalValue(s: *Sema, binding: Binding, ref: Inst.Ref) !Local {
 fn dataLocal(s: *Sema, binding: Binding) !Local {
     const kind = binding.dependency.kind;
     if (kind == .global) return error.TypeMismatch;
+    const slot: u32 = @intCast(s.bindings.items.len);
     const ptr = try s.dataAddress(binding);
     const len = try s.coerce(.{ .literal = if (kind == .string) kind.string.bytes().len else kind.data.len() }, usize_type);
     return .{ .sequence = .{
@@ -15814,7 +15831,7 @@ fn dataLocal(s: *Sema, binding: Binding) !Local {
         .array = binding.dependency.sequence_form == .array or binding.dependency.sequence_form == .mutable_array,
         .array_ptr = binding.dependency.sequence_form == .pointer,
         .sentinel = if (binding.dependency.sequence_form == .slice) null else if (kind == .string) 0 else kind.data.sentinel,
-        .sentinel_binding = if (kind == .data and (kind.data.sentinel orelse 0) != 0) s.values.items[ptr].kind.data else null,
+        .sentinel_binding = if (kind == .data and (kind.data.sentinel orelse 0) != 0) slot else null,
     } };
 }
 
@@ -17552,7 +17569,7 @@ fn scalarBorrow(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Pointer {
     if (operand != .value) return null;
     const value = operand.value;
     const ptr = value.address orelse return error.TypeMismatch;
-    return .{ .ptr = ptr, .ty = value.ty, .writable = false, .local_storage = s.values.items[ptr].kind != .data };
+    return .{ .ptr = ptr, .ty = value.ty, .writable = false, .local_storage = !s.isDataAddress(ptr) };
 }
 
 fn alignedPointerType(s: *Sema, ty: @FieldType(Inst.Data, "ptr_type")) anyerror!pointer.Info {
@@ -20931,7 +20948,7 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
     const seq = try s.sequenceArgument(operand, child.element(), if (child.writable) .mutable_slice else .slice, depth + 1);
     // Different parameters can borrow from different caller frames.
     const same_table = slot.table != null and slot.table == seq.table;
-    if (slot.ownership != .owned and !same_table and s.values.items[seq.ptr].kind != .data) {
+    if (slot.ownership != .owned and !same_table and !s.isDataAddress(seq.ptr)) {
         // A returned address carries no table identity across the call.
         // Only a direct parameter can be checked at every caller instead.
         if (slot.ownership != .returned or seq.local_storage) return error.UnsupportedBody;
@@ -30103,7 +30120,7 @@ fn compareFloatBound(s: *Sema, int: Typed, op: std.math.CompareOperator, x: f128
 
 fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
     if (local == .null_value or local == .optional_noreturn) return .{ .known = op == .eq };
-    if (local.isC() and s.values.items[local.slice_ptr.ptr].kind == .data) return .{ .known = op == .neq };
+    if (local.isC() and s.isDataAddress(local.slice_ptr.ptr)) return .{ .known = op == .neq };
     if (local == .default_ptr or local == .optional_present) return .{ .known = op == .neq };
     if (local == .sentinel_ptr) return .{ .known = local.sentinel_ptr == (op == .neq) };
     if (local == .reflected_type) return .{ .known = (local.reflected_type == null) == (op == .eq) };
@@ -35204,6 +35221,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             .order = order,
             .observed = .shape,
             .sequence_form = .pointer,
+            .is_tls = false,
             .inferred_source = null,
             .assigned_from = null,
             .function_address = false,
@@ -35818,9 +35836,14 @@ fn checkAlignment(elem: Program.Element, from: ?std.mem.Alignment, to: ?std.mem.
     if (alignmentBytes(elem, to) > alignmentBytes(elem, from)) return error.TypeMismatch;
 }
 
+fn isDataAddress(s: *const Sema, ref: ir.Ref) bool {
+    const kind = s.values.items[ref].kind;
+    return kind == .data or kind == .tls_address;
+}
+
 // A runtime integer may be @intFromPtr of a stack borrow.
 fn mayBorrowLocal(s: *const Sema, address: ir.Ref) bool {
-    return s.values.items[address].kind != .data and s.knownInt(.typed(usize_type, address)) == null;
+    return !s.isDataAddress(address) and s.knownInt(.typed(usize_type, address)) == null;
 }
 
 fn pointerFromInt(s: *Sema, dest: Inst.Index, op: Inst.Index, depth: u32) !Local {

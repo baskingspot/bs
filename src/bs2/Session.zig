@@ -550,7 +550,10 @@ const Snapshot = struct {
                 const symbol = named orelse try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
                 relocations[index] = .{
                     .target = symbol,
-                    .kind = if (binding.dependency.function_address) .code_address else if (binding.dependency.kind == .call or binding.dependency.kind == .math) .call else .data,
+                    .kind = if (binding.dependency.function_address) .code_address else switch (binding.dependency.kind) {
+                        .call, .math => .call,
+                        else => if (binding.dependency.is_tls) .tpoff32 else .data,
+                    },
                     .offset = if (reuse) old.?.relocations[index].offset else undefined,
                     .trailing = 0,
                     .target_offset = 0,
@@ -607,6 +610,7 @@ const Snapshot = struct {
                         if (!slot.found_existing) {
                             const program = &binding.decl.file.program;
                             slot.value_ptr.* = try constant_data.encode(a, scratch, program, symbol, if (binding.decl.decl.kind == .@"var") .data else .rodata, array);
+                            slot.value_ptr.is_tls = binding.dependency.is_tls;
                         }
                     },
                 }
@@ -1058,6 +1062,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         };
     }
     const image = if (relocatable) object: {
+        for (attempt.data.values()) |cell| if (cell.is_tls) return error.UnsupportedLinkInput;
         if (archives.len != 0 or (attempt.output == .object and direct.len != 0)) return error.UnsupportedLinkInput;
         const data = if (attempt.data_exports) try objects.objectData(scratch.allocator(), attempt.data.values()) else attempt.data.values();
         const obj = try elf_relocatable.link(s.gpa, atoms, data);

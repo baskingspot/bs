@@ -13,7 +13,7 @@ const x86 = @import("x86_64");
 pub const Code = struct {
     bytes: []const u8,
     rows: []const Row,
-    /// Displacements of direct calls and RIP-relative data references in definition order.
+    /// Patch sites for direct calls, RIP-relative data and TLS offsets in definition order.
     rel32: []const usize,
 };
 
@@ -142,7 +142,7 @@ const Frame = struct {
                         f.size = @intCast(bottom);
                         try f.reserve(@intCast(i));
                     },
-                    .data => f.relocations += 1,
+                    .data, .tls_address => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
                     .atomic_load => |ptr| try f.use(ptr, false),
                     .poison => |r| {
@@ -1284,8 +1284,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.memory(.{ .lea_rax_rbp = slot + 8 + slack });
                     if (slack != 0) try e.put(.{ .and_rax = -@as(i32, @intCast(a.alignment)) });
                 },
-                .data => {
-                    try e.memory(.{ .lea_rax_rip = 0 });
+                .data, .tls_address => {
+                    if (v.kind == .tls_address) {
+                        try e.memory(.load_rax_fs_zero);
+                        try e.memory(.{ .lea_rax_rax_disp32 = 0 });
+                    } else try e.memory(.{ .lea_rax_rip = 0 });
                     rel32[relocation] = e.bytes.items.len - 4;
                     relocation += 1;
                 },
@@ -1825,6 +1828,29 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         if (block.line) |line| try e.record(exit_offset, line);
     }
     return .{ .bytes = e.bytes.items, .rows = e.rows.items, .rel32 = rel32 };
+}
+
+test "TLS patches only the LEA displacement in mixed binding order" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .tls_address = 1 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 0 } } },
+            .{ .width = .qword, .kind = .{ .tls_address = 3 } },
+        },
+        .arguments = &.{},
+        .blocks = &.{.{ .end = 4, .exit = .{ .ret = 3 } }},
+        .result = .qword,
+    };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    // GNU as --64: lea foo(%rip), mov %fs:0 + lea tls@tpoff(%rax), call bar, second TLS.
+    const tls = "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80\x00\x00\x00\x00";
+    try testing.expectEqualSlices(usize, &.{ 7, 23, 28, 44 }, code.rel32);
+    try testing.expectEqualSlices(u8, "\x55\x48\x89\xe5\x48\x8d\x05\x00\x00\x00\x00" ++ tls ++ "\xe8\x00\x00\x00\x00" ++ tls ++ "\x5d\xc3", code.bytes);
 }
 
 test "stack alignment padding must fit the frame displacement" {

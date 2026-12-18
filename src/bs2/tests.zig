@@ -129,7 +129,7 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
                 n += 1;
                 continue;
             }
-            if (v.kind != .call and v.kind != .data) continue;
+            if (v.kind != .call and v.kind != .data and v.kind != .tls_address) continue;
             if (v.kind == .call and v.kind.call.target != null) continue;
             if (n == unit.relocations.len) return error.RelocationMismatch;
             const rel = unit.relocations[n];
@@ -146,9 +146,13 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
                     const index = units.getIndex(rel.target) orelse return error.MissingCallee;
                     slots[n] = ir.Program.functionToken(@intCast(index));
                 },
-                .data => {
-                    if (v.kind != .data or v.kind.data != n) return error.DataMismatch;
+                .data, .tpoff32 => {
+                    const tls = rel.kind == .tpoff32;
+                    if (tls) {
+                        if (v.kind != .tls_address or v.kind.tls_address != n) return error.DataMismatch;
+                    } else if (v.kind != .data or v.kind.data != n) return error.DataMismatch;
                     const index = data.getIndex(rel.target) orelse return error.MissingData;
+                    if (data.values()[index].is_tls != tls) return error.DataMismatch;
                     slots[n] = addresses[index] + rel.target_offset;
                 },
             }

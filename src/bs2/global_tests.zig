@@ -6,6 +6,69 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "TLS class changes rebuild addresses, initializer changes only relink" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const reader = "export fn start() i32 { return x; }";
+    inline for (.{
+        .{ "var x: i32 = 7;", false, 7, 0 },
+        .{ "threadlocal var x: i32 = 7;", true, 7, 0 },
+        .{ "threadlocal var x: i32 = 9;", true, 9, 1 },
+        .{ "var x: i32 = 9;", false, 9, 0 },
+    }) |case| {
+        try tests.checkSource(&s, case[0] ++ reader, "start", case[2]);
+        const snapshot = &s.committed.?;
+        try testing.expectEqual(case[3], snapshot.reused);
+        try testing.expectEqual(case[1], snapshot.data.values()[0].is_tls);
+        try testing.expectEqual(if (case[1]) .tpoff32 else .data, snapshot.units.values()[0].relocations[0].kind);
+    }
+}
+
+test "TLS container cells and arrays use the same slots as ordinary data" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\threadlocal var buf: [11]u8 = undefined;
+        \\const State = struct { threadlocal var n: u8 = 0; };
+        \\export fn start() u8 {
+        \\    const Local = struct { threadlocal var value: u8 = 42; };
+        \\    State.n += 1;
+        \\    buf[3] = Local.value;
+        \\    return State.n + buf[3];
+        \\}
+    , "start", 43);
+    const snapshot = &s.committed.?;
+    try testing.expectEqual(3, snapshot.data.count());
+    for (snapshot.data.values()) |cell| try testing.expect(cell.is_tls);
+}
+
+test "TLS permits type queries but no static or comptime addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "threadlocal var x: i32 = 4;";
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "const p: *i32 = &x; export fn start() i32 { return p.*; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "export fn start() i32 { const p = comptime &x; return p.*; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "fn addr() *i32 { return &x; } export fn start() i32 { const p = comptime addr(); return p.*; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "const View = struct { p: *anyopaque }; var v: View = .{ .p = &x }; export fn start() usize { return @intFromPtr(v.p); }", "start"));
+    const query = "export fn start() usize { return @sizeOf(@TypeOf(&x)); }";
+    try tests.checkSource(&s, "var x: i32 = 4;" ++ query, "start", 8);
+    try tests.checkSource(&s, prefix ++ query, "start", 8);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqual(0, s.committed.?.data.count());
+    try testing.expectEqual(0, s.committed.?.units.values()[0].relocations.len);
+}
+
+test "TLS storage cannot be emitted in objects or archives" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]bool{ false, true }) |library| {
+        _ = if (library) try s.requestLibrary("root.zig") else try s.request("root.zig", null);
+        _ = try s.supply("threadlocal var x: i32 = 4; export fn read() i32 { return x; }");
+        try s.generate();
+        try testing.expectError(error.UnsupportedLinkInput, s.finish());
+    }
+}
+
 test "opaque and typed extern pointers share the exported cell across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
