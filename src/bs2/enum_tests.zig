@@ -746,6 +746,39 @@ test "by-value records with imported fields preserve sibling enum defaults and t
     try tests.checkFiles(&s, &files, "start", 26);
 }
 
+test "foreign pointer fields resolve computed sibling tags in the declaring namespace across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\const limit = @import("config.zig").limit;
+        \\pub const Operation = struct {
+        \\    pub const Index = enum(u8) { none = limit + 1, _ };
+        \\    pub const Other = enum(u8) { none = limit + 1, _ };
+        \\    pub const List = struct { head:
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const List = @import("api.zig").Operation.List;
+        \\const Index = @import("api.zig").Operation.Index;
+        \\const limit = 99;
+        \\const Raw = struct { n: u8 };
+        \\fn read(raw: *anyopaque) u8 {
+        \\    const list: *List = @ptrCast(@alignCast(raw));
+        \\    const index = list.head;
+        \\    return if (index == Index.none) 42 else 1;
+        \\}
+        \\export fn start() u8 { var raw = Raw{ .n = 13 }; return read(&raw); }
+        },
+        .{ .path = "api.zig", .bytes = api ++ " Index }; };" },
+        .{ .path = "config.zig", .bytes = "pub const limit = 12;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const limit = 11;";
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[1].bytes = api ++ " Other }; };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "mutable optional enums preserve nominal identity and present zero" {
     var s = Session.init(gpa);
     defer s.deinit();

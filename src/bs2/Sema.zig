@@ -24899,6 +24899,20 @@ const PointerLayout = struct {
         return names.findMember(&p.zir, .file, p.zir.typeDecls(container.owner), path.start.decl);
     }
 
+    // memberType's prefix starts at the lookup, which may be an alias. Only
+    // qualify an enum under the container that actually declares it.
+    fn siblingEnumName(s: *Sema, file: *const Files.File, scope: ?names.Container, member: Files.MemberType, index: Inst.Index) !?[]const u8 {
+        const zir = &member.file.program.zir;
+        if (member.file == file and scope != null) {
+            const owner = scope.?.owner;
+            if (namespace.declaringName(zir, zir.typeDecls(owner), index)) |name| {
+                const parent = fileContainerName(file, owner) catch return null;
+                return try s.evaluation.symbols.print("{s}:{s}", .{ parent, zir.nullTerminatedString(name) });
+            }
+        }
+        return fileContainerName(member.file, index) catch null;
+    }
+
     fn conditionalAlias(p: *const Program, alias: Program.Decl) !bool {
         if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return false;
         const root = (try p.result(alias.value_body orelse return false)).toIndex() orelse return false;
@@ -25057,8 +25071,13 @@ const PointerLayout = struct {
             switch (member.file.program.data(index).extended.opcode) {
                 .struct_decl => break :blk member.container(s.files, index),
                 .enum_decl => {
-                    const e = try s.fileEnum(member.file, index, null);
-                    if (field) |f| f.enumeration = e;
+                    const name = try siblingEnumName(s, file, scope, member, index);
+                    const e = try s.fileEnum(member.file, index, name);
+                    if (field) |f| {
+                        f.enumeration = e;
+                        if (name != null and e.tag.bits() <= 64)
+                            f.value = .{ .tag = .{ .file = member.file.path, .name = name.?, .ty = e.tag, .inst = index } };
+                    }
                     return integerLayout(s, e.tag);
                 },
                 // A sibling has no file-level name for tagged value lookup.
@@ -25087,7 +25106,7 @@ const PointerLayout = struct {
                 const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
                 if (namespace.containerIndex(&member.file.program.zir, member.ref)) |index| {
                     if (member.file.program.data(index).extended.opcode != .enum_decl) return err;
-                    const e = try s.fileEnum(member.file, index, null);
+                    const e = try s.fileEnum(member.file, index, try siblingEnumName(s, file, scope, member, index));
                     // Only file-level names can replay directly. Wider tags lack
                     // room for optionalEnum's presence byte in the register.
                     if (field) |f| if (member.prefix) |name| {
