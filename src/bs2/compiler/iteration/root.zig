@@ -193,6 +193,20 @@ pub const Tail = struct {
     outer_target: ?Inst.Index,
 };
 
+/// In discard position AstGen checks the operand separately, then restores
+/// the error trace (if needed) and breaks with void.
+pub fn discardedExit(zir: Zir, body: []const Inst.Index) ?Inst.Index {
+    const z: Reader = .{ .zir = zir };
+    if (body.len < 2) return null;
+    const last = body[body.len - 1];
+    if (z.tag(last) != .@"break" or z.data(last).@"break".operand != .void_value) return null;
+    var i = body.len - 2;
+    const inst = body[i];
+    if (i != 0 and (z.tag(inst) == .restore_err_ret_index_unconditional or
+        (z.tag(inst) == .extended and z.data(inst).extended.opcode == .restore_err_ret_index))) i -= 1;
+    return if (z.tag(body[i]) == .ensure_result_non_error) body[i] else null;
+}
+
 /// AstGen encodes both transfers as breaks. Only the destination loop
 /// knows whether the target enters its step or skips it.
 pub fn terminalExit(tree: Ast, zir: Zir, statements: []const Node, body: []const Inst.Index, loop: Inst.Index, step: Inst.Index, value: bool) !Tail {
@@ -339,6 +353,14 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .call, .field_call, .builtin_call => if (!callStatement(zir, inst)) continue,
+            .extended => {
+                const ext = z.data(inst).extended;
+                if (ext.opcode != .prefetch) continue;
+                const data = zir.extraData(Inst.BinNode, ext.operand).data;
+                if (scope != .runtime_body or n == statements.len or data.node.toAbsolute(scope.runtime_body) != statements[n]) return error.UnsupportedBody;
+                n += 1;
+                continue;
+            },
             .memset, .memcpy, .memmove, .atomic_store => {
                 if (scope != .runtime_body or n == statements.len or z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body) != statements[n]) return error.UnsupportedBody;
                 n += 1;
@@ -364,7 +386,10 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             .dbg_var_ptr => return error.UnsupportedBody,
             else => continue,
         }
-        if (n == statements.len) return error.UnsupportedBody;
+        if (n == statements.len) {
+            if (scope == .runtime_body and tag == .ensure_result_non_error and discardedExit(zir, body) == inst) continue;
+            return error.UnsupportedBody;
+        }
         const stmt = ungroup(tree, statements[n]);
         if (tag == .store_to_inferred_ptr) {
             if (scope == .step or tree.nodeTag(stmt) != .simple_var_decl or pos + 2 >= body.len) return error.UnsupportedBody;

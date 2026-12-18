@@ -1673,7 +1673,7 @@ fn discardRhs(tree: Ast, stmt: Ast.Node.Index) ?Ast.Node.Index {
     if (tree.nodeTag(stmt) != .assign) return null;
     const lhs, const rhs = tree.nodeData(stmt).node_and_node;
     if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) return null;
-    return rhs;
+    return ungroup(tree, rhs);
 }
 
 // AstGen emits one ensure_result_non_error per anonymous tuple element.
@@ -1681,7 +1681,7 @@ fn discardRhs(tree: Ast, stmt: Ast.Node.Index) ?Ast.Node.Index {
 fn discardOperand(s: *Sema, stmt: Ast.Node.Index, inst: Inst.Index, index: *usize) ?Ast.Node.Index {
     const p = &s.file.program;
     const tree = p.tree;
-    const rhs = ungroup(tree, discardRhs(tree, stmt) orelse return null);
+    const rhs = discardRhs(tree, stmt) orelse return null;
     var buf: [2]Ast.Node.Index = undefined;
     const tuple = tree.fullArrayInit(&buf, rhs) orelse return rhs;
     if (tuple.ast.type_expr != .none or index.* >= tuple.ast.elements.len) return null;
@@ -3640,6 +3640,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             },
             .extended => {
                 const ext = p.data(inst).extended;
+                if (ext.opcode == .prefetch) {
+                    if (store != null or count >= statements.len) return unsupported;
+                    try s.prefetch(ext.operand, statements[count], depth);
+                    count += 1;
+                    continue;
+                }
                 if (ext.opcode == .branch_hint) {
                     try s.branchHint(ext.operand, if (count == 0 and statements.len != 0) statements[0] else null);
                     count += 1;
@@ -3683,7 +3689,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             },
             .validate_array_init_ty => {
                 if (count >= statements.len) continue;
-                const rhs = ungroup(p.tree, discardRhs(p.tree, statements[count]) orelse continue);
+                const rhs = discardRhs(p.tree, statements[count]) orelse continue;
                 if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != rhs) continue;
                 if (store != null or discarded != 0) return unsupported;
                 errdefer s.statementFailure(statements[count]);
@@ -3691,15 +3697,35 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 count += 1;
                 continue;
             },
+            .loop, .switch_block => {
+                const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+                if (count >= statements.len or discardRhs(p.tree, statements[count]) != node) continue;
+                if (discarded != 0 or store != null) return unsupported;
+                s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
+                if (p.tag(inst) == .loop) {
+                    if (try s.lowerLoop(node, inst, result, null)) return true;
+                } else {
+                    const key, const sw = try s.decodeSwitch(inst, depth, .returns);
+                    if (try s.statementSwitch(inst, node, key, sw, result, depth)) return true;
+                }
+                count += 1;
+                continue;
+            },
             .block => {
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
-                if (p.tree.nodeTag(node) == .@"orelse" and fallbackTag(p.tree, node) == .@"return" and count < statements.len and discardRhs(p.tree, statements[count]) == node) {
+                if (p.tree.nodeTag(node) == .@"orelse" and count < statements.len and discardRhs(p.tree, statements[count]) == node) {
                     if (discarded != 0 or store != null) return unsupported;
                     const cond = try p.conditional(inst);
                     if (cond.yes.len != 3 or p.tag(cond.yes[0]) != .optional_payload_unsafe or p.tag(cond.yes[1]) != .ensure_result_non_error or
                         p.data(cond.yes[1]).un_node.operand != cond.yes[0].toRef() or try p.voidTarget(cond.yes[2]) != inst) return unsupported;
                     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
-                    if (try s.guardReturn(try s.conditionBranch(inst, cond.condition, depth), cond.no, result, false)) return true;
+                    const edge = try s.conditionBranch(inst, cond.condition, depth);
+                    if (fallbackTag(p.tree, node) == .@"return") {
+                        if (try s.guardReturn(edge, cond.no, result, false)) return true;
+                    } else if (edge == .runtime or !edge.known) {
+                        if (edge == .runtime) s.invertBranch(edge.runtime);
+                        if (try s.catchArm(inst, edge, cond.no, result, depth, true)) return true;
+                    }
                     count += 1;
                     continue;
                 }
@@ -3718,6 +3744,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 }
                 var buf: [2]Ast.Node.Index = undefined;
                 const nested = p.tree.blockStatements(&buf, node) orelse continue;
+                if (count < statements.len and discardRhs(p.tree, statements[count]) == node and
+                    p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon }))
+                {
+                    if (discarded != 0 or store != null) return unsupported;
+                    if (try s.labeledStatement(inst, nested, result, depth)) return true;
+                    count += 1;
+                    continue;
+                }
                 // The aggregate evaluates its fields in order. Running a block
                 // here would move its writes ahead of earlier field reads.
                 if (count < statements.len and p.tree.nodeTag(statements[count]) == .simple_var_decl) {
@@ -3868,6 +3902,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             .dbg_var_val, .dbg_var_ptr, .ensure_result_used, .ensure_result_non_error => {},
             else => continue,
         }
+        if (count == statements.len and label != null and p.tag(inst) == .ensure_result_non_error and iteration.discardedExit(p.zir, body) == inst) {
+            try s.discardValue(p.data(inst).un_node.operand);
+            continue;
+        }
         if (count >= statements.len) return unsupported;
         if (discarded != 0 and p.tag(inst) != .ensure_result_non_error) return unsupported;
         const stmt = ungroup(p.tree, statements[count]);
@@ -3920,6 +3958,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (target != scope.target and target != scope.continue_block) return unsupported;
                     if (p.data(guard.action).@"break".operand != .void_value) return unsupported;
                     const edge = try s.conditionBranch(block, guard.condition, 0);
+                    if (edge == .runtime or edge.known) {
+                        if (iteration.discardedExit(p.zir, guard.yes)) |check| try s.discardValue(p.data(check).un_node.operand);
+                    }
                     if (edge == .runtime) {
                         if (unroll) return error.UnsupportedCondition;
                         if (s.deferred.items.len != 0 or s.folded_return != null or s.value_block != null) return unsupported;
@@ -6557,6 +6598,41 @@ fn discardArray(s: *Sema, body: []const Inst.Index, depth: u32) !usize {
         if (next == array.init_count) return pos;
     }
     return error.UnsupportedBody;
+}
+
+fn prefetch(s: *Sema, payload: u32, stmt: Ast.Node.Index, depth: u32) !void {
+    const p = &s.file.program;
+    const data = p.zir.extraData(Inst.BinNode, payload).data;
+    if (data.node.toAbsolute(s.baseline) != stmt) return error.UnsupportedBody;
+    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
+    // The hint is optional. Evaluate the address, never the pointed-to data.
+    // A local allocation is already an address, even for an undefined var.
+    const ptr = data.lhs.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(ptr) == .ref) {
+        _ = try s.infer(p.data(ptr).un_tok.operand, depth + 1, null);
+    } else if (!s.variables.contains(data.lhs)) {
+        const address = try s.infer(data.lhs, depth + 1, null);
+        switch (address) {
+            .pointer, .slice_ptr, .packed_ptr, .field_address, .incomplete_pointer, .function_pointer, .empty_tuple_ptr => {},
+            .sequence => |seq| if (seq.array and !seq.array_ptr) return error.TypeMismatch,
+            .record => |r| if (r.borrow == .none) return error.TypeMismatch,
+            else => return error.TypeMismatch,
+        }
+    }
+    const options = (try p.typeOperand(data.rhs)).toIndex() orelse return error.TypeMismatch;
+    const literal = try s.readStruct(p, options);
+    const ty = literal.ty.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(ty) != .extended or p.data(ty).extended.opcode != .std_lang_value or
+        p.data(ty).extended.small != @backingInt(Inst.StdLangValue.prefetch_options)) return error.TypeMismatch;
+    for (literal.fields) |field| {
+        if (std.mem.eql(u8, field.name, "rw")) {
+            _ = std.meta.stringToEnum(std.lang.PrefetchOptions.Rw, try literalName(p, field.operand)) orelse return error.MissingMember;
+        } else if (std.mem.eql(u8, field.name, "cache")) {
+            _ = std.meta.stringToEnum(std.lang.PrefetchOptions.Cache, try literalName(p, field.operand)) orelse return error.MissingMember;
+        } else if (std.mem.eql(u8, field.name, "locality")) {
+            _ = try s.integerArgument(field.operand, depth + 1, try Int.init(.unsigned, 2));
+        } else return error.MissingMember;
+    }
 }
 
 fn discardValue(s: *Sema, operand: Inst.Ref) !void {
@@ -21009,6 +21085,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             .@"defer" => if (cleanup.len == 0) {
                 cleanup = cleanups.firstRun(p.zir, parts[0][pos..]);
             },
+            .extended => if (p.data(inst).extended.opcode == .prefetch) {
+                try s.prefetch(p.data(inst).extended.operand, statements[count], 0);
+                count += 1;
+            },
             .memset, .memcpy, .memmove, .atomic_store => {
                 try s.lowerMemory(inst, statements[count]);
                 count += 1;
@@ -21032,6 +21112,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 } else try s.bindLocal(ref);
             },
             .ensure_result_non_error => {
+                if (updates.ends_break and iteration.discardedExit(p.zir, parts[0]) == inst) {
+                    try s.discardValue(p.data(inst).un_node.operand);
+                    continue;
+                }
+                if (count >= statements.len) return error.UnsupportedBody;
                 const rhs = discardRhs(p.tree, statements[count]) orelse return error.UnsupportedBody;
                 count += 1;
                 const ref = p.data(inst).un_node.operand;
@@ -21171,7 +21256,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const taken = flow.edge(if (exits) .@"break" else .@"continue");
                 const test_edge = try s.conditionBranch(inst, cond.condition, 0);
                 if (test_edge == .known and !test_edge.known) continue;
-                if (exits and value == null) try s.voidBreakOperand(cond.action);
+                if (exits and value == null) {
+                    if (iteration.discardedExit(p.zir, cond.yes)) |check| try s.discardValue(p.data(check).un_node.operand);
+                    try s.voidBreakOperand(cond.action);
+                }
                 var actions = if (base == s.deferred.items.len) &.{} else cleanups.firstRun(p.zir, cond.yes);
                 if (exits and writes.outer_break and actions.len != 0) {
                     // The enclosing block runs its cleanup once after the join.
@@ -21881,11 +21969,11 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
             return true;
         }
     }
-    if (body.len >= 2 and p.tag(body[body.len - 2]) == .ensure_result_non_error) {
-        const discard = p.data(body[body.len - 2]).un_node;
+    if (iteration.discardedExit(p.zir, body)) |check| {
+        const discard = p.data(check).un_node;
         if (discard.src_node.toAbsolute(s.baseline) == target) {
             if (try p.voidTarget(last) != block) return error.UnsupportedBody;
-            try s.bindDiscard(discard.operand);
+            try s.discardValue(discard.operand);
             return false;
         }
     }

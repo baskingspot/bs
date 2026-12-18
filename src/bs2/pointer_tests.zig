@@ -9,6 +9,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "prefetch evaluates each address once and checks comptime options" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix = "export fn start() u8 { var x: u8 = 0; _ = &x; ";
+    const suffix = " return x; }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@prefetch(x, .{});" ++ suffix, "start"));
+    try testing.expectError(error.ArgumentOutOfRange, s.begin(prefix ++ "@prefetch(&x, .{ .locality = 4 });" ++ suffix, "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "@prefetch(&x, .{ .locality = x });" ++ suffix, "start"));
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ "@prefetch(&x, .{ .rw = .data });" ++ suffix, "start"));
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ "@prefetch(&x, .{ .cache = .read });" ++ suffix, "start"));
+    try s.begin(
+        \\fn addr(p: *u8) *u8 { p.* += 1; return p; }
+        \\export fn start() u8 {
+        \\    var x: u8 = 0;
+        \\    @prefetch(&x, .{});
+        \\    for (0..3) |_| @prefetch(addr(&x), .{ .rw = .write, .cache = .instruction, .locality = 0 });
+        \\    return x;
+        \\}
+    , "start");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [16]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    try testing.expectEqual(3, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+}
+
 test "pointer layout stops at the address, even for a recursive child" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

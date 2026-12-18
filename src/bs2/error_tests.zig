@@ -73,6 +73,42 @@ test "generic singleton error parameter has one possible integer code" {
     try testing.expectError(error.TypeMismatch, s.begin(check ++ "export fn start() u8 { check(error.B, @intFromError(error.A)); return 42; }", "start"));
 }
 
+test "discarded arms evaluate only the taken exits in source order" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { _ = while (true) break error.Bad else {}; return 0; }", "start"));
+    try s.begin(
+        \\fn mark(p: *u8, x: u8) u8 { p.* = p.* * 2 + x; return p.*; }
+        \\fn maybe(ok: bool) ?u8 { if (ok) return 3; return null; }
+        \\fn fail(ok: bool) error{Bad}!u8 { if (ok) return 5; return error.Bad; }
+        \\fn probe(ok: bool) u8 {
+        \\    var x: u8 = 1;
+        \\    _ = maybe(ok) orelse mark(&x, 1);
+        \\    _ = fail(ok) catch mark(&x, 0);
+        \\    _ = switch (ok) { true => mark(&x, 1), false => {} };
+        \\    _ = blk: {
+        \\        if (maybe(ok)) |v| break :blk mark(&x, v);
+        \\        break :blk mark(&x, 0);
+        \\    };
+        \\    _ = while (maybe(ok)) |v| break mark(&x, v) else mark(&x, 0);
+        \\    _ = for ("abc") |_| break mark(&x, 1) else mark(&x, 0);
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return probe(true); }
+    , "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [512]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:probe", &mem);
+    // Success: 1, 3, 9, 21, 43. Failure: 1, 3, 6, 12, 24, 49.
+    try testing.expectEqual(43, try graph.execute(&.{1}, &frames, &scratch, .{ .blocks = 64 }, &mem));
+    mem.reset();
+    try testing.expectEqual(49, try graph.execute(&.{0}, &frames, &scratch, .{ .blocks = 64 }, &mem));
+}
+
 test "error name views follow relocated identities and keep the terminator outside the length" {
     var s = Session.init(gpa);
     defer s.deinit();
