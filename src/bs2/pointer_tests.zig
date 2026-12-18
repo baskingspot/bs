@@ -162,9 +162,10 @@ test "aliased arguments and the original variable share storage across calls" {
     var scratch: [64]u64 = undefined;
     var cells: [2]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
+    const replay = try program.prepareReplay(1);
     for (0..65536) |x| {
         mem.reset();
-        try testing.expectEqual((3 * x + 39) % 65536, try program.execute(1, &.{x}, &stack, &scratch, .{ .blocks = 2 }, &mem));
+        try testing.expectEqual((3 * x + 39) % 65536, try replay.execute(&.{x}, &stack, &scratch, .{ .blocks = 2 }, &mem));
     }
     try s.generate();
     const image = try s.finish();

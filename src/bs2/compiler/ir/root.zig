@@ -836,7 +836,10 @@ pub const Program = struct {
         }
     };
 
-    fn validate(p: Program) !void {
+    /// Borrows the entire graph. Keep bodies, call bindings and data addresses
+    /// unchanged until the last replay. Memory contents may change between runs.
+    pub fn prepareReplay(p: Program, entry: Ref) !Replay {
+        if (entry >= p.functions.len) return error.InvalidRef;
         for (p.functions) |def| try validateBody(def.body, def.data);
         for (p.functions) |def| {
             const f = def.body;
@@ -850,6 +853,7 @@ pub const Program = struct {
             }
             if (targets.len != 0) return error.CallMismatch;
         }
+        return .{ .program = p, .entry = entry };
     }
 
     /// Borrow immutable inputs and disjoint workspaces. Each active invocation
@@ -857,19 +861,27 @@ pub const Program = struct {
     /// Charge each block entry once across all calls. Validate before effects;
     /// thereafter stores and allocations survive return or failure until reset.
     pub fn execute(p: Program, entry: Ref, parameters: []const u64, frames: []Frame, scratch: []u64, limit: Budget, mem: *memory.Memory) !u64 {
-        if (entry >= p.functions.len) return error.InvalidRef;
-        try p.validate();
-        const root = p.functions[entry];
-        var m = try Machine.start(entry, root.body, root.data, parameters, frames, scratch, limit, mem);
-        while (true) switch (try m.step()) {
-            .done => |result| return result,
-            .call => |call| {
-                const target = try p.functions[call.caller].target(call.site);
-                const def = p.functions[target];
-                try m.push(target, def.body, def.data);
-            },
-        };
+        return (try p.prepareReplay(entry)).execute(parameters, frames, scratch, limit, mem);
     }
+
+    pub const Replay = struct {
+        program: Program,
+        entry: Ref,
+
+        pub fn execute(r: Replay, parameters: []const u64, frames: []Frame, scratch: []u64, limit: Budget, mem: *memory.Memory) !u64 {
+            const functions = r.program.functions;
+            const root = functions[r.entry];
+            var m = try Machine.start(r.entry, root.body, root.data, parameters, frames, scratch, limit, mem);
+            while (true) switch (try m.step()) {
+                .done => |result| return result,
+                .call => |call| {
+                    const target = try functions[call.caller].target(call.site);
+                    const def = functions[target];
+                    try m.push(target, def.body, def.data);
+                },
+            };
+        }
+    };
 };
 
 const widths = [_]Width{ .byte, .word, .dword, .qword };
@@ -926,6 +938,10 @@ test "direct calls match a triangular sum at exact stack and block limits" {
     var mem = memory.Memory.init(&.{});
     var stack: [256]Frame = undefined;
     var words: [256 * 6]u64 = undefined;
+    const replay = try p.prepareReplay(1);
+    try testing.expectError(error.MissingParameter, replay.execute(&.{}, &stack, &words, .{ .blocks = 2 }, &mem));
+    try testing.expectError(error.ExtraParameter, replay.execute(&.{ 0, 0 }, &stack, &words, .{ .blocks = 2 }, &mem));
+    try testing.expectError(error.OutOfRange, replay.execute(&.{256}, &stack, &words, .{ .blocks = 2 }, &mem));
     for (0..256) |n| {
         const args = [_]u64{n};
         const frames = stack[0 .. n + 1];
@@ -934,11 +950,11 @@ test "direct calls match a triangular sum at exact stack and block limits" {
         const expected = 0 -% @as(u8, @truncate(n * (n + 1) / 2));
         // One recursive call and one subtraction call per nonzero argument.
         var left: u32 = @intCast(2 * n);
-        try testing.expectEqual(expected, try p.execute(1, &args, frames, scratch, .{ .blocks = fuel, .branches_left = &left }, &mem));
+        try testing.expectEqual(expected, try replay.execute(&args, frames, scratch, .{ .blocks = fuel, .branches_left = &left }, &mem));
         try testing.expectEqual(0, left);
-        try testing.expectError(error.BudgetExceeded, p.execute(1, &args, frames, scratch, .{ .blocks = fuel - 1 }, &mem));
-        try testing.expectError(error.DepthExceeded, p.execute(1, &args, frames[0..n], scratch, .{ .blocks = fuel }, &mem));
-        try testing.expectError(error.NoSpaceLeft, p.execute(1, &args, frames, scratch[0 .. scratch.len - 1], .{ .blocks = fuel }, &mem));
+        try testing.expectError(error.BudgetExceeded, replay.execute(&args, frames, scratch, .{ .blocks = fuel - 1 }, &mem));
+        try testing.expectError(error.DepthExceeded, replay.execute(&args, frames[0..n], scratch, .{ .blocks = fuel }, &mem));
+        try testing.expectError(error.NoSpaceLeft, replay.execute(&args, frames, scratch[0 .. scratch.len - 1], .{ .blocks = fuel }, &mem));
     }
 }
 
