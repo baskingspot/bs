@@ -788,6 +788,50 @@ test "errorCast preserves packed payloads and remaps only active errors" {
     }
 }
 
+test "errorCast passes a checked union to anytype at runtime and comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn narrow(x: error{ A, B, Z }!u32) error{ Z, B }!u32 { return @errorCast(x); }
+        \\fn observe(x: anytype) u32 {
+        \\    if (x) |payload| return payload else |err| return if (err == error.B) 41 else 42;
+        \\}
+        \\export fn start() u32 { return observe(
+    ;
+    // Model the result by name, independently of both sets' packed status ranks.
+    const Input = error{ A, B, Z }!u32;
+    inline for (.{ "error.A", "error.B", "error.Z", "0", "0xfedcba98" }, [_]Input{ error.A, error.B, error.Z, 0, 0xfedcba98 }) |expr, input| {
+        const expected: tests.Outcome = input catch |err| switch (err) {
+            error.A => error.ReachedUnreachable,
+            error.B => 41,
+            error.Z => 42,
+        };
+        const call = "narrow(" ++ expr ++ ")); }";
+        try tests.checkSource(&s, body ++ call, "start", expected);
+        if (expected) |value| {
+            try tests.checkSource(&s, body ++ "comptime " ++ call, "start", value);
+        } else |err| try testing.expectError(err, s.begin(body ++ "comptime " ++ call, "start"));
+    }
+}
+
+test "errorCast follows edits to the reflected inferred set without executing the query" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u32 {
+        \\    const E = @typeInfo(@TypeOf(fail())).error_union.error_set;
+        \\    const names = @typeInfo(@typeInfo(@TypeOf(fail())).error_union.error_set).error_set.error_names.?;
+        \\    if (names.len != 1) return 1;
+        \\    const ok: E!u32 = @errorCast(@as(error{}!u32, 123));
+        \\    return (ok catch return 2) + names[0][0];
+        \\}
+    ;
+    inline for (.{ "A", "Z" }) |name| {
+        const producer = "fn fail() !void { return @errorCast(error." ++ name ++ "); }";
+        try tests.checkSource(&s, producer ++ body, "start", 123 + name[0]);
+    }
+}
+
 test "errorCast consumes a producer once and checks open error identities" {
     var s = Session.init(gpa);
     defer s.deinit();

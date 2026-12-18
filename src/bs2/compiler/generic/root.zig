@@ -468,7 +468,7 @@ fn intOperands(zir: Zir, body: []const Inst.Index) Error!void {
     for (body) |i| {
         const item = zir.instructions.get(@backingInt(i));
         switch (item.tag) {
-            .int, .int_type, .decl_literal, .type_info, .ref, .field_ptr, .field_ptr_load, .add, .mul, .bit_size_of => {},
+            .int, .int_type, .decl_literal, .typeof_builtin, .type_info, .ref, .field_ptr, .field_ptr_load, .add, .mul, .bit_size_of => {},
             .decl_ref, .decl_val, .import, .enum_literal, .cmp_eq, .cmp_neq, .int_from_bool, .as_node, .block, .dbg_stmt, .switch_block => {},
             .extended => if (item.data.extended.opcode != .std_lang_value) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,

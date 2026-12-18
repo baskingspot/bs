@@ -1788,7 +1788,13 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         return s.finish(.qword);
     } else {
         if (emitted.ty.indirectLayout() != null) return error.UnsupportedSignature;
-        result.* = .{ .direct = .{ .word = emitted.ty } };
+        var ty = emitted.ty;
+        // Merged sets can own a member list in the interpreter's arena.
+        // The spellings themselves belong to the source files.
+        if (ty == .error_scalar) if (ty.error_scalar.errors) |*set| {
+            set.* = .{ .members = try parent.arena.dupe([]const u8, set.members), .owners = &.{} };
+        };
+        result.* = .{ .direct = .{ .word = ty } };
     }
     try s.endReturn(emitted.value);
     return s.finish(s.values.items[emitted.value].width);
@@ -7449,7 +7455,14 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
             if (result.toIndex()) |root| if (p.tag(root) == .array_cat) return s.comptimeConcat(body[0 .. body.len - 1], result);
         }
     }
-    const value = try s.comptimeResult(i);
+    // A saved value uses the declared set's status ranks, not the caller's
+    // propagation codes. Translate only when the value is consumed.
+    const value = blk: {
+        const saved = s.error_names;
+        defer s.error_names = saved;
+        s.error_names = null;
+        break :blk try s.comptimeResult(i);
+    };
     if (value == .null_value) return .null_value;
     if (value == .aggregate) {
         const shape = value.aggregate;
@@ -7469,6 +7482,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     if (value == .extended_float) return .{ .extended_float = value.extended_float };
     if (value == .optional_literal) return .{ .optional_literal = value.optional_literal };
     if (value.emitted.ty == .plain_void) return .void_value;
+    if (value.emitted.ty == .error_scalar and value.emitted.ty.errors() != null and value.emitted.result_ptr == null) return .{ .fallible = value.emitted };
     if (value.emitted.ty == .wide) return s.wideResult(value.emitted);
     if (value.emitted.ty == .array) return .{ .sequence = .{
         .elem = .{ .scalar = value.emitted.ty.array.elem },
@@ -25861,6 +25875,21 @@ fn aggregateLoadType(s: *Sema, local: Local) !?Program.TypeValue {
 
 fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
     const p = &s.file.program;
+    // Capture inferred exits while analyzing the call. Only the type escapes
+    // the query, so its temporary status codes need no ABI translation.
+    if (arg.toIndex()) |i| if (error_flow.isCall(p.tag(i)) and !s.locals.contains(arg)) {
+        var codes: ErrorNames = .empty;
+        var value = try s.contextualCall(i, 0, .{ .names = &codes });
+        if (value == .fallible and value.fallible.ty.errors() == null and !codes.open) {
+            const set: Program.ErrorSet = .{ .members = codes.names.keys(), .owners = &.{} };
+            switch (value.fallible.ty) {
+                .error_void => value.fallible.ty.error_void = set,
+                .error_scalar => |*r| r.errors = set,
+                else => return error.UnsupportedSignature,
+            }
+        }
+        return value;
+    };
     if (arg.toIndex()) |i| if (p.tag(i) == .decl_val) {
         if (try s.nominalLocal(arg)) |ty| return ty;
     };
@@ -29309,6 +29338,18 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     op.inferred = .{ .word = value.function_pointer.ptr };
                     break :blk .fixed;
                 }
+                if (value == .fallible) {
+                    const call = value.fallible;
+                    if (call.ty != .error_scalar or call.ty.errors() == null or call.result_ptr != null) return error.UnsupportedSignature;
+                    // The packed word alone does not identify the error set on replay.
+                    inline_only = true;
+                    const ty = try s.arena.create(Program.Result);
+                    ty.* = call.ty;
+                    sig.error_params.set(index);
+                    sig.aggregate_info[index] = .{ .error_type = ty };
+                    op.inferred = .{ .word = call.value };
+                    break :blk .fixed;
+                }
                 if (value == .enum_value) {
                     // The tag alone cannot identify the declaration on replay.
                     const e = value.enum_value;
@@ -29432,6 +29473,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 // The signature borrows the caller's analysis arena.
                 sig.passing[index] = .value;
                 inline_only = true;
+            } else if (sig.error_params.isSet(index)) {
+                sig.passing[index] = .value;
+                sig.scalars[index] = .{ .integer = usize_type };
             } else if (ordinary and instance[index] == .fixed and wordVectorParameter(param.ty, instance) and std.meta.eql(param.ty, spec.?.result)) {
                 named.widened.set(index);
                 sig.passing[index] = .value;
@@ -29509,7 +29553,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 continue;
             };
         }
-        if (named.widened.isSet(index)) {
+        if (sig.error_params.isSet(index) and op.inferred == .word) {
+            frame.inputs[span.start] = op.inferred.word;
+        } else if (named.widened.isSet(index)) {
             frame.inputs[span.start] = (try s.widenBytes(arg, depth + 1)).widened_bytes;
             inline_only = true;
         } else if (named.vectors[index]) |width| {
