@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 
 const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
+const Pointer = @import("atom").Pointer;
 const TextReloc = @import("atom").TextReloc;
 const call_borrow = @import("call_borrow");
 const Diagnostic = @import("diagnostic").Diagnostic;
@@ -280,12 +281,22 @@ const Snapshot = struct {
 
         // Like an array binding, replay reuses the caller's displacement
         // but materializes this revision's bytes and targets exactly once.
-        fn table(q: *Queue, s: *Snapshot, symbol: []const u8, init_data: constant_data.Table) !void {
+        fn table(q: *Queue, s: *Snapshot, symbol: []const u8, init_data: constant_data.Table, queries: []const Sema.Binding) !void {
             const a = s.arena.allocator();
             const slot = try s.data.getOrPut(a, symbol);
             if (slot.found_existing) return;
-            slot.value_ptr.* = try init_data.encodeTable(a, symbol);
-            for (init_data.functions) |field| try q.demand(field.decl, 0);
+            const pointers = try a.alloc(Pointer, init_data.slots.len);
+            for (pointers, init_data.slots) |*ptr, field| {
+                ptr.* = switch (field.target) {
+                    .callback => |query| blk: {
+                        const decl = queries[query].decl;
+                        try q.demand(decl, 0);
+                        break :blk .{ .offset = field.offset, .target = decl.symbol, .target_offset = 0, .encoding = .callback64 };
+                    },
+                    .interior => |offset| .{ .offset = field.offset, .target = symbol, .target_offset = offset, .encoding = .abs64 },
+                };
+            }
+            slot.value_ptr.* = try init_data.encodeTable(a, symbol, pointers);
         }
 
         fn next(q: *Queue, i: usize) ?usize {
@@ -499,22 +510,9 @@ const Snapshot = struct {
                         relocations[index].target_offset = try (try s.files.errorCodes(a)).encode(name);
                     },
                     .literal_aggregate => |literal| {
-                        const functions = try scratch.alloc(constant_data.Table.Function, literal.slots.len);
-                        for (literal.slots, functions) |slot, *function| {
-                            function.* = .{ .offset = slot.offset, .decl = sema.queries.items[slot.query].decl };
-                        }
-                        try queue.table(s, symbol, .{ .bytes = literal.bytes, .alignment = literal.alignment, .functions = functions });
-                        if (literal.first_string) |first| {
-                            const data = s.data.getPtr(symbol).?;
-                            const pointers = try a.alloc(@import("atom").Pointer, index - first);
-                            for (pointers, relocations[first..index], 0..) |*ptr, str, pos| {
-                                ptr.* = .{ .offset = pos * 8, .target = str.target, .target_offset = 0, .encoding = .abs64 };
-                            }
-                            data.pointers = pointers;
-                            try data.validate();
-                        }
+                        try queue.table(s, symbol, literal, sema.queries.items);
                         bindings[index].kind.literal_aggregate.bytes = s.data.get(symbol).?.bytes;
-                        bindings[index].kind.literal_aggregate.slots = try a.dupe(Sema.Dependency.TableSlot, literal.slots);
+                        bindings[index].kind.literal_aggregate.slots = try a.dupe(constant_data.Table.Slot, literal.slots);
                     },
                     .string => |str| {
                         // Inline replay borrows the previous snapshot only until

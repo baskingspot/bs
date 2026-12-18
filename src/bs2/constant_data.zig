@@ -14,20 +14,41 @@ const names = @import("names");
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 
-/// Current revision's resolved initializer. Fields can arrive in source
-/// order. Only symbols, never declaration handles, survive in the atom.
+/// Slots retain only offsets and query indices across revisions. The
+/// session resolves callbacks against the current declarations on replay.
 pub const Table = struct {
-    pub const Function = struct { offset: usize, decl: Files.Decl };
+    pub const Slot = struct { offset: u32, target: union(enum) { callback: usize, interior: u32 } };
 
     bytes: []const u8,
-    alignment: usize,
-    functions: []const Function,
+    alignment: u32,
+    slots: []const Slot,
 
-    pub fn encodeTable(t: Table, arena: Allocator, symbol: []const u8) !Data {
-        const pointers = try arena.alloc(Pointer, t.functions.len);
-        for (pointers, t.functions) |*p, field| {
-            p.* = .{ .offset = field.offset, .target = field.decl.symbol, .target_offset = 0, .encoding = .callback64 };
+    /// Place the strings after their pointers in a single read-only atom.
+    /// Even the empty string has an addressable trailing zero.
+    pub fn strings(arena: Allocator, p: *const Program, array: Program.Array) !?Table {
+        const layout = try array.layout();
+        const operands = array.storage.operands;
+        var size = layout.size;
+        for (operands) |op| {
+            const i = op.toIndex() orelse return null;
+            if (p.tag(i) != .str) return null;
+            const len = p.data(i).str.get(p.zir).len;
+            size = std.math.cast(u32, size + @as(usize, len) + 1) orelse return error.OutOfRange;
         }
+        const bytes = try arena.alloc(u8, @max(1, size));
+        @memset(bytes, 0);
+        const slots = try arena.alloc(Slot, operands.len);
+        var cursor = layout.size;
+        for (operands, slots, 0..) |op, *slot, index| {
+            const str = p.data(op.toIndex().?).str.get(p.zir);
+            slot.* = .{ .offset = @intCast(index * 8), .target = .{ .interior = cursor } };
+            @memcpy(bytes[cursor..][0..str.len], str);
+            cursor += @intCast(str.len + 1);
+        }
+        return .{ .bytes = bytes, .alignment = layout.alignment, .slots = slots };
+    }
+
+    pub fn encodeTable(t: Table, arena: Allocator, symbol: []const u8, pointers: []Pointer) !Data {
         std.mem.sort(Pointer, pointers, {}, lessThan);
         const d = Data.initialized(symbol, .rodata, try arena.dupe(u8, t.bytes), t.alignment, pointers);
         try d.validate();

@@ -803,9 +803,6 @@ pub const Dependency = struct {
     check_retention: ?Location,
     kind: Kind,
 
-    // A query index survives replay; the resolved declaration does not.
-    pub const TableSlot = struct { offset: u32, query: usize };
-
     const Kind = union(enum) {
         call: Program.Signature,
         math: []const u8,
@@ -815,7 +812,7 @@ pub const Dependency = struct {
         error_base,
         error_strings,
         error_name: []const u8,
-        literal_aggregate: struct { bytes: []const u8, alignment: u32, slots: []const TableSlot = &.{}, first_string: ?usize = null },
+        literal_aggregate: constant_data.Table,
     };
 };
 pub const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: Target };
@@ -1975,7 +1972,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
             const base = outer.values.items[addr.base].kind;
             if (base == .data and outer.bindings.items[base.data].dependency.kind == .literal_aggregate) {
                 const kind = outer.bindings.items[base.data].dependency.kind;
-                if (kind.literal_aggregate.slots.len != 0 or kind.literal_aggregate.first_string != null) return error.RuntimeArgument;
+                if (kind.literal_aggregate.slots.len != 0) return error.RuntimeArgument;
                 // Type queries discard their IR, including any new addresses.
                 const address = if (s.query_depth != 0) try s.dataAddress(s.inlineData(kind)) else blk: {
                     const slot = try s.captured_literals.getOrPut(s.arena, addr.base);
@@ -14126,18 +14123,8 @@ fn storeSentinel(s: *Sema, ptr: ir.Ref, elem: Program.Scalar, len: u32, bits: u6
 fn immutableArray(s: *Sema, array: Program.Array, depth: u32) !Local {
     const elem = array.elem;
     if (s.evaluation.depth == 0 and elem == .address and elem.address.child == byte and (elem.address.passing == .many or elem.address.passing == .many_z)) {
-        const p = &s.file.program;
-        for (array.storage.operands) |op| {
-            if (p.tag(op.toIndex() orelse return s.initArray(array, null, depth)) != .str) return s.initArray(array, null, depth);
-        }
-        const storage = try array.layout();
-        const bytes = try s.arena.alloc(u8, @max(1, storage.size));
-        @memset(bytes, 0);
-        // Replay rebinds the preceding strings in order. Keep their binding
-        // range, never an address or a reference into this revision's ZIR.
-        const first = s.bindings.items.len;
-        for (array.storage.operands) |op| _ = try s.stringLocal(op.toIndex().?);
-        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = storage.alignment, .first_string = first } }));
+        const table = try constant_data.Table.strings(s.arena, &s.file.program, array) orelse return s.initArray(array, null, depth);
+        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = table }));
         return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
     }
     const stride = elem.layout().size;
@@ -14481,7 +14468,7 @@ fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.Struct
     const bytes = try s.arena.alloc(u8, child.layout.size);
     @memset(bytes, 0);
     const layout = try s.observeRecord(child);
-    var slots: std.ArrayList(Dependency.TableSlot) = .empty;
+    var slots: std.ArrayList(constant_data.Table.Slot) = .empty;
     for (literal.fields, 0..) |item, j| {
         const field = try child.initField(literal.fields, j);
         if (field.ty == .scalar) {
@@ -14489,7 +14476,7 @@ fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.Struct
             continue;
         }
         const binding = try s.functionBinding(item.operand, try s.fieldSignature(child, field.ty.callback)) orelse return error.TypeMismatch;
-        try slots.append(s.arena, .{ .offset = field.offset, .query = try s.functionQuery(binding) });
+        try slots.append(s.arena, .{ .offset = field.offset, .target = .{ .callback = try s.functionQuery(binding) } });
     }
     var initialized = literal.fields.len;
     for (child.fields) |field| {
@@ -14499,7 +14486,7 @@ fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.Struct
         for (literal.fields) |item| {
             if (std.mem.eql(u8, item.name, field.name)) break;
         } else {
-            try slots.append(s.arena, .{ .offset = field.offset, .query = query });
+            try slots.append(s.arena, .{ .offset = field.offset, .target = .{ .callback = query } });
             initialized += 1;
         }
     }
@@ -16920,7 +16907,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         const ptr = try s.dataAddress(binding);
         const ty = binding.dependency.kind.global.ty;
         if (ty == .address_table) {
-            var slot = Cursor.table(ptr, ty.address_table);
+            var slot: Cursor = .table(ptr, ty.address_table);
             try s.storePointer(&slot, store.rhs, 0);
             if (slot.local_storage) return error.UnsupportedBody;
             return;

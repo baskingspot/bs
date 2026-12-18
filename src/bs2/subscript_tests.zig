@@ -63,7 +63,16 @@ test "a global can retain a literal pointer table but not a stack table" {
         \\export fn main() u8 { set(); return table[1][2] - table[0][0] + table[1][3]; }
     ;
     try tests.checkSource(&s, source, "main", 25);
+    // Loading the table and storing it in the global are the only code
+    // references. Its entries must not add instructions to the setter.
+    try testing.expectEqual(2, s.committed.?.units.get("root.zig:set").?.relocations.len);
     try tests.checkSource(&s, source, "main", 25);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, global ++
+        \\fn set() void { const a = [_][*]const u8{ "", "a\x00*" }; table = &a; }
+        \\export fn main() u8 { set(); return table[1][2] - table[0][0] + table[1][3]; }
+    , "main", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
     try testing.expectError(error.UnsupportedBody, s.begin(global ++
         \\export fn main() u8 {
         \\    var a: [1][*]const u8 = undefined;
