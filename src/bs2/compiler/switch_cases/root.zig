@@ -182,7 +182,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
 pub const Mode = enum { expression, literal_expression, returns, statement };
 
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
-    const named = @TypeOf(labels) != @TypeOf(null);
+    const named = @TypeOf(labels) != @TypeOf(null) and @TypeOf(labels).named;
     const tag = zir.instructions.items(.tag)[@backingInt(i)];
     if (tag != .switch_block and !(named and tag == .switch_block_err_union)) return error.UnsupportedExpression;
     const block = zir.getSwitchBlock(i);
@@ -215,19 +215,15 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                 .enum_literal => |name| try labels.member(zir.nullTerminatedString(name)),
                 .body_len => |len| blk: {
                     const body = reader.take(len);
-                    for (body[0 .. len - 1]) |inst| switch (zir.instructions.items(.tag)[@backingInt(inst)]) {
-                        .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal => {},
-                        else => return error.UnsupportedExpression,
-                    };
-                    break :blk try labels.qualified(try reader.result(body, .break_inline));
+                    break :blk try reader.qualified(body, try reader.result(body, .break_inline), labels);
                 },
                 else => return error.UnsupportedExpression,
-            } else try reader.literal(item);
+            } else try reader.integer(item, labels);
             items[n] = .{ .first = value, .last = value };
         }
         for (c.range_infos, items[c.item_infos.len..]) |pair, *range| {
-            range.first = try reader.literal(pair[0]);
-            range.last = try reader.literal(pair[1]);
+            range.first = try reader.integer(pair[0], labels);
+            range.last = try reader.integer(pair[1], labels);
         }
         // The caller bounds the comparison chain, so check all preceding
         // intervals in place, including earlier items of this same prong.
@@ -399,7 +395,15 @@ const Reader = struct {
         return .{ .body = body, .result = value, .index = index };
     }
 
-    fn literal(r: *Reader, item: Item) !i128 {
+    fn qualified(r: Reader, body: []const Inst.Index, ref: Inst.Ref, labels: anytype) !i128 {
+        for (body[0 .. body.len - 1]) |inst| switch (r.zir.instructions.items(.tag)[@backingInt(inst)]) {
+            .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
+            else => return error.UnsupportedExpression,
+        };
+        return labels.qualified(ref);
+    }
+
+    fn integer(r: *Reader, item: Item, labels: anytype) !i128 {
         const body = r.take(item.bodyLen() orelse return error.UnsupportedExpression);
         const ref = try r.result(body, .break_inline);
         if (body.len == 1) return switch (ref) {
@@ -409,7 +413,10 @@ const Reader = struct {
             else => error.UnsupportedExpression,
         };
         const first = r.zir.instructions.get(@backingInt(body[0]));
-        if (first.tag != .int) return error.UnsupportedExpression;
+        if (first.tag != .int) {
+            if (@TypeOf(labels) == @TypeOf(null)) return error.UnsupportedExpression;
+            return r.qualified(body, ref, labels);
+        }
         const n: i128 = first.data.int;
         if (body.len == 2 and ref == body[0].toRef()) return n;
         if (body.len != 3 or ref != body[1].toRef()) return error.UnsupportedExpression;

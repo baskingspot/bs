@@ -346,6 +346,11 @@ pub fn build(b: *std.Build) void {
             \\extern fn offset() u8;
             \\export fn scale(x: f64, n: u32, y: f32) f64 { return x * @as(f64, @floatFromInt(n)) + y; }
             \\export fn main() u8 {
+            \\    const status: api.Status = api.next(api.ok);
+            \\    if (status != api.failed) return 3;
+            \\    const code: u8 = switch (api.next(status)) { api.failed => 1, api.ready => 2, else => 0 };
+            \\    if (code != 2) return 4;
+            \\    if (api.paint(api.cyan) != api.red) return 5;
             \\    var row = api.Row{ .tag = 171, .delta = -123456 };
             \\    if (api.update(&row, 1.5, @sizeOf(api.Row), @alignOf(api.Row), -0.25, @offsetOf(api.Row, "count")) != 4.25) return 1;
             \\    if (row.count != 45678) return 2;
@@ -355,6 +360,10 @@ pub fn build(b: *std.Build) void {
             \\}
         );
         _ = project.add("api.h",
+            \\typedef enum Status { failed = -7, ready = 42, ok = ready } Status;
+            \\Status next(Status status);
+            \\typedef enum Color { red = 3, blue = 900, cyan = blue } Color;
+            \\Color paint(Color);
             \\typedef unsigned char Byte;
             \\Byte base(Byte delta, const Byte *src, Byte *dst);
             \\typedef struct Row { unsigned char tag; int delta; unsigned short count; } Row;
@@ -371,6 +380,8 @@ pub fn build(b: *std.Build) void {
             \\#endif
             \\unsigned char adjust(void);
             \\double scale(double, unsigned, float);
+            \\Status next(Status status) { return status == ready ? failed : status == failed ? ok : 0; }
+            \\Color paint(Color color) { return color == blue ? red : blue; }
             \\Amount update(Row *r, float x, unsigned long size, unsigned long alignment, Amount y, unsigned long count) {
             \\    if (sizeof(Row) != size || _Alignof(Row) != alignment || __builtin_offsetof(Row, count) != count) return 0;
             \\    if (r->tag != 171 || r->delta != -123456 || r->count != 0) return 0;

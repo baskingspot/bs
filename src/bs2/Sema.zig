@@ -3664,7 +3664,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const block = p.zir.getSwitchBlock(i);
             const operand = try s.infer(block.main_operand, depth + 1, null);
             if (operand == .integer and operand.integer == .literal) {
-                const sw = try switch_cases.decodeCases(s.arena, p.zir, i, 63 - depth, null, .literal_expression);
+                const sw = try switch_cases.decodeCases(s.arena, p.zir, i, 63 - depth, IntegerLabels{ .sema = s }, .literal_expression);
                 const capture = block.payload_capture_placeholder.unwrap() orelse i;
                 try s.locals.put(s.arena, capture.toRef(), operand);
                 defer _ = s.locals.remove(capture.toRef());
@@ -10041,7 +10041,30 @@ fn endSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection) void {
     _ = s.locals.remove(capture.toRef());
 }
 
+const IntegerLabels = struct {
+    pub const named = false;
+    sema: *Sema,
+
+    pub fn qualified(labels: IntegerLabels, ref: Inst.Ref) anyerror!i128 {
+        const s = labels.sema;
+        const p = &s.file.program;
+        switch (p.tag(ref.toIndex() orelse return error.UnsupportedExpression)) {
+            .decl_val, .field_ptr_load => {},
+            else => return error.UnsupportedExpression,
+        }
+        var fields: [names.max_fields][]const u8 = undefined;
+        var target = try names.read(&p.zir, ref, null, &fields);
+        target.fields = try s.arena.dupe([]const u8, target.fields);
+        const observation = try s.observe(target, s.next_order);
+        if (observation.read.value != .integer) return error.TypeMismatch;
+        try s.scalars.append(s.arena, observation);
+        s.next_order += 1;
+        return std.math.cast(i128, observation.read.value.integer.number) orelse error.UnsupportedExpression;
+    }
+};
+
 const SwitchLabels = struct {
+    pub const named = true;
     sema: *Sema,
     ty: union(enum) { enumeration: *const Enum, errors: *ErrorNames },
     owner: Inst.Index,
@@ -10119,7 +10142,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
         const e = operand.enum_value.ty;
         const labels: SwitchLabels = .{ .sema = s, .ty = .{ .enumeration = e }, .owner = i };
         break :blk try labels.decode(depth, mode);
-    } else try switch_cases.decodeCases(s.arena, zir, i, 63 - depth, null, mode);
+    } else try switch_cases.decodeCases(s.arena, zir, i, 63 - depth, IntegerLabels{ .sema = s }, mode);
     return .{ key, sw };
 }
 
@@ -10164,7 +10187,7 @@ fn switchValue(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, cont
 }
 
 fn guardedSwitch(s: *Sema, i: Inst.Index, ret: Inst.Index, result: Program.Result) !bool {
-    var sw = try switch_cases.decode(s.arena, s.file.program.zir, i, 63);
+    var sw = try switch_cases.decodeCases(s.arena, s.file.program.zir, i, 63, IntegerLabels{ .sema = s }, .expression);
     const operand = try s.infer(sw.operand, 1, null);
     if (operand != .integer or operand.integer != .value) return error.UnsupportedExpression;
     const key = operand.integer;

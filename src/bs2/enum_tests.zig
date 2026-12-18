@@ -6,6 +6,33 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "integer switch rechecks translated enumerators used only as labels" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn code(status: c_int) u8 {
+        \\    return switch (status) { api.failed => 1, api.first...api.last => 10, else => 0 };
+        \\}
+        \\export fn main() u8 { return code(-7) + code(900); }
+    };
+    const api = "pub const first: c_int = 42; pub const failed: c_int = -7;";
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ api ++ "pub const last: c_int = 900;", 11, 0 },
+        .{ api ++ "pub const last: c_int = 899;", 1, 1 },
+        .{ api ++ "pub const last: c_int = 899; pub const alias: c_int = 899;", 1, 2 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{ caller, .{ .path = "api.zig", .bytes = edit[0] } }, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+    try testing.expectError(error.UnsupportedExpression, s.compileFiles(&.{
+        caller,
+        .{ .path = "api.zig", .bytes =
+        \\pub const failed: c_int = 42; pub const first: c_int = 42; pub const last: c_int = 900;
+        },
+    }, "main"));
+}
+
 test "target byte order arguments retain std.lang.Endian identity" {
     var s = Session.init(gpa);
     defer s.deinit();
