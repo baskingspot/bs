@@ -1070,6 +1070,34 @@ test "a file singleton follows imported field layout changes" {
     try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
 }
 
+test "global field constructors read scalar arguments in the caller" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const lib = @import("lib.zig");
+        \\const Counter = lib.Counter;
+        \\first: Counter = .init(17),
+        \\second: lib.Box(u8),
+        \\export fn start() u8 { return state.first.raw + state.second.raw; }
+        \\var state: Self = .{ .second = .init(
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "25) };" },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Counter = struct { raw: u8, pub fn init(n: u8) Counter { return .{ .raw = n }; } };
+        \\pub fn Box(comptime T: type) type {
+        \\    return extern struct { raw: T, pub fn init(n: T) @This() { return .{ .raw = n }; } };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "256) };";
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    files[0].bytes = root ++ "31) };";
+    try tests.checkFiles(&s, &files, "start", 48);
+}
+
 test "singleton copies imported record constants and defaults from their own file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

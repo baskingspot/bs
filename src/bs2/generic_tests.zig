@@ -44,6 +44,48 @@ test "optional pointer factory fields retain the caller's recursive type without
     }
 }
 
+test "global field constructors check the specialized parameter and replay the returned literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Self = @This();
+        \\const Node = struct { owner: Self };
+        \\head: lib.Wrap(?*Node),
+        \\tail: u8,
+        \\const initial: Self = blk: {
+        \\    break :blk .{ .tail = 42, .head = .make(
+    ;
+    const end = ") }; }; var state: Self = .initial; export fn start() u8 { return state.tail; }";
+    const wrap =
+        \\pub fn Wrap(comptime T: type) type {
+        \\    return extern struct {
+        \\        payload: T, marker: u8,
+        \\        const Self = @This();
+        \\        pub fn make(value:
+    ;
+    const result = "return .{ .marker = 17, .payload = value }; } }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "null" ++ end },
+        .{ .path = "lib.zig", .bytes = wrap ++ " T) Self { " ++ result },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 17 }, s.committed.?.data.get("root.zig:state").?.bytes[0..9]);
+    files[1].bytes = wrap ++ " u64) Self { " ++ result;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = wrap ++ " T) Other { " ++ result ++ " const Other = extern struct { payload: ?*u8, marker: u8 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = wrap ++ " T) Self { stop(); " ++ result ++ " fn stop() void { @compileError(\"stop\"); }";
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    files[1].bytes = wrap ++ " T) Self { return .{ .payload = value, .marker = 39 }; } }; }";
+    files[0].bytes = root ++ "12" ++ end;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    try testing.expectEqual(17, s.committed.?.data.get("root.zig:state").?.bytes[8]);
+    files[0].bytes = root ++ "null" ++ end;
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(39, s.committed.?.data.get("root.zig:state").?.bytes[8]);
+}
+
 test "imported extern factories lay out lexical types again after edits on either side" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

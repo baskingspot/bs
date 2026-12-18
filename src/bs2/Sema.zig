@@ -7769,7 +7769,12 @@ const NamedParams = struct {
 
     pub fn factoryRecord(params: *NamedParams, arena: Allocator, field: aggregate.Field) anyerror!*const Program.Record {
         const record = try PointerLayout.factoryRecord(params.sema, arena, params.file, .main_struct_inst, field, params.call orelse return error.UnsupportedSignature);
-        if (record.factory.?.args[0].type_arg != .single_pointer) return error.UnsupportedSignature;
+        // PointerLayout can erase an enum or packed argument to its backing
+        // integer. Only a primitive type itself can use that integer as a value.
+        if (record.factory.?.args[0].type_arg != .single_pointer) {
+            const call = try names.setCall(&params.file.program.zir, field.ty.toIndex().?);
+            if (call.argument.len != 1) return error.UnsupportedSignature;
+        }
         return record;
     }
 

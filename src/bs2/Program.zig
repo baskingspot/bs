@@ -1542,7 +1542,26 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index) !Inst.Ref {
     const block = if (body.len == 2 and body[0].toRef() == result_ref and p.tag(body[0]) == .block) body[0] else null;
     const init = if (block) |i| p.blockBody(i) else body;
     if (block) |i| try p.checkGlobalBreak(init, i);
+    const value = try p.result(init);
     for (init[0 .. init.len - 1]) |i| switch (p.tag(i)) {
+        .decl_literal_no_coerce, .dbg_stmt => {},
+        .call => {
+            // Only field constructors are evaluated by the data writer. Do
+            // not lose a statement or a call hidden in an unused binding.
+            if (p.callStatement(i)) return error.UnsupportedExpression;
+            const call = names.setCall(&p.zir, i) catch return error.UnsupportedExpression;
+            if (p.tag(call.callee.toIndex() orelse return error.UnsupportedExpression) != .decl_literal_no_coerce) return error.UnsupportedExpression;
+            if (value == i.toRef()) continue;
+            const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(result_inst) != .struct_init) return error.UnsupportedExpression;
+            const literal = p.zir.extraData(Inst.StructInit, p.data(result_inst).pl_node.payload_index);
+            var cursor = literal.end;
+            for (0..literal.data.fields_len) |_| {
+                const item = p.zir.extraData(Inst.StructInit.Item, cursor);
+                if (item.data.init == i.toRef()) break;
+                cursor = item.end;
+            } else return error.UnsupportedExpression;
+        },
         .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value => {},
         .decl_ref, .validate_ref_ty, .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_const, .save_err_ret_index => if (block == null) return error.UnsupportedExpression,
@@ -1552,7 +1571,7 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index) !Inst.Ref {
         },
         else => return error.UnsupportedExpression,
     };
-    return p.result(init);
+    return value;
 }
 
 pub fn globalOperand(p: *const Program, operand: Inst.Ref) !Inst.Ref {
