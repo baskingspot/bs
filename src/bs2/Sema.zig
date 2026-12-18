@@ -17805,6 +17805,7 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Ope
         .ptr = ptr.ptr,
         .value = value.value.ref,
         .op = op,
+        .signed = ptr.ty.signedness() == .signed,
     } } }));
 }
 

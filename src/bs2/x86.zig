@@ -390,6 +390,15 @@ const Emitter = struct {
         try e.put(if (width == .byte) .{ .movq_xmm_m64_rax = reg } else .{ .movdqu_xmm_m128_rax = reg });
     }
 
+    fn lockedCompareExchange(e: *Emitter, width: ir.Width) !void {
+        try e.put(switch (width) {
+            .byte => .lock_cmpxchg_dl_rcx,
+            .word => .lock_cmpxchg_dx_rcx,
+            .dword => .lock_cmpxchg_edx_rcx,
+            .qword => .lock_cmpxchg_rdx_rcx,
+        });
+    }
+
     fn loadScalar(e: *Emitter, width: ir.Width, offset: i32) !void {
         try e.memory(switch (width) {
             .byte => .{ .movzx_eax_byte_rax = offset },
@@ -1408,30 +1417,61 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.{ .mov_arg_rax = 2 }); // RDX
                     try e.load(a.expected);
                     try e.loadRcx(a.ptr);
-                    try e.put(switch (v.width) {
-                        .byte => .lock_cmpxchg_dl_rcx,
-                        .word => .lock_cmpxchg_dx_rcx,
-                        .dword => .lock_cmpxchg_edx_rcx,
-                        .qword => .lock_cmpxchg_rdx_rcx,
-                    });
+                    try e.lockedCompareExchange(v.width);
                 },
                 .atomic_rmw => |a| {
                     try e.load(a.value);
                     try e.loadRcx(a.ptr);
-                    // Subtract modulo the access width, including signed MIN.
-                    if (a.op == .Sub) try e.put(if (v.width == .qword) .neg_rax else .neg_eax);
-                    // XCHG with memory has an implicit LOCK.
-                    try e.put(if (a.op == .Xchg) switch (v.width) {
-                        .byte => .xchg_al_rcx,
-                        .word => .xchg_ax_rcx,
-                        .dword => .xchg_eax_rcx,
-                        .qword => .xchg_rax_rcx,
-                    } else switch (v.width) {
-                        .byte => .lock_xadd_al_rcx,
-                        .word => .lock_xadd_ax_rcx,
-                        .dword => .lock_xadd_eax_rcx,
-                        .qword => .lock_xadd_rax_rcx,
-                    });
+                    switch (a.op) {
+                        // XCHG with memory has an implicit LOCK.
+                        .Xchg => try e.put(switch (v.width) {
+                            .byte => .xchg_al_rcx,
+                            .word => .xchg_ax_rcx,
+                            .dword => .xchg_eax_rcx,
+                            .qword => .xchg_rax_rcx,
+                        }),
+                        .Add, .Sub => {
+                            // Subtract modulo the access width, including signed MIN.
+                            if (a.op == .Sub) try e.put(if (v.width == .qword) .neg_rax else .neg_eax);
+                            try e.put(switch (v.width) {
+                                .byte => .lock_xadd_al_rcx,
+                                .word => .lock_xadd_ax_rcx,
+                                .dword => .lock_xadd_eax_rcx,
+                                .qword => .lock_xadd_rax_rcx,
+                            });
+                        },
+                        else => {
+                            // CMPXCHG leaves the observed old value in RAX. On failure
+                            // recompute from that observation and the original operand.
+                            try e.put(.mov_r10_rax);
+                            try e.put(.mov_rax_rcx);
+                            try e.loadScalar(v.width, 0);
+                            const retry = e.bytes.items.len;
+                            try e.put(.mov_rdx_r10);
+                            switch (a.op) {
+                                .And, .Nand => {
+                                    try e.put(.and_rdx_rax);
+                                    if (a.op == .Nand) try e.put(.not_rdx);
+                                },
+                                .Or => try e.put(.or_rdx_rax),
+                                .Xor => try e.put(.xor_rdx_rax),
+                                .Min, .Max => {
+                                    try e.put(switch (v.width) {
+                                        .byte => .cmp_al_dl,
+                                        .word => .cmp_ax_dx,
+                                        .dword => .cmp_eax_edx,
+                                        .qword => .cmp_rax_rdx,
+                                    });
+                                    try e.put(if (a.op == .Min)
+                                        if (a.signed) .cmovl_rdx_rax else .cmovb_rdx_rax
+                                    else if (a.signed) .cmovg_rdx_rax else .cmova_rdx_rax);
+                                },
+                                .Xchg, .Add, .Sub => unreachable,
+                            }
+                            try e.lockedCompareExchange(v.width);
+                            try e.put(.{ .jnz_rel8 = -@as(i8, @intCast(e.bytes.items.len + 2 - retry)) });
+                        },
+                    }
                 },
                 .bounds => |b| {
                     try e.load(b.index);

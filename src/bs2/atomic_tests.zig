@@ -72,6 +72,8 @@ test "atomic effects alias ordinary accesses and return the old value at runtime
         \\    _ = @atomicRmw(u8, &x, .Sub, 5, .release);
         \\    if (@atomicLoad(u8, &x, .acquire) != 254) return 2;
         \\    if (@atomicRmw(u8, &x, .Xchg, 21, .monotonic) != 254) return 3;
+        \\    if (@atomicRmw(u8, &x, .Nand, 7, .release) != 21 or x != 250) return 4;
+        \\    _ = @atomicRmw(u8, &x, .Min, 21, .seq_cst);
         \\    return x;
         \\}
         \\export fn start() u8 { return run() + (comptime run()); }
@@ -87,6 +89,7 @@ test "atomic order restrictions and pointer identity" {
         .{ "@atomicStore(u32, &x, 1, .", "acquire" },
         .{ "@atomicStore(u32, &x, 1, .", "acq_rel" },
         .{ "_ = @atomicRmw(u32, &x, .Add, 1, .", "unordered" },
+        .{ "_ = @atomicRmw(u32, &x, .Nand, 1, .", "unordered" },
         .{ "_ = @cmpxchgStrong(u32, &x, 0, 1, .", "unordered, .monotonic" },
         .{ "_ = @cmpxchgWeak(u32, &x, 0, 1, .monotonic, .", "unordered" },
         .{ "_ = @cmpxchgStrong(u32, &x, 0, 1, .monotonic, .", "acquire" },
@@ -121,13 +124,26 @@ test "sequential stores fence later loads and discarded fetches stay locked" {
         \\    @atomicStore(u32, &x, 5, .seq_cst);
         \\    _ = @atomicRmw(u32, &x, .Add, 7, .monotonic);
         \\    _ = @cmpxchgStrong(u32, &x, 12, 13, .monotonic, .monotonic);
+        \\    _ = @atomicRmw(u32, &x, .Nand, 7, .monotonic);
+        \\    _ = @atomicRmw(u32, &x, .Max, 0, .release);
         \\    return @atomicLoad(u32, &x, .seq_cst);
         \\}
     , "start");
     defer gpa.free(image);
     try testing.expectEqual(1, std.mem.count(u8, image, "\x89\x01\x0f\xae\xf0")); // mov [rcx], eax; mfence
     try testing.expectEqual(1, std.mem.count(u8, image, "\xf0\x0f\xc1\x01")); // lock xadd [rcx], eax
-    try testing.expectEqual(1, std.mem.count(u8, image, "\xf0\x0f\xb1\x11")); // lock cmpxchg [rcx], edx
+    try testing.expectEqual(3, std.mem.count(u8, image, "\xf0\x0f\xb1\x11")); // lock cmpxchg [rcx], edx
+    // Both retry edges must restore the operand before recomputing the candidate.
+    const retry = "\xf0\x0f\xb1\x11\x75";
+    var start: usize = 0;
+    for (0..2) |_| {
+        const offset = (std.mem.findPos(u8, image, start, retry) orelse return error.MissingRetry) + retry.len;
+        const displacement: i8 = @bitCast(image[offset]);
+        try testing.expect(displacement < 0);
+        start = offset + 1;
+        const target = start - @abs(displacement);
+        try testing.expectEqualSlices(u8, "\x4c\x89\xd2", image[target..][0..3]); // mov rdx, r10
+    }
 }
 
 test "mixed atomic histories agree with Zig Debug and leave neighbors intact" {
@@ -147,6 +163,12 @@ fn history(comptime T: type) !void {
             "if (op == 2) return @atomicRmw(" ++ ty ++ ", p, .Xchg, v, .seq_cst);" ++
             "if (op == 3) return @atomicRmw(" ++ ty ++ ", p, .Add, v, .monotonic);" ++
             "if (op == 4) return @atomicRmw(" ++ ty ++ ", p, .Sub, v, .acquire);" ++
+            "if (op == 6) return @atomicRmw(" ++ ty ++ ", p, .And, v, .release);" ++
+            "if (op == 7) return @atomicRmw(" ++ ty ++ ", p, .Nand, v, .acq_rel);" ++
+            "if (op == 8) return @atomicRmw(" ++ ty ++ ", p, .Or, v, .monotonic);" ++
+            "if (op == 9) return @atomicRmw(" ++ ty ++ ", p, .Xor, v, .acquire);" ++
+            "if (op == 10) return @atomicRmw(" ++ ty ++ ", p, .Min, v, .seq_cst);" ++
+            "if (op == 11) return @atomicRmw(" ++ ty ++ ", p, .Max, v, .release);" ++
             "return @cmpxchgStrong(" ++ ty ++ ", p, want, v, .acq_rel, .acquire) orelse v; }",
     ));
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -159,7 +181,7 @@ fn history(comptime T: type) !void {
     var cells: [@sizeOf(T)]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
     const ptr = try mem.alloc(cells.len, cells.len);
-    for ([_]u8{ 3, 5 }) |op| try testing.expectError(error.Uninitialized, replay.executeMemory(&.{ ptr, 42, op, 0 }, &.{}, scratch, 16, &mem, &.{}));
+    for (2..12) |op| try testing.expectError(error.Uninitialized, replay.executeMemory(&.{ ptr, 42, op, 0 }, &.{}, scratch, 32, &mem, &.{}));
     try testing.expectError(error.Uninitialized, mem.load(ptr, cells.len));
     // Unlike an RMW, a store can initialize an unobserved cell.
     try testing.expectEqual(0, try replay.executeMemory(&.{ ptr, 0, 1, 0 }, &.{}, scratch, 16, &mem, &.{}));
@@ -168,7 +190,7 @@ fn history(comptime T: type) !void {
     var actual = [_]T{ 17, 0, 29 };
     var random = std.Random.DefaultPrng.init(0xb52);
     for (0..512) |i| {
-        const op: u8 = if (i == 0) 4 else random.random().uintLessThan(u8, 6);
+        const op: u8 = if (i == 0) 4 else random.random().uintLessThan(u8, 12);
         const bits: U = if (i == 0) 1 << (@bitSizeOf(T) - 1) else random.random().int(U);
         const v: T = @bitCast(bits);
         const want = if (i % 2 == 0) model else ~model;
@@ -178,7 +200,14 @@ fn history(comptime T: type) !void {
             1, 2 => v,
             3 => model +% v,
             4 => model -% v,
-            else => if (model == want) v else model,
+            5 => if (model == want) v else model,
+            6 => model & v,
+            7 => ~model | ~v,
+            8 => model | v,
+            9 => model ^ v,
+            10 => @min(model, v),
+            11 => @max(model, v),
+            else => unreachable,
         };
         const observed = switch (op) {
             0 => @atomicLoad(T, &oracle, .unordered),
@@ -189,11 +218,18 @@ fn history(comptime T: type) !void {
             2 => @atomicRmw(T, &oracle, .Xchg, v, .seq_cst),
             3 => @atomicRmw(T, &oracle, .Add, v, .monotonic),
             4 => @atomicRmw(T, &oracle, .Sub, v, .acquire),
-            else => @cmpxchgStrong(T, &oracle, want, v, .acq_rel, .acquire) orelse v,
+            5 => @cmpxchgStrong(T, &oracle, want, v, .acq_rel, .acquire) orelse v,
+            6 => @atomicRmw(T, &oracle, .And, v, .release),
+            7 => @atomicRmw(T, &oracle, .Nand, v, .acq_rel),
+            8 => @atomicRmw(T, &oracle, .Or, v, .monotonic),
+            9 => @atomicRmw(T, &oracle, .Xor, v, .acquire),
+            10 => @atomicRmw(T, &oracle, .Min, v, .seq_cst),
+            11 => @atomicRmw(T, &oracle, .Max, v, .release),
+            else => unreachable,
         };
         try testing.expectEqual(expected, observed);
         try testing.expectEqual(model, oracle);
-        const old = try replay.executeMemory(&.{ ptr, bits, op, @as(U, @bitCast(want)) }, &.{}, scratch, 16, &mem, &.{});
+        const old = try replay.executeMemory(&.{ ptr, bits, op, @as(U, @bitCast(want)) }, &.{}, scratch, 32, &mem, &.{});
         try testing.expectEqual(@as(U, @bitCast(expected)), old);
         try testing.expectEqual(@as(U, @bitCast(model)), try mem.load(ptr, cells.len));
         if (tests.native) {

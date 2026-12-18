@@ -538,7 +538,7 @@ pub const ByteVector = struct {
     }
 };
 
-pub const AtomicRmw = enum { Xchg, Add, Sub };
+pub const AtomicRmw = enum { Xchg, Add, Sub, And, Nand, Or, Xor, Min, Max };
 
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
@@ -585,7 +585,7 @@ pub const Value = struct {
         /// provide seq_cst; only stores need a weaker variant on x86.
         atomic_load: Ref,
         atomic_store: struct { ptr: Ref, value: Ref, seq_cst: bool },
-        atomic_rmw: struct { ptr: Ref, value: Ref, op: AtomicRmw },
+        atomic_rmw: struct { ptr: Ref, value: Ref, op: AtomicRmw, signed: bool },
         cmpxchg: struct { ptr: Ref, expected: Ref, value: Ref },
         /// Charge an expanded call or unrolled repeat on the executed path.
         comptime_branch,
@@ -1291,6 +1291,14 @@ pub const Function = struct {
                             .Xchg => operand,
                             .Add => old +% operand,
                             .Sub => old -% operand,
+                            .And => old & operand,
+                            .Nand => ~(old & operand),
+                            .Or => old | operand,
+                            .Xor => old ^ operand,
+                            .Min, .Max => blk2: {
+                                const less = if (a.signed) v.width.signedValue(old) < v.width.signedValue(operand) else old < operand;
+                                break :blk2 if (less == (a.op == .Min)) old else operand;
+                            },
                         });
                         break :blk old;
                     },
