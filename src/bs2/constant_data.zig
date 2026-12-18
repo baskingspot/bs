@@ -144,7 +144,7 @@ fn storage(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []co
     const record = global.ty.record;
     const fields = try scratch.alloc(aggregate.InitField, record.fields.len);
     const init = try p.recordFields(global.ty, global.operand, fields);
-    try writeRecord(scratch, p, bytes, record, init, addresses);
+    try writeRecord(scratch, p, bytes, record, init, addresses, global.tags);
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
@@ -168,7 +168,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
             .scalar => |ty| try write(p, row, ty, operand),
             .record => |record| {
                 const init = try p.recordFields(elem, operand, fields);
-                try writeRecord(scratch, p, row, record, init, null);
+                try writeRecord(scratch, p, row, record, init, null, &.{});
             },
         }
     }
@@ -176,11 +176,31 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
-fn writeRecord(scratch: Allocator, p: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField, addresses: ?*std.ArrayList(Address)) !void {
+fn writeRecord(scratch: Allocator, p: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField, addresses: ?*std.ArrayList(Address), tags: []const u64) !void {
     // Zig checks defaults even when the initializer overrides them.
     var missing: usize = 0;
+    var tag_index: usize = 0;
     for (record.fields) |field| {
         if (field.fixed) return error.UnsupportedSignature;
+        if (field.ty == .tag) {
+            if (tag_index == tags.len) return error.UnsupportedSignature;
+            const size = (Program.Scalar{ .integer = field.ty.tag.ty }).layout().size;
+            writeBits(row[field.offset..][0..size], tags[tag_index]);
+            tag_index += 1;
+            continue;
+        }
+        // A checked null default is already present in the zeroed row.
+        if (field.ty == .optional_error or (field.ty == .record_pointer and field.ty.record_pointer.optional)) {
+            if (field.default_body == null) missing += 1;
+            continue;
+        }
+        if (field.ty == .record and field.default_body != null and addresses != null) {
+            const body = field.default_body.?;
+            if (body.len != 2 or try p.result(body) != body[0].toRef() or p.tag(body[0]) != .struct_init_empty_result) return error.UnsupportedSignature;
+            const child = field.ty.record;
+            try writeRecord(scratch, p, row[field.offset..][0..child.layout.size], child, &.{}, null, &.{});
+            continue;
+        }
         if (field.ty != .scalar and (addresses == null or field.default_body != null)) return error.UnsupportedSignature;
         const body = field.default_body orelse {
             missing += 1;
@@ -190,9 +210,21 @@ fn writeRecord(scratch: Allocator, p: *const Program, row: []u8, record: *const 
     }
     for (init, 0..) |item, j| {
         const field = try record.initField(init, j);
+        if (field.ty == .tag) continue;
         if (field.default_body == null) missing -= 1;
         if (field.ty == .scalar) {
             try write(p, row[field.offset..], field.ty.scalar, item.operand);
+        } else if (field.ty == .optional_error) {
+            if (item.operand == .null_value) continue;
+            const bytes = row[field.offset..][0..Program.ErrorSet.layout.size];
+            if (item.operand == .undef) {
+                @memset(bytes, 0xaa);
+                continue;
+            }
+            const i = item.operand.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(i) != .error_value) return error.TypeMismatch;
+            const code = field.ty.optional_error.lookup(p.data(i).str_tok.get(p.zir)) orelse return error.TypeMismatch;
+            writeBits(bytes, code);
         } else if (field.ty == .record) {
             const child = field.ty.record;
             const bytes = row[field.offset..][0..child.layout.size];
@@ -202,7 +234,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, row: []u8, record: *const 
             }
             const fields = try scratch.alloc(aggregate.InitField, child.fields.len);
             const nested = try p.recordFields(.{ .record = child }, item.operand, fields);
-            try writeRecord(scratch, p, bytes, child, nested, null);
+            try writeRecord(scratch, p, bytes, child, nested, null, &.{});
         } else if (item.operand == .undef) {
             @memset(row[field.offset..][0..8], 0xaa);
         } else if (item.operand == .null_value) {
@@ -210,7 +242,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, row: []u8, record: *const 
         } else {
             if (p.tag(item.operand.toIndex() orelse return error.TypeMismatch) != .decl_ref) return error.TypeMismatch;
             const path = try names.read(&p.zir, item.operand, null, &.{});
-            try addresses.?.append(scratch, .{ .field = field, .name = path.start.decl });
+            try (addresses orelse return error.UnsupportedSignature).append(scratch, .{ .field = field, .name = path.start.decl });
         }
     }
     if (missing != 0) return error.MissingMember;

@@ -85,6 +85,43 @@ test "optional noreturn runs the call once and only the null path continues" {
     , "start", 3);
 }
 
+test "nullable record fields default to null and follow the named pointee across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const list =
+        \\const List = struct { first: ?*const Node = null };
+        \\var head = Node{ .value = 42 };
+        \\export fn start() u8 {
+        \\    const empty = List{};
+        \\    if (empty.first != null) return 1;
+        \\    const list = List{ .first = &head };
+        \\    if (list.first.?.next != null) return 2;
+        \\    return list.first.?.value;
+        \\}
+    ;
+    try tests.checkSource(&s, list ++ "const Node = struct { next: ?*Node = null, value: u8 };", "start", 42);
+    try tests.checkSource(&s, list ++ "const Node = struct { next: ?*Node = null, pad: u64 = 9, value: u8 };", "start", 42);
+    try testing.expectError(error.NarrowingReturn, s.begin(list ++ "const Node = struct { next: ?*Node = null, value: u16 };", "start"));
+}
+
+test "a file singleton initializes an imported list without laying out its nodes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const List = @import("list.zig");
+        \\queue: List = .{},
+        \\count: u8 = 13,
+        \\var state: Self = .{};
+        \\export fn start() u8 {
+        \\    if (state.queue.first != null) return 1;
+        \\    return state.count;
+        \\}
+    ;
+    const list = "const Self = @This(); first: ?*Node = null, const Node = struct { parent: Self, next: ?*Node = null };";
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "list.zig", .bytes = list } }, "start", 13);
+}
+
 test "optional arrays snapshot the payload and keep writes on the taken path" {
     var s = Session.init(gpa);
     defer s.deinit();

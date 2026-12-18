@@ -45,6 +45,58 @@ test "@Enum reflects mode, empty namespace and signed tags and admits nonexhaust
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "file singleton tags follow imported enum defaults, backing and identity across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const Io = @import("io.zig");
+        \\first: Io.Limit,
+        \\second: Io.Limit = .high,
+        \\var state: Self = .{ .first = Io.Limit.low };
+        \\export fn start() usize {
+        \\    if (state.first != Io.Limit.low) return 0;
+        \\    return @backingInt(state.second);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "io.zig", .bytes = undefined },
+    };
+    files[1].bytes = "pub const Limit = enum(u8) { low = 2, high = 17, _ };";
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[1].bytes = "pub const Limit = enum(u8) { low = 3, high = 42, _ };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Limit = enum(usize) { low = 3, high = 999, _ };";
+    try tests.checkFiles(&s, &files, "start", 999);
+    files[1].bytes = "pub const Limit = enum(usize) { low = 3, other = 999, _ };";
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+}
+
+test "imported record defaults keep the defining enum through a re-export" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const limits = "pub const Limit = enum(u16) { low = 5, high = 321 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("state.zig");
+        \\const A = @import("a.zig");
+        \\export fn start() usize {
+        \\    const r = R{};
+        \\    if (r.limit != A.Limit.high) return 0;
+        \\    return @backingInt(r.limit);
+        \\}
+        },
+        .{ .path = "state.zig", .bytes = "const Io = @import(\"io.zig\"); limit: Io.Limit = .high," },
+        .{ .path = "io.zig", .bytes = "pub const Limit = @import(\"a.zig\").Limit;" },
+        .{ .path = "a.zig", .bytes = limits },
+        .{ .path = "b.zig", .bytes = limits },
+    };
+    try tests.checkFiles(&s, &files, "start", 321);
+    files[2].bytes = "pub const Limit = @import(\"b.zig\").Limit;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "inferred enums retain declaration identity and backing type across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

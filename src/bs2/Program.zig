@@ -365,9 +365,9 @@ fn pointedRecord(p: *const Program, ref: Inst.Ref) !*const Record {
     return try p.namedRecord(name, child) orelse error.UnsupportedSignature;
 }
 
-// Resolve nullable self pointers without asking for the enclosing layout.
+// Prove the pointee is a struct without asking for its layout.
 // A null peer lifts the other operand's pointer type to the same optional.
-fn optionalSelf(p: *const Program, f: aggregate.Field) !?Record.FieldType {
+pub fn optionalRecordPointer(p: *const Program, f: aggregate.Field, container: Inst.Index) !?Record.FieldType {
     const i = f.ty.toIndex() orelse return null;
     const body = f.type_body;
     const child = if (p.tag(i) == .optional_type and body.len == 4 and body[2] == i) blk: {
@@ -388,13 +388,20 @@ fn optionalSelf(p: *const Program, f: aggregate.Field) !?Record.FieldType {
     } else return null;
     const ptr = try pointer.decode(&p.zir, child) orelse return null;
     if (ptr.passing != .read_only and ptr.passing != .writable) return null;
-    if (!names.isThis(&p.zir, try generic.castTarget(p.zir, ptr.elem))) return null;
-    return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional = true } };
+    const elem = try generic.castTarget(p.zir, ptr.elem);
+    const target: ?names.Path = if (names.isThis(&p.zir, elem)) null else blk: {
+        const name = try p.declName(elem);
+        if (container != .main_struct_inst and try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name) != null) return error.UnsupportedSignature;
+        const owner = try p.recordDecl(p.decls.get(name) orelse return error.UnsupportedSignature);
+        break :blk if (owner == container) null else .decl(name);
+    };
+    if (f.default_body) |init| if (init.len != 1 or try p.result(init) != .null_value) return error.UnsupportedSignature;
+    return .{ .record_pointer = .{ .target = target, .writable = ptr.passing == .writable, .optional = true } };
 }
 
-fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
+fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
     const parent = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
-    if (f.default_body == null) if (try p.optionalSelf(f)) |ty| return ty;
+    if (try p.optionalRecordPointer(f, container)) |ty| return ty;
     const callback = if (f.fixed and f.type_body.len == 2 and f.ty == f.type_body[0].toRef() and p.tag(f.type_body[0]) == .block_inline) blk: {
         var params: [max_parameters]generic.Callback.Parameter = undefined;
         const proto = try generic.Callback.decodeFunction(p.zir, f.type_body[0], &params, &.{}) orelse return error.UnsupportedSignature;
@@ -452,19 +459,21 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
             return .{ .record_pointer = .{ .target = target, .writable = ptr.passing == .writable } };
         }
     }
-    if (f.type_body.len == 3 and f.type_body[1].toRef() == f.ty and p.tag(f.type_body[1]) == .optional_type and
-        p.data(f.type_body[1]).un_node.operand == f.type_body[0].toRef())
-    {
+    const steps = f.type_body[0 .. f.type_body.len - 1];
+    if (steps.len >= 2 and steps[steps.len - 1].toRef() == f.ty and p.tag(steps[steps.len - 1]) == .optional_type) {
         if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
-        const child = f.type_body[0];
+        const child = steps[steps.len - 2];
+        if (p.data(steps[steps.len - 1]).un_node.operand != child.toRef()) return error.UnsupportedSignature;
+        if (p.tag(child) == .error_set_decl or p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
+            _ = try names.setPrefix(&p.zir, steps, child.toRef());
+            const set = try p.errorSet(child.toRef(), resolver) orelse return error.UnsupportedSignature;
+            return .{ .optional_error = try set.fieldCodes(arena) };
+        }
+        if (steps.len != 2) return error.UnsupportedSignature;
         if (f.default_body == null) if (try pointer.decode(&p.zir, child.toRef())) |ptr| {
             if (ptr.elem == .anyopaque_type and (ptr.passing == .read_only or ptr.passing == .writable))
                 return .{ .optional_context = ptr.passing == .writable };
         };
-        if (p.tag(child) == .error_set_decl or p.tag(child) == .decl_val) {
-            const set = try p.errorSet(child.toRef(), null) orelse return error.UnsupportedSignature;
-            return .{ .optional_error = try set.fieldCodes(p.local_records.arena) };
-        }
         const slice = try p.optionalSlice(f.ty) orelse return error.UnsupportedSignature;
         if (slice.passing.terminated() or slice.alignment != null) return error.UnsupportedSignature;
         return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing.isMutableSlice(), .optional = true } };
@@ -491,7 +500,8 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
     }
     const body = try p.fieldBody(p.decls.get(name) orelse return error.UnsupportedSignature);
     if (@TypeOf(resolver) != @TypeOf(null) and container == .main_struct_inst) {
-        if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .field_ptr_load or p.tag(i) == .import)
+        if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .field_ptr_load or p.tag(i) == .import or
+            (p.tag(i) == .extended and p.data(i).extended.opcode == .struct_decl))
             return .{ .record = try resolver.fileRecord(f.ty, .value) orelse return error.UnsupportedSignature };
     }
     // A named container can embed its file's @This() by value, even when
@@ -552,7 +562,7 @@ fn enumField(p: *const Program, name: []const u8, inst: Inst.Index) !Record.Fiel
     const e = try enum_decl.read(&p.zir, inst);
     const backing = if (e.tag_body) |body| try intType(try enum_decl.result(&p.zir, body)) else try Int.init(.unsigned, std.math.log2_int_ceil(u32, @intCast(e.fields.names.len)));
     if (backing.bits() == 0) return error.UnsupportedSignature;
-    return .{ .tag = .{ .name = name, .ty = backing, .inst = inst } };
+    return .{ .tag = .{ .file = p.file_path, .name = name, .ty = backing, .inst = inst } };
 }
 
 // Keep the defining name in the layout so retargeting an alias to a
@@ -713,14 +723,15 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             break :blk .{ .array = .{ .elem = if (rows != null) .{ .row = fixed } else .{ .scalar = fixed.elem }, .len = rows orelse len } };
         } else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
             try p.checkSelector(f.type_body, f.ty.toIndex().?);
-            break :blk .{ .record = try resolver.fileRecord(f.ty, .value) orelse return error.UnsupportedSignature };
+            if (try resolver.fileRecord(f.ty, .value)) |r| break :blk .{ .record = r };
+            break :blk try resolver.enumField(arena, f.ty);
         } else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.tag(f.type_body[f.type_body.len - 2]) == .call) blk: {
             const call = try generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
             break :blk .{ .scalar = try resolver.fieldScalar(call) };
         } else if (context) |c|
             try c.fieldType(p, arena, f, resolver)
         else
-            p.autoField(f, value, name, resolver) catch |err| switch (err) {
+            p.autoField(arena, f, value, name, resolver) catch |err| switch (err) {
                 error.OutOfMemory, error.MissingFile => return err,
                 else => return null,
             };
@@ -1025,7 +1036,7 @@ pub const Record = struct {
         optional_many,
         many_z, // [*:0]const u8
         optional_error: *error_flow.Capture,
-        tag: struct { name: []const u8, ty: Int, inst: Inst.Index },
+        tag: struct { file: []const u8, name: []const u8, ty: Int, inst: Inst.Index },
         slice: struct { elem: Element, writable: bool, optional: bool = false },
         slice_string,
         record_slice: bool, // Writable. Storage only, no element layout.
@@ -1065,7 +1076,7 @@ pub const Record = struct {
                     .deferred => |body| b.callback == .deferred and body.ptr == b.callback.deferred.ptr,
                 };
             }
-            if (a == .tag) return b == .tag and a.tag.ty == b.tag.ty and std.mem.eql(u8, a.tag.name, b.tag.name);
+            if (a == .tag) return b == .tag and a.tag.ty == b.tag.ty and std.mem.eql(u8, a.tag.file, b.tag.file) and std.mem.eql(u8, a.tag.name, b.tag.name);
             return std.meta.eql(a, b);
         }
 
@@ -1362,6 +1373,8 @@ pub const Global = struct {
     owner: ?Inst.Index,
     alignment: ?std.mem.Alignment,
     read_only: bool,
+    // Resolved in the enum's namespace, in declaration order among tag fields.
+    tags: []const u64,
 
     pub fn scalar(g: Global) !Scalar {
         return if (g.indirect == null and g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
@@ -1388,7 +1401,7 @@ pub fn localUndefined(p: *const Program, body: []const Inst.Index, declared: Ins
         break :blk .{ .record = ty };
     };
     if (ptr) |info| if (!info.passing.isSingle() and elem != .scalar) return error.UnsupportedSignature;
-    return .{ .ty = elem, .indirect = if (ptr) |info| info.passing else null, .operand = .undef, .owner = owner, .alignment = null, .read_only = false };
+    return .{ .ty = elem, .indirect = if (ptr) |info| info.passing else null, .operand = .undef, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
 }
 
 pub const StaticPointer = struct {
@@ -1445,6 +1458,7 @@ fn integerGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declar
             break :explicit try pointer.byteAlignment(try p.integer(try p.result(align_body)));
         } else null,
         .read_only = decl.kind == .@"const",
+        .tags = &.{},
     };
 }
 
@@ -1461,7 +1475,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
             if (try pointer.decode(&p.zir, declared)) |outer| {
                 if (outer.passing == .many) if (try pointer.decode(&p.zir, outer.elem)) |inner| {
-                    return .{ .ty = .{ .address = try .decode(inner) }, .indirect = outer.passing, .operand = operand, .owner = owner, .alignment = null, .read_only = false };
+                    return .{ .ty = .{ .address = try .decode(inner) }, .indirect = outer.passing, .operand = operand, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
                 };
             }
         }
@@ -1499,13 +1513,20 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         break :blk source.value_body orelse return error.UnsupportedDeclaration;
     } else body;
     for (init[0 .. init.len - 1]) |i| switch (p.tag(i)) {
+        .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value => {},
         .decl_ref, .validate_ref_ty, .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         else => return error.UnsupportedExpression,
     };
+    var tag_count: usize = 0;
     for (record.fields) |field| {
+        if (@TypeOf(resolver) != @TypeOf(null) and field.ty == .tag) {
+            tag_count += 1;
+            continue;
+        }
         if (field.ty == .record) {
             const child = field.ty.record;
             for (child.fields) |member| {
+                if (member.ty == .record_pointer and member.ty.record_pointer.optional) continue;
                 if (member.ty != .scalar or (member.ty.scalar != .integer and member.ty.scalar != .boolean)) return error.UnsupportedSignature;
                 // Nested literals belong to this file. Defaults from a different
                 // file cannot be interpreted in its ZIR.
@@ -1513,10 +1534,12 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             }
             continue;
         }
-        if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context) continue;
+        if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context or field.ty == .optional_error) continue;
         if (field.ty != .scalar or (field.ty.scalar != .integer and field.ty.scalar != .boolean)) return error.UnsupportedSignature;
     }
-    return .{ .ty = .{ .record = record }, .indirect = null, .operand = try p.result(init), .owner = owner, .alignment = null, .read_only = decl.kind == .@"const" };
+    const value = try p.result(init);
+    const tags = if (@TypeOf(resolver) != @TypeOf(null) and tag_count != 0) try resolver.globalTags(record, value, tag_count) else &.{};
+    return .{ .ty = .{ .record = record }, .indirect = null, .operand = value, .owner = owner, .alignment = null, .read_only = decl.kind == .@"const", .tags = tags };
 }
 
 fn fileType(p: *const Program, ty: Inst.Ref) !bool {
@@ -2923,7 +2946,7 @@ pub const Factory = struct {
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
             }
             if (try f.capturedType(p, body)) |ref| return if (ref == .void_type) .void_value else .{ .scalar = try Scalar.fromElementRef(ref) };
-            if (p.tag(body[0]) == .optional_type) return p.autoField(field, f.owner, "", null);
+            if (p.tag(body[0]) == .optional_type) return p.autoField(arena, field, f.owner, "", null);
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val and field.ty == body[0].toRef()) {
                 const name = try p.declName(field.ty);
                 const decls = p.zir.getStructDecl(f.owner).decls;

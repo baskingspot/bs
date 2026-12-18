@@ -4345,6 +4345,27 @@ const LayoutQuery = struct {
     const Shape = struct { layout: Layout, bits: ?u64, has_null_niche: bool = false };
     const error_shape: Shape = .{ .layout = Program.ErrorSet.layout, .bits = Program.ErrorSet.layout.size * 8, .has_null_niche = true };
 
+    pub fn globalTags(q: LayoutQuery, record: *const Program.Record, value: Inst.Ref, count: usize) ![]const u64 {
+        const s = q.sema;
+        const p = &q.file.program;
+        const items = try p.recordFields(.{ .record = record }, value, try s.arena.alloc(aggregate.InitField, record.fields.len));
+        const tags = try s.evaluation.symbols.alloc(u64, count);
+        var index: usize = 0;
+        for (record.fields) |field| {
+            if (field.ty != .tag) continue;
+            const tag = field.ty.tag;
+            const ty = try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name);
+            const walk = q.scalar.?.walk;
+            var number: ?Literal = if (field.default_body) |body| try s.tagInitializer(q.file, ty, try p.scalarBody(try p.invariantBody(body)), walk) else null;
+            for (items) |item| {
+                if (std.mem.eql(u8, field.name, item.name)) number = try s.tagInitializer(q.file, ty, item.operand, walk);
+            }
+            tags[index] = (try s.constant(number orelse return error.MissingMember, tag.ty)).kind.constant;
+            index += 1;
+        }
+        return tags;
+    }
+
     pub fn globalRecord(q: LayoutQuery) !*const Program.Record {
         const p = &q.file.program;
         if (p.zir.getStructDecl(.main_struct_inst).field_align_body_lens != null) return error.UnsupportedSignature;
@@ -5806,7 +5827,8 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
         .tag => |tag| blk: {
             // Replay already rebound the layout. Resolve the tag again without
             // appending another declaration read on every successful replay.
-            const ty = try s.fileEnum(file, tag.inst, tag.name);
+            const owner_file = s.files.by_path.get(tag.file).?;
+            const ty = try s.fileEnum(owner_file, tag.inst, tag.name);
             var ref = initializer;
             for (0..Program.alias_limit) |_| {
                 const name = p.declName(ref) catch break;
@@ -5816,17 +5838,11 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
                 if (decl.type_body) |body| {
                     if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.TypeMismatch;
                     const owner = p.enumDecl(body[0].toRef()) catch return error.TypeMismatch;
-                    if (owner.inst != tag.inst) return error.TypeMismatch;
+                    if (file != owner_file or owner.inst != tag.inst) return error.TypeMismatch;
                 }
                 ref = try p.scalarBody(decl.value_body orelse return error.UnsupportedExpression);
             } else return error.NameTooDeep;
-            const i = ref.toIndex() orelse return error.TypeMismatch;
-            const n = if (p.tag(i) == .field_ptr_load) qualified: {
-                const item = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-                const owner = p.enumDecl(item.lhs) catch return error.TypeMismatch;
-                if (owner.inst != tag.inst) return error.TypeMismatch;
-                break :qualified ty.fields.get(p.zir.nullTerminatedString(item.field_name_start)) orelse return error.MissingMember;
-            } else try enumLiteral(p, ty, ref);
+            const n = try s.tagInitializer(file, ty, ref, &walk);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
         .record, .optional_many, .many_z => return error.UnsupportedBody,
@@ -7276,6 +7292,20 @@ const NamedParams = struct {
             s.next_order += 1;
         }
         return if (role == .value) record else .{ .record = record };
+    }
+
+    pub fn enumField(params: *NamedParams, arena: Allocator, ref: Inst.Ref) !Program.Record.FieldType {
+        const s = params.sema;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const target = try names.read(&params.file.program.zir, ref, null, &fields);
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const def = try s.typeDefinition(params.file, target, &reached);
+        const name = def.enum_name orelse return error.UnsupportedSignature;
+        const i = def.extended().?;
+        const e = try s.fileEnum(def.file, i, name);
+        if (e.tag.bits() == 0 or e.tag.bits() > 64) return error.UnsupportedSignature;
+        if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+        return .{ .tag = .{ .file = def.file.path, .name = try arena.dupe(u8, name), .ty = e.tag, .inst = i } };
     }
 
     pub fn generatedRecord(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call) anyerror!*const Program.Record {
@@ -11862,6 +11892,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 const ptr = obj.incomplete_pointer;
                 if (try s.pointedUnion(ptr)) |slot| return try s.loadVariant(.{ .union_slot = slot }, name);
                 const f = try s.pointerField(ptr.identity, name);
+                if (f.value == .record_pointer) return try s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
                 if (f.enumeration) |e| return try s.loadTag(ptr.ptr, f.offset, e);
                 if (try pointer.decode(&f.file.program.zir, f.ty)) |child|
                     return s.loadRecordPointer(f.file, child, ptr.ptr, f.offset, ptr.local);
@@ -11875,7 +11906,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     const file = s.files.by_path.getIndex(ty.file).?;
                     const layout = try PointerLayout.resolve(s, .{ .file = file, .container = ty.inst, .name = ty.name }, 0);
                     const owner = s.files.by_path.values()[file];
-                    const ptr = try pointer.decode(&owner.program.zir, layout.fields[index].ty) orelse return null;
+                    const ptr = try pointer.decode(&owner.program.zir, layout.fields[index].raw.ty) orelse return null;
                     return s.loadRecordPointer(owner, ptr, obj.record.ptr, member.offset, obj.record.borrows_local);
                 }
                 if (member.ty == .tagged) return taggedField(obj.record, member);
@@ -14252,6 +14283,18 @@ fn literalName(p: *const Program, ref: Inst.Ref) ![]const u8 {
     };
 }
 
+fn tagInitializer(s: *Sema, file: *const Files.File, ty: *const Enum, ref: Inst.Ref, walk: *ScalarWalk) !Literal {
+    const p = &file.program;
+    const i = ref.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) != .field_ptr_load) return ty.fields.get(try literalName(p, ref)) orelse error.MissingMember;
+    const item = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const target = try names.read(&p.zir, item.lhs, null, &fields);
+    const def = try s.typeDefinition(file, target, &walk.reached);
+    if (def.file != ty.key.file or def.ref != ty.key.index.toRef()) return error.TypeMismatch;
+    return ty.fields.get(p.zir.nullTerminatedString(item.field_name_start)) orelse error.MissingMember;
+}
+
 fn enumLiteral(p: *const Program, ty: *const Enum, ref: Inst.Ref) !i128 {
     return @intCast(ty.fields.get(try literalName(p, ref)) orelse return error.MissingMember);
 }
@@ -15018,7 +15061,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
 }
 
 fn fieldEnum(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType) !*const Enum {
-    const file = s.files.by_path.get(record.file).?;
+    const file = s.files.by_path.get(ty.tag.file).?;
     if (ty.tag.name.len == 0) {
         _ = try s.observeRecord(record);
         return s.fileEnum(file, ty.tag.inst, null);
@@ -15089,8 +15132,9 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             if (address.local_storage) return error.UnsupportedBody;
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = address.ptr } } });
         },
-        .optional_many => {
+        .record_pointer, .optional_many => {
             if (operand != .null_value) return error.UnsupportedBody;
+            if (ty == .record_pointer and !ty.record_pointer.optional) return error.TypeMismatch;
             const value = try s.coerce(.{ .literal = 0 }, usize_type);
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
         },
@@ -15640,7 +15684,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             continue;
         }
         // Field decoding checks that these defaults are null.
-        if (field.ty == .slice or field.ty == .optional_error or field.ty == .optional_many) {
+        if (field.ty == .slice or field.ty == .optional_error or field.ty == .optional_many or field.ty == .record_pointer) {
             if (!overridden) {
                 if (field.ty == .slice) {
                     _ = try s.storeSliceField(ptr, offset + field.offset, field.ty, .null_value, depth);
@@ -17239,12 +17283,10 @@ const PointerLayout = struct {
     record: ?*const Program.Record = null,
 
     const Field = struct {
-        name: []const u8,
-        ty: Inst.Ref,
+        raw: *const aggregate.Field,
         value: Program.Record.FieldType = .layout_only,
         nested: ?Files.Namespace = null,
         underaligned: bool = false,
-        errors: ?*ErrorNames = null,
         enumeration: ?*const Enum = null,
     };
 
@@ -17255,8 +17297,14 @@ const PointerLayout = struct {
         const file = s.files.by_path.values()[ns.file];
         const p = &file.program;
         const decl = p.zir.getStructDecl(ns.container);
-        if (decl.layout == .@"packed" or decl.field_names.len == 0 or decl.field_default_body_lens != null) return null;
+        if (decl.layout == .@"packed" or decl.field_names.len == 0) return null;
         const layout = try PointerLayout.resolve(s, ns, 0);
+        for (layout.fields) |field| {
+            if (field.raw.default_body) |body| {
+                if (field.value == .tag) continue;
+                if (field.value != .optional_error or body.len != 1 or try p.result(body) != .null_value) return null;
+            }
+        }
         if (reached) |path| try path.appendSlice(s.arena, layout.reached);
         if (layout.record) |record| return record;
         // Extern fallback fields contain only scalars and opaque storage. A
@@ -17265,9 +17313,9 @@ const PointerLayout = struct {
         const fields = try arena.alloc(Program.Record.Field, layout.fields.len);
         for (layout.fields, fields, 0..) |f, *field, i| {
             field.* = .{
-                .name = f.name,
+                .name = f.raw.name,
                 .offset = layout.offsets[i],
-                .default_body = null,
+                .default_body = f.raw.default_body,
                 .ty = f.value,
                 .fixed = false,
             };
@@ -17302,7 +17350,7 @@ const PointerLayout = struct {
 
     fn storage(s: *Sema, file: *const Files.File, field: *Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
         const p = &file.program;
-        const ref = field.ty;
+        const ref = field.raw.ty;
         var child = ref;
         if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
             child = p.data(i).un_node.operand;
@@ -17348,9 +17396,9 @@ const PointerLayout = struct {
             var walk: SetWalk = .{ .sema = s };
             var builder: Program.SetBuilder = .empty;
             try walk.visit(&builder, p, path);
-            try s.visit(walk.reached.items);
+            try reached.appendSlice(s.arena, walk.reached.items);
             const set = try builder.finish(s.arena);
-            if (set.members.len <= 255) field.errors = try set.fieldCodes(s.arena);
+            if (set.members.len <= 255) field.value = .{ .optional_error = try set.fieldCodes(s.symbols) };
             return Program.ErrorSet.layout;
         }
         const def = try s.typeDefinition(file, path, reached);
@@ -17360,9 +17408,8 @@ const PointerLayout = struct {
             if (def.file.program.data(i).extended.opcode != .enum_decl) return error.UnsupportedSignature;
             const e = try s.fileEnum(def.file, i, def.enum_name);
             field.enumeration = e;
-            // A record tag stores an instruction in the record's own file.
-            if (def.file == file and e.tag.bits() != 0 and e.tag.bits() <= 64 and std.mem.findScalar(u8, def.enum_name.?, ':') == null) {
-                field.value = .{ .tag = .{ .name = def.enum_name.?, .ty = e.tag, .inst = i } };
+            if (e.tag.bits() != 0 and e.tag.bits() <= 64 and std.mem.findScalar(u8, def.enum_name.?, ':') == null) {
+                field.value = .{ .tag = .{ .file = def.file.path, .name = def.enum_name.?, .ty = e.tag, .inst = i } };
             }
             return integerLayout(s, e.tag);
         }
@@ -17531,10 +17578,10 @@ const PointerLayout = struct {
         const fields = try s.arena.alloc(Field, count);
         const layouts = try s.arena.alloc(Layout, count);
         var reached: std.ArrayList(Files.Namespace) = .empty;
-        for (raw, fields, layouts) |f, *field, *layout| {
-            field.* = .{ .name = f.name, .ty = f.ty };
+        for (raw, fields, layouts) |*f, *field, *layout| {
+            field.* = .{ .raw = f };
             if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call) {
-                layout.* = try factoryStorage(s, file, ns.container, f, &reached);
+                layout.* = try factoryStorage(s, file, ns.container, f.*, &reached);
             } else {
                 if (order == .@"extern") {
                     if (f.type_body.len != 1) return error.UnsupportedDeclaration;
@@ -17572,17 +17619,34 @@ fn loadRecordPointer(s: *Sema, file: *const Files.File, ptr: pointer.Type, base:
     return recordBorrow(elem, addr, ptr.passing == .writable, local);
 }
 
+fn loadOptionalRecordPointer(s: *Sema, owner: Files.Namespace, field: @FieldType(Program.Record.FieldType, "record_pointer"), base: ir.Ref, offset: u32, local: bool) !Local {
+    const file = s.files.by_path.values()[owner.file];
+    var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+    const ns = if (field.target) |target| blk: {
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const ns = try s.files.bind(.alias, s.arena, file, target, &reached, &origin) orelse return error.UnsupportedSignature;
+        try s.visit(reached.items);
+        break :blk ns;
+    } else owner;
+    return .{ .optional_single = .{
+        .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } }),
+        .ty = .{ .child = try params.incompleteType(ns), .passing = .forSingle(field.writable, false) },
+        .local_storage = local,
+    } };
+}
+
 fn recordBorrow(elem: Program.Element, addr: ir.Ref, writable: bool, local: bool) Local {
     if (elem == .incomplete) return .{ .incomplete_pointer = .{ .identity = elem.incomplete, .ptr = addr, .writable = writable, .local = local } };
     return (FieldAddress{ .elem = elem, .ptr = addr, .writable = writable, .local = local, .borrows_local = local }).value();
 }
 
 const PointerField = struct {
+    owner: Files.Namespace,
     offset: u32,
     ty: Inst.Ref,
     value: Program.Record.FieldType,
     file: *const Files.File,
-    errors: ?*ErrorNames,
     enumeration: ?*const Enum,
     embedded_record: bool,
 
@@ -17594,7 +17658,7 @@ const PointerField = struct {
     }
 
     fn valueType(f: PointerField) !Program.Record.FieldType {
-        if (f.errors) |codes| return .{ .optional_error = codes };
+        if (f.value == .optional_error) return f.value;
         if (try f.file.program.optionalPayload(f.ty)) |payload| {
             if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
             return .{ .optional = payload };
@@ -17608,16 +17672,17 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
     const layout = try PointerLayout.resolve(s, ns, 0);
     try s.visit(layout.reached);
     for (layout.fields, 0..) |field, index| {
-        if (!std.mem.eql(u8, field.name, name)) continue;
+        if (!std.mem.eql(u8, field.raw.name, name)) continue;
+        const file = s.files.by_path.values()[ns.file];
         return .{
+            .owner = ns,
             .offset = layout.offsets[index],
-            .ty = field.ty,
+            .ty = field.raw.ty,
             .value = if (field.nested) |nested| blk: {
                 const record = try PointerLayout.valueRecord(s, nested, null) orelse break :blk field.value;
                 break :blk .{ .record = record };
-            } else field.value,
-            .file = s.files.by_path.values()[ns.file],
-            .errors = field.errors,
+            } else try file.program.optionalRecordPointer(field.raw.*, ns.container) orelse field.value,
+            .file = file,
             .enumeration = field.enumeration,
             // Incomplete pointers cannot express a weakened alignment.
             .embedded_record = !field.underaligned and (field.nested != null or field.value == .record),
@@ -17988,7 +18053,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
     };
     if (try s.fieldTarget(store.lhs, false)) |field| {
-        if (element != null and field.ty != .scalar) return error.UnsupportedBody;
+        if (element != null and field.ty != .scalar and field.ty != .optional_error) return error.UnsupportedBody;
         if (field.enumeration) |e| return s.storeTag(field.ptr, field.offset, e, store.rhs, 0);
         if (field.ty == .context or field.ty == .optional_context) {
             if (s.locals.get(field.base).?.record.borrow != .none) return error.UnsupportedBody;
@@ -27194,6 +27259,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const ptr = obj.incomplete_pointer;
         if (try s.pointedUnion(ptr)) |slot| return s.loadVariant(.{ .union_slot = slot }, name);
         const f = try s.pointerField(ptr.identity, name);
+        if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .record) return s.recordCopy(.{ .ty = f.value.record, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
         if (f.enumeration) |e| return s.loadTag(ptr.ptr, f.offset, e);
         const field_type = try f.valueType();
@@ -27364,10 +27430,11 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
         } },
         .optional_many => error.UnsupportedBody,
         .many_z => .terminatedString(try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } })),
-        .record_pointer => |pointer_field| if (pointer_field.optional) .{ .optional_single = .{
-            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
-            .ty = .{ .child = .{ .incomplete = &s.files.by_path.get(record.ty.file).?.program.zir.instructions.items(.data)[@backingInt(record.ty.inst)] }, .passing = .forSingle(pointer_field.writable, false) },
-        } } else .{ .record = .{
+        .record_pointer => |pointer_field| if (pointer_field.optional) try s.loadOptionalRecordPointer(.{
+            .file = s.files.by_path.getIndex(record.ty.file).?,
+            .container = record.ty.inst,
+            .name = record.ty.name,
+        }, pointer_field, record.ptr, f.offset, record.borrows_local) else .{ .record = .{
             .ty = try s.pointee(record.ty, pointer_field.target),
             .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
             .borrow = if (pointer_field.writable) .writable else .immutable_data,

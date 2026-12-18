@@ -918,6 +918,41 @@ test "return orelse unwinds only the selected path and forwards captured errors"
     try testing.expectEqual(0, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
+test "optional error fields rebind qualified names in globals and imported values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Self = @This();
+        \\const R = @import("state.zig");
+        \\saved: ?api.worker.Failure,
+        \\var state: Self = .{ .saved = error.Busy };
+        \\export fn start() u8 {
+        \\    var r = R{};
+        \\    if (r.saved != null or state.saved.? != error.Busy) return 1;
+        \\    r.saved = state.saved;
+        \\    state.saved = null;
+        \\    if (state.saved != null or r.saved.? != error.Busy) return 2;
+        \\    r.saved = error.Lost;
+        \\    return if (r.saved.? == error.Lost) 42 else 3;
+        \\}
+        },
+        .{ .path = "state.zig", .bytes = "const E = @import(\"api.zig\").worker.Failure; saved: ?E = null," },
+        .{ .path = "api.zig", .bytes = "pub const worker = @import(\"worker.zig\");" },
+        .{ .path = "worker.zig", .bytes = "pub const Failure = error{Busy, Lost};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[3].bytes = "pub const Failure = error{Lost, Busy};";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[3].bytes = "pub const Failure = error{Busy};";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[3].bytes = "pub const Failure = error{Lost};";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[3].bytes = "pub const Failure = error{Busy} || error{Lost};";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "projected optional error fields rebind imported members across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
