@@ -3945,6 +3945,11 @@ fn payloadShift(s: *Sema, op: ir.Shift, value: ir.Ref) !ir.Ref {
 
 fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Program.Result) !bool {
     const p = &s.file.program;
+    // The last action alone loses the cleanup list on a guarded loop exit.
+    if (s.deferred.items.len != 0) {
+        const guard = p.data(inst).un_node;
+        return s.statementIf(guard.operand.toIndex().?, guard.src_node.toAbsolute(s.baseline), result, 0);
+    }
     const last = cond.action;
     const edge = try s.conditionBranch(inst, cond.condition, 0);
     if (edge == .known and !edge.known) return false;

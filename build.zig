@@ -263,9 +263,15 @@ pub fn build(b: *std.Build) void {
             \\const linux = std.os.linux;
             \\pub fn main(init: std.process.Init.Minimal) u8 {
             \\    const argv = init.args.vector;
-            \\    if (argv.len != 2) return 3;
+            \\    if (argv.len != 3) return 3;
             \\    const needle = argv[1][0];
+            \\    const opened = linux.openat(linux.AT.FDCWD, argv[2], .{ .CLOEXEC = true }, 0);
+            \\    if (opened > 0x7fffffff) return 4;
+            \\    const fd: i32 = @intCast(opened);
+            \\    defer _ = linux.close(fd);
             \\    var data: [3]u8 = undefined;
+            \\    if (linux.read(fd, &data, data.len) != 1) return 5;
+            \\    if (data[0] != needle) return 6;
             \\    while (true) {
             \\        const n = linux.read(linux.STDIN_FILENO, &data, data.len);
             \\        if (n == 0) return lib.leaf() + 2;
@@ -281,6 +287,7 @@ pub fn build(b: *std.Build) void {
         smoke.addArgs(&.{ "run", "--zig-lib-dir", zig_lib_dir });
         smoke.addFileArg(root);
         smoke.addArgs(&.{ "--", "b" });
+        smoke.addFileArg(inputs.add("needle", "b"));
         smoke.setStdIn(.{ .bytes = "b\x00ab\n" });
         smoke.expectStdOutEqual("B\x00aB\n");
         smoke.expectExitCode(42);

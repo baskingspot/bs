@@ -39,6 +39,30 @@ test "deferred close reads the live handle on each exit, including split and inl
     }
 }
 
+test "a return guard in a loop runs function cleanup exactly once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var events: u32 = 0;
+        \\fn close(n: u8) void { events = events * 10 + n; }
+        \\fn scan(target: u8) u8 {
+        \\    var i: u8 = 1;
+        \\    defer close(i);
+        \\    while (i < 5) : (i += 1) {
+        \\        if (i == target) return i;
+        \\        if (i == 3 and target == 0) return 9;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = scan(2);
+        \\    const b = scan(0);
+        \\    const c = scan(7);
+        \\    return events * 1000 + @as(u32, a) * 100 + b * 10 + c;
+        \\}
+    , "start", 235290);
+}
+
 test "function defers run after reading the result, newest first, on each reached exit" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
