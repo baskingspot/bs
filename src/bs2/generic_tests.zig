@@ -1702,6 +1702,53 @@ test "named factory methods rebind typed record captures across edits" {
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "direct factory literals follow captured slice types and factory edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const a = View(u8){ .items = "ab" };
+        \\    const b = View(u16){ .items = &[_]u16{ 4, 513 } };
+        \\    const c = View(f32){ .items = &[_]f32{ 1.5, 2.5 } };
+        \\    const d = View(u3){ .items = &[_]u3{ 2, 7 } };
+        \\    if (b.items[1] != 513) return 0;
+        \\    if (c.items[1] != 2.5) return 1;
+        \\    if (d.items[1] != 7) return 2;
+        \\    return a.items[a.index];
+        \\}
+        \\fn View(comptime T: type) type {
+        \\    return struct { items: []const T, index: usize =
+    ;
+    try tests.checkSource(&s, source ++ "0 }; }", "start", 'a');
+    try tests.checkSource(&s, source ++ "1 }; }", "start", 'b');
+}
+
+test "direct factory literals resolve qualified union fields across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const v = lib.Box(u8){ .item = 9, .state = .{ .code = 33 } };
+        \\    return v.item + v.state.code;
+        \\}
+    ;
+    const factory =
+        \\const types = @import("types.zig");
+        \\pub fn Box(comptime T: type) type {
+        \\    return struct { item: T, state: types.State };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "lib.zig", .bytes = factory },
+        .{ .path = "types.zig", .bytes = "pub const State = union(enum) { code: u8, idle };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const State = union(enum) { idle, other: u64, code: u8 };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "factory slice elements keep their stride and child type across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

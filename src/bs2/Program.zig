@@ -245,7 +245,7 @@ fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst
     return value;
 }
 
-fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Record.FieldType {
+pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Record.FieldType {
     if (body.len > 3 or (body.len > 1 and body[body.len - 2].toRef() != ref)) return null;
     const view = try pointer.decode(&p.zir, ref) orelse return null;
     if (body.len == 3 and view.elem != body[0].toRef()) return null;
@@ -484,7 +484,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         .enum_decl => return p.enumField("", inst),
         .struct_decl => return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature },
         .closure_get => return .{ .record = try p.capturedRecord(container, f.ty, parent) orelse return error.UnsupportedSignature },
-        .tuple_decl => return .{ .record = try p.tupleRecord(inst, p.zir.getStructDecl(container).fields_baseline_src_node) },
+        .tuple_decl => return .{ .record = try p.tupleRecord(inst, p.zir.getStructDecl(container).fields_baseline_src_node, .auto) },
         else => {},
     };
     if (try p.optionalPayload(f.ty)) |payload| {
@@ -532,7 +532,7 @@ fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Re
         if (field.value != null) return error.UnsupportedSignature;
         for (variants[0..i]) |prev| if (std.mem.eql(u8, prev.name, field.name)) return error.DuplicateName;
         variant.* = .{ .name = field.name, .ty = field.payload };
-        if (field.payload == .void_type) continue;
+        if (field.payload == .void_type or field.payload == .noreturn_type) continue;
         if (try pointer.decode(&p.zir, field.payload)) |ptr| {
             if (ptr.elem != .u8_type or ptr.passing != .slice) return error.UnsupportedSignature;
             variant.ty = .slice_const_u8_type;
@@ -548,6 +548,7 @@ fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Re
     const tagged = try arena.create(Record.Tagged);
     tagged.* = .{
         .file = p.file_path,
+        .inst = inst,
         .name = name,
         .variants = variants,
         .has_slice = has_slice,
@@ -616,7 +617,7 @@ fn dependentArray(p: *const Program, field: aggregate.Field) bool {
     return false;
 }
 
-fn tupleRecord(p: *const Program, inst: Inst.Index, baseline: Ast.Node.Index) !*const Record {
+pub fn tupleRecord(p: *const Program, inst: Inst.Index, baseline: Ast.Node.Index, order: Layout.Order) !*const Record {
     const arena = p.local_records.arena;
     const ext = p.data(inst).extended;
     const header = p.zir.extraData(Inst.TupleDecl, ext.operand);
@@ -629,8 +630,8 @@ fn tupleRecord(p: *const Program, inst: Inst.Index, baseline: Ast.Node.Index) !*
         field.* = .{ .name = try arena.print("{d}", .{i}), .ty = .{ .scalar = ty }, .offset = undefined, .default_body = null, .fixed = false };
         layout.* = ty.layout();
     }
-    const offsets = try arena.alloc(u32, Layout.storageLen(.auto, ext.small));
-    const layout = try Layout.structure(.auto, layouts, offsets);
+    const offsets = try arena.alloc(u32, Layout.storageLen(order, ext.small));
+    const layout = try Layout.structure(order, layouts, offsets);
     for (fields, offsets[0..fields.len]) |*field, offset| field.offset = offset;
     const record = try arena.create(Record);
     record.* = .{
@@ -724,7 +725,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         } else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
             try p.checkSelector(f.type_body, f.ty.toIndex().?);
             if (try resolver.fileRecord(f.ty, .value)) |r| break :blk .{ .record = r };
-            break :blk try resolver.enumField(arena, f.ty);
+            break :blk try resolver.namedField(arena, f);
         } else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.tag(f.type_body[f.type_body.len - 2]) == .call) blk: {
             const call = try generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
             break :blk .{ .scalar = try resolver.fieldScalar(call) };
@@ -976,11 +977,16 @@ pub const Record = struct {
     pub const Tagged = struct {
         pub const Variant = struct { name: []const u8, ty: Inst.Ref };
         file: []const u8,
+        inst: Inst.Index,
         name: []const u8,
         variants: []const Variant,
         has_slice: bool,
         tag_offset: u32,
         layout: Layout,
+
+        pub fn declaredBy(t: *const Tagged, file: []const u8, inst: Inst.Index) bool {
+            return t.inst == inst and std.mem.eql(u8, t.file, file);
+        }
 
         pub fn index(t: *const Tagged, name: []const u8) !usize {
             for (t.variants, 0..) |v, i| if (std.mem.eql(u8, v.name, name)) return i;
@@ -2915,10 +2921,9 @@ pub const Factory = struct {
             return .{ .descriptor_ptr = try Element.Slice.fromInfo(ty.pointer) };
         if (ty == .pointer and ptr.passing.isSlice() and !ptr.passing.terminated())
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
-        const child = try ty.integer();
-        if (ptr.passing.isSingle()) return .{ .single = .scalar(child, ptr.passing) };
+        if (ptr.passing.isSingle()) return .{ .single = .scalar(try ty.integer(), ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
-        return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = child } }, .passing = ptr.passing } };
+        return .{ .slice = .{ .elem = .{ .scalar = try ty.scalar() }, .passing = ptr.passing } };
     }
 
     fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) !Record.FieldType {

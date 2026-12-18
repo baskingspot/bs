@@ -1567,6 +1567,167 @@ test "generated union tags validate values independently of field indices" {
     try tests.checkSource(&session, head ++ "1); }", "start", error.ReachedUnreachable);
 }
 
+test "a mutable record selected from a const binding has its own storage" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const R = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    const original = R{ .n = 17 };
+        \\    var copy = if (true) original else R{ .n = 30 };
+        \\    copy.n += 3;
+        \\    return original.n + copy.n;
+        \\}
+    , "start", 37);
+}
+
+test "imported union fields preserve sibling slices in a selected record initializer" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const root =
+        \\const Device = @import("device.zig");
+        \\const R = struct { input: []const u8, output: []u8, mode: Device.Mode };
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 4, 9 };
+        \\    var r = if (true) R{ .input = "AZ", .output = &buf, .mode = .{ .on = 13 } } else @compileError("dead");
+        \\    _ = &r;
+        \\    r.output[1] = r.input[0];
+        \\    return buf[1] + r.mode.on;
+        \\}
+    ;
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "device.zig", .bytes = "pub const Mode = union(enum) { off, on: u8 };" },
+    }, "start", 78);
+}
+
+test "method receivers and explicit arguments use the imported union layout" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const root =
+        \\const Device = @import("device.zig");
+        \\const R = struct {
+        \\    input: []const u8,
+        \\    mode: Device.Mode,
+        \\    fn score(self: R, other: R) u8 {
+        \\        return self.input[1] + other.mode.on;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var r = R{ .input = "AZ", .mode = .off };
+        \\    _ = &r;
+        \\    const other = R{ .input = "ob", .mode = .{ .on = 13 } };
+        \\    return r.score(other);
+        \\}
+    ;
+    for ([_][:0]const u8{
+        "pub const Mode = union(enum) { off, on: u8 };",
+        "pub const Mode = union(enum) { on: u8, large: u64, off };",
+    }) |device| try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "device.zig", .bytes = device },
+    }, "start", 103);
+}
+
+test "record union projections snapshot mutable storage and guard inactive reads" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\const U = union(enum) { off, on: u8 };
+        \\const R = struct { state: U };
+        \\fn read(u: U) u8 { return u.on; }
+        \\export fn start() u8 {
+        \\    var r: R = .{ .state = .{ .on = 73 } };
+        \\    const saved = r.state;
+        \\    r = .{ .state = .off };
+        \\    if (r.state != .off) return 0;
+    ;
+    try tests.checkSource(&session, source ++ "return read(saved); }", "start", 73);
+    try tests.checkSource(&session, source ++ "_ = saved; return read(r.state); }", "start", error.ReachedUnreachable);
+}
+
+test "copying a projected union keeps the payload's local slice borrow" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\const U = union(enum) { none, text: []const u8 };
+        \\const R = struct { state: U };
+        \\fn read(u: U) u8 { return u.text[0]; }
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 11, 21 };
+        \\    const r: R = .{ .state = .{ .text = &a } };
+        \\    const copy: R = .{ .state = r.state };
+        \\    a[0] = 43;
+        \\    return read(copy.state);
+        \\}
+    ;
+    try tests.checkSource(&session, source, "start", 43);
+    try testing.expectError(error.UnsupportedBody, session.begin(source ++
+        \\fn escape() R {
+        \\    var a = [_]u8{ 11, 21 };
+        \\    a[0] = 43;
+        \\    const r: R = .{ .state = .{ .text = &a } };
+        \\    return .{ .state = r.state };
+        \\}
+        \\export fn bad() u8 { const r = escape(); return read(r.state); }
+    , "bad"));
+}
+
+test "runtime record union arguments preserve the defining declaration and active payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const mode = "pub const Mode = union(enum) { off, on: u16, impossible: noreturn };";
+    const root =
+        \\const api = @import("api.zig");
+        \\fn read(comptime T: type, m: @import("a.zig").Mode) T {
+        \\    if (m != .on) return 0;
+        \\    return m.on + @as(u16, @backingInt(m));
+        \\}
+        \\export fn start() u16 {
+        \\    const r = api.get() catch return 9;
+        \\    return read(u16, r.mode);
+        \\}
+    ;
+    const api =
+        \\pub const R = struct { prefix: u64, mode: Device.Mode };
+        \\pub fn get() error{Denied}!R { return .{ .prefix = 99, .mode = .{ .on = 41 } }; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api ++ "const Device = @import(\"a.zig\");" },
+        .{ .path = "a.zig", .bytes = mode },
+        .{ .path = "b.zig", .bytes = mode },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[1].bytes = api ++ "const Device = @import(\"b.zig\");";
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+}
+
+test "noreturn keeps its tag without payload storage in a fallible union result" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const body =
+        \\const R = struct { prefix: u64, mode: Mode };
+        \\fn get() error{Denied}!Mode { return .on; }
+        \\fn read(comptime T: type, m: Mode) T {
+        \\    if (m != .on) return 0;
+        \\    return 40 + @as(u8, @backingInt(m));
+        \\}
+        \\export fn start() u8 {
+        \\    const mode = get() catch return 9;
+        \\    const r = R{ .prefix = 99, .mode = mode };
+        \\    return read(u8, r.mode);
+        \\}
+    ;
+    const small = "const Mode = union(enum) { off, impossible: noreturn, on };\n" ++ body;
+    const wide = "const Mode = union(enum) { on, impossible: u64, off };\n" ++ body;
+    try tests.checkSource(&session, small, "start", 42);
+    try tests.checkSource(&session, wide, "start", 40);
+    try testing.expectEqual(0, session.committed.?.reused);
+    try tests.checkSource(&session, wide, "start", 40);
+    try testing.expectEqual(2, session.committed.?.reused);
+}
+
 test "qualified tagged union parameters follow the defining file across redirects" {
     var session = Session.init(gpa);
     defer session.deinit();

@@ -163,6 +163,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             .atomic_rmw => &.{zir.extraData(Inst.AtomicRmw, data[i].pl_node.payload_index).data.ptr},
             .extended => blk: {
                 const ext = data[i].extended;
+                if (ext.opcode == .field_parent_ptr) break :blk &.{zir.extraData(Inst.FieldParentPtr, ext.operand).data.field_ptr};
                 if (ext.opcode != .cmpxchg) continue;
                 const a = zir.extraData(Inst.Cmpxchg, ext.operand).data;
                 break :blk &.{ a.ptr, a.expected_value, a.new_value };

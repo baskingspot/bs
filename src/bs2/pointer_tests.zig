@@ -3267,6 +3267,42 @@ test "borrowing an indexed typed local keeps its address and checks mutability" 
     try tests.checkSource(&s, "const R=struct{x:u8}; fn set(p:*R) void { p.x=4; } export fn start() u8 { var r:R=.{.x=2}; set(&r); return r.x; }", "start", 4);
 }
 
+test "union field addresses and parent pointers follow inactive field layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    const u: U = .{ .a = 7 };
+        \\    const f = &u.a;
+        \\    const p: *const U = @alignCast(@fieldParentPtr("a", f));
+        \\    if (p != &u) return 99;
+        \\    return @intCast(@intFromPtr(f) - @intFromPtr(&u));
+        \\}
+    ;
+    try tests.checkSource(&s, "const U = union(enum) { a: u8, b: u8 };" ++ body, "start", 1);
+    try tests.checkSource(&s, "const U = union(enum) { a: u8, b: u32 };" ++ body, "start", 0);
+    try tests.checkSource(&s, "const U = union(enum(u32)) { a: u8 = 301, b: u8 = 45 };" ++ body, "start", 4);
+    try tests.checkSource(&s, "const U = union { a: u8, b: u8 };" ++ body, "start", 1);
+    try tests.checkSource(&s, "const U = extern union { a: u8, b: u8 };" ++ body, "start", 0);
+    const head = "const U = extern union { a: u8, b: u32 }; export fn start() u8 { const u: U = .{ .a = 7 }; const p: ";
+    const tail = " = @fieldParentPtr(\"a\", &u.a); return @intFromBool(p == &u); }";
+    try tests.checkSource(&s, head ++ "*const U" ++ tail, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*U" ++ tail, "start"));
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a: u0, b: void };
+        \\    var u: U = undefined;
+        \\    u = .{ .a = 0 };
+        \\    var f: @TypeOf(&u.a) = undefined;
+        \\    f = &u.a;
+        \\    var p: *U = undefined;
+        \\    p = @alignCast(@fieldParentPtr("a", f));
+        \\    if (p != &u) return 99;
+        \\    return @intCast(@intFromPtr(f) - @intFromPtr(&u));
+        \\}
+    , "start", 1);
+}
+
 test "field parent pointers update the original record and follow layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

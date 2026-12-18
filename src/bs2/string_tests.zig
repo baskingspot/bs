@@ -258,6 +258,26 @@ test "imported byte slices relink changed bytes and invalidate changed lengths" 
     try testing.expectError(error.IndexOutOfBounds, s.compileFiles(&.{ last, .{ .path = "config.zig", .bytes = "pub const label: []const u8 = \"ab\";" } }, "main"));
 }
 
+test "chained string concatenation specializes by bytes but not runtime array contents" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const read =
+        \\fn read(comptime fmt: []const u8) u8 { return fmt[1] + fmt[3]; }
+        \\
+    ;
+    try tests.checkSource(&s, read ++
+        \\fn format(comptime T: type) u8 {
+        \\    const part = if (T == u8) "A" else "B";
+        \\    return read("[" ++ part ++ ":" ++ part ++ "]");
+        \\}
+        \\export fn main() u8 { return format(u16) - format(u8); }
+    , "main", 2);
+    try testing.expectError(error.RuntimeArgument, s.compile(read ++
+        \\fn format(part: *const [1]u8) u8 { return read("[" ++ part ++ ":" ++ part ++ "]"); }
+        \\export fn main() u8 { return format("A"); }
+    , "main"));
+}
+
 test "queued specialization keeps computed bytes while another function requests a file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
