@@ -42,6 +42,59 @@ test "wrapped scalar pointer casts preserve the backing storage" {
     try tests.checkSource(&s, prefix ++ "@alignCast(p)" ++ suffix, "start", error.ReachedUnreachable);
 }
 
+test "tuple pointer peers drop slice sentinels in either order and keep optional absence" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(t: bool, x: u8) u8 {
+        \\    var a: [:0]const u8 = "abc";
+        \\    var b = &.{ x, @as(u8, 19) };
+        \\    var empty = &.{};
+        \\    var absent: ?[:0]const u8 = null;
+        \\    _ = .{ &a, &b, &empty, &absent };
+        \\    comptime if (@TypeOf(a, b) != []const u8 or @TypeOf(empty, a) != []const u8 or @TypeOf(b, absent) != ?[]const u8) @compileError("peer");
+        \\    const r = if (t) b else a;
+        \\    const z = if (t) a else empty;
+        \\    const opt = if (t) absent else b;
+        \\    if (t) {
+        \\        if (opt != null or z.len != 3 or r.len != 2) return 0;
+        \\        return r[0] + r[1];
+        \\    }
+        \\    if (z.len != 0 or r.len != 3) return 0;
+        \\    const bytes = opt orelse "";
+        \\    return bytes[0];
+        \\}
+        \\export fn start() u8 { return choose(true, 6) + choose(false, 17); }
+    , "start", 42);
+}
+
+test "tuple slice peers retain constant backing but never return a stack copy" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(t: bool, a: []const u8) []const u8 {
+        \\    const b = &.{ @as(u8, 11), @as(u8, 31) };
+        \\    const r = if (t) b else a;
+        \\    return r;
+        \\}
+        \\export fn start() u8 {
+        \\    const p = &.{};
+        \\    const empty: []align(64) const struct { x: u8 } = p;
+        \\    if (empty.len != 0) return 0;
+        \\    const r = pick(true, "a");
+        \\    return r[0] + r[1];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn pick(t: bool, x: u8, a: []const u8) []const u8 {
+        \\    const b = &.{ x, @as(u8, 31) };
+        \\    const r = if (t) b else a;
+        \\    return r;
+        \\}
+        \\export fn start() u8 { return pick(true, 11, "a")[0]; }
+    , "start"));
+}
+
 test "a pointer word retains every address bit and uses zero for absence" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -926,6 +926,7 @@ const Local = union(enum) {
     anonymous_storage: struct { ty: Program.Anonymous, slots: TupleStorage },
     tuple: TupleValue,
     tuple_ref: []const Local,
+    tuple_pointer: Sequence,
     type_list: struct { values: []const Local, kind: enum { array, pointer, slice } },
     array_snapshot: struct { cell: *ComptimeArray, slice: bool = false },
     empty_tuple_ptr: ir.Ref,
@@ -950,6 +951,13 @@ const Local = union(enum) {
 
     fn isC(local: Local) bool {
         return local == .slice_ptr and local.slice_ptr.is_c;
+    }
+
+    fn peerSequence(local: Local) ?Sequence {
+        return switch (local) {
+            .sequence, .optional_slice, .tuple_pointer => |seq| seq,
+            else => null,
+        };
     }
 
     fn addressBits(local: Local) ir.Ref {
@@ -2398,6 +2406,10 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         }
         return .{ .tuple = .{ .values = values, .fields = local.tuple.fields } };
     }
+    if (s.query_depth != 0 and local == .empty_tuple_ptr) {
+        const ptr = try s.emptyTuplePointer();
+        return ptr;
+    }
     if (s.query_depth != 0 and local == .cursor) {
         var cursor = local.cursor.*;
         cursor.slot = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } });
@@ -2465,19 +2477,21 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
             }
         }
     }
-    if (s.query_depth != 0 and local == .sequence) {
+    if (s.query_depth != 0) if (local.peerSequence()) |original| {
         // Type queries can see the descriptor shape but cannot use the
         // parent frame's IR references in the interpreter.
-        var seq = local.sequence;
+        var seq = original;
         seq.sentinel = seq.exactSentinel(outer);
         seq.sentinel_binding = null;
         seq.ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } });
-        seq.len = if (try local.sequence.knownExtent(outer))
+        seq.len = if (try original.knownExtent(outer))
             try s.coerce(.{ .literal = try seq.fixedLen(outer) }, usize_type)
         else
             try s.add(.{ .width = .qword, .kind = .{ .parameter = 1 } });
+        if (local == .tuple_pointer) return .{ .tuple_pointer = seq };
+        if (local == .optional_slice) return .{ .optional_slice = seq };
         return .{ .sequence = seq };
-    }
+    };
     if (local == .sequence) {
         const seq = local.sequence;
         if (seq.constStringPointer()) {
@@ -11580,6 +11594,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     const p = &s.file.program;
     if (literalType(p, ref)) |ty| return .{ .type_value = ty };
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
+        const child = try p.typeOperand(p.data(i).un_node.operand);
+        if (child.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .slice)
+            return .{ .optional_pointer_type = try s.pointerReflection(p.data(idx).ptr_type) };
         if (try s.optionalType(i)) |ty| return ty;
     };
     const types: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -12027,7 +12044,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
                 if (base == .sequence and !base.sequence.array_ptr and p.tag(i) == .ref) return .{ .slice_address = .{ .base = p.data(i).un_tok.operand, .writable = false } };
                 if (base == .type_list and base.type_list.kind == .array) return .{ .type_list = .{ .values = base.type_list.values, .kind = .pointer } };
-                if (base == .tuple and base.tuple.values.len == 0) return s.emptyTuplePointer();
+                if (base == .tuple) return s.tuplePointer(base.tuple.values);
                 if (base == .record and base.record.borrow == .none) return base.record.constAddress();
             }
             return .{ .pointer = try s.pointerValue(ref, depth, false) };
@@ -12096,7 +12113,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (try s.packedVariable(ptr)) |target| return target.load(s);
             if (try s.packedTarget(ptr, 0)) |target| return target.load(s);
             if (s.outer) |outer| if (outer.locals.get(ptr)) |local| {
-                if (local == .packed_value or local == .int_vector or (s.query_depth != 0 and local == .cursor)) return (try s.findLocal(ptr)).?;
+                if (local == .packed_value or local == .int_vector or (s.query_depth != 0 and (local == .cursor or local == .tuple_pointer or local == .empty_tuple_ptr))) return (try s.findLocal(ptr)).?;
             };
             if (s.locals.get(ptr)) |local| {
                 if (local == .function_slot) return .{ .function_pointer = .{
@@ -12132,6 +12149,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (local == .empty_vector or local == .indirect_vector or local.extendedVector() != null) return local;
                 if (local == .vector_storage) return s.loadVector(local.vector_storage);
                 if (local == .indirect_vector_slot) return .{ .indirect_vector = try local.indirect_vector_slot.snapshot(s) };
+                if (local == .tuple_pointer or local == .empty_tuple_ptr) return local;
                 if (local == .tuple_storage) return local.tuple_storage.snapshot(s);
                 if (local == .tuple or destructurable(local) or local == .packed_words or local == .packed_value or local == .pointer_attrs or local.vectorValue()) return local;
                 if (local == .comptime_integer or local == .comptime_optional) return s.loadVariable(ptr);
@@ -12553,6 +12571,17 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .ptr_from_int) {
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type and p.data(dest).ptr_type.size == .one)
                     return s.pointerFromInt(dest, op, depth + 1);
+            };
+            if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type) {
+                const ty = p.data(dest).ptr_type;
+                if (ty.size == .slice and ty.flags.has_align and !ty.flags.has_sentinel) {
+                    const aligned = try pointer.aligned(&p.zir, ty);
+                    return .{ .sequence = try s.sequenceAs(cast.operand, .{
+                        .elem = try types.element(aligned.child),
+                        .passing = aligned.passing(),
+                        .alignment = try s.explicitAlignment(aligned.alignment),
+                    }, depth + 1) };
+                }
             };
             if (try pointer.terminated(&p.zir, cast.dest_type)) |ty| {
                 const query: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -14483,7 +14512,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         .load => blk: {
             const ptr = p.data(inst).un_node.operand;
             if (s.locals.get(ptr)) |local| switch (local) {
-                .slice_address => return local,
+                .slice_address, .tuple_pointer, .empty_tuple_ptr => return local,
                 .sequence => |seq| if (seq.array_ptr) return local,
                 .single_slot => return try s.infer(base, depth + 1, null),
                 .comptime_slice => |cell| return .{ .sequence = cell.value.* },
@@ -14881,6 +14910,10 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         const alloc = p.data(dest.toIndex().?).un_node.operand.toIndex() orelse return error.UnsupportedBody;
         if (s.evaluation.depth == 0 and p.tag(alloc) != .alloc_inferred_comptime_mut) return error.UnsupportedBody;
         try s.bindComptimeInteger(dest, n);
+        return null;
+    }
+    if (value == .tuple_pointer or value == .empty_tuple_ptr) {
+        try s.locals.put(s.arena, dest, value);
         return null;
     }
     if (value == .sequence and value.sequence.array_ptr) {
@@ -25131,14 +25164,14 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
     return s.variables;
 }
 
-fn mergeSequence(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, a: Sequence, b: Sequence, peer: PointerPeer, writer: Inst.Ref) !Sequence {
+fn mergeSequence(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, a: PointerPeers.Arm, b: PointerPeers.Arm, peer: PointerPeer, writer: Inst.Ref) !Sequence {
     // A shared constant length needs no transfer. Define it after the
     // join so neither arm's private definition escapes its block.
-    const len = s.knownInt(.typed(usize_type, a.len));
-    const fixed = len != null and len == s.knownInt(.typed(usize_type, b.len));
-    if (!fixed) try s.joinOperands(yes, no, &.{ a.ptr, a.len }, &.{ b.ptr, b.len });
+    const len = s.knownInt(.typed(usize_type, a.len.?));
+    const fixed = len != null and len == s.knownInt(.typed(usize_type, b.len.?));
+    if (!fixed) try s.joinOperands(yes, no, &.{ a.ptr, a.len.? }, &.{ b.ptr, b.len.? });
     return .{
-        .elem = a.elem,
+        .elem = peer.elem,
         .ptr = try s.merge(split, yes, no, .qword),
         .len = if (fixed) try s.coerce(.{ .literal = len.? }, usize_type) else try s.merge(split, yes, no, .qword),
         .array = false,
@@ -27910,11 +27943,65 @@ fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     return null;
 }
 
+// An empty tuple supplies no element type. Defer its conversion until the
+// other operands have selected a slice, in both @TypeOf and runtime joins.
+const PointerPeers = struct {
+    resolved: ?PointerPeer = null,
+    tuple: bool = false,
+    comptime_tuple: bool = false,
+
+    fn add(peers: *PointerPeers, s: *Sema, value: Local) !void {
+        if (value == .empty_tuple_ptr or value == .tuple_pointer) {
+            peers.tuple = true;
+            if (value == .empty_tuple_ptr or !value.tuple_pointer.local_storage) peers.comptime_tuple = true;
+            if (value == .empty_tuple_ptr) return;
+        }
+        const next = try PointerPeer.from(s, value);
+        peers.resolved = if (peers.resolved) |prev| try prev.combine(next) else next;
+    }
+
+    fn result(peers: PointerPeers) !PointerPeer {
+        var peer = peers.resolved orelse return error.TypeMismatch;
+        if (peers.tuple) {
+            if (!peer.sizes.contains(.slice)) return error.TypeMismatch;
+            peer.sentinel = null;
+            peer.writable = false;
+            // An all-comptime tuple has alignment one, even when its
+            // materialized elements have a stricter natural alignment.
+            if (peers.comptime_tuple and peer.alignment != null) peer.alignment = .@"1";
+        }
+        return peer;
+    }
+
+    const Arm = struct {
+        ptr: ir.Ref,
+        len: ?ir.Ref = null,
+        table: ?Table = null,
+
+        fn sequence(seq: Sequence) Arm {
+            return .{ .ptr = seq.ptr, .len = seq.len, .table = seq.table };
+        }
+    };
+
+    fn arm(peers: *PointerPeers, s: *Sema, value: Local) !Arm {
+        try peers.add(s, value);
+        // Define both words in the arm that owns them. Empty slices have
+        // a non-null address, independent of the tuple's original storage.
+        if (value == .empty_tuple_ptr) return .{
+            .ptr = try s.stackSpace(.{ .size = 0, .alignment = 8 }),
+            .len = try s.coerce(.{ .literal = 0 }, usize_type),
+        };
+        if (value.peerSequence()) |seq| return .sequence(seq);
+        return .{ .ptr = value.addressBits() };
+    }
+};
+
 // Keep unequal array bounds distinct from an actual slice until all peers
 // are known: a later many pointer accepts both arrays, but not a slice.
 const PointerPeer = struct {
     // .one in sizes denotes an array pointer, which can decay to a slice.
     single: ?Pointer = null,
+    optional: bool = false,
     elem: Program.Element,
     allow_zero: bool,
     sizes: std.EnumSet(pointer.Size),
@@ -27932,17 +28019,18 @@ const PointerPeer = struct {
         if (value == .pointer) return fromSingle(value.pointer);
         const ptr = switch (value) {
             .slice_ptr => |ptr| ptr,
-            .sequence => |seq| if (!seq.array) seq.many(s) else return error.TypeMismatch,
+            .sequence, .optional_slice, .tuple_pointer => |seq| if (!seq.array) seq.many(s) else return error.TypeMismatch,
             else => return error.TypeMismatch,
         };
-        const size_tag: pointer.Size = if (value == .sequence)
-            (if (value.sequence.array_ptr) .one else .slice)
+        const size_tag: pointer.Size = if (value.peerSequence()) |seq|
+            (if (seq.array_ptr) .one else .slice)
         else if (ptr.is_c) .c else .many;
         return .{
             .elem = ptr.elem,
+            .optional = value == .optional_slice,
             .sizes = .initOne(size_tag),
             .allow_zero = ptr.allow_zero,
-            .len = if (size_tag == .one) try value.sequence.fixedLen(s) else null,
+            .len = if (size_tag == .one) try value.peerSequence().?.fixedLen(s) else null,
             .writable = ptr.writable,
             .sentinel = ptr.sentinel,
             .alignment = ptr.alignment,
@@ -27966,6 +28054,7 @@ const PointerPeer = struct {
         } else if (a.single != null or b.single != null) return error.TypeMismatch;
         return .{
             .elem = a.elem,
+            .optional = a.optional or b.optional,
             .sizes = sizes,
             .allow_zero = a.allow_zero or b.allow_zero,
             .len = if (a.len == b.len) a.len else null,
@@ -28173,16 +28262,19 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         if (args.len == 1 and local == .undef) return .{ .type_value = local.undef };
-        if ((local == .pointer and args.len > 1) or local == .slice_ptr or (local == .sequence and !local.sequence.array)) {
+        if (((local == .pointer or local == .tuple_pointer or local == .empty_tuple_ptr) and args.len > 1) or local == .optional_slice or local == .slice_ptr or (local == .sequence and !local.sequence.array)) {
             if (index != 0) return error.TypeMismatch;
-            var peer = try PointerPeer.from(s, local);
+            var pointers: PointerPeers = .{};
+            try pointers.add(s, local);
             for (args[1..]) |other| {
-                const operand = try s.addressOperand(try s.queryOperand(other));
-                peer = try peer.combine(try PointerPeer.from(s, operand));
+                try pointers.add(s, try s.addressOperand(try s.queryOperand(other)));
             }
+            const peer = try pointers.result();
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             if (peer.single) |single| return (try s.localShape(.{ .pointer = single })).?;
-            return .{ .type_value = try peer.typeValue() };
+            const ty = try peer.typeValue();
+            if (peer.optional) return .{ .optional_pointer_type = try .init(try scalarTypeValue(peer.elem.scalar), .slice, ty.pointer.attrs, peer.sentinel) };
+            return .{ .type_value = ty };
         }
         if (index == 0 and local.arrayValue() and local.sequence.elem == .address) {
             const len = try local.sequence.fixedLen(s);
@@ -29527,6 +29619,38 @@ fn vectorArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, ty: Pro
         try s.discardComptimeArgument(start);
     }
     return .{ .vector_arg = .{ .ty = ty, .lanes = lanes } };
+}
+
+// Tuple fields can be comptime-only. Pack the evaluated values in array
+// order once, rather than borrowing tuple layout or replaying initializers.
+fn tuplePointer(s: *Sema, fields: []const Local) !Local {
+    if (fields.len == 0) return s.emptyTuplePointer();
+    const ty, _ = s.localWord(fields[0]) catch return error.TypeMismatch;
+    if (ty == .optional) return error.UnsupportedSignature;
+    var all_constant = true;
+    for (fields) |field| {
+        const t, const word = s.localWord(field) catch return error.TypeMismatch;
+        if (!std.meta.eql(ty, t)) return error.TypeMismatch;
+        all_constant = all_constant and s.values.items[word].kind == .constant;
+    }
+    const elem: Program.Element = .{ .scalar = ty };
+    const layout = try elem.layout().array(@intCast(fields.len));
+    const stride = elem.layout().size;
+    if (all_constant and stride != 0) {
+        const bytes = try s.arena.alloc(u8, layout.size);
+        for (fields, 0..) |field, index| {
+            _, const word = try s.localWord(field);
+            constant_data.writeBits(bytes[index * stride ..][0..stride], s.values.items[word].kind.constant);
+        }
+        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+        return .{ .tuple_pointer = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = fields.len }, usize_type), .array = false, .array_ptr = true } };
+    }
+    const seq = try s.arrayStorage(elem, fields.len, null);
+    if (stride != 0) for (fields, 0..) |field, index| {
+        _, const word = try s.localWord(field);
+        _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = @intCast(index * stride), .value = word } } });
+    };
+    return .{ .tuple_pointer = arrayAddress(seq).sequence };
 }
 
 fn emptyTuplePointer(s: *Sema) !Local {
@@ -32516,8 +32640,6 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     // A named address already holds the pointer, even when AstGen reuses the initializer.
     if (s.locals.get(arg)) |local| {
         if (address and local == .sequence and local.sequence.array_ptr) return local;
-        if (local == .empty_tuple_ptr and target.passing.isSlice())
-            return arrayAddress((try s.immutableArray(.literal(target.elem, &.{}, target.sentinel()), depth)).sequence);
     }
     if (try aggregate.referenceOperands(&p.zir, i)) |operands| {
         if (target.passing.isC()) return error.TypeMismatch;
@@ -32529,6 +32651,10 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         try s.infer(arg, depth, null)
     else
         try s.localAt(arg, depth) orelse return error.TypeMismatch;
+    if (target.passing.isSlice()) {
+        if (value == .tuple_pointer) return .{ .sequence = value.tuple_pointer };
+        if (value == .empty_tuple_ptr) return arrayAddress((try s.immutableArray(.literal(target.elem, &.{}, target.sentinel()), depth)).sequence);
+    }
     if ((value == .pointer or value == .slice_ptr or value == .optional_slice or value == .optional_single) and !address) return value;
     if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
     return if (address) arrayAddress(value.sequence) else value;
@@ -36791,7 +36917,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             const left = try PointerPeer.from(s, .{ .sequence = a });
             const joined = try left.combine(try PointerPeer.from(s, result));
             if (joined.writable) return error.UnsupportedExpression;
-            result.sequence = try s.mergeSequence(arm.split, arm.yes, try s.endArm(result.sequence.ptr), a, result.sequence, joined, .none);
+            result.sequence = try s.mergeSequence(arm.split, arm.yes, try s.endArm(result.sequence.ptr), .sequence(a), .sequence(result.sequence), joined, .none);
         }
         return result;
     }
@@ -37275,9 +37401,10 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         success_set = success.set;
         arm_value = .{ .sequence = success.value };
     }
-    if (arm_value == .pointer or arm_value == .sequence or arm_value == .slice_ptr) {
-        const left = try PointerPeer.from(s, arm_value);
-        const yes = try s.endArm(arm_value.addressBits());
+    if (arm_value == .pointer or arm_value.peerSequence() != null or arm_value == .empty_tuple_ptr or arm_value == .slice_ptr) {
+        var pointers: PointerPeers = .{};
+        const a = try pointers.arm(s, arm_value);
+        const yes = try s.endArm(a.ptr);
         try s.beginElse(split);
         var other = try s.conditionalOperand(else_ref, depth + 1, null, slice);
         if (other == .slice_success) {
@@ -37285,8 +37412,9 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
             success_set = if (success_set) |prev| try s.peerSet(&.{ prev, success.set }) else success.set;
             other = .{ .sequence = success.value };
         }
-        const peer = try left.combine(try PointerPeer.from(s, other));
-        const no = try s.endArm(other.addressBits());
+        const b = try pointers.arm(s, other);
+        const peer = try pointers.result();
+        const no = try s.endArm(b.ptr);
         if (peer.single) |single| {
             var result = single;
             result.ptr = try s.merge(split, yes, no, .qword);
@@ -37307,7 +37435,8 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
                 .local_storage = peer.local_storage,
             } };
         }
-        const seq = try s.mergeSequence(split, yes, no, arm_value.sequence, other.sequence, peer, i.toRef());
+        const seq = try s.mergeSequence(split, yes, no, a, b, peer, i.toRef());
+        if (peer.optional) return if (success_set == null) .{ .optional_slice = seq } else error.UnsupportedExpression;
         if (success_set) |set| return .{ .slice_success = .{ .set = set, .value = seq } };
         return .{ .sequence = seq };
     }
