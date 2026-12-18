@@ -5,6 +5,39 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "undefined local extern record receives nested fields and defaults across padding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    const Flags = extern struct { a: bool = true, b: bool = true, c: bool = true };
+        \\    const Data = extern struct { n: u32 };
+        \\    const Pair = extern struct { flags: Flags, data: Data };
+        \\    var p: Pair = undefined;
+        \\    p = Pair{ .data = Data{ .n = 73 }, .flags = Flags{ .a = false, .b = false } };
+        \\    if (p.flags.a or p.flags.b or !p.flags.c) return 1;
+        \\    return p.data.n;
+        \\}
+    , "start", 73);
+}
+
+test "overaligned extern field addresses do not load untouched storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const A = extern struct { x: u64, y: u8 };
+        \\    const E = extern struct { a: u32, b: [2][@sizeOf(A)]u8 align(@alignOf(A)), c: u32, d: [3]u8 align(8) };
+        \\    var e: E = undefined;
+        \\    e.a = 2;
+        \\    if (@intFromPtr(&e.b) - @intFromPtr(&e.a) != 8) return 1;
+        \\    if (@intFromPtr(&e.c) - @intFromPtr(&e.a) != 40) return 3;
+        \\    if (@intFromPtr(&e.d) - @intFromPtr(&e.a) != 48) return 4;
+        \\    return @sizeOf(E) + e.a;
+        \\}
+    , "start", 58);
+}
+
 test "returned namespace closes over a factory local across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

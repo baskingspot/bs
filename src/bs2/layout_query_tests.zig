@@ -5,6 +5,63 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record field alignment changes borrow type even when offsets and stride stay fixed" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const R = struct { k: u64, x: u8 align(64), y: u16";
+    const body =
+        \\ };
+        \\export fn start() u8 {
+        \\    var r: R = undefined;
+        \\    r.x = 100;
+        \\    if (@sizeOf(R) != 64 or @offsetOf(R, "k") != 8 or @offsetOf(R, "y") != 16) return 1;
+        \\    if (@TypeOf(&r.x) != *align(64) u8 or @intFromPtr(&r.x) % 64 != 0) return 2;
+        \\    if (@TypeOf(&r.y) == *align(2) u16) return 42;
+        \\    return r.x;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ body, "start", 100);
+    try tests.checkSource(&s, head ++ " align(2)" ++ body, "start", 42);
+}
+
+test "copying a nested unaligned field preserves bytes without strengthening its borrow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(x: *u16) u8 { return @truncate(x.*); }
+        \\export fn start() u8 {
+        \\    const T = struct { a: u8, b: struct { c: u16 align(1) } };
+        \\    const init: T = .{ .a = 9, .b = .{ .c = 0x122a } };
+        \\    var t: T = init;
+    ;
+    try tests.checkSource(&s, head ++
+        \\    if (@sizeOf(T) != 3 or @TypeOf(&t.b.c) != *align(1) u16) return 1;
+        \\    if (t.a != 9 or t.b.c != 0x122a) return 2;
+        \\    t.b.c = 0;
+        \\    return @truncate(init.b.c);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "return read(&t.b.c); }", "start"));
+}
+
+test "a local record field evaluates its enclosing namespace's alignment function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn alignment() usize { return 32; }
+        \\        fn check() u8 {
+        \\            var r: struct { x: [3]u8 align(alignment()) } = .{ .x = @splat(0) };
+        \\            if (@intFromPtr(&r.x) % alignment() != 0) return 1;
+        \\            return @sizeOf(@TypeOf(r));
+        \\        }
+        \\    };
+        \\    return S.check();
+        \\}
+    , "start", 32);
+}
+
 test "result queries resolve extern peers without emitting calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

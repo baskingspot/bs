@@ -11,6 +11,63 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "reflected fields distinguish records with identical layouts" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { x: u8 };
+        \\const B = struct { x: u8 };
+        \\const C = struct { tiny: u8, large: u64, b: B, a: A };
+        \\export fn probe() u32 {
+        \\    const info = @typeInfo(C).@"struct";
+        \\    if (info.field_types[2] == A or info.field_types[3] != A) return 1;
+        \\    if (info.field_types[2] != B or info.field_types[3] == B) return 2;
+        \\    return info.field_names[0][0];
+        \\}
+    , "probe", 't');
+}
+
+test "record reflection follows public source order without evaluating members across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const R = struct { tiny: u8, large: u64, ";
+    const z = "pub const zebra = @compileError(\"unused\");";
+    const hidden = "const private = 42;";
+    const a = "pub fn alpha() void { @compileError(\"unused\"); }";
+    const suffix =
+        \\};
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    const d = info.decl_names;
+        \\    if (d.len != 2 or info.field_names.len != 2) return 0;
+        \\    if (info.field_types[0] != u8 or info.field_types[1] != u64) return 1;
+        \\    return d[0][0];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ z ++ hidden ++ a ++ suffix, "start", 'z');
+    try tests.checkSource(&s, prefix ++ a ++ hidden ++ z ++ suffix, "start", 'a');
+}
+
+test "record reflection reads typed defaults in field order across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { n: u16 = amount, text: *const [3:0]u8 = "zig", absent: u8, comptime fixed: u8 = 2 };
+        \\export fn start() u16 {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    if (info.is_tuple or info.backing_integer != null) return 0;
+        \\    if (info.field_attrs[0].@"align" != null or !info.field_attrs[3].@"comptime") return 1;
+        \\    if (info.field_attrs[2].defaultValue(u8) != null) return 2;
+        \\    const T = info.field_types[1];
+        \\    const text = info.field_attrs[1].defaultValue(T).?;
+        \\    if (text[2] != 'g') return 3;
+        \\    return info.field_attrs[0].defaultValue(u16).?;
+        \\}
+    ;
+    try tests.checkSource(&s, "const amount = 347;" ++ source, "start", 347);
+    try tests.checkSource(&s, "const amount = 589;" ++ source, "start", 589);
+}
+
 test "field queries use declared names and types, independent of layout" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -944,6 +944,35 @@ test "tuple coercion widens runtime fields and retains comptime defaults" {
     , "main", 17);
 }
 
+test "anonymous initializers keep field names, fixed values and auto layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() i32 {
+        \\    const T = @TypeOf(.{ .foo = @as(i32, 1), .bar = @as(i32, 2) });
+        \\    var a = T{ .bar = 2, .foo = 1 };
+        \\    _ = &a;
+        \\    return a.bar - a.foo;
+        \\}
+    , "main", 1);
+    try tests.checkSource(&s,
+        \\export fn main() u32 {
+        \\    var x: u32 = 15;
+        \\    var y: u8 = 7;
+        \\    _ = .{ &x, &y };
+        \\    const T = @TypeOf(.{ .foo = @as(i32, -1234), .len = y, .bar = x });
+        \\    var a: T = .{ .bar = x + 1, .len = y };
+        \\    a.bar += 1;
+        \\    if (a.foo != -1234 or @offsetOf(T, "len") != 4 or @offsetOf(T, "bar") != 0) return 0;
+        \\    return a.bar + a.len;
+        \\}
+    , "main", 24);
+    const prefix = "export fn main() u8 { const T = @TypeOf(.{ .x = @as(u8, 7) }); const a = T{";
+    const suffix = "}; return a.x; }";
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ ".x = 8" ++ suffix, "main"));
+    try testing.expectError(error.MissingMember, s.compile(prefix ++ ".y = 7" ++ suffix, "main"));
+}
+
 test "tuple initialization checks even unread fields" {
     var s = Session.init(gpa);
     defer s.deinit();

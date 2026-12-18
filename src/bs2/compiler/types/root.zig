@@ -47,6 +47,19 @@ pub const Layout = struct {
     pub const Order = enum { auto, @"extern", tuple };
     const local_capacity = 32;
 
+    /// Auto layout promises only the declared field alignment. Extern
+    /// offsets also expose stronger guarantees from the parent pointer.
+    pub fn fieldPointer(parent: Layout, order: Order, base: ?std.mem.Alignment, offset: u32, natural: u32, explicit: ?std.mem.Alignment) ?std.mem.Alignment {
+        const bytes = if (base) |a| a.toByteUnits() else parent.alignment;
+        if (order == .@"extern") {
+            const actual = std.math.gcd(bytes, @as(usize, offset));
+            if (base == null and explicit == null and actual == natural) return null;
+            return .fromByteUnits(actual);
+        }
+        if (bytes < (if (explicit) |a| a.toByteUnits() else natural)) return .fromByteUnits(bytes);
+        return explicit;
+    }
+
     pub const Union = struct { layout: Layout, payload_offset: u32, tag_offset: ?u32 };
 
     /// The largest field and the most aligned field may differ. Don't
@@ -157,6 +170,27 @@ fn checkStructure(comptime T: type) !void {
     try testing.expectEqual(native(T), try Layout.structure(order, &fields, &storage));
     inline for (info.field_names, info.field_attrs, 0..) |name, attrs, i| {
         if (!attrs.@"comptime") try testing.expectEqual(@offsetOf(T, name), storage[i]);
+    }
+}
+
+test "field borrows retain explicit alignment and respect a weaker parent" {
+    inline for (.{
+        struct { x: u8 align(64), y: u32 align(1), z: u16 align(2), k: u64 },
+        extern struct { x: u8 align(64), y: u32 align(1), z: u16 align(2), k: u64 },
+    }) |T| {
+        try checkStructure(T);
+        const info = @typeInfo(T).@"struct";
+        inline for (.{ *T, *align(1) T }) |P| {
+            var value: T = undefined;
+            const ptr: P = &value;
+            const base: ?std.mem.Alignment = if (@typeInfo(P).pointer.attrs.@"align") |a| .fromByteUnits(a) else null;
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+                const explicit: ?std.mem.Alignment = if (attrs.@"align") |a| .fromByteUnits(a) else null;
+                const expected = @typeInfo(@TypeOf(&@field(ptr, name))).pointer.attrs.@"align";
+                const actual = native(T).fieldPointer(if (info.layout == .auto) .auto else .@"extern", base, @offsetOf(T, name), @alignOf(F), explicit);
+                try testing.expectEqual(expected, if (actual) |a| a.toByteUnits() else null);
+            }
+        }
     }
 }
 

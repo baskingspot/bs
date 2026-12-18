@@ -18,6 +18,21 @@ test "a fully undefined packed literal has a type but no backing bits" {
     try testing.expectError(error.MissingMember, s.begin(decl ++ "const p: P = .{ .hi = undefined, .bad = undefined }; _ = p; return 0; }", "start"));
 }
 
+test "nested float writes leave neighbors at bit offsets despite child padding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Child = packed struct { x: f16, tail: u8 };
+        \\const P = packed struct { a: u3, b: Child, c: u5 };
+        \\export fn probe() u32 {
+        \\    var p: P = @bitCast(@as(u32, 0xad000005));
+        \\    p.b.x = -2.25;
+        \\    if (@bitOffsetOf(P, "c") != 27 or @sizeOf(Child) != 4) return 1;
+        \\    return @bitCast(p);
+        \\}
+    , "probe", 0xad06_0405);
+}
+
 test "packed projections use bit widths even when child storage rounds up" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -55,6 +70,44 @@ test "writes through a named packed default preserve both neighbors" {
         \\    return v.part.b;
         \\}
     , "start", 42);
+}
+
+test "packed floats preserve unaligned payloads and adjacent bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const P = packed struct { low: u3 = 5, x: f32 = 3.14, high: u29 = 17 };
+    const prefix = "const P = packed struct { low: u3 = 5, x: f32 = 3.14, high: u29 = 17 };";
+    try tests.checkSource(&s, prefix ++ "const bits: u64 = @bitCast(P{}); export fn start() u64 { return bits; }", "start", @bitCast(P{}));
+    inline for (.{ 0x8000_0000, 0x7fa1_2345, 1 }) |bits| {
+        const x: f32 = @bitCast(@as(u32, bits));
+        const raw: u64 = @bitCast(P{ .low = 0, .x = x, .high = 0 });
+        const source = prefix ++
+            \\fn update(raw: u64) u64 {
+            \\    const src: P = @bitCast(raw);
+            \\    var dst: P = .{};
+            \\    dst.x = src.x;
+            \\    return @bitCast(dst);
+            \\}
+        ++ std.fmt.comptimePrint("export fn start() u64 {{ return update({d}); }}", .{raw});
+        try tests.checkSource(&s, source, "start", @bitCast(P{ .x = x }));
+    }
+}
+
+test "packed float fields retain their arithmetic type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ f16, f32, f64 }) |F| {
+        const U = @Int(.unsigned, @bitSizeOf(F));
+        const source = "const P = packed struct { x: " ++ @typeName(F) ++ " };" ++
+            "fn add(x: " ++ @typeName(F) ++ ") " ++ @typeName(U) ++ " {" ++
+            \\    var p: P = .{ .x = x };
+            \\    p.x = p.x + 1.25;
+            \\    return @bitCast(p);
+            \\}
+            \\export fn start() u64 { return add(-3.5); }
+        ;
+        try tests.checkSource(&s, source, "start", @as(U, @bitCast(@as(F, -3.5) + 1.25)));
+    }
 }
 
 test "captured packed types keep their declaration through bitcasts and replay" {

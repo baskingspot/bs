@@ -384,7 +384,7 @@ fn optionalSelf(p: *const Program, f: aggregate.Field) !?Record.FieldType {
     return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional = true } };
 }
 
-fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefix: []const u8) !Record.FieldType {
+fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
     if (f.default_body == null) if (try p.optionalSelf(f)) |ty| return ty;
     const callback = p.resolveCallback(f.type_body[0], f.type_body, null, p.local_records.arena, container) catch |err| {
         if (err == error.IncompleteResult and f.default_body == null) return .{ .callback = .{ .deferred = f.type_body } };
@@ -424,6 +424,10 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
             const elem = f.type_body[f.type_body.len - 3];
             if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
             const target: ?names.Path = if (p.tag(elem) == .extended and p.data(elem).extended.opcode == .this) null else blk: {
+                if (@TypeOf(resolver) != @TypeOf(null)) if (generic.captureSlot(p.zir, elem)) |slot| {
+                    if (resolver.sema.capturedSelf(container, slot)) break :blk null;
+                    return error.UnsupportedSignature;
+                };
                 var fields: [names.max_fields][]const u8 = undefined;
                 var path = try names.read(&p.zir, ptr.elem, null, &fields);
                 if (path.start == .decl and !p.decls.contains(path.start.decl)) return error.UnsupportedSignature;
@@ -454,6 +458,7 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
     const inst = f.type_body[0];
     if (p.tag(inst) == .extended) switch (p.data(inst).extended.opcode) {
         .struct_decl => return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature },
+        .closure_get => return .{ .record = try p.capturedRecord(container, f.ty) orelse return error.UnsupportedSignature },
         .tuple_decl => return .{ .record = try p.tupleRecord(inst, p.zir.getStructDecl(container).fields_baseline_src_node) },
         else => {},
     };
@@ -546,6 +551,22 @@ pub fn enumDecl(p: *const Program, ref: Inst.Ref) !struct { name: []const u8, in
     return error.NameTooDeep;
 }
 
+fn capturedRecord(p: *const Program, owner: Inst.Index, ref: Inst.Ref) !?*const Record {
+    const slot = generic.captureSlot(p.zir, ref.toIndex() orelse return null) orelse return null;
+    const capture = p.zir.getStructDecl(owner).captures[slot].unwrap();
+    if (capture != .instruction or p.tag(capture.instruction) != .extended) return null;
+    return p.recordType(capture.instruction);
+}
+
+fn fieldDimension(p: *const Program, owner: Inst.Index, ref: Inst.Ref) !?u32 {
+    if (ref.toIndex()) |i| if (p.tag(i) == .size_of or p.tag(i) == .align_of) {
+        if (try p.capturedRecord(owner, p.data(i).un_node.operand)) |child| {
+            return if (p.tag(i) == .size_of) child.layout.size else child.layout.alignment;
+        }
+    };
+    return std.math.cast(u32, Signature.dimension(&.{}, p, &.{}, ref, 0) catch return null);
+}
+
 fn dependentArray(p: *const Program, field: aggregate.Field) bool {
     if (p.tag(field.ty.toIndex() orelse return false) != .array_type) return false;
     for (field.type_body) |i| if (p.tag(i) == .decl_val or generic.captureSlot(p.zir, i) != null) return true;
@@ -583,16 +604,27 @@ fn tupleRecord(p: *const Program, inst: Inst.Index, baseline: Ast.Node.Index) !*
     return record;
 }
 
-fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
+pub fn fieldAlignment(p: *const Program, owner: Inst.Index, body: []const Inst.Index) !std.mem.Alignment {
+    const ref = try p.scalarBody(body);
+    return pointer.byteAlignment(try p.fieldDimension(owner, ref) orelse return error.UnsupportedExpression);
+}
+
+pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
     const container = p.zir.getStructDecl(value);
     const count = container.field_names.len;
     // A single integer occupies the entire packed carrier at offset zero.
     // Other packed layouts need bit offsets, not Record's byte offsets.
     if (container.layout == .@"packed" and (@TypeOf(resolver) == @TypeOf(null) or context == null or count != 1)) return null;
-    // A declaration captured by a local field default is resolved when the
-    // default is observed. No runtime capture is available to this layout.
-    const local_decl = name.len == 0 and container.name_strategy == .parent and container.captures.len == 1 and container.captures[0].tag == .decl_val;
-    const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl) catch return null;
+    // Local defaults, self pointers and alignments can capture a declaration
+    // by name. No runtime capture is available to this layout.
+    const local_decl = name.len == 0 and (container.name_strategy == .parent or container.field_align_body_lens != null) and container.captures.len == 1 and container.captures[0].tag == .decl_val;
+    // Direct container instructions have one identity in this ZIR. Other
+    // captures need the enclosing specialization to resolve their value.
+    const local_types = for (container.captures) |capture| {
+        const item = capture.unwrap();
+        if (item != .instruction or p.tag(item.instruction) != .extended or p.data(item.instruction).extended.opcode != .struct_decl) break false;
+    } else true;
+    const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl or local_types) catch return null;
     var observe_source = name.len == 0 and value != .main_struct_inst;
     const fields = try arena.alloc(Record.Field, count);
     const layouts = try arena.alloc(Layout, count);
@@ -630,22 +662,23 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
             var leaf = array;
             var rows: ?u32 = null;
             if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
-                rows = std.math.cast(u32, Signature.dimension(&.{}, p, &.{}, array.len, 0) catch return null) orelse return null;
+                rows = try p.fieldDimension(value, array.len) orelse return null;
                 const inner = p.storeOperands(i);
                 leaf.len = inner.lhs;
                 leaf.elem = inner.rhs;
             };
-            break :blk .{ .array = .{ .leaf = Signature.fixedArray(&.{}, p, leaf) catch return null, .rows = rows } };
+            const len = try p.fieldDimension(value, leaf.len) orelse return null;
+            break :blk .{ .array = .{ .leaf = Signature.fixedArrayLen(&.{}, p, leaf, len) catch return null, .rows = rows } };
         } else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
             try p.checkSelector(f.type_body, f.ty.toIndex().?);
             break :blk .{ .record = try resolver.fileRecord(f.ty, .value) orelse return error.UnsupportedSignature };
-        } else if (@TypeOf(resolver) != @TypeOf(null) and p.tag(f.type_body[f.type_body.len - 2]) == .call) blk: {
+        } else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.tag(f.type_body[f.type_body.len - 2]) == .call) blk: {
             const call = try generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
             break :blk .{ .scalar = try resolver.fieldScalar(call) };
         } else if (context) |c|
             try c.fieldType(p, arena, f, resolver)
         else
-            p.autoField(f, value, name) catch |err| switch (err) {
+            p.autoField(f, value, name, resolver) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
             };
@@ -671,6 +704,18 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
             .layout_only => unreachable,
         };
     }
+    if (container.field_align_body_lens != null) for (raw, fields, layouts) |f, *field, *slot| {
+        const body = f.align_body orelse continue;
+        const alignment = p.fieldAlignment(value, body) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => if (@TypeOf(resolver) != @TypeOf(null) and context == null)
+                try resolver.fieldAlignment(body, container.fields_baseline_src_node)
+            else
+                return null,
+        };
+        field.alignment = alignment;
+        slot.alignment = @intCast(alignment.toByteUnits());
+    };
     const order: Layout.Order = if (container.layout == .@"extern") .@"extern" else .auto;
     const offsets = try arena.alloc(u32, Layout.storageLen(order, @intCast(count)));
     const layout = try Layout.structure(order, layouts, offsets);
@@ -685,7 +730,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
         .fields = fields,
         .layout = layout,
         .baseline = container.fields_baseline_src_node,
-        .kind = if (order == .@"extern") .@"extern" else .auto,
+        .kind = order,
     };
     return record;
 }
@@ -847,11 +892,11 @@ pub const Record = struct {
     fields: []const Field,
     layout: Layout,
     baseline: Ast.Node.Index,
-    kind: enum { auto, @"extern", tuple },
+    kind: Layout.Order,
 
-    // Only extern field offsets can confer stronger alignment than the field type.
-    pub fn fieldAlignment(r: *const Record, offset: u32) u32 {
-        return if (r.kind == .@"extern") std.math.gcd(r.layout.alignment, offset) else 1;
+    pub fn fieldPointer(r: *const Record, base: ?std.mem.Alignment, field: Field) ?std.mem.Alignment {
+        const natural = if (field.ty == .array) field.ty.array.leaf.layout().alignment else field.ty.addressElement().?.layout().alignment;
+        return r.layout.fieldPointer(r.kind, base, field.offset, natural, field.alignment);
     }
 
     pub fn local(r: *const Record) ?*Factory {
@@ -983,7 +1028,7 @@ pub const Record = struct {
             };
         }
     };
-    pub const Field = struct { name: []const u8, ty: FieldType, offset: u32, default_body: ?[]const Inst.Index };
+    pub const Field = struct { name: []const u8, ty: FieldType, offset: u32, alignment: ?std.mem.Alignment = null, default_body: ?[]const Inst.Index };
 
     pub fn hasBorrow(r: *const Record, access: enum { any, writable, descriptor, slice, context, writable_context, writable_table }) bool {
         for (r.fields) |field| switch (field.ty) {
@@ -1079,7 +1124,7 @@ pub const Record = struct {
         if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout) or a.fields.len != b.fields.len) return false;
         for (a.fields, b.fields) |x, y| {
             if ((x.default_body == null) != (y.default_body == null)) return false;
-            if (x.offset != y.offset or !x.ty.same(y.ty) or !std.mem.eql(u8, x.name, y.name)) return false;
+            if (x.offset != y.offset or x.alignment != y.alignment or !x.ty.same(y.ty) or !std.mem.eql(u8, x.name, y.name)) return false;
         }
         return true;
     }
@@ -2075,17 +2120,49 @@ pub const AggregatePeer = union(enum) {
     }
 };
 
+pub const Anonymous = struct {
+    labels: []const []const u8,
+    fields: ?[]const TupleField = null,
+
+    pub fn index(a: Anonymous, name: []const u8) !usize {
+        for (a.labels, 0..) |label, i| if (std.mem.eql(u8, label, name)) return i;
+        return error.MissingMember;
+    }
+};
+
 // Names-only projections (including generic tuples) have no type identity.
 pub const StructFields = union(enum) {
     tuple: struct { count: usize, fields: ?[]const TupleField = null },
-    anonymous: []const []const u8,
+    anonymous: Anonymous,
     record: struct { file: *const Files.File, ty: *const Record },
+    declared: Declaration,
+
+    pub const Declaration = struct {
+        file: *const Files.File,
+        inst: Inst.Index,
+
+        pub fn schema(d: Declaration) Zir.UnwrappedStructDecl {
+            return d.file.program.zir.getStructDecl(d.inst);
+        }
+
+        pub fn fieldName(d: Declaration, index: usize) []const u8 {
+            return d.file.program.zir.nullTerminatedString(d.schema().field_names[index]);
+        }
+    };
+
+    pub fn declaration(fields: StructFields) ?Declaration {
+        return switch (fields) {
+            .record => |r| .{ .file = r.file, .inst = r.ty.inst },
+            .declared => |d| d,
+            else => null,
+        };
+    }
 
     pub fn len(fields: StructFields) usize {
         return switch (fields) {
             .tuple => |t| t.count,
-            .anonymous => |labels| labels.len,
-            .record => |r| r.file.program.zir.getStructDecl(r.ty.inst).field_names.len,
+            .record, .declared => fields.declaration().?.schema().field_names.len,
+            .anonymous => |a| a.labels.len,
         };
     }
 };
@@ -2533,7 +2610,7 @@ pub const Factory = struct {
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
             }
             if (try f.capturedType(p, body)) |ref| return .{ .scalar = try Scalar.fromRef(ref) };
-            if (p.tag(body[0]) == .optional_type) return p.autoField(field, f.owner, "");
+            if (p.tag(body[0]) == .optional_type) return p.autoField(field, f.owner, "", null);
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val and field.ty == body[0].toRef()) {
                 const name = try p.declName(field.ty);
                 const decls = p.zir.getStructDecl(f.owner).decls;
@@ -3213,9 +3290,12 @@ pub const Signature = struct {
     }
 
     fn fixedArray(instance: []const Argument, p: *const Program, array: generic.Array) !FixedArray {
+        return fixedArrayLen(instance, p, array, try dimension(instance, p, array.params, array.len, 0));
+    }
+
+    fn fixedArrayLen(instance: []const Argument, p: *const Program, array: generic.Array, len: u64) !FixedArray {
         const elem = try (try arrayTypeValue(instance, p, array.params, array.elem)).integer();
         if (elem.bits() != @backingInt(storageWidth(elem))) return error.UnsupportedSignature;
-        const len = try dimension(instance, p, array.params, array.len, 0);
         const scalar: Scalar = .{ .integer = elem };
         _ = try scalar.layout().array(len);
         return .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
