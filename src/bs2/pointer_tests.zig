@@ -2829,6 +2829,41 @@ test "named record results through a runtime table preserve the payload and its 
     }
 }
 
+test "try forwards a callback record with a pointer and an imported scalar alias" {
+    const root =
+        \\const T = @import("types.zig");
+        \\const Result = struct { item: *const T.Item, mode: T.Code };
+        \\const E = error{Closed};
+        \\const Ops = struct { get: *const fn (u8) E!Result };
+        \\fn forward(ops: *const Ops, n: u8) E!Result {
+        \\    const r = try ops.get(n);
+        \\    return r;
+        \\}
+        \\fn get(n: u8) E!Result {
+        \\    if (n == 0) return error.Closed;
+        \\    return .{ .item = &.{ .n = 37 }, .mode = 7 };
+        \\}
+        \\fn read(ops: *const Ops, n: u8) u8 {
+        \\    const r = forward(ops, n) catch return 5;
+        \\    return r.item.n + r.mode;
+        \\}
+        \\export fn start() u8 {
+        \\    const ops = Ops{ .get = get };
+        \\    return read(&ops, 0) + read(&ops, 1);
+        \\}
+    ;
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "types.zig", .bytes = "pub const Item = struct { n: u8 }; pub const Code = u8;" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&files, "start", 49, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 49 });
+}
+
 test "fallible writer callbacks preserve receiver, descriptor, trailing count and wide payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

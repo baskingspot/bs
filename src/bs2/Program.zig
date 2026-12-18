@@ -459,6 +459,19 @@ fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
     return .{ .vector = v };
 }
 
+pub fn namedPointerField(p: *const Program, arena: Allocator, container: Inst.Index, ptr: pointer.Type) !Record.FieldType {
+    if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
+    var fields: [names.max_fields][]const u8 = undefined;
+    var path = try names.read(&p.zir, ptr.elem, null, &fields);
+    if (path.start == .decl) {
+        const decl = p.decls.get(path.start.decl) orelse return error.UnsupportedSignature;
+        if (path.fields.len == 0 and namespace.container(&p.zir, decl) == container)
+            return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable } };
+    }
+    path.fields = try arena.dupe([]const u8, path.fields);
+    return .{ .record_pointer = .{ .target = path, .writable = ptr.passing == .writable } };
+}
+
 fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
     const parent = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
     if (try p.optionalRecordPointer(f, container)) |ty| return ty;
@@ -523,14 +536,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     };
                     return error.UnsupportedSignature;
                 };
-                var fields: [names.max_fields][]const u8 = undefined;
-                var path = try names.read(&p.zir, ptr.elem, null, &fields);
-                if (path.start == .decl) {
-                    const decl = p.decls.get(path.start.decl) orelse return error.UnsupportedSignature;
-                    if (path.fields.len == 0 and namespace.container(&p.zir, decl) == container) break :blk null;
-                }
-                path.fields = try p.local_records.arena.dupe([]const u8, path.fields);
-                break :blk path;
+                return p.namedPointerField(p.local_records.arena, container, ptr);
             };
             return .{ .record_pointer = .{ .target = target, .writable = ptr.passing == .writable } };
         }

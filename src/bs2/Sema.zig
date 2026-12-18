@@ -24286,6 +24286,14 @@ const PointerLayout = struct {
             } else if (ty == .error_union) {
                 // We can freeze a failure, but cannot snapshot a live payload.
                 ty = .layout_only;
+            } else if (ty == .layout_only) {
+                // A value copy needs the address, not the pointee's layout.
+                if (try pointer.decode(&p.zir, f.raw.ty)) |ptr| {
+                    ty = p.namedPointerField(arena, ns.container, ptr) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => .layout_only,
+                    };
+                }
             }
             field.* = .{
                 .name = f.raw.name,
