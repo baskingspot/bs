@@ -14901,6 +14901,7 @@ const OptionalSingle = struct {
     fn fromLocal(value: Local) !OptionalSingle {
         return switch (value) {
             .optional_single => |v| v,
+            .scalar_ptr => |v| .{ .ty = .{ .child = .{ .scalar = v.ty }, .passing = .forSingle(v.writable, false), .alignment = v.alignment, .nested = false }, .ptr = v.ptr, .local_storage = v.local_storage },
             .slice_ptr => |v| if (v.is_c) .{ .ty = .{ .child = v.elem, .passing = .forSingle(v.writable, false), .alignment = v.alignment, .nested = false }, .ptr = v.ptr, .local_storage = v.local_storage } else error.TypeMismatch,
             .pointer => |v| if (!v.is_volatile) .{ .ty = .{ .child = v.element(), .passing = try pointer.Passing.forSingle(v.writable, false).qualified(v.allow_zero), .alignment = v.field_alignment, .nested = false }, .ptr = v.ptr, .local_storage = v.local_storage } else error.TypeMismatch,
             .incomplete_pointer => |v| if (v.base == null) .{ .ty = .{ .child = .{ .incomplete = v.identity }, .passing = .forSingle(v.writable, false), .nested = false }, .ptr = v.ptr, .local_storage = v.local } else error.TypeMismatch,
@@ -14930,7 +14931,11 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
         return .{ .ty = ty, .ptr = ptr, .present = if (ty.tagged()) ptr else null, .local_storage = s.mayBorrowLocal(ptr) };
     };
     const operand = PointerCast.alignOperand(&s.file.program, ref) orelse ref;
-    const value = try s.infer(operand, depth + 1, null);
+    const value = if (ty.child == .scalar and ty.passing.isSingle() and !ty.tagged() and operand == ref) blk: {
+        var dest = Program.Result.Single.scalar(ty.child.scalar, ty.passing);
+        dest.alignment = ty.alignment;
+        break :blk try s.singleOperand(ref, dest, depth);
+    } else try s.infer(operand, depth + 1, null);
     if (ty.nested and !(value == .optional_single and value.optional_single.ty.nested)) {
         // Coerce the payload once. Even a null inner address is present.
         var inner = ty;
@@ -15868,7 +15873,8 @@ fn scalarBorrow(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Pointer {
     const operand = s.referencedInteger(ref) orelse return null;
     if (operand != .value) return null;
     const value = operand.value;
-    return .{ .ptr = value.address orelse return error.TypeMismatch, .ty = value.ty, .writable = false, .local_storage = true };
+    const ptr = value.address orelse return error.TypeMismatch;
+    return .{ .ptr = ptr, .ty = value.ty, .writable = false, .local_storage = s.values.items[ptr].kind != .data };
 }
 
 fn alignedPointerType(s: *Sema, ty: @FieldType(Inst.Data, "ptr_type")) anyerror!pointer.Info {
@@ -15968,6 +15974,20 @@ const CastRecord = struct {
         }
     }
 };
+
+fn singleOperand(s: *Sema, ref: Inst.Ref, dest: Program.Result.Single, depth: u32) !Local {
+    if (PointerCast.read(&s.file.program, ref)) |cast| {
+        return cast.single(s, ref, try cast.operand(s, depth), .{ .single_pointer = .{
+            .child = .{ .scalar = dest.child },
+            .writable = dest.writable,
+            .is_volatile = dest.is_volatile,
+            .allow_zero = dest.allow_zero,
+            .optional = false,
+            .alignment = dest.alignment,
+        } });
+    }
+    return s.infer(ref, depth + 1, null);
+}
 
 const PointerCast = struct {
     dest: Inst.Ref,
@@ -16076,6 +16096,18 @@ const PointerCast = struct {
             .array_pointer => |a| if (a.sentinel == null) .{ a.ty.elem, a.mode == .writable, a.alignment } else return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         };
+        if (target == .single_pointer and (child == .float or (source == .scalar_ptr and source.scalar_ptr.ty == .float))) {
+            if (target.single_pointer.is_volatile or target.single_pointer.allow_zero) return error.UnsupportedSignature;
+            const addr = try FieldAddress.fromLocal(source);
+            if (addr.elem != .scalar) return error.TypeMismatch;
+            for ([_]Program.Scalar{ addr.elem.scalar, child }) |ty| {
+                if (ty != .float and (ty != .integer or ty.integer.bits() != ty.layout().size * 8)) return error.TypeMismatch;
+            }
+            if (addr.elem.layout().size != child.layout().size) return error.TypeMismatch;
+            const info: Program.Result.Slice = .{ .elem = .{ .scalar = child }, .passing = .forMany(!writable, false), .alignment = alignment };
+            const view = (try s.pointerCast(owner, info, source, cast.flags)).slice_ptr;
+            return (FieldAddress{ .elem = view.elem, .ptr = view.ptr, .alignment = view.alignment, .writable = view.writable, .local = view.local_storage }).value();
+        }
         if (child != .integer) return error.TypeMismatch;
         const is_volatile = target == .single_pointer and target.single_pointer.is_volatile;
         if (source == .function_pointer and target == .single_pointer and child.integer == byte) {
@@ -26286,7 +26318,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 if (s.mayBorrowLocal(ptr)) return error.UnsupportedBody;
                 break :blk ptr;
             };
-            const value = try s.infer(ref, depth + 1, null);
+            const value = try s.singleOperand(ref, single, depth);
             if (single.child != .integer) {
                 const addr = try ScalarPointer.coerce(value, single);
                 if (addr.local_storage) return error.UnsupportedBody;

@@ -9,6 +9,39 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "wrapped scalar pointer casts preserve the backing storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Missing};
+        \\fn a() ?*const f32 { const x: u32 = 0x3fc00000; return @ptrCast(&x); }
+        \\fn b() E!*const f32 { const x: u32 = 0x40000000; return @ptrCast(&x); }
+        \\fn c() E!?*const f32 { const x: u32 = 0x80000000; return @ptrCast(&x); }
+        \\fn check() !u8 {
+        \\    const p = a() orelse return error.Missing;
+        \\    const q = try b();
+        \\    const r = try c() orelse return error.Missing;
+        \\    if (p.* != 1.5 or q.* != 2.0) return 1;
+        \\    if (@as(*const u32, @ptrCast(r)).* != 0x80000000) return 2;
+        \\    return 21;
+        \\}
+        \\fn run() u8 { return check() catch unreachable; }
+        \\export fn start() u8 { const n = comptime run(); return n + run(); }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak(n: u32) ?*const f32 { return @ptrCast(&n); }
+        \\export fn start() u8 { return @intFromBool(leak(42) != null); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn discard() ?*f32 { const x: u32 = 1; return @ptrCast(&x); }
+        \\export fn start() u8 { return @intFromBool(discard() != null); }
+    , "start"));
+    const prefix = "fn view(p: *align(1) const u32) ?*const f32 { return @ptrCast(";
+    const suffix = "); } export fn start() u8 { return @intFromBool(view(@ptrFromInt(5)) != null); }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "p" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "@alignCast(p)" ++ suffix, "start", error.ReachedUnreachable);
+}
+
 test "a pointer word retains every address bit and uses zero for absence" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

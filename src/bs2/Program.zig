@@ -5506,6 +5506,7 @@ fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anyty
 // An optional pointer needs the child's identity, not its layout. In
 // particular a struct can point back to itself before its layout exists.
 fn optionalChild(p: *const Program, ref: Inst.Ref) !Element {
+    if (floatWidth(ref)) |width| return .{ .scalar = .{ .float = width } };
     if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
     const i = ref.toIndex() orelse return p.pointerElement(ref);
     const ty = if (p.tag(i) == .decl_val)
