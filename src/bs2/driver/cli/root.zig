@@ -229,10 +229,12 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var emit: Emit = .default;
     var no_exec = false;
     var run_args: []const []const u8 = &.{};
-    var triple: []const u8 = "native";
-    var target_seen = false;
-    var cpu: ?*const std.Target.Cpu.Model = null;
-    var debug = false;
+    const ModuleTarget = struct {
+        triple: ?[]const u8 = null,
+        cpu: ?*const std.Target.Cpu.Model = null,
+    };
+    var pending: ModuleTarget = .{};
+    var root_target: ?ModuleTarget = null;
     var listen = false;
     var c_options: std.ArrayList(cc.Option) = .empty;
     var graph: Graph = .empty;
@@ -249,13 +251,9 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             break;
         }
         if (std.mem.eql(u8, arg, "-target")) {
-            if (target_seen) return error.DuplicateOption;
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingTarget;
-            // Maker emits -target per module. A session has one platform.
-            if (graph.modules.count() != 0 and !std.mem.eql(u8, triple, args[i])) return error.UnsupportedOption;
-            triple = args[i];
-            target_seen = true;
+            pending.triple = args[i];
         } else if (!translate and (std.mem.eql(u8, arg, "-mcpu") or std.mem.startsWith(u8, arg, "-mcpu="))) {
             const name = std.mem.cutPrefix(u8, arg, "-mcpu=") orelse blk: {
                 i += 1;
@@ -263,14 +261,12 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
                 break :blk args[i];
             };
             if (name.len == 0 or name[0] == '-') return error.MissingArgument;
-            const model = if (std.mem.eql(u8, name, "baseline"))
+            pending.cpu = if (std.mem.eql(u8, name, "baseline"))
                 &std.Target.x86.cpu.x86_64
             else if (std.mem.eql(u8, name, "x86_64_v2"))
                 &std.Target.x86.cpu.x86_64_v2
             else
                 return error.UnsupportedOption;
-            if (cpu != null and cpu != model) return error.UnsupportedOption;
-            cpu = model;
         } else if (std.mem.cutPrefix(u8, arg, "-O")) |mode| {
             if (mode.len == 0) {
                 i += 1;
@@ -280,8 +276,6 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             if (!std.mem.eql(u8, value, "debug") and !std.mem.eql(u8, value, "Debug")) {
                 return if (mode.len == 0) error.ExpectedDebug else error.UnsupportedOption;
             }
-            if (debug) return error.DuplicateOption;
-            debug = true;
         } else if (std.mem.eql(u8, arg, "--listen=-")) {
             if (run) return error.UnsupportedOption;
             if (listen) return error.DuplicateOption;
@@ -352,8 +346,16 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             try graph.add(arena, spec, deps);
             root = graph.roots.items[0];
             deps = .empty;
-            debug = false;
-            target_seen = false;
+            // Either flag replaces the whole inherited query. A session can
+            // represent only the root's platform, with baseline CPU by default.
+            if (root_target) |fixed| {
+                if (pending.triple != null or pending.cpu != null) {
+                    const baseline = &std.Target.x86.cpu.x86_64;
+                    if (!std.mem.eql(u8, fixed.triple orelse "native", pending.triple orelse "native") or
+                        (fixed.cpu orelse baseline) != (pending.cpu orelse baseline)) return error.UnsupportedOption;
+                }
+            } else root_target = pending;
+            pending = .{};
         } else if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
             if (!executable or is_test) return error.UnsupportedOption;
             if (entry != null) return error.DuplicateOption;
@@ -394,6 +396,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         }
     }
     const file = root orelse if (library and objects.items.len != 0) "" else return error.MissingRoot;
+    const platform = root_target orelse pending;
+    const triple = platform.triple orelse "native";
     if (translate) return .{ .translate_c = .{ .header = file, .target = triple, .options = options.items } };
     const zig_lib_dir = maker.fetchRemove(.@"--zig-lib-dir");
     if (deps.count() != 0) return error.MissingModule;
@@ -435,7 +439,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .no_exec = no_exec or listen,
         .run_args = run_args,
         .target = triple,
-        .cpu = cpu,
+        .cpu = platform.cpu,
         .listen = listener,
     };
     if (is_test) return .{ .@"test" = build };
@@ -600,7 +604,8 @@ test "Maker baseline and mixed-source CPU selection" {
         try testing.expectEqualStrings("x86_64_v2", command.run.cpu.?.name);
         try testing.expectEqual(2, command.run.c_sources.len);
     }
-    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "app.zig", "-mcpu=baseline", "-mcpu=x86_64_v2" }));
+    const repeated = try parse(a, &.{ "run", "app.zig", "-mcpu=baseline", "-mcpu=x86_64_v2" });
+    try testing.expectEqualStrings("x86_64_v2", repeated.run.cpu.?.name);
     try testing.expectError(error.MissingArgument, parse(a, &.{ "build-lib", "lib.zig", "-mcpu" }));
     for ([_][]const u8{ "native", "baseline+avx", "x86_64_v3" }) |cpu| {
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "app.zig", "-mcpu", cpu }));
@@ -670,9 +675,38 @@ test "Maker repeats the root target across a diamond with private options module
         try testing.expectEqualStrings(expected, host);
     }
     const root = [_][]const u8{ "test", "-target", "x86_64-linux", "--dep", "lib", "-Mroot=root.zig" };
-    try testing.expectError(error.DuplicateOption, parse(a, &(root ++ .{ "-target", "x86_64-linux", "-target", "x86_64-linux", "-Mlib=lib.zig" })));
+    _ = try parse(a, &(root ++ .{ "-target", "native", "-target", "x86_64-linux", "-Mlib=lib.zig" }));
     try testing.expectError(error.UnsupportedOption, parse(a, &(root ++ .{ "-target", "aarch64-linux", "-Mlib=lib.zig" })));
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "--dep", "lib", "-Mroot=root.zig", "-target", "aarch64-linux", "-Mlib=lib.zig" }));
+}
+
+test "only a module without a target query inherits the root platform" {
+    const Platform = enum { native, native_v2, linux, linux_v2 };
+    const cases = [_]struct { args: []const []const u8, platform: ?Platform }{
+        .{ .args = &.{"-Odebug"}, .platform = null },
+        .{ .args = &.{ "-target", "native" }, .platform = .native },
+        .{ .args = &.{"-mcpu=baseline"}, .platform = .native },
+        .{ .args = &.{ "-mcpu", "x86_64_v2" }, .platform = .native_v2 },
+        .{ .args = &.{ "-target", "x86_64-linux" }, .platform = .linux },
+        .{ .args = &.{ "-mcpu=x86_64_v2", "-target", "x86_64-linux", "-mcpu", "baseline" }, .platform = .linux },
+        .{ .args = &.{ "-Odebug", "-target", "x86_64-linux", "-mcpu", "x86_64_v2" }, .platform = .linux_v2 },
+        .{ .args = &.{ "-target", "native", "-mcpu=baseline", "-Odebug", "-mcpu=x86_64_v2", "-target", "x86_64-linux", "-O", "debug" }, .platform = .linux_v2 },
+    };
+    for (cases) |root| for (cases) |lib| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const args = try std.mem.concat(a, []const u8, &.{ &.{"test"}, root.args, &.{ "--dep", "lib", "-Mroot=root.zig" }, lib.args, &.{ "-Mlib=lib.zig", "-mcpu=x86_64_v2" } });
+        const expected = root.platform orelse .native;
+        const result = parse(a, args);
+        if (lib.platform != null and lib.platform != expected) {
+            try testing.expectError(error.UnsupportedOption, result);
+            continue;
+        }
+        const b = (try result).@"test";
+        try testing.expectEqualStrings(if (expected == .native or expected == .native_v2) "native" else "x86_64-linux", b.target);
+        try testing.expectEqualStrings(if (expected == .native_v2 or expected == .linux_v2) "x86_64_v2" else "x86_64", if (b.cpu) |cpu| cpu.name else "x86_64");
+    };
 }
 
 test "module options bind to the next -M, including forward references and cycles" {
@@ -781,7 +815,8 @@ test "test shares build validation but has its own options" {
     try testing.expectError(error.MissingRoot, parse(a, &.{ "test", "--test-filter", "a.zig" }));
     try testing.expectError(error.MissingTestFilter, parse(a, &.{ "test", "a.zig", "--test-filter" }));
     try testing.expectError(error.ExpectedDebug, parse(a, &.{ "test", "a.zig", "-O", "ReleaseFast" }));
-    try testing.expectError(error.DuplicateOption, parse(a, &.{ "test", "-target", "native", "a.zig", "-target", "native" }));
+    const repeated = try parse(a, &.{ "test", "-target", "native", "a.zig", "-target", "x86_64-linux" });
+    try testing.expectEqualStrings("x86_64-linux", repeated.@"test".target);
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "a.zig", "-fentry=start" }));
     try testing.expectError(error.InvalidOutput, parse(a, &.{ "test", "a.zig", "-femit-bin=" }));
     for ([_][]const u8{ "run", "build-exe" }) |cmd| {
@@ -858,7 +893,7 @@ test "last test emission option wins independently of --test-no-exec" {
     try testing.expect(build.no_exec);
 }
 
-test "generated option subsets and orderings preserve values and reject repeats" {
+test "generated option subsets and orderings preserve values across overrides" {
     const seed = 0xb52;
     var rng: std.Random.DefaultPrng = .init(seed);
     const groups = [_][]const []const u8{
@@ -890,9 +925,9 @@ test "generated option subsets and orderings preserve values and reject repeats"
                 try testing.expectEqualDeep(expected, build.emit);
                 for (groups[1..], 0..) |group, bit| {
                     if ((mask >> @intCast(bit)) & 1 == 0) continue;
-                    if (bit == 3) continue; // Emission options override earlier ones.
                     @memcpy(args[n..][0..group.len], group);
-                    try testing.expectError(error.DuplicateOption, parse(testing.allocator, args[0 .. n + group.len]));
+                    const repeated = parse(testing.allocator, args[0 .. n + group.len]);
+                    if (bit == 0) try testing.expectError(error.DuplicateOption, repeated) else try testing.expectEqualDeep(result, try repeated);
                 }
             }
         }
