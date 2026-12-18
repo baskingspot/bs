@@ -4093,14 +4093,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (tag != .@"defer" and tag != .@"errdefer") break;
             errdefer s.statementFailure(stmt);
             if (s.folded_return != null) return unsupported;
-            if (tag == .@"errdefer" and !result.fallible()) return unsupported;
-            const action = p.tree.nodeData(stmt).node;
             if (depth != 0 and !scopedAction(p.tree, stmt, s.loop_continue == null and s.switch_loop == null)) return unsupported;
-            if (!iteration.assignment(p.tree, action) and !error_flow.callSyntax(p.tree, action) and !isVaEnd(p.tree, action)) {
-                var buf: [2]Ast.Node.Index = undefined;
-                const inner = p.tree.blockStatements(&buf, action) orelse return unsupported;
-                if (inner.len != 0) return unsupported;
-            }
+            const action = p.tree.nodeData(stmt).node;
+            var buf: [2]Ast.Node.Index = undefined;
+            if (!iteration.assignment(p.tree, action) and !error_flow.callSyntax(p.tree, action) and !isVaEnd(p.tree, action) and
+                p.tree.blockStatements(&buf, action) == null) return unsupported;
             try s.deferred.append(s.arena, stmt);
         }
         if (count < statements.len and p.tree.nodeTag(statements[count]) == .assign_destructure) {
@@ -23525,7 +23522,19 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         const cases = try decodeLabels(labels, depth, if (use == .returned or binding) .catch_return else .returns);
         if (use == .discard and s.knownInt(.typed(byte, status)) != null)
             return s.statementSwitch(block, handler, .typed(byte, status), cases, result, depth);
-        if (cases.fallback.result == .void_value) return error.UnsupportedBody;
+        // If coverage leaves a single live handler, a failure resumes after
+        // the catch just like success. Neither edge unwinds the caller.
+        if (cases.fallback.result == .void_value) {
+            if (use != .statement or cases.cases.len != 0) return error.UnsupportedBody;
+            if (known_success) return false;
+            const arm = cases.fallback;
+            const target = try switch_cases.statement(arm.index, p.tree, handler);
+            const failed = try s.failureEdge(call.ty, status);
+            if (failed == .known) return failed.known and try s.selectedStatements(block, target, arm.body, result, depth);
+            s.runtime_depth += 1;
+            defer s.runtime_depth -= 1;
+            return s.guardedStatements(block, failed.runtime, target, arm.body, result, depth);
+        }
         var recovers = yieldsValue(p, cases.fallback);
         for (cases.cases) |case| {
             if (case.arm.result == .void_value) return error.UnsupportedBody;
@@ -23559,6 +23568,19 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
     const edge: Edge = if (codes.count() == 0) .{ .known = false } else try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
         try s.locals.put(s.arena, body[0].toRef(), .{ .captured_error = .{ .names = codes, .ref = status } });
+        // A break back to this catch supplies a peer of the payload. A
+        // break to an enclosing label instead skips the binding and tail.
+        if (use == .binding and valueTarget(p, body) == @backingInt(block)) {
+            if (try p.result(cond.yes) != unwrap.payload or call.ty != .error_scalar or call.payload_enum != null) return error.UnsupportedBody;
+            const handler = p.tree.nodeData(node).node_and_node[1];
+            const recovery = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
+            if (p.tag(recovery) != .block or p.data(recovery).pl_node.src_node.toAbsolute(s.baseline) != handler) return error.UnsupportedBody;
+            var buf: [2]Ast.Node.Index = undefined;
+            const stmts = p.tree.blockStatements(&buf, handler) orelse return error.UnsupportedBody;
+            const payload: ValueBranch.Payload = .{ .ref = unwrap.payload, .call = call };
+            try s.bindConst(ref, try s.catchRecovery(edge, payload, recovery, stmts, result, depth));
+            return false;
+        }
         if (use == .binding) if (use.binding) |tail| {
             const last = body[body.len - 1];
             if (tail.scope.continue_block == null and p.tag(last) == .@"break" and try p.breakTarget(last) == tail.scope.target) {
@@ -23594,6 +23616,35 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         try s.bindConst(ref, try s.infer(try p.result(cond.yes), depth + 1, null));
     }
     return false;
+}
+
+// Only the failure edge executes the labeled block. Join its writes and
+// its break value together, reading the call's payload only on success.
+fn catchRecovery(s: *Sema, failed: Edge, payload: ValueBranch.Payload, block: Inst.Index, stmts: []const Ast.Node.Index, result: Program.Result, depth: u32) !Local {
+    const ty = payload.call.ty.error_scalar.payload;
+    const incoming = s.variables;
+    const pending = s.early_returns.items.len;
+    const recovered = blk: {
+        if (failed == .runtime) s.variables = try incoming.clone(s.arena);
+        s.runtime_depth += @intFromBool(failed == .runtime);
+        defer s.runtime_depth -= @intFromBool(failed == .runtime);
+        const outer = s.variables.count();
+        defer s.variables.shrinkRetainingCapacity(outer);
+        const value = try s.valueBlock(block, stmts, result, depth) orelse return error.UnsupportedBody;
+        break :blk try s.payloadBits(try Program.Payload.fromScalar(ty), value);
+    };
+    if (pending != s.early_returns.items.len) return error.UnsupportedBody;
+    if (failed == .known) return .typed(ty, recovered);
+    const left = s.variables;
+    s.variables = incoming;
+    const yes = try s.endArm(recovered);
+    try s.beginElse(failed.runtime);
+    try s.bindPayload(payload.ref, payload.call);
+    const success = try s.scalarValue(ty, payload.ref, depth + 1);
+    const no = try s.endArm(success);
+    var plan = try assignment_join.plan(incoming, left, incoming);
+    try s.mergeDefinitions(failed.runtime, yes, no, &plan, &.{.{ recovered, success }});
+    return .typed(ty, try s.merge(failed.runtime, yes, no, ty.storage()));
 }
 
 const fallbackTag = iteration.fallbackTag;
@@ -25257,10 +25308,21 @@ fn runActions(s: *Sema, base: usize, actions: []const Inst.Index, failure: bool)
     defer s.restoreLocals(locals);
     const p = &s.file.program;
     const location = s.location;
+    // The cursor owns the enclosing exit. A block inside an action can
+    // register its own defers and leave scopes without consuming either
+    // path of the pending return or invalidating the cursor's slice.
+    const registrations = s.deferred;
     const outer = s.exit_defers;
+    const errors = s.error_defers;
+    s.deferred = .empty;
     s.exit_defers = &.{};
-    defer s.exit_defers = outer;
-    var pending: cleanups.Actions = .{ .pending = s.deferred.items[base..], .emitted = actions, .failure = failure };
+    s.error_defers = null;
+    defer {
+        s.deferred = registrations;
+        s.exit_defers = outer;
+        s.error_defers = errors;
+    }
+    var pending: cleanups.Actions = .{ .pending = registrations.items[base..], .emitted = actions, .failure = failure };
     while (try pending.next(p.tree, p.zir)) |action| {
         if (try s.statementsBeforeReturn(&.{action.node}, action.body, .plain_void, 1, null)) return error.UnsupportedBody;
     }

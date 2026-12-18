@@ -962,14 +962,73 @@ test "block exits publish deferred assignments in reverse order" {
     , "start", 9);
 }
 
+test "deferred blocks keep their loop exits local and unwind only the selected return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var events: u8 = 0;
+        \\fn mark(id: u8) void {
+        \\    errdefer events = 0;
+        \\    events = events * 4 + id;
+        \\}
+        \\fn work(ok: bool, limit: u8) !u8 {
+        \\    defer { mark(1); }
+        \\    errdefer { mark(2); }
+        \\    defer {
+        \\        var i: u8 = 0;
+        \\        while (i < limit) : (i += 1) {
+        \\            if (i < 2) continue;
+        \\            if (i == 3) break;
+        \\        }
+        \\        mark(i);
+        \\    }
+        \\    return if (ok) events else error.Bad;
+        \\}
+        \\export fn start() u8 {
+        \\    var offset: u8 = 1;
+        \\    const n = work(
+    ;
+    const tail =
+        \\, 7) catch |err| recover: {
+        \\        if (err != error.Bad) return 0;
+        \\        offset = 10;
+        \\        break :recover 2;
+        \\    };
+        \\    return events + n + offset;
+        \\}
+    ;
+    // Base-four digits 31 plus saved zero and 1, or 321 plus recovery 2 and 10.
+    try tests.checkSource(&s, source ++ "true" ++ tail, "start", 14);
+    try tests.checkSource(&s, source ++ "false" ++ tail, "start", 69);
+}
+
+test "a handled error resumes before the enclosing defer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn attempt(bad: bool) error{Bad}!void { if (bad) return error.Bad; }
+        \\fn work(bad: bool) !void {
+        \\    var x: u8 = 1;
+        \\    defer n += x;
+        \\    attempt(bad) catch |err| switch (err) {
+        \\        error.Bad => x += 3,
+        \\        else => |e| return e,
+        \\    };
+        \\    n *= 10;
+        \\}
+        \\export fn start() u8 {
+        \\    work(false) catch unreachable;
+        \\    work(true) catch unreachable;
+        \\    return n;
+        \\}
+    , "start", 14);
+}
+
 test "unsupported scopes cannot bypass cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; export fn start() u8 { defer { n += 1; } return n; }", "start"));
-    inline for (.{ "errdefer { n += 1; }", "if (n == 0) { errdefer n += 1; return error.Inner; }" }) |stmt| {
-        try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; fn fail() !u8 { " ++ stmt ++
-            " return error.Bad; } export fn start() u8 { return fail() catch n; }", "start"));
-    }
+    try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; fn fail() !u8 { if (n == 0) { errdefer n += 1; return error.Inner; } return error.Bad; } export fn start() u8 { return fail() catch n; }", "start"));
 }
 
 test "comptime returns the selected global address across edits" {
