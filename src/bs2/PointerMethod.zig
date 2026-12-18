@@ -1,18 +1,19 @@
-//! Evaluate inline methods on Type.Pointer. A metadata pointer never escapes
-//! this frame: only a checked optional integer crosses the file boundary.
+//! Evaluate inline methods on Type.Pointer and Type.Array. A metadata pointer
+//! never escapes this frame: only optional scalar bits cross the file boundary.
 
 const std = @import("std");
 
 const Inst = @import("frontend").Zir.Inst;
 const names = @import("names");
 
-const Info = @import("pointer.zig").Info;
 const Program = @import("Program.zig");
+
+pub const Receiver = struct { kind: enum { Pointer, Array }, child: Program.Scalar, sentinel: ?u64 };
 
 const PointerMethod = @This();
 const Value = enum { receiver, address, child, optional_child, const_ptr, sentinel_ptr, present, opaque_ptr, typed_ptr, loaded, returned };
 p: *const Program,
-info: Info,
+info: Receiver,
 values: [32]struct { ref: Inst.Ref, value: Value },
 count: usize,
 result: ?u64,
@@ -60,10 +61,10 @@ fn run(f: *PointerMethod, body: []const Inst.Index, owner: Inst.Index, depth: us
             .condbr => {
                 const branch = p.zir.extraData(Inst.CondBr, d.pl_node.payload_index);
                 if (f.get(branch.data.condition) != .present) return error.UnsupportedSignature;
-                const selected = if (f.info.terminated) p.zir.bodySlice(branch.end, branch.data.then_body_len) else p.zir.bodySlice(branch.end + branch.data.then_body_len, branch.data.else_body_len);
+                const selected = if (f.info.sentinel != null) p.zir.bodySlice(branch.end, branch.data.then_body_len) else p.zir.bodySlice(branch.end + branch.data.then_body_len, branch.data.else_body_len);
                 return f.run(selected, owner, depth + 1);
             },
-            .optional_payload_unsafe => if (f.info.terminated and f.get(d.un_node.operand) == .sentinel_ptr) .opaque_ptr else return error.UnsupportedSignature,
+            .optional_payload_unsafe => if (f.info.sentinel != null and f.get(d.un_node.operand) == .sentinel_ptr) .opaque_ptr else return error.UnsupportedSignature,
             .extended => blk: {
                 const flags: Inst.FullPtrCastFlags = .{ .ptr_cast = true, .align_cast = true };
                 if (d.extended.opcode != .ptr_cast_full or d.extended.small != @as(u5, @bitCast(flags))) return error.UnsupportedSignature;
@@ -80,9 +81,13 @@ fn run(f: *PointerMethod, body: []const Inst.Index, owner: Inst.Index, depth: us
             .ret_node => {
                 const ref = d.un_node.operand;
                 if (ref == .null_value) return .returned;
-                // Info represents only zero-terminated or ordinary pointers.
-                const n = if (f.get(ref) == .loaded) 0 else p.integer(ref) catch return error.UnsupportedSignature;
-                if (!f.info.child.fits(n)) return error.OutOfRange;
+                if (f.get(ref) == .loaded) {
+                    f.result = f.info.sentinel.?;
+                    return .returned;
+                }
+                const n = p.integer(ref) catch return error.UnsupportedSignature;
+                if (f.info.child != .integer) return error.UnsupportedSignature;
+                if (!f.info.child.integer.fits(n)) return error.OutOfRange;
                 f.result = @truncate(@as(u128, @bitCast(n)));
                 return .returned;
             },
@@ -105,10 +110,10 @@ fn publicValue(p: *const Program, decl: Program.Decl) !Inst.Index {
     return body[0];
 }
 
-pub fn call(p: *const Program, decl: Program.Decl, member: []const u8, receiver: Info) !?u64 {
+pub fn call(p: *const Program, decl: Program.Decl, member: []const u8, receiver: Receiver) !?u64 {
     const ty = try publicValue(p, decl);
     if (p.tag(ty) != .extended or p.data(ty).extended.opcode != .union_decl) return error.ExpectedNamespace;
-    const nested = try names.findMember(&p.zir, .local, p.zir.getUnionDecl(ty).decls, "Pointer") orelse return error.MissingMember;
+    const nested = try names.findMember(&p.zir, .local, p.zir.getUnionDecl(ty).decls, @tagName(receiver.kind)) orelse return error.MissingMember;
     const owner = try publicValue(p, p.zir.getDeclaration(nested));
     if (p.tag(owner) != .extended or p.data(owner).extended.opcode != .struct_decl) return error.ExpectedNamespace;
     const idx = try names.findMember(&p.zir, .local, p.zir.getStructDecl(owner).decls, member) orelse return error.UnknownFunction;
@@ -126,7 +131,7 @@ pub fn call(p: *const Program, decl: Program.Decl, member: []const u8, receiver:
     if (param != definition[0] or p.tag(param) != .param_comptime) return error.UnsupportedSignature;
     const arg = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
     const body = p.zir.bodySlice(arg.end, arg.data.type.body_len);
-    if (body.len != 2 or !std.mem.eql(u8, try p.declName(try p.result(body)), "Pointer")) return error.UnsupportedSignature;
+    if (body.len != 2 or !std.mem.eql(u8, try p.declName(try p.result(body)), @tagName(receiver.kind))) return error.UnsupportedSignature;
     var f: PointerMethod = .{ .p = p, .info = receiver, .values = undefined, .count = 1, .result = null };
     f.values[0] = .{ .ref = param.toRef(), .value = .receiver };
     if (try f.run(info.ret_ty_body, func, 0) != .optional_child) return error.UnsupportedSignature;

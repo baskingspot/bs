@@ -80,7 +80,7 @@ pub const Passing = enum {
 };
 
 pub const Size = std.lang.Type.Pointer.Size;
-pub const Attributes = struct { is_const: bool, allow_zero: bool, alignment: ?std.mem.Alignment = null };
+pub const Attributes = struct { is_const: bool, is_volatile: bool, allow_zero: bool, alignment: ?std.mem.Alignment = null };
 
 /// File-independent type of an integer slice, many pointer or C pointer.
 pub const Info = struct {
@@ -90,7 +90,7 @@ pub const Info = struct {
     terminated: bool,
 
     pub fn init(child: Int, size: Size, attrs: Attributes) !Info {
-        if (size == .one) return error.UnsupportedSignature;
+        if (size == .one or attrs.is_volatile) return error.UnsupportedSignature;
         if (child.bits() != 8 and child.bits() != 16 and child.bits() != 32 and child.bits() != 64) return error.UnsupportedSignature;
         if (attrs.allow_zero and size != .c) return error.UnsupportedSignature;
         var resolved = attrs;
@@ -101,7 +101,7 @@ pub const Info = struct {
     pub fn fromPassing(child: Int, mode: Passing, explicit: ?std.mem.Alignment) !Info {
         if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedSignature;
         const size: Size = if (mode.isSlice()) .slice else if (mode.isC()) .c else .many;
-        var info = try init(child, size, .{ .is_const = !mode.isMutableSlice() and !mode.isMutableMany(), .allow_zero = mode.isC(), .alignment = explicit });
+        var info = try init(child, size, .{ .is_const = !mode.isMutableSlice() and !mode.isMutableMany(), .is_volatile = false, .allow_zero = mode.isC(), .alignment = explicit });
         info.terminated = mode.terminated();
         return info;
     }
@@ -145,7 +145,7 @@ test "integer pointer passing preserves Zig type information and word count" {
             const ptr = @typeInfo(P).pointer;
             const child = try Int.init(.unsigned, 32);
             const align_attr: ?std.mem.Alignment = if (ptr.attrs.@"align") |a| .fromByteUnits(a) else null;
-            var info = try Info.init(child, ptr.size, .{ .is_const = ptr.attrs.@"const", .allow_zero = ptr.attrs.@"allowzero", .alignment = align_attr });
+            var info = try Info.init(child, ptr.size, .{ .is_const = ptr.attrs.@"const", .is_volatile = ptr.attrs.@"volatile", .allow_zero = ptr.attrs.@"allowzero", .alignment = align_attr });
             info.terminated = ptr.sentinel() != null;
             const mode = info.passing();
             try testing.expectEqual(expected, mode);
@@ -169,6 +169,6 @@ test "ordinary pointers exclude other passing modes, sizes and padded integers" 
     for ([_]Passing{ .value, .minimal, .many_string, .slice_string, .const_array, .mutable_array, .array_value, .read_only, .writable }) |mode| {
         try testing.expectError(error.UnsupportedSignature, Info.fromPassing(child, mode, null));
     }
-    try testing.expectError(error.UnsupportedSignature, Info.init(child, .one, .{ .is_const = true, .allow_zero = false }));
-    try testing.expectError(error.UnsupportedSignature, Info.init(try Int.init(.unsigned, 24), .slice, .{ .is_const = false, .allow_zero = false }));
+    try testing.expectError(error.UnsupportedSignature, Info.init(child, .one, .{ .is_const = true, .is_volatile = false, .allow_zero = false }));
+    try testing.expectError(error.UnsupportedSignature, Info.init(try Int.init(.unsigned, 24), .slice, .{ .is_const = false, .is_volatile = false, .allow_zero = false }));
 }

@@ -15,6 +15,22 @@ pub const Info = metadata.Info;
 pub const Passing = metadata.Passing;
 pub const Size = metadata.Size;
 
+/// Reflection retains the child type even when there is no runtime passing mode.
+pub const Reflection = struct {
+    child: Program.TypeValue,
+    size: Size,
+    attrs: Attributes,
+    sentinel: ?u64 = null,
+
+    pub fn init(child: Program.TypeValue, size: Size, attrs: Attributes, sentinel: ?u64) !Reflection {
+        if (child.is(.noreturn_type) or (size != .one and child.is(.anyopaque_type))) return error.TypeMismatch;
+        if (sentinel != null and size != .many and size != .slice) return error.TypeMismatch;
+        var resolved = attrs;
+        if (size == .c) resolved.allow_zero = true;
+        return .{ .child = child, .size = size, .attrs = resolved, .sentinel = sentinel };
+    }
+};
+
 pub const Type = struct { passing: Passing, elem: Inst.Ref };
 
 pub fn byteAlignment(n: Int.Literal) !std.mem.Alignment {
@@ -30,7 +46,7 @@ pub const Aligned = struct {
     alignment: Inst.Ref,
 
     pub fn resolve(ty: Aligned, child: Int, alignment: std.mem.Alignment) !Info {
-        return Info.init(child, ty.size, .{ .is_const = ty.is_const, .allow_zero = ty.size == .c, .alignment = alignment });
+        return Info.init(child, ty.size, .{ .is_const = ty.is_const, .is_volatile = false, .allow_zero = ty.size == .c, .alignment = alignment });
     }
 };
 

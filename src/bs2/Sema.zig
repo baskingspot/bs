@@ -238,7 +238,7 @@ const Many = struct {
 
     fn info(ptr: Many) !pointer.Info {
         if (ptr.elem != .scalar or ptr.elem.scalar != .integer) return error.UnsupportedSignature;
-        var ty = try pointer.Info.init(ptr.elem.scalar.integer, if (ptr.is_c) .c else .many, .{ .is_const = !ptr.writable, .allow_zero = ptr.is_c, .alignment = ptr.alignment });
+        var ty = try pointer.Info.init(ptr.elem.scalar.integer, if (ptr.is_c) .c else .many, .{ .is_const = !ptr.writable, .is_volatile = false, .allow_zero = ptr.is_c, .alignment = ptr.alignment });
         if ((ptr.sentinel orelse 0) != 0) return error.UnsupportedSignature;
         ty.terminated = ptr.sentinel == 0;
         return ty;
@@ -482,9 +482,9 @@ const Local = union(enum) {
     comptime_array: struct { lane: Int, values: []?Literal },
     comptime_element: struct { lane: Int, value: *?Literal },
     selected_lanes: struct { lane: Int, mask: ir.Ref, selection: vector_scan.Selection },
-    pointer_info: pointer.Info,
+    pointer_info: pointer.Reflection,
     array_info: Program.ArrayType,
-    array_pointer_info: Program.ArrayInfo,
+    optional_info: Program.TypeValue,
     sentinel_ptr: bool,
     pointer_attrs: pointer.Attributes,
     pointer_size: pointer.Size,
@@ -1416,6 +1416,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 if (p.tag(ptr) != .alloc_inferred_comptime_mut or index + 1 >= body.len) return error.UnsupportedBody;
                 const resolved = body[index + 1];
                 if (p.tag(resolved) != .resolve_inferred_alloc or p.data(resolved).un_node.operand != store.lhs) return error.UnsupportedBody;
+                if (store.rhs.toIndex()) |rhs| if (p.tag(rhs) == .type_info or (s.locals.get(store.rhs) orelse Local.void_value) == .type_info) {
+                    try s.locals.put(s.arena, resolved.toRef(), try s.infer(store.rhs, 0, null));
+                    continue;
+                };
                 if (s.folded_return != null) {
                     const value = try s.infer(store.rhs, 0, null);
                     try s.bindComptimeInteger(resolved.toRef(), literalNumber(value) orelse return error.UnsupportedBody);
@@ -1492,6 +1496,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
             .store_node => {
                 if (!iteration.assignment(tree, stmt)) return error.UnsupportedBody;
                 const store = p.storeOperands(i);
+                if (try s.assignInfoField(store)) continue;
                 // A straight-line comptime block may update an enclosing
                 // comptime integer. Its cell carries a literal, not an IR ref.
                 if (s.outer) |outer| if (outer.locals.get(store.lhs)) |local| {
@@ -1678,7 +1683,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
     if (local == .wide_int or local == .spill or local == .extended_float) return local;
     if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
-    if (local == .pointer_info or local == .array_info or local == .array_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
+    if (local == .pointer_info or local == .array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple) {
         const values = try s.arena.dupe(Local, local.tuple.values);
@@ -7996,7 +8001,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .type_info => {
             const ty = try s.arena.create(Local);
-            ty.* = try s.typeBinding(p.data(i).un_node.operand);
+            ty.* = try s.reflectionBinding(p.data(i).un_node.operand);
             _ = try typeId(ty.*);
             return .{ .type_info = ty };
         },
@@ -9298,7 +9303,8 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             }
             if (std.mem.eql(u8, name, "attrs")) {
                 if (try s.infoOwner(field.lhs)) |info| {
-                    break :blk .{ .pointer_attrs = try pointerAttrs(info) };
+                    if (info != .pointer_info) return error.TypeMismatch;
+                    break :blk .{ .pointer_attrs = info.pointer_info.attrs };
                 }
             }
             const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse break :blk try s.importedData(base);
@@ -17932,13 +17938,16 @@ fn sliceResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
 }
 
 fn optionalConstant(s: *Sema, opt: Comptime.OptionalInt) !Local {
-    const payload: Program.Payload = .{ .integer = opt.ty };
+    return s.optionalScalarConstant(.{ .integer = opt.ty }, opt.bits);
+}
+
+fn optionalScalarConstant(s: *Sema, payload: Program.Payload, value: ?u64) !Local {
     if (payload.scalar().storage() == .qword) return .{ .optional = .{
         .ty = payload,
-        .ref = try s.add(.{ .width = .qword, .kind = .{ .constant = opt.bits orelse 0 } }),
-        .status = try s.coerce(.{ .literal = @intFromBool(opt.bits == null) }, byte),
+        .ref = try s.add(.{ .width = .qword, .kind = .{ .constant = value orelse 0 } }),
+        .status = try s.coerce(.{ .literal = @intFromBool(value == null) }, byte),
     } };
-    const packed_bits = if (opt.bits) |bits| bits << 8 else 1;
+    const packed_bits = if (value) |bits| bits << 8 else 1;
     return .{ .optional = .{ .ty = payload, .ref = try s.add(.{ .width = .qword, .kind = .{ .constant = packed_bits } }) } };
 }
 
@@ -18009,6 +18018,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
     if (result == .vector) return s.constantVector(result.vector);
     if (result == .optional_int) return s.optionalConstant(result.optional_int);
+    if (result == .optional_scalar) return s.optionalScalarConstant(result.optional_scalar.ty, result.optional_scalar.bits);
     if (result == .function) return .{ .function = .{ .returned = result.function } };
     if (result == .type_value) return .{ .type_value = result.type_value };
     if (result == .factory) return .{ .factory = result.factory };
@@ -18503,6 +18513,7 @@ const CallResult = union(enum) {
     extended_float: Program.ExtendedFloat,
     optional_literal: ?Number,
     optional_int: Comptime.OptionalInt,
+    optional_scalar: struct { ty: Program.Payload, bits: ?u64 },
     type_value: Program.TypeValue,
     vector: Comptime.Vector,
     widened_bytes: ir.Ref,
@@ -19371,14 +19382,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index);
         const member = p.zir.nullTerminatedString(call.data.field_name_start);
         if (try s.infoOwner(call.data.obj_ptr)) |info| {
-            if (info == .pointer_info) {
+            if (info == .pointer_info or info == .array_info) {
                 if (call.data.flags.args_len != 0) return error.ArgumentCount;
+                const metadata: PointerMethod.Receiver = switch (info) {
+                    .pointer_info => |ptr| .{ .kind = .Pointer, .child = try ptr.child.scalar(), .sentinel = ptr.sentinel },
+                    .array_info => |a| .{ .kind = .Array, .child = a.ty.elem, .sentinel = a.sentinel },
+                    else => unreachable,
+                };
                 var path: Files.Origin = .empty;
                 var imports: std.ArrayList(Files.Namespace) = .empty;
                 const ty = try s.files.bind(.scalar, s.arena, s.file, .init(.{ .import = "std" }, &.{ "lang", "Type" }), &imports, &path);
                 try s.visit(imports.items);
-                const bits = try PointerMethod.call(&ty.file.program, ty.decl, member, info.pointer_info);
-                return .{ .optional_int = .{ .ty = info.pointer_info.child, .bits = bits } };
+                const bits = try PointerMethod.call(&ty.file.program, ty.decl, member, metadata);
+                if (metadata.child == .integer) return .{ .optional_int = .{ .ty = metadata.child.integer, .bits = bits } };
+                return .{ .optional_scalar = .{ .ty = try Program.Payload.fromScalar(metadata.child), .bits = bits } };
             }
         }
         if (s.namespaceOwner(call.data.obj_ptr)) |owner| {
@@ -20767,31 +20784,62 @@ fn scalarMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Reas
     return null;
 }
 
-fn pointerAttrs(info: Local) !pointer.Attributes {
-    return switch (info) {
-        .pointer_info => |ptr| ptr.attrs,
-        .array_pointer_info => |array| .{ .is_const = array.mode == .read_only, .allow_zero = false, .alignment = array.alignment },
-        else => error.TypeMismatch,
+fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
+    const p = &s.file.program;
+    const ref = try Program.generic.castTarget(p.zir, target);
+    if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) {
+        const ptr = p.data(i).ptr_type;
+        if (ptr.flags.has_addrspace or ptr.flags.has_bit_range) return error.UnsupportedSignature;
+        const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index);
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        const child = try query.resolveType(extra.data.elem_type, 0);
+        if (child == .ref and literalType(p, child.ref) == null) return error.UnsupportedSignature;
+        const sentinel = if (ptr.flags.has_sentinel) try query.sentinelBits(extra.data.elem_type, p.zir.refSlice(extra.end, 1)[0], 0) else null;
+        const alignment = if (ptr.flags.has_align) try s.explicitAlignment(p.zir.refSlice(extra.end + @as(usize, @intFromBool(ptr.flags.has_sentinel)), 1)[0]) else null;
+        return .{ .pointer_info = try pointer.Reflection.init(child, ptr.size, .{
+            .is_const = !ptr.flags.is_mutable,
+            .is_volatile = ptr.flags.is_volatile,
+            .allow_zero = ptr.flags.is_allowzero,
+            .alignment = alignment,
+        }, sentinel) };
     };
+    return s.typeBinding(target);
 }
 
-fn pointerSize(info: Local) !pointer.Size {
-    return switch (info) {
-        .pointer_info => |ptr| ptr.size,
-        .array_pointer_info => .one,
-        else => error.TypeMismatch,
-    };
+fn assignInfoField(s: *Sema, store: Inst.Bin) !bool {
+    const p = &s.file.program;
+    const dst = store.lhs.toIndex() orelse return false;
+    if (p.tag(dst) != .field_ptr) return false;
+    const field = p.zir.extraData(Inst.Field, p.data(dst).pl_node.payload_index).data;
+    const parent = field.lhs.toIndex() orelse return false;
+    if (p.tag(parent) != .field_ptr) return false;
+    const payload = p.zir.extraData(Inst.Field, p.data(parent).pl_node.payload_index).data;
+    const local = s.locals.get(payload.lhs) orelse return false;
+    if (local != .type_info) return false;
+    if (p.tag(payload.lhs.toIndex().?) != .resolve_inferred_alloc) return error.TypeMismatch;
+    if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "size")) return error.UnsupportedBody;
+    var info = try s.typeInfoField(payload) orelse return error.TypeMismatch;
+    if (info != .pointer_info) return error.TypeMismatch;
+    info.pointer_info.size = if (s.locals.get(store.rhs)) |rhs|
+        if (rhs == .pointer_size) rhs.pointer_size else return error.TypeMismatch
+    else
+        std.meta.stringToEnum(pointer.Size, try literalName(p, store.rhs)) orelse return error.TypeMismatch;
+    // Replace this binding, leaving earlier copies and the original type untouched.
+    const copy = try s.arena.create(Local);
+    copy.* = info;
+    s.locals.getPtr(payload.lhs).?.type_info = copy;
+    return true;
 }
 
 fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
     const p = &s.file.program;
     const name = p.zir.nullTerminatedString(field.field_name_start);
     const lhs = field.lhs.toIndex() orelse return null;
-    if (p.tag(lhs) != .ref) return null;
-    const binding = if (s.locals.get(p.data(lhs).un_tok.operand)) |local|
+    const source = if (p.tag(lhs) == .ref) p.data(lhs).un_tok.operand else field.lhs;
+    const binding = if (s.locals.get(source)) |local|
         if (local == .type_info) local.type_info.* else return null
     else
-        try s.typeBinding(p.typeInfoOperand(field) orelse return null);
+        try s.reflectionBinding(p.typeInfoOperand(field) orelse return null);
     if (!std.mem.eql(u8, name, @tagName(try typeId(binding)))) return error.TypeMismatch;
     const payload = try infoPayload(binding);
     return payload;
@@ -20799,13 +20847,32 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
 
 fn infoPayload(binding: Local) !Local {
     if (binding == .enum_type) return .{ .enum_info = binding.enum_type };
+    if (binding == .pointer_info) return binding;
     if (binding == .struct_type) return .{ .struct_info = binding.struct_type };
     if (binding != .type_value) return error.UnsupportedExpression;
     return switch (binding.type_value) {
         .vector => |v| .{ .vector_info = v },
         .array => |a| .{ .array_info = a },
-        .pointer => |ptr| .{ .pointer_info = ptr },
-        .array_pointer => |array| .{ .array_pointer_info = array },
+        .optional_comptime_int => .{ .optional_info = .{ .ref = .comptime_int_type } },
+        .optional => |payload| .{ .optional_info = if (payload == .void_value) .{ .ref = .void_type } else try scalarTypeValue(payload.scalar()) },
+        .single_pointer => |ptr| blk: {
+            if (ptr.optional) {
+                var child = binding.type_value;
+                child.single_pointer.optional = false;
+                break :blk .{ .optional_info = child };
+            }
+            break :blk .{ .pointer_info = .{
+                .child = if (ptr.child == .scalar) try scalarTypeValue(ptr.child.scalar) else .{ .ref = .empty_tuple_type },
+                .size = .one,
+                .attrs = .{ .is_const = !ptr.writable, .is_volatile = false, .allow_zero = false, .alignment = ptr.alignment },
+            } };
+        },
+        .pointer => |ptr| .{ .pointer_info = .{ .child = (try integerTypeValue(ptr.child)).type_value, .size = ptr.size, .attrs = ptr.attrs, .sentinel = if (ptr.terminated) 0 else null } },
+        .array_pointer => |a| .{ .pointer_info = .{
+            .child = .{ .array = .{ .ty = a.ty, .sentinel = a.sentinel } },
+            .size = .one,
+            .attrs = .{ .is_const = a.mode == .read_only, .is_volatile = false, .allow_zero = false, .alignment = a.alignment },
+        } },
         else => .{ .numeric_info = try NumericInfo.init(binding.type_value) },
     };
 }
@@ -20838,7 +20905,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ptr) == .field_ptr) return s.typeInfoField(p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data);
     if (p.tag(ptr) != .ref) return null;
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
-    return if (value == .numeric_info or value == .vector_info or value == .array_info or value == .pointer_info or value == .array_pointer_info or value == .struct_info or value == .enum_info) value else null;
+    return if (value == .numeric_info or value == .vector_info or value == .array_info or value == .pointer_info or value == .optional_info or value == .struct_info or value == .enum_info) value else null;
 }
 
 // Startup passes the table in two words. Only a method call needs its
@@ -20923,11 +20990,16 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "is_tuple")) return .{ .boolean = try s.add(try s.constant(@intFromBool(info.struct_info == .tuple), byte)) };
             return structInfoList(info.struct_info, name);
         }
-        if (info == .pointer_info or info == .array_pointer_info) {
-            if (info == .pointer_info and std.mem.eql(u8, name, "child")) return integerTypeValue(info.pointer_info.child);
-            if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = try pointerSize(info) };
-            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = info == .pointer_info and info.pointer_info.terminated };
-            if (std.mem.eql(u8, name, "attrs")) return .{ .pointer_attrs = try pointerAttrs(info) };
+        if (info == .optional_info) {
+            if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
+            return .{ .type_value = info.optional_info };
+        }
+        if (info == .pointer_info) {
+            const ptr = info.pointer_info;
+            if (std.mem.eql(u8, name, "child")) return .{ .type_value = ptr.child };
+            if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = ptr.size };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = ptr.sentinel != null };
+            if (std.mem.eql(u8, name, "attrs")) return .{ .pointer_attrs = ptr.attrs };
             return error.UnsupportedExpression;
         }
         if (info == .array_info) {
@@ -20967,7 +21039,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .packed_value or obj == .packed_words) return s.packedMember(obj, name);
     if (obj == .pointer_attrs) {
         if (std.mem.eql(u8, name, "allowzero")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.pointer_attrs.allow_zero), byte)) };
-        if (std.mem.eql(u8, name, "volatile")) return .{ .boolean = try s.add(try s.constant(0, byte)) };
+        if (std.mem.eql(u8, name, "volatile")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.pointer_attrs.is_volatile), byte)) };
         if (std.mem.eql(u8, name, "align")) return .{ .pointer_alignment = obj.pointer_attrs.alignment };
         if (std.mem.eql(u8, name, "const")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.pointer_attrs.is_const), byte)) };
         return error.UnsupportedExpression;
@@ -22021,7 +22093,8 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         const field = p.zir.extraData(Inst.Field, p.data(operand).pl_node.payload_index).data;
         if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "size")) {
             if (try s.infoOwner(field.lhs)) |info| {
-                const selected = try switch_cases.selectEnum(p.zir, block, try pointerSize(info));
+                if (info != .pointer_info) return error.TypeMismatch;
+                const selected = try switch_cases.selectEnum(p.zir, block, info.pointer_info.size);
                 return selected;
             }
         }
@@ -22035,7 +22108,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     }
     const ty = if (bound) |local|
         if (local == .type_info) local.type_info.* else return null
-    else if (p.tag(operand) == .type_info) try s.typeBinding(p.data(operand).un_node.operand) else return null;
+    else if (p.tag(operand) == .type_info) try s.reflectionBinding(p.data(operand).un_node.operand) else return null;
     var selected = try switch_cases.selectEnum(p.zir, block, try typeId(ty));
     if (selected.capture != .none) {
         const capture = block.payload_capture_placeholder.unwrap() orelse i;
@@ -22050,6 +22123,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
 
 fn typeId(local: Local) !std.lang.TypeId {
     const ty = switch (local) {
+        .pointer_info => return .pointer,
         .error_set => return .error_set,
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",

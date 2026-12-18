@@ -3432,7 +3432,7 @@ pub const Signature = struct {
             if (spec.result.slice.aligned) |index| {
                 if (@TypeOf(resolver) == @TypeOf(null) or slice.elem.scalar != .integer) return error.UnsupportedSignature;
                 const alignment = try resolver.resultAlignment(decl, index, sig.instance);
-                const info = try pointer.Info.init(slice.elem.scalar.integer, p.data(index).ptr_type.size, .{ .is_const = !spec.result.slice.writable, .allow_zero = false, .alignment = alignment });
+                const info = try pointer.Info.init(slice.elem.scalar.integer, p.data(index).ptr_type.size, .{ .is_const = !spec.result.slice.writable, .is_volatile = false, .allow_zero = false, .alignment = alignment });
                 slice.passing = info.passing();
                 slice.alignment = info.attrs.alignment;
             }

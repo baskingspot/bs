@@ -521,6 +521,61 @@ test "a reflected optional child supplies a generic slice sentinel" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "reflected child identities and pointer copies survive same-width edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        const original = @typeInfo([]const u32);
+        \\        var copy = original;
+        \\        copy.pointer.size = .many;
+        \\        if (copy.pointer.size != .many) @compileError("lost write");
+        \\        if (original.pointer.size != .slice) @compileError("aliased copy");
+        \\    }
+        \\    if (@typeInfo(?void).optional.child != void) return 1;
+        \\    if (@typeInfo(*anyopaque).pointer.sentinel_ptr != null) return 2;
+        \\    const p = @typeInfo([*]volatile T).pointer;
+        \\    if (!p.attrs.@"volatile" or p.attrs.@"const") return 3;
+        \\    if (p.child != @typeInfo(?T).optional.child) return 4;
+        \\    if (p.child != @typeInfo([2]T).array.child) return 5;
+        \\    return if (p.child == usize) 42 else 17;
+        \\}
+    ;
+    try tests.checkSource(&s, "const T = usize;\n" ++ body, "start", 42);
+    try tests.checkSource(&s, "const T = u64;\n" ++ body, "start", 17);
+}
+
+test "metadata methods load the selected scalar sentinel and track the receiver declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = reflectionFiles(
+        \\export fn start() u16 {
+        \\    if (@typeInfo([*]const volatile f64).pointer.sentinel() != null) return 1;
+        \\    const a = @typeInfo([3:19]u16).array;
+        \\    const b = @typeInfo([*:23]align(8) u16).pointer;
+        \\    if (b.attrs.@"align" != 8) return 2;
+        \\    return a.sentinel().? + b.sentinel().?;
+        \\}
+    );
+    const prefix, const suffix = comptime std.mem.cut(u8, lang_source, "pub const Pointer").?;
+    const header = prefix ++
+        \\array: Array,
+        \\pub const Array = struct {
+        \\    child: type,
+        \\    sentinel_ptr: ?*const anyopaque,
+        \\    pub inline fn sentinel(comptime self: Array) ?self.child {
+    ;
+    const end = "} }; pub const Pointer" ++ suffix;
+    files[2].bytes = header ++
+        \\        const value: *const self.child = @ptrCast(@alignCast(self.sentinel_ptr orelse return null));
+        \\        return value.*;
+    ++ end;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = header ++ "return 7;" ++ end;
+    try tests.checkFiles(&s, &files, "start", 30);
+}
+
 test "pointer metadata methods follow edits to the selected return" {
     var session = Session.init(gpa);
     defer session.deinit();
