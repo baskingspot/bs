@@ -304,7 +304,7 @@ pub const Decl = struct {
             .inferred_record => |ty| try name.writer.print("R{d}:{s}", .{ ty.symbol.len, ty.symbol }),
             .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
             .inferred_single => |ptr| try name.writer.print("*{s}:{d};", .{ @tagName(ptr.passing), @backingInt(ptr.child) }),
-            .inferred_packed_pointer => |ptr| try name.writer.print("B{d}:{d}:{d};", .{ @backingInt(ptr.carrier), ptr.offset, @backingInt(ptr.child) }),
+            .inferred_packed_pointer => |ptr| try name.writer.print("B{d}:{d}:{d}:{d};", .{ @backingInt(ptr.carrier), ptr.offset, @backingInt(ptr.child), if (ptr.alignment) |a| a.toByteUnits() else 0 }),
         };
         d.symbol = name.written();
         d.instance = args;

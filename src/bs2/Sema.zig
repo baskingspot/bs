@@ -510,6 +510,8 @@ const TupleValue = struct {
 // comptime and zero-bit fields keep their original logical positions.
 const TupleStorage = struct {
     ptr: ir.Ref,
+    layout: Layout,
+    alignment: ?std.mem.Alignment = null,
     offsets: []const u32,
     fields: []const TupleField,
     initial: []const Local,
@@ -558,6 +560,15 @@ const TupleStorage = struct {
         const field = t.fields[index];
         if ((try field.layout()).size == 0) return error.TypeMismatch;
         return field.ty.scalar();
+    }
+
+    fn addressType(t: TupleStorage, index: usize) !AddressType {
+        const scalar = try t.writable(index);
+        return .{
+            .elem = .{ .scalar = scalar },
+            .writable = true,
+            .alignment = t.layout.fieldPointer(.tuple, t.alignment, t.offsets[index], scalar.layout().alignment, null),
+        };
     }
 };
 
@@ -4191,7 +4202,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 const ty = if (aligned) |a| a.ty orelse return unsupported else p.data(alloc).un_node.operand;
                 if (store) |assignment| if (assignment.lhs != alloc.toRef()) return unsupported;
                 const rhs = if (store) |assignment| assignment.rhs else try components.take(alloc.toRef());
-                if (mutable and aligned == null and rhs == .undef and try s.bindUndefinedPacked(ref, ty)) {
+                if (mutable and rhs == .undef and try s.bindUndefinedPacked(ref, ty)) {
+                    if (aligned) |a| try s.alignAggregate(s.locals.getPtr(ref).?, a);
                     store = null;
                     continue;
                 }
@@ -4199,10 +4211,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (initial_value) |initial| {
                     var value = initial;
                     if (mutable and value == .type_list) return error.RuntimeArgument;
-                    if (aligned) |a| try s.alignArray(&value, a.alignment);
                     if (mutable and initial.hasLanes()) value = .{ .vector_storage = try s.vectorArray(initial) };
                     if (mutable and (value == .packed_value or (value == .packed_words and value.packed_words.ty == .record) or value == .union_value or value == .union_slot or value == .union_array or value == .tuple or value == .anonymous or value == .optional_record or value == .optional_array)) {
                         try s.bindMutableAggregate(ref, value);
+                        if (aligned) |a| if (s.locals.getPtr(ref)) |bound| try s.alignAggregate(bound, a);
                         store = null;
                         continue;
                     }
@@ -4210,6 +4222,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (mutable and value.arrayValue() and value.sequence.elem == .address and !value.sequence.local_storage) value = try s.arrayCopy(value.sequence);
                     if (mutable and value == .sequence and value.sequence.elem != .type_value)
                         value.sequence.writer = ref;
+                    if (aligned) |a| try s.alignAggregate(&value, a);
                     try s.bindConst(ref, value);
                     store = null;
                     continue;
@@ -4282,8 +4295,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             continue;
                         }
                         const value = s.locals.getPtr(ref) orelse return unsupported;
-                        try s.alignArray(value, a.alignment);
-                        if (a.is_const) value.sequence.writer = .none;
+                        try s.alignAggregate(value, a);
                         continue;
                     }
                     if (p.tag(alloc) == .alloc_inferred_comptime_mut) {
@@ -11487,6 +11499,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .splat and p.storeOperands(op).lhs == cast.dest_type and !s.locals.contains(cast.operand)) {
                 if (try s.arraySplat(cast.dest_type, op, depth + 1)) |array| return array;
             };
+            if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type) {
+                const ty = p.data(dest).ptr_type;
+                if (ty.size == .one) if (try s.packedTarget(cast.operand, depth)) |ptr| {
+                    return .{ .packed_ptr = try ptr.coerce(types, ty, depth) };
+                };
+            };
             const binding = try s.typeBinding(outer);
             if (binding == .enum_type) return s.enumValue(i, binding.enum_type, try s.infer(cast.operand, depth + 1, null));
             if (binding == .function_type) {
@@ -11669,13 +11687,6 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     const addr = try s.recordAddress(cast.operand, .{ .incomplete = null }, writable, false, depth);
                     return .{ .incomplete_pointer = .{ .ptr = addr.ptr, .identity = null, .writable = writable, .local = addr.local, .base = addr.base } };
                 }
-                if (s.pointerLocal(cast.operand)) |source| if (source == .packed_ptr) {
-                    const ptr = source.packed_ptr;
-                    if (ty.passing != .writable or ptr.slot.ty != .record or ptr.carrier != ptr.slot.ty.record.carrier) return error.TypeMismatch;
-                    const record = try s.localPackedType(ty.elem) orelse return error.TypeMismatch;
-                    if (!std.meta.eql(record.def, ptr.slot.ty.record.def)) return error.TypeMismatch;
-                    return source;
-                };
                 const ptr = try s.pointerValue(cast.operand, depth);
                 return .{ .pointer = try ptr.coerceTo(.scalar(try Program.intType(ty.elem), ty.passing)) };
             }
@@ -14038,11 +14049,13 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         const field = t.fields[index];
         if (field.ty == .pointer and field.ty.pointer.size == .slice and field.fixed == null)
             return .{ .tuple_slice = .{ .storage = t, .index = index } };
-        const scalar = try t.writable(index);
+        const address = try t.addressType(index);
+        const scalar = address.elem.scalar;
         const ptr = try s.fieldPtr(t.ptr, t.offsets[index]);
+        const alignment = address.alignment;
         return switch (scalar) {
-            .integer => |ty| .{ .integer = .{ .ptr = ptr, .ty = ty, .writable = true, .local_storage = true } },
-            .boolean => .{ .scalar = .{ .ptr = ptr, .ty = scalar, .writable = true } },
+            .integer => |ty| .{ .integer = .{ .ptr = ptr, .ty = ty, .writable = true, .local_storage = true, .field_alignment = alignment } },
+            .boolean => .{ .scalar = .{ .ptr = ptr, .ty = scalar, .writable = true, .alignment = alignment } },
             else => error.UnsupportedExpression,
         };
     }
@@ -14355,7 +14368,7 @@ const PointerCast = struct {
             .packed_ptr => |v| blk: {
                 if (v.slot.ty != .record or v.slot.ty.record.carrier != v.carrier or v.carrier.bits() > 64 or v.carrier.bits() != @backingInt(Program.storageWidth(v.carrier))) return error.UnsupportedExpression;
                 try v.checkInitialized();
-                break :blk .{ .ptr = v.ptr, .ty = v.carrier, .writable = true, .local_storage = true };
+                break :blk .{ .ptr = v.ptr, .ty = v.carrier, .writable = true, .local_storage = true, .field_alignment = v.alignment };
             },
             else => return error.UnsupportedExpression,
         };
@@ -14542,19 +14555,37 @@ fn alignedLocal(s: *Sema, alloc: Inst.Index) !AlignedLocal {
     };
 }
 
-fn alignArray(s: *Sema, value: *Local, alignment: std.mem.Alignment) !void {
-    if (value.* != .sequence or !value.sequence.array or !value.sequence.local_storage) return error.UnsupportedBody;
+fn alignAggregate(s: *Sema, value: *Local, a: AlignedLocal) !void {
+    const ptr = switch (value.*) {
+        .sequence => |*seq| blk: {
+            if (!seq.array or !seq.local_storage) return error.UnsupportedBody;
+            if (a.is_const) seq.writer = .none;
+            seq.alignment = a.alignment;
+            break :blk &seq.ptr;
+        },
+        .record => |*r| blk: {
+            if (r.borrow != .none) return error.UnsupportedBody;
+            if (a.is_const) r.writer = null;
+            r.field_alignment = a.alignment;
+            break :blk &r.ptr;
+        },
+        inline .tuple_storage, .packed_ptr => |*t| blk: {
+            if (a.is_const) return error.UnsupportedBody;
+            t.alignment = a.alignment;
+            break :blk &t.ptr;
+        },
+        else => return error.UnsupportedBody,
+    };
     // A zero-byte initializer has an address but no slot to realign. An
     // empty array with a sentinel still owns storage for that element.
-    const storage = &s.values.items[value.sequence.ptr].kind;
-    const boundary = alignment.toByteUnits();
+    const storage = &s.values.items[ptr.*].kind;
+    const boundary = a.alignment.toByteUnits();
     if (storage.* == .constant) {
-        value.sequence.ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(boundary) });
+        ptr.* = try s.stackSpace(.{ .size = 0, .alignment = @intCast(boundary) });
     } else {
         if (storage.* != .alloc) return error.UnsupportedBody;
         storage.alloc.alignment = @intCast(boundary);
     }
-    value.sequence.alignment = alignment;
 }
 
 fn localArrayType(s: *Sema, ref: Inst.Ref) !?LayoutQuery.ArraySpec {
@@ -16139,6 +16170,7 @@ fn bindPacked(s: *Sema, ref: Inst.Ref, record: PackedType, initial: ?ir.Ref) !vo
 // pointer changes the bit range, never the address of the host integer.
 const PackedPointer = struct {
     ptr: ir.Ref,
+    alignment: ?std.mem.Alignment = null,
     carrier: Int,
     slot: PackedInit.Slot,
     initialization: ?*PackedInitialization = null,
@@ -16149,11 +16181,36 @@ const PackedPointer = struct {
     }
 
     fn parameter(ty: Program.Argument.PackedPointer, address: ir.Ref) Local {
-        return .{ .packed_ptr = .{ .ptr = address, .carrier = ty.carrier, .slot = .{ .ty = .{ .integer = ty.child }, .offset = ty.offset } } };
+        return .{ .packed_ptr = .{ .ptr = address, .carrier = ty.carrier, .alignment = ty.alignment, .slot = .{ .ty = .{ .integer = ty.child }, .offset = ty.offset } } };
     }
 
     fn member(self: PackedPointer, name: []const u8) !PackedPointer {
-        return .{ .ptr = self.ptr, .carrier = self.carrier, .slot = try self.slot.member(name), .initialization = self.initialization };
+        var result = self;
+        result.slot = try self.slot.member(name);
+        return result;
+    }
+
+    fn coerce(self: PackedPointer, q: LayoutQuery, ty: @FieldType(Inst.Data, "ptr_type"), depth: u32) !PackedPointer {
+        const flags = ty.flags;
+        if (!flags.is_mutable or flags.is_allowzero or flags.is_volatile or flags.has_addrspace or flags.has_sentinel) return error.UnsupportedSignature;
+        const zir = &q.file.program.zir;
+        const extra = zir.extraData(Inst.PtrType, ty.payload_index);
+        const child = extra.data.elem_type;
+        const host = q.integerShape(self.carrier.bits()).layout;
+        if (flags.has_bit_range) {
+            if (self.slot.ty != .integer or self.slot.ty.integer != try (try q.sema.boundType(child)).integer()) return error.TypeMismatch;
+            const range = zir.refSlice(extra.end + 1, 2);
+            if (try q.length(range[0], depth + 1) != self.slot.offset or try q.length(range[1], depth + 1) != host.size) return error.TypeMismatch;
+        } else {
+            if (self.slot.ty != .record or self.carrier != self.slot.ty.record.carrier) return error.TypeMismatch;
+            const record = try q.sema.localPackedType(child) orelse return error.TypeMismatch;
+            if (!std.meta.eql(record.def, self.slot.ty.record.def)) return error.TypeMismatch;
+        }
+        var result = self;
+        result.alignment = if (flags.has_align) try q.sema.explicitAlignment(zir.refSlice(extra.end, 1)[0]) else null;
+        const natural: std.mem.Alignment = .fromByteUnits(host.alignment);
+        if ((result.alignment orelse natural).compare(.gt, self.alignment orelse natural)) return error.TypeMismatch;
+        return result;
     }
 
     fn load(self: PackedPointer, s: *Sema) !Local {
@@ -24893,9 +24950,16 @@ fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
             if (try owner.aggregateLoadType(local)) |ty| return .{ .undef = ty };
         };
     };
-    // An undefined slice has a type but no address or length to load.
     if (s.elementTarget(arg)) |target| if (target.lhs.toIndex()) |i| {
         const base = if (p.tag(i) == .ref) p.data(i).un_tok.operand else target.lhs;
+        // Resolve the index in the query frame without capturing the tuple's storage.
+        const owner = if (s.locals.contains(base)) s else s.outer orelse s;
+        if (owner.file == s.file) if (owner.locals.get(base)) |local| if (local == .tuple_storage) {
+            const t = local.tuple_storage;
+            const a = try t.addressType(try s.tupleIndex(target.rhs, 0, t.fields.len));
+            return .{ .undef = .{ .single_pointer = .{ .child = .{ .scalar = a.elem.scalar }, .writable = a.writable, .is_volatile = false, .optional = false, .alignment = a.alignment } } };
+        };
+        // An undefined slice has a type but no address or length to load.
         const ty = try s.undefinedType(base, 0) orelse return s.bindingValue(arg, 0);
         if (ty != .pointer) return error.TypeMismatch;
         const ptr = ty.pointer;
@@ -26094,7 +26158,7 @@ fn storeFields(s: *Sema, fields: []const TupleField, values: []const Local, orde
     const shape = try s.fieldLayout(fields, order);
     const ptr = try s.stackSpace(shape.layout);
     const local_slices = try s.arena.alloc(bool, fields.len);
-    const t: TupleStorage = .{ .ptr = ptr, .offsets = shape.offsets, .fields = fields, .initial = values, .local_slices = local_slices };
+    const t: TupleStorage = .{ .ptr = ptr, .layout = shape.layout, .offsets = shape.offsets, .fields = fields, .initial = values, .local_slices = local_slices };
     for (values, 0..) |value, index| {
         local_slices[index] = value == .sequence and value.sequence.local_storage;
         try t.write(s, index, value);
@@ -27847,6 +27911,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const ptr = obj.packed_ptr;
             const expected = named.records[0] orelse return error.TypeMismatch;
             if (spec != null or sig.passing[0] != .writable or !expected.same(.{ .record = ptr.slot.ty.record })) return error.TypeMismatch;
+            if (ptr.alignment) |a| if (a.toByteUnits() < ptr.carrier.abiAlignment(&backend.target(s.files.abi, s.files.cpu))) return error.TypeMismatch;
             try ptr.checkInitialized();
             const span = try sig.place(&frame.layout, 0);
             frame.inputs[span.start] = ptr.ptr;
@@ -28116,7 +28181,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (ptr.slot.ty != .integer or ptr.carrier.bits() > 64) return error.UnsupportedSignature;
                     try ptr.checkInitialized();
                     op.inferred = .{ .word = ptr.ptr };
-                    break :blk .{ .inferred_packed_pointer = .{ .carrier = ptr.carrier, .offset = ptr.slot.offset, .child = ptr.slot.ty.integer } };
+                    break :blk .{ .inferred_packed_pointer = .{ .carrier = ptr.carrier, .offset = ptr.slot.offset, .child = ptr.slot.ty.integer, .alignment = ptr.alignment } };
                 }
                 if (value == .sequence) {
                     const seq = value.sequence;

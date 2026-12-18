@@ -3103,6 +3103,59 @@ test "integer round trips preserve reduced alignment without extending a stack b
     , "probe"));
 }
 
+test "aggregate alignment changes placement but only extern offsets strengthen field pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u32 {
+        \\    const R = extern struct { x: u32, y: u16 };
+        \\    var r: R align(64) = .{ .x = 11, .y = 13 };
+        \\    var copy align(1) = r;
+        \\    var a: struct { x: u32 } align(64) = .{ .x = 17 };
+        \\    if (@TypeOf(&r.x) != *align(64) u32 or @TypeOf(&r.y) != *align(4) u16) return 1;
+        \\    if (@TypeOf(&copy.y) != *align(1) u16 or @TypeOf(&a.x) != *u32) return 2;
+        \\    if (@intFromPtr(&r.y) % 64 != 4 or @intFromPtr(&a.x) % 64 != 0) return 3;
+        \\    const p = &copy.y;
+        \\    p.* = 19;
+        \\    return r.y + copy.y + a.x;
+        \\}
+    , "probe", 49);
+    try tests.checkSource(&s,
+        \\export fn probe() u32 {
+        \\    const T = struct { u8, u32 };
+        \\    var t: T align(2) = .{ 5, 11 };
+        \\    comptime { if (@TypeOf(&t[1]) != *align(2) u32) @compileError("wrong alignment"); }
+        \\    const p = &t[1];
+        \\    if (@TypeOf(&t[0]) != *u8 or @TypeOf(p) != *align(2) u32) return 1;
+        \\    p.* = 29;
+        \\    return t[1];
+        \\}
+    , "probe", 29);
+}
+
+test "packed field borrows check the host alignment, offset and size" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn probe() u32 {
+        \\    const P = packed struct { lo: u32, hi: u32 };
+        \\    var v: P align(4) = .{ .lo = 7, .hi = 31 };
+        \\    const p: *align(4) P = &v;
+    ;
+    try tests.checkSource(&s, prefix ++ "const q: *align(4:32:8) u32 = &p.hi; return q.*; }", "probe", 31);
+    inline for (.{ "8:32:8", "4:0:8", "4:32:16" }) |attrs| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const q: *align(" ++ attrs ++ ") u32 = &p.hi; return q.*; }", "probe"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\    return read(&p.hi);
+        \\}
+        \\fn read(field: anytype) u32 {
+        \\    const q: *align(8:32:8) u32 = field;
+        \\    return q.*;
+        \\}
+    , "probe"));
+}
+
 test "aligned scalar borrows keep one slot and the declared pointer alignment" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

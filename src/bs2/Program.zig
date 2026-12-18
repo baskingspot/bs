@@ -3040,7 +3040,7 @@ pub const Argument = union(enum) {
     inferred_packed_pointer: PackedPointer,
 
     pub const Singleton = enum { null, undefined };
-    pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16 };
+    pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16, alignment: ?std.mem.Alignment };
     pub const RecordType = struct { record: *const Record, symbol: []const u8 };
 
     // Keep the declared type and mathematical value without an IR carrier.
