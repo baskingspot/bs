@@ -56,7 +56,7 @@ pub fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u
     try testing.expectEqualSlices(u8, image, actual);
 }
 
-pub const Outcome = error{ Overflow, OutOfRange, ReachedUnreachable }!u64;
+pub const Outcome = error{ Overflow, OutOfRange, OutOfBounds, ReachedUnreachable }!u64;
 
 pub fn checkSource(s: *Session, source: [:0]const u8, entry: []const u8, expected: Outcome) !void {
     try checkFiles(s, &.{.{ .path = "root.zig", .bytes = source }}, entry, expected);
@@ -111,12 +111,18 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
     return graph.prepareReplay(@intCast(units.getIndex(entry) orelse return error.MissingEntry));
 }
 
-// Reused units retain machine code, not IR. Execute the clean graph before
-// codegen and require the incremental build to produce that exact image.
 pub fn checkFiles(s: *Session, files: []const Session.Source, entry: []const u8, expected: Outcome) !void {
     const image = try s.compileFiles(files, entry);
     defer s.gpa.free(image);
-    var fresh = Session.init(s.gpa);
+    try checkImage(files, entry, expected, image);
+}
+
+// Reused units retain machine code, not IR. Execute the clean graph before
+// codegen and require the incremental build to produce that exact image.
+pub fn checkImage(files: []const Session.Source, entry: []const u8, expected: Outcome, image: []const u8) !void {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var fresh = Session.init(heap.allocator());
     defer fresh.deinit();
     try fresh.beginFiles(files, entry);
     var frames: [8]ir.Frame = undefined;
