@@ -36,8 +36,8 @@ pub const Width = enum(u8) {
         return @as(i64, @bitCast(bits << shift)) >> shift;
     }
 
-    pub fn mask(w: Width) u64 {
-        return lowMask(@backingInt(w));
+    pub inline fn mask(w: Width) u64 {
+        return ~@as(u64, 0) >> @intCast(64 - @backingInt(w));
     }
 
     /// First integer above the range, exactly representable even for u64.
@@ -263,9 +263,9 @@ pub const Op = enum {
                     .mul_signed, .mul_sat_signed => a * b,
                     else => unreachable,
                 };
-                if (!width.signedInteger().fits(n)) {
+                const max = width.mask() >> 1;
+                if (n < ~@as(i128, max) or n > max) {
                     if (op == .add_signed or op == .sub_signed or op == .mul_signed) return error.Overflow;
-                    const max = width.mask() >> 1;
                     return if (n < 0) max + 1 else max;
                 }
                 break :blk @as(u128, @bitCast(n));
