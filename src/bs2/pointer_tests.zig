@@ -1620,7 +1620,63 @@ test "composed casts scale returned slices and preserve their storage and bounds
     , "main"));
 }
 
-test "byte casts preserve const and cannot return views into the current frame" {
+test "slice casts require whole elements and check alignment only on nonempty views" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn words(xs: []u8) []u32 { return @ptrCast(@alignCast(xs)); }
+        \\export fn probe(start: usize, end: usize) usize {
+        \\    var a = [_]u32{ 11, 23, 37 };
+        \\    const bytes: []u8 = @ptrCast(&a);
+        \\    const view = words(bytes[start..end]);
+        \\    if (view.len != 0) view[0] = 42;
+        \\    return view.len;
+        \\}
+        \\export fn main() usize { return probe(0, 8); }
+    , "main");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..13) |start| for (start..13) |end| {
+        mem.reset();
+        const result = graph.execute(&.{ start, end }, &frames, &scratch, .{ .blocks = 32 }, &mem);
+        const n = end - start;
+        if (n != 0 and start % 4 != 0) {
+            try testing.expectError(error.ReachedUnreachable, result);
+        } else if (n % 4 != 0) {
+            try testing.expectError(error.UnexpectedRemainder, result);
+        } else try testing.expectEqual(n / 4, try result);
+        for ([_]u8{ 11, 23, 37 }, 0..) |initial, index| {
+            const written = start == index * 4 and n != 0 and n % 4 == 0;
+            try testing.expectEqual(if (written) 42 else initial, cells[index * 4].value.?);
+        }
+    };
+}
+
+test "under-aligned stores update the original bytes without promising a naturally aligned pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "[]", "[*]" }) |size| {
+        const source =
+            \\fn read(p: *const u32) u32 { return p.*; }
+            \\export fn main() u32 {
+            \\    var a = [_]u8{ 13, 2, 3, 4, 5, 7 };
+            \\    const bytes: []u8 = a[1..5];
+            \\    const words:
+        ++ size ++ "align(1) u32 = @ptrCast(bytes);";
+        try tests.checkSource(&s, source ++
+            \\    words[0] +%= 0x8395a7b9;
+            \\    if (a[0] != 13 or a[5] != 7) return 0;
+            \\    return @as(u32, a[1]) | (@as(u32, a[2]) << 8) | (@as(u32, a[3]) << 16) | (@as(u32, a[4]) << 24);
+            \\}
+        , "main", 0x8899aabb);
+        try testing.expectError(error.TypeMismatch, s.begin(source ++ "return read(&words[0]); }", "main"));
+    }
+}
+
+test "slice casts preserve const and cannot return views into the current frame" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
     var s = Session.init(heap.allocator());
@@ -1634,7 +1690,17 @@ test "byte casts preserve const and cannot return views into the current frame" 
         try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ size ++ "align(4) const u8 = @ptrCast(xs); return p[4]; }", "main"));
     }
     try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "[*]const u8 = @ptrCast(xs); return p[0..5][0]; }", "main"));
-    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "[]const u16" ++ tail, "main"));
+    try tests.checkSource(&s, head ++ "[]const u16 = @ptrCast(xs); return @intCast(p[0] + p[1]); }", "main", 42);
+    try testing.expectError(error.UnexpectedRemainder, s.begin(
+        \\export fn main() usize {
+        \\    const view: []align(1) const u16 = @ptrCast("odd");
+        \\    return view.len;
+        \\}
+    , "main"));
+    const head_local = "export fn main() usize { var a = [_]u8{1,2,3,4}; const bytes: ";
+    const tail_local = " = a[0..3]; const view: []align(1) u16 = @ptrCast(bytes); return view.len; }";
+    try testing.expectError(error.UnexpectedRemainder, s.begin(head_local ++ "*[3]u8" ++ tail_local, "main"));
+    try tests.checkSource(&s, head_local ++ "[]u8" ++ tail_local, "main", error.UnexpectedRemainder);
     try testing.expectError(error.UnsupportedBody, s.begin(
         \\fn bad() []const u8 {
         \\    const a = [_]u32{42};

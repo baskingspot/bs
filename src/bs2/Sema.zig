@@ -5849,14 +5849,17 @@ const ElementAddress = union(enum) {
     slice: struct { ptr: ir.Ref, child: Program.Element.Slice, owned: bool, table: ?ir.Ref = null },
 };
 
-fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32) !ElementAddress {
+// A store can use an unaligned address. A *T borrow promises natural alignment.
+const ElementUse = enum { store, borrow };
+
+fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !ElementAddress {
     const base = try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch;
     if (base == .mutable_overflow) return .{ .integer = base.mutable_overflow[try s.tupleIndex(target.rhs, depth, 2)] };
     const index = try s.coerce(try s.expression(target.rhs, depth + 1, usize_type), usize_type);
     if (base == .slice_ptr) {
         const ptr = base.slice_ptr;
         if (ptr.elem != .scalar or ptr.elem.scalar != .integer) return error.TypeMismatch;
-        if (underaligned(ptr.elem, ptr.alignment)) return error.TypeMismatch;
+        if (use == .borrow and underaligned(ptr.elem, ptr.alignment)) return error.TypeMismatch;
         if (ptr.extent) |limit| try s.checkBound(index, .lt, limit);
         return .{ .integer = .{ .ptr = try s.indexPtr(ptr.ptr, index, ptr.elem.layout().size), .ty = ptr.elem.scalar.integer, .writable = ptr.writable, .local_storage = ptr.local_storage } };
     }
@@ -5868,7 +5871,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32) !ElementAddress {
         return .{ .slice = .{ .ptr = try s.elementPtr(seq, index), .child = seq.elem.slice, .owned = seq.array and seq.local_storage, .table = seq.table } };
     }
     if (seq.elem == .scalar and seq.elem.scalar == .boolean) return .{ .boolean = .{ .ptr = try s.elementPtr(seq, index), .writable = writableElement(seq, target.lhs) } };
-    return .{ .integer = try s.borrowElement(seq, target.lhs, index) };
+    return .{ .integer = try s.integerElement(seq, target.lhs, index, use) };
 }
 
 fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
@@ -5876,7 +5879,7 @@ fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.TypeMismatch;
     if (s.elementTarget(ref)) |target| {
-        const addr = try s.checkedElement(target, depth);
+        const addr = try s.checkedElement(target, depth, .borrow);
         if (addr != .integer) return error.TypeMismatch;
         return addr.integer;
     }
@@ -5970,10 +5973,10 @@ const PointerCast = struct {
 };
 
 fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, flags: Inst.FullPtrCastFlags) !Local {
-    if (target.terminated or (target.size == .slice and target.child != byte)) return error.UnsupportedExpression;
+    if (target.terminated) return error.UnsupportedExpression;
     var view: Many = switch (source) {
         .sequence => |seq| blk: {
-            if (seq.array or seq.array_ptr or (seq.sentinel orelse 0) != 0) return error.UnsupportedSignature;
+            if (seq.array) return error.UnsupportedSignature;
             var ptr = seq.many();
             ptr.extent = seq.len;
             break :blk ptr;
@@ -5983,24 +5986,49 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, f
             .ptr = ptr.ptr,
             .extent = try s.coerce(.{ .literal = 1 }, usize_type),
             .writable = ptr.writable,
-            .local_storage = true,
+            .local_storage = ptr.local_storage,
         },
         .slice_ptr => |ptr| if (target.size == .many) ptr else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
     const from = try view.info();
     if (!target.attrs.is_const and from.attrs.is_const and !flags.const_cast) return error.TypeMismatch;
+    const between_slices = target.size == .slice and source == .sequence and !source.sequence.array_ptr;
     if (target.alignment() > from.alignment()) {
         if (!flags.align_cast) return error.TypeMismatch;
-        try s.requireAlignment(view.ptr, target.alignment());
+        // Zig exempts empty slice-to-slice casts, not pointers to [0]T.
+        // Check zero on the empty edge without changing the returned address.
+        var checked = view.ptr;
+        if (between_slices) {
+            const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+            const empty = try s.compare(.eq, source.sequence.len, zero, usize_type);
+            if (empty == .known) {
+                if (empty.known) checked = zero;
+            } else {
+                const yes = try s.endArm(zero);
+                try s.beginElse(empty.runtime);
+                checked = try s.merge(empty.runtime, yes, try s.endArm(view.ptr), .qword);
+            }
+        }
+        try s.requireAlignment(checked, target.alignment());
     }
     const elem: Program.Element = .{ .scalar = .{ .integer = target.child } };
-    // Bounds count whole destination elements, excluding any source sentinel.
+    // Only a slice promises that its elements cover every source byte.
     if (view.extent) |n| {
         const old = view.elem.layout().size;
         const new = elem.layout().size;
         if (old > new) view.extent = (try s.binary(.mul, usize_type, .typed(usize_type, n), .{ .literal = old / new })).value.ref;
-        if (old < new) view.extent = (try s.binary(.div, usize_type, .typed(usize_type, n), .{ .literal = new / old })).value.ref;
+        if (old < new) {
+            const op: ir.Op = if (target.size == .slice) .div_exact else .div;
+            // A fixed-length subslice still has a runtime address. An invalid
+            // size traps only when the cast runs, unlike a pointer to [N]T.
+            const count = if (between_slices and s.values.items[n].kind == .constant and
+                s.values.items[n].kind.constant % (new / old) != 0 and try s.staticAddress(view.ptr) == null)
+                try s.runtimeValue(n)
+            else
+                n;
+            view.extent = (try s.binary(op, usize_type, .typed(usize_type, count), .{ .literal = new / old })).value.ref;
+        }
     }
     view.elem = elem;
     view.terminated = false;
@@ -6931,8 +6959,8 @@ fn writableElement(seq: Sequence, base: Inst.Ref) bool {
     return if (seq.array) seq.writer == base else seq.writer != .none;
 }
 
-fn borrowElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Pointer {
-    if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
+fn integerElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref, use: ElementUse) !Pointer {
+    if (use == .borrow and underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
     if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.TypeMismatch;
     return .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar.integer, .writable = writableElement(seq, base), .local_storage = seq.local_storage };
 }
@@ -7864,7 +7892,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         return s.storeScalar(addr.ptr, 0, addr.ty, store.rhs, 0);
     }
     if (s.elementTarget(store.lhs)) |target| {
-        const addr = try s.checkedElement(target, 0);
+        const addr = try s.checkedElement(target, 0, .store);
         if (addr == .slice) {
             if (store.rhs == .undef) return s.poisonElement(addr.slice.ptr, .{ .slice = addr.slice.child });
             return s.storeDescriptor(addr.slice, 0, store.rhs, 0);
@@ -8793,8 +8821,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     if (edge != .runtime) return error.UnsupportedCondition;
     if (each) |e| {
         if (e.by_ref) {
-            try s.bindConst(e.element, .{ .pointer = try s.borrowElement(seq, e.iterable, index) });
-            if (e.paired) |pair| try s.bindConst(pair.element, .{ .pointer = try s.borrowElement(second, pair.iterable, index) });
+            try s.bindConst(e.element, .{ .pointer = try s.integerElement(seq, e.iterable, index, .borrow) });
+            if (e.paired) |pair| try s.bindConst(pair.element, .{ .pointer = try s.integerElement(second, pair.iterable, index, .borrow) });
         } else if (e.element != .none) {
             const element = if (strings) |table| try s.stringAt(table, index, false) else try s.elementValue(seq, index, e.element);
             try s.bindConst(e.element, element);
@@ -12735,18 +12763,27 @@ fn knownSlice(s: *Sema, rhs: Inst.Ref) !Sequence {
     return seq;
 }
 
+fn staticAddress(s: *const Sema, ref: ir.Ref) !?struct { base: ir.Ref, offset: usize } {
+    // Each subslice adds a byte offset. A fixed length alone doesn't prove a known start.
+    var base = ref;
+    var offset: usize = 0;
+    while (true) {
+        const ptr = s.values.items[base].kind;
+        if (ptr == .data or ptr == .constant) return .{ .base = base, .offset = offset };
+        if (ptr != .binary or ptr.binary.op != .add) return null;
+        const start = s.values.items[ptr.binary.rhs].kind;
+        if (start != .constant) return null;
+        offset = try std.math.add(usize, offset, start.constant);
+        base = ptr.binary.lhs;
+    }
+}
+
 fn knownBytes(s: *Sema, seq: Sequence) ![]const u8 {
     if (!seq.elem.same(.{ .scalar = .{ .integer = byte } })) return error.TypeMismatch;
     const len = try seq.fixedLen(s);
-    // Each subslice adds a byte offset. A fixed length alone doesn't prove a known start.
-    var ptr = s.values.items[seq.ptr].kind;
-    var offset: usize = 0;
-    while (ptr == .binary and ptr.binary.op == .add) {
-        const start = s.values.items[ptr.binary.rhs].kind;
-        if (start != .constant) return error.RuntimeArgument;
-        offset = try std.math.add(usize, offset, start.constant);
-        ptr = s.values.items[ptr.binary.lhs].kind;
-    }
+    const addr = try s.staticAddress(seq.ptr) orelse return error.RuntimeArgument;
+    const ptr = s.values.items[addr.base].kind;
+    const offset = addr.offset;
     if (ptr != .data) return error.RuntimeArgument;
     const dep = &s.bindings.items[ptr.data].dependency;
     if (dep.kind != .string) return error.TypeMismatch;
