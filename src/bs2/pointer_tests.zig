@@ -1324,6 +1324,32 @@ test "opaque context cast preserves incomplete file identity and checks alignmen
     try tests.checkSource(&s, "n: usize align(16), " ++ source, "start", error.ReachedUnreachable);
 }
 
+test "a caught pointer result retains its method namespace and access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Other = struct { stamp: i96 };
+        \\const Future = struct {
+        \\    stamp: i96,
+        \\    fn create() error{Busy}!*
+    ;
+    const body =
+        \\ { return error.Busy; }
+        \\    fn destroy(_: *
+    ;
+    const tail =
+        \\, n: u8) u8 { return n; }
+        \\};
+        \\export fn start() u8 {
+        \\    const future = Future.create() catch return 1;
+        \\    return future.destroy(10);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Future" ++ body ++ "Future" ++ tail, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const Future" ++ body ++ "Future" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Future" ++ body ++ "Other" ++ tail, "start"));
+}
+
 test "explicit casts from named opaque pointers check alignment and access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

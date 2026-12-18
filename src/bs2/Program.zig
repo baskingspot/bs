@@ -6484,10 +6484,10 @@ fn errorSingle(p: *const Program, ptr: pointer.Type, set: ?ErrorSet, resolver: a
                 if (resolver.file != resolver.sema.file or !resolver.sema.capturedSelf(container, slot)) return error.UnsupportedSignature;
                 break :child try p.optionalChild(container.toRef(), resolver);
             }
-            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(elem) == .decl_val) if (resolver.enclosing) |e| {
-                if (try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ptr.elem)) != null)
-                    break :child try resolver.pointerIdentity(ptr.elem);
-            };
+            // A caught pointer can be a method receiver. Register its namespace
+            // for file declarations as well as siblings of the callee.
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(elem) == .decl_val)
+                break :child try resolver.pointerIdentity(ptr.elem);
             break :child try p.optionalChild(ptr.elem, resolver);
         };
         break :child .{ .scalar = try singleChild(ptr.elem, ptr.passing) };
