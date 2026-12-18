@@ -3,6 +3,8 @@ const Io = std.Io;
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const paths = @import("import_path");
+
 const Session = @import("Session.zig");
 
 test "failed conversions belong to the innermost operand in the current imported source" {
@@ -124,7 +126,6 @@ test "failed scalar edits point to the leaf, typed alias or argument that reject
 }
 
 test "module-local aliases and same-named siblings rebind across edits and rollback" {
-    const paths = @import("import_path");
     const root =
         \\const unused = @import("unused");
         \\export fn answer() u8 { return @import("api").pick() + @import("std").pick(); }
@@ -172,6 +173,52 @@ test "module-local aliases and same-named siblings rebind across edits and rollb
         try testing.expectEqual(edit[2], retained.committed.?.reused);
         _ = try retained.request("std.zig", "answer");
         try testing.expectError(error.UnsupportedImport, retained.supply(root));
+    }
+}
+
+test "file ownership follows imported modules even when the importer is reused" {
+    const root = "export fn answer() u8 { return @import(\"a\").pick() + @import(\"b\").pick(); }";
+    const lib = "pub fn pick() u8 { return 12; }";
+    var retained = Session.init(gpa);
+    defer retained.deinit();
+    for ([_]bool{ false, true, false }, 0..) |collision, i| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var modules: paths.Modules = .empty;
+        var deps: paths.Deps = .empty;
+        try deps.put(a, "a", "left");
+        try deps.put(a, "b", "right");
+        try modules.put(a, "app", .{ .root = "main.zig", .directory = "/app", .deps = deps });
+        try modules.put(a, "left", .{ .root = "mod:left:lib.zig", .directory = "/app/src", .deps = .empty });
+        try modules.put(a, "right", .{ .root = "mod:right:lib.zig", .directory = if (collision) "/app/src" else "/other", .deps = .empty });
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        var clean: []u8 = undefined;
+        for ([_]*Session{ &fresh, &retained }) |s| {
+            _ = try s.request("main.zig", "answer");
+            s.setModules(modules);
+            if (collision) {
+                try testing.expectError(error.ModuleConflict, s.supply(root));
+                try testing.expectEqualStrings("file exists in modules 'left' and 'right'", s.diagnostic.?.reason.lowering);
+                _ = try s.request("main.zig", "answer");
+                s.setModules(modules);
+                try testing.expectError(error.ModuleConflict, s.supply(
+                    \\const unused = @import("a");
+                    \\export fn answer() u8 { return @import("src/./lib.zig").pick(); }
+                ));
+                try testing.expectEqualStrings("file exists in modules 'left' and 'app'", s.diagnostic.?.reason.lowering);
+                continue;
+            }
+            try testing.expectEqualStrings("mod:left:lib.zig", (try s.supply(root)).?);
+            try testing.expectEqualStrings("mod:right:lib.zig", (try s.supply(lib)).?);
+            try testing.expectEqual(null, try s.supply(lib));
+            try s.generate();
+            const image = try s.finish();
+            defer gpa.free(image);
+            if (s == &fresh) clean = try a.dupe(u8, image) else try testing.expectEqualSlices(u8, clean, image);
+        }
+        if (i == 2) try testing.expectEqual(3, retained.committed.?.reused);
     }
 }
 

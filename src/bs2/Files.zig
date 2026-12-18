@@ -19,11 +19,12 @@ pub const Inputs = std.StringHashMapUnmanaged([:0]const u8);
 pub const root = "root.zig";
 
 by_path: std.array_hash_map.String(*File),
+owners: std.StringHashMapUnmanaged(usize),
 parsed: usize,
 /// Borrowed from the importing file until the next observation or rollback.
 missing: ?[]const u8 = null,
 
-pub const empty: Files = .{ .by_path = .empty, .parsed = 0 };
+pub const empty: Files = .{ .by_path = .empty, .owners = .empty, .parsed = 0 };
 
 pub const Input = union(enum) { bytes: [:0]const u8, syntax: *const Program.Syntax };
 
@@ -152,10 +153,17 @@ pub const Origin = struct {
 
 const ScalarDecl = struct { file: *const File, decl: Program.Decl };
 
+/// One step in evaluation order. Names borrow the current file's ZIR.
+pub const Namespace = struct {
+    file: usize,
+    container: Inst.Index,
+    name: ?[]const u8,
+};
+
 /// A scalar stops at its declaration so Sema checks each alias initializer.
 /// A local alias needs only the files reached by a namespace or function.
 /// Its calls resolve the same path separately and record the callee.
-pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(usize), origin: *Origin) !(switch (kind) {
+pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(switch (kind) {
     .call => Decl,
     .scalar => ScalarDecl,
     .alias => void,
@@ -182,7 +190,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
             };
             const imported = files.by_path.values()[index];
             public = imported != file;
-            if (public) try reached.append(scratch, index);
+            if (public) try reached.append(scratch, .{ .file = index, .container = .main_struct_inst, .name = null });
             file = imported;
             if (kind == .alias and rest == fields.len) return;
             if (rest == fields.len) return error.ExpectedFunction;
@@ -227,6 +235,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                     const found = member orelse return error.MissingMember;
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
+                    try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] });
                     return .{ .file = file, .decl = found };
                 };
             }
@@ -246,6 +255,26 @@ pub fn checkPath(path: []const u8) !void {
     if (std.mem.findAny(u8, path, "/\\:\x00") != null or !std.mem.endsWith(u8, path, ".zig")) return error.UnsupportedImport;
 }
 
+fn claim(files: *Files, gpa: Allocator, arena: Allocator, modules: *const import_path.Modules, path: []const u8, failure: *?Diagnostic) !void {
+    const named = import_path.named(path);
+    const owner = if (named) |n| modules.getIndex(n.module).? else 0;
+    const dir = modules.values()[owner].directory orelse return;
+    const source = try Io.Dir.path.join(arena, &.{ dir, if (named) |n| n.relative else path });
+    const entry = try files.owners.getOrPut(arena, source);
+    if (!entry.found_existing) {
+        entry.value_ptr.* = owner;
+        return;
+    }
+    if (entry.value_ptr.* == owner) return;
+    const message = try gpa.print("file exists in modules '{s}' and '{s}'", .{ modules.keys()[entry.value_ptr.*], modules.keys()[owner] });
+    const file = gpa.dupe(u8, path) catch |err| {
+        gpa.free(message);
+        return err;
+    };
+    failure.* = .at(file, .{ .line = 1, .column = 1 }, .{ .lowering = message });
+    return error.ModuleConflict;
+}
+
 pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, input: Input, modules: *const import_path.Modules, previous: *const Files, failure: *?Diagnostic) ![]const []const u8 {
     try files.by_path.ensureUnusedCapacity(arena, 1);
     const file = reuse: {
@@ -261,6 +290,15 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8
     };
     files.by_path.putAssumeCapacity(file.path, file);
     files.missing = null;
+    // Ownership follows syntactic imports, even unused ones. A new graph can
+    // move a module without changing any cached logical import targets.
+    if (modules.count() > 1 and import_path.stdRelative(path) == null) {
+        if (files.by_path.count() == 1) try files.claim(gpa, arena, modules, path, failure);
+        for (file.program.imports) |literal| {
+            const target = file.named.get(literal) orelse file.imports.get(literal) orelse continue;
+            try files.claim(gpa, arena, modules, target, failure);
+        }
+    }
     // Only demand pulls files from library namespaces. Loading std.zig
     // must not read every std module or register their tests.
     if (!import_path.isMain(path)) return &.{};

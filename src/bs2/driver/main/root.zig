@@ -108,6 +108,14 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         };
     }
 
+    const graph = switch (command) {
+        .build_exe, .build_obj, .build_lib, .run, .@"test" => |*b| &b.graph,
+        else => unreachable,
+    };
+    if (graph.modules.count() > 1) {
+        const arena = init.arena.allocator();
+        try graph.locate(arena, try std.process.currentPathAlloc(io, arena));
+    }
     const cwd = Dir.cwd();
     var session = Session.init(init.gpa);
     defer session.deinit();

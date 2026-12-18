@@ -88,13 +88,13 @@ pub const Dependency = struct {
     order: u32,
     kind: union(enum) { call: Program.Signature, data: Program.Array, string: []const u8, global: Program.Global },
 };
-const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: []const usize = &.{} };
+const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: Target = &.{} };
 
 const ScalarValue = union(enum) { integer: struct { number: i128, ty: ?Int }, boolean: bool, type_value: Inst.Ref };
 pub const ScalarRead = struct { target: names.Path, value: ScalarValue, order: u32 };
-const Observation = struct { read: ScalarRead, reached: []const usize };
+const Observation = struct { read: ScalarRead, reached: Target };
 pub const ImportRead = struct { target: names.Path, order: u32 };
-const ImportObservation = struct { read: ImportRead, reached: []const usize };
+const ImportObservation = struct { read: ImportRead, reached: Target };
 
 arena: Allocator,
 symbols: Allocator,
@@ -165,10 +165,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
     };
 }
 
-pub const Target = union(enum) {
-    files: []const usize,
-    named: struct { file: usize, name: []const u8, container: Inst.Index },
-};
+pub const Target = []const Files.Namespace;
 
 pub fn visit(s: *Sema, target: Target) !void {
     try s.evaluations.append(s.arena, .{ .order = s.next_order, .reached = target });
@@ -177,10 +174,10 @@ pub fn visit(s: *Sema, target: Target) !void {
 
 pub fn orderedTargets(s: *const Sema, targets: *std.ArrayList(Target)) !void {
     try targets.resize(s.arena, s.queries.items.len + s.bindings.items.len + s.scalars.items.len + s.imports.items.len + s.evaluations.items.len);
-    for (s.queries.items) |binding| targets.items[binding.dependency.order] = .{ .files = binding.reached };
-    for (s.bindings.items) |binding| targets.items[binding.dependency.order] = .{ .files = binding.reached };
-    for (s.scalars.items) |scalar| targets.items[scalar.read.order] = .{ .files = scalar.reached };
-    for (s.imports.items) |imp| targets.items[imp.read.order] = .{ .files = imp.reached };
+    for (s.queries.items) |binding| targets.items[binding.dependency.order] = binding.reached;
+    for (s.bindings.items) |binding| targets.items[binding.dependency.order] = binding.reached;
+    for (s.scalars.items) |scalar| targets.items[scalar.read.order] = scalar.reached;
+    for (s.imports.items) |imp| targets.items[imp.read.order] = imp.reached;
     for (s.evaluations.items) |v| targets.items[v.order] = v.reached;
 }
 
@@ -418,7 +415,9 @@ fn discardNamespace(s: *Sema, ref: Inst.Ref) !bool {
     const container = body[0];
     if (p.tag(container) != .extended or p.data(container).extended.opcode != .struct_decl) return false;
     try p.checkDecl(decl);
-    try s.visit(.{ .named = .{ .file = s.files.by_path.getIndex(s.file.path).?, .name = name, .container = container } });
+    const target = try s.arena.create(Files.Namespace);
+    target.* = .{ .file = s.files.by_path.getIndex(s.file.path).?, .name = name, .container = container };
+    try s.visit(target[0..1]);
     return true;
 }
 
@@ -504,7 +503,7 @@ fn localMethod(s: *Sema, e: Files.Decl.Enclosing, index: Inst.Index) !Files.Decl
     };
 }
 
-fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(usize), origin: *Files.Origin) !Files.Decl {
+fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(Files.Namespace), origin: *Files.Origin) !Files.Decl {
     const p = &s.file.program;
     if (local) |ordinal| {
         if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
@@ -588,7 +587,7 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
         const binding = switch (old.kind) {
             .call => |sig| blk: {
                 var origin: Files.Origin = .empty;
-                var reached: std.ArrayList(usize) = .empty;
+                var reached: std.ArrayList(Files.Namespace) = .empty;
                 var decl = s.resolve(old.target.?, old.local, &reached, &origin) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => break,
@@ -930,7 +929,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
 }
 
 const ScalarWalk = struct {
-    reached: std.ArrayList(usize) = .empty,
+    reached: std.ArrayList(Files.Namespace) = .empty,
     // Depth alone doesn't bound repeated expansion of `next = prev + prev`.
     remaining: usize = 4096,
 };
@@ -1098,7 +1097,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
 }
 
 fn observeImport(s: *Sema, read: ImportRead) !void {
-    var reached: std.ArrayList(usize) = .empty;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
     try s.files.bind(.alias, s.arena, s.file, read.target, &reached, &origin);
     try s.imports.append(s.arena, .{ .read = read, .reached = reached.items });
@@ -2672,7 +2671,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
     // The callee's namespace is reached before its arguments, even though
     // their calls precede this one in the relocation table.
     var origin: Files.Origin = .empty;
-    var reached: std.ArrayList(usize) = .empty;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
     var decl = s.resolve(target, local, &reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| {
             var call_buf: [1]Ast.Node.Index = undefined;
@@ -2792,7 +2791,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
         // machine code. Preserve namespace reachability without a relocation.
         if (s.inline_depth >= 16) return error.DepthExceeded;
         if (s.evaluations.items.len >= 1024) return error.BudgetExceeded;
-        try s.evaluations.append(s.arena, .{ .order = order, .reached = .{ .files = reached.items } });
+        try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
         return s.expand(decl, expansion.?, &sig, inputs[0..slots], literal);
     }
     try s.bindings.append(s.arena, .{

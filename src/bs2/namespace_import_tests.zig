@@ -28,6 +28,28 @@ fn build(s: *Session, router: [:0]const u8, filters: []const []const u8) ![]u8 {
     return s.finish();
 }
 
+test "a scalar read reaches the imported file then its container, including on replay" {
+    const names = [_][]const u8{ "root.test_0", "lib.test_0", "lib.Box.test_0", "lib.Box.test.inner" };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_][]const u8{ "absent", "inner" }, 0..) |filter, i| {
+        _ = try s.requestTests("root.zig", &.{filter});
+        try testing.expectEqualStrings("lib.zig", (try s.supply(
+            \\test { if (@import("lib.zig").Box.n != 3) return error.Bad; }
+        )).?);
+        try testing.expectEqual(null, try s.supply(
+            \\pub const Box = struct { pub const n: u8 = 3; test {} test "inner" {} };
+            \\test {}
+        ));
+        try s.generate();
+        s.gpa.free(try s.finish());
+        const selected = s.committed.?.tests.?;
+        try testing.expectEqual(3 + i, selected.len);
+        for (selected, names[0..selected.len]) |t, name| try testing.expectEqualStrings(name, t.name);
+        if (i == 1) try testing.expectEqual(3, s.committed.?.reused);
+    }
+}
+
 test "namespace discards follow only selected tests and rebind aliases on replay" {
     const a = "pub const target = @import(\"a.zig\"); test \"keep\" {}";
     const b = "pub const target = @import(\"b.zig\"); test \"keep\" {}";

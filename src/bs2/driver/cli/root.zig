@@ -18,7 +18,7 @@ pub const usage =
     \\       bs2 build-lib <root.zig> [-static] [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 (build-exe | build-obj | build-lib) <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
     \\       bs2 run <root.zig> [options]
-    \\       bs2 translate-c <header.h> [-lc] [-I dir] [-isystem dir] [-D name[=value]] [-target <triple>] [-O Debug]
+    \\       bs2 translate-c <header.h> [-lc] [-I dir] [-isystem dir] [-idirafter dir] [-D name[=value]] [-target <triple>] [-O Debug]
     \\                [--cache-dir <dir>] [--global-cache-dir <dir>] [--listen=-]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
     \\                [-fno-emit-bin | -femit-bin[=<path>]] [--test-no-exec]
@@ -95,6 +95,12 @@ pub const Graph = struct {
             }
         }
         if (reached.count() != g.modules.count()) return error.UnusedModule;
+    }
+
+    pub fn locate(g: *const Graph, arena: Allocator, cwd: []const u8) !void {
+        for (g.modules.values(), g.roots.items) |*module, root| {
+            module.directory = try Io.Dir.path.resolveAllocPosix(arena, &.{ cwd, Io.Dir.path.dirname(root) orelse "." });
+        }
     }
 
     pub fn source(g: *const Graph, main: []const u8, name: []const u8) struct { []const u8, []const u8 } {
@@ -228,7 +234,9 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             if (translate) try options.appendSlice(arena, &.{ arg, args[i] });
         } else if (translate) {
             // Zig expands response files before parsing even option operands.
-            if (std.mem.eql(u8, arg, "-I") or std.mem.eql(u8, arg, "-D") or std.mem.eql(u8, arg, "-isystem")) {
+            if (std.mem.eql(u8, arg, "-I") or std.mem.eql(u8, arg, "-D") or
+                std.mem.eql(u8, arg, "-isystem") or std.mem.eql(u8, arg, "-idirafter"))
+            {
                 i += 1;
                 if (i == args.len or args[i].len == 0 or args[i][0] == '-' or args[i][0] == '@') return error.MissingArgument;
                 try options.appendSlice(arena, &.{ arg, args[i] });
@@ -359,8 +367,9 @@ test "translate-c plans one header and forwards ordered preprocessor and Maker o
     try testing.expectError(error.InvalidRoot, parse(a, &.{ "translate-c", "a.c" }));
     try testing.expectError(error.MissingArgument, parse(a, &.{ "translate-c", "a.h", "-I", "@args" }));
     try testing.expectError(error.MissingArgument, parse(a, &.{ "translate-c", "a.h", "-D" }));
-    const server = (try parse(a, &.{ "translate-c", "-lc", "--cache-dir", "local dir", "--global-cache-dir", "global", "a.h", "--listen=-" })).translate_c;
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "-lc", "--cache-dir", "local dir", "--global-cache-dir", "global", "--listen=-" }), server.options);
+    const server = (try parse(a, &.{ "translate-c", "-lc", "--cache-dir", "local dir", "--global-cache-dir", "global", "-idirafter", "last dir", "a.h", "--listen=-" })).translate_c;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "-lc", "--cache-dir", "local dir", "--global-cache-dir", "global", "-idirafter", "last dir", "--listen=-" }), server.options);
+    try testing.expectError(error.MissingArgument, parse(a, &.{ "translate-c", "a.h", "-idirafter", "--listen=-" }));
     try testing.expectError(error.MissingArgument, parse(a, &.{ "translate-c", "a.h", "--cache-dir", "@args" }));
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "translate-c", "a.h", "--name", "foo" }));
     try testing.expectError(error.ExpectedDebug, parse(a, &.{ "translate-c", "a.h", "-O", "ReleaseFast" }));
@@ -478,11 +487,14 @@ test "module options bind to the next -M, including forward references and cycle
     defer arena.deinit();
     const a = arena.allocator();
     const b = (try parse(a, &.{
-        "run",        "-Odebug",               "--dep",                "item=second", "-Mapp=src/main.zig",
-        "--dep",      "app",                   "-Mfirst=one/main.zig", "-Odebug",     "--dep",
-        "item=first", "-Msecond=two/main.zig",
+        "run",        "-Odebug",                            "--dep",                "item=second", "-Mapp=src/main.zig",
+        "--dep",      "app",                                "-Mfirst=one/main.zig", "-Odebug",     "--dep",
+        "item=first", "-Msecond=/work/sub/../two/main.zig",
     })).run;
+    try b.graph.locate(a, "/work");
     const graph = &b.graph.modules;
+    try testing.expectEqualStrings("/work/one", graph.get("first").?.directory.?);
+    try testing.expectEqualStrings("/work/two", graph.get("second").?.directory.?);
     try testing.expectEqualStrings("src/main.zig", b.root);
     try testing.expectEqualStrings("mod:second:main.zig", import_path.lookup(graph, "main.zig", "item").?);
     try testing.expectEqualStrings("mod:first:main.zig", import_path.lookup(graph, "mod:second:sub/x.zig", "item").?);

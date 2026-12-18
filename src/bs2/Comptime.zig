@@ -98,7 +98,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, root: Inst.Index) anyerror!Value 
         },
     };
     // Even an empty evaluation prevents replay without re-evaluating it.
-    try graph.flush(parent);
+    try parent.visit(try parent.arena.dupe(Files.Namespace, graph.reached.items));
     return .{ .result = ty, .bits = bits };
 }
 
@@ -117,12 +117,7 @@ const Graph = struct {
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Diagnostic) = .empty,
     mem: memory.Memory = .init(&.{}),
     targets: std.ArrayList(Sema.Target) = .empty,
-    reached: std.ArrayList(usize) = .empty,
-
-    fn flush(g: *Graph, parent: *Sema) !void {
-        try parent.visit(.{ .files = try parent.arena.dupe(usize, g.reached.items) });
-        g.reached.clearRetainingCapacity();
-    }
+    reached: std.ArrayList(Files.Namespace) = .empty,
 
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
@@ -146,14 +141,7 @@ const Graph = struct {
         // Block addresses are stable once lowering finishes, through evaluation.
         for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure.diagnostic);
         try sema.orderedTargets(&g.targets);
-        for (g.targets.items) |target| switch (target) {
-            .files => |path| try g.reached.appendSlice(a, path),
-            .named => {
-                if (g.reached.items.len != 0) try g.flush(parent);
-                // The name and container borrow the file, not the graph.
-                try parent.visit(target);
-            },
-        };
+        for (g.targets.items) |target| try g.reached.appendSlice(a, target);
         // @TypeOf demands the callee's body without executing a call. Its
         // instance and generated name must outlive this temporary graph.
         for (sema.queries.items) |binding| {

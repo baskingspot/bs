@@ -168,9 +168,8 @@ const Snapshot = struct {
 
         fn follow(q: *Queue, s: *Snapshot, sema: *const Sema, targets: *std.ArrayList(Sema.Target)) !void {
             try sema.orderedTargets(targets);
-            for (targets.items) |target| switch (target) {
-                .files => |path| for (path) |index| try q.reach(s, index, .main_struct_inst, null),
-                .named => |ns| try q.reach(s, ns.file, ns.container, ns.name),
+            for (targets.items) |target| for (target) |ns| {
+                try q.reach(s, ns.file, ns.container, ns.name);
             };
             for (sema.evaluation.queries.items) |decl| try q.demand(decl);
         }

@@ -34,7 +34,12 @@ pub fn named(name: []const u8) ?Named {
 }
 
 pub const Deps = std.array_hash_map.String([]const u8);
-pub const Modules = std.array_hash_map.String(struct { root: []const u8, deps: Deps });
+pub const Modules = std.array_hash_map.String(struct {
+    root: []const u8,
+    deps: Deps,
+    /// Shared source tree location. Null for isolated in-memory packages.
+    directory: ?[]const u8 = null,
+});
 
 pub fn lookup(modules: *const Modules, importer: []const u8, literal: []const u8) ?[]const u8 {
     if (modules.count() == 0 or stdRelative(importer) != null) return null;
