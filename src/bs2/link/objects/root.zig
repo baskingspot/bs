@@ -128,6 +128,10 @@ const Resolver = struct {
         return slot.value_ptr.*;
     }
 
+    fn privateName(r: *Resolver, first: usize, section: u16) Error![]const u8 {
+        return r.out.print(":text:{d}:{d}", .{ first, section });
+    }
+
     fn include(r: *Resolver, input: Input) Error!void {
         var reader = try elf_object.Reader.init(input.bytes);
         var sections: Sections = .empty;
@@ -150,6 +154,11 @@ const Resolver = struct {
                 const call = calls.next().?;
                 const sym = reader.symbols[rel.info.sym];
                 const local = call.section == null and sym.info.bind == .LOCAL;
+                if (local and sym.shndx != f.section) {
+                    refs[count] = .call(try r.privateName(first, sym.shndx), call.offset);
+                    count += 1;
+                    continue;
+                }
                 if ((local or call.relax_mov) and relaxed == null) relaxed = try r.out.dupe(u8, f.code);
                 if (local) {
                     // Same-section distances survive linking. Never look up a helper by name.
@@ -182,7 +191,7 @@ const Resolver = struct {
                 }
             }
             try r.atoms.append(r.out, .{
-                .name = if (f.private) try r.out.print(":text:{d}", .{r.atoms.items.len}) else f.name,
+                .name = if (f.private) try r.privateName(first, f.section) else f.name,
                 .code = relaxed orelse f.code,
                 .calls = refs[0..count],
                 .file = Io.Dir.path.basename(input.name),
@@ -200,7 +209,7 @@ const Resolver = struct {
                 if (try reader.helperPointer(rel)) |helper| {
                     ref.* = .{
                         .offset = rel.offset,
-                        .target = if (helper.owner.info.bind == .LOCAL) r.atoms.items[first].name else std.mem.sliceTo(reader.strings[helper.owner.name..], 0),
+                        .target = if (helper.owner.info.bind == .LOCAL) try r.privateName(first, helper.owner.shndx) else std.mem.sliceTo(reader.strings[helper.owner.name..], 0),
                         .target_offset = helper.offset,
                     };
                 } else if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC) {
@@ -310,6 +319,46 @@ fn fixture(first: u8, second: u8, target: u8) [520]u8 {
 
 fn header(comptime name: []const u8) *const [60]u8 {
     return std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ name, "520" });
+}
+
+test "split text relocations call a private section which calls a global" {
+    var b = fixture('h', 'a', 'a') ++ @as([160]u8, @splat(0));
+    b[60] = 7;
+    b[108] = 2; // local helper in section 5
+    b[110] = 5;
+    b[120] = 7;
+    b[136] = 0;
+    b[156] = 3; // unnamed section symbol
+    b[152] = 0;
+    b[158] = 5;
+    b[176] = 2;
+    b[288] = 65;
+    b[296] = 7;
+    @memcpy(b[520..584], b[264..328]);
+    @memcpy(b[584..648], b[456..520]);
+    std.mem.writeInt(u64, b[544..552], 648, .little);
+    std.mem.writeInt(u64, b[608..616], 656, .little);
+    b[628] = 5;
+    @memcpy(b[648..655], b[65..72]);
+    @memcpy(b[656..680], b[176..200]);
+    b[668] = 2;
+    const inputs = [_]Input{.{ .name = "split.o", .bytes = &b }};
+    var result = try resolve(testing.allocator, &.{}, &inputs, &.{}, "a");
+    defer result.deinit();
+    try testing.expectEqual(2, result.atoms.len);
+    const helper = result.atoms[0];
+    try testing.expectEqualDeep(atom.Rel32.call("a", 2), helper.calls[0]);
+    try testing.expectEqualDeep(atom.Rel32.call(helper.name, 2), result.atoms[1].calls[0]);
+    for ([_][2]usize{
+        .{ 628, 1 }, // duplicate relocation table
+        .{ 656, 7 }, // orphan patch in the helper
+        .{ 158, 1 }, // section without a local function
+        .{ 192, 0xfd }, // call into the middle of the helper
+    }) |change| {
+        var bad = b;
+        bad[change[0]] = @intCast(change[1]);
+        try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&bad));
+    }
 }
 
 test "PC32 calls stay within their object on either side of a private helper" {

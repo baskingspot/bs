@@ -1,6 +1,6 @@
 //! ELF64 little-endian x86_64 Linux relocatables. Reader and all functions
-//! borrow the caller's immutable bytes. One sorted text RELA table, with
-//! locals and globals each in address order in that section. E8 rel32 calls
+//! borrow the caller's immutable bytes. One sorted RELA table per text section.
+//! Either one section with ordered locals and globals or one per function. E8 rel32 calls
 //! (PLT32 or PC32, addend -4), PC32 data references and relaxable GOT loads.
 //! Sorted R_X86_64_64 tables patch initialized data with section-relative
 //! addresses or named globals. ELF symbols do not describe C signatures. No allocation.
@@ -11,7 +11,7 @@ const Elf = elf.Elf64;
 const mem = std.mem;
 const testing = std.testing;
 
-pub const Function = struct { name: []const u8, code: []const u8, calls: Calls, private: bool };
+pub const Function = struct { name: []const u8, code: []const u8, calls: Calls, private: bool, section: u16 };
 pub const Call = struct {
     target: []const u8,
     /// First byte of the rel32 displacement, relative to Function.code.
@@ -61,8 +61,9 @@ pub const Error = error{ InvalidObject, UnsupportedObject, UnsupportedRelocation
 
 fn dataTarget(sym: Elf.Sym, before: []const u8) bool {
     // Undefined C names are usually NOTYPE. E8 is never a RIP ModR/M.
+    if (before[before.len - 1] == 0xe8) return false;
     if (sym.shndx == elf.SHN_UNDEF) return sym.info.bind == .GLOBAL and
-        (sym.info.type == .NOTYPE or sym.info.type == .OBJECT) and before[before.len - 1] != 0xe8;
+        (sym.info.type == .NOTYPE or sym.info.type == .OBJECT);
     return definedDataTarget(sym);
 }
 
@@ -96,6 +97,8 @@ pub const Reader = struct {
     strings: []const u8,
     remaining: []align(1) const Elf.Sym,
     helpers: ?[]align(1) const Elf.Sym,
+    split: bool,
+    adjacent_relas: bool,
     relocated: u32,
     relas: []align(1) const Elf.Rela,
     previous_end: u64,
@@ -116,7 +119,9 @@ pub const Reader = struct {
         const sections = mem.bytesAsSlice(Elf.Shdr, try range(bytes, h.shoff, @as(usize, h.shnum) * @sizeOf(Elf.Shdr)));
         if (sections[0].type != .NULL) return error.InvalidObject;
         var table: ?usize = null;
-        var rela: ?Elf.Shdr = null;
+        var text_count: usize = 0;
+        var rela_count: usize = 0;
+        var adjacent_relas = true;
         for (sections, 0..) |s, i| {
             if (s.type != .NOBITS) _ = try range(bytes, s.offset, s.size);
             if (s.size != 0 and s.flags.shf.ALLOC) {
@@ -129,6 +134,7 @@ pub const Reader = struct {
                     (s.type == .PROGBITS and mem.eql(u8, try sectionName(bytes, sections, h.shstrndx, s.name), ".eh_frame")))) continue;
                 if (s.type != .PROGBITS or flags != (elf.SHF_ALLOC | elf.SHF_EXECINSTR))
                     return error.UnsupportedObject;
+                text_count += 1;
             }
             switch (s.type) {
                 .SYMTAB => {
@@ -150,8 +156,9 @@ pub const Reader = struct {
                         if (dest.type == .NOBITS) return error.UnsupportedRelocation;
                         continue;
                     }
-                    if (rela != null) return error.UnsupportedRelocation;
-                    rela = s;
+                    if (!dest.flags.shf.ALLOC or dest.size == 0) return error.UnsupportedRelocation;
+                    if (i != s.info + 1) adjacent_relas = false;
+                    rela_count += 1;
                 },
                 // Unknown section formats with a target may also patch text.
                 else => if (s.size != 0 and s.flags.shf.INFO_LINK) return error.UnsupportedRelocation,
@@ -174,17 +181,23 @@ pub const Reader = struct {
             .remaining = symbols,
             .helpers = null,
             .strings = strings,
+            .split = text_count > 1,
+            .adjacent_relas = adjacent_relas,
             .relocated = 0,
             .relas = &.{},
             .previous_end = 0,
             .shstrndx = h.shstrndx,
         };
-        if (rela) |s| {
-            if (s.link != index) return error.InvalidObject;
-            reader.relocated = s.info;
-            reader.relas = mem.bytesAsSlice(Elf.Rela, try range(bytes, s.offset, s.size));
-        }
         for (sections) |s| {
+            if (s.type == .RELA and s.size != 0 and sections[s.info].flags.shf.EXECINSTR) {
+                if (s.link != index) return error.InvalidObject;
+                if (!reader.split) {
+                    if (rela_count > 1) return error.UnsupportedRelocation;
+                    reader.relocated = s.info;
+                    reader.relas = mem.bytesAsSlice(Elf.Rela, bytes[s.offset..][0..s.size]);
+                }
+                continue;
+            }
             const entries = try reader.dataRelas(s) orelse continue;
             if (s.link != index) return error.InvalidObject;
             const size = sections[s.info].size;
@@ -213,13 +226,17 @@ pub const Reader = struct {
                 }
             }
         }
+        if (reader.split) {
+            try reader.checkSplit(text_count, rela_count);
+            return reader;
+        }
         for (symbols, 0..) |fun, i| {
             if (fun.info.type == .FUNC and fun.info.bind == .LOCAL and fun.shndx != elf.SHN_UNDEF) {
                 reader.helpers = symbols[i..];
                 break;
             }
         }
-        if (rela != null or reader.helpers != null) {
+        if (rela_count != 0 or reader.helpers != null) {
             // Reject orphan patches even when a consumer stops at its first match.
             var check = reader;
             while (try check.next()) |_| {}
@@ -227,7 +244,24 @@ pub const Reader = struct {
         return reader;
     }
 
-    /// Global entries and an optional private span before the first global.
+    // Every nonempty text section must have one owner. Count consumed tables
+    // separately so even a duplicate or orphan table fails before iteration.
+    fn checkSplit(r: Reader, text_count: usize, rela_count: usize) Error!void {
+        var check = r;
+        var seen: std.bit_set.Static(65536) = .empty;
+        var functions: usize = 0;
+        var tables: usize = 0;
+        while (try check.next()) |f| {
+            if (seen.isSet(f.section)) return error.UnsupportedObject;
+            seen.set(f.section);
+            functions += 1;
+            if (f.calls.entries.len != 0) tables += 1;
+        }
+        if (tables != rela_count) return error.UnsupportedRelocation;
+        if (functions != text_count) return error.UnsupportedObject;
+    }
+
+    /// Global entries and an optional private span before the first global per section.
     /// With helpers, concatenate the spans in order without padding.
     /// Failure ends iteration without invalidating earlier slices.
     pub fn next(r: *Reader) Error!?Function {
@@ -242,13 +276,13 @@ pub const Reader = struct {
             if (sym.shndx == elf.SHN_COMMON) return error.UnsupportedObject;
             if (sym.info.type != .FUNC or sym.shndx == elf.SHN_UNDEF) continue;
             const private = sym.info.bind == .LOCAL;
-            if (private) {
+            if (private and !r.split) {
                 // Only a leading helper needs its own span. All later helpers
                 // travel with the preceding entry, even across padding.
                 if (sym.value != 0 or r.helpers.?.len != r.remaining.len + 1) continue;
                 r.helpers = r.remaining;
-            } else if (sym.info.bind != .GLOBAL) {
-                if (r.helpers != null) return error.UnsupportedObject;
+            } else if (!private and sym.info.bind != .GLOBAL) {
+                if (r.split or r.helpers != null) return error.UnsupportedObject;
                 continue;
             }
             if (sym.shndx >= elf.SHN_LORESERVE or sym.size == 0) return error.UnsupportedObject;
@@ -260,10 +294,23 @@ pub const Reader = struct {
                 s.flags.shf.COMPRESSED) return error.UnsupportedObject;
             const text = try range(r.bytes, s.offset, s.size);
             var code = try range(text, sym.value, sym.size);
+            if (r.split) {
+                if (sym.value != 0 or sym.size != text.len) return error.UnsupportedObject;
+                r.previous_end = 0;
+                // GCC and clang normally put each table immediately after its text.
+                const after = r.sections[sym.shndx + 1 ..];
+                const candidates = if (r.adjacent_relas) after[0..@min(1, after.len)] else r.sections;
+                for (candidates) |table| {
+                    if (table.type != .RELA or table.size == 0 or table.info != sym.shndx) continue;
+                    r.relas = mem.bytesAsSlice(Elf.Rela, r.bytes[table.offset..][0..table.size]);
+                    break;
+                }
+            }
             const entries = r.relas;
             if (r.helpers != null) {
                 code = try r.takeSpan(sym, text);
-            } else if (sym.shndx == r.relocated) try r.takeCalls(sym, text, sym.value);
+            } else if (r.split or sym.shndx == r.relocated) try r.takeCalls(sym, text, sym.value);
+            if (r.split and r.relas.len != 0) return error.UnsupportedRelocation;
             const calls: Calls = if (entries.len == r.relas.len) .empty else .{
                 .entries = entries[0 .. entries.len - r.relas.len],
                 .symbols = r.symbols,
@@ -271,7 +318,7 @@ pub const Reader = struct {
                 .base = sym.value,
                 .code = code,
             };
-            return .{ .name = name, .code = code, .calls = calls, .private = private };
+            return .{ .name = name, .code = code, .calls = calls, .private = private, .section = sym.shndx };
         }
         if (r.helpers) |locals| if (locals.len != 0) return error.UnsupportedObject;
         if (r.relas.len != 0) return error.UnsupportedRelocation;
@@ -392,6 +439,14 @@ pub const Reader = struct {
             // zig cc emits PLT32 even for calls within the translation unit.
             // init walks every definition, including forward call targets.
             if (target.info.bind == .LOCAL) {
+                if (r.split) {
+                    // GCC uses PC32 and clang PLT32 against the helper's section.
+                    var pointer = rel;
+                    pointer.addend = 0;
+                    _ = try r.helperPointer(pointer) orelse return error.UnsupportedRelocation;
+                    if (target.name >= r.strings.len) return error.InvalidObject;
+                    continue;
+                }
                 if (kind != .PC32 or target.info.type != .FUNC or target.shndx != sym.shndx or
                     std.math.cast(i32, @as(i128, target.value) - end) == null) return error.UnsupportedRelocation;
             } else if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
@@ -483,8 +538,8 @@ test "borrow exact symbol extents, excluding padding and non-definitions" {
     const first = (try r.next()).?;
     const second = (try r.next()).?;
     try testing.expectEqual(null, try r.next());
-    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty, .private = false }, first);
-    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty, .private = false }, second);
+    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty, .private = false, .section = 1 }, first);
+    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty, .private = false, .section = 1 }, second);
     try testing.expect(second.code.ptr == b[67..].ptr);
     try testing.expect(first.name.ptr == b[71..].ptr);
 }
