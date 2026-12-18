@@ -1108,10 +1108,20 @@ pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !Func
     const i = if (external) try p.externPrototype(decl) else blk: {
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
         const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
-        if (!generic.isRegular(p.zir, func) or (p.tag(func) == .func_fancy and instance.len == 0)) return error.UnsupportedSignature;
+        if (!generic.isRegular(p.zir, func)) return error.UnsupportedSignature;
         break :blk func;
     };
-    return p.functionInfo(decl, instance, p.zir.getFnInfo(i));
+    const info = p.zir.getFnInfo(i);
+    const result_fn = try p.functionInfo(decl, instance, info);
+    if (!external and instance.len == 0 and p.tag(i) == .func_fancy) {
+        if (!generic.isNoInline(p.zir, i)) return error.UnsupportedSignature;
+        var mask = generic.noaliasBits(p.zir, i, info);
+        while (mask != 0) : (mask &= mask - 1) {
+            const index = @ctz(mask);
+            if (!result_fn.signature.runtime(index) or result_fn.signature.passing[index] == .value) return error.UnsupportedSignature;
+        }
+    }
+    return result_fn;
 }
 
 pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, info: Zir.FnInfo) !Function {

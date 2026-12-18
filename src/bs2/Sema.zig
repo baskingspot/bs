@@ -4687,6 +4687,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
     if (forced and expansion == null) {
         if (decl.decl.linkage != .normal) return error.UnsupportedSignature;
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
+        if (s.evaluation.depth == 0 and Program.generic.isNoInline(callee.zir, func)) return error.UnsupportedSignature;
         expansion = callee.zir.getFnInfo(func);
     }
     const skip: u8 = @intFromBool(receiver != null);

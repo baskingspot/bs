@@ -83,12 +83,27 @@ pub const Signature = struct {
 
 pub const Error = error{UnsupportedSignature};
 
-/// A noalias promise changes no argument slots and requires no optimization.
+/// Neither noinline nor noalias changes the default Zig calling convention.
 pub fn isRegular(zir: Zir, func: Inst.Index) bool {
     const inst = zir.instructions.get(@backingInt(func));
     if (inst.tag != .func_fancy) return inst.tag == .func or inst.tag == .func_inferred;
     const bits = zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index).data.bits;
-    return bits.has_any_noalias and !bits.has_cc_body and !bits.has_cc_ref and !bits.is_var_args and !bits.is_noinline;
+    return !bits.has_cc_body and !bits.has_cc_ref and !bits.is_var_args;
+}
+
+pub fn isNoInline(zir: Zir, func: Inst.Index) bool {
+    const inst = zir.instructions.get(@backingInt(func));
+    return inst.tag == .func_fancy and zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index).data.bits.is_noinline;
+}
+
+/// For regular functions the optional noalias mask follows the return type.
+pub fn noaliasBits(zir: Zir, func: Inst.Index, info: Zir.FnInfo) u32 {
+    const inst = zir.instructions.get(@backingInt(func));
+    if (inst.tag != .func_fancy) return 0;
+    const extra = zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index);
+    if (!extra.data.bits.has_any_noalias) return 0;
+    const ret_len = if (extra.data.bits.has_ret_ty_body) 1 + info.ret_ty_body.len else @intFromBool(extra.data.bits.has_ret_ty_ref);
+    return zir.extra[extra.end + ret_len];
 }
 
 /// AstGen spells `inline fn` as a two-instruction calling convention
@@ -115,12 +130,7 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
     if (!regular and !isInline(zir, func)) return error.UnsupportedSignature;
     const info = zir.getFnInfo(func);
     if (info.body.len == 0 or info.total_params_len > buf.len) return error.UnsupportedSignature;
-    var noalias_bits: u32 = 0;
-    if (regular and tags[@backingInt(func)] == .func_fancy) {
-        const extra = zir.extraData(Inst.FuncFancy, zir.instructions.items(.data)[@backingInt(func)].pl_node.payload_index);
-        const ret_len = if (extra.data.bits.has_ret_ty_body) 1 + info.ret_ty_body.len else @intFromBool(extra.data.bits.has_ret_ty_ref);
-        noalias_bits = zir.extra[extra.end + ret_len];
-    }
+    var noalias_bits = noaliasBits(zir, func, info);
     const params = info.param_body[0..info.total_params_len];
     for (params, 0..) |param, i| {
         const inst = zir.instructions.get(@backingInt(param));
@@ -431,6 +441,8 @@ test "do not erase work in type bodies or calling conventions" {
         "fn f(comptime T: type) makeSet()!T { unreachable; } fn makeSet() type { return error{Bad}; }",
         "fn f(comptime T: type) *T { unreachable; }",
         "fn f(_: anytype) callconv(.c) void {}",
+        "noinline fn f(_: anytype) callconv(.c) void {}",
+        "noinline fn f(_: u8, ...) void {}",
     }) |source| {
         var zir = try lower(source);
         defer zir.deinit(testing.allocator);

@@ -6,6 +6,49 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "noinline calls keep separate bodies across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "7", "8" }, 0..) |expected, revision| {
+        _ = try s.requestTests("root.zig", &.{});
+        try testing.expectEqual(null, try s.supply(
+            \\test { try run(); }
+            \\noinline fn run() !void { try check(u8, 7); }
+            \\noinline fn check(comptime T: type, comptime x: T) !void {
+            \\    if (x !=
+        ++ " " ++ expected ++ ") return error.Unexpected; }"));
+        try s.generate();
+        const image = try s.finish();
+        defer gpa.free(image);
+        try testing.expectEqual(3, s.committed.?.units.count());
+        try testing.expectEqual(2 * revision, s.committed.?.reused);
+        if (tests.native) try tests.executeOutput(image, .{ .exited = revision }, &.{revision});
+    }
+}
+
+test "noinline preserves noalias checks and runtime arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn read(noalias p: *const u8) u8 { return p.*; }
+        \\noinline fn get(comptime T: type, noalias p: *const T) T { return read(p); }
+        \\export fn start() u8 { const x: u8 = 42; return get(u8, &x); }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\noinline fn id(noalias x: u8) u8 { return x; }
+        \\export fn start() u8 { return id(7); }
+    , "start"));
+}
+
+test "always_inline cannot expand a noinline function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\noinline fn id(x: anytype) @TypeOf(x) { return x; }
+        \\export fn start() u8 { return @call(.always_inline, id, .{@as(u8, 7)}); }
+    , "start"));
+}
+
 test "anytype slice results preserve mutability and stride on replay" {
     const caller =
         \\fn pass(xs: anytype) @TypeOf(xs) { return part(xs); }
