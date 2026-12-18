@@ -232,6 +232,7 @@ const Snapshot = struct {
         const signature = (try root.program.function(main.decl, &.{})).signature;
         if (signature.count != 0) return error.UnsupportedEntry;
         switch (signature.result) {
+            .record => return error.UnsupportedEntry,
             .plain_void => {}, // Sema returns zero for void.
             .error_void => s.startup = .error_void,
             .scalar, .error_scalar => {

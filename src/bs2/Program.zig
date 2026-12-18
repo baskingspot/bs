@@ -514,6 +514,7 @@ fn errorSet(p: *const Program, ref: Inst.Ref) !?ErrorSet {
 
 pub const Result = union(enum) {
     scalar: Scalar,
+    record: *const Record,
     plain_void,
     error_void: ?ErrorSet,
     error_scalar: struct { payload: Scalar, errors: ?ErrorSet },
@@ -533,6 +534,7 @@ pub const Result = union(enum) {
     fn same(a: Result, b: Result) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
+        if (a == .record) return a.record.same(b.record);
         if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
         const x = a.errors() orelse return b.errors() == null;
         const y = b.errors() orelse return false;
@@ -552,6 +554,8 @@ pub const Result = union(enum) {
         return switch (r) {
             .plain_void, .error_void => .byte,
             .scalar => |ty| ty.storage(),
+            // Private record calls return the address supplied by the caller.
+            .record => .qword,
             // Private convention: low status byte, then the raw payload bits.
             .error_scalar => .qword,
         };
@@ -973,6 +977,9 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
     const result_type: Result = if (try p.privateResult(result_ref)) |scalar| blk: {
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .scalar = scalar };
+    } else if (body.len == 2 and result_ref == body[0].toRef() and p.tag(body[0]) == .decl_val) blk: {
+        if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
+        break :blk .{ .record = try p.recordType(body[0]) orelse return error.UnsupportedSignature };
     } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
         if (decl.linkage != .normal) return error.UnsupportedSignature;
         const set = try p.errorSet(ty.error_set);

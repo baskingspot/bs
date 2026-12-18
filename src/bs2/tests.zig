@@ -139,6 +139,65 @@ pub fn checkImage(files: []const Session.Source, entry: []const u8, expected: Ou
     try testing.expectEqualSlices(u8, clean, image);
 }
 
+test "private calls return records into the caller's frame" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn get(v: u8) R { return .{ .n = v }; }
+        \\export fn answer(v: u8) u8 { return get(v).n; }
+        \\export fn main() u8 { return answer(37); }
+    , "main", 37);
+}
+
+test "recursive record results survive sibling calls, forwarding and layout edits" {
+    const auto = "const R = struct { tag: u8, n: u64, k: u16 = 11 };\n";
+    const reordered = "const R = extern struct { tag: u8, n: u64, k: u16 = 11 };\n";
+    const body =
+        \\fn get(v: u8) R {
+        \\    if (v == 0) return .{ .n = 4294967301, .tag = 2 };
+        \\    const prev = get(v - 1);
+        \\    return .{ .tag = prev.tag + 3, .k = prev.k + 7, .n = prev.n + 13 };
+        \\}
+        \\fn forward(v: u8) R { return get(v); }
+        \\fn identity(r: R) R { return r; }
+        \\export fn main() u64 {
+        \\    const a: R = forward(2);
+        \\    const b = identity(get(1));
+        \\    return a.n - 4294967296 + a.tag + a.k + b.tag + b.k;
+        \\}
+    ;
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_][:0]const u8{ auto ++ body, reordered ++ body, reordered ++ body, auto ++ body }, [_]usize{ 0, 0, 4, 0 }) |source, reused| {
+        try checkSource(&s, source, "main", 87);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+    if (native) {
+        const image = try s.compile(auto ++ body, "main");
+        defer s.gpa.free(image);
+        try execute(image, .{ .exited = 87 });
+    }
+}
+
+test "record returns require nominal identity and private linkage" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const types = "const R = struct { n: u8 }; const S = struct { n: u8 }; ";
+    const caller = "fn wrap() R { return get(); } export fn main() u8 { return wrap().n; }";
+    try checkSource(&s, "const R = struct { n: u8 = 17 }; fn get() R { return .{}; }" ++ caller, "main", 17);
+    try checkSource(&s, types ++ "fn get() R { return R{ .n = 9 }; }" ++ caller, "main", 9);
+    try testing.expectError(error.TypeMismatch, s.compile(types ++ "fn get() S { return S{ .n = 9 }; }" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(types ++ "export fn get() R { return .{ .n = 9 }; }" ++ caller, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(types ++ "extern fn get() R;" ++ caller, "main"));
+}
+
 test "record fields, methods and slice strides survive independent layout and body edits" {
     const first = "const Point = struct { x: u8, y: u32, ";
     const resized = "const Point = struct { x: u64, y: u32, ";
