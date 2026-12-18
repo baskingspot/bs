@@ -2,6 +2,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const memory = @import("memory");
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -127,6 +129,49 @@ test "inferred bit casts and signed abs evaluate each operand once" {
         .{ .arguments = &.{2}, .result = 5 },
         .{ .arguments = &.{3}, .result = 255 },
     }, scratch, 1));
+}
+
+test "byte array bit casts snapshot the bytes in target order and evaluate initializers once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn read(u8) u8;
+        \\fn decode(x: u8) i16 {
+        \\    var bytes = [_]u8{ x, 0x80 };
+        \\    const before: i16 = @bitCast(bytes);
+        \\    bytes[1] = 1;
+        \\    if (@as(u16, @bitCast(bytes)) != 0x123) unreachable;
+        \\    return before;
+        \\}
+        \\export fn start() u32 {
+        \\    const signed = comptime decode(0x23);
+        \\    if (signed != -32733) return 0;
+        \\    const bytes = [_]i8{ -1, -2 };
+        \\    if (@as(u16, @bitCast(bytes)) != 0xfeff) return 0;
+        \\    return @bitCast([_]u8{ read(1), 0x56, 0x34, read(2) });
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    var cells: [6]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    try testing.expectEqual(0x92345678, try f.executeMemory(&.{}, &.{
+        .{ .arguments = &.{1}, .result = 0x78 },
+        .{ .arguments = &.{2}, .result = 0x92 },
+    }, scratch, 8, &mem, &.{}));
+}
+
+test "byte array bit casts require the exact destination bit count" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "[1]u8{1}", "[3]u8{1,2,3}" }) |expr| {
+        try testing.expectError(error.InvalidBitCast, s.begin("export fn start() u16 { return @bitCast(" ++ expr ++ "); }", "start"));
+    }
+    try testing.expectError(error.InvalidBitCast, s.begin("export fn start() u8 { return @as(u7, @bitCast([1]u8{1})); }", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u16 { const a = [_]u8{1,2}; return @bitCast(a[0..]); }", "start"));
+    try s.begin("export fn start() u8 { return @as(u0, @bitCast([0]u8{})); }", "start");
 }
 
 test "integer bit casts require equal logical widths and abs returns unsigned" {

@@ -1472,6 +1472,32 @@ fn bitCast(s: *Sema, value: Local, bits: u16) !ir.Ref {
     return error.InvalidBitCast;
 }
 
+fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
+    const p = &s.file.program;
+    // A mutable array's load can borrow its storage just for this cast.
+    // Returning the sequence from infer would alias ordinary array copies.
+    const input = blk: {
+        if (ref.toIndex()) |i| if (p.tag(i) == .load) {
+            if (s.locals.get(p.data(i).un_node.operand)) |local| {
+                if (local == .sequence) break :blk local;
+            }
+        };
+        break :blk try s.infer(ref, depth, null);
+    };
+    if (input == .sequence) {
+        const seq = input.sequence;
+        if (!seq.array or seq.elem != .scalar or seq.elem.scalar != .integer or seq.elem.scalar.integer.bits() != 8) return error.UnsupportedExpression;
+        const len = s.knownInt(.typed(usize_type, seq.len)) orelse return error.UnsupportedExpression;
+        if (len * 8 != to.bits()) return error.InvalidBitCast;
+        if (len == 0) return .typed(to, try s.coerce(.{ .literal = 0 }, to));
+        return (try s.loadScalar(seq.ptr, .{ .integer = to })).integer;
+    }
+    const ref_value = try s.bitCast(input, to.bits());
+    // Sub-byte signed tags are sign-extended in the IR carrier.
+    if (to.bits() < 8 and input.integer.value.ty.signedness() != to.signedness()) return error.UnsupportedExpression;
+    return Operand.typed(to, ref_value);
+}
+
 fn floatPeer(s: *Sema, left: Local, right: Local) ?ir.Width {
     if (left == .float and s.values.items[left.float].width == .qword) return .qword;
     if (right == .float) return s.values.items[right.float].width;
@@ -4474,13 +4500,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         .int_cast, .truncate, .bitcast => |tag| {
             const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const to = try s.castType(try s.boundType(cast.lhs), arg_type);
-            if (tag == .bitcast) {
-                const input = try s.infer(cast.rhs, depth + 1, null);
-                const ref_value = try s.bitCast(input, to.bits());
-                // Sub-byte signed tags are sign-extended in the IR carrier.
-                if (to.bits() < 8 and input.integer.value.ty.signedness() != to.signedness()) return error.UnsupportedExpression;
-                return Operand.typed(to, ref_value);
-            }
+            if (tag == .bitcast) return s.integerBitCast(cast.rhs, to, depth + 1);
             const value = try s.expression(cast.rhs, depth + 1, null);
             return Operand.typed(to, try s.intCast(value, to, tag == .int_cast));
         },
