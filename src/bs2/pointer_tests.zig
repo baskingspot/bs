@@ -798,6 +798,37 @@ test "immutable dispatch table replays fallible methods with nested slices" {
     }
 }
 
+test "imported file record literals project defaults and rebind private callbacks" {
+    const root =
+        \\const Sink = @import("Sink.zig");
+        \\export fn start() usize {
+        \\    var s = Sink.empty;
+        \\    const original: Sink = .empty;
+        \\    s.end = 7;
+        \\    return s.ops.send(&s) + original.end + Sink.empty.buffer.len;
+        \\}
+    ;
+    const sink =
+        \\const Sink = @This();
+        \\ops: *const Ops,
+        \\buffer: []u8,
+        \\end: usize = 3,
+        \\const Ops = struct { send: *const fn (*Sink) usize };
+        \\fn first(s: *Sink) usize { return s.end * 2; }
+        \\fn other(s: *Sink) usize { return s.end * 5; }
+        \\pub const empty: Sink = .{ .buffer = &.{}, .ops = &.{ .send =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "Sink.zig", .bytes = sink ++ " first } };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[1].bytes = sink ++ " other } };";
+    try tests.checkFiles(&s, &files, "start", 38);
+}
+
 test "file records can point back to themselves and each other across edits" {
     const reader =
         \\const Reader = @This();

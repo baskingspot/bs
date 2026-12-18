@@ -1636,14 +1636,18 @@ fn embed(s: *Sema, file: *const Files.File, path: []const u8) !String {
     return .{ .embedded = .{ .path = path, .data = data } };
 }
 
+fn importedDecl(s: *Sema, target: names.Path, reached: *std.ArrayList(Files.Namespace)) !?Files.ScalarDecl {
+    var origin: Files.Origin = .empty;
+    return s.files.bind(.scalar, s.arena, s.file, target, reached, &origin) catch |err| switch (err) {
+        error.OutOfMemory, error.MissingFile => return err,
+        else => return null,
+    };
+}
+
 fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
     if (target.fields.len != 0) {
         var reached: std.ArrayList(Files.Namespace) = .empty;
-        var origin: Files.Origin = .empty;
-        const found = s.files.bind(.scalar, s.arena, s.file, target, &reached, &origin) catch |err| switch (err) {
-            error.OutOfMemory, error.MissingFile => return err,
-            else => return null,
-        };
+        const found = try s.importedDecl(target, &reached) orelse return null;
         return s.dataBinding(target, .lexical, order, found.file.declaration(found.index orelse return null), reached);
     }
     if (s.caller.enclosing) |e| if (e.factory != null) {
@@ -3621,6 +3625,36 @@ fn enumConstant(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDec
     return .{ .read = read, .def = def };
 }
 
+fn fileLiteral(s: *Sema, bound: Files.ScalarDecl, reached: Target) anyerror!?Local {
+    const index = bound.index orelse return null;
+    const decl = bound.decl;
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const annotation = decl.type_body orelse return null;
+    const p = &bound.file.program;
+    if (annotation.len != 2 or p.tag(annotation[0]) != .decl_val or try p.result(annotation) != annotation[0].toRef()) return null;
+    const record = try p.recordType(annotation[0]) orelse return null;
+    if (record.inst != .main_struct_inst) return null;
+    const body = decl.value_body orelse return null;
+    const value = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(value) != .struct_init) return null;
+    const literal = try s.readStruct(p, value);
+    if (p.tag(literal.ty.toIndex() orelse return null) != .declaration) return null;
+    // Replay literals, never runtime reads. A callback address is constant
+    // even though the linker supplies its final bits.
+    for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
+        .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .int, .negate, .float, .float128 => {},
+        .validate_ref_ty, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
+        .decl_val => {
+            const callee = p.decls.get(try p.declName(inst.toRef())) orelse return error.MissingMember;
+            if (p.tree.nodeTag(callee.src_node) != .fn_decl) return error.UnsupportedExpression;
+        },
+        else => return error.UnsupportedExpression,
+    };
+    try s.visit(reached);
+    const result = try s.emitLiteral(bound.file.declaration(index), record, literal, 0);
+    return result;
+}
+
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     if (try s.globalAddress(i.toRef())) |addr| return s.loadScalar(addr.ptr, addr.ty);
     if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
@@ -3631,6 +3665,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
     var walk: ScalarWalk = .lexical(s);
     const bound = try s.bindConstant(s.file, target, &walk, expr);
+    if (try s.fileLiteral(bound, walk.reached.items)) |local| return local;
     if (bound.receiver) |r| {
         var origin: Files.Origin = .empty;
         return .{ .record = try s.constantRecord(bound.file.declaration(bound.index.?), r.initializer, r.path, &walk.reached, &origin) };
@@ -5046,7 +5081,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .error_value => return .{ .error_literal = p.data(i).str_tok.get(p.zir) },
         .decl_literal => {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-            if (try s.factoryLiteral(field.lhs, i, depth)) |value| return value;
+            if (try s.declLiteral(field.lhs, i, depth)) |value| return value;
             if (field.lhs.toIndex()) |owner| if (p.tag(owner) == .extended) {
                 const ext = p.data(owner).extended;
                 if (ext.opcode == .std_lang_value and ext.small == @backingInt(Inst.StdLangValue.pointer_size)) {
@@ -5774,7 +5809,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (depth >= 64) return error.ExpressionTooDeep;
             const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
             if (try s.localMemberValue(inst, field)) |value| break :blk value;
-            if (p.tag(inst) == .field_ptr_load) break :blk try s.importedString(base);
+            if (p.tag(inst) == .field_ptr_load) break :blk try s.importedData(base);
             if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "field_names")) {
                 if (try s.infoOwner(field.lhs)) |info| {
                     if (info != .struct_info) return error.TypeMismatch;
@@ -5786,7 +5821,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     break :blk .{ .pointer_attrs = try pointerAttrs(info) };
                 }
             }
-            const obj = try s.localAt(field.lhs, depth + 1) orelse break :blk try s.importedString(base);
+            const obj = try s.localAt(field.lhs, depth + 1) orelse break :blk try s.importedData(base);
             const name = p.zir.nullTerminatedString(field.field_name_start);
             if (obj == .sequence and !obj.sequence.array and std.mem.eql(u8, name, "ptr")) break :blk .{ .slice_ptr = obj.sequence.many() };
             if (obj == .tagged_field) return try s.loadVariant(obj, name);
@@ -6490,10 +6525,19 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) !void {
     try s.memoryLoop(seq, .{ .fill = fill }, false);
 }
 
-fn factoryLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Local {
+fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Local {
     const p = &s.file.program;
     const ref = try p.typeOperand(ty);
     const target = ref.toIndex() orelse return null;
+    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    const name = p.zir.nullTerminatedString(field.field_name_start);
+    var fields: [names.max_fields][]const u8 = undefined;
+    if (names.read(&p.zir, ref, name, &fields) catch null) |path| {
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        if (try s.importedDecl(path, &reached)) |bound| {
+            if (try s.fileLiteral(bound, reached.items)) |value| return value;
+        }
+    }
     const e = if (p.tag(target) == .call or p.tag(target) == .field_call) blk: {
         const owner = try s.typeBinding(ty);
         if (owner != .factory) return null;
@@ -6510,8 +6554,6 @@ fn factoryLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?L
     const factory = e.factory.?;
     const file = e.factory_file orelse s.file;
     const owner = &file.program;
-    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    const name = p.zir.nullTerminatedString(field.field_name_start);
     const index = try owner.findMember(.local, owner.zir.getStructDecl(e.owner).decls, name) orelse return error.MissingMember;
     const decl = owner.zir.getDeclaration(index);
     if (file != s.file and !decl.is_pub) return error.PrivateFunction;
@@ -6543,12 +6585,16 @@ fn factoryLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?L
     // Like a factory call, re-evaluate the member on edits even when its
     // value changes without changing the record layout.
     try s.visit(reached.items);
+    const result = try s.emitLiteral(.{ .file = file, .decl = decl, .symbol = e.prefix, .enclosing = e, .instance = &.{} }, record, literal, depth);
+    return result;
+}
 
+fn emitLiteral(s: *Sema, source: Files.Decl, record: *const Program.Record, literal: aggregate.StructInit, depth: u32) !Local {
     // Field operands and captures belong to the declaration's ZIR, not
     // the caller's locals. Emit fresh storage and its reads in the caller.
-    var child = init(s.arena, s.symbols, s.files, .{ .file = file, .decl = decl, .symbol = e.prefix, .enclosing = e, .instance = &.{} }, s.evaluation);
+    var child = init(s.arena, s.symbols, s.files, source, s.evaluation);
     child.inline_line = s.debugLine();
-    child.baseline = decl.src_node;
+    child.baseline = source.decl.src_node;
     child.location = s.location;
     child.resumeOutput(s);
     child.reads = s.reads;
@@ -6571,7 +6617,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         return copy;
     }
     switch (p.tag(i)) {
-        .decl_literal => return if (!s.locals.contains(rhs)) s.factoryLiteral(ty, i, 0) else null,
+        .decl_literal => return if (!s.locals.contains(rhs)) s.declLiteral(ty, i, 0) else null,
         .bitcast => return s.arrayBitCast(ty, i),
         .struct_init_empty_result => return try s.emptyAggregate(ty, null, 0),
         .splat => return s.arraySplat(ty, i, 0),
@@ -13675,10 +13721,13 @@ fn processField(obj: Local, name: []const u8) !Local {
     return .{ .process = value };
 }
 
-fn importedString(s: *Sema, ref: Inst.Ref) !?Local {
+fn importedData(s: *Sema, ref: Inst.Ref) !?Local {
     var fields: [names.max_fields][]const u8 = undefined;
     var target = names.read(&s.file.program.zir, ref, null, &fields) catch return null;
-    var binding = try s.bindData(target, s.next_order) orelse return null;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    const found = try s.importedDecl(target, &reached) orelse return null;
+    if (try s.fileLiteral(found, reached.items)) |local| return local;
+    var binding = try s.dataBinding(target, .lexical, s.next_order, found.file.declaration(found.index orelse return null), reached) orelse return null;
     target.fields = try s.arena.dupe([]const u8, target.fields);
     binding.dependency.target = target;
     const value = try s.dataLocal(binding);
