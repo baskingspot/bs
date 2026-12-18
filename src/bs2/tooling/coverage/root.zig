@@ -1,5 +1,8 @@
 //! Compile each behavior file as a separate test root. Only --execute runs code.
-//! zig build coverage-bs2 -- [--individual|--execute] [behavior-directory]
+//! zig build coverage-bs2 -- [--individual|--execute [--jsonl]] [behavior-directory]
+//! --jsonl replaces the summary with one JSON object per inventoried test.
+//! Compare (path relative to the sweep, runner name). If ZIR discovery fails,
+//! #N identifies the zero-based top-level test in source order instead.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -130,6 +133,18 @@ const Root = struct {
     syntax: *const Session.Syntax,
     std_syntax: *StdSyntax,
     outcomes: ?*Outcomes = null,
+    jsonl: ?*Io.Writer = null,
+
+    fn record(root: Root, name: []const u8, result: []const u8, blocker: ?anyerror) !void {
+        const out = root.jsonl orelse return;
+        try std.json.Stringify.value(.{
+            .path = root.path,
+            .name = name,
+            .result = result,
+            .blocker = if (blocker) |err| @errorName(err) else null,
+        }, .{}, out);
+        try out.writeByte('\n');
+    }
 
     fn dependency(root: Root, dep: []const u8) ![:0]u8 {
         const relative = Session.stdRelative(dep);
@@ -169,7 +184,11 @@ const Root = struct {
             },
         }
         if (root.outcomes) |outcomes| {
-            if (tests.len == 1 and tests[0].isRoot()) outcomes.getPtr(try execute(root.io, image)).* += 1;
+            if (tests.len == 1 and tests[0].isRoot()) {
+                const outcome = try execute(root.io, image);
+                outcomes.getPtr(outcome).* += 1;
+                try root.record(tests[0].name, @tagName(outcome), null);
+            }
         }
         return .linked;
     }
@@ -183,10 +202,6 @@ const Individual = struct {
 
     fn retry(r: *Individual, arena: Allocator, root: Root, count: usize) !void {
         const zir = &root.syntax.zir;
-        if (zir.hasCompileErrors()) {
-            r.unisolated += count;
-            return;
-        }
         var scratch = std.heap.ArenaAllocator.init(root.gpa);
         defer scratch.deinit();
         const tests = try runner.discoverFile(scratch.allocator(), zir, 0, Dir.path.basename(root.path), &.{});
@@ -202,6 +217,7 @@ const Individual = struct {
                 .blocked => |err| {
                     if (err == error.TestNotFound) return error.DiscoveryMismatch;
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try root.record(t.name, "blocked", err);
                     r.blocked += 1;
                     const entry = try r.blockers.getOrPut(arena, @errorName(err));
                     if (!entry.found_existing) entry.value_ptr.* = .{
@@ -224,6 +240,7 @@ const Mode = enum { files, individual, execute };
 const Report = struct {
     std_syntax: StdSyntax = .{},
     mode: Mode = .files,
+    jsonl: ?*Io.Writer = null,
     individual: Individual = .{},
     outcomes: Outcomes = .initFill(0),
     empty: usize = 0,
@@ -272,6 +289,7 @@ const Report = struct {
             .syntax = &.{ .tree = tree, .zir = zir },
             .std_syntax = &r.std_syntax,
             .outcomes = if (r.mode == .execute) &r.outcomes else null,
+            .jsonl = r.jsonl,
         };
         switch (try root.link(count, .{ .filters = &.{} })) {
             .linked => {
@@ -285,9 +303,20 @@ const Report = struct {
                     return;
                 }
             },
-            .blocked => |err| try r.block(arena, path, n, err),
+            .blocked => |err| {
+                try r.block(arena, path, n, err);
+                if (r.mode == .files or count == null) return;
+                if (zir.hasCompileErrors()) {
+                    r.individual.unisolated += n;
+                    if (r.jsonl != null) for (0..n) |i| {
+                        var buf: [32]u8 = undefined;
+                        try root.record(try std.mem.print(&buf, "#{d}", .{i}), "unisolated", err);
+                    };
+                    return;
+                }
+            },
         }
-        if (r.mode != .files and count != null) try r.individual.retry(arena, root, n);
+        try r.individual.retry(arena, root, n);
     }
 
     fn write(r: *Report, out: *Io.Writer) !void {
@@ -342,7 +371,12 @@ pub fn main(init: std.process.Init) !void {
     const first = if (args.len > 1) args[1] else "";
     const mode: Mode = if (std.mem.eql(u8, first, "--execute")) .execute else if (std.mem.eql(u8, first, "--individual")) .individual else .files;
     if (mode == .execute and !native) return error.RequiresX86_64Linux;
-    const rest = args[1 + @as(usize, @intFromBool(mode != .files)) ..];
+    var rest = args[1 + @as(usize, @intFromBool(mode != .files)) ..];
+    const jsonl = rest.len != 0 and std.mem.eql(u8, rest[0], "--jsonl");
+    if (jsonl) {
+        if (mode != .execute) return error.ExpectedExecute;
+        rest = rest[1..];
+    }
     if (rest.len > 1) return error.ExpectedBehaviorDirectory;
     const dir = try Dir.cwd().openDir(init.io, if (rest.len == 1) rest[0] else "upstream/test/behavior", .{ .iterate = true });
     defer dir.close(init.io);
@@ -355,12 +389,12 @@ pub fn main(init: std.process.Init) !void {
     }
     if (paths.items.len == 0) return error.NoZigFiles;
     std.mem.sort([]const u8, paths.items, {}, lessThan);
-    var report: Report = .{ .mode = mode };
-    defer report.std_syntax.deinit(std.heap.smp_allocator);
-    for (paths.items) |path| try report.measure(arena, std.heap.smp_allocator, init.io, dir, path);
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
-    try report.write(&stdout.interface);
+    var report: Report = .{ .mode = mode, .jsonl = if (jsonl) &stdout.interface else null };
+    defer report.std_syntax.deinit(std.heap.smp_allocator);
+    for (paths.items) |path| try report.measure(arena, std.heap.smp_allocator, init.io, dir, path);
+    if (!jsonl) try report.write(&stdout.interface);
     try stdout.interface.flush();
 }
 
@@ -506,14 +540,16 @@ test "execute isolates linked siblings across traps and retries blocked files" {
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var report: Report = .{ .mode = .execute };
+    var rows = Io.Writer.Allocating.init(arena.allocator());
+    var report: Report = .{ .mode = .execute, .jsonl = &rows.writer };
     defer report.std_syntax.deinit(testing.allocator);
+    try tmp.dir.createDir(testing.io, "sub", .default_dir);
     const cases = [_]Session.Source{
         .{ .path = "single.zig", .bytes = "pub fn f() u8 { return 42; } test {}" },
-        .{ .path = "whole.zig", .bytes =
+        .{ .path = "sub/single.zig", .bytes =
         \\test { unreachable; }
         \\test { return error.SkipZigTest; }
-        \\test "fail" { return error.Fail; }
+        \\test "fail\n\"" { return error.Fail; }
         },
         .{ .path = "mixed.zig", .bytes =
         \\const dep = @import("single.zig");
@@ -530,4 +566,14 @@ test "execute isolates linked siblings across traps and retries blocked files" {
     try report.write(&out.writer);
     try testing.expect(std.mem.find(u8, out.written(), "Executed from whole-file singletons: 1; from exact retries: 5\n") != null);
     try testing.expect(std.mem.find(u8, out.written(), "3/7 passed, 1 failed, 1 skipped, 1 trapped, 0 timed out, 0 invalid results\nNot run: 1 blocked, 0 not isolated\n") != null);
+    try testing.expectEqualStrings(
+        \\{"path":"single.zig","name":"single.test_0","result":"pass","blocker":null}
+        \\{"path":"sub/single.zig","name":"single.test_0","result":"trap","blocker":null}
+        \\{"path":"sub/single.zig","name":"single.test_1","result":"skip","blocker":null}
+        \\{"path":"sub/single.zig","name":"single.test.fail\n\"","result":"fail","blocker":null}
+        \\{"path":"mixed.zig","name":"mixed.test.prefix","result":"pass","blocker":null}
+        \\{"path":"mixed.zig","name":"mixed.test.prefix longer","result":"pass","blocker":null}
+        \\{"path":"mixed.zig","name":"mixed.test.blocked","result":"blocked","blocker":"ComptimeError"}
+        \\
+    , rows.written());
 }
