@@ -81,6 +81,7 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     for (initial) |a| {
         if (a.weak != null) return error.UnsupportedObject;
         try r.define(a.name, .code);
+        for (a.aliases orelse &.{}) |alias| try r.define(alias, .code);
     }
     try r.atoms.appendSlice(r.out, initial);
     var work: std.ArrayList([]const u8) = .empty;
@@ -312,6 +313,11 @@ const Resolver = struct {
                 if (member.order.member == 0 and !r.symbols.contains(f.name)) try r.define(f.name, .weak);
                 name = try r.out.print(":weak:{d}", .{atom_index});
             } else try r.define(f.name, .code);
+            const aliases = try r.out.alloc([]const u8, f.aliases.len);
+            for (f.aliases, aliases) |sym, *alias| {
+                alias.* = std.mem.sliceTo(reader.strings[sym.name..], 0);
+                try r.define(alias.*, .code);
+            }
             if (reader.text_offsets) {
                 // For text, the section index names the first contiguous span.
                 const slot = try sections.getOrPut(r.gpa, f.section);
@@ -372,6 +378,7 @@ const Resolver = struct {
             if (atom_index == r.atoms.items.len) _ = try r.atoms.addOne(r.out);
             r.atoms.items[atom_index] = .{
                 .name = name,
+                .aliases = aliases,
                 .weak = if (f.weak) .shadowed else null,
                 .code = relaxed orelse f.code,
                 .calls = refs[0..count],
@@ -549,6 +556,9 @@ const Resolver = struct {
                 if (f.weak) {
                     _ = try r.rememberFallback(f.name, input, false);
                 } else if (!f.private and try r.remember(f.name, input)) return input;
+                for (f.aliases) |sym| {
+                    if (try r.remember(std.mem.sliceTo(reader.strings[sym.name..], 0), input)) return input;
+                }
             }
             for (reader.symbols) |sym| {
                 const name = try reader.dataName(sym) orelse continue;

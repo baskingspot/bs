@@ -127,6 +127,7 @@ const Layout = struct {
             if (a.weak != null) return error.UnsupportedRelocation;
             if (a.code.len > std.math.maxInt(u32) - code) return error.ImageTooLarge;
             try l.add(gpa, a.name, text, code, a.code.len);
+            for (a.aliases orelse &.{}) |alias| try l.add(gpa, alias, text, code, a.code.len);
             try l.dwarf.addFiles(gpa, a);
             code += a.code.len;
             refs += a.calls.len; // Each field occupies four disjoint bytes.

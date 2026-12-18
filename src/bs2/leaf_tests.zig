@@ -6,6 +6,7 @@ pub const source = @import("common/source/root.zig");
 pub const target = @import("common/target/root.zig");
 pub const half = @import("compiler/half/root.zig");
 pub const memory = @import("compiler/memory/root.zig");
+pub const module_asm = @import("compiler/module_asm/root.zig");
 pub const types = @import("compiler/types/root.zig");
 pub const value_flow = @import("compiler/value_flow/root.zig");
 pub const toolchain = @import("driver/toolchain/root.zig");

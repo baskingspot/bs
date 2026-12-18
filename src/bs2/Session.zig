@@ -17,6 +17,7 @@ const frontend = @import("frontend");
 const import_path = @import("import_path");
 const ir = @import("ir");
 const namespace = @import("local_namespace");
+const module_asm = @import("module_asm");
 const objects = @import("objects");
 const scheduler = @import("scheduler");
 const Location = @import("source").Location;
@@ -92,6 +93,7 @@ const Unit = struct {
     // One runtime binding per relocation, followed by query-only dependencies.
     dependencies: []const Sema.Dependency,
     relocations: []TextReloc,
+    aliases: std.ArrayList([]const u8) = .empty,
     retention: Sema.Retention,
     evaluated: bool,
     state: Scheduler.State,
@@ -149,6 +151,7 @@ const Snapshot = struct {
         seen_nested: std.AutoHashMapUnmanaged(struct { usize, frontend.Zir.Inst.Index }, void) = .empty,
         checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index, enclosing: ?Files.Decl.Enclosing = null }) = .empty,
         checked: usize = 0,
+        assembly: module_asm.Symbols = .empty,
 
         fn addExport(q: *Queue, function: Files.Decl) !void {
             const slot = try q.work.getOrPut(q.scratch, function.symbol);
@@ -359,6 +362,9 @@ const Snapshot = struct {
                     try session.saveFailure(&sema, err);
                     return err;
                 };
+                for (evaluation.templates.items) |template| {
+                    try module_asm.parse(queue.scratch, &queue.assembly, try queue.scratch.dupe(u8, template));
+                }
                 try queue.follow(s, &sema, &targets);
             }
             const i = queue.next(s.units.count()) orelse break;
@@ -385,6 +391,7 @@ const Snapshot = struct {
                 // A leaf has no demands to replay. Its code and line rows
                 // must outlive the previous snapshot, even after a move.
                 var unit = old.?.*;
+                unit.aliases = .empty; // Rebind from this revision's file checks.
                 unit.file = file.path;
                 unit.source = source;
                 unit.line = decl.src_line + 1;
@@ -539,6 +546,11 @@ const Snapshot = struct {
                 .evaluated = sema.evaluations.items.len != 0,
                 .state = state,
             });
+        }
+        for (queue.assembly.keys(), queue.assembly.values()) |name, symbol| {
+            const target = try symbol.resolve(s.units.contains(name) or s.data.contains(name));
+            const unit = s.units.getPtr(target) orelse return error.MissingSymbol;
+            try unit.aliases.append(a, try a.dupe(u8, name));
         }
         try s.checkRetention(session, scratch);
         if (queue.selection != null) {
@@ -916,6 +928,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
             .name = name,
             .file = u.file,
             .calls = u.relocations,
+            .aliases = u.aliases.items,
             .line = u.line,
             .rows = u.rows,
             .code = u.state.done,

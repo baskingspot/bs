@@ -100,6 +100,8 @@ pub const Atom = struct {
     pub const Location = struct { offset: usize, file: []const u8, line: u32 };
 
     name: []const u8,
+    /// Additional global names for exactly this function's span.
+    aliases: ?[]const []const u8 = null,
     code: []const u8,
     /// Calls and data references in patch order.
     calls: []const TextReloc,
@@ -116,6 +118,9 @@ pub const Atom = struct {
 
     pub fn validate(a: Atom) !void {
         if (a.line == 0 or a.code.len == 0 or !validName(a.name)) return error.InvalidAtom;
+        for (a.aliases orelse &.{}) |alias| {
+            if (a.weak != null or !validName(alias) or std.mem.findScalar(u8, alias, ':') != null) return error.InvalidAtom;
+        }
         var prev: usize = 0;
         for (a.rows orelse &.{}) |row| {
             if (row.offset <= prev or row.offset >= a.code.len or row.line_delta > std.math.maxInt(u32) - a.line) return error.InvalidAtom;

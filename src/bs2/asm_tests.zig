@@ -5,6 +5,90 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const x86 = @import("x86.zig");
 
+test "selected module assembly binds an extern to the current export across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\extern fn alternate() u8;
+        \\export fn answer() u8 { return alternate(); }
+        \\export fn left() u8 { return 37; }
+        \\export fn right() u8 { return 81; }
+        \\comptime {
+        \\    if (@import("builtin").cpu.arch == .x86_64) {
+        \\        asm (".globl alternate;");
+        \\        asm (".type alternate, @function; .set alternate,
+    ;
+    const suffix = "\"); } else { asm (\"unsupported\"); } }";
+    inline for (.{ "left", "right" }, .{ 37, 81 }) |target, status| {
+        const image = try s.compile(prefix ++ target ++ suffix, "answer");
+        defer testing.allocator.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = status });
+    }
+    try testing.expectError(error.UnsupportedAssembly, s.begin(prefix ++ "left; nop" ++ suffix, "answer"));
+    try testing.expectError(error.UnsupportedAssembly, s.begin(prefix ++ "left;\\x00nop" ++ suffix, "answer"));
+    try testing.expectError(error.MissingSymbol, s.begin(prefix ++ "absent" ++ suffix, "answer"));
+    try testing.expectError(error.DuplicateSymbol, s.begin(
+        \\export fn answer() u8 { return 7; }
+        \\export fn other() u8 { return 9; }
+        \\comptime { asm (".globl answer; .type answer,@function; .set answer,other"); }
+    , "answer"));
+}
+
+test "object and archive preserve both global names for one function with a relocation" {
+    const gpa = testing.allocator;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("part.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\comptime { asm (
+        \\    \\.globl alternate
+        \\    \\.type alternate, @function
+        \\    \\.set alternate, original
+        \\); }
+        \\extern fn leaf() u8;
+        \\export fn original() u8 { return leaf() + 1; }
+    ));
+    try s.generate();
+    const obj = try s.finish();
+    defer gpa.free(obj);
+    try checkAlias(obj);
+    const lib = try Session.writeArchive(gpa, obj, &.{});
+    defer gpa.free(lib);
+    try s.begin(
+        \\extern fn alternate() u8;
+        \\export fn leaf() u8 { return 52; }
+        \\export fn answer() u8 { return alternate(); }
+    , "answer");
+    try s.generate();
+    const image = try s.finishWithInputs(&.{}, &.{.{ .name = "part.a", .bytes = lib }});
+    defer gpa.free(image);
+    try checkAlias(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 53 });
+}
+
+fn checkAlias(image: []const u8) !void {
+    const Elf = std.elf.Elf64;
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+    const sections = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+    var found: [2]?Elf.Sym = .{ null, null };
+    for (sections) |table| {
+        if (table.type != .SYMTAB) continue;
+        const strings = image[sections[table.link].offset..];
+        for (std.mem.bytesAsSlice(Elf.Sym, image[table.offset..][0..table.size])) |sym| {
+            const name = std.mem.sliceTo(strings[sym.name..], 0);
+            for ([_][]const u8{ "original", "alternate" }, &found) |want, *slot| {
+                if (!std.mem.eql(u8, name, want)) continue;
+                try testing.expect(slot.* == null and sym.info.bind == .GLOBAL and sym.info.type == .FUNC and sym.shndx != 0 and sym.size != 0);
+                slot.* = sym;
+            }
+        }
+    }
+    try testing.expect(found[0] != null and found[1] != null);
+    try testing.expectEqual(found[0].?.shndx, found[1].?.shndx);
+    try testing.expectEqual(found[0].?.value, found[1].?.value);
+    try testing.expectEqual(found[0].?.size, found[1].?.size);
+}
+
 test "@returnAddress in an inline function sees the enclosing caller's next instruction" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

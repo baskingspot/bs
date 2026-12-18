@@ -93,19 +93,20 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     var shadowed: usize = 0;
     for (atoms) |atom| {
         try atom.validate();
-        if (atom.code.len > std.math.maxInt(i32) - end or
-            atom.name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
-        const slot = try offsets.getOrPut(gpa, atom.name);
-        if (slot.found_existing or std.mem.eql(u8, atom.name, "_start")) return error.DuplicateSymbol;
-        slot.value_ptr.* = .{ .start = @intCast(end), .size = @intCast(atom.code.len) };
-        if (std.mem.eql(u8, atom.name, entry)) entry_file = atom.file;
+        if (atom.code.len > std.math.maxInt(i32) - end) return error.ImageTooLarge;
+        const aliases = atom.aliases orelse &.{};
+        for (0..aliases.len + 1) |i| {
+            const name = if (i == 0) atom.name else aliases[i - 1];
+            if (name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
+            const slot = try offsets.getOrPut(gpa, name);
+            if (slot.found_existing or std.mem.eql(u8, name, "_start")) return error.DuplicateSymbol;
+            slot.value_ptr.* = .{ .start = @intCast(end), .size = @intCast(atom.code.len) };
+            if (std.mem.eql(u8, name, entry)) entry_file = atom.file;
+            if (atom.weak != .shadowed) strings += name.len + 1;
+        }
         try dwarf.addFiles(gpa, atom);
         end += atom.code.len;
-        if (atom.weak == .shadowed) {
-            shadowed += 1;
-            continue;
-        }
-        strings += atom.name.len + 1;
+        if (atom.weak == .shadowed) shadowed += 1;
     }
     var sections: u16 = 7;
     var loaded = end;
@@ -138,7 +139,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     try dwarf.measure(atoms, cu_name);
     const shoff = std.mem.alignForward(usize, file_end, 8);
     const sym = shoff + sections * @sizeOf(Elf.Shdr);
-    const str = sym + (atoms.len - shadowed + data.len + 2) * @sizeOf(Elf.Sym);
+    const str = sym + (offsets.count() - shadowed + 2) * @sizeOf(Elf.Sym);
     const abbrev = str + strings;
     const info = abbrev + Dwarf.cu_abbrev.len;
     const line = info + dwarf.info_size;
@@ -290,6 +291,10 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         if (atom.weak == .selected) symbol.info.bind = .WEAK;
         try w.writeStruct(symbol, .little);
         name += atom.name.len + 1;
+        for (atom.aliases orelse &.{}) |alias| {
+            try w.writeStruct(function(name, pc, atom.code.len), .little);
+            name += alias.len + 1;
+        }
     }
     for (data) |d| {
         const at: usize = @intCast(offsets.get(d.name).?.start);
@@ -308,6 +313,10 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         if (atom.weak == .shadowed) continue;
         try w.writeAll(atom.name);
         try w.writeByte(0);
+        for (atom.aliases orelse &.{}) |alias| {
+            try w.writeAll(alias);
+            try w.writeByte(0);
+        }
     }
     for (data) |d| {
         try w.writeAll(d.name);

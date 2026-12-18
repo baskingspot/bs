@@ -1594,6 +1594,22 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     continue;
                 }
                 const block = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+                if (tree.fullAsm(stmt)) |node| {
+                    if (s.caller.decl.kind != .@"comptime" or s.runtime_depth != 0 or s.evaluation.depth != 1 or
+                        p.tag(block) != .extended) return error.UnsupportedAssembly;
+                    const ext = p.data(block).extended;
+                    if (ext.opcode != .@"asm" or ext.small != 0) return error.UnsupportedAssembly;
+                    const data = p.zir.extraData(Inst.Asm, ext.operand).data;
+                    if (data.src_node.toAbsolute(s.baseline) != stmt or data.clobbers != .none) return error.UnsupportedAssembly;
+                    // ZIR has no length for an escaped NUL in an asm string.
+                    // Decode quoted literals in full so no suffix is lost.
+                    const template = if (tree.nodeTag(node.ast.template) == .string_literal)
+                        try std.zig.string_literal.parseAlloc(s.evaluation.scratch, tree.tokenSlice(tree.nodeMainToken(node.ast.template)))
+                    else
+                        p.zir.nullTerminatedString(data.asm_source);
+                    try s.evaluation.templates.append(s.evaluation.scratch, template);
+                    continue;
+                }
                 if (try s.statementIf(block, stmt, null, depth)) return true;
             },
             .compile_error, .@"unreachable" => {

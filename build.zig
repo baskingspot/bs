@@ -171,6 +171,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("elf_relocatable", relocatable);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
+    bs2.addImport("module_asm", domains.add("compiler/module_asm"));
     bs2.addImport("value_flow", domains.add("compiler/value_flow"));
     inline for (.{ "enum_tags", "packed_value", "pointer_type", "vector_scan", "wide_literal" }) |name| {
         const module = domains.add("compiler/" ++ name);

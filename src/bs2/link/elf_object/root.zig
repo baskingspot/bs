@@ -12,7 +12,16 @@ const Elf = elf.Elf64;
 const mem = std.mem;
 const testing = std.testing;
 
-pub const Function = struct { name: []const u8, code: []const u8, calls: Calls, private: bool, section: u16, comdat: bool, weak: bool };
+pub const Function = struct {
+    name: []const u8,
+    aliases: []align(1) const Elf.Sym,
+    code: []const u8,
+    calls: Calls,
+    private: bool,
+    section: u16,
+    comdat: bool,
+    weak: bool,
+};
 pub const Call = struct {
     target: []const u8,
     /// First byte of the patch, relative to Function.code.
@@ -416,6 +425,19 @@ pub const Reader = struct {
                 s.flags.shf.COMPRESSED) return error.UnsupportedObject;
             const text = try range(r.bytes, s.offset, s.size);
             var code = try range(text, sym.value, sym.size);
+            // Consecutive strong definitions of the exact same function
+            // share one span, including its relocations and line records.
+            const rest = r.remaining;
+            if (sym.info.bind == .GLOBAL and !s.flags.shf.GROUP) {
+                for (rest) |alias| {
+                    if (alias.info.type != .FUNC or alias.info.bind != .GLOBAL or alias.shndx != sym.shndx or
+                        alias.value != sym.value or alias.size != sym.size) break;
+                    if (alias.name >= r.strings.len or r.strings[alias.name] == 0) return error.InvalidObject;
+                    if (@as(u8, @bitCast(alias.other)) != 0 or @as(u8, @bitCast(sym.other)) != 0) return error.UnsupportedObject;
+                    r.remaining = r.remaining[1..];
+                }
+            }
+            const aliases = rest[0 .. rest.len - r.remaining.len];
             if (r.split) {
                 if (sym.value != 0 or sym.size != text.len) return error.UnsupportedObject;
                 r.previous_end = 0;
@@ -440,7 +462,7 @@ pub const Reader = struct {
                 .base = sym.value,
                 .code = code,
             };
-            return .{ .name = name, .code = code, .calls = calls, .private = private, .section = sym.shndx, .comdat = s.flags.shf.GROUP, .weak = sym.info.bind == .WEAK };
+            return .{ .name = name, .aliases = aliases, .code = code, .calls = calls, .private = private, .section = sym.shndx, .comdat = s.flags.shf.GROUP, .weak = sym.info.bind == .WEAK };
         }
         if (r.helpers) |locals| if (locals.len != 0) return error.UnsupportedObject;
         if (r.relas.len != 0) return error.UnsupportedRelocation;
@@ -705,8 +727,8 @@ test "borrow exact symbol extents, excluding padding and non-definitions" {
     const first = (try r.next()).?;
     const second = (try r.next()).?;
     try testing.expectEqual(null, try r.next());
-    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false, .weak = false }, first);
-    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false, .weak = false }, second);
+    try testing.expectEqualDeep(Function{ .name = "one", .aliases = &.{}, .code = "\x90\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false, .weak = false }, first);
+    try testing.expectEqualDeep(Function{ .name = "two", .aliases = &.{}, .code = "\x31\xc0\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false, .weak = false }, second);
     try testing.expect(second.code.ptr == b[67..].ptr);
     try testing.expect(first.name.ptr == b[71..].ptr);
 }
