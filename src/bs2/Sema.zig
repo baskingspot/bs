@@ -32682,14 +32682,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (named.packed_result) |ty| {
             if (g.wrapper != .plain) return error.UnsupportedSignature;
             sig.result = .{ .scalar = .{ .integer = ty.carrier() } };
-        } else if (!ordinary and g.wrapper == .plain and g.result == .type_call) {
+        } else if (g.wrapper == .plain and g.result == .type_call) {
             const ty = named.computedType(decl.decl, g.result.type_call, instance) catch |err| return s.signatureFailure(decl, .result, err);
             if (ty == .type_value and ty.type_value == .vector) {
                 named.vector_result = ty.type_value.vector;
+                if (ordinary) inline_only = true;
                 kind = if (s.evaluation.depth == 0) .inline_vector else .vector;
             } else {
                 sig.result = named.runtimeResult(ty) catch |err| return s.signatureFailure(decl, .result, err);
-                if (sig.result == .extended and slots == 0) kind = .extended_float;
+                if (!ordinary and sig.result == .extended and slots == 0) kind = .extended_float;
             }
         } else sig.specializeResult(callee, decl.decl, g, &named, context) catch |err| return s.signatureFailure(decl, .result, err);
     };

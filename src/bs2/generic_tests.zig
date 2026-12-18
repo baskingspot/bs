@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "computed result follows the scalar or vector shape of a runtime argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Shape(comptime T: type, comptime Lane: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .vector => |v| @Vector(v.len, Lane),
+        \\        else => Lane,
+        \\    };
+        \\}
+        \\fn sign(x: anytype) Shape(@TypeOf(x), bool) {
+        \\    const I = Shape(@TypeOf(x), i32);
+        \\    const zero: I = if (@typeInfo(I) == .vector) @splat(0) else 0;
+        \\    return @as(I, @bitCast(x)) < zero;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!sign(@as(f32, -0.0)) or sign(@as(f32, 0.0))) return 1;
+        \\    const v = sign(@as(@Vector(4, f32), .{ -0.0, 0.0, 3.25, -2.5 }));
+        \\    if (!v[0] or v[1] or v[2] or !v[3]) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "optional pointer factory fields retain the caller's recursive type without laying it out" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
