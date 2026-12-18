@@ -15,14 +15,24 @@ pub const Declaration = struct {
 
     pub fn fieldSpan(decl: Declaration, tree: *const frontend.Ast, index: usize) frontend.Ast.Span {
         var buf: [2]frontend.Ast.Node.Index = undefined;
-        const member = tree.fullContainerDecl(&buf, decl.node).?.ast.members[index];
-        return tree.nodeToSpan(tree.fullContainerField(member).?.ast.value_expr.unwrap() orelse member);
+        var n: usize = 0;
+        for (tree.fullContainerDecl(&buf, decl.node).?.ast.members) |member| {
+            const field = tree.fullContainerField(member) orelse continue;
+            if (n == index) return tree.nodeToSpan(field.ast.value_expr.unwrap() orelse member);
+            n += 1;
+        }
+        unreachable;
     }
 };
 
 pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
     const decl = zir.getEnumDecl(owner);
-    if (decl.nonexhaustive or decl.decls.len != 0 or decl.captures.len != 0 or decl.field_names.len == 0) return error.UnsupportedEnum;
+    if (decl.nonexhaustive or decl.captures.len != 0 or decl.field_names.len == 0) return error.UnsupportedEnum;
+    // Lazy members don't affect the tags. Don't skip comptime blocks.
+    for (decl.decls) |i| {
+        const member = zir.getDeclaration(i);
+        if (member.kind != .@"const" or member.linkage != .normal) return error.UnsupportedEnum;
+    }
     return .{
         .node = decl.src_node,
         .tag = if (decl.tag_type_body) |body| try result(zir, body) else null,

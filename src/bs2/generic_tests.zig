@@ -30,6 +30,72 @@ test "generic floats preserve precision and signed zero across specializations" 
     }
 }
 
+test "array borrows replay with resolved options and signed float keys" {
+    const head = "fn pick(comptime x: f32, p: *const [2]u8, comptime o: struct { last: bool = ";
+    const tail =
+        \\ }) u8 {
+        \\    if (o.last) return p[1];
+        \\    if (@as(u32, @bitCast(x)) != 0) return p[0];
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(0.0, "AZ", .{}) + pick(-0.0, "AZ", .{ .last = false }) + pick(-0.0, "AZ", .{ .last = true });
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ head ++ "false" ++ tail, 156, 4, 0 },
+        .{ "const pad = 1;\n" ++ head ++ "false" ++ tail, 156, 4, 4 },
+        .{ head ++ "true" ++ tail, 245, 4, 0 },
+    });
+}
+
+test "comptime fields specialize by resolved value and replay changed defaults" {
+    const head =
+        \\const Mode = enum { low, high };
+        \\fn score(comptime o: struct { label: ?[]const u8 = null, mode: Mode =
+    ;
+    const tail =
+        \\, n: u8 = 7, enabled: bool = true }) u8 {
+        \\    if (o.label != null) return 1;
+        \\    if (o.enabled and o.mode == .high) return o.n;
+        \\    return 3;
+        \\}
+        \\export fn start() u8 {
+        \\    return score(.{}) + score(.{ .mode = .high, .n = 7 }) +
+        \\        score(.{ .n = 7, .mode = .high }) + score(.{ .label = "" }) + score(.{ .label = "x" });
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ head ++ ".high" ++ tail, 23, 4, 0 },
+        .{ "const pad = 123;\n" ++ head ++ ".high" ++ tail, 23, 4, 4 },
+        .{ head ++ ".low" ++ tail, 19, 5, 0 },
+    });
+}
+
+test "optional byte fields preserve the payload across edits and distinguish equal lengths" {
+    const prefix =
+        \\fn first(comptime o: struct { text: ?[]const u8 = null }, fallback: u8) u8 {
+        \\    if (o.text) |text| return text[0];
+        \\    return fallback;
+        \\}
+        \\export fn start() u8 { return first(.{}, 2) + first(.{ .text = "A" }, 0) + first(.{ .text =
+    ;
+    try checkRevisions(&.{
+        .{ prefix ++ "\"B\" }, 0); }", 133, 4, 0 },
+        .{ prefix ++ "\"A\" }, 0); }", 132, 3, 2 },
+    });
+}
+
+test "invalid option defaults fail even when overridden" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn read(comptime o: struct { n: u8 = ";
+    const suffix = " }) u8 { return o.n; } export fn start() u8 { return read(.{ .n = 6 }); }";
+    try tests.checkSource(&s, prefix ++ "255" ++ suffix, "start", 6);
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ "256" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "1" ++ suffix, "start", 6);
+}
+
 test "mixed generic arguments leave the seventh slot for the wide optional status" {
     const body =
         \\fn number(comptime T: type, x: T, y: f32) f64 {
@@ -117,6 +183,42 @@ test "function arguments specialize by declaration and forward through inline ca
     try tests.checkSource(&s, "const chosen = sub;\n" ++ body, "start", 47);
     try testing.expectEqual(5, s.committed.?.units.count());
     try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "comptime anytype forwards declarations and replays the selected callback" {
+    const body =
+        \\fn add(x: u8) u8 { return x + 3; }
+        \\fn sub(x: u8) u8 { return x - 3; }
+        \\fn apply(comptime op: anytype, x: u8) u8 { return op(x); }
+        \\inline fn pass(comptime op: anytype, x: u8) u8 { return apply(op, x); }
+        \\export fn start() u8 { return pass(add, 20) + pass(sub, 22) + pass(chosen, 8); }
+    ;
+    try checkRevisions(&.{
+        .{ "const chosen = add;\n" ++ body, 53, 5, 0 },
+        .{ "const chosen = sub;\n" ++ body, 47, 5, 4 },
+    });
+}
+
+test "comptime anytype delays generic callback specialization until the call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn boolNot(comptime T: type, rhs: T) T { return !rhs; }
+        \\fn unary(comptime op: anytype, rhs: bool) bool { return op(bool, rhs); }
+        \\export fn start() u8 { return if (unary(boolNot, false)) 42 else 1; }
+    , "start", 42);
+}
+
+test "comptime anytype keeps named integers distinct from callbacks" {
+    const body =
+        \\const n = 40;
+        \\fn pass(comptime x: anytype) u8 { return use(x); }
+        \\export fn start() u8 { return pass(n); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, body ++ "\nfn use(comptime x: anytype) u8 { return x + 2; }", "start", 42);
+    try testing.expectError(error.ExpectedFunction, s.compile(body ++ "\nfn use(comptime x: anytype) u8 { return x(2); }", "start"));
 }
 
 test "comptime calls keep callback identity with identical scalar words" {
@@ -695,6 +797,116 @@ test "generic instances follow demand, signatures and body edits" {
         .{ wide ++ one, 31, 2, 1 },
         .{ wide ++ both, 45, 3, 1 },
     });
+}
+
+test "private array borrows preserve extent and element type on replay" {
+    const head = "fn pick(comptime T: type, comptime n: usize, p: *const [n]T, i: usize) T { return p[i]; }\n";
+    const tail =
+        \\fn forward(p: *const [2]u16, i: usize) u16 {
+        \\    const copy = p.*;
+        \\    return pick(u16, 2, p, i) + copy[0];
+        \\}
+        \\export fn start() u16 {
+        \\    const data = [_]u16{ 300, 17, 25 };
+        \\    return forward(data[1..3], 1);
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ head ++ tail, 42, 3, 0 },
+        .{ "const pad = 1;\n" ++ head ++ tail, 42, 3, 3 },
+    });
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const call = "export fn start() u8 { return first(\"ab\"); }";
+    try tests.checkSource(&session, "fn first(p: *const [2]u8) u8 { return p[0]; }" ++ call, "start", 'a');
+    try testing.expectError(error.TypeMismatch, session.compile("fn first(p: *const [3]u8) u8 { return p[0]; }" ++ call, "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "export fn start() u8 { return pick(u8, 1, \"ab\", 0); }", "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "export fn start() i8 { return pick(i8, 2, \"ab\", 0); }", "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "inline fn f(s: []const u8) u8 { return pick(u8, 2, s, 0); } export fn start() u8 { return f(\"ab\"); }", "start"));
+}
+
+test "inline and ordinary calls keep mutable slices distinct from aliased const arrays" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    inline for (.{ "", "inline " }) |prefix| {
+        try tests.checkSource(&session, prefix ++
+            \\fn change(comptime T: type, dst: []T, src: *const [2]T, n: T) T {
+            \\    const before = src.*;
+            \\    dst[1] = n;
+            \\    return before[1] + src[1];
+            \\}
+            \\export fn start() u8 {
+            \\    var a = [_]u8{ 9, 4, 12 };
+            \\    const sum = change(u8, a[1..], a[1..3], 15);
+            \\    return sum + a[2];
+            \\}
+        , "start", 42);
+        try testing.expectError(error.TypeMismatch, session.begin(prefix ++
+            \\fn forward(src: *const [2]u8) void { write(src); }
+            \\fn write(dst: []u8) void { dst[0] = 1; }
+            \\export fn start() u8 { forward("ab"); return 0; }
+        , "start"));
+    }
+}
+
+test "array pointer and trailing scalar fit in the final two private slots" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(
+        \\fn last(_: []const u8, _: []const u8, _: []const u8, _: []const u8,
+        \\    _: []const u8, _: []const u8, _: []const u8, p: *const [2]u8, n: u8) u8 {
+        \\    return p[1] + n;
+        \\}
+        \\export fn start() u8 { return last("", "", "", "", "", "", "", "a!", 9); }
+    , "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "dereferencing a borrowed array snapshots it before a write through another pointer" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn read(a: *const [2]u8, p: *u8) u8 {
+        \\    const before = a.*;
+        \\    p.* = 21;
+        \\    if (@as(u16, @bitCast(before)) != 0x1401) return 0;
+        \\    return before[1] + a.*[1];
+        \\}
+        \\fn first(p: *const [2]u8) u8 { return p[0]; }
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 1, 20 };
+        \\    return read(&a, &a[1]) + first(&.{ 1, 9 });
+        \\}
+    , "start", 42);
+}
+
+test "checked subslices feed inline integer loads and imported enum literals" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const helper: Session.Source = .{ .path = "load.zig", .bytes =
+        \\const Order = @import("order.zig").Order;
+        \\pub inline fn load(comptime T: type, p: *const [@divExact(@typeInfo(T).int.bits, 8)]u8, order: Order) T {
+        \\    const n: T = @bitCast(p.*);
+        \\    return switch (order) { .keep => n, .swap => @byteSwap(n) };
+        \\}
+    };
+    const root =
+        \\const lib = @import("load.zig");
+        \\fn parse(s: []const u8) u16 {
+        \\    if (lib.load(u16, s[1..3], .swap) != 0x1234) return 1;
+        \\    return lib.load(u16, s[1..3], .keep);
+        \\}
+    ;
+    const order: Session.Source = .{ .path = "order.zig", .bytes = "pub const Order = enum { swap, keep, pub const other = 3; };" };
+    const full: Session.Source = .{ .path = "root.zig", .bytes = root ++ "\nexport fn start() u16 { return parse(\"a\\x12\\x34\"); }" };
+    try tests.checkFiles(&session, &.{ full, helper, order }, "start", 0x3412);
+    const changed: Session.Source = .{ .path = order.path, .bytes = "pub const Order = enum { keep, other };" };
+    try testing.expectError(error.MissingMember, session.compileFiles(&.{ full, helper, changed }, "start"));
+    const short: Session.Source = .{ .path = "root.zig", .bytes = root ++ "\nexport fn start() u16 { return parse(\"ab\"); }" };
+    try tests.checkFiles(&session, &.{ short, helper, order }, "start", error.OutOfBounds);
+    const odd: Session.Source = .{ .path = "root.zig", .bytes = "export fn start() u7 { return @import(\"load.zig\").load(u7, \"\", .keep); }" };
+    try testing.expectError(error.UnsupportedSignature, session.compileFiles(&.{ odd, helper, order }, "start"));
 }
 
 test "generic slices share an instance per element type across edits" {

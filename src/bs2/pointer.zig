@@ -12,6 +12,7 @@ pub const Passing = enum {
     value,
     slice,
     mutable_slice,
+    const_array,
     read_only,
     writable,
 

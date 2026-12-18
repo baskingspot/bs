@@ -144,7 +144,7 @@ pub const Decl = struct {
             .fixed => try name.writer.writeByte('f'),
             .void_value => try name.writer.writeByte('z'),
             .function => |key| try name.writer.print("F{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name }),
-            .inline_tuple => unreachable,
+            .inline_tuple, .inline_enum => unreachable,
             .tuple => |fields| {
                 try name.writer.writeByte('(');
                 for (fields) |field| switch (field) {
@@ -159,6 +159,19 @@ pub const Decl = struct {
             },
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .string => |bytes| try name.writer.print("s{x}:", .{bytes}),
+            .options => |options| {
+                try name.writer.writeByte('{');
+                for (options.fields) |field| {
+                    try name.writer.print("{d}:{s}=", .{ field.name.len, field.name });
+                    switch (field.value) {
+                        .boolean => |v| try name.writer.writeByte(if (v) 't' else 'f'),
+                        .integer => |v| try name.writer.print("i{d}:{d};", .{ @backingInt(v.ty), v.number }),
+                        .tag => |t| try name.writer.print("e{d}:{s}{d}:{s}", .{ t.owner.len, t.owner, t.member.len, t.member }),
+                        .optional_bytes => |v| if (v) |bytes| try name.writer.print("s{x}:", .{bytes}) else try name.writer.writeByte('n'),
+                    }
+                }
+                try name.writer.writeByte('}');
+            },
             .value_arg => |v| switch (v.ty) {
                 .optional => return error.UnsupportedSignature,
                 .float => |width| try name.writer.print("vr{d}:{d}", .{ @backingInt(width), v.bits }),

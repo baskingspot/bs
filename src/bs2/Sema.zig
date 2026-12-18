@@ -50,6 +50,7 @@ const Sequence = struct {
     ptr: ir.Ref,
     len: ir.Ref,
     array: bool,
+    array_ptr: bool = false,
     sentinel: bool = false,
     writer: Inst.Ref = .none,
     // Borrowed parameters and static data may escape. A view into this
@@ -103,6 +104,8 @@ const Local = union(enum) {
     overflow: struct { wrapped: Typed, flag: ir.Ref },
     record: RecordValue,
     comptime_record: *ComptimeRecord,
+    options: []const Program.Option,
+    optional_bytes: ?[]const u8,
     sequence: Sequence,
     tuple: []const Local,
 
@@ -114,12 +117,13 @@ const Local = union(enum) {
         return .{ .pointer = .{ .ty = ty.elem.scalar.integer, .ptr = ptr, .writable = ty.passing == .writable } };
     }
 
-    fn sliceParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, len: ir.Ref) Local {
+    fn sequenceParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, len: ir.Ref) Local {
         return .{ .sequence = .{
             .elem = ty.elem,
             .ptr = ptr,
             .len = len,
             .array = false,
+            .array_ptr = ty.passing == .const_array,
             .writer = if (ty.passing == .mutable_slice) param.toRef() else .none,
         } };
     }
@@ -586,13 +590,14 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     };
     const outer = s.outer orelse return null;
     const local = try outer.findLocal(ref) orelse return null;
-    if (local == .void_value or local == .function) return local;
+    if (local == .void_value or local == .function or local == .options or local == .optional_bytes) return local;
     if (local == .type_value or local == .enum_type or local == .enum_literal or local == .type_info or local == .int_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     // An empty sequence without a sentinel has no bytes to capture.
     // Give it storage in this interpreter rather than borrowing outer IR.
     if (local == .sequence and !local.sequence.sentinel and outer.knownInt(.typed(usize_type, local.sequence.len)) == 0) {
         var empty = try s.initArray(.{ .elem = local.sequence.elem, .operands = &.{} }, null, 0);
         empty.sequence.array = local.sequence.array;
+        empty.sequence.array_ptr = local.sequence.array_ptr;
         empty.sequence.writer = local.sequence.writer;
         try s.locals.put(s.arena, ref, empty);
         return empty;
@@ -763,6 +768,10 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
                     error.OutOfMemory => return err,
                     else => break,
                 };
+                // Option enum names were resolved in the caller's file.
+                if (decl.file != s.file) {
+                    for (sig.instance) |arg| if (arg == .options) return false;
+                }
                 const instance = try Program.Argument.clone(s.symbols, sig.instance);
                 const current = decl.file.program.function(decl.decl, instance) catch break;
                 if (!sig.eql(&current.signature)) break;
@@ -827,8 +836,8 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         try s.observeElement(ty.elem);
         const local: Local = if (ty.passing == .read_only or ty.passing == .writable)
             .borrowed(ty, try s.parameter(.qword))
-        else if (ty.passing.isSlice())
-            .sliceParameter(ty, param, try s.parameter(.qword), try s.parameter(.qword))
+        else if (ty.passing.isSlice() or ty.passing == .const_array)
+            .sequenceParameter(ty, param, try s.parameter(.qword), if (ty.passing.isSlice()) try s.parameter(.qword) else undefined)
         else switch (ty.elem) {
             .scalar => |scalar| Local.typed(scalar, try s.parameter(scalar.storage())),
             .record => |record| .{ .record = .{ .ty = record, .ptr = try s.parameter(.qword) } },
@@ -853,6 +862,11 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             }
             const local = s.locals.getPtr(param.toRef()) orelse continue;
             try s.bindKnown(local, words);
+        }
+    }
+    for (info.params, 0..) |param, index| {
+        if (info.signature.runtime(index) and info.signature.passing[index] == .const_array) {
+            s.locals.getPtr(param.toRef()).?.sequence.len = try s.coerce(.{ .literal = info.signature.parameter(index).array_len }, usize_type);
         }
     }
     try s.bindInstance(info.params, &info.signature, &tuples);
@@ -885,14 +899,12 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
         const local: Local = switch (arg) {
             .fixed, .inferred, .void_value => continue,
             .function => .{ .function = @intCast(index) },
+            .options => |o| .{ .options = o.fields },
             .inline_tuple, .tuple => .{ .tuple = tuples[index] },
+            .inline_enum => |name| try s.inlineEnum(params[index], name),
             .type_arg => |ty| .{ .type_value = ty },
             .literal => |n| .{ .integer = .{ .literal = n } },
-            .string => |bytes| blk: {
-                var local = try s.inlineString(.{ .literal = bytes });
-                local.sequence.sentinel = false;
-                break :blk local;
-            },
+            .string => |bytes| try s.comptimeBytes(bytes),
             .value_arg => |v| .typed(v.ty, try s.add(.{ .width = v.ty.storage(), .kind = .{ .constant = v.bits } })),
         };
         try s.locals.put(s.arena, params[index].toRef(), local);
@@ -1588,10 +1600,18 @@ fn bitCast(s: *Sema, value: Local, bits: u16) !ir.Ref {
 
 fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
     const p = &s.file.program;
-    // A mutable array's load can borrow its storage just for this cast.
-    // Returning the sequence from infer would alias ordinary array copies.
+    // A direct load can borrow storage for the cast. A named copy has
+    // already snapshotted the array, even though it shares the ZIR ref.
     const input = blk: {
-        if (ref.toIndex()) |i| if (p.tag(i) == .load) {
+        if (s.locals.get(ref)) |local| break :blk local;
+        if (ref.toIndex()) |i| if (p.tag(i) == .deref and s.pointerAt(p.data(i).un_node.operand) == null) {
+            const local = try s.localAt(p.data(i).un_node.operand, depth) orelse return error.TypeMismatch;
+            if (local != .sequence or !local.sequence.array_ptr) return error.TypeMismatch;
+            var array = local.sequence;
+            array.array = true;
+            array.array_ptr = false;
+            break :blk Local{ .sequence = array };
+        } else if (p.tag(i) == .load) {
             if (s.locals.get(p.data(i).un_node.operand)) |local| {
                 if (local == .sequence) break :blk local;
             }
@@ -1672,8 +1692,46 @@ fn castFloat(s: *Sema, value: Local, width: ir.Width) !ir.Ref {
     unreachable;
 }
 
-fn enumType(s: *Sema, i: Inst.Index) !*const Enum {
+// An inline argument's contextual type belongs to the callee. Resolve
+// plain aliases there, including across namespace imports. As with the
+// expanded body, these reads preclude signature-only replay.
+fn inlineEnum(s: *Sema, param: Inst.Index, name: []const u8) !Local {
     const p = &s.file.program;
+    const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+    var ref = try p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len));
+    var file = s.file;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    for (0..64) |_| {
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&file.program.zir, ref, null, &fields);
+        var origin: Files.Origin = .empty;
+        const bound = try s.files.bind(.scalar, s.arena, file, path, &reached, &origin);
+        file = bound.file;
+        const decl = bound.decl;
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
+        const body = decl.value_body orelse return error.UnsupportedSignature;
+        ref = try file.program.result(body);
+        const i = ref.toIndex() orelse return error.UnsupportedSignature;
+        if (body.len == 2 and body[0] == i and file.program.tag(i) == .extended and file.program.data(i).extended.opcode == .enum_decl) {
+            try s.visit(reached.items);
+            const e = try s.fileEnum(file, i);
+            const n = e.fields.get(name) orelse return error.MissingMember;
+            return .{ .enum_value = .{ .ty = e, .ref = try s.add(try s.constant(n, try e.runtimeTag())) } };
+        }
+        for (body[0 .. body.len - 1]) |inst| switch (file.program.tag(inst)) {
+            .import, .decl_val, .decl_ref, .ref, .field_ptr, .field_ptr_load => {},
+            else => return error.UnsupportedSignature,
+        };
+    }
+    return error.ExpressionTooDeep;
+}
+
+fn enumType(s: *Sema, i: Inst.Index) !*const Enum {
+    return s.fileEnum(s.file, i);
+}
+
+fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index) !*const Enum {
+    const p = &file.program;
     var decl = try enum_decl.read(&p.zir, i);
     const count: u32 = @intCast(decl.fields.names.len);
     const tag = if (decl.tag) |ref| tag: {
@@ -1694,7 +1752,7 @@ fn enumType(s: *Sema, i: Inst.Index) !*const Enum {
     while (decl.fields.next()) |field| {
         const n = if (field.value_body) |body| try p.integer(try enum_decl.result(&p.zir, body)) else next;
         if (field.value_body != null and !tag.fits(n)) {
-            s.report(s.file, decl.fieldSpan(&p.tree, field.idx), .{ .out_of_range = .{ .value = n, .bits = @intCast(tag.bits()), .signed = tag.signedness() == .signed } });
+            s.report(file, decl.fieldSpan(&p.tree, field.idx), .{ .out_of_range = .{ .value = n, .bits = @intCast(tag.bits()), .signed = tag.signedness() == .signed } });
             return error.OutOfRange;
         }
         // AstGen rejects duplicate decoded member names, including quoted ones.
@@ -1708,11 +1766,11 @@ fn enumType(s: *Sema, i: Inst.Index) !*const Enum {
         if (!tag.fits(n)) {
             var buf: [2]Ast.Node.Index = undefined;
             const arg = p.tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
-            s.report(s.file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' too large for type '{s}'", .{ n, p.tree.getNodeSource(arg) }) });
+            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' too large for type '{s}'", .{ n, p.tree.getNodeSource(arg) }) });
             return error.OutOfRange;
         }
         if (used.getOrPutAssumeCapacity(n).found_existing) {
-            s.report(s.file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' for field '{s}' already taken", .{ n, name }) });
+            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' for field '{s}' already taken", .{ n, name }) });
             return error.DuplicateEnumTag;
         }
     }
@@ -1899,11 +1957,27 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .from_backing_int => return s.fromBackingInt(i, depth),
         .ref, .ref_deref, .elem_ptr_node => return .{ .pointer = try s.pointerValue(ref, depth) },
+        .deref => blk: {
+            const operand = p.data(i).un_node.operand;
+            if (s.pointerAt(operand) != null) break :blk false;
+            const base = try s.localAt(operand, depth + 1) orelse return error.TypeMismatch;
+            if (base != .sequence or !base.sequence.array_ptr or base.sequence.sentinel or base.sequence.elem != .scalar) return error.TypeMismatch;
+            const seq = base.sequence;
+            const len = s.knownInt(.typed(usize_type, seq.len)) orelse return error.TypeMismatch;
+            const ptr = try s.stackSpace(try seq.elem.layout().array(@intCast(len)));
+            try s.snapshotArray(ptr, seq, @intCast(len));
+            return .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .local_storage = true } };
+        },
         .load => if (s.variables.contains(p.data(i).un_node.operand)) return s.loadVariable(p.data(i).un_node.operand) else false,
         .block_comptime => return s.comptimeValue(i),
         .optional_payload_safe, .optional_payload_unsafe => |tag| {
             const d = p.data(i);
             const value = try s.infer(d.un_node.operand, depth + 1, null);
+            if (value == .optional_bytes) {
+                if (value.optional_bytes) |bytes| return s.comptimeBytes(bytes);
+                s.report(s.file, p.tree.nodeToSpan(d.un_node.src_node.toAbsolute(s.baseline)), .{ .lowering = "unable to unwrap null" });
+                return error.ComptimeError;
+            }
             if (value != .optional) return error.TypeMismatch;
             const opt = value.optional;
             if (tag == .optional_payload_safe) {
@@ -1978,7 +2052,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return if (value == .type_value or value == .enum_type) value else error.TypeMismatch;
             }
             if (try pointer.decode(&p.zir, dest)) |ty| {
-                if (ty.passing.isSlice()) return .{ .sequence = try s.sliceArgument(cast.operand, try p.element(ty.elem), ty.passing == .mutable_slice, depth + 1) };
+                if (ty.passing.isSlice()) return .{ .sequence = try s.sequenceArgument(cast.operand, try p.element(ty.elem), ty.passing, depth + 1) };
                 const ptr = try s.pointerValue(cast.operand, depth);
                 return .{ .pointer = try ptr.coerceTo(try Program.intType(ty.elem), ty.passing == .writable) };
             }
@@ -1995,6 +2069,13 @@ fn stringLocal(s: *Sema, i: Inst.Index) !Local {
     const path = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(path) != .str) return error.UnsupportedExpression;
     return s.inlineString(try s.embed(p.data(path).str.get(p.zir)));
+}
+
+fn comptimeBytes(s: *Sema, bytes: []const u8) !Local {
+    var local = try s.inlineString(.{ .literal = bytes });
+    local.sequence.sentinel = false;
+    local.sequence.array_ptr = false;
+    return local;
 }
 
 fn inlineString(s: *Sema, str: String) !Local {
@@ -2039,6 +2120,7 @@ fn dataLocal(s: *Sema, binding: Binding) !Local {
         .ptr = ptr,
         .len = len,
         .array = kind == .data,
+        .array_ptr = kind == .string,
         .sentinel = kind == .string,
     } };
 }
@@ -2052,6 +2134,13 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     const inst = base.toIndex() orelse return null;
     return switch (p.tag(inst)) {
         .call, .field_call, .builtin_call => try s.lowerCall(inst, depth),
+        .ref_deref => blk: {
+            if (depth >= 64) return error.ExpressionTooDeep;
+            const local = try s.localAt(p.data(inst).un_node.operand, depth + 1) orelse return null;
+            if (local != .sequence or !local.sequence.array_ptr) return null;
+            break :blk local;
+        },
+        .optional_payload_safe, .optional_payload_unsafe => try s.infer(base, depth + 1, null),
         .str, .embed_file => try s.stringLocal(inst),
         .decl_val, .decl_ref => try s.dataLocal(try s.bindData(try p.declName(base), s.next_order) orelse return null),
         .elem_ptr_node, .slice_start, .slice_end => try s.lowerSubscript(inst, depth),
@@ -2498,6 +2587,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     view.ptr = try s.elementPtr(seq, start);
     view.len = len.value.ref;
     view.array = false;
+    view.array_ptr = (op == .slice_end or seq.array or seq.array_ptr) and s.knownInt(len) != null;
     view.sentinel = sentinel;
     return .{ .sequence = view };
 }
@@ -2538,7 +2628,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     const ty = seq.elem.scalar;
     // Snapshot both operands before entering the loop, even for an empty range.
     const input: union(enum) { fill: ir.Ref, copy: Sequence } = if (p.tag(inst) == .memcpy) blk: {
-        const src = try s.sliceArgument(bin.rhs, seq.elem, false, 0);
+        const src = try s.sequenceArgument(bin.rhs, seq.elem, .slice, 0);
         try s.checkCopy(seq, src);
         break :blk .{ .copy = src };
     } else .{ .fill = try s.scalarValue(ty, bin.rhs, 0) };
@@ -2609,7 +2699,7 @@ fn assignSlice(s: *Sema, store: Inst.Bin) !bool {
     const dst = (try s.lowerSubscript(slice, 0)).sequence;
     if (dst.writer == .none) return error.UnsupportedBody;
     const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
-    const ref = switch (p.tag(rhs)) {
+    const ref = if (s.locals.contains(store.rhs)) store.rhs else switch (p.tag(rhs)) {
         .load, .deref => p.data(rhs).un_node.operand,
         .array_init, .struct_init_empty => store.rhs,
         else => return error.UnsupportedBody,
@@ -2617,29 +2707,32 @@ fn assignSlice(s: *Sema, store: Inst.Bin) !bool {
     const value = try s.localAt(ref, 0) orelse return error.UnsupportedBody;
     if (value != .sequence) return error.TypeMismatch;
     const src = value.sequence;
-    if (p.tag(rhs) == .deref) {
-        const tag = p.tag(ref.toIndex() orelse return error.UnsupportedBody);
-        if (tag != .slice_start and tag != .slice_end) return error.UnsupportedBody;
+    if (ref != store.rhs and p.tag(rhs) == .deref) {
+        if (!src.array_ptr) return error.UnsupportedBody;
     } else if (!src.array) return error.TypeMismatch;
     if (!std.meta.eql(dst.elem, src.elem)) return error.TypeMismatch;
     const len = s.knownInt(.typed(usize_type, dst.len)) orelse return error.UnsupportedBody;
     const src_len = s.knownInt(.typed(usize_type, src.len)) orelse return error.UnsupportedBody;
     if (len != src_len) return error.TypeMismatch;
+    try s.snapshotArray(dst.ptr, src, @intCast(len));
+    return true;
+}
+
+fn snapshotArray(s: *Sema, dst: ir.Ref, src: Sequence, len: usize) !void {
     // Each element consumes two interpreter slots. Snapshot all loads
     // before emitting stores, since the two ranges can overlap.
     if (len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
-    const width = dst.elem.scalar.storage();
-    const size = dst.elem.layout().size;
+    const width = src.elem.scalar.storage();
+    const size = src.elem.layout().size;
     const first = s.values.items.len;
-    for (0..@as(usize, @intCast(len))) |index| {
+    for (0..len) |index| {
         const offset: u32 = @intCast(index * size);
         _ = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = src.ptr, .offset = offset } } });
     }
     for (first..s.values.items.len) |v| {
         const offset: u32 = @intCast((v - first) * size);
-        _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = dst.ptr, .offset = offset, .value = @intCast(v) } } });
+        _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = dst, .offset = offset, .value = @intCast(v) } } });
     }
-    return true;
 }
 
 fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
@@ -3623,7 +3716,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     errdefer s.conversionFailure(s.file, node);
     if (result == .slice) {
-        const seq = try s.sliceArgument(ref, result.slice.elem, result.slice.writable, depth + 1);
+        const seq = try s.sequenceArgument(ref, result.slice.elem, if (result.slice.writable) .mutable_slice else .slice, depth + 1);
         if (seq.local_storage) return error.UnsupportedBody;
         _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = seq.len } } });
         return s.endReturn(seq.ptr);
@@ -3770,6 +3863,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             const ref = p.data(cmp).un_node.operand;
             if (ref == .null_value) return .{ .known = false };
             const value = try s.infer(ref, depth + 1, null);
+            if (value == .optional_bytes) return .{ .known = value.optional_bytes != null };
             if (value != .optional) return error.TypeMismatch;
             // The payload instruction shares this operand. Never repeat a call.
             try s.locals.put(s.arena, ref, value);
@@ -3846,6 +3940,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
     if ((op == .eq or op == .neq) and (bin.lhs == .null_value or bin.rhs == .null_value)) {
         const value = try s.infer(if (bin.lhs == .null_value) bin.rhs else bin.lhs, depth + 1, null);
+        if (value == .optional_bytes) return .{ .known = (value.optional_bytes == null) == (op == .eq) };
         if (value != .optional) return error.TypeMismatch;
         return s.optionalCompare(op, value.optional);
     }
@@ -4286,7 +4381,7 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) Files.Decl {
     return file.declaration(file.program.decls.getIndex(key.name).?);
 }
 
-fn functionArgument(s: *Sema, arg: Inst.Ref, callee: *const Program, sig: *const Program.Signature, proto: Program.generic.Prototype) !*const Program.Argument.Callback {
+fn functionArgument(s: *Sema, arg: Inst.Ref) !*const Program.Argument.Callback {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const key = if (try s.findLocal(arg)) |local| blk: {
         if (local != .function) return error.TypeMismatch;
@@ -4301,13 +4396,93 @@ fn functionArgument(s: *Sema, arg: Inst.Ref, callee: *const Program, sig: *const
         key.* = .{ .file = decl.file.path, .name = decl.file.program.zir.nullTerminatedString(decl.decl.name) };
         break :blk key;
     };
-    // Recheck aliases, visibility and the expected prototype at the passing
-    // site. The specialized body can replay by source parameter position.
+    // Recheck aliases and visibility at the passing site. The specialized
+    // body can replay by source parameter position.
     try s.visit(reached.items);
-    const decl = s.callback(key);
-    const actual = try decl.file.program.function(decl.decl, &.{});
-    try sig.checkCallback(callee, proto, &actual.signature);
     return key;
+}
+
+fn optionValue(s: *Sema, body: []const Inst.Index, ref: Inst.Ref) !Program.Option.Value {
+    const p = &s.file.program;
+    const ty = try p.result(body);
+    if (Program.generic.optionalBytes(p.zir, body, ty)) {
+        if (ref == .null_value) return .{ .optional_bytes = null };
+        const i = ref.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(i) != .str) return error.TypeMismatch;
+        return .{ .optional_bytes = p.data(i).str.get(p.zir) };
+    }
+    if (ty.toIndex()) |index| {
+        if (body.len != 2 or body[0] != index) return error.UnsupportedSignature;
+        if (p.tag(index) == .decl_val) {
+            const owner = try p.declName(ty);
+            const e = try s.rootEnum(owner) orelse return error.UnsupportedSignature;
+            const i = ref.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(i) != .decl_literal) return error.TypeMismatch;
+            const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            const member = p.zir.nullTerminatedString(field.field_name_start);
+            if (!e.fields.contains(member)) return error.MissingMember;
+            return .{ .tag = .{ .owner = owner, .member = member } };
+        }
+    } else if (body.len != 1) return error.UnsupportedSignature;
+    if (ty == .bool_type) return switch (ref) {
+        .bool_true, .bool_false => .{ .boolean = ref == .bool_true },
+        else => error.TypeMismatch,
+    };
+    const int = try p.typeValue(ty).integer();
+    const n = try p.integer(ref);
+    if (!int.fits(n)) return error.OutOfRange;
+    return .{ .integer = .{ .ty = int, .number = n } };
+}
+
+fn optionArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, owner: Inst.Index) !Program.Argument {
+    const p = &s.file.program;
+    const decl = p.zir.getStructDecl(owner);
+    const count = decl.field_names.len;
+    const schema = try aggregate.fields(&p.zir, owner, try s.arena.alloc(aggregate.Field, count));
+    const i = arg.toIndex() orelse return error.TypeMismatch;
+    const supplied: []const aggregate.InitField = if (p.tag(i) == .struct_init_empty_result and p.data(i).un_node.operand == call.toRef()) &.{} else blk: {
+        const literal = try aggregate.structInit(&p.zir, i, try s.arena.alloc(aggregate.InitField, count));
+        if (literal.ty != call.toRef()) return error.TypeMismatch;
+        break :blk literal.fields;
+    };
+    const fields = try s.symbols.alloc(Program.Option, count);
+    var it = decl.iterateFields();
+    var used: usize = 0;
+    for (schema, fields) |field, *out| {
+        const ty = it.next().?.type_body;
+        var value: ?Program.Option.Value = null;
+        // Validate the declared default even when the caller replaces it.
+        if (field.default_body) |body| {
+            for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
+                .int, .negate, .str, .decl_literal => {},
+                else => return error.UnsupportedExpression,
+            };
+            value = try s.optionValue(ty, try p.result(body));
+        }
+        for (supplied) |item| {
+            if (!std.mem.eql(u8, item.name, field.name)) continue;
+            value = try s.optionValue(ty, item.operand);
+            used += 1;
+            break;
+        }
+        out.* = .{ .name = field.name, .value = value orelse return error.MissingMember };
+    }
+    if (used != supplied.len) return error.MissingMember;
+    return .{ .options = .{ .schema = p.tree.getNodeSource(decl.src_node), .fields = fields } };
+}
+
+fn inferredCallback(s: *Sema, arg: Inst.Ref) !?*const Program.Argument.Callback {
+    const i = arg.toIndex() orelse return null;
+    switch (s.file.program.tag(i)) {
+        .decl_val, .field_ptr_load, .param_comptime, .param_anytype_comptime => {},
+        else => return null,
+    }
+    // A name can also denote a scalar. Leave its initializer and
+    // dependencies to ordinary argument inference.
+    return s.functionArgument(arg) catch |err| switch (err) {
+        error.ExpectedName, error.ExpectedNamespace, error.ExpectedFunction, error.TypeMismatch => null,
+        else => return err,
+    };
 }
 
 fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Emitted {
@@ -4419,8 +4594,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
     // relocation, even when their result determines the instance.
     var inputs: [ir.max_arguments]ir.Ref = undefined;
     var tuples: [ir.max_arguments][]const Local = undefined;
-    var has_inline_tuple = false;
     var borrows_local = false;
+    var inline_only = false;
     var signed: std.bit_set.Static(ir.max_arguments) = .empty;
     var slots: u8 = skip;
     if (receiver) |obj| {
@@ -4433,16 +4608,37 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
         var inferred: ?ir.Ref = null;
         if (spec) |g| {
             const param = g.params[index];
+            if (expansion != null and !param.is_comptime and param.ty == .ref) {
+                if (param.ty.ref.toIndex()) |target_ty| if (callee.tag(target_ty) == .decl_val) {
+                    const literal = arg.toIndex() orelse return error.TypeMismatch;
+                    if (p.tag(literal) != .decl_literal) return error.UnsupportedSignature;
+                    const field = p.zir.extraData(Inst.Field, p.data(literal).pl_node.payload_index).data;
+                    if (field.lhs != i.toRef()) return error.TypeMismatch;
+                    instance[index] = .{ .inline_enum = p.zir.nullTerminatedString(field.field_name_start) };
+                    inline_only = true;
+                    continue;
+                };
+            }
             instance[index] = if (param.isTypeArgument())
                 .{ .type_arg = try s.boundType(arg) }
             else if (param.isStringArgument())
                 .{ .string = try s.stringArgument(arg, depth + 1) }
-            else if (param.ty == .prototype)
-                .{ .function = try s.functionArgument(arg, callee, &sig, param.ty.prototype) }
-            else if (sig.isVoid(param.ty)) blk: {
+            else if (param.ty == .prototype) blk: {
+                const key = try s.functionArgument(arg);
+                const callback_decl = s.callback(key);
+                const actual = try callback_decl.file.program.function(callback_decl.decl, &.{});
+                try sig.checkCallback(callee, param.ty.prototype, &actual.signature);
+                break :blk .{ .function = key };
+            } else if (param.ty == .options) blk: {
+                if (!param.is_comptime or callee != p) return error.UnsupportedSignature;
+                break :blk try s.optionArgument(i, arg, param.ty.options);
+            } else if (sig.isVoid(param.ty)) blk: {
                 if (try s.infer(arg, depth + 1, null) != .void_value) return error.TypeMismatch;
                 break :blk .void_value;
             } else if (param.ty == .any_type or sig.comptimeInt(param.ty)) blk: {
+                if (param.ty == .any_type and param.is_comptime) {
+                    if (try s.inferredCallback(arg)) |key| break :blk .{ .function = key };
+                }
                 const value = try s.inferArgument(i, arg, depth + 1);
                 if (value == .integer and value.integer == .literal) break :blk .{ .literal = value.integer.literal };
                 if (param.ty != .any_type) return error.TypeMismatch;
@@ -4451,7 +4647,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
                 if (value == .tuple) {
                     tuples[index] = value.tuple;
                     if (expansion != null) {
-                        has_inline_tuple = true;
+                        inline_only = true;
                         break :blk .inline_tuple;
                     }
                     const shape = try s.symbols.alloc(Program.Argument.Field, value.tuple.len);
@@ -4484,14 +4680,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
         if (ty.passing == .writable or ty.passing == .read_only) {
             const ptr = try s.pointerValue(arg, depth);
             inputs[slots] = (try ptr.coerceTo(ty.elem.scalar.integer, ty.passing == .writable)).ptr;
-        } else if (ty.passing.isSlice()) {
-            const seq = try s.sliceArgument(arg, ty.elem, ty.passing == .mutable_slice, depth + 1);
-            // A call may return any of its slice arguments. This keeps
+        } else if (ty.passing.isSlice() or ty.passing == .const_array) {
+            const seq = try s.sequenceArgument(arg, ty.elem, ty.passing, depth + 1);
+            // A call may return a view of any sequence argument. This keeps
             // caller validity independent of which arm the callee takes.
             borrows_local = borrows_local or seq.local_storage;
             inputs[slots] = seq.ptr;
-            slots += 1;
-            inputs[slots] = seq.len;
+            if (ty.passing.isSlice()) {
+                slots += 1;
+                inputs[slots] = seq.len;
+            } else if (s.knownInt(.typed(usize_type, seq.len)) != ty.array_len) return error.TypeMismatch;
         } else if (ty.elem == .record) {
             inputs[slots] = try s.recordOperand(arg, ty.elem.record, depth + 1);
         } else {
@@ -4526,7 +4724,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
         decl.instance = instance;
     } else if (spec) |g| {
         try sig.specializeResult(callee, g);
-        if (has_inline_tuple) decl.instance = instance else decl.instantiate(s.symbols, instance) catch return error.OutOfMemory;
+        if (inline_only) decl.instance = instance else decl.instantiate(s.symbols, instance) catch return error.OutOfMemory;
     }
     var result_ptr: ?ir.Ref = null;
     if (if (literal) null else sig.result.indirectLayout()) |layout| {
@@ -4537,7 +4735,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
     }
     // The interpreter gives inline calls their own frame. A nested call
     // can still decide whether a try returns before a compile error.
-    if (expansion != null and (literal or has_inline_tuple or s.evaluation.depth == 0 or s.query_depth != 0)) {
+    if (expansion != null and (literal or inline_only or s.evaluation.depth == 0 or s.query_depth != 0)) {
         // As for comptime, a signature alone cannot validate the caller's
         // machine code. Preserve namespace reachability without a relocation.
         if (s.inline_depth >= 16) return error.DepthExceeded;
@@ -4597,9 +4795,11 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Pro
     for (params, 0..) |param, index| {
         if (!sig.runtime(index)) continue;
         const ty = sig.parameter(index);
-        if (ty.passing.isSlice()) {
-            try child.locals.put(s.arena, param.toRef(), .sliceParameter(ty, param, inputs[slot], inputs[slot + 1]));
-            slot += 2;
+        if (ty.passing.isSlice() or ty.passing == .const_array) {
+            const fixed = ty.passing == .const_array;
+            const len = if (fixed) try child.coerce(.{ .literal = ty.array_len }, usize_type) else inputs[slot + 1];
+            try child.locals.put(s.arena, param.toRef(), .sequenceParameter(ty, param, inputs[slot], len));
+            slot += if (fixed) @as(usize, 1) else 2;
             continue;
         }
         if (ty.elem != .scalar) return error.UnsupportedSignature;
@@ -4653,7 +4853,7 @@ fn stringArgument(s: *Sema, arg: Inst.Ref, depth: u32) ![]const u8 {
         s.next_order += 1;
         return binding.dependency.kind.string.bytes();
     }
-    const seq = try s.sliceArgument(arg, .{ .scalar = .{ .integer = byte } }, false, depth);
+    const seq = try s.sequenceArgument(arg, .{ .scalar = .{ .integer = byte } }, .slice, depth);
     const ptr = s.values.items[seq.ptr].kind;
     if (ptr != .data) return error.RuntimeArgument;
     const dep = &s.bindings.items[ptr.data].dependency;
@@ -4662,7 +4862,7 @@ fn stringArgument(s: *Sema, arg: Inst.Ref, depth: u32) ![]const u8 {
     return dep.kind.string.bytes();
 }
 
-fn sliceArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool, depth: u32) !Sequence {
+fn sequenceArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.Passing, depth: u32) !Sequence {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     const address = switch (p.tag(i)) {
@@ -4674,15 +4874,22 @@ fn sliceArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         const operand = p.data(i).un_tok.operand.toIndex() orelse return error.TypeMismatch;
         if (p.tag(operand) == .coerce_ptr_elem_ty) base = p.zir.extraData(Inst.Bin, p.data(operand).pl_node.payload_index).data.rhs;
     }
-    // In &.{}, only the destination slice supplies the element type.
+    // In &.{ ... }, only the destination supplies the element type.
     const value = if (p.tag(i) == .struct_init_empty_ref_result)
         try s.initArray(.{ .elem = elem, .operands = &.{} }, null, depth)
-    else
-        try s.localAt(base, depth) orelse return error.TypeMismatch;
+    else if (p.tag(i) == .array_init_ref) blk: {
+        const init_value = try p.arrayInit(i);
+        if (p.tag(init_value.ty.toIndex().?) == .validate_array_init_ref_ty)
+            break :blk try s.initArray(.{ .elem = elem, .operands = init_value.operands }, null, depth);
+        break :blk try s.aggregateInit(i, depth, null);
+    } else try s.localAt(base, depth) orelse return error.TypeMismatch;
     if (value != .sequence or value.sequence.array != address or !std.meta.eql(value.sequence.elem, elem)) return error.TypeMismatch;
+    const writable = passing == .mutable_slice;
     if (writable and value.sequence.writer == .none) return error.TypeMismatch;
+    if (passing == .const_array and !address and !value.sequence.array_ptr) return error.TypeMismatch;
     var seq = value.sequence;
     seq.array = false;
+    seq.array_ptr = passing == .const_array;
     seq.sentinel = false;
     if (!writable) seq.writer = .none;
     return seq;
@@ -4739,15 +4946,9 @@ fn scalarMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Reas
 }
 
 fn intInfo(s: *Sema, field: Inst.Field) !?Int {
-    const p = &s.file.program;
-    if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "int")) return null;
-    const ptr = field.lhs.toIndex() orelse return null;
-    if (p.tag(ptr) != .ref) return null;
-    const info = p.data(ptr).un_tok.operand.toIndex() orelse return null;
-    if (p.tag(info) != .type_info) return null;
-    const ty = try s.boundType(p.data(info).un_node.operand);
-    const int = try ty.integer();
-    return int;
+    const operand = s.file.program.intInfoOperand(field) orelse return null;
+    const ty = try (try s.boundType(operand)).integer();
+    return ty;
 }
 
 fn infoOwner(s: *Sema, ref: Inst.Ref) !?Int {
@@ -4778,6 +4979,18 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const seq = obj.sequence;
         if (std.mem.eql(u8, name, "len")) return .{ .integer = Operand.typed(usize_type, seq.len) };
         if (!seq.array and std.mem.eql(u8, name, "ptr")) return .{ .slice_ptr = .{ .elem = seq.elem, .ptr = seq.ptr } };
+    }
+    if (obj == .options) {
+        for (obj.options) |item| {
+            if (!std.mem.eql(u8, name, item.name)) continue;
+            return switch (item.value) {
+                .boolean => |v| .{ .boolean = try s.add(try s.constant(@intFromBool(v), byte)) },
+                .integer => |v| .{ .integer = .typed(v.ty, try s.add(try s.constant(v.number, v.ty))) },
+                .tag => |t| s.enumValue(i, try s.rootEnum(t.owner) orelse return error.UnsupportedEnum, .{ .enum_literal = t.member }),
+                .optional_bytes => |v| .{ .optional_bytes = v },
+            };
+        }
+        return error.MissingMember;
     }
     if (obj == .comptime_record) {
         const record = obj.comptime_record;
