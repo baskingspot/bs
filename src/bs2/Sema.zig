@@ -38344,6 +38344,13 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
         return .{ .pointer_info = try s.pointerReflection(p.data(i).ptr_type) };
     };
     const binding = try s.typeBinding(target);
+    if (binding == .record_type) {
+        const record = binding.record_type.record;
+        if (record.reified) |r| return .{ .struct_type = .{ .reified = r } };
+        _ = try s.observeRecord(record);
+        const file = s.files.by_path.get(record.file) orelse return error.UnsupportedDeclaration;
+        return .{ .struct_type = .{ .record = .{ .file = file, .ty = record } } };
+    }
     if (binding == .factory) {
         const scope = binding.factory;
         const ty: NominalType = .{ .file = scope.factory_file.?, .index = scope.owner };

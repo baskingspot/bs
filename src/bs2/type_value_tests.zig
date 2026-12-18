@@ -13,6 +13,28 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "type info switches reflect the bound record's declaring file across layout edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("types.zig").R;
+        \\fn score(comptime T: type) u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| return if (info.layout == .@"extern") 40 else 10,
+        \\        else => return 2,
+        \\    }
+        \\}
+        \\export fn start() u8 { return score(R) + score(u8); }
+        },
+        .{ .path = "types.zig", .bytes = "pub const R = extern struct { n: u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const R = struct { n: u8 };";
+    try tests.checkFiles(&s, &files, "start", 12);
+    try testing.expect(s.committed.?.reused != 0);
+}
+
 test "comptime-only record receiver reads a constant snapshot" {
     var s = Session.init(gpa);
     defer s.deinit();
