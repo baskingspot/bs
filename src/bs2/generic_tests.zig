@@ -2104,6 +2104,52 @@ test "anytype keeps the sentinel at the logical end across edits" {
     try testing.expectError(error.IndexOutOfBounds, s.compile("const a = [_]u8{22};" ++ body, "start"));
 }
 
+test "dependent slice parameters check both endpoints and retain their type across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn ends(comptime T: type, comptime sentinel: T, expected: [:sentinel]const T, actual: [:sentinel]const T) T {
+        \\    return expected[expected.len] + actual[actual.len];
+        \\}
+        \\export fn start() u16 { return
+    ;
+    const original = prefix ++ " ends(u16, 999, &.{1, 2}, &[_:999]u16{}); }";
+    try tests.checkSource(&s, original, "start", 1998);
+    try tests.checkSource(&s, prefix ++ " ends(u16, 7, &.{}, &[_:7]u16{4}); }", "start", 14);
+    try tests.checkSource(&s, prefix ++ " ends(u8, 7, &.{}, &[_:7]u8{4}); }", "start", 14);
+    try tests.checkSource(&s, prefix ++ " ends(u8, 0, \"abc\", \"\"); }", "start", 0);
+    inline for (.{
+        " ends(u16, 7, &[_:8]u16{}, &.{}); }",
+        " ends(u16, 7, &.{}, &[_:8]u16{1}); }",
+        " ends(u16, 7, &.{}, &[_:7]i16{1}); }",
+        " ends(u16, 7, &.{}, &[_]u16{}); }",
+    }) |call| try testing.expectError(error.TypeMismatch, s.compile(prefix ++ call, "start"));
+    try tests.checkSource(&s, original, "start", 1998);
+}
+
+test "editing only the sentinel binding retypes the caller's anonymous array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn read(comptime T: type, comptime a: T, comptime b: T, xs: [:";
+    const suffix =
+        \\]const T) T { return xs[xs.len] + a + b; }
+        \\export fn start() u16 { return read(u16, 3, 999, &.{8}); }
+    ;
+    try tests.checkSource(&s, prefix ++ "a" ++ suffix, "start", 1005);
+    try tests.checkSource(&s, prefix ++ "b" ++ suffix, "start", 2001);
+}
+
+test "dependent sentinel admits len but traps at len plus one" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn at(comptime T: type, comptime end: T, xs: [:end]const T, i: usize) T { return xs[i]; }
+        \\export fn start() u8 { return at(u8, 42, &.{5},
+    ;
+    try tests.checkSource(&s, source ++ "1); }", "start", 42);
+    try tests.checkSource(&s, source ++ "2); }", "start", error.OutOfBounds);
+}
+
 test "anytype writes through aliased array pointers on every call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -35,6 +35,7 @@ pub const Type = union(enum) {
 
 pub const Slice = struct {
     parameter: ?usize,
+    sentinel: ?usize = null,
     elem: Inst.Ref,
     writable: bool,
     aligned: ?Inst.Index = null,
@@ -500,10 +501,11 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     if (result != last.toRef()) return error.UnsupportedSignature;
     const inst = zir.instructions.get(@backingInt(last));
     if (body.len != 1 and inst.tag != .ptr_type) return error.UnsupportedSignature;
-    if (body.len == 2 and inst.tag == .ptr_type and inst.data.ptr_type.size == .many) {
+    if (body.len == 2 and inst.tag == .ptr_type and (inst.data.ptr_type.size == .many or inst.data.ptr_type.size == .slice)) {
         const ptr = inst.data.ptr_type;
         var flags = ptr.flags;
         flags.has_sentinel = false;
+        if (ptr.size == .slice) flags.is_mutable = false;
         if (!ptr.flags.has_sentinel or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
         const info = zir.extraData(Inst.PtrType, ptr.payload_index);
         const first = zir.instructions.get(@backingInt(body[0]));
@@ -512,6 +514,12 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         const child = try direct(info.data.elem_type, params);
         const sentinel = try direct(cast.operand, params);
         if (cast.dest_type != info.data.elem_type or child != .parameter or sentinel != .parameter) return error.UnsupportedSignature;
+        if (ptr.size == .slice) return .{ .slice = .{
+            .parameter = child.parameter,
+            .sentinel = sentinel.parameter,
+            .elem = info.data.elem_type,
+            .writable = ptr.flags.is_mutable,
+        } };
         return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = false, .many_sentinel = sentinel.parameter } };
     }
     switch (inst.tag) {

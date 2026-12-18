@@ -2033,8 +2033,12 @@ pub const Parameter = struct {
     passing: pointer.Passing,
     alignment: ?std.mem.Alignment = null,
     array_len: u32,
-    array_sentinel: ?u64 = null,
+    sentinel_bits: ?u64 = null,
     tagged_optional: bool,
+
+    pub fn sequenceType(param: Parameter) Result.Slice {
+        return .{ .elem = param.elem, .passing = param.passing, .alignment = param.alignment, .sentinel_bits = param.sentinel_bits };
+    }
 
     pub fn singleType(param: Parameter) Result.OptionalSingle {
         return .{ .child = param.elem, .passing = param.passing, .alignment = param.alignment, .nested = param.tagged_optional and !param.passing.acceptsZero() };
@@ -2050,7 +2054,7 @@ pub const Parameter = struct {
         if (param.passing == .value and param.elem == .record and param.elem.record.layout.size == 0) return .erased;
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.zeroBit()) return .erased;
         if (param.passing == .array_value and (param.elem.scalar.zeroBit() or
-            (param.array_len == 0 and param.array_sentinel == null))) return .erased;
+            (param.array_len == 0 and param.sentinel_bits == null))) return .erased;
         if (param.wideInteger() != null or param.tagged_optional) return .wide;
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return .wide;
         return .{ .passing = param.passing };
@@ -2470,7 +2474,7 @@ pub const Result = union(enum) {
         if (a.slicePayload()) |x| {
             const y = b.slicePayload().?;
             if (a.hasOptionalSlice() != b.hasOptionalSlice()) return false;
-            if (x.passing != y.passing or x.alignment != y.alignment or !x.elem.same(y.elem)) return false;
+            if (x.passing != y.passing or x.alignment != y.alignment or x.sentinel() != y.sentinel() or !x.elem.same(y.elem)) return false;
         }
         if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
         if (a == .optional_union and !std.meta.eql(a.optional_union.payload, b.optional_union.payload)) return false;
@@ -3943,10 +3947,11 @@ fn codeAlignment(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !st
 }
 
 pub const Signature = struct {
-    // Every cached call retains this column. Fixed arrays have scalar
-    // elements, so their extent can occupy the record pointer's slot.
+    // Every cached call retains this column. Fixed array lengths and
+    // dependent slice sentinels share the record slot for scalar children.
     const Named = struct { file: []const u8, ref: Inst.Ref };
-    aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, callback: *const Signature, named: *const Named, error_type: ?*const Result },
+    aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result },
+    sentinel_slices: std.bit_set.Static(max_parameters),
     incomplete: std.bit_set.Static(max_parameters),
     named_params: std.bit_set.Static(max_parameters),
     callbacks: std.bit_set.Static(max_parameters),
@@ -3988,6 +3993,7 @@ pub const Signature = struct {
     pub fn init(count: usize, result_type: Result, instance: []const Argument) Signature {
         return .{
             .aggregate_info = undefined,
+            .sentinel_slices = .empty,
             .incomplete = .empty,
             .named_params = .empty,
             .callbacks = .empty,
@@ -4074,9 +4080,9 @@ pub const Signature = struct {
             }
             if (ty == .slice) {
                 const got = actual.parameter(i);
-                const passing: pointer.Passing = if (ty.slice.writable) .mutable_slice else .slice;
-                if (got.passing != passing or got.alignment != null or
-                    !got.elem.same(.{ .scalar = try sig.sliceElement(ty.slice) })) return error.TypeMismatch;
+                const expected = try sig.resolveSlice(ty.slice);
+                if (got.passing != expected.passing or got.alignment != null or got.sequenceType().sentinel() != expected.sentinel() or
+                    !got.elem.same(expected.elem)) return error.TypeMismatch;
                 continue;
             }
             const slice: ?pointer.Info = switch (ty) {
@@ -4403,18 +4409,26 @@ pub const Signature = struct {
         }
         if (param.ty == .slice) {
             if (param.is_comptime or (arg != .fixed and arg != .shared_table)) return error.UnsupportedSignature;
-            sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
             if (sig.boundToType(param.ty.slice.parameter)) {
-                if (param.ty.slice.writable) return error.UnsupportedSignature;
+                if (param.ty.slice.writable or param.ty.slice.sentinel != null) return error.UnsupportedSignature;
+                sig.passing[index] = .slice;
                 sig.type_slices.set(index);
                 return;
             }
             if (param.ty.slice.parameter) |i| {
                 const ty = sig.instance[i];
-                if (ty == .type_arg and ty.type_arg == .pointer)
+                if (ty == .type_arg and ty.type_arg == .pointer and param.ty.slice.sentinel == null) {
+                    sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
+                }
             }
-            sig.scalars[index] = try sig.sliceElement(param.ty.slice);
+            const slice = try sig.resolveSlice(param.ty.slice);
+            sig.scalars[index] = slice.elem.scalar;
+            sig.passing[index] = slice.passing;
+            if (slice.sentinel_bits) |bits| {
+                sig.sentinel_slices.set(index);
+                sig.aggregate_info[index] = .{ .sentinel = bits };
+            }
             return;
         }
         if (arg == .inferred_array) {
@@ -4577,10 +4591,22 @@ pub const Signature = struct {
         return param.isTypeArgument() or (param.ty == .parameter and sig.boundToType(param.ty.parameter));
     }
 
-    fn sliceElement(sig: *const Signature, slice: generic.Slice) !Scalar {
-        const elem = if (slice.parameter) |i| sig.instance[i] else return Scalar.fromElementRef(slice.elem);
-        if (elem != .type_arg or (elem.type_arg != .ref and elem.type_arg != .small)) return error.UnsupportedSignature;
-        return elem.type_arg.scalar();
+    fn resolveSlice(sig: *const Signature, slice: generic.Slice) !Result.Slice {
+        const child = if (slice.parameter) |i| blk: {
+            const elem = sig.instance[i];
+            if (elem != .type_arg or (elem.type_arg != .ref and elem.type_arg != .small)) return error.UnsupportedSignature;
+            break :blk try elem.type_arg.scalar();
+        } else try Scalar.fromElementRef(slice.elem);
+        const bits = if (slice.sentinel) |i| blk: {
+            const end = sig.instance[i];
+            if (end != .value_arg or !std.meta.eql(end.value_arg.ty, child)) return error.TypeMismatch;
+            break :blk switch (end.value_arg.value) {
+                .bits => |bits| bits,
+                .undef => return error.Uninitialized,
+                .null_value => return error.UnsupportedSignature,
+            };
+        } else null;
+        return .{ .elem = .{ .scalar = child }, .passing = pointer.Passing.forSlice(!slice.writable, bits != null), .sentinel_bits = bits };
     }
 
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
@@ -4652,10 +4678,7 @@ pub const Signature = struct {
             }
         }
         if (spec.result == .slice) {
-            var slice: Result.Slice = .{
-                .elem = .{ .scalar = try sig.sliceElement(spec.result.slice) },
-                .passing = if (spec.result.slice.writable) .mutable_slice else .slice,
-            };
+            var slice = try sig.resolveSlice(spec.result.slice);
             if (spec.result.slice.aligned) |index| {
                 if (@TypeOf(resolver) == @TypeOf(null) or slice.elem.scalar != .integer) return error.UnsupportedSignature;
                 const alignment = try resolver.resultAlignment(decl, index, sig.instance);
@@ -4814,13 +4837,20 @@ pub const Signature = struct {
             .tagged_optional = false,
         };
         const info = sig.aggregate_info[index];
+        if (sig.sentinel_slices.isSet(index)) return .{
+            .elem = .{ .scalar = sig.scalars[index] },
+            .passing = sig.passing[index],
+            .tagged_optional = false,
+            .array_len = 0,
+            .sentinel_bits = info.sentinel,
+        };
         if (sig.passing[index].isArray()) return .{
             .elem = .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
             .tagged_optional = false,
             .array_len = info.array_len,
             .alignment = sig.alignments[index],
-            .array_sentinel = if (sig.instance.len != 0 and sig.instance[index] == .inferred_array) sig.instance[index].inferred_array.sentinel else null,
+            .sentinel_bits = if (sig.instance.len != 0 and sig.instance[index] == .inferred_array) sig.instance[index].inferred_array.sentinel else null,
         };
         return .{
             .elem = if (sig.error_params.isSet(index)) .{ .scalar = sig.scalars[index] } else if (sig.incomplete.isSet(index)) .{ .incomplete = info.incomplete } else if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
@@ -4931,7 +4961,7 @@ pub const Signature = struct {
                 if (!std.meta.eql(x.elem, y.elem)) return false;
                 continue;
             }
-            if (x.passing != y.passing or x.alignment != y.alignment or x.array_len != y.array_len or x.array_sentinel != y.array_sentinel or !x.elem.same(y.elem)) return false;
+            if (x.passing != y.passing or x.alignment != y.alignment or x.array_len != y.array_len or x.sequenceType().sentinel() != y.sequenceType().sentinel() or !x.elem.same(y.elem)) return false;
         }
         return true;
     }

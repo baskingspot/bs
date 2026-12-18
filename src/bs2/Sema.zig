@@ -853,7 +853,7 @@ const Local = union(enum) {
             .table = if (shared) .shared else if (ty.elem == .slice) @fromBackingInt(@intCast(ptr)) else null,
             .alignment = ty.alignment,
             .allow_zero = ty.passing.allowZero(),
-            .sentinel = (Program.Result.Slice{ .elem = ty.elem, .passing = ty.passing }).sentinel() orelse ty.array_sentinel,
+            .sentinel = ty.sequenceType().sentinel(),
             .writer = if (ty.passing.isWritableSequence()) param.toRef() else .none,
         } };
     }
@@ -3256,7 +3256,7 @@ fn minimalParameter(s: *Sema, start: u8) !Local {
 }
 
 fn zeroParameter(s: *Sema, ty: Program.Parameter, named: *const NamedParams, index: usize) !Local {
-    if (ty.passing == .array_value) return .{ .sequence = try s.arrayStorage(ty.elem, ty.array_len, ty.array_sentinel) };
+    if (ty.passing == .array_value) return .{ .sequence = try s.arrayStorage(ty.elem, ty.array_len, ty.sentinel_bits) };
     if (ty.elem == .record) return .{ .record = .{ .ty = ty.elem.record, .ptr = try s.stackSpace(ty.elem.record.layout) } };
     const zero = try s.add(try s.constant(0, Program.zero_bit));
     if (named.enums[index]) |e| return .{ .enum_value = .{ .ty = e, .ref = zero } };
@@ -3297,7 +3297,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
                         .passing = if (array.mode == .writable) .mutable_array else .const_array,
                         .alignment = array.alignment,
                         .array_len = array.ty.len,
-                        .array_sentinel = array.sentinel,
+                        .sentinel_bits = array.sentinel,
                         .tagged_optional = false,
                     }, param, try s.parameter(slot, .qword), undefined, false),
                     .slice => |ptr| .{ .sequence = .sliceValue(Program.Result.fromSlice(ptr).slice, param.toRef(), try s.parameter(slot, .qword), try s.parameter(slot + 1, .qword)) },
@@ -27150,7 +27150,7 @@ const CallArguments = struct {
             a.inputs[slot] = ptr.ptr;
         } else if (ty.passing.isSlice() or ty.passing.isArray()) {
             if (ty.elem == .type_value and s.evaluation.depth == 0) return error.RuntimeArgument;
-            const target: Program.Result.Slice = .{ .elem = ty.elem, .passing = ty.passing, .alignment = ty.alignment };
+            const target = ty.sequenceType();
             const seq = if (op.inferred != .none) op.inferred.sequence else if (op.value) |v|
                 try s.coerceSequence(arg, if (v.* == .sequence) v.sequence else return error.TypeMismatch, target)
             else if (ty.passing == .array_value)
