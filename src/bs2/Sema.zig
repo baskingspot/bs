@@ -2385,8 +2385,8 @@ fn appendStrings(s: *Sema, list: *std.ArrayList([]const u8), rhs: Inst.Ref) !voi
 }
 
 fn statementCall(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !bool {
-    if (s.folded_return != null) {
-        // A folded function has no runtime frame to execute side effects.
+    if (s.type_result or s.folded_return != null) {
+        // A folded initializer or function has no frame to execute effects.
         const value = try s.evaluate(s.caller, inst, stmt);
         if (value.result != .word or value.result.word != .plain_void) return error.TypeMismatch;
         return false;
@@ -10055,15 +10055,7 @@ fn enumNumber(s: *Sema, ty: *const Enum, body: []const Inst.Index) anyerror!Numb
 
 fn enumOperands(s: *Sema, ref: Inst.Ref, tag: ?Int) ![]const Inst.Ref {
     const p = &s.file.program;
-    const block = ref.toIndex() orelse return error.UnsupportedEnum;
-    if (p.tag(block) != .block_comptime) return error.UnsupportedEnum;
-    const header = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
-    const body = p.zir.bodySlice(header.end, header.data.body_len);
-    for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
-        .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .str, .int, .negate, .slice_end => {},
-        else => return error.UnsupportedEnum,
-    };
-    const i = (try p.result(body)).toIndex() orelse return error.UnsupportedEnum;
+    const i = aggregate.reifyOperand(&p.zir, ref) catch return error.UnsupportedEnum;
     if (try aggregate.referenceOperands(&p.zir, i)) |refs| return refs;
     const op = subscript.read(&p.zir, i) orelse return error.UnsupportedEnum;
     if (op != .slice_end) return error.UnsupportedEnum;
@@ -10372,7 +10364,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
 
 fn unionList(s: *Sema, ref: Inst.Ref, count: usize) ![]const Inst.Ref {
     const p = &s.file.program;
-    const i = try aggregate.unionOperand(&p.zir, ref);
+    const i = try aggregate.reifyOperand(&p.zir, ref);
     if (p.tag(i) == .ref) return s.reifiedSplat(i, count);
     const refs = try aggregate.referenceOperands(&p.zir, i) orelse return error.TypeMismatch;
     if (refs.len != count) return error.ArrayLengthMismatch;
@@ -10388,7 +10380,7 @@ fn reflectedOperand(s: *Sema, ref: Inst.Ref) !?ReflectedList {
 }
 
 fn inlineArrayOperand(s: *Sema, ref: Inst.Ref) ?InlineArray {
-    const index = aggregate.unionOperand(&s.file.program.zir, ref) catch return null;
+    const index = aggregate.reifyOperand(&s.file.program.zir, ref) catch return null;
     const local = s.locals.get(index.toRef()) orelse return null;
     return if (local == .comptime_array) local.comptime_array else null;
 }
@@ -10832,6 +10824,35 @@ fn unionRhs(s: *Sema, ty: *const UnionType, rhs: Inst.Ref) !Local {
     };
 }
 
+// Reified containers live in the analysis arena. Run their initializer in
+// its declaring scope, then keep only the type and the reads that made it.
+fn computedContainer(s: *Sema, owner: Files.Decl, block: Inst.Index) anyerror!?Local {
+    const p = &owner.file.program;
+    const result = (try p.result(p.blockBody(block))).toIndex() orelse return null;
+    if (p.tag(result) != .extended) return null;
+    switch (p.data(result).extended.opcode) {
+        .reify_union, .reify_struct, .reify_enum => {},
+        else => return null,
+    }
+    if (s.inline_depth >= 16) return error.DepthExceeded;
+    if (s.replaying) return error.UnsupportedExpression;
+    try s.visit(&.{});
+    var child = init(s.arena, s.symbols, s.files, owner, s.evaluation);
+    child.inline_depth = s.inline_depth + 1;
+    child.baseline = owner.decl.src_node;
+    child.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(child.baseline))).?;
+    child.type_result = true;
+    child.resumeOutput(s);
+    defer s.resumeOutput(&child);
+    errdefer s.diagnostic = child.diagnostic;
+    const depth = s.evaluation.depth;
+    s.evaluation.depth = @max(1, depth);
+    defer s.evaluation.depth = depth;
+    const value = try child.initializerOperand(block.toRef());
+    try child.finishFold(s, s.values.items.len);
+    return value;
+}
+
 fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
     const p = &s.file.program;
     // Record at most one entry per declaration. Publish reads and bindings
@@ -10867,6 +10888,11 @@ fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
             break local;
         }
         switch (p.tag(i)) {
+            .block => {
+                const ty = try s.computedContainer(s.file.declaration(index), i) orelse return null;
+                try s.bindRootContainer(index, i.toRef(), ty);
+                break ty;
+            },
             .extended => {
                 const ty: Local = switch (p.data(i).extended.opcode) {
                     .enum_decl => .{ .enum_type = try s.fileEnum(s.file, i, current) },
@@ -17640,6 +17666,7 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
         .int_vector, .byte_vector, .float_vector, .bool_lanes => value = .{ .vector_storage = try s.vectorArray(initial) },
         .indirect_vector => |v| value = .{ .indirect_vector_slot = v },
         .bool_vector => |mask| value = .{ .vector_storage = try s.vectorArray(try s.unpackMask(mask)) },
+        .comptime_array => {},
         .sequence => |seq| {
             if (seq.elem == .type_value) return error.UnsupportedBody;
             if (seq.elem == .address and !seq.local_storage) value = try s.arrayCopy(seq);
@@ -26296,7 +26323,7 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
         }
         // Earlier instructions can call a helper, raise the limit or exit.
         // Only a pure prefix can spend its quota before interpretation.
-        if (s.evaluation.depth != 0 and s.folded_return == null and s.values.items.len != 0) {
+        if (s.evaluation.depth != 0 and !s.type_result and s.folded_return == null and s.values.items.len != 0) {
             if (s.values.items.len >= Comptime.max_values) return error.NoSpaceLeft;
             _ = try s.add(.{ .width = .byte, .kind = .comptime_branch });
         } else try s.chargeBranch(updates.block);
@@ -34387,17 +34414,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             }
             _ = try result.type_value.scalar();
         }
-        if (child.blocks.items.len != s.blocks.items.len) return error.RuntimeArgument;
-        for (child.values.items[body_start..]) |v| switch (v.kind) {
-            .constant => {},
-            .data => |slot| if (!child.type_result or child.bindings.items[slot].dependency.kind != .string) return error.RuntimeArgument,
-            else => return error.RuntimeArgument,
-        };
-        // Byte parameters and reflected names can materialize string addresses.
-        // A folded return keeps the observation but emits no relocation.
-        try child.queries.appendSlice(s.arena, child.bindings.items[s.bindings.items.len..]);
-        child.bindings.shrinkRetainingCapacity(s.bindings.items.len);
-        child.values.shrinkRetainingCapacity(s.values.items.len);
+        try child.finishFold(s, body_start);
         return result;
     }
     if (sig.result.indirectLayout() != null) child.return_ptr = inputs[try layout.hiddenReturn()];
@@ -34409,6 +34426,20 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     try child.joinReturns(0);
     if (sig.result == .never) return .terminated;
     return .{ .emitted = .{ .ty = sig.result, .value = child.inline_result orelse return error.UnsupportedBody, .result_ptr = child.return_ptr } };
+}
+
+fn finishFold(child: *Sema, parent: *const Sema, body_start: usize) !void {
+    if (child.blocks.items.len != parent.blocks.items.len) return error.RuntimeArgument;
+    for (child.values.items[body_start..]) |v| switch (v.kind) {
+        .constant => {},
+        .data => |slot| if (!child.type_result or child.bindings.items[slot].dependency.kind != .string) return error.RuntimeArgument,
+        else => return error.RuntimeArgument,
+    };
+    // Byte parameters and reflected names can materialize string addresses.
+    // A folded return keeps the observation but emits no relocation.
+    try child.queries.appendSlice(child.arena, child.bindings.items[parent.bindings.items.len..]);
+    child.bindings.shrinkRetainingCapacity(parent.bindings.items.len);
+    child.values.shrinkRetainingCapacity(parent.values.items.len);
 }
 
 fn stringArgument(s: *Sema, arg: Inst.Ref, depth: u32) ![]const u8 {

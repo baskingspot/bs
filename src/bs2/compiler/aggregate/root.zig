@@ -397,19 +397,22 @@ pub fn validateUnionAttributes(zir: *const Zir, attrs: []const Inst.Ref) !void {
     }
 }
 
-/// Only unwrap @Union list blocks with no statements beyond the initializer.
-pub fn unionOperand(zir: *const Zir, ref: Inst.Ref) !Inst.Index {
-    const block = zir.instructions.get(@backingInt(ref.toIndex() orelse return error.TypeMismatch));
-    if (block.tag != .block_comptime) return error.TypeMismatch;
+/// AstGen elides the wrapper in an already comptime scope. Otherwise
+/// unwrap the list only when doing so cannot discard a statement.
+pub fn reifyOperand(zir: *const Zir, ref: Inst.Ref) !Inst.Index {
+    const index = ref.toIndex() orelse return error.TypeMismatch;
+    const block = zir.instructions.get(@backingInt(index));
+    if (block.tag != .block_comptime) return index;
     const header = zir.extraData(Inst.BlockComptime, block.data.pl_node.payload_index);
     const body = zir.bodySlice(header.end, header.data.body_len);
     for (body[0 .. body.len - 1]) |inst| switch (zir.instructions.items(.tag)[@backingInt(inst)]) {
         .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .struct_init_empty_result, .int_type => {},
         .elem_type, .splat_op_result_ty, .as_node, .splat, .coerce_ptr_elem_ty, .ref => {},
+        .str, .int, .negate, .slice_end => {},
         else => return error.TypeMismatch,
     };
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
-    if (end.tag != .break_inline) return error.TypeMismatch;
+    if (end.tag != .break_inline or zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != index) return error.TypeMismatch;
     return end.data.@"break".operand.toIndex() orelse error.TypeMismatch;
 }
 

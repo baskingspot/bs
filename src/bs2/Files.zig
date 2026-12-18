@@ -577,7 +577,13 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
         const ref = try p.result(body);
         const i = ref.toIndex() orelse return body;
         switch (p.tag(i)) {
-            .block, .block_inline, .switch_block => {},
+            .block => {
+                // A labeled initializer has statements and a value exit,
+                // not a selector. Leave the whole block for evaluation.
+                const inner = p.blockBody(i);
+                if (inner.len != 0 and p.tag(inner[inner.len - 1]) == .@"break") return body;
+            },
+            .block_inline, .switch_block => {},
             else => return body,
         }
         try p.checkSelector(body, i);
