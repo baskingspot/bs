@@ -496,6 +496,7 @@ fn knownTag(value: Local) ?KnownTag {
 const TupleValue = struct {
     values: []const Local,
     fields: ?[]const TupleField = null,
+    inferred: bool = false,
 };
 
 // Only a variable owns storage. A by-value read snapshots its live fields;
@@ -712,7 +713,7 @@ const Local = union(enum) {
         env_len: ir.Ref,
     },
     sequence: Sequence,
-    anonymous: struct { ty: Program.Anonymous, values: []const Local },
+    anonymous: struct { ty: Program.Anonymous, values: []const Local, inferred: bool = false },
     anonymous_storage: struct { ty: Program.Anonymous, slots: TupleStorage },
     tuple: TupleValue,
     tuple_ref: []const Local,
@@ -1516,7 +1517,24 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         const value = block_value orelse if (enum_field)
             try s.infer(p.data(root).@"break".operand, 0, null)
         else if (initializer) try s.initializerValue(root) else try s.infer(root.toRef(), 0, null);
-        if (block_value != null and value == .void_value) {
+        // Only inferred literals acquire comptime fields from evaluation.
+        // A declared tuple must retain its runtime fields even here.
+        const inferred = switch (value) {
+            inline .tuple, .anonymous => |v| v.inferred,
+            else => false,
+        };
+        if (block_value != null and inferred) {
+            const labels = if (value == .anonymous) value.anonymous.ty.labels else null;
+            const fields = (if (value == .tuple) value.tuple.fields else value.anonymous.ty.fields) orelse return error.UnsupportedExpression;
+            if (fields.len > Comptime.max_values) return error.NoSpaceLeft;
+            const values = if (value == .tuple) value.tuple.values else value.anonymous.values;
+            const refs = try s.arena.alloc(?ir.Ref, fields.len);
+            for (fields, values, refs) |field, item, *ref| {
+                ref.* = if (field.fixed == null) (try s.localWord(item))[1] else null;
+            }
+            result.* = .{ .aggregate = .{ .shape = .{ .labels = labels, .fields = fields }, .refs = refs } };
+        }
+        if (block_value != null and (inferred or value == .void_value)) {
             try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
             return s.finish(.qword);
         }
@@ -1854,7 +1872,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 const ref = p.data(i).un_node.operand;
                 if (tree.nodeTag(rhs) == .@"try") {
                     if (try s.lowerTry(rhs, ref.toIndex() orelse return error.UnsupportedBody, null, .discard)) return true;
-                } else try s.bindDiscard(ref);
+                } else try s.discardValue(ref);
             },
             .ensure_result_used => {
                 if (tree.fullFor(stmt) != null or tree.fullWhile(stmt) != null) {
@@ -5361,7 +5379,7 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
                         .void_value, .optional => return error.UnsupportedExpression,
                     },
                     .type_value => |ty| .{ .type_value = ty },
-                    .words, .extended_float, .null_value, .optional_literal, .optional_int, .field_names, .array, .vector, .record, .enumeration => return error.UnsupportedExpression,
+                    .words, .extended_float, .null_value, .optional_literal, .optional_int, .field_names, .aggregate, .array, .vector, .record, .enumeration => return error.UnsupportedExpression,
                 };
             }
         }
@@ -6738,6 +6756,7 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         return if (e.optional) .{ .optional_enum = v } else .{ .enum_value = v };
     }
     if (value.result == .type_value) return .{ .type_value = value.result.type_value };
+    if (value.result == .aggregate) return .{ .aggregate = value.result.aggregate };
     if (value.result == .field_names) return .{ .field_names = value.result.field_names };
     if (value.result == .vector) return .{ .vector = value.result.vector };
     if (value.result == .optional_int) return .{ .optional_int = value.result.optional_int };
@@ -6880,6 +6899,13 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     }
     const value = try s.comptimeResult(i);
     if (value == .null_value) return .null_value;
+    if (value == .aggregate) {
+        const shape = value.aggregate;
+        const values = try s.arena.alloc(Local, shape.fields.len);
+        for (shape.fields, values) |field, *item| item.* = try s.tupleDefault(field);
+        if (shape.labels) |labels| return .{ .anonymous = .{ .ty = .{ .labels = labels, .fields = shape.fields }, .values = values } };
+        return .{ .tuple = .{ .fields = shape.fields, .values = values } };
+    }
     if (value == .field_names) return .{ .field_names = value.field_names };
     if (value == .enum_value) return .{ .enum_value = value.enum_value };
     if (value == .optional_enum) return .{ .optional_enum = value.optional_enum };
@@ -25019,7 +25045,7 @@ fn anonymousInit(s: *Sema, i: Inst.Index, depth: u32) !Local {
         value.* = try s.bindingValue(field.operand, depth + 1);
         label.* = field.name;
     }
-    return .{ .anonymous = .{ .ty = .{ .labels = labels, .fields = try s.inferredTupleFields(values) }, .values = values } };
+    return .{ .anonymous = .{ .ty = .{ .labels = labels, .fields = try s.inferredTupleFields(values) }, .values = values, .inferred = true } };
 }
 
 fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
@@ -25038,7 +25064,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             else => return error.UnsupportedExpression,
         }
     }
-    return .{ .tuple = .{ .values = elements, .fields = try s.inferredTupleFields(elements) } };
+    return .{ .tuple = .{ .values = elements, .fields = try s.inferredTupleFields(elements), .inferred = true } };
 }
 
 fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_local: *bool, remaining: *usize, depth: u32) !bool {
@@ -25257,6 +25283,7 @@ const CallResult = union(enum) {
     emitted: Emitted,
     union_value: UnionValue,
     enum_type: *const Enum,
+    aggregate: Comptime.Aggregate,
     field_names: Program.StructFields,
     enum_value: EnumValue,
     optional_enum: EnumValue,

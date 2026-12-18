@@ -25,7 +25,8 @@ pub const max_values = 65536;
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
-pub const Result = union(enum) { word: Program.Result, words: struct { ty: Int, bytes: []const u8 }, enumeration: struct { ty: *const Enum, optional: bool }, literal: Number, float_literal: f128, extended_float: Program.ExtendedFloat, null_value, optional_literal: ?Number, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
+pub const Aggregate = struct { labels: ?[]const []const u8, fields: []const Program.TupleField };
+pub const Result = union(enum) { word: Program.Result, words: struct { ty: Int, bytes: []const u8 }, enumeration: struct { ty: *const Enum, optional: bool }, literal: Number, float_literal: f128, extended_float: Program.ExtendedFloat, null_value, optional_literal: ?Number, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, aggregate: Aggregate, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
 pub const Vector = union(enum) {
     words: struct { lane: Int, values: []const Literal },
     numbers: Program.Argument.VectorArg,
@@ -159,6 +160,7 @@ pub const Outputs = struct {
         words: Int,
         wide: struct { ty: Int, status: ir.Ref },
         record: *const Program.Record,
+        aggregate: struct { shape: Aggregate, refs: []const ?ir.Ref },
         array: struct { lane: Int, size: usize },
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
@@ -255,6 +257,15 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             break :blk .{ .result = .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } }, .bits = 0 };
         },
         .array => |arr| .{ .result = .{ .array = .{ .lane = arr.lane, .bytes = try readBytes(parent.symbols, &graph.mem, bits, arr.size) } }, .bits = 0 },
+        .aggregate => |out| blk: {
+            // Only the wrapper owns the IR references. Freeze its computed
+            // fields alongside the literals in the caller's type storage.
+            const fields = try ctx.scratch.dupe(Program.TupleField, out.shape.fields);
+            for (fields, out.refs) |*field, ref| if (ref) |slot| {
+                field.fixed = .{ .bits = machine.scratch[slot] };
+            };
+            break :blk .{ .result = .{ .aggregate = .{ .fields = fields, .labels = out.shape.labels } }, .bits = 0 };
+        },
         .record => |ty| blk: {
             const out = try parent.arena.create(RecordOutput);
             out.* = .{ .ty = ty, .words = .empty };

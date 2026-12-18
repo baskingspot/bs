@@ -41,6 +41,46 @@ test "labeled comptime exits preserve effects and select only the reached value"
     , "start"));
 }
 
+test "comptime exits freeze inferred fields in logical order before releasing the frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const t = comptime b: {
+        \\        var x: i16 = -11;
+        \\        x += 2;
+        \\        break :b .{ x, 7, x < 0, {}, @as(u8, @intCast(-x)) };
+        \\    };
+        \\    const a = comptime b: {
+        \\        var y: u8 = 20;
+        \\        _ = &y;
+        \\        break :b .{ .high = y, .low = y + 1 };
+        \\    };
+        \\    if (@sizeOf(@TypeOf(t)) != 0 or @sizeOf(@TypeOf(a)) != 0) return 1;
+        \\    if (!t[2] or t[0] != -9 or @TypeOf(t[3]) != void) return 0;
+        \\    return a.high + a.low + t[1] + t[4];
+        \\}
+    , "start", 57);
+}
+
+test "inline iteration sees computed fields on both sides of a comptime integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn twice(n: u8) u8 { return n * 2; }
+        \\export fn start() u8 {
+        \\    const t = comptime b: {
+        \\        var n: u8 = 4;
+        \\        n += 1;
+        \\        break :b .{ n, 3, twice(n) };
+        \\    };
+        \\    var sum: u8 = 0;
+        \\    inline for (t) |v| sum = sum * 2 + v;
+        \\    return sum;
+        \\}
+    , "start", 36);
+}
+
 test "labeled comptime array survives the interpreter frame" {
     var s = Session.init(gpa);
     defer s.deinit();
