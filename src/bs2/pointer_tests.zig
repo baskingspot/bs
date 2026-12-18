@@ -3524,6 +3524,71 @@ test "fallible optional record callbacks distinguish presence, null and error" {
     try testing.expectError(error.TypeMismatch, s.begin(types ++ "fn get(n: u8) E!?Other {" ++ body ++ "return read(&t, 2); }", "start"));
 }
 
+test "fallible callback arrays preserve record identity, length and status" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const Item = struct { id: u64, tag: u8 };
+        \\const Other = struct { id: u64, tag: u8 };
+        \\const E = error{Closed, Empty};
+        \\fn relay(cb: *const fn (u8) E![2]Item, x: u8) E![2]Item { return cb(x); }
+        \\fn probe(x: u8) u8 {
+        \\    const pair = relay(make, x) catch |e| { if (e == error.Closed) return 80; return 30; };
+        \\    return @intCast(pair[0].id + pair[1].tag + pair.len);
+        \\}
+        \\export fn start() u8 { return probe(0) + probe(1) + probe(5); }
+        \\
+    ;
+    const source = caller ++
+        \\fn make(x: u8) E![2]Item {
+        \\    if (x == 0) return error.Closed;
+        \\    if (x == 1) return error.Empty;
+        \\    return .{ .{ .id = 12, .tag = 7 }, .{ .id = 31, .tag = x } };
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 129);
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 129 });
+    inline for (.{ "E![2]Other", "E![3]Item", "error{Missing}![2]Item" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn make(_: u8) " ++ ty ++ " { unreachable; }", "start"));
+    }
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(caller ++ "fn make(_: u8) E![2]Item { return .{ .{ .id = 1, .tag = 2 } }; }", "start"));
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn make() error{Closed}![0]Item { return .{}; }
+        \\fn probe(cb: *const fn () error{Closed, Empty}![0]Item) u8 {
+        \\    const items = cb() catch return 99;
+        \\    return items.len;
+        \\}
+        \\export fn start() u8 { return probe(make); }
+    , "start", 0);
+}
+
+test "fallible callback arrays resolve qualified field results in their defining file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Table = struct { make: *const fn (u8) lib.Item.E![3]lib.Item };
+        \\fn make(x: u8) lib.Item.E![3]lib.Item {
+        \\    return .{ .{ .n = 5 }, .{ .n = 11 }, .{ .n = x } };
+        \\}
+        \\export fn start() u8 {
+        \\    const table = Table{ .make = make };
+        \\    const items = table.make(37) catch return 0;
+        \\    return @intCast(items[2].n + items.len);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Item = struct { n: u8, pub const E = error{Closed}; };" },
+    };
+    const image = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&files, "start", 40, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 40 });
+}
+
 test "callback results require matching payloads and closed error sets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -4782,10 +4782,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (validation) |v| if (p.tag(v) != .validate_ptr_array_init) return error.TypeMismatch;
                     const ptrs = if (validation) |v| aggregate.Stores.components(&p.zir, v) else &.{};
                     if (ptrs.len != array.len) return error.ArrayLengthMismatch;
-                    const elem = array.elem;
-                    for (ptrs, 0..) |ptr, slot| {
-                        try s.storeScalar(s.return_ptr.?, @intCast(slot * elem.layout().size), elem, try components.take(ptr.toRef()), depth);
-                    }
+                    if (try s.storeArrayElements(s.return_ptr.?, array.elem, ptrs, &components, depth)) return error.UnsupportedBody;
                 } else if (result == .error_tagged) {
                     const v = validation orelse return error.TypeMismatch;
                     if (p.tag(v) != .validate_ptr_struct_init) return unsupported;
@@ -29633,7 +29630,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     if (result == .error_record or result == .error_scalar) {
                         try checkStoredPayload(result, s.return_enum, call);
                     } else if (result == .error_array) {
-                        if (!std.meta.eql(result.error_array.payload, call.ty.error_array.payload)) return error.TypeMismatch;
+                        if (!result.error_array.payload.same(call.ty.error_array.payload)) return error.TypeMismatch;
                     } else if (result == .error_tagged) {
                         if (!call.ty.error_tagged.payload.sameType(result.error_tagged.payload)) return error.TypeMismatch;
                         if (call.borrows_local and result.error_tagged.payload.has_slice) return error.UnsupportedBody;
@@ -29880,7 +29877,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.arrayPayload()) |array| {
         if (result == .error_array and result.error_array.optional and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
-        try s.copyArray(s.return_ptr.?, .{ .scalar = array.elem }, array.len, null, ref, depth + 1);
+        try s.copyArray(s.return_ptr.?, array.elem, array.len, null, ref, depth + 1);
         return s.endAggregateReturn(result);
     }
     if (result == .const_record_ptr) return s.endReturn(try s.staticRecordAddress(result.const_record_ptr, false, ref, depth));
@@ -33325,7 +33322,7 @@ const Emitted = struct {
     fn arrayValue(call: Emitted, s: *Sema) !Local {
         const array = call.ty.arrayPayload().?;
         return .{ .sequence = .{
-            .elem = .{ .scalar = array.elem },
+            .elem = array.elem,
             .ptr = if (call.ty == .error_array) call.result_ptr.? else call.value,
             .len = try s.coerce(.{ .literal = array.len }, usize_type),
             .array = true,

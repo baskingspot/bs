@@ -157,6 +157,15 @@ pub fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, outer: []con
         return error.UnsupportedSignature;
     }
     if (body[body.len - 1].toRef() != ref) return error.UnsupportedSignature;
+    const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (last.tag == .error_union_type) {
+        const bin = zir.extraData(Inst.Bin, last.data.pl_node.payload_index).data;
+        if (bin.rhs.toIndex()) |i| if (zir.instructions.items(.tag)[@backingInt(i)] == .array_type) {
+            const payload = try names.setPrefix(&zir, body[0 .. body.len - 1], bin.lhs);
+            _ = try generic.fixedArray(zir, payload, bin.rhs, &.{}) orelse return error.UnsupportedSignature;
+            return ref;
+        };
+    }
     for (body) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .import, .ref, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .ptr_type, .int_type, .optional_type, .error_union_type, .error_set_decl, .merge_error_sets => {},
         .extended => if (generic.captureSlot(zir, i) == null) return error.UnsupportedSignature,

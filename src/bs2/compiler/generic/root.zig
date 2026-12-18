@@ -475,7 +475,8 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
     const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
     for (body[0..index]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .array_type => if (i.toRef() != bin.rhs) return error.UnsupportedSignature,
-        .decl_val => if (i.toRef() != bin.lhs) return error.UnsupportedSignature,
+        .decl_val => if (i.toRef() != bin.lhs and i.toRef() != bin.rhs) return error.UnsupportedSignature,
+        .decl_ref, .import => if (zir.instructions.items(.tag)[@backingInt(bin.rhs.toIndex() orelse return error.UnsupportedSignature)] != .field_ptr_load) return error.UnsupportedSignature,
         .extended => if (captureSlot(zir, i) == null) return error.UnsupportedSignature,
         .int, .int_type, .type_info, .ref, .field_ptr, .field_ptr_load, .div_exact, .add, .mul, .size_of, .bit_size_of => {},
         else => return error.UnsupportedSignature,

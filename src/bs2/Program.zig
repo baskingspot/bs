@@ -2817,7 +2817,7 @@ pub const Result = union(enum) {
     error_wide: struct { payload: Int, errors: ?ErrorSet },
     error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
     error_record: struct { payload: *const Record, errors: ?ErrorSet, wrapper: enum { plain, optional, optional_union } = .plain },
-    error_array: struct { payload: FixedArray, errors: ?ErrorSet, optional: bool },
+    error_array: struct { payload: ArrayPayload, errors: ?ErrorSet, optional: bool },
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet },
 
     const ErrorScalar = struct { payload: Scalar, errors: ?ErrorSet };
@@ -2947,9 +2947,22 @@ pub const Result = union(enum) {
         return set.members.len == 0;
     }
 
-    pub fn arrayPayload(r: Result) ?FixedArray {
+    pub const ArrayPayload = struct {
+        elem: Element,
+        len: u32,
+
+        pub fn same(a: ArrayPayload, b: ArrayPayload) bool {
+            return a.len == b.len and a.elem.same(b.elem);
+        }
+
+        fn layout(a: ArrayPayload) Layout {
+            return a.elem.layout().array(a.len) catch unreachable;
+        }
+    };
+
+    pub fn arrayPayload(r: Result) ?ArrayPayload {
         return switch (r) {
-            .array => |a| a,
+            .array => |a| .{ .elem = .{ .scalar = a.elem }, .len = a.len },
             .error_array => |a| a.payload,
             else => null,
         };
@@ -2977,7 +2990,7 @@ pub const Result = union(enum) {
         if (a == .extended) return a.extended == b.extended;
         if (a == .error_wide and a.error_wide.payload != b.error_wide.payload) return false;
         if (a == .array) return std.meta.eql(a.array, b.array);
-        if (a == .error_array and (a.error_array.optional != b.error_array.optional or !std.meta.eql(a.error_array.payload, b.error_array.payload))) return false;
+        if (a == .error_array and (a.error_array.optional != b.error_array.optional or !a.error_array.payload.same(b.error_array.payload))) return false;
         if (a == .error_record and a.error_record.wrapper != b.error_record.wrapper) return false;
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
@@ -5785,6 +5798,7 @@ pub const Signature = struct {
             .error_scalar => |*r| r.errors = dest,
             .error_single => |*r| r.errors = dest,
             .error_record => |*r| r.errors = dest,
+            .error_array => |*r| r.errors = dest,
             .error_tagged => |*r| r.errors = dest,
             .error_void => adjusted.error_void = dest,
             .bare_error => adjusted.bare_error = dest,
@@ -6386,9 +6400,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         const set = try p.errorSet(ty.error_set, resolver);
         if (ty.array_body.len != 0) {
             const array = try generic.fixedArray(p.zir, ty.array_body, ty.payload, &.{}) orelse return error.UnsupportedSignature;
-            const fixed = try Signature.fixedArray(&.{}, p, array);
-            if (array.mode == .value) return .{ .error_array = .{ .payload = fixed, .errors = set, .optional = ty.optional } };
+            if (array.mode == .value) return p.errorArray(array, try p.resultRecord(array.elem, resolver, context), set, ty.optional);
             if (ty.optional) return error.UnsupportedSignature;
+            const fixed = try Signature.fixedArray(&.{}, p, array);
             break :blk .{ .error_single = .{ .payload = Result.arrayPointer(fixed, array.mode), .errors = set } };
         }
         if (ty.optional) {
@@ -6510,6 +6524,18 @@ fn callbackRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     return p.resultRecord(ref, resolver, null);
 }
 
+fn errorArray(p: *const Program, array: generic.Array, record: ?*const Record, set: ?ErrorSet, optional: bool) !Result {
+    const payload: Result.ArrayPayload = if (record) |r| blk: {
+        const len = try Signature.dimension(&.{}, p, array.params, array.len, 0);
+        _ = try r.layout.array(len);
+        break :blk .{ .elem = .{ .record = r }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
+    } else blk: {
+        const fixed = try Signature.fixedArray(&.{}, p, array);
+        break :blk .{ .elem = .{ .scalar = fixed.elem }, .len = fixed.len };
+    };
+    return .{ .error_array = .{ .payload = payload, .errors = set, .optional = optional } };
+}
+
 fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index, outer: []const generic.Callback.Binding, named: ?*?Signature.Named) !Result {
     if (named) |deferred| {
         if (ref == .anyerror_type) return .{ .bare_error = null };
@@ -6535,6 +6561,12 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
             const child = generic.Callback.Binding.substitute(outer, p.data(opt).un_node.operand);
             const record = try p.callbackRecord(child, resolver, owner) orelse return error.UnsupportedSignature;
             return .{ .error_record = .{ .payload = record, .errors = try p.errorSet(bin.lhs, resolver), .wrapper = .optional } };
+        };
+        if (payload.toIndex()) |a| if (p.tag(a) == .array_type) {
+            const array = p.storeOperands(a);
+            const elem = generic.Callback.Binding.substitute(outer, array.rhs);
+            const child = try p.callbackRecord(elem, resolver, owner);
+            return p.errorArray(.{ .mode = .value, .params = &.{}, .len = array.lhs, .elem = elem }, child, try p.errorSet(bin.lhs, resolver), false);
         };
         const record = try p.callbackRecord(payload, resolver, owner);
         // Cache the spelling of both sides, never an imported set or enum.
